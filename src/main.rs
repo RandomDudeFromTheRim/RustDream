@@ -569,6 +569,15 @@ fn main() {
         .map(|(i, p)| (p.clone(), i))
         .collect();
     if exec_idx != usize::MAX || boot {
+        if std::env::var("DM_DEBUG_VAS").is_ok() {
+            for key in [
+                "/datum/config_entry/proc/ValidateAndSet",
+                "/datum/config_entry/string/ValidateAndSet",
+                "/datum/config_entry/string/stationname/ValidateAndSet",
+            ] {
+                eprintln!("[pidx] {} -> {:?}", key, proc_index.get(key));
+            }
+        }
         let mut vm = Vm {
             lists: &lists,
             procs: &proc_infos,

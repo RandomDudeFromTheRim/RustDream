@@ -79,7 +79,48 @@ impl<'a> Vm<'a> {
         let mut dyn_name: Option<String> = None;
         match var {
             Var::StaticProc(id) => {
-                r = self.call(id as usize, argv.clone(), depth + 1, target)?;
+                // DM proc calls are virtual: the operand names the proc as resolved at
+                // compile time, but the runtime src class may override it.
+                let mut resolved = id as usize;
+                if let Some(pp) = self.proc_paths.get(resolved) {
+                    let name = pp.rsplit('/').next().unwrap_or("").to_string();
+                    if !name.is_empty() {
+                        let mut ci = if target.tag == 0x29 {
+                            self.objects
+                                .borrow()
+                                .get(target.data as usize)
+                                .map(|o| o.class_id as usize)
+                        } else if matches!(target.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+                            Some(target.data as usize)
+                        } else {
+                            None
+                        };
+                        let mut guard = 0;
+                        while let Some(c) = ci {
+                            guard += 1;
+                            if guard > 64 {
+                                break;
+                            }
+                            if let Some(cp) = self.class_paths.get(c) {
+                                let a = format!("{cp}/proc/{name}");
+                                let b = format!("{cp}/{name}");
+                                if let Some(i) =
+                                    self.proc_index.get(&a).or_else(|| self.proc_index.get(&b))
+                                {
+                                    resolved = *i;
+                                    break;
+                                }
+                            }
+                            let p = *self.class_parents.get(c).unwrap_or(&0xFFFF);
+                            ci = if p == 0xFFFF || p as usize >= self.class_paths.len() {
+                                None
+                            } else {
+                                Some(p as usize)
+                            };
+                        }
+                    }
+                }
+                r = self.call(resolved, argv.clone(), depth + 1, target)?;
                 if self.suspended.get() {
                     return Ok(Val::null());
                 }
@@ -88,6 +129,10 @@ impl<'a> Vm<'a> {
             Var::DynamicProc(name_id) | Var::Field(name_id) => {
                 let cname = self.string_of(name_id);
                 dyn_name = Some(cname.clone());
+                if std::env::var("DM_DEBUG_DYN").is_ok() && self.sleep_seen.get() < 20 {
+                    self.sleep_seen.set(self.sleep_seen.get() + 1);
+                    eprintln!("[dyn] id={} name={:?} target_tag=0x{:x}", name_id, cname, target.tag);
+                }
                 let class_path = if target.tag == 0x29 {
                     let objs = f.objects.borrow();
                     objs.get(target.data as usize)
@@ -132,6 +177,55 @@ impl<'a> Vm<'a> {
                     } else {
                         Some(p as usize)
                     };
+                }
+                if std::env::var("DM_DEBUG_VAS").is_ok()
+                    && cname == "ValidateAndSet"
+                    && self.tag3e_seen.get() < 4
+                {
+                    self.tag3e_seen.set(self.tag3e_seen.get() + 1);
+                    let mut ci2 = if target.tag == 0x29 {
+                        self.objects.borrow().get(target.data as usize).map(|o| o.class_id as usize)
+                    } else {
+                        None
+                    };
+                    let mut chain: Vec<String> = Vec::new();
+                    for _ in 0..10 {
+                        match ci2 {
+                            Some(c) => {
+                                chain.push(self.class_paths.get(c).cloned().unwrap_or_default());
+                                let p2 = *self.class_parents.get(c).unwrap_or(&0xFFFF);
+                                ci2 = if p2 == 0xFFFF || p2 as usize >= self.class_paths.len() {
+                                    None
+                                } else {
+                                    Some(p2 as usize)
+                                };
+                            }
+                            None => break,
+                        }
+                    }
+                    eprintln!(
+                        "[vas2] chain={:?} found={:?}",
+                        chain,
+                        found.map(|i| self.proc_paths.get(i).cloned().unwrap_or_default())
+                    );
+                }
+                if std::env::var("DM_DEBUG_VIRT").is_ok() && cname == "f" {
+                    let cls = if target.tag == 0x29 {
+                        self.objects.borrow().get(target.data as usize)
+                            .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
+                            .unwrap_or_default()
+                    } else {
+                        format!("tag0x{:x}", target.tag)
+                    };
+                    eprintln!(
+                        "[virt] target={} found={:?} cache_class={:?}",
+                        cls,
+                        found.map(|i| self.proc_paths.get(i).cloned().unwrap_or_default()),
+                        if f.cache.get().tag == 0x29 {
+                            self.objects.borrow().get(f.cache.get().data as usize)
+                                .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
+                        } else { None }
+                    );
                 }
                 if found.is_none() {
                     // native/builtin methods (list.Join, list.Copy, ...) take priority
@@ -348,6 +442,28 @@ impl<'a> Vm<'a> {
         };
         if std::env::var("DM_DEBUG_MI").is_ok() {
             if let Some(pp) = self.proc_paths.get(idx) {
+                if pp.ends_with("/proc/ValidateAndSet") && self.t2t_seen.get() < 30 {
+                    self.t2t_seen.set(self.t2t_seen.get() + 1);
+                    let parent = self
+                        .call_stack
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .and_then(|i| self.proc_paths.get(*i))
+                        .cloned()
+                        .unwrap_or_default();
+                    eprintln!("[vascall] idx={} path={} parent={}", idx, pp, parent);
+                    let cls = if src.tag == 0x29 {
+                        let objs = self.objects.borrow();
+                        objs.get(src.data as usize)
+                            .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    eprintln!("[vas] src={} args={}", cls, args_dbg.map(|v| self.render_val(&v)).unwrap_or_default());
+                }
                 if pp.ends_with("/proc/type2top") && self.t2t_seen.get() < 12 {
                     self.t2t_seen.set(self.t2t_seen.get() + 1);
                     let a0 = args_dbg.unwrap_or(Val::null());

@@ -520,71 +520,6 @@ impl<'a> Vm<'a> {
                         call: None,
                     });
                 }
-                0x29 => {
-                    let mut var = decode_var(words, &mut pc);
-                    let argc = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
-                    let mut target = f.cache.get();
-                    if let Var::SetCache(lhs, rhs) = var {
-                        let t = get_var(f, &lhs);
-                        f.cache.set(t);
-                        target = t;
-                        var = *rhs;
-                    }
-                    let mut r = Val::null();
-                    let mut dispatched = false;
-                    match var {
-                        Var::StaticProc(id) => {
-                            r = self.call(id as usize, argv.clone(), depth + 1, target)?;
-                            dispatched = true;
-                        }
-                        Var::DynamicProc(name_id) | Var::Field(name_id) => {
-                            let cname = self.strings.get(name_id as usize).cloned().unwrap_or_default();
-                            let class_path = if target.tag == 0x29 {
-                                let objs = f.objects.borrow();
-                                objs.get(target.data as usize)
-                                    .map(|o| self.class_paths.get(o.class_id as usize).cloned().unwrap_or_default())
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            let want = format!("{}/proc/{}", class_path, cname);
-                            let mut found = None;
-                            for (i, p) in self.proc_paths.iter().enumerate() {
-                                if *p == want {
-                                    found = Some(i);
-                                    break;
-                                }
-                            }
-                            if found.is_none() {
-                                for (i, p) in self.proc_paths.iter().enumerate() {
-                                    if p.ends_with(&format!("/proc/{}", cname)) {
-                                        found = Some(i);
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(i) = found {
-                                r = self.call(i, argv.clone(), depth + 1, target)?;
-                                dispatched = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if !dispatched {
-                        r = self.call(0, argv.clone(), depth + 1, target)?;
-                    }
-                    if self.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
-                        return Ok(Outcome::Yielded);
-                    }
-                    stack.push(r);
-                }
                 0x29 | 0x2a => {
                     let var = decode_var(words, &mut pc);
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
@@ -676,11 +611,6 @@ impl<'a> Vm<'a> {
                     let var = decode_var(words, &mut pc);
                     let v = get_var(f, &var);
                     stack.push(v);
-                }
-                0x34 => {
-                    let var = decode_var(words, &mut pc);
-                    let v = stack.pop().unwrap_or(Val::null());
-                    set_var(f, var, v);
                 }
                 0x34 | 0x35 => {
                     let var = decode_var(words, &mut pc);
@@ -892,43 +822,6 @@ impl<'a> Vm<'a> {
                     let out = String::from_utf8_lossy(&bytes[s0..e0]).into_owned();
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
-                }
-                0x72 | 0x73 => {
-                    let argc = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    let mut vals: Vec<String> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        let v = stack.pop().unwrap_or(Val::null());
-                        let mut t = self.string_of(v.data);
-                        if op == 0x72 {
-                            t = t.to_lowercase();
-                        }
-                        vals.push(t);
-                    }
-                    vals.reverse();
-                    let mut out = 0.0;
-                    if vals.len() >= 2 {
-                        let mut asc = true;
-                        let mut desc = true;
-                        for i in 0..vals.len() - 1 {
-                            match vals[i].cmp(&vals[i + 1]) {
-                                std::cmp::Ordering::Less => desc = false,
-                                std::cmp::Ordering::Greater => asc = false,
-                                std::cmp::Ordering::Equal => {
-                                    asc = false;
-                                    desc = false;
-                                }
-                            }
-                        }
-                        out = if asc {
-                            1.0
-                        } else if desc {
-                            -1.0
-                        } else {
-                            0.0
-                        };
-                    }
-                    stack.push(Val::num(out));
                 }
                 0x74 => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -1532,12 +1425,19 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(step_v));
                 }
                 0xfd => {
+                    let start_word = pc - 1;
                     let label = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let var = decode_var(words, &mut pc);
                     let n = stack.len();
                     if n < 2 {
-                        return Err(format!("ForRange stack underflow: stack={} pc={} proc={} now={}", n, pc, self.proc_paths.get(self.cur_proc.get()).cloned().unwrap_or_default(), self.now.get()));
+                        return Err(format!(
+                            "ForRange stack underflow: stack={} pc={} proc={} now={}",
+                            n,
+                            pc,
+                            self.proc_paths.get(self.cur_proc.get()).cloned().unwrap_or_default(),
+                            self.now.get()
+                        ));
                     }
                     let rem = stack[n - 1].as_f32();
                     let cur = stack[n - 2].as_f32();
@@ -1659,23 +1559,6 @@ impl<'a> Vm<'a> {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
                     stack.push(Val::num(-x));
                 }
-                0x3e | 0x3f | 0x40 | 0x41 | 0x42 | 0x6a => {
-                    let b = stack.pop().unwrap_or(Val::null());
-                    let a = stack.pop().unwrap_or(Val::null());
-                    if op == 0x3e {
-                        stack.push(self.dm_add(f, a, b));
-                    } else {
-                        let (x, y) = (a.as_f32(), b.as_f32());
-                        let r = match op {
-                            0x3f => x - y,
-                            0x40 => x * y,
-                            0x41 => x / y,
-                            0x42 => x % y,
-                            _ => x.powf(y),
-                        };
-                        stack.push(Val::num(r));
-                    }
-                }
                 0x43 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
                     stack.push(Val::num(x.round()));
@@ -1707,12 +1590,6 @@ impl<'a> Vm<'a> {
                         }
                     };
                     set_var(f, var, r);
-                }
-                0x66 | 0x67 => {
-                    let var = decode_var(words, &mut pc);
-                    let cur = get_var(f, &var).as_f32();
-                    let nv = if op == 0x66 { cur + 1.0 } else { cur - 1.0 };
-                    set_var(f, var, Val::num(nv));
                 }
                 0x22 => {
                     let n = stack.pop().unwrap_or(Val::null());
