@@ -415,7 +415,7 @@ impl<'a> Vm<'a> {
         if target.tag == 0x28 {
             let known = matches!(
                 cname,
-                "Join" | "Add" | "Remove" | "Find" | "Copy" | "Cut" | "Insert" | "Swap"
+                "Join" | "Add" | "Remove" | "Find" | "Copy" | "Cut" | "Insert" | "Swap" | "Splice"
             );
             if known {
                 return Some(self.list_method(cname, target.data, argv, f));
