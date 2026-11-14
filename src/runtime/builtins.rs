@@ -1,0 +1,512 @@
+//! Built-in procedures, lists, formatting, and JSON conversion.
+
+use super::state::*;
+
+impl<'a> Vm<'a> {
+    pub(crate) fn next_u64(&self) -> u64 {
+        let mut x = self.rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.set(x);
+        x
+    }
+
+    pub(crate) fn next_f64(&self) -> f64 {
+        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+
+    pub(crate) fn render_val(&self, v: &Val) -> String {
+        match v.tag {
+            0x00 => "null".to_string(),
+            0x2A => format_val(v, self.strings),
+            0x06 => self.string_of(v.data),
+            0x08 | 0x09 | 0x0A | 0x0B | 0x20 => self
+                .class_paths
+                .get(v.data as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("type{}", v.tag)),
+            _ => format_val(v, self.strings),
+        }
+    }
+
+    pub(crate) fn string_of(&self, id: u32) -> String {
+        if let Some(s) = self.strings.get(id as usize) {
+            return s.clone();
+        }
+        let base = self.strings.len() as u32;
+        if id >= base {
+            if let Some(s) = self.dyn_strings.borrow().get((id - base) as usize) {
+                return s.clone();
+            }
+        }
+        String::new()
+    }
+
+    pub(crate) fn alloc_string(&self, s: String) -> u32 {
+        let mut map = self.intern.borrow_mut();
+        if map.is_empty() {
+            for (i, t) in self.strings.iter().enumerate() {
+                map.entry(t.clone()).or_insert(i as u32);
+            }
+        }
+        if let Some(&id) = map.get(&s) {
+            return id;
+        }
+        let base = self.strings.len() as u32;
+        let mut d = self.dyn_strings.borrow_mut();
+        d.push(s.clone());
+        let id = base + (d.len() as u32 - 1);
+        drop(d);
+        map.insert(s, id);
+        id
+    }
+
+    pub(crate) fn resolve_path(&self, rel: &str) -> std::path::PathBuf {
+        let mut p = std::path::PathBuf::from(&self.base_dir);
+        for part in rel.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                p.pop();
+                continue;
+            }
+            p.push(part);
+        }
+        p
+    }
+
+    pub(crate) fn next_rand(&self) -> f32 {
+        let mut x = self.rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.set(x);
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    pub(crate) fn dm_add(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if a.tag == 0x28 {
+            let mut items = f
+                .dmlists
+                .borrow()
+                .get(a.data as usize)
+                .cloned()
+                .unwrap_or_default();
+            if b.tag == 0x28 {
+                let more = f
+                    .dmlists
+                    .borrow()
+                    .get(b.data as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                items.extend(more);
+            } else if b.tag != 0x00 {
+                items.push(b);
+            }
+            let id = f.push_list(items);
+            Val { tag: 0x28, data: id }
+        } else if a.tag == 0x06 || b.tag == 0x06 || a.tag == 0x00 || b.tag == 0x00 {
+            let sa = if a.tag == 0x06 {
+                self.string_of(a.data)
+            } else if a.tag == 0x00 {
+                String::new()
+            } else {
+                self.render_val(&a)
+            };
+            let sb = if b.tag == 0x06 {
+                self.string_of(b.data)
+            } else if b.tag == 0x00 {
+                String::new()
+            } else {
+                self.render_val(&b)
+            };
+            let id = self.alloc_string(format!("{sa}{sb}"));
+            Val { tag: 0x06, data: id }
+        } else {
+            Val::num(a.as_f32() + b.as_f32())
+        }
+    }
+
+    pub(crate) fn builtin_call(
+        &self,
+        cname: &str,
+        target: Val,
+        argv: &[Val],
+        f: &Frame,
+    ) -> Option<Result<Val, String>> {
+        if cname == "length" || cname == "file" || cname == "file2text"
+            || cname == "fexists" || cname == "text2file" || cname == "text2path"
+        {
+            let a0 = argv.first().copied().unwrap_or(Val::null());
+            match cname {
+                "text2path" => {
+                    let raw = self.string_of(a0.data);
+                    let full = if raw.starts_with('/') {
+                        raw.clone()
+                    } else {
+                        format!("/{raw}")
+                    };
+                    let mut out = Val::null();
+                    for (i, cp) in self.class_paths.iter().enumerate() {
+                        if *cp == full {
+                            let tag = if cp.starts_with("/mob") {
+                                0x08
+                            } else if cp.starts_with("/obj") {
+                                0x09
+                            } else if cp.starts_with("/turf") {
+                                0x0A
+                            } else if cp.starts_with("/area") {
+                                0x0B
+                            } else {
+                                0x20
+                            };
+                            out = Val { tag, data: i as u32 };
+                            break;
+                        }
+                    }
+                    if out.tag == 0x00 {
+                        if let Some(i) = self.proc_index.get(&full) {
+                            out = Val { tag: 0x26, data: *i as u32 };
+                        }
+                    }
+                    return Some(Ok(out));
+                }
+                "length" => {
+                    let n = if a0.tag == 0x28 {
+                        f.dmlists
+                            .borrow()
+                            .get(a0.data as usize)
+                            .map(|l| l.len())
+                            .unwrap_or(0)
+                    } else if a0.tag == 0x06 {
+                        self.string_of(a0.data).len()
+                    } else {
+                        0
+                    };
+                    return Some(Ok(Val::num(n as f32)));
+                }
+                "file" => {
+                    let p = self.resolve_path(&self.string_of(a0.data));
+                    let s = p.to_string_lossy().into_owned();
+                    let id = self.alloc_string(s);
+                    return Some(Ok(Val { tag: 0x27, data: id }));
+                }
+                "fexists" => {
+                    let p = self.resolve_path(&self.string_of(a0.data));
+                    return Some(Ok(Val::num(if p.exists() { 1.0 } else { 0.0 })));
+                }
+                "file2text" => {
+                    let p = self.resolve_path(&self.string_of(a0.data));
+                    let bytes = match std::fs::read(&p) {
+                        Ok(b) => b,
+                        Err(_) => return Some(Ok(Val::null())),
+                    };
+                    let mut s = String::from_utf8_lossy(&bytes).into_owned();
+                    if s.contains('\r') {
+                        s = s.replace("\r\n", "\n").replace('\r', "\n");
+                    }
+                    let id = self.alloc_string(s);
+                    return Some(Ok(Val { tag: 0x06, data: id }));
+                }
+                "text2file" => {
+                    let text = argv
+                        .first()
+                        .map(|v| self.string_of(v.data))
+                        .unwrap_or_default();
+                    let fp = self.resolve_path(
+                        &argv
+                            .get(1)
+                            .map(|v| self.string_of(v.data))
+                            .unwrap_or_default(),
+                    );
+                    if let Some(parent) = fp.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let ok = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&fp)
+                        .and_then(|mut fh| std::io::Write::write_all(&mut fh, text.as_bytes()))
+                        .is_ok();
+                    return Some(Ok(Val::num(if ok { 1.0 } else { 0.0 })));
+                }
+                _ => {}
+            }
+        }
+        if cname == "ispath" || cname == "islist" || cname == "istype" || cname == "isnum"
+            || cname == "istext" || cname == "isfile" || cname == "ismob" || cname == "isobj"
+            || cname == "isturf" || cname == "isarea" || cname == "isdatum"
+        {
+            let v = argv.first().copied().unwrap_or(Val::null());
+            let type_tags = [0x20u8, 0x08, 0x09, 0x0A, 0x0B];
+            let truth = match cname {
+                "ispath" => type_tags.contains(&v.tag) || (v.tag == 0x00 && false),
+                "islist" => v.tag == 0x28,
+                "isnum" => v.tag == 0x2A,
+                "istext" => v.tag == 0x06,
+                "isfile" => v.tag == 0x27,
+                "ismob" => v.tag == 0x08,
+                "isobj" => v.tag == 0x09,
+                "isturf" => v.tag == 0x0A,
+                "isarea" => v.tag == 0x0B,
+                "isdatum" => v.tag == 0x20,
+                _ => {
+                    // istype(value, type)
+                    let ty = argv.get(1).copied().unwrap_or(Val::null());
+                    let mut ok = false;
+                    if type_tags.contains(&ty.tag) || ty.tag == 0x29 {
+                        let target = ty.data as usize;
+                        let subj = if v.tag == 0x29 {
+                            f.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize)
+                        } else if type_tags.contains(&v.tag) {
+                            Some(v.data as usize)
+                        } else {
+                            None
+                        };
+                        if let Some(mut ci) = subj {
+                            for _ in 0..64 {
+                                if ci == target {
+                                    ok = true;
+                                    break;
+                                }
+                                let p = *self.class_parents.get(ci).unwrap_or(&0xFFFF);
+                                if p == 0xFFFF || p as usize >= self.class_paths.len() {
+                                    break;
+                                }
+                                ci = p as usize;
+                            }
+                        }
+                    } else {
+                        ok = v.tag != 0x00;
+                    }
+                    ok
+                }
+            };
+            return Some(Ok(Val::num(if truth { 1.0 } else { 0.0 })));
+        }
+        if cname == "type2top" || cname == "type2top_quiet" {
+            if let Some(a) = argv.first() {
+                let mut out = Val::null();
+                if let Some(p) = self.class_paths.get(a.data as usize) {
+                    let seg = p.rsplit('/').next().unwrap_or("").to_string();
+                    let id = self.alloc_string(seg);
+                    out = Val { tag: 0x06, data: id };
+                }
+                return Some(Ok(out));
+            }
+            return Some(Ok(Val::null()));
+        }
+        if target.tag == 0x28 {
+            let known = matches!(
+                cname,
+                "Join" | "Add" | "Remove" | "Find" | "Copy" | "Cut" | "Insert" | "Swap"
+            );
+            if known {
+                return Some(self.list_method(cname, target.data, argv, f));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
+        let items = f
+            .dmlists
+            .borrow()
+            .get(id as usize)
+            .cloned()
+            .unwrap_or_default();
+        match name {
+            "Join" => {
+                let sep = argv.first().copied().unwrap_or(Val::null());
+                let sp = self.string_of(sep.data);
+                let parts: Vec<String> = items
+                    .iter()
+                    .map(|v| {
+                        if v.tag == 0x06 {
+                            self.string_of(v.data)
+                        } else {
+                            self.render_val(v)
+                        }
+                    })
+                    .collect();
+                let sid = self.alloc_string(parts.join(&sp));
+                Ok(Val { tag: 0x06, data: sid })
+            }
+            "Add" => {
+                if let Some(v) = argv.first() {
+                    f.dmlists.borrow_mut()[id as usize].push(*v);
+                }
+                Ok(Val::null())
+            }
+            "Remove" => {
+                if let Some(v) = argv.first() {
+                    f.dmlists.borrow_mut()[id as usize].retain(|x| !val_eq(x, v));
+                    let mut a = f.assoc.borrow_mut();
+                    if let Some(m) = a.get_mut(id as usize) {
+                        m.retain(|(k, val)| {
+                            !val_eq(val, v) && !val_eq(&Val { tag: k.0, data: k.1 }, v)
+                        });
+                    }
+                }
+                Ok(Val::null())
+            }
+            "Find" => {
+                let mut out = Val::num(0.0);
+                if let Some(v) = argv.first() {
+                    if let Some(pos) = items.iter().position(|x| val_eq(x, v)) {
+                        out = Val::num((pos + 1) as f32);
+                    }
+                }
+                Ok(out)
+            }
+            "Copy" => {
+                let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
+                let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
+                let len = items.len();
+                let s0 = if start < 1.0 {
+                    0
+                } else {
+                    (start as usize - 1).min(len)
+                };
+                let e0 = if end <= 0.0 {
+                    len
+                } else {
+                    ((end as usize).saturating_sub(1)).min(len)
+                }
+                .max(s0);
+                let sub: Vec<Val> = items[s0..e0].to_vec();
+                let nid = f.push_list(sub);
+                Ok(Val { tag: 0x28, data: nid })
+            }
+            "Cut" => {
+                let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
+                let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
+                let len = items.len();
+                let s0 = if start < 1.0 {
+                    0
+                } else {
+                    (start as usize - 1).min(len)
+                };
+                let e0 = if end <= 0.0 {
+                    len
+                } else {
+                    ((end as usize).saturating_sub(1)).min(len)
+                }
+                .max(s0);
+                let mut ls = f.dmlists.borrow_mut();
+                ls[id as usize].drain(s0..e0);
+                Ok(Val::null())
+            }
+            "Insert" => {
+                let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
+                if let Some(v) = argv.get(1) {
+                    let mut ls = f.dmlists.borrow_mut();
+                    let list = &mut ls[id as usize];
+                    let n = if idx < 1.0 {
+                        0
+                    } else {
+                        (idx as usize - 1).min(list.len())
+                    };
+                    list.insert(n, *v);
+                }
+                Ok(Val::null())
+            }
+            "Swap" => {
+                let a = argv.first().map(|v| v.as_f32()).unwrap_or(0.0) as usize;
+                let b = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0) as usize;
+                let mut ls = f.dmlists.borrow_mut();
+                let list = &mut ls[id as usize];
+                if a >= 1 && b >= 1 && a <= list.len() && b <= list.len() {
+                    list.swap(a - 1, b - 1);
+                }
+                Ok(Val::null())
+            }
+            _ => Ok(Val::null()),
+        }
+    }
+
+    pub(crate) fn json_encode_val(&self, f: &Frame, v: &Val) -> String {
+        match v.tag {
+            0x00 => "null".to_string(),
+            0x2A => {
+                let x = v.as_f32();
+                if x.is_nan() {
+                    "null".to_string()
+                } else if x.fract() == 0.0 && x.abs() < 1e15 {
+                    format!("{}", x as i64)
+                } else {
+                    format!("{}", x)
+                }
+            }
+            0x06 => serde_json::to_string(&self.string_of(v.data)).unwrap_or_else(|_| "null".into()),
+            0x28 => {
+                let assoc = f
+                    .assoc
+                    .borrow()
+                    .get(v.data as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                if !assoc.is_empty() {
+                    let mut map = serde_json::Map::new();
+                    for ((tag, data), val) in assoc.iter() {
+                        let key = if *tag == 0x06 {
+                            self.string_of(*data)
+                        } else {
+                            format!("{}", Val { tag: *tag, data: *data }.as_f32())
+                        };
+                        let jv = serde_json::from_str(&self.json_encode_val(f, val))
+                            .unwrap_or(serde_json::Value::Null);
+                        map.insert(key, jv);
+                    }
+                    serde_json::Value::Object(map).to_string()
+                } else {
+                    let items = f
+                        .dmlists
+                        .borrow()
+                        .get(v.data as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    let arr: Vec<serde_json::Value> = items
+                        .iter()
+                        .map(|x| {
+                            serde_json::from_str(&self.json_encode_val(f, x))
+                                .unwrap_or(serde_json::Value::Null)
+                        })
+                        .collect();
+                    serde_json::Value::Array(arr).to_string()
+                }
+            }
+            _ => "null".to_string(),
+        }
+    }
+
+    pub(crate) fn json_to_val(&self, f: &Frame, j: &serde_json::Value) -> Val {
+        match j {
+            serde_json::Value::Null => Val::null(),
+            serde_json::Value::Bool(b) => Val::num(if *b { 1.0 } else { 0.0 }),
+            serde_json::Value::Number(n) => Val::num(n.as_f64().unwrap_or(0.0) as f32),
+            serde_json::Value::String(t) => {
+                let id = self.alloc_string(t.clone());
+                Val { tag: 0x06, data: id }
+            }
+            serde_json::Value::Array(a) => {
+                let items: Vec<Val> = a.iter().map(|x| self.json_to_val(f, x)).collect();
+                let id = f.push_list(items);
+                Val { tag: 0x28, data: id }
+            }
+            serde_json::Value::Object(o) => {
+                let id = f.push_list(Vec::new());
+                for (k, v) in o.iter() {
+                    let kid = self.alloc_string(k.clone());
+                    let val = self.json_to_val(f, v);
+                    assoc_setv(&mut f.assoc.borrow_mut()[id as usize], (0x06, kid), val);
+                }
+                Val { tag: 0x28, data: id }
+            }
+        }
+    }
+
+
+}

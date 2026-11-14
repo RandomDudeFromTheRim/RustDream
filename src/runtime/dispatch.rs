@@ -1,0 +1,363 @@
+//! Procedure invocation and call dispatch.
+
+use super::state::*;
+use std::cell::Cell;
+
+impl<'a> Vm<'a> {
+    pub(crate) fn call_new(&self, obj: Val, argv: Vec<Val>, depth: usize) -> Result<Val, String> {
+        if depth > 200 {
+            return Err("new depth exceeded".into());
+        }
+        if obj.tag != 0x29 {
+            return Ok(Val::null());
+        }
+        let class_id = {
+            let objs = self.objects.borrow();
+            match objs.get(obj.data as usize) {
+                Some(o) => o.class_id as usize,
+                None => return Ok(Val::null()),
+            }
+        };
+        let mut ci = class_id;
+        for _ in 0..64 {
+            let cp = match self.class_paths.get(ci) {
+                Some(p) => p.clone(),
+                None => break,
+            };
+            if !cp.is_empty() {
+                let want = format!("{}/New", cp);
+                let want2 = format!("{}/proc/New", cp);
+                for (i, p) in self.proc_paths.iter().enumerate() {
+                    if *p == want || *p == want2 {
+                        let _ = self.call(i, argv.clone(), depth + 1, obj)?;
+                        return Ok(obj);
+                    }
+                }
+            }
+            let parent = *self.class_parents.get(ci).unwrap_or(&0xFFFF);
+            if parent == 0xFFFF || parent as usize >= self.class_paths.len() {
+                break;
+            }
+            ci = parent as usize;
+        }
+        Ok(obj)
+    }
+
+    pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize) -> Result<Val, String> {
+        if let Var::DynamicProc(nid) | Var::Field(nid) = &var {
+            let nm = self.string_of(*nid);
+            if nm == "GetConfig" && argv.len() >= 2 {
+                let section = self.string_of(argv[0].data);
+                let key = self.string_of(argv[1].data);
+                let val = if section == "env" {
+                    std::env::var(&key).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if val.is_empty() {
+                    return Ok(Val::null());
+                }
+                let id = self.alloc_string(val);
+                return Ok(Val { tag: 0x06, data: id });
+            }
+        }
+        // Implicit proc calls use the frame src; receiver calls that were not wrapped
+        // in an explicit set_cache use whatever receiver the cache holds.
+        let mut target = if matches!(var, Var::StaticProc(_)) {
+            f.src
+        } else {
+            f.cache.get()
+        };
+        if let Var::SetCache(lhs, rhs) = var {
+            let t = get_var(f, &lhs);
+            f.cache.set(t);
+            target = t;
+            var = *rhs;
+        }
+        let mut r = Val::null();
+        let mut dispatched = false;
+        let mut dyn_name: Option<String> = None;
+        match var {
+            Var::StaticProc(id) => {
+                r = self.call(id as usize, argv.clone(), depth + 1, target)?;
+                if self.suspended.get() {
+                    return Ok(Val::null());
+                }
+                dispatched = true;
+            }
+            Var::DynamicProc(name_id) | Var::Field(name_id) => {
+                let cname = self.string_of(name_id);
+                dyn_name = Some(cname.clone());
+                let class_path = if target.tag == 0x29 {
+                    let objs = f.objects.borrow();
+                    objs.get(target.data as usize)
+                        .map(|o| self.class_paths.get(o.class_id as usize).cloned().unwrap_or_default())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if cname.starts_with('/') {
+                    if let Some(i) = self.proc_index.get(&cname) {
+                        r = self.call(*i, argv.clone(), depth + 1, target)?;
+                        if self.suspended.get() {
+                            return Ok(Val::null());
+                        }
+                        dispatched = true;
+                    }
+                }
+                let mut found: Option<usize> = None;
+                // walk the class chain: <class>/proc/<name> or <class>/<name>
+                let mut ci: Option<usize> = None;
+                if target.tag == 0x29 {
+                    let objs = f.objects.borrow();
+                    ci = objs.get(target.data as usize).map(|o| o.class_id as usize);
+                }
+                let mut guard = 0;
+                while let Some(c) = ci {
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                    if let Some(cp) = self.class_paths.get(c) {
+                        let a = format!("{cp}/proc/{cname}");
+                        let b = format!("{cp}/{cname}");
+                        if let Some(i) = self.proc_index.get(&a).or_else(|| self.proc_index.get(&b)) {
+                            found = Some(*i);
+                            break;
+                        }
+                    }
+                    let p = *self.class_parents.get(c).unwrap_or(&0xFFFF);
+                    ci = if p == 0xFFFF || p as usize >= self.class_paths.len() {
+                        None
+                    } else {
+                        Some(p as usize)
+                    };
+                }
+                if found.is_none() {
+                    // native/builtin methods (list.Join, list.Copy, ...) take priority
+                    if let Some(res) = self.builtin_call(&cname, target, &argv, f) {
+                        return res;
+                    }
+                    // global proc referenced by bare name
+                    let global = format!("/proc/{cname}");
+                    if let Some(i) = self.proc_index.get(&global) {
+                        found = Some(*i);
+                    }
+                }
+                if let Some(i) = found {
+                    if let Some(nm) = &dyn_name {
+                        if nm == "Copy" && self.copy_seen.get() < 25 {
+                            self.copy_seen.set(self.copy_seen.get() + 1);
+                            let tclass = if target.tag == 0x29 {
+                                let objs = f.objects.borrow();
+                                objs.get(target.data as usize)
+                                    .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
+                                    .unwrap_or_default()
+                            } else {
+                                format!("tag0x{:x}", target.tag)
+                            };
+                            eprintln!(
+                                "[copyd] target={} -> {}",
+                                tclass,
+                                self.proc_paths.get(i).cloned().unwrap_or_default()
+                            );
+                        }
+                    }
+                    if let Some(p) = self.proc_paths.get(i) {
+                        if p.ends_with("/proc/Log") && p.contains("log_holder") {
+                            let nullmsg = argv.get(1).map(|v| v.tag == 0x00).unwrap_or(true);
+                            if nullmsg {
+                                eprintln!("[diag] Log with NULL message, stack:");
+                                let cs = self.call_stack.borrow();
+                                for (n, pidx) in cs.iter().rev().take(6).enumerate() {
+                                    let pp = self.proc_paths.get(*pidx).cloned().unwrap_or_default();
+                                    eprintln!("  > #{} {}", n, pp);
+                                }
+                            }
+                        }
+                    }
+                    r = self.call(i, argv.clone(), depth + 1, target)?;
+                    if self.suspended.get() {
+                        return Ok(Val::null());
+                    }
+                    dispatched = true;
+                }
+            }
+            _ => {}
+        }
+        if !dispatched {
+            if let Some(n) = &dyn_name {
+                if let Some(res) = self.builtin_call(n, target, &argv, f) {
+                    return res;
+                }
+            }
+            r = self.call(0, argv.clone(), depth + 1, target)?;
+        }
+        Ok(r)
+    }
+
+    pub(crate) fn call(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val) -> Result<Val, String> {
+        let args_dbg = args.first().copied();
+        if depth > 64 {
+            return Err("call depth exceeded".into());
+        }
+        if self.resume_slot.get() {
+            self.resume_slot.set(false);
+        } else if let Some(p) = self.procs.get(idx) {
+            if !p.waitfor {
+                self.pending.borrow_mut().push(TaskState {
+                    frames: Vec::new(),
+                    wake: self.now.get(),
+                    call: Some((idx, args.clone(), src)),
+                });
+                return Ok(Val::null());
+            }
+        }
+        self.suspended.set(false);
+        self.proc_calls.set(self.proc_calls.get() + 1);
+        if let Some(pp0) = self.proc_paths.get(idx) {
+            if pp0.ends_with("/datum/controller/master/New") {
+                self.master_new_seen.set(self.master_new_seen.get() + 1);
+                let parent = self
+                    .call_stack
+                    .borrow()
+                    .last()
+                    .and_then(|i| self.proc_paths.get(*i))
+                    .cloned()
+                    .unwrap_or_default();
+                eprintln!(
+                    "[mnew] #{} parent={} depth={}",
+                    self.master_new_seen.get(),
+                    parent,
+                    self.call_stack.borrow().len()
+                );
+            }
+            if pp0.ends_with("/datum/controller/global_vars/New") {
+                self.gv_new_seen.set(self.gv_new_seen.get() + 1);
+                let parent = self
+                    .call_stack
+                    .borrow()
+                    .last()
+                    .and_then(|i| self.proc_paths.get(*i))
+                    .cloned()
+                    .unwrap_or_default();
+                eprintln!(
+                    "[gvnew] #{ } parent={} stack_depth={}",
+                    self.gv_new_seen.get(),
+                    parent,
+                    self.call_stack.borrow().len()
+                );
+            }
+        }
+        if let Some(pp) = self.proc_paths.get(idx) {
+            if pp.ends_with("/datum/controller/master/Initialize") {
+                self.master_init.set(self.master_init.get() + 1);
+                eprintln!("[act] Master.Initialize called");
+            }
+            if pp.contains("/subsystem/") {
+                self.sub_any.set(self.sub_any.get() + 1);
+                if pp.ends_with("/Initialize") || pp.ends_with("/proc/Initialize") {
+                    self.sub_init.set(self.sub_init.get() + 1);
+                } else if pp.ends_with("/fire") || pp.ends_with("/proc/fire") {
+                    self.sub_fire.set(self.sub_fire.get() + 1);
+                }
+            }
+        }
+        if let Some(pp) = self.proc_paths.get(idx) {
+            if pp.ends_with("/proc/typecacheof") {
+                if let Some(a0) = args.first() {
+                    eprintln!(
+                        "[tc] arg tag=0x{:x} data={} render={:?}",
+                        a0.tag,
+                        a0.data,
+                        self.render_val(a0)
+                    );
+                    if !matches!(a0.tag, 0x00 | 0x2A | 0x06 | 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x28 | 0x29) {
+                        let cs = self.call_stack.borrow();
+                        let tail: Vec<String> = cs
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .map(|i| {
+                                self.proc_paths
+                                    .get(*i)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("proc[{i}]"))
+                            })
+                            .collect();
+                        eprintln!("[tc] BAD tag={:#x} caller chain: {}", a0.tag, tail.join(" <- "));
+                    }
+                }
+            }
+        }
+        let prev_proc = self.cur_proc.get();
+        self.cur_proc.set(idx);
+        let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
+        let code = self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?;
+        let nlocals = self.lists.get(p.locals).map(|v| v.len()).unwrap_or(0);
+        let nargs = self.lists.get(p.args).map(|v| v.len()).unwrap_or(args.len());
+        let mut argv = args;
+        argv.resize(nargs, Val::null());
+        let mut f = Frame {
+            args: argv,
+            locals: vec![Val::null(); nlocals],
+            src,
+            usr: Val::null(),
+            dot: Val::null(),
+            cache: Cell::new(Val::null()),
+            cache_key: Cell::new(Val::null()),
+            flag: false,
+            globals: self.globals.clone(),
+            objects: self.objects.clone(),
+            dmlists: self.dmlists.clone(),
+            assoc: self.assoc.clone(),
+            class_defaults: self.class_defaults.clone(),
+            iters: Vec::new(),
+            saved_iters: Vec::new(),
+            len_id: self.len_id,
+        };
+        if let Some(pp) = self.proc_paths.get(idx) {
+            if pp.contains("/datum/controller/global_vars/") {
+                eprintln!("[diag] call {pp}");
+            }
+        }
+        self.call_stack.borrow_mut().push(idx);
+        let mut stack: Vec<Val> = Vec::new();
+        let out = self.exec(code, &mut f, depth, &mut stack, 0);
+        self.call_stack.borrow_mut().pop();
+        self.cur_proc.set(prev_proc);
+        let result = match out {
+            Ok(Outcome::Done(v)) => Ok(v),
+            Ok(Outcome::Yielded) => {
+                // The callee chain suspended (sleep). The enclosing exec frame stores its
+                // own continuation when it sees `suspended`; nothing resumes here.
+                self.suspended.set(true);
+                Ok(Val::null())
+            }
+            Err(e) => {
+                if self.serve {
+                    let mut log = self.err_log.borrow_mut();
+                    if log.len() < 5000 {
+                        log.push(e);
+                    }
+                    Ok(Val::null())
+                } else {
+                    Err(e)
+                }
+            }
+        };
+        if std::env::var("DM_DEBUG_MI").is_ok() {
+            if let Some(pp) = self.proc_paths.get(idx) {
+                if pp.ends_with("/proc/type2top") && self.t2t_seen.get() < 12 {
+                    self.t2t_seen.set(self.t2t_seen.get() + 1);
+                    let a0 = args_dbg.unwrap_or(Val::null());
+                    let ap = self.class_paths.get(a0.data as usize).cloned().unwrap_or_default();
+                    let r = match &result { Ok(v) => *v, Err(_) => Val::null() };
+                    eprintln!("[t2t] arg=0x{:x}/{} -> {:?} tag=0x{:x}", a0.data, ap, self.render_val(&r), r.tag);
+                }
+            }
+        }
+        result
+    }
+
+}
