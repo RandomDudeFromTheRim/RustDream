@@ -61,6 +61,7 @@ pub(crate) enum Var {
     Dot,
     Cache,
     CacheKey,
+    CacheIndex,
     World,
     Null,
     Field(u32),
@@ -98,6 +99,9 @@ pub(crate) struct Frame {
     pub(crate) saved_iters: Vec<IterState>,
     /// Interned string id of `len`, the only built-in var a list carries.
     pub(crate) len_id: u32,
+    pub(crate) parents: Rc<Vec<u32>>,
+    pub(crate) class_tags: Rc<Vec<u8>>,
+    pub(crate) parent_type_id: u32,
 }
 
 pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
@@ -128,6 +132,7 @@ pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
         AM_DOT => Var::Dot,
         AM_CACHE => Var::Cache,
         AM_CACHE_KEY => Var::CacheKey,
+        AM_CACHE_INDEX => Var::CacheIndex,
         AM_WORLD => Var::World,
         AM_NULL => Var::Null,
         AM_SET_CACHE => {
@@ -176,6 +181,32 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
         Var::Dot => f.dot,
         Var::Cache => f.cache.get(),
         Var::CacheKey => f.cache_key.get(),
+        Var::CacheIndex => {
+            let lst = f.cache.get();
+            let key = f.cache_key.get();
+            if lst.tag == 0x28 {
+                if key.tag == 0x2a {
+                    let idx = key.as_f32() as i64;
+                    if idx >= 1 {
+                        return f
+                            .dmlists
+                            .borrow()
+                            .get(lst.data as usize)
+                            .and_then(|l| l.get((idx - 1) as usize))
+                            .copied()
+                            .unwrap_or(Val::null());
+                    }
+                }
+                if let Some(a) = f.assoc.borrow().get(lst.data as usize) {
+                    for (k, val) in a {
+                        if k.0 == key.tag && k.1 == key.data {
+                            return *val;
+                        }
+                    }
+                }
+            }
+            Val::null()
+        }
         Var::StaticProc(_) | Var::DynamicProc(_) => Val::null(),
         Var::Initial(inner) => {
             if let Var::Field(id) = &**inner {
@@ -205,6 +236,30 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
         Var::Field(id) => {
             // `.len` is the built-in length var of a list (real BYOND: 516 accepts
             // `L.len` reads and `L.len = n` resizes the list).
+            if *id == f.parent_type_id {
+                let cache = f.cache.get();
+                let cid = if cache.tag == 0x29 {
+                    f.objects
+                        .borrow()
+                        .get(cache.data as usize)
+                        .map(|o| o.class_id as usize)
+                } else if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+                    Some(cache.data as usize)
+                } else {
+                    None
+                };
+                if let Some(cid) = cid {
+                    let par = *f.parents.get(cid).unwrap_or(&0xFFFF);
+                    if par != 0xFFFF && par != 0 {
+                        let tag = *f.class_tags.get(par as usize).unwrap_or(&0x20);
+                        return Val {
+                            tag,
+                            data: par,
+                        };
+                    }
+                }
+                return Val::null();
+            }
             if *id == f.len_id {
                 let subject = if f.cache.get().tag == 0x28 {
                     Some(f.cache.get())
@@ -265,6 +320,37 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         Var::Usr => f.usr = val,
         Var::Cache => f.cache.set(val),
         Var::CacheKey => f.cache_key.set(val),
+        Var::CacheIndex => {
+            let lst = f.cache.get();
+            let key = f.cache_key.get();
+            if lst.tag != 0x28 {
+                return;
+            }
+            if key.tag == 0x2a {
+                let idx = key.as_f32() as i64;
+                if idx >= 1 {
+                    let mut ls = f.dmlists.borrow_mut();
+                    if let Some(l) = ls.get_mut(lst.data as usize) {
+                        let i = (idx - 1) as usize;
+                        if i >= l.len() {
+                            l.resize(i + 1, Val::null());
+                        }
+                        l[i] = val;
+                    }
+                    return;
+                }
+            }
+            let mut as_ = f.assoc.borrow_mut();
+            while as_.len() <= lst.data as usize {
+                as_.push(Vec::new());
+            }
+            let entry = &mut as_[lst.data as usize];
+            if let Some(slot) = entry.iter_mut().find(|(k, _)| k.0 == key.tag && k.1 == key.data) {
+                slot.1 = val;
+            } else {
+                entry.push(((key.tag, key.data), val));
+            }
+        }
         Var::Field(id) => {
             if id == f.len_id && f.cache.get().tag == 0x28 {
                 let lid = f.cache.get().data as usize;
@@ -407,6 +493,10 @@ pub(crate) struct Vm<'a> {
     pub(crate) sub_fire: Cell<u32>,
     pub(crate) proc_calls: Cell<u32>,
     pub(crate) type_field: u32,
+    pub(crate) class_inits: Vec<u32>,
+    pub(crate) parents_rc: Rc<Vec<u32>>,
+    pub(crate) class_tags_rc: Rc<Vec<u8>>,
+    pub(crate) parent_type_id: u32,
     pub(crate) created_cfg: Cell<u32>,
     pub(crate) typekey_sets: Cell<u32>,
     pub(crate) err_log: RefCell<Vec<String>>,
@@ -509,7 +599,7 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[String]) -> String {
 
 pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
     match v.tag {
-        0x00 => "null".to_string(),
+        0x00 => String::new(),
         0x2A => {
             let f = v.as_f32();
             if f.fract() == 0.0 && f.abs() < 1e15 {

@@ -14,6 +14,11 @@ impl<'a> Vm<'a> {
             }
             let here = pc;
             let op = words[pc];
+            if std::env::var("DM_DEBUG_MI").is_ok()
+                && self.proc_paths.get(self.cur_proc.get()).map(|p| p.ends_with("/datum/controller/master/Initialize")).unwrap_or(false)
+            {
+                self.typekey_sets.set(pc as u32);
+            }
             pc += 1;
             match op {
                 0x00 => return Ok(Outcome::Done(f.dot)),
@@ -117,6 +122,118 @@ impl<'a> Vm<'a> {
                         (objs.len() - 1) as u32
                     };
                     let obj = Val { tag: 0x29, data: id };
+                    self.run_initializers(class_id, obj, depth)?;
+                    self.call_new(obj, nargs, depth)?;
+                    if self.suspended.get() {
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
+                        return Ok(Outcome::Yielded);
+                    }
+                    stack.push(obj);
+                }
+                0xcf => {
+                    let lst = stack.pop().unwrap_or(Val::null());
+                    let mut nargs: Vec<Val> = Vec::new();
+                    if lst.tag == 0x28 {
+                        nargs = f
+                            .dmlists
+                            .borrow()
+                            .get(lst.data as usize)
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    let tp = stack.pop().unwrap_or(Val::null());
+                    if tp.tag == 0x28 {
+                        let n = nargs
+                            .first()
+                            .map(|v| v.as_f32().max(0.0) as usize)
+                            .unwrap_or(0)
+                            .min(1_000_000);
+                        let id = f.push_list(vec![Val::null(); n]);
+                        stack.push(Val { tag: 0x28, data: id });
+                        continue;
+                    }
+                    if tp.tag == 0x27 {
+                        let path_id = nargs
+                            .first()
+                            .map(|v| {
+                                if v.tag == 0x06 {
+                                    v.data
+                                } else {
+                                    let t = self.render_val(v);
+                                    self.alloc_string(t)
+                                }
+                            })
+                            .unwrap_or(0);
+                        stack.push(Val { tag: 0x27, data: path_id });
+                        continue;
+                    }
+                    let class_id = if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
+                        && (tp.data as usize) < self.class_paths.len()
+                    {
+                        tp.data
+                    } else {
+                        // new null()/non-typepath is a runtime error in BYOND; result is null.
+                        // Never silently instantiate class id 0.
+                        stack.push(Val::null());
+                        continue;
+                    };
+                    if self
+                        .class_paths
+                        .get(class_id as usize)
+                        .map(|p| p.contains("config_entry"))
+                        .unwrap_or(false)
+                    {
+                        self.created_cfg.set(self.created_cfg.get() + 1);
+                    }
+                    if self
+                        .class_paths
+                        .get(class_id as usize)
+                        .map(|p| p == "/datum/controller/global_vars")
+                        .unwrap_or(false)
+                        && self.gv_newop_seen.get() < 4
+                    {
+                        self.gv_newop_seen.set(self.gv_newop_seen.get() + 1);
+                        let cs = self.call_stack.borrow();
+                        let chain: Vec<String> = cs
+                            .iter()
+                            .rev()
+                            .take(7)
+                            .map(|i| {
+                                self.proc_paths
+                                    .get(*i)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("proc[{i}]"))
+                            })
+                            .collect();
+                        eprintln!(
+                            "[gvnewop] #{} now={} depth={} chain={:?}",
+                            self.gv_newop_seen.get(),
+                            self.now.get(),
+                            cs.len(),
+                            chain
+                        );
+                    }
+                    let mut fields: HashMap<u32, Val> = HashMap::new();
+                    if let Some(d) = self.class_defaults.get(class_id as usize) {
+                        for (k, v) in d {
+                            fields.insert(*k, *v);
+                        }
+                    }
+                    {
+                        let tag = self
+                            .class_paths
+                            .get(class_id as usize)
+                            .map(|p| class_type_tag(p))
+                            .unwrap_or(0x20);
+                        fields.insert(self.type_field, Val { tag, data: class_id });
+                    }
+                    let id = {
+                        let mut objs = f.objects.borrow_mut();
+                        objs.push(ObjSlot { class_id, fields });
+                        (objs.len() - 1) as u32
+                    };
+                    let obj = Val { tag: 0x29, data: id };
+                    self.run_initializers(class_id, obj, depth)?;
                     self.call_new(obj, nargs, depth)?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
@@ -267,19 +384,17 @@ impl<'a> Vm<'a> {
                 0x12c | 0x12e => {
                     pc += 1;
                 }
-                0x130 => {
-                    let _end = stack.pop();
-                    let _start = stack.pop();
-                    let repl = stack.pop().unwrap_or(Val::null());
-                    let needle = stack.pop().unwrap_or(Val::null());
-                    let hay = stack.pop().unwrap_or(Val::null());
-                    let h = self.string_of(hay.data);
-                    let n = self.string_of(needle.data);
-                    let r = self.string_of(repl.data);
-                    let out = if n.is_empty() { h } else { h.replace(&n, &r) };
+                0x130 | 0x131 => {
+                    let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
+                    let start = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
+                    let repl = self.render_val(&stack.pop().unwrap_or(Val::null()));
+                    let needle = self.render_val(&stack.pop().unwrap_or(Val::null()));
+                    let hay = self.render_val(&stack.pop().unwrap_or(Val::null()));
+                    let out = self.replace_text_impl(&hay, &needle, &repl, start, end, op == 0x130);
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
+
                 0x131 => {
                     let _end = stack.pop();
                     let _start = stack.pop();
@@ -347,10 +462,12 @@ impl<'a> Vm<'a> {
                     f.flag = t;
                     stack.push(Val::num(if t { 1.0 } else { 0.0 }));
                 }
-                0x142 => stack.push(f.cache.get()),
+                0x142 => stack.insert(0, f.cache.get()),
                 0x143 => {
-                    let v = stack.pop().unwrap_or(Val::null());
-                    f.cache.set(v);
+                    if !stack.is_empty() {
+                        let v = stack.remove(0);
+                        f.cache.set(v);
+                    }
                 }
                 0x144 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -437,7 +554,9 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x19 => {
-                    let id = f.push_list(Vec::new());
+                    let n = stack.pop().unwrap_or(Val::null()).as_f32().max(0.0) as usize;
+                    let n = n.min(1_000_000);
+                    let id = f.push_list(vec![Val::null(); n]);
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 0x1a => {
@@ -577,8 +696,15 @@ impl<'a> Vm<'a> {
                             let parent = *self.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
                             if parent != 0xFFFF && (parent as usize) < self.class_paths.len() {
                                 let suffix = self.proc_suffix.get(cur).cloned().unwrap_or_default();
-                                let want = format!("{}{}", self.class_paths[parent as usize], suffix);
-                                if let Some(pidx) = self.proc_index.get(&want) {
+                                let ppath = &self.class_paths[parent as usize];
+                                let seg = suffix.trim_start_matches('/');
+                                let want = format!("{}{}", ppath, suffix);
+                                let want_proc = format!("{}/proc/{}", ppath, seg);
+                                let found = self
+                                    .proc_index
+                                    .get(&want)
+                                    .or_else(|| self.proc_index.get(&want_proc));
+                                if let Some(pidx) = found {
                                     out = self.call(*pidx, f.args.clone(), depth + 1, f.src)?;
                                     if self.suspended.get() {
                                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
@@ -617,6 +743,9 @@ impl<'a> Vm<'a> {
                     let var = decode_var(words, &mut pc);
                     let v = stack.pop().unwrap_or(Val::null());
                     set_var(f, var, v);
+                    if op == 0x35 {
+                        stack.push(v);
+                    }
                 }
                 0x36 => stack.push(Val::num(if f.flag { 1.0 } else { 0.0 })),
                 0x3e | 0x3f | 0x40 | 0x41 | 0x42 | 0x6a => {
@@ -663,6 +792,170 @@ impl<'a> Vm<'a> {
                     };
                     stack.push(r);
                 }
+                0x13 | 0x14 | 0x15 | 0x16 | 0x17 => {
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let ok = if v.tag == 0x29 {
+                        let objs = f.objects.borrow();
+                        if let Some(o) = objs.get(v.data as usize) {
+                            let p = self
+                                .class_paths
+                                .get(o.class_id as usize)
+                                .cloned()
+                                .unwrap_or_default();
+                            match op {
+                                0x13 => true,
+                                0x14 => p.starts_with("/mob"),
+                                0x15 => p.starts_with("/obj"),
+                                0x16 => p.starts_with("/area"),
+                                _ => p.starts_with("/turf"),
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    f.flag = ok;
+                }
+                0x35 => {
+                    let var = decode_var(words, &mut pc);
+                    let v = stack.pop().unwrap_or(Val::null());
+                    set_var(f, var, v);
+                    stack.push(v);
+                }
+                0x79 => {
+                    // PickSwitch: count, then (threshold, label) pairs, then default label.
+                    let count = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    let mut table: Vec<(u32, u32)> = Vec::with_capacity(count.min(4096));
+                    for _ in 0..count {
+                        let thr = *words.get(pc).unwrap_or(&0);
+                        let lbl = *words.get(pc + 1).unwrap_or(&0);
+                        pc += 2;
+                        table.push((thr, lbl));
+                    }
+                    let default = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    let mut seed = self.rng.get();
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    self.rng.set(seed);
+                    let roll = ((seed >> 33) as u32) & 0xFFFF;
+                    let mut dest = default;
+                    for (thr, lbl) in table {
+                        if roll < thr {
+                            dest = lbl as usize;
+                            break;
+                        }
+                    }
+                    pc = dest;
+                }
+                0x97 => {
+                    let cont = stack.pop().unwrap_or(Val::null());
+                    let ty = stack.pop().unwrap_or(Val::null());
+                    let mut out = Val::null();
+                    let tc = ty.data as usize;
+                    let is_sub = |ci: usize| -> bool {
+                        let mut c = ci;
+                        for _ in 0..64 {
+                            if c == tc {
+                                return true;
+                            }
+                            let p = *self.class_parents.get(c).unwrap_or(&0xFFFF);
+                            if p == 0xFFFF || p as usize >= self.class_paths.len() {
+                                return false;
+                            }
+                            c = p as usize;
+                        }
+                        false
+                    };
+                    if cont.tag == 0x28 {
+                        let items = f
+                            .dmlists
+                            .borrow()
+                            .get(cont.data as usize)
+                            .cloned()
+                            .unwrap_or_default();
+                        for it in items {
+                            if it.tag == 0x29 {
+                                let ci = f.objects.borrow().get(it.data as usize).map(|o| o.class_id as usize);
+                                if let Some(ci) = ci {
+                                    if is_sub(ci) {
+                                        out = it;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let objs = f.objects.borrow();
+                        for (i, o) in objs.iter().enumerate() {
+                            if is_sub(o.class_id as usize) {
+                                out = Val { tag: 0x29, data: i as u32 };
+                                break;
+                            }
+                        }
+                    }
+                    stack.push(out);
+                }
+                0x128 => {
+                    let lst = stack.pop().unwrap_or(Val::null());
+                    let mut out = Val::null();
+                    if lst.tag == 0x28 {
+                        if let Some(m) = f.assoc.borrow().get(lst.data as usize) {
+                            for (k, v) in m {
+                                if k.0 == 0x2a && k.1 == 1 {
+                                    out = *v;
+                                }
+                            }
+                        }
+                    }
+                    stack.push(out);
+                }
+                0x14a => {
+                    let high = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let low = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let val = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let (lo, hi) = if low > high { (high, low) } else { (low, high) };
+                    stack.push(Val::num(val.max(lo).min(hi)));
+                }
+                0x173 => {
+                    let x = stack.pop().unwrap_or(Val::null()).as_f32();
+                    stack.push(Val::num(x * x));
+                }
+                0xbe => {
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let t = self.render_val(&v);
+                    let esc = t
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                        .replace('"', "&quot;")
+                        .replace('\'', "&#39;");
+                    let id = self.alloc_string(esc);
+                    stack.push(Val { tag: 0x06, data: id });
+                }
+                0x99 => {
+                    let file = stack.pop().unwrap_or(Val::null());
+                    let text = stack.pop().unwrap_or(Val::null());
+                    let t = self.render_val(&text);
+                    let path = self.render_val(&file);
+                    let full = if path.starts_with('/') {
+                        path.clone()
+                    } else {
+                        format!("{}/{}", self.base_dir, path)
+                    };
+                    let mut prev = std::fs::read_to_string(&full).unwrap_or_default();
+                    prev.push_str(&t);
+                    let ok = std::fs::write(&full, prev).is_ok();
+                    stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
+                }
+                0x17e => {
+                    let var = decode_var(words, &mut pc);
+                    let v = stack.pop().unwrap_or(Val::null());
+                    set_var(f, var, v);
+                }
                 0x50 => {
                     let v = *words.get(pc).unwrap_or(&0) as i32;
                     pc += 1;
@@ -677,20 +970,75 @@ impl<'a> Vm<'a> {
                     let _filter = *words.get(pc).unwrap_or(&0);
                     pc += 1;
                     let coll = stack.pop().unwrap_or(Val::null());
+                    let extra = match kind {
+                        6 | 7 | 8 | 13 | 14 => 1,
+                        19 => 5,
+                        _ => 0,
+                    };
+                    for _ in 0..extra {
+                        stack.pop();
+                    }
                     let mut items: Vec<Val> = Vec::new();
-                    if kind == 5 && coll.tag == 0x28 {
-                        let ls = f.dmlists.borrow();
-                        if let Some(v) = ls.get(coll.data as usize) {
-                            items = v.clone();
+                    if coll.tag == 0x28 {
+                        if kind == 20 {
+                            let pos = f
+                                .dmlists
+                                .borrow()
+                                .get(coll.data as usize)
+                                .cloned()
+                                .unwrap_or_default();
+                            for (i, v) in pos.iter().enumerate() {
+                                items.push(Val::num((i + 1) as f32));
+                                items.push(*v);
+                            }
+                            let m = f
+                                .assoc
+                                .borrow()
+                                .get(coll.data as usize)
+                                .cloned()
+                                .unwrap_or_default();
+                            for (k, v) in m {
+                                items.push(Val { tag: k.0, data: k.1 });
+                                items.push(v);
+                            }
+                        } else {
+                            items = f
+                                .dmlists
+                                .borrow()
+                                .get(coll.data as usize)
+                                .cloned()
+                                .unwrap_or_default();
+                            let keys: Vec<Val> = f
+                                .assoc
+                                .borrow()
+                                .get(coll.data as usize)
+                                .map(|m| {
+                                    m.iter()
+                                        .map(|(k, _)| Val { tag: k.0, data: k.1 })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            items.extend(keys);
                         }
                     }
                     f.iters.push(IterState { items, index: 0, kind });
                 }
+
                 0x53 => {
                     let mut pushed = Val::null();
+                    let mut value20 = Val::null();
                     let mut more = false;
+                    let mut kind20 = false;
                     if let Some(it) = f.iters.last_mut() {
-                        if it.index < it.items.len() {
+                        kind20 = it.kind == 20;
+                        if kind20 {
+                            if it.index + 1 < it.items.len() {
+                                pushed = it.items[it.index];
+                                value20 = it.items[it.index + 1];
+                                it.index += 2;
+                                more = true;
+                            }
+                        } else if it.index < it.items.len() {
                             pushed = it.items[it.index];
                             it.index += 1;
                             more = true;
@@ -700,8 +1048,19 @@ impl<'a> Vm<'a> {
                         f.iters.pop();
                     }
                     f.flag = more;
-                    stack.push(pushed);
+                    if kind20 {
+                        if more {
+                            stack.push(pushed);
+                            stack.push(value20);
+                        } else {
+                            stack.push(Val::null());
+                            stack.push(Val::null());
+                        }
+                    } else {
+                        stack.push(pushed);
+                    }
                 }
+
                 0x54 => {
                     if let Some(it) = f.iters.pop() {
                         f.saved_iters.push(it);
@@ -794,13 +1153,34 @@ impl<'a> Vm<'a> {
                 }
                 0x6d => {
                     let v = stack.pop().unwrap_or(Val::null());
+                    if std::env::var("DM_DEBUG_LEN").is_ok() && self.tag3e_seen.get() < 200 && (pc - 1) != 505 && (pc - 1) != 564 {
+                        if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                            if pp.ends_with("/datum/controller/master/Initialize") {
+                                self.tag3e_seen.set(self.tag3e_seen.get() + 1);
+                                let n = if v.tag == 0x28 {
+                                    f.dmlists.borrow().get(v.data as usize).map(|l| l.len()).unwrap_or(0)
+                                        + f.assoc.borrow().get(v.data as usize).map(|a| a.len()).unwrap_or(0)
+                                } else { 0 };
+                                eprintln!("[len] pc={} tag=0x{:x} listlen={} raw3e={}", pc - 1, v.tag, n, v.data);
+                            }
+                        }
+                    }
                     let n = match v.tag {
-                        0x28 => f
-                            .dmlists
-                            .borrow()
-                            .get(v.data as usize)
-                            .map(|l| l.len())
-                            .unwrap_or(0),
+                        0x28 => {
+                            let pos = f
+                                .dmlists
+                                .borrow()
+                                .get(v.data as usize)
+                                .map(|l| l.len())
+                                .unwrap_or(0);
+                            let assoc = f
+                                .assoc
+                                .borrow()
+                                .get(v.data as usize)
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            pos + assoc
+                        }
                         0x06 => self
                             .string_raw
                             .get(v.data as usize)
@@ -980,6 +1360,19 @@ impl<'a> Vm<'a> {
                     } else {
                         ok = v.tag != 0x00;
                     }
+                    if std::env::var("DM_DEBUG_STAGE").is_ok() && self.gv_newop_seen.get() < 200 && pc - 1 > 1200 {
+                        if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                            if pp.ends_with("/datum/controller/master/Initialize") {
+                                self.gv_newop_seen.set(self.gv_newop_seen.get() + 1);
+                                eprintln!(
+                                    "[istype] here={} ty=0x{:x}/{} v=0x{:x}/{} tc_path={} ok={}",
+                                    pc - 1, ty.tag, ty.data, v.tag, v.data,
+                                    self.class_paths.get(ty.data as usize).cloned().unwrap_or_default(),
+                                    ok
+                                );
+                            }
+                        }
+                    }
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
                 0x7e | 0x7f | 0x80 => {
@@ -1133,27 +1526,59 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 0xa9 => {
-                    let kind = *words.get(pc).unwrap_or(&1);
+                    let kind = *words.get(pc).unwrap_or(&5);
                     pc += 1;
+                    if std::env::var("DM_DEBUG_ISIN").is_ok() {
+                        eprintln!(
+                            "[isin] kind={} stack={:?}",
+                            kind,
+                            stack.iter().rev().take(4).map(|v| (v.tag, v.data, v.as_f32())).collect::<Vec<_>>()
+                        );
+                    }
                     let mut found = false;
                     match kind {
-                        0 => {
+                        11 => {
+                            // x in lo to hi : stack lo, hi, x
+                            let x = stack.pop().unwrap_or(Val::null());
                             let hi = stack.pop().unwrap_or(Val::null());
                             let lo = stack.pop().unwrap_or(Val::null());
-                            let x = stack.pop().unwrap_or(Val::null());
-                            let xv = x.as_f32();
+                            let xv = if x.tag == 0x2a { x.as_f32() } else { 0.0 };
                             found = xv >= lo.as_f32() && xv <= hi.as_f32();
                         }
-                        1 => {
+                        6 => {
+                            // block(corner_a, corner_b) membership: stack a, b, x (spatial stub)
+                            stack.pop();
+                            stack.pop();
+                            stack.pop();
+                            found = false;
+                        }
+                        19 => {
+                            // block(x1,y1,z1,x2,y2,z2) membership: padded coords then x
+                            for _ in 0..7 {
+                                stack.pop();
+                            }
+                            found = false;
+                        }
+                        _ => {
+                            // 5 = Value: stack container, x
                             let needle = stack.pop().unwrap_or(Val::null());
-                            let list = stack.pop().unwrap_or(Val::null());
-                            if list.tag == 0x28 {
+                            let cont = stack.pop().unwrap_or(Val::null());
+                            if cont.tag == 0x28 {
                                 let items = f
                                     .dmlists
                                     .borrow()
-                                    .get(list.data as usize)
+                                    .get(cont.data as usize)
                                     .cloned()
                                     .unwrap_or_default();
+                                if std::env::var("DM_DEBUG_ISIN").is_ok() {
+                                    eprintln!(
+                                        "[isin2] cont={} len={} items={:?} needle=({},{},{})",
+                                        cont.data,
+                                        items.len(),
+                                        items.iter().take(4).map(|v| (v.tag, v.data, v.as_f32())).collect::<Vec<_>>(),
+                                        needle.tag, needle.data, needle.as_f32()
+                                    );
+                                }
                                 for it in &items {
                                     if val_eq(it, &needle) {
                                         found = true;
@@ -1162,26 +1587,19 @@ impl<'a> Vm<'a> {
                                 }
                                 if !found {
                                     let a = f.assoc.borrow();
-                                    if let Some(m) = a.get(list.data as usize) {
-                                        found = m
-                                            .iter()
-                                            .any(|(k, v)| {
-                                                val_eq(&Val { tag: k.0, data: k.1 }, &needle)
-                                                    || val_eq(v, &needle)
-                                            });
+                                    if let Some(m) = a.get(cont.data as usize) {
+                                        found = m.iter().any(|(k, v)| {
+                                            val_eq(&Val { tag: k.0, data: k.1 }, &needle)
+                                                || val_eq(v, &needle)
+                                        });
                                     }
                                 }
                             }
                         }
-                        _ => {
-                            // block(...) membership: not spatial yet
-                            for _ in 0..2 {
-                                stack.pop();
-                            }
-                        }
                     }
-                    stack.push(Val::num(if found { 1.0 } else { 0.0 }));
+                    f.flag = found;
                 }
+
                 0xb5 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
@@ -1411,6 +1829,32 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(Val::num(if exists { 1.0 } else { 0.0 }));
                 }
+                0xf8 => {
+                    let l = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    pc = l;
+                }
+                0xf9 => {
+                    let l = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    if f.flag {
+                        pc = l;
+                    }
+                }
+                0xfa => {
+                    let l = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    if !f.flag {
+                        pc = l;
+                    }
+                }
+                0xfb => {
+                    let n = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    for _ in 0..n {
+                        stack.pop();
+                    }
+                }
                 0xfc => {
                     let end_v = stack.pop().unwrap_or(Val::null()).as_f32();
                     let start_v = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -1431,6 +1875,14 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let var = decode_var(words, &mut pc);
                     let n = stack.len();
+                    if std::env::var("DM_DEBUG_MI").is_ok() && self.copy_seen.get() < 30 {
+                        if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                            if pp.ends_with("/datum/controller/master/Initialize") {
+                                self.copy_seen.set(self.copy_seen.get() + 1);
+                                eprintln!("[mifr] pc={} label={} stack={} now={}", start_word, label, n, self.now.get());
+                            }
+                        }
+                    }
                     if n < 2 {
                         return Err(format!(
                             "ForRange stack underflow: stack={} pc={} proc={} now={}",
@@ -1562,20 +2014,37 @@ impl<'a> Vm<'a> {
                 }
                 0x43 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(x.round()));
+                    stack.push(Val::num(x.floor()));
                 }
                 0x44 => {
                     let n = stack.pop().unwrap_or(Val::null()).as_f32();
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let m = 10f32.powi(n as i32);
-                    stack.push(Val::num((x * m).round() / m));
+                    if n == 0.0 || !n.is_finite() {
+                        stack.push(Val::num(x));
+                    } else {
+                        stack.push(Val::num((x / n + 0.5).floor() * n));
+                    }
                 }
                 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e => {
                     let var = decode_var(words, &mut pc);
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = get_var(f, &var);
+                    if std::env::var("DM_DEBUG_ASSIGN").is_ok() && self.copy_seen.get() < 600 {
+                        if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                            if pp.ends_with("/datum/controller/master/Initialize") {
+                                self.copy_seen.set(self.copy_seen.get() + 1);
+                                eprintln!("[aug] here={} op={:x}", here, op);
+                            }
+                        }
+                    }
                     let r = if op == 0x45 {
-                        self.dm_add(f, a, b)
+                        self.dm_add_inplace(f, a, b)
+                    } else if op == 0x46 {
+                        self.dm_sub_inplace(f, a, b)
+                    } else if op == 0x4a {
+                        self.dm_band(f, a, b)
+                    } else if op == 0x4b {
+                        self.dm_bor(f, a, b)
                     } else {
                         let (x, y) = (a.as_f32(), b.as_f32());
                         match op {
@@ -1734,6 +2203,7 @@ impl<'a> Vm<'a> {
                         argv.push(stack.pop().unwrap_or(Val::null()));
                     }
                     argv.reverse();
+                    let _target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
                     let rendered: Vec<String> = argv.iter().map(|v| self.render_val(v)).collect();
                     println!("{}", dm_format_str(&pat, &rendered));

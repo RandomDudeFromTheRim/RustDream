@@ -280,6 +280,21 @@ fn main() {
         .as_ref()
         .map(|l| l.class_list.iter().map(|c| c.parent).collect())
         .unwrap_or_default();
+    if std::env::var("DM_DEBUG_CLS").is_ok() {
+        if let Some(l) = layout.as_ref() {
+            let mut n = 0;
+            for (i, c) in l.class_list.iter().enumerate() {
+                let path = class_paths.get(i).cloned().unwrap_or_default();
+                if path.starts_with("/datum/foo") || (!path.is_empty() && path.starts_with("/datum/controller/subsystem") && n < 6) {
+                    eprintln!(
+                        "[cls] idx={} path={} init={} ivars={} vtable={} var_list={} ov={}",
+                        i, path, c.initializer, c.initialized_vars, c.var_table, c.var_list, c.overrides
+                    );
+                    n += 1;
+                }
+            }
+        }
+    }
     let mut proc_infos: Vec<ProcInfo> = Vec::new();
     let mut proc_paths: Vec<String> = Vec::new();
 
@@ -422,6 +437,76 @@ fn main() {
             }
         }
     }
+
+    if std::env::var("DM_DEBUG_INIT").is_ok() {
+        if let Some(l) = &layout {
+            for i in 0..l.class_list.len().min(10) {
+                let c = &l.class_list[i];
+                if c.entry_off == 0 {
+                    continue;
+                }
+                let path = class_paths.get(i).cloned().unwrap_or_default();
+                let mut hits = String::new();
+                let mut off = 0x14usize;
+                while off + 4 <= 0x58 {
+                    let o = c.entry_off + off;
+                    if o + 4 <= data.len() {
+                        let v = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as usize;
+                        if v < proc_infos.len() {
+                            let code = proc_infos[v].code;
+                            if let Some(words) = lists.get(code) {
+                                let has_nl = words.contains(&0x1a);
+                                let has_setvar = words.contains(&0x34);
+                                let bad = words.iter().any(|w| {
+                                    matches!(
+                                        *w,
+                                        0x29u32 | 0x2au32 | 0x30u32 | 0x0fu32 | 0x11u32 | 0xf8u32 | 0xfd | 0xff
+                                    )
+                                });
+                                if has_nl && has_setvar && !bad && words.len() < 256 && words.len() >= 4 {
+                                    hits.push_str(&format!(
+                                        " off={:#x} proc={} len={} w={:?}",
+                                        off, v, words.len(),
+                                        &words[..words.len().min(10)]
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    off += 2;
+                }
+                eprintln!("[initdetect] i={} path={} {}", i, path, hits);
+            }
+        }
+    }
+    let parents_rc: Rc<Vec<u32>> = Rc::new(class_parents.clone());
+    let class_tags_rc: Rc<Vec<u8>> = Rc::new(
+        class_paths
+            .iter()
+            .map(|p| {
+                if p.starts_with("/mob") {
+                    0x08u8
+                } else if p.starts_with("/obj") {
+                    0x09
+                } else if p.starts_with("/turf") {
+                    0x0A
+                } else if p.starts_with("/area") {
+                    0x0B
+                } else {
+                    0x20
+                }
+            })
+            .collect(),
+    );
+    let parent_type_id: u32 = strings
+        .iter()
+        .position(|s| s == "parent_type")
+        .map(|i| i as u32)
+        .unwrap_or(0xFFFF);
+    let class_inits: Vec<u32> = layout
+        .as_ref()
+        .map(|l| l.class_list.iter().map(|c| c.initializer).collect())
+        .unwrap_or_default();
     let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
 
     if let Some(l) = &layout {
@@ -587,6 +672,9 @@ fn main() {
                 .map(|i| i as u32)
                 .unwrap_or(57),
             t2t_seen: Cell::new(0),
+            parents_rc: parents_rc.clone(),
+            class_tags_rc: class_tags_rc.clone(),
+            parent_type_id,
             globals: globals.clone(),
             objects: objects.clone(),
             dmlists: lists_h.clone(),
@@ -625,6 +713,7 @@ fn main() {
             sub_fire: Cell::new(0),
             proc_calls: Cell::new(0),
             type_field,
+            class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
@@ -676,6 +765,45 @@ fn main() {
                     vm.pending.borrow().len()
                 );
                 println!("ACTIVITY stack_depth={} copy_seen={}", vm.call_stack.borrow().len(), vm.copy_seen.get());
+                if std::env::var("DM_DEBUG_SUB").is_ok() {
+                    let dep_id = vm.strings.iter().position(|s| s == "dependencies").map(|i| i as u32);
+                    let dependents_id = vm.strings.iter().position(|s| s == "dependents").map(|i| i as u32);
+                    let mut out = String::new();
+                    let objs = vm.objects.borrow();
+                    for o in objs.iter() {
+                        let path = vm.class_paths.get(o.class_id as usize).cloned().unwrap_or_default();
+                        if !path.starts_with("/datum/controller/subsystem/") {
+                            continue;
+                        }
+                        let items: Vec<Val> = dep_id
+                            .and_then(|id| o.fields.get(&id).copied())
+                            .filter(|v| v.tag == 0x28)
+                            .and_then(|v| vm.dmlists.borrow().get(v.data as usize).cloned())
+                            .unwrap_or_default();
+                        let deps: Vec<String> = items
+                            .iter()
+                            .map(|v| vm.class_paths.get(v.data as usize).cloned().unwrap_or_default())
+                            .collect();
+                        let items2: Vec<Val> = dependents_id
+                            .and_then(|id| o.fields.get(&id).copied())
+                            .filter(|v| v.tag == 0x28)
+                            .and_then(|v| vm.dmlists.borrow().get(v.data as usize).cloned())
+                            .unwrap_or_default();
+                        let mut depnts: Vec<String> = items2
+                            .iter()
+                            .map(|v| {
+                                if v.tag == 0x29 {
+                                    vm.objects.borrow().get(v.data as usize).and_then(|x| vm.class_paths.get(x.class_id as usize).cloned()).unwrap_or_default()
+                                } else {
+                                    format!("tag0x{:x}", v.tag)
+                                }
+                            })
+                            .collect();
+                        depnts.sort();
+                        out.push_str(&format!("EDGE\t{}\tDEPS\t{}\tDEPENDENTS\t{}\n", path, deps.join(","), depnts.join(",")));
+                    }
+                    let _ = std::fs::write("edge_dump.txt", out);
+                }
                 let errs = vm.err_log.borrow();
                 println!("SERVE: {} errors captured over {} ticks", errs.len(), serve_ticks);
                 let mut seen = std::collections::HashSet::new();
@@ -717,6 +845,9 @@ fn main() {
                 .map(|i| i as u32)
                 .unwrap_or(57),
             t2t_seen: Cell::new(0),
+            parents_rc: parents_rc.clone(),
+            class_tags_rc: class_tags_rc.clone(),
+            parent_type_id,
             globals: globals.clone(),
             objects: objects.clone(),
             dmlists: lists_h.clone(),
@@ -755,6 +886,7 @@ fn main() {
             sub_fire: Cell::new(0),
             proc_calls: Cell::new(0),
             type_field,
+            class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),

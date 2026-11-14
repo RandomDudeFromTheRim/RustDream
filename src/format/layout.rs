@@ -12,6 +12,7 @@ pub(crate) struct ClassInfo {
     pub(crate) initializer: u32,
     pub(crate) var_list: u32,
     pub(crate) overrides: u32,
+    pub(crate) entry_off: usize,
 }
 
 pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<ClassInfo>, usize)> {
@@ -77,7 +78,7 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
         if r.p > data.len() {
             return None;
         }
-        out.push(ClassInfo { name, parent, obj_name, flags, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF });
+        out.push(ClassInfo { name, parent, obj_name, flags, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, entry_off: 0 });
     }
     Some((out, r.p))
 }
@@ -168,12 +169,34 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             if r.p > data.len() {
                 return None;
             }
+            if std::env::var("DM_DEBUG_CLS").is_ok() && entry_start < 0x7e00 {
+                let mut vals = String::new();
+                let mut off = 0usize;
+                while off + 4 <= 0x58 {
+                    let o = entry_start + off + sh;
+                    if o + 4 <= data.len() {
+                        let v = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+                        vals.push_str(&format!("{:x}:{:x} ", off, v));
+                    }
+                    off += 4;
+                }
+                eprintln!("[cand] class_start=0x{:x} sh={} {}", entry_start, sh, vals);
+            }
             let ov_off = entry_start + 0x42 + sh;
             let overrides = if ov_off + 4 <= data.len() {
                 u32::from_le_bytes([data[ov_off], data[ov_off + 1], data[ov_off + 2], data[ov_off + 3]])
             } else {
                 0xFFFF
             };
+            let read_u32 = |off: usize| -> u32 {
+                if off + 4 <= data.len() {
+                    u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+                } else {
+                    0xFFFF
+                }
+            };
+            let initializer = read_u32(entry_start + 0x3E + sh);
+            let initialized_vars = read_u32(entry_start + 0x42 + sh);
             let vl_off = entry_start + 0x46 + sh;
             let var_list = if vl_off + 4 <= data.len() {
                 u32::from_le_bytes([data[vl_off], data[vl_off + 1], data[vl_off + 2], data[vl_off + 3]])
@@ -186,10 +209,11 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                 obj_name: cobj,
                 flags: 0,
                 var_table: 0,
-                initialized_vars: 0,
-                initializer: 0,
+                initialized_vars,
+                initializer,
                 var_list,
                 overrides,
+                entry_off: entry_start,
             });
             continue;
         }
@@ -224,16 +248,19 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         }
         let _verb_table = r.id(h.large);
         let _proc_table = r.id(h.large);
-        let initializer = r.id(h.large);
+        let mut initializer = r.id(h.large);
         let initialized_vars = r.id(h.large);
         let var_table = r.id(h.large);
         let mut var_list = 0xFFFFu32;
+        let mut overrides = 0xFFFFu32;
         if h.vgen >= 516 {
             r.u32(); // +0x20 unknown
             let mut tail_ids = [0u32; 6];
             for slot in tail_ids.iter_mut() {
                 *slot = r.id(h.large);
             }
+            initializer = tail_ids[2];
+            overrides = tail_ids[3];
             var_list = tail_ids[4];
             r.f32(); // layer
             r.u16();
@@ -274,7 +301,8 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             initialized_vars,
             initializer,
             var_list,
-            overrides: 0xFFFF,
+            overrides,
+            entry_off: 0,
         });
     }
 

@@ -18,7 +18,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn render_val(&self, v: &Val) -> String {
         match v.tag {
-            0x00 => "null".to_string(),
+            0x00 => String::new(),
             0x2A => format_val(v, self.strings),
             0x06 => self.string_of(v.data),
             0x08 | 0x09 | 0x0A | 0x0B | 0x20 => self
@@ -84,6 +84,120 @@ impl<'a> Vm<'a> {
         x ^= x << 17;
         self.rng.set(x);
         ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    /// `list += value` mutates the list in place in BYOND (aliases see the change).
+    pub(crate) fn dm_add_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if a.tag == 0x28 {
+            if b.tag == 0x28 {
+                let more = f
+                    .dmlists
+                    .borrow()
+                    .get(b.data as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut dl = f.dmlists.borrow_mut();
+                if let Some(l) = dl.get_mut(a.data as usize) {
+                    l.extend(more);
+                }
+            } else if b.tag != 0x00 {
+                let mut dl = f.dmlists.borrow_mut();
+                if let Some(l) = dl.get_mut(a.data as usize) {
+                    l.push(b);
+                }
+            }
+            return a;
+        }
+        self.dm_add(f, a, b)
+    }
+
+    /// `list -= value` removes matching elements in place.
+    pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if a.tag == 0x28 {
+            let rm = if b.tag == 0x28 {
+                f.dmlists
+                    .borrow()
+                    .get(b.data as usize)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                vec![b]
+            };
+            let mut dl = f.dmlists.borrow_mut();
+            if let Some(l) = dl.get_mut(a.data as usize) {
+                if rm.iter().any(|r| val_eq(r, &a)) {
+                    // keep non-list elements only (handled below)
+                }
+                for r in &rm {
+                    if let Some(pos) = l.iter().rposition(|x| val_eq(x, r)) {
+                        l.remove(pos);
+                    }
+                }
+            }
+            return a;
+        }
+        Val::num(a.as_f32() - b.as_f32())
+    }
+
+    /// `L &= M` keeps only the items that are present in M (list intersection, in place).
+    pub(crate) fn dm_band(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if a.tag == 0x28 {
+            let keep: Vec<Val> = if b.tag == 0x28 {
+                f.dmlists
+                    .borrow()
+                    .get(b.data as usize)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                vec![b]
+            };
+            let mut dl = f.dmlists.borrow_mut();
+            if let Some(l) = dl.get_mut(a.data as usize) {
+                l.retain(|x| keep.iter().any(|k| val_eq(x, k)));
+            }
+            return a;
+        }
+        Val::num(((a.as_f32() as i64) & (b.as_f32() as i64)) as f32)
+    }
+
+    /// `L |= x` on a list is BYOND's union: append if not already present.
+    pub(crate) fn dm_bor(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if a.tag == 0x28 || a.tag == 0x00 {
+            let mut items = if a.tag == 0x28 {
+                f.dmlists
+                    .borrow()
+                    .get(a.data as usize)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if b.tag == 0x28 {
+                let more = f
+                    .dmlists
+                    .borrow()
+                    .get(b.data as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                for m in more {
+                    if !items.iter().any(|x| val_eq(x, &m)) {
+                        items.push(m);
+                    }
+                }
+            } else if b.tag != 0x00 && !items.iter().any(|x| val_eq(x, &b)) {
+                items.push(b);
+            }
+            if a.tag == 0x28 {
+                let mut dl = f.dmlists.borrow_mut();
+                if let Some(l) = dl.get_mut(a.data as usize) {
+                    *l = items;
+                }
+                return a;
+            }
+            let id = f.push_list(items);
+            return Val { tag: 0x28, data: id };
+        }
+        Val::num(((a.as_f32() as i64) | (b.as_f32() as i64)) as f32)
     }
 
     pub(crate) fn dm_add(&self, f: &Frame, a: Val, b: Val) -> Val {
@@ -335,19 +449,31 @@ impl<'a> Vm<'a> {
                 Ok(Val { tag: 0x06, data: sid })
             }
             "Add" => {
-                if let Some(v) = argv.first() {
-                    f.dmlists.borrow_mut()[id as usize].push(*v);
+                let mut ls = f.dmlists.borrow_mut();
+                let list = &mut ls[id as usize];
+                for v in argv.iter() {
+                    list.push(*v);
                 }
                 Ok(Val::null())
             }
             "Remove" => {
-                if let Some(v) = argv.first() {
-                    f.dmlists.borrow_mut()[id as usize].retain(|x| !val_eq(x, v));
+                for v in argv.iter() {
+                    let mut ls = f.dmlists.borrow_mut();
+                    if let Some(pos) = ls[id as usize].iter().rposition(|x| val_eq(x, v)) {
+                        ls[id as usize].remove(pos);
+                        continue;
+                    }
+                    drop(ls);
                     let mut a = f.assoc.borrow_mut();
                     if let Some(m) = a.get_mut(id as usize) {
-                        m.retain(|(k, val)| {
-                            !val_eq(val, v) && !val_eq(&Val { tag: k.0, data: k.1 }, v)
-                        });
+                        if let Some(pos) = m
+                            .iter()
+                            .rposition(|(k, val)| {
+                                val_eq(val, v) || val_eq(&Val { tag: k.0, data: k.1 }, v)
+                            })
+                        {
+                            m.remove(pos);
+                        }
                     }
                 }
                 Ok(Val::null())
@@ -355,8 +481,16 @@ impl<'a> Vm<'a> {
             "Find" => {
                 let mut out = Val::num(0.0);
                 if let Some(v) = argv.first() {
-                    if let Some(pos) = items.iter().position(|x| val_eq(x, v)) {
-                        out = Val::num((pos + 1) as f32);
+                    let start = argv
+                        .get(1)
+                        .map(|s| s.as_f32())
+                        .filter(|x| *x > 0.0)
+                        .map(|x| (x as usize).saturating_sub(1))
+                        .unwrap_or(0);
+                    if start < items.len() {
+                        if let Some(pos) = items[start..].iter().position(|x| val_eq(x, v)) {
+                            out = Val::num((start + pos + 1) as f32);
+                        }
                     }
                 }
                 Ok(out)
@@ -421,6 +555,35 @@ impl<'a> Vm<'a> {
                 if a >= 1 && b >= 1 && a <= list.len() && b <= list.len() {
                     list.swap(a - 1, b - 1);
                 }
+                Ok(Val::null())
+            }
+            "Splice" => {
+                let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
+                let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
+                let repl: Vec<Val> = if argv.len() > 2 {
+                    if argv[2].tag == 0x28 {
+                        f.dmlists
+                            .borrow()
+                            .get(argv[2].data as usize)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        vec![argv[2]]
+                    }
+                } else {
+                    Vec::new()
+                };
+                let mut ls = f.dmlists.borrow_mut();
+                let list = &mut ls[id as usize];
+                let len = list.len();
+                let s0 = (start.max(1.0) as usize - 1).min(len);
+                let e0 = if end <= 0.0 {
+                    len
+                } else {
+                    (end as usize - 1).min(len)
+                };
+                let e0 = e0.max(s0);
+                list.splice(s0..e0, repl.into_iter());
                 Ok(Val::null())
             }
             _ => Ok(Val::null()),

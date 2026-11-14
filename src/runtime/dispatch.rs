@@ -44,23 +44,31 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize) -> Result<Val, String> {
-        if let Var::DynamicProc(nid) | Var::Field(nid) = &var {
-            let nm = self.string_of(*nid);
-            if nm == "GetConfig" && argv.len() >= 2 {
-                let section = self.string_of(argv[0].data);
-                let key = self.string_of(argv[1].data);
-                let val = if section == "env" {
-                    std::env::var(&key).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                if val.is_empty() {
-                    return Ok(Val::null());
+        if std::env::var("DM_DEBUG_MI").is_ok() {
+            if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                if pp.ends_with("/proc/init_subsystem") {
+                    let a0 = f.args.first().copied().unwrap_or(Val::null());
+                    let cls = if a0.tag == 0x29 {
+                        self.objects.borrow().get(a0.data as usize)
+                            .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
+                            .unwrap_or_default()
+                    } else { format!("argtag0x{:x}", a0.tag) };
+                    eprintln!("[initsub] ss={} now={}", cls, self.now.get());
                 }
-                let id = self.alloc_string(val);
-                return Ok(Val { tag: 0x06, data: id });
+            }
+            if let Var::DynamicProc(nid) | Var::Field(nid) = &var {
+                let nm = self.string_of(*nid);
+                if nm == "Initialize" && f.cache.get().tag == 0x29 {
+                    let cls = self.objects.borrow().get(f.cache.get().data as usize)
+                        .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
+                        .unwrap_or_default();
+                    if cls.contains("/subsystem/") {
+                        eprintln!("[ssinit] {} now={}", cls, self.now.get());
+                    }
+                }
             }
         }
+
         // Implicit proc calls use the frame src; receiver calls that were not wrapped
         // in an explicit set_cache use whatever receiver the cache holds.
         let mut target = if matches!(var, Var::StaticProc(_)) {
@@ -68,11 +76,16 @@ impl<'a> Vm<'a> {
         } else {
             f.cache.get()
         };
-        if let Var::SetCache(lhs, rhs) = var {
-            let t = get_var(f, &lhs);
-            f.cache.set(t);
-            target = t;
-            var = *rhs;
+        loop {
+            match var {
+                Var::SetCache(lhs, rhs) => {
+                    let t = get_var(f, &lhs);
+                    f.cache.set(t);
+                    target = t;
+                    var = *rhs;
+                }
+                _ => break,
+            }
         }
         let mut r = Val::null();
         let mut dispatched = false;
@@ -128,6 +141,8 @@ impl<'a> Vm<'a> {
             }
             Var::DynamicProc(name_id) | Var::Field(name_id) => {
                 let cname = self.string_of(name_id);
+                // dmb stores the display name (spaces) while proc paths use underscores.
+                let cname_path = cname.replace(' ', "_");
                 dyn_name = Some(cname.clone());
                 if std::env::var("DM_DEBUG_DYN").is_ok() && self.sleep_seen.get() < 20 {
                     self.sleep_seen.set(self.sleep_seen.get() + 1);
@@ -164,8 +179,8 @@ impl<'a> Vm<'a> {
                         break;
                     }
                     if let Some(cp) = self.class_paths.get(c) {
-                        let a = format!("{cp}/proc/{cname}");
-                        let b = format!("{cp}/{cname}");
+                        let a = format!("{cp}/proc/{cname_path}");
+                        let b = format!("{cp}/{cname_path}");
                         if let Some(i) = self.proc_index.get(&a).or_else(|| self.proc_index.get(&b)) {
                             found = Some(*i);
                             break;
@@ -285,13 +300,126 @@ impl<'a> Vm<'a> {
                     return res;
                 }
             }
-            r = self.call(0, argv.clone(), depth + 1, target)?;
+            // Unknown dynamic proc: BYOND raises a runtime error; keep booting with null.
+            r = Val::null();
         }
         Ok(r)
     }
 
+    pub(crate) fn replace_text_impl(
+        &self,
+        hay: &str,
+        needle: &str,
+        repl: &str,
+        start: i64,
+        end: i64,
+        ci: bool,
+    ) -> String {
+        if needle.is_empty() {
+            return hay.to_string();
+        }
+        let hay_c: Vec<char> = hay.chars().collect();
+        let n = hay_c.len() as i64;
+        let hi = if end <= 0 { n } else { end.min(n) };
+        let needle_c: Vec<char> = needle.chars().collect();
+        let begin = if start <= 1 { 0 } else { (start - 1).min(n) };
+        let mut out = String::new();
+        let mut done = 0i64;
+        while done < begin {
+            out.push(hay_c[done as usize]);
+            done += 1;
+        }
+        let mut i = begin;
+        while i + needle_c.len() as i64 <= hi {
+            let mut hit = true;
+            for k in 0..needle_c.len() {
+                let a = hay_c[(i + k as i64) as usize];
+                let b = needle_c[k];
+                let eq = if ci {
+                    a.to_lowercase().collect::<String>() == b.to_lowercase().collect::<String>()
+                } else {
+                    a == b
+                };
+                if !eq {
+                    hit = false;
+                    break;
+                }
+            }
+            if hit {
+                while done < i {
+                    out.push(hay_c[done as usize]);
+                    done += 1;
+                }
+                out.push_str(repl);
+                i += needle_c.len() as i64;
+                done = i;
+            } else {
+                i += 1;
+            }
+        }
+        while done < n {
+            out.push(hay_c[done as usize]);
+            done += 1;
+        }
+        out
+    }
+
+    /// BYOND initializes complex (list) variable defaults via a generated
+    /// per-class initializer proc, run at object creation before New().
+    pub(crate) fn run_initializers(&self, class_id: u32, obj: Val, depth: usize) -> Result<(), String> {
+        let mut chain: Vec<usize> = Vec::new();
+        let mut ci = class_id as usize;
+        for _ in 0..64 {
+            chain.push(ci);
+            let p = self.class_parents.get(ci).copied().unwrap_or(0xFFFF);
+            if p == 0xFFFF || (p as usize) >= self.class_parents.len() {
+                break;
+            }
+            ci = p as usize;
+        }
+        chain.reverse();
+        for c in chain {
+            let init = self.class_inits.get(c).copied().unwrap_or(0xFFFF);
+            if init == 0xFFFF || init == 0 {
+                continue;
+            }
+            if (init as usize) >= self.proc_paths.len() {
+                continue;
+            }
+            let _ = self.call(init as usize, Vec::new(), depth + 1, obj)?;
+            if self.suspended.get() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn call(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val) -> Result<Val, String> {
         let args_dbg = args.first().copied();
+        if std::env::var("DM_DEBUG_MI").is_ok() && self.gv_newop_seen.get() < 400 {
+            if let Some(cp) = self.proc_paths.get(self.cur_proc.get()) {
+                if cp.ends_with("/datum/controller/master/Initialize") {
+                    self.gv_newop_seen.set(self.gv_newop_seen.get() + 1);
+                    eprintln!(
+                        "[micall] #{} -> {} @now={}",
+                        self.gv_newop_seen.get(),
+                        self.proc_paths.get(idx).cloned().unwrap_or_default(),
+                        self.now.get()
+                    );
+                }
+            }
+        }
+        if std::env::var("DM_DEBUG_MI").is_ok() {
+            if let Some(pp) = self.proc_paths.get(idx) {
+                if pp.ends_with("/datum/controller/master/Initialize") {
+                    let vals: Vec<String> = args
+                        .iter()
+                        .map(|v| format!("tag=0x{:x} as_f32={} render={:?}", v.tag, v.as_f32(), self.render_val(v)))
+                        .collect();
+                    eprintln!("[minit-args] n={} {:?}", args.len(), vals);
+                }
+            }
+        }
         if depth > 64 {
             return Err("call depth exceeded".into());
         }
@@ -409,6 +537,9 @@ impl<'a> Vm<'a> {
             iters: Vec::new(),
             saved_iters: Vec::new(),
             len_id: self.len_id,
+            parents: self.parents_rc.clone(),
+            class_tags: self.class_tags_rc.clone(),
+            parent_type_id: self.parent_type_id,
         };
         if let Some(pp) = self.proc_paths.get(idx) {
             if pp.contains("/datum/controller/global_vars/") {
@@ -470,6 +601,18 @@ impl<'a> Vm<'a> {
                     let ap = self.class_paths.get(a0.data as usize).cloned().unwrap_or_default();
                     let r = match &result { Ok(v) => *v, Err(_) => Val::null() };
                     eprintln!("[t2t] arg=0x{:x}/{} -> {:?} tag=0x{:x}", a0.data, ap, self.render_val(&r), r.tag);
+                }
+            }
+        }
+        if std::env::var("DM_DEBUG_MI").is_ok() {
+            if let Some(pp) = self.proc_paths.get(idx) {
+                if pp.ends_with("/datum/controller/master/Initialize") {
+                    eprintln!(
+                        "[minit-done] now={} result_tag=0x{:x} err={}",
+                        self.now.get(),
+                        result.as_ref().map(|v| v.tag).unwrap_or(0xEE),
+                        result.is_err()
+                    );
                 }
             }
         }
