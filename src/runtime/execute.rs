@@ -531,13 +531,14 @@ impl<'a> Vm<'a> {
                     argv.reverse();
                     let r = self.invoke(var, argv, f, depth)?;
                     if self.suspended.get() {
-                        let act = if op == 0x29 { ResumeAction::Push } else { ResumeAction::Discard };
-                        self.suspend_frame(words, pc, stack, f, act);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
-                    if op == 0x29 {
-                        stack.push(r);
-                    }
+                    // BOTH 0x29 (Call) and 0x2a (CallStatement) leave a result on the
+                    // stack. The compiler emits an explicit Pop after a statement call,
+                    // so dropping the value here unbalances loops (observed: Master.
+                    // Initialize's ForRange underflowed in tgstation.dmb).
+                    stack.push(r);
                 }
                 0x2b => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
