@@ -366,6 +366,164 @@ impl<'a> Vm<'a> {
 
     /// BYOND initializes complex (list) variable defaults via a generated
     /// per-class initializer proc, run at object creation before New().
+    pub(crate) fn spatial_bounds_items_pub(
+        &self,
+        f: &Frame,
+        x1: i32,
+        y1: i32,
+        z1: i32,
+        x2: i32,
+        y2: i32,
+        z2: i32,
+    ) -> Vec<Val> {
+        self.spatial_bounds_items(f, x1, y1, z1, x2, y2, z2, None)
+    }
+
+    fn spatial_bounds_items(
+        &self,
+        f: &Frame,
+        x1: i32,
+        y1: i32,
+        z1: i32,
+        x2: i32,
+        y2: i32,
+        z2: i32,
+        skip_obj: Option<u32>,
+    ) -> Vec<Val> {
+        let (lo_x, hi_x) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+        let (lo_y, hi_y) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+        let (lo_z, hi_z) = if z1 <= z2 { (z1, z2) } else { (z2, z1) };
+        let mut out = Vec::new();
+        let n = f.objects.borrow().len();
+        for i in 0..n {
+            if out.len() >= 20000 {
+                break;
+            }
+            if Some(i as u32) == skip_obj {
+                continue;
+            }
+            if let Some((x, y, z)) = crate::runtime::state::atom_coords(f, i as u32) {
+                if x >= lo_x && x <= hi_x && y >= lo_y && y <= hi_y && z >= lo_z && z <= hi_z {
+                    out.push(Val { tag: 0x29, data: i as u32 });
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn range_items(&self, f: &Frame, center: Val, dist: i32, orange: bool) -> Vec<Val> {
+        if let Some((cx, cy, cz)) = self.val_coords(f, center) {
+            let d = dist.max(0);
+            self.spatial_bounds_items(f, cx - d, cy - d, cz, cx + d, cy + d, cz, None)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn block_items(&self, f: &Frame, a: Val, b: Val) -> Vec<Val> {
+        if let (Some((x1, y1, z1)), Some((x2, y2, z2))) =
+            (self.val_coords(f, a), self.val_coords(f, b))
+        {
+            self.spatial_bounds_items(f, x1, y1, z1, x2, y2, z2, None)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn val_coords(&self, f: &Frame, v: Val) -> Option<(i32, i32, i32)> {
+        if v.tag == 0x29 {
+            crate::runtime::state::atom_coords(f, v.data)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn val_turf(&self, f: &Frame, v: Val) -> Option<u32> {
+        if v.tag == 0x29 {
+            crate::runtime::state::atom_turf(f, v.data)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn turf_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let (w, h, d) = self.world_dims;
+        if x < 1 || y < 1 || z < 1 || x > w || y > h || z > d {
+            return None;
+        }
+        let idx = ((z - 1) as usize * h as usize + (y - 1) as usize) * w as usize
+            + (x - 1) as usize;
+        self.grid_turfs
+            .get(idx)
+            .copied()
+            .filter(|t| *t != u32::MAX)
+    }
+
+    /// One step from `from`'s turf in direction `dir` (null when off-map).
+    pub(crate) fn step_dir(&self, f: &Frame, from: Val, dir: i32) -> Val {
+        if let Some((x, y, z)) = self.val_coords(f, from) {
+            let (dx, dy, dz) = crate::runtime::state::dir_delta(dir);
+            if let Some(t) = self.turf_at(x + dx, y + dy, z + dz) {
+                return Val { tag: 0x29, data: t };
+            }
+        }
+        Val::null()
+    }
+
+    /// One step toward/away from `target`, with optional min/max distance.
+    pub(crate) fn step_rel(&self, f: &Frame, from: Val, target: Val, limited: bool, limit: i32, away: bool) -> Val {
+        let a = self.val_coords(f, from);
+        let b = self.val_coords(f, target);
+        if let (Some((x, y, z)), Some((tx, ty, _))) = (a, b) {
+            let d = (x - tx).abs().max((y - ty).abs());
+            if away {
+                if limited && d >= limit {
+                    return Val::null();
+                }
+            } else if limited && d <= limit {
+                return Val::null();
+            }
+            let mut dx = 0;
+            let mut dy = 0;
+            if tx > x {
+                dx = 1;
+            } else if tx < x {
+                dx = -1;
+            }
+            if ty > y {
+                dy = 1;
+            } else if ty < y {
+                dy = -1;
+            }
+            if away {
+                dx = -dx;
+                dy = -dy;
+            }
+            if let Some(t) = self.turf_at(x + dx, y + dy, z) {
+                return Val { tag: 0x29, data: t };
+            }
+        }
+        Val::null()
+    }
+
+    pub(crate) fn dist_between(&self, f: &Frame, a: Val, b: Val) -> f32 {
+        if a.tag == 0x29 && b.tag == 0x29 && a.data == b.data {
+            return -1.0;
+        }
+        if let (Some((x, y, _)), Some((tx, ty, _))) = (self.val_coords(f, a), self.val_coords(f, b)) {
+            return (x - tx).abs().max((y - ty).abs()) as f32;
+        }
+        f32::INFINITY
+    }
+
+    pub(crate) fn dir_between(&self, f: &Frame, a: Val, b: Val) -> f32 {
+        if let (Some((x, y, z)), Some((tx, ty, tz))) = (self.val_coords(f, a), self.val_coords(f, b)) {
+            let _ = (z, tz);
+            return crate::runtime::state::delta_dir(tx - x, ty - y);
+        }
+        0.0
+    }
+
     pub(crate) fn run_initializers(&self, class_id: u32, obj: Val, depth: usize) -> Result<(), String> {
         let mut chain: Vec<usize> = Vec::new();
         let mut ci = class_id as usize;
@@ -540,6 +698,13 @@ impl<'a> Vm<'a> {
             parents: self.parents_rc.clone(),
             class_tags: self.class_tags_rc.clone(),
             parent_type_id: self.parent_type_id,
+            grid_turfs: self.grid_turfs.clone(),
+            turf_pos: self.turf_pos.clone(),
+            world_dims: self.world_dims,
+            x_id: self.x_id,
+            y_id: self.y_id,
+            z_id: self.z_id,
+            loc_id_spatial: self.loc_id_spatial,
         };
         if let Some(pp) = self.proc_paths.get(idx) {
             if pp.contains("/datum/controller/global_vars/") {

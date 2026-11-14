@@ -102,6 +102,13 @@ pub(crate) struct Frame {
     pub(crate) parents: Rc<Vec<u32>>,
     pub(crate) class_tags: Rc<Vec<u8>>,
     pub(crate) parent_type_id: u32,
+    pub(crate) grid_turfs: Rc<Vec<u32>>,
+    pub(crate) turf_pos: Rc<std::collections::HashMap<u32, (i32, i32, i32)>>,
+    pub(crate) world_dims: (i32, i32, i32),
+    pub(crate) x_id: u32,
+    pub(crate) y_id: u32,
+    pub(crate) z_id: u32,
+    pub(crate) loc_id_spatial: u32,
 }
 
 pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
@@ -170,6 +177,83 @@ pub(crate) fn field_target(f: &Frame) -> Option<usize> {
     } else {
         None
     }
+}
+
+
+/// Follows an atom's `loc` chain up to its containing turf. Returns the turf object id.
+pub(crate) fn atom_turf(f: &Frame, id: u32) -> Option<u32> {
+    let mut cur = id;
+    for _ in 0..24 {
+        let (tag, loc) = {
+            let objs = f.objects.borrow();
+            let slot = objs.get(cur as usize)?;
+            (
+                f.class_tags
+                    .get(slot.class_id as usize)
+                    .copied()
+                    .unwrap_or(0x20),
+                slot.fields.get(&f.loc_id_spatial).copied(),
+            )
+        };
+        if tag == 0x0A {
+            return Some(cur);
+        }
+        match loc {
+            Some(v) if v.tag == 0x29 => cur = v.data,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// World coordinates of an atom (turf's own coords, or its containing turf's).
+pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
+    let t = atom_turf(f, id)?;
+    f.turf_pos.get(&t).copied()
+}
+
+/// Coordinate delta for a BYOND direction bitfield.
+pub(crate) fn dir_delta(dir: i32) -> (i32, i32, i32) {
+    let dx = if dir & 4 != 0 {
+        1
+    } else if dir & 8 != 0 {
+        -1
+    } else {
+        0
+    };
+    let dy = if dir & 1 != 0 {
+        1
+    } else if dir & 2 != 0 {
+        -1
+    } else {
+        0
+    };
+    let dz = if dir & 16 != 0 {
+        1
+    } else if dir & 32 != 0 {
+        -1
+    } else {
+        0
+    };
+    (dx, dy, dz)
+}
+
+/// BYOND direction bits from a coordinate delta (horizontal only).
+pub(crate) fn delta_dir(dx: i32, dy: i32) -> f32 {
+    let mut d = 0i32;
+    if dx > 0 {
+        d |= 4;
+    }
+    if dx < 0 {
+        d |= 8;
+    }
+    if dy > 0 {
+        d |= 1;
+    }
+    if dy < 0 {
+        d |= 2;
+    }
+    d as f32
 }
 
 pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
@@ -259,6 +343,32 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     }
                 }
                 return Val::null();
+            }
+            if *id == f.x_id || *id == f.y_id || *id == f.z_id {
+                let cache = f.cache.get();
+                let is_atom = cache.tag == 0x29 && {
+                    let objs = f.objects.borrow();
+                    objs.get(cache.data as usize)
+                        .map(|o| {
+                            matches!(
+                                *f.class_tags.get(o.class_id as usize).unwrap_or(&0x20),
+                                0x08 | 0x09 | 0x0A | 0x0B
+                            )
+                        })
+                        .unwrap_or(false)
+                };
+                if is_atom {
+                    if let Some((x, y, z)) = atom_coords(f, cache.data) {
+                        return Val::num(if *id == f.x_id {
+                            x as f32
+                        } else if *id == f.y_id {
+                            y as f32
+                        } else {
+                            z as f32
+                        });
+                    }
+                    return Val::num(0.0);
+                }
             }
             if *id == f.len_id {
                 let subject = if f.cache.get().tag == 0x28 {
@@ -497,6 +607,13 @@ pub(crate) struct Vm<'a> {
     pub(crate) parents_rc: Rc<Vec<u32>>,
     pub(crate) class_tags_rc: Rc<Vec<u8>>,
     pub(crate) parent_type_id: u32,
+    pub(crate) grid_turfs: Rc<Vec<u32>>,
+    pub(crate) turf_pos: Rc<std::collections::HashMap<u32, (i32, i32, i32)>>,
+    pub(crate) world_dims: (i32, i32, i32),
+    pub(crate) x_id: u32,
+    pub(crate) y_id: u32,
+    pub(crate) z_id: u32,
+    pub(crate) loc_id_spatial: u32,
     pub(crate) created_cfg: Cell<u32>,
     pub(crate) typekey_sets: Cell<u32>,
     pub(crate) err_log: RefCell<Vec<String>>,

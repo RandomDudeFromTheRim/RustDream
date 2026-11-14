@@ -508,6 +508,31 @@ fn main() {
         .map(|l| l.class_list.iter().map(|c| c.initializer).collect())
         .unwrap_or_default();
     let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
+    let mut grid_turfs: Vec<u32> = Vec::new();
+    let mut turf_pos_map: std::collections::HashMap<u32, (i32, i32, i32)> =
+        std::collections::HashMap::new();
+    let mut world_dims: (i32, i32, i32) = (255, 255, 1);
+    let x_id: u32 = strings
+        .iter()
+        .position(|s| s == "x")
+        .map(|i| i as u32)
+        .unwrap_or(0xFFFF);
+    let y_id: u32 = strings
+        .iter()
+        .position(|s| s == "y")
+        .map(|i| i as u32)
+        .unwrap_or(0xFFFF);
+    let z_id: u32 = strings
+        .iter()
+        .position(|s| s == "z")
+        .map(|i| i as u32)
+        .unwrap_or(0xFFFF);
+    let loc_id_spatial: u32 = strings
+        .iter()
+        .position(|s| s == "loc")
+        .map(|i| i as u32)
+        .unwrap_or(0xFFFF);
+
 
     if let Some(l) = &layout {
         if let Some((mw, mh, mz, runs)) = parse_grid_runs(&data, &h) {
@@ -561,6 +586,18 @@ fn main() {
                                 extras += 1;
                             }
                         }
+                    }
+                }
+                grid_turfs = cell_turf.clone();
+                world_dims = (mw as i32, mh as i32, mz as i32);
+                let mwu = mw as usize;
+                let mhu = mh as usize;
+                for (idx, tid) in cell_turf.iter().enumerate() {
+                    if *tid != u32::MAX {
+                        let x0 = idx % mwu;
+                        let y0 = (idx / mwu) % mhu;
+                        let z0 = idx / (mwu * mhu);
+                        turf_pos_map.insert(*tid, (x0 as i32 + 1, y0 as i32 + 1, z0 as i32 + 1));
                     }
                 }
                 let mut pos = 0usize;
@@ -672,6 +709,13 @@ fn main() {
                 .map(|i| i as u32)
                 .unwrap_or(57),
             t2t_seen: Cell::new(0),
+            grid_turfs: Rc::new(grid_turfs.clone()),
+            turf_pos: Rc::new(turf_pos_map.clone()),
+            world_dims,
+            x_id,
+            y_id,
+            z_id,
+            loc_id_spatial,
             parents_rc: parents_rc.clone(),
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
@@ -845,6 +889,13 @@ fn main() {
                 .map(|i| i as u32)
                 .unwrap_or(57),
             t2t_seen: Cell::new(0),
+            grid_turfs: Rc::new(grid_turfs.clone()),
+            turf_pos: Rc::new(turf_pos_map.clone()),
+            world_dims,
+            x_id,
+            y_id,
+            z_id,
+            loc_id_spatial,
             parents_rc: parents_rc.clone(),
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,

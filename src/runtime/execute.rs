@@ -956,6 +956,117 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     set_var(f, var, v);
                 }
+                0x59 => {
+                    // range(dist, center): objects within Chebyshev distance on the same z.
+                    let center = stack.pop().unwrap_or(Val::null());
+                    let dist = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let mut items: Vec<Val> = Vec::new();
+                    if let Some((cx, cy, cz)) = self.val_coords(f, center) {
+                        let d = dist.max(0);
+                        let n = f.objects.borrow().len();
+                        for i in 0..n {
+                            if items.len() >= 20000 {
+                                break;
+                            }
+                            if let Some((x, y, z)) =
+                                crate::runtime::state::atom_coords(f, i as u32)
+                            {
+                                if z == cz && (x - cx).abs() <= d && (y - cy).abs() <= d {
+                                    items.push(Val {
+                                        tag: 0x29,
+                                        data: i as u32,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let id = f.push_list(items);
+                    stack.push(Val { tag: 0x28, data: id });
+                }
+                0x5a => {
+                    let z = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let y = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let x = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let out = self
+                        .turf_at(x, y, z)
+                        .map(|t| Val { tag: 0x29, data: t })
+                        .unwrap_or(Val::null());
+                    stack.push(out);
+                }
+                0x86 => {
+                    let dir = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let rf = stack.pop().unwrap_or(Val::null());
+                    let mut moved = false;
+                    if rf.tag == 0x29 {
+                        let is_turf = {
+                            let objs = f.objects.borrow();
+                            objs.get(rf.data as usize)
+                                .map(|o| {
+                                    *self
+                                        .class_tags_rc
+                                        .get(o.class_id as usize)
+                                        .unwrap_or(&0x20)
+                                        == 0x0A
+                                })
+                                .unwrap_or(false)
+                        };
+                        if !is_turf {
+                            let step = self.step_dir(f, rf, dir);
+                            if step.tag == 0x29 {
+                                let mut objs = f.objects.borrow_mut();
+                                if let Some(slot) = objs.get_mut(rf.data as usize) {
+                                    slot.fields
+                                        .insert(self.loc_id_spatial, step);
+                                    moved = true;
+                                }
+                            }
+                        }
+                    }
+                    f.flag = moved;
+                }
+                0x90 => {
+                    let dir = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let rf = stack.pop().unwrap_or(Val::null());
+                    stack.push(self.step_dir(f, rf, dir));
+                }
+                0x91 => {
+                    let min = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let target = stack.pop().unwrap_or(Val::null());
+                    let from = stack.pop().unwrap_or(Val::null());
+                    stack.push(self.step_rel(f, from, target, true, min, false));
+                }
+                0x92 => {
+                    let max = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let target = stack.pop().unwrap_or(Val::null());
+                    let from = stack.pop().unwrap_or(Val::null());
+                    stack.push(self.step_rel(f, from, target, true, max, true));
+                }
+                0x93 => {
+                    let target = stack.pop().unwrap_or(Val::null());
+                    let from = stack.pop().unwrap_or(Val::null());
+                    stack.push(self.step_rel(f, from, target, false, 0, false));
+                }
+                0x94 => {
+                    let rf = stack.pop().unwrap_or(Val::null());
+                    let mut seed = self.rng.get();
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    self.rng.set(seed);
+                    let dirs = [1, 4, 5, 2, 6, 10, 8, 9];
+                    let dir = dirs[((seed >> 33) as usize) % 8];
+                    stack.push(self.step_dir(f, rf, dir));
+                }
+                0x95 => {
+                    let b = stack.pop().unwrap_or(Val::null());
+                    let a = stack.pop().unwrap_or(Val::null());
+                    stack.push(Val::num(self.dist_between(f, a, b)));
+                }
+                0x96 => {
+                    let b = stack.pop().unwrap_or(Val::null());
+                    let a = stack.pop().unwrap_or(Val::null());
+                    stack.push(Val::num(self.dir_between(f, a, b)));
+                }
                 0x50 => {
                     let v = *words.get(pc).unwrap_or(&0) as i32;
                     pc += 1;
@@ -969,60 +1080,84 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let _filter = *words.get(pc).unwrap_or(&0);
                     pc += 1;
-                    let coll = stack.pop().unwrap_or(Val::null());
-                    let extra = match kind {
-                        6 | 7 | 8 | 13 | 14 => 1,
-                        19 => 5,
-                        _ => 0,
-                    };
-                    for _ in 0..extra {
-                        stack.pop();
-                    }
+                    let top = stack.pop().unwrap_or(Val::null());
                     let mut items: Vec<Val> = Vec::new();
-                    if coll.tag == 0x28 {
-                        if kind == 20 {
-                            let pos = f
-                                .dmlists
-                                .borrow()
-                                .get(coll.data as usize)
-                                .cloned()
-                                .unwrap_or_default();
-                            for (i, v) in pos.iter().enumerate() {
-                                items.push(Val::num((i + 1) as f32));
-                                items.push(*v);
+                    match kind {
+                        6 => {
+                            let a = stack.pop().unwrap_or(Val::null());
+                            items = self.block_items(f, a, top);
+                        }
+                        7 | 8 | 13 | 14 => {
+                            let dist = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                            items = self.range_items(f, top, dist, kind == 14);
+                        }
+                        19 => {
+                            let mut vals: Vec<f32> =
+                                vec![top.as_f32()];
+                            for _ in 0..5 {
+                                vals.push(stack.pop().unwrap_or(Val::null()).as_f32());
                             }
-                            let m = f
-                                .assoc
-                                .borrow()
-                                .get(coll.data as usize)
-                                .cloned()
-                                .unwrap_or_default();
-                            for (k, v) in m {
-                                items.push(Val { tag: k.0, data: k.1 });
-                                items.push(v);
+                            let (x1, y1, z1) = (
+                                vals[0] as i32,
+                                vals[1] as i32,
+                                vals[2] as i32,
+                            );
+                            let (x2, y2, z2) = (
+                                vals[3] as i32,
+                                vals[4] as i32,
+                                vals[5] as i32,
+                            );
+                            items = self.spatial_bounds_items_pub(f, x1, y1, z1, x2, y2, z2);
+                        }
+                        _ => {
+                            let coll = top;
+                            if coll.tag == 0x28 {
+                                if kind == 20 {
+                                    let pos = f
+                                        .dmlists
+                                        .borrow()
+                                        .get(coll.data as usize)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    for (i, v) in pos.iter().enumerate() {
+                                        items.push(Val::num((i + 1) as f32));
+                                        items.push(*v);
+                                    }
+                                    let m = f
+                                        .assoc
+                                        .borrow()
+                                        .get(coll.data as usize)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    for (k, v) in m {
+                                        items.push(Val { tag: k.0, data: k.1 });
+                                        items.push(v);
+                                    }
+                                } else {
+                                    items = f
+                                        .dmlists
+                                        .borrow()
+                                        .get(coll.data as usize)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let keys: Vec<Val> = f
+                                        .assoc
+                                        .borrow()
+                                        .get(coll.data as usize)
+                                        .map(|m| {
+                                            m.iter()
+                                                .map(|(k, _)| Val { tag: k.0, data: k.1 })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    items.extend(keys);
+                                }
                             }
-                        } else {
-                            items = f
-                                .dmlists
-                                .borrow()
-                                .get(coll.data as usize)
-                                .cloned()
-                                .unwrap_or_default();
-                            let keys: Vec<Val> = f
-                                .assoc
-                                .borrow()
-                                .get(coll.data as usize)
-                                .map(|m| {
-                                    m.iter()
-                                        .map(|(k, _)| Val { tag: k.0, data: k.1 })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            items.extend(keys);
                         }
                     }
                     f.iters.push(IterState { items, index: 0, kind });
                 }
+
 
                 0x53 => {
                     let mut pushed = Val::null();
@@ -1407,7 +1542,7 @@ impl<'a> Vm<'a> {
                     // DbgLine(line): debug metadata, no runtime effect
                     pc += 1;
                 }
-                0x86 | 0x87 | 0x88 | 0x89 => {
+                0x87 | 0x88 | 0x89 => {
                     stack.pop();
                     stack.pop();
                     stack.push(Val::num(0.0));
