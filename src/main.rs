@@ -18,6 +18,7 @@ use format::*;
 use runtime::*;
 
 fn main() {
+    let started = std::time::Instant::now();
     let args: Vec<String> = env::args().collect();
     let path = &args[1];
     let mut lists_off: usize = args
@@ -57,6 +58,11 @@ fn main() {
         .position(|a| a == "--serve")
         .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
         .unwrap_or(0);
+    let mc_deadline = args.iter().position(|a| a == "--until-mc").map(|i| {
+        args.get(i + 1).and_then(|n| n.parse::<u64>().ok()).filter(|&n| n > 0)
+            .expect("--until-mc requires a positive tick limit")
+    });
+    assert!(mc_deadline.is_none() || boot, "--until-mc requires --boot");
     let lenient = args.iter().any(|a| a == "--lenient");
     let disasm_idx: Vec<usize> = args
         .iter()
@@ -77,7 +83,13 @@ fn main() {
     let data = fs::read(path).expect("read dmb");
     let base_dir = std::path::Path::new(path)
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
         .unwrap_or_default();
     if args.iter().any(|a| a == "--entropy") {
         let block = 4096usize;
@@ -379,6 +391,14 @@ fn main() {
     }
 
     let mut defaults: Vec<Vec<(u32, Val)>> = Vec::new();
+    let id_of = |name: &str| {
+        strings.iter().position(|s| s == name).map_or(0xFFFF, |i| i as u32)
+    };
+    let density_id = id_of("density");
+    let dir_id = id_of("dir");
+    let name_id = id_of("name");
+    let opacity_id = id_of("opacity");
+    let type_field = id_of("type");
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
             let mut chain: Vec<usize> = Vec::new();
@@ -422,6 +442,21 @@ fn main() {
                             }
                         }
                     }
+                }
+            }
+            if h.vgen >= 516 && matches!(class_type_tag(&class_paths[i]), 0x08..=0x0B) {
+                let name = l.class_list[i].obj_name;
+                if (name as usize) < strings.len() {
+                    map.insert(name_id, Val { tag: 0x06, data: name });
+                }
+                let flags = l.class_list[i].atom_flags;
+                for (id, mask) in [(density_id, 2), (opacity_id, 1)] {
+                    if id != 0xFFFF {
+                        map.insert(id, Val::num(f32::from(flags & mask != 0)));
+                    }
+                }
+                if dir_id != 0xFFFF {
+                    map.insert(dir_id, Val::num(2.0)); // SOUTH is the atom default direction
                 }
             }
             defaults.push(map.into_iter().collect());
@@ -542,13 +577,26 @@ fn main() {
             let mut extras = 0usize;
             let mut first_turf_class: Option<u32> = None;
             let mut first_area_class: Option<u32> = None;
-            let loc_id = strings.iter().position(|s| s == "loc").map(|i| i as u32);
+            let mut area_ids = HashMap::new();
             let mut cell_turf: Vec<u32> = Vec::with_capacity(cells as usize);
             let mut turf_hist: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
             {
                 let mut o = objects.borrow_mut();
-                for (t, a, e, dup) in &runs {
+                for (t, a, _, dup) in &runs {
                     for _ in 0..*dup {
+                        let area = if let Some(&(0x0B, class_id)) = l.inst_list.get(*a as usize) {
+                            *area_ids.entry(*a).or_insert_with(|| {
+                                first_area_class.get_or_insert(class_id);
+                                let id = o.len() as u32;
+                                let mut fields: HashMap<_, _> = defaults[class_id as usize].iter().copied().collect();
+                                fields.insert(type_field, Val { tag: 0x0B, data: class_id });
+                                o.push(ObjSlot { class_id, fields });
+                                areas += 1;
+                                id
+                            })
+                        } else {
+                            u32::MAX
+                        };
                         let mut turf_id = u32::MAX;
                         if let Some(&(tag, val)) = l.inst_list.get(*t as usize) {
                             if tag == 0x0A || tag == 0x09 || tag == 0x08 {
@@ -562,8 +610,9 @@ fn main() {
                                         fields.insert(*k, *v);
                                     }
                                 }
-                                if let Some(lid) = loc_id {
-                                    fields.insert(lid, Val { tag: 0x29, data: turf_id });
+                                fields.insert(type_field, Val { tag: 0x0A, data: val });
+                                if area != u32::MAX {
+                                    fields.insert(loc_id_spatial, Val::object(area));
                                 }
                                 o.push(ObjSlot { class_id: val, fields });
                                 *turf_hist.entry(val).or_insert(0) += 1;
@@ -571,21 +620,6 @@ fn main() {
                             }
                         }
                         cell_turf.push(turf_id);
-                        if let Some(&(tag, val)) = l.inst_list.get(*a as usize) {
-                            if tag == 0x0B || tag == 0x0A {
-                                if first_area_class.is_none() {
-                                    first_area_class = Some(val);
-                                }
-                                o.push(ObjSlot { class_id: val, fields: HashMap::new() });
-                                areas += 1;
-                            }
-                        }
-                        if *e != 0xFFFF {
-                            if let Some(&(_, val)) = l.inst_list.get(*e as usize) {
-                                o.push(ObjSlot { class_id: val, fields: HashMap::new() });
-                                extras += 1;
-                            }
-                        }
                     }
                 }
                 grid_turfs = cell_turf.clone();
@@ -597,7 +631,11 @@ fn main() {
                         let x0 = idx % mwu;
                         let y0 = (idx / mwu) % mhu;
                         let z0 = idx / (mwu * mhu);
-                        turf_pos_map.insert(*tid, (x0 as i32 + 1, y0 as i32 + 1, z0 as i32 + 1));
+                        let coords = (x0 as i32 + 1, y0 as i32 + 1, z0 as i32 + 1);
+                        turf_pos_map.insert(*tid, coords);
+                        if let Some(area) = o[*tid as usize].fields.get(&loc_id_spatial) {
+                            turf_pos_map.entry(area.data).or_insert(coords);
+                        }
                     }
                 }
                 let mut pos = 0usize;
@@ -605,7 +643,7 @@ fn main() {
                 let mut first_extra_class: Option<u32> = None;
                 for (off, inst) in &l.map_add {
                     pos += *off as usize;
-                    if let Some(&(_, val)) = l.inst_list.get(*inst as usize) {
+                    if let Some(&(tag, val)) = l.inst_list.get(*inst as usize) {
                         if first_extra_class.is_none() {
                             first_extra_class = Some(val);
                         }
@@ -615,9 +653,10 @@ fn main() {
                                 fields.insert(*k, *v);
                             }
                         }
-                        if let (Some(lid), Some(tid)) = (loc_id, cell_turf.get(pos).copied()) {
+                        fields.insert(type_field, Val { tag, data: val });
+                        if let Some(tid) = cell_turf.get(pos).copied() {
                             if tid != u32::MAX {
-                                fields.insert(lid, Val { tag: 0x29, data: tid });
+                                fields.insert(loc_id_spatial, Val::object(tid));
                             }
                         }
                         o.push(ObjSlot { class_id: val, fields });
@@ -681,10 +720,183 @@ fn main() {
         proc_class.push(cid);
         proc_suffix.push(suffix);
     }
-    let type_field: u32 = strings
+    let view_size = layout.as_ref().map_or((15, 15), |l| l.view_size);
+    let vars_id: u32 = strings
         .iter()
-        .position(|x| x == "type")
-        .unwrap_or(37) as u32;
+        .position(|s| s == "vars")
+        .map_or(0xFFFF, |i| i as u32);
+    let mut builtin_var_ids: HashMap<u8, Vec<u32>> = HashMap::new();
+    {
+        let resolve = |names: &[&str]| -> Vec<u32> {
+            names
+                .iter()
+                .filter_map(|n| strings.iter().position(|s| s == n).map(|i| i as u32))
+                .collect()
+        };
+        const DATUM: &[&str] = &["tag", "type", "parent_type", "vars"];
+        const OBJ: &[&str] = &[
+            "animate_movement", "loc", "x", "y", "z", "screen_loc", "pixel_step_size",
+            "bounds", "locs", "step_x", "step_y", "step_size", "bound_x", "bound_y",
+            "bound_width", "bound_height", "glide_size", "vis_contents", "vis_locs",
+            "vis_flags", "particles", "type", "parent_type", "tag", "name", "desc",
+            "suffix", "text", "icon", "icon_state", "overlays", "underlays", "dir",
+            "visibility", "luminosity", "opacity", "density", "layer", "gender",
+            "mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer",
+            "mouse_drop_zone", "verbs", "vars", "contents", "invisibility",
+            "infra_luminosity", "pixel_x", "pixel_y", "mouse_opacity", "pixel_z",
+            "override", "maptext", "maptext_width", "maptext_height", "transform",
+            "alpha", "color", "blend_mode", "appearance", "maptext_x", "maptext_y",
+            "plane", "appearance_flags", "pixel_w", "filters", "render_source",
+            "render_target", "icon_w", "icon_z", "pixloc",
+        ];
+        const MOB: &[&str] = &[
+            "type", "parent_type", "tag", "name", "desc", "suffix", "text", "icon",
+            "icon_state", "overlays", "underlays", "dir", "visibility", "luminosity",
+            "opacity", "density", "layer", "gender", "mouse_over_pointer",
+            "mouse_drag_pointer", "mouse_drop_pointer", "mouse_drop_zone", "verbs",
+            "vars", "contents", "invisibility", "infra_luminosity", "pixel_x",
+            "pixel_y", "mouse_opacity", "pixel_z", "override", "maptext",
+            "maptext_width", "maptext_height", "transform", "alpha", "color",
+            "blend_mode", "appearance", "maptext_x", "maptext_y", "plane",
+            "appearance_flags", "pixel_w", "filters", "render_source", "render_target",
+            "icon_w", "icon_z", "pixloc", "loc", "x", "y", "z", "sight", "client",
+            "group", "ckey", "key", "see_in_dark", "see_invisible", "see_infrared",
+            "pixel_step_size", "animate_movement", "screen_loc", "bounds", "locs",
+            "step_x", "step_y", "step_size", "bound_x", "bound_y", "bound_width",
+            "bound_height", "glide_size", "vis_contents", "vis_locs", "vis_flags",
+            "particles",
+        ];
+        const TURF: &[&str] = &[
+            "loc", "x", "y", "z", "vis_contents", "vis_locs", "vis_flags", "type",
+            "parent_type", "tag", "name", "desc", "suffix", "text", "icon",
+            "icon_state", "overlays", "underlays", "dir", "visibility", "luminosity",
+            "opacity", "density", "layer", "gender", "mouse_over_pointer",
+            "mouse_drag_pointer", "mouse_drop_pointer", "mouse_drop_zone", "verbs",
+            "vars", "contents", "invisibility", "infra_luminosity", "pixel_x",
+            "pixel_y", "mouse_opacity", "pixel_z", "override", "maptext",
+            "maptext_width", "maptext_height", "transform", "alpha", "color",
+            "blend_mode", "appearance", "maptext_x", "maptext_y", "plane",
+            "appearance_flags", "pixel_w", "filters", "render_source", "render_target",
+            "icon_w", "icon_z", "pixloc",
+        ];
+        const AREA: &[&str] = &[
+            "type", "parent_type", "tag", "name", "desc", "suffix", "text", "icon",
+            "icon_state", "overlays", "underlays", "dir", "visibility", "luminosity",
+            "opacity", "density", "layer", "gender", "mouse_over_pointer",
+            "mouse_drag_pointer", "mouse_drop_pointer", "mouse_drop_zone", "verbs",
+            "vars", "contents", "invisibility", "infra_luminosity", "pixel_x",
+            "pixel_y", "mouse_opacity", "pixel_z", "override", "maptext",
+            "maptext_width", "maptext_height", "transform", "alpha", "color",
+            "blend_mode", "appearance", "maptext_x", "maptext_y", "plane",
+            "appearance_flags", "pixel_w", "filters", "render_source", "render_target",
+            "icon_w", "icon_z", "pixloc",
+        ];
+        for (tag, names) in [
+            (0x20u8, DATUM),
+            (0x09, OBJ),
+            (0x08, MOB),
+            (0x0A, TURF),
+            (0x0B, AREA),
+        ] {
+            builtin_var_ids.insert(tag, resolve(names));
+        }
+    }
+    const WORLD_VARS: &[&str] = &[
+        "address", "area", "byond_version", "contents", "cpu", "hub", "hub_password",
+        "internet_address", "log", "loop_checks", "maxx", "maxy", "maxz", "mob",
+        "name", "params", "port", "realtime", "sleep_offline", "status", "system_type",
+        "tick_lag", "time", "turf", "url", "version", "view", "visibility", "timeofday",
+        "host", "game_state", "icon_size", "map_format", "fps", "reachable",
+        "tick_usage", "byond_build",
+    ];
+    let world_var_ids: Vec<u32> = WORLD_VARS
+        .iter()
+        .filter_map(|n| strings.iter().position(|s| s == n).map(|i| i as u32))
+        .collect();
+    let mut class_var_order: Vec<Vec<u32>> = Vec::new();
+    if let Some(l) = &layout {
+        for i in 0..l.class_list.len() {
+            let mut chain: Vec<usize> = Vec::new();
+            let mut ci = i;
+            for _ in 0..64 {
+                chain.push(ci);
+                let p = l.class_list[ci].parent;
+                if p != 0xFFFF && (p as usize) < l.class_list.len() {
+                    ci = p as usize;
+                } else {
+                    break;
+                }
+            }
+            chain.reverse();
+            let mut order: Vec<u32> = Vec::new();
+            let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            for ci in chain {
+                let c = &l.class_list[ci];
+                if c.var_list != 0xFFFF {
+                    if let Some(pairs) = lists.get(c.var_list as usize) {
+                        let mut k = 0usize;
+                        while k + 1 < pairs.len() {
+                            let vi = pairs[k] as usize;
+                            if vi < var_names.len() {
+                                let fid = var_names[vi];
+                                if seen.insert(fid) {
+                                    order.push(fid);
+                                }
+                            }
+                            k += 2;
+                        }
+                    }
+                }
+                if c.overrides != 0xFFFF {
+                    if let Some(ov) = lists.get(c.overrides as usize) {
+                        let mut k = 0usize;
+                        while k < ov.len() {
+                            let vid = ov[k] as usize;
+                            k += 1;
+                            let _ = decode_value_val(ov, &mut k);
+                            if vid < var_names.len() {
+                                let fid = var_names[vid];
+                                if seen.insert(fid) {
+                                    order.push(fid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            class_var_order.push(order);
+        }
+    }
+    let class_var_order = Rc::new(class_var_order);
+    let builtin_var_ids = Rc::new(builtin_var_ids);
+    let world_var_ids = Rc::new(world_var_ids);
+    let vars_proxies = Rc::new(RefCell::new(HashMap::new()));
+
+    let world_name = layout.as_ref().map_or(0xFFFF, |l| l.world_name);
+    let tick_lag = layout.as_ref().filter(|l| l.tick_millis != 0)
+        .map_or(1.0, |l| l.tick_millis as f32 / 100.0);
+    let world = Rc::new(WorldState {
+        time: Cell::new(0.0),
+        tick_lag: Cell::new(tick_lag),
+        log: Cell::new(CONSOLE_LOG),
+        fields: HashMap::from([
+            (id_of("name"), Val { tag: 0x06, data: world_name }),
+            (id_of("maxx"), Val::num(world_dims.0 as f32)),
+            (id_of("maxy"), Val::num(world_dims.1 as f32)),
+            (id_of("maxz"), Val::num(world_dims.2 as f32)),
+            (id_of("port"), Val::num(0.0)),
+            (id_of("host"), Val { tag: 0x06, data: id_of("") }),
+        ]),
+        time_id: id_of("time"),
+        tick_lag_id: id_of("tick_lag"),
+        fps_id: id_of("fps"),
+        log_id: id_of("log"),
+    });
+    let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
+    let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
+        &objects.borrow(),
+        loc_id_spatial,
+    )));
     let proc_index: HashMap<String, usize> = proc_paths
         .iter()
         .enumerate()
@@ -701,6 +913,11 @@ fn main() {
             }
         }
         let mut vm = Vm {
+            name_id,
+            boot_audit: args.iter().any(|a| a == "--boot-audit").then(Default::default),
+            var_names: &var_names,
+            world: world.clone(),
+            mob_classes,
             lists: &lists,
             procs: &proc_infos,
             len_id: strings
@@ -716,6 +933,15 @@ fn main() {
             y_id,
             z_id,
             loc_id_spatial,
+            vars_id,
+            class_var_order: class_var_order.clone(),
+            builtin_var_ids: builtin_var_ids.clone(),
+            world_var_ids: world_var_ids.clone(),
+            vars_proxies: vars_proxies.clone(),
+            density_id,
+            contents: contents.clone(),
+            opacity_id,
+            view_size,
             parents_rc: parents_rc.clone(),
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
@@ -752,6 +978,7 @@ fn main() {
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_init: Cell::new(0),
+            master_completed: Cell::new(None),
             sub_any: Cell::new(0),
             sub_init: Cell::new(0),
             sub_fire: Cell::new(0),
@@ -771,7 +998,7 @@ fn main() {
                 .copied();
             let wnew = proc_index.get("/world/New").copied();
             if let Some(g) = genesis {
-                match vm.call(g, vec![Val::num(0.0)], 0, Val::null()) {
+                match vm.call(g, vec![Val::num(0.0)], 0, WORLD) {
                     Ok(_) => println!("BOOT /world/Genesis ok"),
                     Err(e) => println!("BOOT /world/Genesis error: {e}"),
                 }
@@ -779,7 +1006,7 @@ fn main() {
                 println!("BOOT no /world/Genesis proc");
             }
             if let Some(w) = wnew {
-                match vm.call(w, Vec::new(), 0, Val::null()) {
+                match vm.call(w, Vec::new(), 0, WORLD) {
                     Ok(v) => println!("BOOT /world/New ok result={} (tag 0x{:02x})", v.as_f32(), v.tag),
                     Err(e) => println!("BOOT /world/New error: {e}"),
                 }
@@ -791,12 +1018,25 @@ fn main() {
                 vm.created_cfg.get(),
                 vm.typekey_sets.get()
             );
-            if serve_ticks > 0 {
+            if serve_ticks > 0 || mc_deadline.is_some() {
                 vm.serve = true;
-                for _ in 0..serve_ticks {
-                    vm.drain();
-                    let t = vm.now.get();
-                    vm.now.set(t + 1);
+                if let Some(limit) = mc_deadline {
+                    while vm.master_completed.get().is_none() && vm.now.get() < limit {
+                        vm.drain();
+                        vm.advance_tick();
+                    }
+                    if let Some(tick) = vm.master_completed.get() {
+                        println!("MC initialized at tick {tick}, wall_seconds={:.3}", started.elapsed().as_secs_f64());
+                    } else {
+                        println!("MC initialization timeout at tick {}, wall_seconds={:.3}",
+                            vm.now.get(), started.elapsed().as_secs_f64());
+                    }
+                }
+                if mc_deadline.is_none() || vm.master_completed.get().is_some() {
+                    for _ in 0..serve_ticks {
+                        vm.drain();
+                        vm.advance_tick();
+                    }
                 }
                 println!(
                     "ACTIVITY: proc_calls={} master_Init={} sub_any={} subsystem_Init={} subsystem_fire={} now={} pending={}",
@@ -809,6 +1049,8 @@ fn main() {
                     vm.pending.borrow().len()
                 );
                 println!("ACTIVITY stack_depth={} copy_seen={}", vm.call_stack.borrow().len(), vm.copy_seen.get());
+                println!("CLOCK world_time={} tick_lag={} next_wake={:?}",
+                    vm.world.time.get(), vm.world.tick_lag.get(), vm.pending.borrow().iter().map(|t| t.wake).min());
                 if std::env::var("DM_DEBUG_SUB").is_ok() {
                     let dep_id = vm.strings.iter().position(|s| s == "dependencies").map(|i| i as u32);
                     let dependents_id = vm.strings.iter().position(|s| s == "dependents").map(|i| i as u32);
@@ -849,7 +1091,8 @@ fn main() {
                     let _ = std::fs::write("edge_dump.txt", out);
                 }
                 let errs = vm.err_log.borrow();
-                println!("SERVE: {} errors captured over {} ticks", errs.len(), serve_ticks);
+                vm.print_boot_audit();
+                println!("SERVE: {} errors captured over {} ticks", errs.len(), vm.now.get());
                 let mut seen = std::collections::HashSet::new();
                 let mut shown = 0;
                 for e in errs.iter() {
@@ -881,6 +1124,11 @@ fn main() {
 
     if !exec_seq.is_empty() {
         let vm = Vm {
+            name_id,
+            boot_audit: None,
+            var_names: &var_names,
+            world,
+            mob_classes,
             lists: &lists,
             procs: &proc_infos,
             len_id: strings
@@ -896,6 +1144,15 @@ fn main() {
             y_id,
             z_id,
             loc_id_spatial,
+            vars_id,
+            class_var_order: class_var_order.clone(),
+            builtin_var_ids: builtin_var_ids.clone(),
+            world_var_ids: world_var_ids.clone(),
+            vars_proxies: vars_proxies.clone(),
+            density_id,
+            contents,
+            opacity_id,
+            view_size,
             parents_rc: parents_rc.clone(),
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
@@ -932,6 +1189,7 @@ fn main() {
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_init: Cell::new(0),
+            master_completed: Cell::new(None),
             sub_any: Cell::new(0),
             sub_init: Cell::new(0),
             sub_fire: Cell::new(0),
@@ -945,14 +1203,14 @@ fn main() {
         };
         for idx in &exec_seq {
             match vm.call(*idx, Vec::new(), 0, Val::null()) {
-                Ok(v) => println!("SEQ proc[{idx}] -> {} (tag 0x{:02x})", v.as_f32(), v.tag),
+                Ok(v) => println!("SEQ proc[{idx}] -> {} (tag 0x{:02x})",
+                    if v.tag == 0x06 { vm.string_of(v.data) } else { v.as_f32().to_string() }, v.tag),
                 Err(e) => {
                     println!("SEQ proc[{idx}] error: {e}");
                     break;
                 }
             }
-            let t = vm.now.get();
-            vm.now.set(t + 1);
+            vm.advance_tick();
             vm.drain();
         }
     }

@@ -2,6 +2,33 @@
 
 use super::state::*;
 
+fn file_pattern_matches(mut pattern: &[u8], mut name: &[u8]) -> bool {
+    let mut retry = None;
+    while let Some((&byte, rest)) = name.split_first() {
+        match pattern.split_first() {
+            Some((&b'*', tail)) => {
+                retry = Some((tail, name));
+                pattern = tail;
+            }
+            Some((&token, tail)) if token == byte || token == b'?' && byte != b'.' => {
+                pattern = tail;
+                name = rest;
+            }
+            _ if matches!(pattern.first(), Some(b'?')) && byte == b'.' => {
+                pattern = &pattern[1..];
+            }
+            _ => {
+                let Some((tail, remaining)) = retry else { return false };
+                let Some((_, remaining)) = remaining.split_first() else { return false };
+                retry = Some((tail, remaining));
+                pattern = tail;
+                name = remaining;
+            }
+        }
+    }
+    pattern.iter().all(|&byte| matches!(byte, b'*' | b'?'))
+}
+
 impl<'a> Vm<'a> {
     pub(crate) fn next_u64(&self) -> u64 {
         let mut x = self.rng.get();
@@ -21,6 +48,8 @@ impl<'a> Vm<'a> {
             0x00 => String::new(),
             0x2A => format_val(v, self.strings),
             0x06 => self.string_of(v.data),
+            0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
+            0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
             0x08 | 0x09 | 0x0A | 0x0B | 0x20 => self
                 .class_paths
                 .get(v.data as usize)
@@ -28,6 +57,58 @@ impl<'a> Vm<'a> {
                 .unwrap_or_else(|| format!("type{}", v.tag)),
             _ => format_val(v, self.strings),
         }
+    }
+
+    pub(crate) fn render_interpolation(&self, value: Val, code: u8, article: u8) -> String {
+        if value.tag != 0x29 {
+            return self.render_val(&value);
+        }
+        let objects = self.objects.borrow();
+        let Some(object) = objects.get(value.data as usize) else { return String::new() };
+        let class = object.class_id as usize;
+        let path = self.class_paths.get(class).map_or("", String::as_str);
+        let Some(name) = object.fields.get(&self.name_id) else { return path.to_owned() };
+        let text = self.render_val(name);
+        let atom = matches!(self.class_tags_rc.get(class), Some(0x08..=0x0B));
+        if !atom || text.is_empty() {
+            return text;
+        }
+        let marker = (name.tag == 0x06)
+            .then(|| self.string_raw.get(name.data as usize)).flatten()
+            .and_then(|raw| raw.strip_prefix(&[0xFF])).and_then(|raw| raw.first());
+        let text = if matches!(marker, Some(0x15 | 0x16)) {
+            text.trim_start_matches('\u{fffd}').trim_start_matches(['\u{15}', '\u{16}'])
+        } else { &text };
+        let proper = marker == Some(&0x15) || marker != Some(&0x16)
+            && text.chars().next().is_some_and(char::is_uppercase);
+        if proper || text.is_empty() {
+            return text.to_owned();
+        }
+        let vowel = text.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']);
+        let prefix = match (article, code) {
+            (6, _) if vowel => "an ",
+            (6, _) => "a ",
+            (7, _) if vowel => "An ",
+            (7, _) => "A ",
+            (9, _) | (_, 2) => "The ",
+            (8, _) | (_, 1) => "the ",
+            _ => "",
+        };
+        format!("{prefix}{text}")
+    }
+
+    pub(crate) fn output(&self, target: Val, text: &str) -> Result<(), String> {
+        use std::io::Write;
+
+        if target.tag == 0x27 && target != CONSOLE_LOG {
+            let path = self.resolve_path(&self.string_of(target.data));
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+                .map_err(|err| format!("output to {}: {err}", path.display()))?;
+            writeln!(file, "{text}").map_err(|err| format!("output to {}: {err}", path.display()))?;
+        } else {
+            println!("{text}");
+        }
+        Ok(())
     }
 
     pub(crate) fn string_of(&self, id: u32) -> String {
@@ -75,6 +156,43 @@ impl<'a> Vm<'a> {
             p.push(part);
         }
         p
+    }
+
+    pub(crate) fn flist(&self, value: Val) -> Result<Vec<Val>, String> {
+        // BYOND treats a non-text argument like an omitted path.
+        let path = if value.tag == 0x06 {
+            self.string_of(value.data).replace('\\', "/")
+        } else {
+            String::new()
+        };
+        let (directory, pattern) = path.rsplit_once('/').unwrap_or(("", &path));
+        // BYOND expands wildcards only in the final path component.
+        if directory.contains(['*', '?']) {
+            return Ok(Vec::new());
+        }
+        let directory = self.resolve_path(directory);
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(format!("flist({path:?}): {err}")),
+        };
+        let pattern = if pattern.is_empty() { "*".to_owned() } else { pattern.to_ascii_lowercase() };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("flist({path:?}): {err}"))?;
+            let mut name = entry.file_name().to_string_lossy().into_owned();
+            if !file_pattern_matches(pattern.as_bytes(), name.to_ascii_lowercase().as_bytes()) {
+                continue;
+            }
+            if entry.path().is_dir() {
+                name.push('/');
+            }
+            names.push(name);
+        }
+        names.sort_by_cached_key(|name| (name.to_ascii_lowercase(), name.clone()));
+        Ok(names.into_iter().map(|name| Val { tag: 0x06, data: self.alloc_string(name) }).collect())
     }
 
     pub(crate) fn next_rand(&self) -> f32 {

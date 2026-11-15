@@ -15,6 +15,44 @@ pub(crate) struct Val {
 /// Insertion-ordered associative list contents: (key, value) pairs.
 pub(crate) type Assoc = Vec<((u8, u32), Val)>;
 
+pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
+pub(crate) const CONSOLE_LOG: Val = Val { tag: 0x27, data: u32::MAX };
+
+pub(crate) struct WorldState {
+    pub(crate) time: Cell<f64>,
+    pub(crate) tick_lag: Cell<f32>,
+    pub(crate) log: Cell<Val>,
+    pub(crate) fields: HashMap<u32, Val>,
+    pub(crate) time_id: u32,
+    pub(crate) tick_lag_id: u32,
+    pub(crate) fps_id: u32,
+    pub(crate) log_id: u32,
+}
+
+impl WorldState {
+    fn get(&self, id: u32) -> Val {
+        match id {
+            id if id == self.time_id => Val::num(self.time.get() as f32),
+            id if id == self.tick_lag_id => Val::num(self.tick_lag.get()),
+            id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
+            id if id == self.log_id => self.log.get(),
+            _ => self.fields.get(&id).copied().unwrap_or_else(Val::null),
+        }
+    }
+
+    fn set(&self, id: u32, val: Val) {
+        if id == self.log_id {
+            self.log.set(if val.tag == 0x27 { val } else { CONSOLE_LOG });
+        } else if val.as_f32().is_finite() && val.as_f32() > 0.0 {
+            if id == self.tick_lag_id {
+                self.tick_lag.set(val.as_f32());
+            } else if id == self.fps_id {
+                self.tick_lag.set(10.0 / val.as_f32());
+            }
+        }
+    }
+}
+
 pub(crate) fn assoc_find(a: &Assoc, key: (u8, u32)) -> Option<&Val> {
     a.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
 }
@@ -30,6 +68,9 @@ pub(crate) fn assoc_setv(a: &mut Assoc, key: (u8, u32), val: Val) {
 impl Val {
     pub(crate) fn null() -> Self {
         Val { tag: 0, data: 0 }
+    }
+    pub(crate) fn object(id: u32) -> Self {
+        Val { tag: 0x29, data: id }
     }
     pub(crate) fn num(v: f32) -> Self {
         Val { tag: 0x2A, data: v.to_bits() }
@@ -80,8 +121,15 @@ pub(crate) struct IterState {
     pub(crate) kind: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VarProxy {
+    World,
+    Obj(u32),
+}
+
 #[derive(Clone)]
 pub(crate) struct Frame {
+    pub(crate) world: Rc<WorldState>,
     pub(crate) args: Vec<Val>,
     pub(crate) locals: Vec<Val>,
     pub(crate) src: Val,
@@ -89,6 +137,7 @@ pub(crate) struct Frame {
     pub(crate) dot: Val,
     pub(crate) cache: Cell<Val>,
     pub(crate) cache_key: Cell<Val>,
+    pub(crate) contents: Rc<RefCell<ContentsIndex>>,
     pub(crate) flag: bool,
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
@@ -109,6 +158,11 @@ pub(crate) struct Frame {
     pub(crate) y_id: u32,
     pub(crate) z_id: u32,
     pub(crate) loc_id_spatial: u32,
+    pub(crate) vars_id: u32,
+    pub(crate) class_var_order: Rc<Vec<Vec<u32>>>,
+    pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
+    pub(crate) world_var_ids: Rc<Vec<u32>>,
+    pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
 }
 
 pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
@@ -180,61 +234,218 @@ pub(crate) fn field_target(f: &Frame) -> Option<usize> {
 }
 
 
-/// Follows an atom's `loc` chain up to its containing turf. Returns the turf object id.
+pub(crate) fn object_loc(f: &Frame, id: u32) -> Option<u32> {
+    let objects = f.objects.borrow();
+    let loc = objects.get(id as usize)?.fields.get(&f.loc_id_spatial)?;
+    (loc.tag == 0x29).then_some(loc.data)
+}
+
+pub(crate) fn object_tag(f: &Frame, id: u32) -> u8 {
+    let objects = f.objects.borrow();
+    objects
+        .get(id as usize)
+        .and_then(|slot| f.class_tags.get(slot.class_id as usize))
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
+    if loc.tag == 0x29 {
+        let mut ancestor = Some(loc.data);
+        while let Some(next) = ancestor {
+            if next == id {
+                return;
+            }
+            if !matches!(object_tag(f, next), 0x08 | 0x09) {
+                break;
+            }
+            ancestor = object_loc(f, next);
+        }
+    }
+    let previous = object_loc(f, id);
+    let mut objects = f.objects.borrow_mut();
+    if let Some(slot) = objects.get_mut(id as usize) {
+        slot.fields.insert(f.loc_id_spatial, loc);
+        let mut contents = f.contents.borrow_mut();
+        if let Some(previous) = previous {
+            contents.remove(previous, id);
+        }
+        if loc.tag == 0x29 {
+            contents.insert(loc.data, id);
+        }
+    }
+}
+
+/// BYOND `.vars` returns a *live* associative list of the object's variables:
+/// declared vars in declaration order, then the built-in vars for the class's
+/// object-tree type. Reads/writes through the list alias the object's vars.
+pub(crate) fn make_vars_list(f: &Frame) -> Val {
+    let cache = f.cache.get();
+    let (proxy, cid) = if cache == WORLD || (cache.tag != 0x29 && f.src == WORLD) {
+        (VarProxy::World, None)
+    } else {
+        let oid = if cache.tag == 0x29 {
+            cache.data
+        } else if f.src.tag == 0x29 {
+            f.src.data
+        } else {
+            return Val::null();
+        };
+        let cid = match f.objects.borrow().get(oid as usize) {
+            Some(slot) => slot.class_id as usize,
+            None => return Val::null(),
+        };
+        (VarProxy::Obj(oid), Some(cid))
+    };
+    let mut keys: Vec<Val> = Vec::new();
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    match proxy {
+        VarProxy::World => {
+            for id in f.world_var_ids.iter() {
+                if seen.insert(*id) {
+                    keys.push(Val { tag: 0x06, data: *id });
+                }
+            }
+        }
+        VarProxy::Obj(_) => {
+            let cid = cid.unwrap_or(0);
+            if let Some(order) = f.class_var_order.get(cid) {
+                for id in order {
+                    if seen.insert(*id) {
+                        keys.push(Val { tag: 0x06, data: *id });
+                    }
+                }
+            }
+            let tag = f.class_tags.get(cid).copied().unwrap_or(0x20);
+            if let Some(list) = f.builtin_var_ids.get(&tag) {
+                for id in list {
+                    if seen.insert(*id) {
+                        keys.push(Val { tag: 0x06, data: *id });
+                    }
+                }
+            }
+        }
+    }
+    let id = {
+        let mut lists = f.dmlists.borrow_mut();
+        let id = lists.len() as u32;
+        lists.push(keys);
+        id
+    };
+    {
+        let mut assoc = f.assoc.borrow_mut();
+        while assoc.len() <= id as usize {
+            assoc.push(Vec::new());
+        }
+    }
+    f.vars_proxies.borrow_mut().insert(id, proxy);
+    Val { tag: 0x28, data: id }
+}
+
+fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
+    if id == f.vars_id {
+        return true;
+    }
+    if let Some(order) = f.class_var_order.get(cid) {
+        if order.contains(&id) {
+            return true;
+        }
+    }
+    if let Some(defaults) = f.class_defaults.get(cid) {
+        if defaults.iter().any(|(k, _)| *k == id) {
+            return true;
+        }
+    }
+    let tag = f.class_tags.get(cid).copied().unwrap_or(0x20);
+    if let Some(list) = f.builtin_var_ids.get(&tag) {
+        if list.contains(&id) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
+    match proxy {
+        VarProxy::World => f.world.get(name),
+        VarProxy::Obj(oid) => {
+            let cid = match f.objects.borrow().get(oid as usize) {
+                Some(slot) => slot.class_id as usize,
+                None => return Val::null(),
+            };
+            if name == f.vars_id {
+                let old = f.cache.get();
+                f.cache.set(Val::object(oid));
+                let v = make_vars_list(f);
+                f.cache.set(old);
+                return v;
+            }
+            if !vars_known(f, cid, name) {
+                return Val::null();
+            }
+            let old = f.cache.get();
+            f.cache.set(Val::object(oid));
+            let v = get_var(f, &Var::Field(name));
+            f.cache.set(old);
+            v
+        }
+    }
+}
+
+pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
+    match proxy {
+        VarProxy::World => f.world.set(name, val),
+        VarProxy::Obj(oid) => {
+            let cid = match f.objects.borrow().get(oid as usize) {
+                Some(slot) => slot.class_id as usize,
+                None => return,
+            };
+            if name == f.vars_id || !vars_known(f, cid, name) {
+                return;
+            }
+            let old = f.cache.get();
+            f.cache.set(Val::object(oid));
+            set_var(f, Var::Field(name), val);
+            f.cache.set(old);
+        }
+    }
+}
+
+/// Returns the containing turf through any movable containers.
 pub(crate) fn atom_turf(f: &Frame, id: u32) -> Option<u32> {
     let mut cur = id;
-    for _ in 0..24 {
-        let (tag, loc) = {
-            let objs = f.objects.borrow();
-            let slot = objs.get(cur as usize)?;
-            (
-                f.class_tags
-                    .get(slot.class_id as usize)
-                    .copied()
-                    .unwrap_or(0x20),
-                slot.fields.get(&f.loc_id_spatial).copied(),
-            )
-        };
-        if tag == 0x0A {
-            return Some(cur);
-        }
-        match loc {
-            Some(v) if v.tag == 0x29 => cur = v.data,
-            _ => return None,
+    for _ in 0..f.objects.borrow().len() {
+        match object_tag(f, cur) {
+            0x0A => return Some(cur),
+            0x08 | 0x09 => cur = object_loc(f, cur)?,
+            _ => break,
         }
     }
     None
 }
 
-/// World coordinates of an atom (turf's own coords, or its containing turf's).
+/// Coordinates exposed by atom.x/y/z. Nested movables read zero in these fields.
 pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
-    let t = atom_turf(f, id)?;
-    f.turf_pos.get(&t).copied()
+    let position_id = match object_tag(f, id) {
+        0x0A | 0x0B => id,
+        0x08 | 0x09 => {
+            let loc = object_loc(f, id)?;
+            if object_tag(f, loc) != 0x0A {
+                return None;
+            }
+            loc
+        }
+        _ => return None,
+    };
+    f.turf_pos.get(&position_id).copied()
 }
 
 /// Coordinate delta for a BYOND direction bitfield.
 pub(crate) fn dir_delta(dir: i32) -> (i32, i32, i32) {
-    let dx = if dir & 4 != 0 {
-        1
-    } else if dir & 8 != 0 {
-        -1
-    } else {
-        0
-    };
-    let dy = if dir & 1 != 0 {
-        1
-    } else if dir & 2 != 0 {
-        -1
-    } else {
-        0
-    };
-    let dz = if dir & 16 != 0 {
-        1
-    } else if dir & 32 != 0 {
-        -1
-    } else {
-        0
-    };
+    let axis = |positive, negative| i32::from(dir & positive != 0) - i32::from(dir & negative != 0);
+    let dx = axis(4, 8);
+    let dy = axis(1, 2);
+    let dz = axis(16, 32);
     (dx, dy, dz)
 }
 
@@ -269,6 +480,13 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
             let lst = f.cache.get();
             let key = f.cache_key.get();
             if lst.tag == 0x28 {
+                let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
+                if let Some(proxy) = proxy_opt {
+                    if key.tag == 0x06 {
+                        return vars_value(f, proxy, key.data);
+                    }
+                    return Val::null();
+                }
                 if key.tag == 0x2a {
                     let idx = key.as_f32() as i64;
                     if idx >= 1 {
@@ -315,9 +533,15 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
             }
             Val::null()
         }
-        Var::World => Val::null(),
+        Var::World => WORLD,
         Var::Null => Val::null(),
         Var::Field(id) => {
+            if *id == f.vars_id {
+                return make_vars_list(f);
+            }
+            if f.cache.get() == WORLD {
+                return f.world.get(*id);
+            }
             // `.len` is the built-in length var of a list (real BYOND: 516 accepts
             // `L.len` reads and `L.len = n` resizes the list).
             if *id == f.parent_type_id {
@@ -436,6 +660,13 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             if lst.tag != 0x28 {
                 return;
             }
+            let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
+            if let Some(proxy) = proxy_opt {
+                if key.tag == 0x06 {
+                    vars_set(f, proxy, key.data, val);
+                }
+                return;
+            }
             if key.tag == 0x2a {
                 let idx = key.as_f32() as i64;
                 if idx >= 1 {
@@ -462,6 +693,10 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             }
         }
         Var::Field(id) => {
+            if f.cache.get() == WORLD {
+                f.world.set(id, val);
+                return;
+            }
             if id == f.len_id && f.cache.get().tag == 0x28 {
                 let lid = f.cache.get().data as usize;
                 let mut ls = f.dmlists.borrow_mut();
@@ -472,6 +707,10 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 return;
             }
             if let Some(o) = field_target(f) {
+                if id == f.loc_id_spatial && matches!(object_tag(f, o as u32), 0x08 | 0x09) {
+                    set_loc(f, o as u32, val);
+                    return;
+                }
                 let mut objs = f.objects.borrow_mut();
                 if let Some(slot) = objs.get_mut(o) {
                     slot.fields.insert(id, val);
@@ -507,6 +746,44 @@ pub(crate) fn decode_value_val(words: &[u32], i: &mut usize) -> Val {
 pub(crate) struct ObjSlot {
     pub(crate) class_id: u32,
     pub(crate) fields: HashMap<u32, Val>,
+}
+
+pub(crate) const DELETED_CLASS: u32 = u32::MAX;
+
+/// Direct contents of turfs, areas and movable containers in insertion order.
+#[derive(Default)]
+pub(crate) struct ContentsIndex(HashMap<u32, Vec<u32>>);
+
+impl ContentsIndex {
+    pub(crate) fn from_objects(objects: &[ObjSlot], loc_field: u32) -> Self {
+        let mut index = Self::default();
+        for (id, slot) in objects.iter().enumerate() {
+            if let Some(loc) = slot.fields.get(&loc_field).filter(|loc| loc.tag == 0x29) {
+                index.insert(loc.data, id as u32);
+            }
+        }
+        index
+    }
+
+    pub(crate) fn get(&self, loc: u32) -> &[u32] {
+        self.0.get(&loc).map_or(&[], Vec::as_slice)
+    }
+
+    fn insert(&mut self, loc: u32, id: u32) {
+        self.0.entry(loc).or_default().push(id);
+    }
+
+    fn remove(&mut self, loc: u32, id: u32) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.0.entry(loc) {
+            let ids = entry.get_mut();
+            if let Some(pos) = ids.iter().position(|&item| item == id) {
+                ids.remove(pos);
+            }
+            if ids.is_empty() {
+                entry.remove();
+            }
+        }
+    }
 }
 
 pub(crate) struct ProcInfo {
@@ -558,6 +835,11 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Vm<'a> {
+    pub(crate) name_id: u32,
+    pub(crate) boot_audit: Option<RefCell<super::scheduler::BootAudit>>,
+    pub(crate) var_names: &'a [u32],
+    pub(crate) world: Rc<WorldState>,
+    pub(crate) mob_classes: &'a [u32],
     pub(crate) lists: &'a [Vec<u32>],
     pub(crate) procs: &'a [ProcInfo],
     /// Interned string id of `len` (built-in list length var).
@@ -598,6 +880,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_init: Cell<u32>,
+    pub(crate) master_completed: Cell<Option<u64>>,
     pub(crate) sub_any: Cell<u32>,
     pub(crate) sub_init: Cell<u32>,
     pub(crate) sub_fire: Cell<u32>,
@@ -614,6 +897,15 @@ pub(crate) struct Vm<'a> {
     pub(crate) y_id: u32,
     pub(crate) z_id: u32,
     pub(crate) loc_id_spatial: u32,
+    pub(crate) vars_id: u32,
+    pub(crate) class_var_order: Rc<Vec<Vec<u32>>>,
+    pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
+    pub(crate) world_var_ids: Rc<Vec<u32>>,
+    pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
+    pub(crate) density_id: u32,
+    pub(crate) contents: Rc<RefCell<ContentsIndex>>,
+    pub(crate) opacity_id: u32,
+    pub(crate) view_size: (i32, i32),
     pub(crate) created_cfg: Cell<u32>,
     pub(crate) typekey_sets: Cell<u32>,
     pub(crate) err_log: RefCell<Vec<String>>,
@@ -679,10 +971,11 @@ pub(crate) fn dm_format(pat: &[u8], args: &[Val], strings: &[String]) -> String 
     out
 }
 
-pub(crate) fn dm_format_str(pat: &[u8], args: &[String]) -> String {
+pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u8) -> String) -> String {
     let mut out = String::new();
     let mut ai = 0usize;
     let mut i = 0usize;
+    let mut article = 0;
     while i < pat.len() {
         let b = pat[i];
         if b == 0xFF {
@@ -696,10 +989,12 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[String]) -> String {
                 1..=4 => {
                     if let Some(v) = args.get(ai) {
                         ai += 1;
-                        out.push_str(v);
+                        out.push_str(&render(*v, code, article));
+                        article = 0;
                     }
                 }
                 5 => out.push_str("\t"),
+                6..=9 => article = code,
                 _ => {}
             }
             continue;

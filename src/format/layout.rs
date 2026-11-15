@@ -7,6 +7,7 @@ pub(crate) struct ClassInfo {
     pub(crate) parent: u32,
     pub(crate) obj_name: u32,
     pub(crate) flags: u32,
+    pub(crate) atom_flags: u8,
     pub(crate) var_table: u32,
     pub(crate) initialized_vars: u32,
     pub(crate) initializer: u32,
@@ -78,7 +79,7 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
         if r.p > data.len() {
             return None;
         }
-        out.push(ClassInfo { name, parent, obj_name, flags, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, entry_off: 0 });
+        out.push(ClassInfo { name, parent, obj_name, flags, atom_flags: 0, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, entry_off: 0 });
     }
     Some((out, r.p))
 }
@@ -90,6 +91,7 @@ pub(crate) struct Layout {
     pub(crate) class_count: usize,
     pub(crate) mobtypes: usize,
     pub(crate) mobtype_count: usize,
+    pub(crate) mob_classes: Vec<u32>,
     pub(crate) strings: usize,
     pub(crate) string_count: usize,
     pub(crate) lists: usize,
@@ -100,6 +102,9 @@ pub(crate) struct Layout {
     pub(crate) instances_end: usize,
     pub(crate) map_add: Vec<(u16, u32)>,
     pub(crate) map_add_end: usize,
+    pub(crate) view_size: (i32, i32),
+    pub(crate) world_name: u32,
+    pub(crate) tick_millis: u32,
 }
 
 pub(crate) fn skip_string_entry(data: &[u8], base: usize, p: &mut usize) -> Option<()> {
@@ -208,6 +213,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                 parent: cparent,
                 obj_name: cobj,
                 flags: 0,
+                atom_flags: data[entry_start + 0x24 + sh],
                 var_table: 0,
                 initialized_vars,
                 initializer,
@@ -251,9 +257,11 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         let mut initializer = r.id(h.large);
         let initialized_vars = r.id(h.large);
         let var_table = r.id(h.large);
+        let mut atom_flags = 0;
         let mut var_list = 0xFFFFu32;
         let mut overrides = 0xFFFFu32;
         if h.vgen >= 516 {
+            atom_flags = data.get(r.p - 4).copied().unwrap_or(0);
             r.u32(); // +0x20 unknown
             let mut tail_ids = [0u32; 6];
             for slot in tail_ids.iter_mut() {
@@ -297,6 +305,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             parent: cparent,
             obj_name: cobj,
             flags: 0,
+            atom_flags,
             var_table,
             initialized_vars,
             initializer,
@@ -312,8 +321,9 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     if mobtype_count > 1_000_000 {
         return None;
     }
+    let mut mob_classes = Vec::with_capacity(mobtype_count);
     for _ in 0..mobtype_count {
-        r.id(h.large);
+        mob_classes.push(r.id(h.large));
         r.id(h.large);
         let sf = r.u8();
         if sf >= 0x80 {
@@ -429,11 +439,17 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         if ir.p > data.len() {
             return None;
         }
-        inst_list.push((tag, val));
+        let class_id = if tag == 0x08 {
+            *mob_classes.get(val as usize)?
+        } else {
+            val
+        };
+        inst_list.push((tag, class_id));
     }
 
     let mut map_add: Vec<(u16, u32)> = Vec::new();
     let map_add_start = ir.p;
+    let mut map_add_end = map_add_start;
     if map_add_start + 4 <= data.len() {
         let mut mr = Reader::new(data, map_add_start);
         let mac = mr.u32() as usize;
@@ -447,9 +463,24 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                     break;
                 }
             }
+            map_add_end = mr.p;
         }
     }
-    let map_add_end = map_add_start;
+    // 516 stores world.view as unsigned height and width, including the center.
+    // The standard-object header before them contains nine ids and 17 bytes.
+    let id_bytes = if h.large { 4 } else { 2 };
+    let mut world = Reader::new(data, map_add_end + 6 * id_bytes);
+    let world_name = world.id(h.large);
+    if h.vgen < 368 {
+        world.id(h.large);
+    }
+    let tick_millis = world.u32();
+    let view_offset = map_add_end + 9 * id_bytes + 17;
+    let view_size = data
+        .get(view_offset..view_offset + 2)
+        .filter(|_| h.vgen >= 516)
+        .map(|dims| (i32::from(dims[1]), i32::from(dims[0])))
+        .unwrap_or((15, 15));
     Some(Layout {
         class_list,
         inst_list,
@@ -457,6 +488,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         class_count,
         mobtypes,
         mobtype_count,
+        mob_classes,
         strings,
         string_count,
         lists,
@@ -467,6 +499,9 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         instances_end: ir.p,
         map_add,
         map_add_end,
+        view_size,
+        world_name,
+        tick_millis,
     })
 }
 
