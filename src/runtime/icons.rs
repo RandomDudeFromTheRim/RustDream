@@ -466,7 +466,7 @@ impl Vm<'_> {
         if arg(1).tag != 0 {
             icon = Rc::new(icon.select(
                 &self.render_val(&arg(1)),
-                arg(4).truthy(),
+                self.truthy(&arg(4)),
                 arg(2).as_f32() as i32,
                 arg(3).as_f32() as usize,
             )?);
@@ -632,7 +632,7 @@ impl Vm<'_> {
         };
         let dir = arg(3).as_f32() as i32;
         let frame = (arg(4).as_f32() as usize).max(1);
-        let moving = arg(5).truthy();
+        let moving = self.truthy(&arg(5));
         let tile = source
             .states
             .first()
@@ -813,7 +813,7 @@ impl Vm<'_> {
             return Ok(Val::null());
         }
         let Some(tile) = icon
-            .state(&self.render_val(&arg(3)), arg(6).truthy())
+            .state(&self.render_val(&arg(3)), self.truthy(&arg(6)))
             .and_then(|state| {
                 let dir = arg(4).as_f32() as i32;
                 if state.directions == 1 && !matches!(dir, 0 | 2) {

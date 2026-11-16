@@ -582,6 +582,12 @@ fn main() {
         .position(|s| s == "z")
         .map(|i| i as u32)
         .unwrap_or(0xFFFF);
+    let size_id: u32 = strings
+        .iter()
+        .position(|s| s == "size")
+        .map(|i| i as u32)
+        .unwrap_or(0xFFFF);
+    let vectors: Rc<RefCell<Vec<Vector>>> = Rc::new(RefCell::new(Vec::new()));
     let loc_id_spatial: u32 = strings
         .iter()
         .position(|s| s == "loc")
@@ -985,12 +991,16 @@ fn main() {
             x_id,
             y_id,
             z_id,
+            size_id,
+            vectors: vectors.clone(),
+            genesis_seen: Cell::new(false),
             loc_id_spatial,
             vars_id,
             class_var_order: class_var_order.clone(),
             builtin_var_ids: builtin_var_ids.clone(),
             world_var_ids: world_var_ids.clone(),
             vars_proxies: vars_proxies.clone(),
+            alist_ids: Rc::new(RefCell::new(std::collections::HashSet::new())),
             density_id,
             contents: contents.clone(),
             opacity_id,
@@ -1055,8 +1065,10 @@ fn main() {
                 .or_else(|| proc_index.get("/world/proc/Genesis"))
                 .copied();
             let wnew = proc_index.get("/world/New").copied();
-            if let Some(g) = genesis {
-                match vm.call(g, vec![Val::num(0.0)], 0, WORLD) {
+            if vm.genesis_seen.get() {
+                println!("BOOT /world/Genesis handled by global initializer");
+            } else if let Some(g) = genesis {
+                match vm.call(g, vec![], 0, WORLD) {
                     Ok(_) => println!("BOOT /world/Genesis ok"),
                     Err(e) => println!("BOOT /world/Genesis error: {e}"),
                 }
@@ -1230,12 +1242,16 @@ fn main() {
             x_id,
             y_id,
             z_id,
+            size_id,
+            vectors: vectors.clone(),
+            genesis_seen: Cell::new(false),
             loc_id_spatial,
             vars_id,
             class_var_order: class_var_order.clone(),
             builtin_var_ids: builtin_var_ids.clone(),
             world_var_ids: world_var_ids.clone(),
             vars_proxies: vars_proxies.clone(),
+            alist_ids: Rc::new(RefCell::new(std::collections::HashSet::new())),
             density_id,
             contents,
             opacity_id,

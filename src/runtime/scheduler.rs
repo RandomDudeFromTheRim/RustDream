@@ -123,7 +123,7 @@ impl Vm<'_> {
                     if let Some(object) = objects.get(target.data as usize) {
                         let field = |name: &str| self.strings.iter().position(|s| s == name)
                             .and_then(|id| object.fields.get(&(id as u32))).copied();
-                        counts.initialized_before = Some(field("initialized").is_some_and(|v| v.truthy()));
+                        counts.initialized_before = Some(field("initialized").is_some_and(|v| self.truthy(&v)));
                         counts.flags_before = field("flags").map(|v| v.as_f32());
                     }
                 }
@@ -353,7 +353,7 @@ impl<'a> Vm<'a> {
                 match c.action {
                     ResumeAction::Push => c.stack.push(v),
                     ResumeAction::PushSetFlag => {
-                        c.f.flag = v.truthy();
+                        c.f.flag = self.truthy(&v);
                         c.stack.push(v);
                     }
                     ResumeAction::PushConst(kv) => c.stack.push(kv),

@@ -543,6 +543,46 @@ impl<'a> Vm<'a> {
         let prev_proc = self.cur_proc.get();
         self.cur_proc.set(idx);
         let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
+        if std::env::var("DM_TRACE_LOG").is_ok() {
+            if let Some(path) = self.proc_paths.get(idx) {
+                if path.ends_with("/datum/log_holder/proc/init_logging")
+                    || path.ends_with("/datum/log_holder/proc/init_log_category")
+                    || path.ends_with("/datum/log_holder/proc/assemble_log_category_tree")
+                    || path.ends_with("/datum/log_holder/proc/Log")
+                {
+                    let rendered: Vec<String> = args.iter().take(3).map(|v| self.render_val(v)).collect();
+                    if path.ends_with("/datum/log_holder/proc/init_log_category") {
+                        let subs: Vec<String> = args.get(1).map(|v| {
+                            let items = self.dmlists.borrow().get(v.data as usize).cloned().unwrap_or_default();
+                            items.iter().map(|x| self.render_val(x)).collect()
+                        }).unwrap_or_default();
+                        eprintln!("[log-trace] init_log_category cat={:?} subs={subs:?}", rendered.first());
+                    } else {
+                        eprintln!("[log-trace] depth={depth} path={path} args={rendered:?}");
+                    }
+                }
+            }
+        }
+        if let Some(path) = self.proc_paths.get(idx) {
+            if path == "/world/proc/Genesis" || path == "/world/Genesis" {
+                self.genesis_seen.set(true);
+            }
+        }
+        if std::env::var("DM_TRACE_INIT").is_ok() {
+            if let Some(path) = self.proc_paths.get(idx) {
+                if path == "/world/proc/Genesis"
+                    || path == "/datum/tracy/New"
+                    || path == "/datum/debugger/New"
+                    || path == "/datum/log_holder/Initialize"
+                    || path == "/datum/controller/master/New"
+                {
+                    let rendered: Vec<String> = args.iter().take(3).map(|v| self.render_val(v)).collect();
+                    let chain: Vec<String> = self.call_stack.borrow().iter().rev().take(4)
+                        .filter_map(|i| self.proc_paths.get(*i).cloned()).collect();
+                    eprintln!("[init-trace] depth={depth} path={path} args={rendered:?} chain={chain:?}");
+                }
+            }
+        }
         let code = self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?;
         let nlocals = self.lists.get(p.locals).map(|v| v.len()).unwrap_or(0);
         let nargs = self.lists.get(p.args).map_or(0, |v| v.len() / 4);
@@ -576,12 +616,15 @@ impl<'a> Vm<'a> {
             x_id: self.x_id,
             y_id: self.y_id,
             z_id: self.z_id,
+            size_id: self.size_id,
+            vectors: self.vectors.clone(),
             loc_id_spatial: self.loc_id_spatial,
             vars_id: self.vars_id,
             class_var_order: self.class_var_order.clone(),
             builtin_var_ids: self.builtin_var_ids.clone(),
             world_var_ids: self.world_var_ids.clone(),
             vars_proxies: self.vars_proxies.clone(),
+            alist_ids: self.alist_ids.clone(),
         };
         if let Some(pp) = self.proc_paths.get(idx) {
             if pp.contains("/datum/controller/global_vars/") {

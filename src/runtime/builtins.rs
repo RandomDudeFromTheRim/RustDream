@@ -86,6 +86,13 @@ impl<'a> Vm<'a> {
         Ok(Val { tag: 0x06, data: self.alloc_string(encoded.join("&")) })
     }
 
+    pub(crate) fn truthy(&self, v: &Val) -> bool {
+        if v.tag == 0x06 {
+            return !self.string_of(v.data).is_empty();
+        }
+        v.truthy()
+    }
+
     pub(crate) fn render_val(&self, v: &Val) -> String {
         match v.tag {
             0x00 => String::new(),
@@ -95,6 +102,23 @@ impl<'a> Vm<'a> {
                 .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
             0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
+            0x2b => {
+                let vecs = self.vectors.borrow();
+                match vecs.get(v.data as usize) {
+                    Some(vec) if vec.dim >= 3 => format!(
+                        "vector({},{},{})",
+                        format_val(&Val::num(vec.x), self.strings),
+                        format_val(&Val::num(vec.y), self.strings),
+                        format_val(&Val::num(vec.z), self.strings)
+                    ),
+                    Some(vec) => format!(
+                        "vector({},{})",
+                        format_val(&Val::num(vec.x), self.strings),
+                        format_val(&Val::num(vec.y), self.strings)
+                    ),
+                    None => "vector(0,0)".to_string(),
+                }
+            }
             0x08 | 0x09 | 0x0A | 0x0B | 0x20 => self
                 .class_paths
                 .get(v.data as usize)
@@ -846,6 +870,7 @@ impl<'a> Vm<'a> {
                 }
             }
             0x06 => serde_json::to_string(&self.string_of(v.data)).unwrap_or_else(|_| "null".into()),
+            0x2b => serde_json::to_string(&self.render_val(v)).unwrap_or_else(|_| "\"vector(0,0)\"".into()),
             0x28 => {
                 let assoc = f
                     .assoc

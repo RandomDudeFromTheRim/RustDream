@@ -140,6 +140,16 @@ pub(crate) enum VarProxy {
     Obj(u32),
 }
 
+pub(crate) const VEC_TAG: u8 = 0x2b;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Vector {
+    pub(crate) dim: u8,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: f32,
+}
+
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub(crate) detached_spawn: bool,
@@ -170,12 +180,15 @@ pub(crate) struct Frame {
     pub(crate) x_id: u32,
     pub(crate) y_id: u32,
     pub(crate) z_id: u32,
+    pub(crate) size_id: u32,
+    pub(crate) vectors: Rc<RefCell<Vec<Vector>>>,
     pub(crate) loc_id_spatial: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Rc<Vec<Vec<u32>>>,
     pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
     pub(crate) world_var_ids: Rc<Vec<u32>>,
     pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
+    pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
 }
 
 pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
@@ -643,7 +656,13 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     if let Some(defs) = f.class_defaults.get(cid) {
                         for (k, v) in defs {
                             if k == id {
-                                return *v;
+                                let mut out = *v;
+                                if out.tag == 0x3E {
+                                    if let Some(&tag) = f.class_tags.get(out.data as usize) {
+                                        out.tag = tag;
+                                    }
+                                }
+                                return out;
                             }
                         }
                     }
@@ -654,6 +673,26 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
         Var::World => WORLD,
         Var::Null => Val::null(),
         Var::Field(id) => {
+            let receiver = f.cache.get();
+            if receiver.tag == VEC_TAG {
+                let vecs = f.vectors.borrow();
+                if let Some(vec) = vecs.get(receiver.data as usize) {
+                    if *id == f.x_id {
+                        return Val::num(vec.x);
+                    }
+                    if *id == f.y_id {
+                        return Val::num(vec.y);
+                    }
+                    if *id == f.z_id {
+                        return Val::num(vec.z);
+                    }
+                    if *id == f.size_id {
+                        let z = if vec.dim >= 3 { vec.z } else { 0.0 };
+                        return Val::num((vec.x * vec.x + vec.y * vec.y + z * z).sqrt());
+                    }
+                }
+                return Val::null();
+            }
             if *id == f.vars_id {
                 return make_vars_list(f);
             }
@@ -842,6 +881,20 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             }
         }
         Var::Field(id) => {
+            let receiver = f.cache.get();
+            if receiver.tag == VEC_TAG {
+                let mut vecs = f.vectors.borrow_mut();
+                if let Some(vec) = vecs.get_mut(receiver.data as usize) {
+                    if id == f.x_id {
+                        vec.x = val.as_f32();
+                    } else if id == f.y_id {
+                        vec.y = val.as_f32();
+                    } else if id == f.z_id {
+                        vec.z = val.as_f32();
+                    }
+                }
+                return;
+            }
             if f.cache.get() == WORLD {
                 f.world.set(id, val);
                 return;
@@ -1064,12 +1117,16 @@ pub(crate) struct Vm<'a> {
     pub(crate) x_id: u32,
     pub(crate) y_id: u32,
     pub(crate) z_id: u32,
+    pub(crate) size_id: u32,
+    pub(crate) vectors: Rc<RefCell<Vec<Vector>>>,
+    pub(crate) genesis_seen: Cell<bool>,
     pub(crate) loc_id_spatial: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Rc<Vec<Vec<u32>>>,
     pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
     pub(crate) world_var_ids: Rc<Vec<u32>>,
     pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
+    pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
     pub(crate) density_id: u32,
     pub(crate) contents: Rc<RefCell<ContentsIndex>>,
     pub(crate) opacity_id: u32,
@@ -1185,7 +1242,7 @@ pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
             if f.fract() == 0.0 && f.abs() < 1e15 {
                 format!("{}", f as i64)
             } else {
-                format!("{}", f)
+                super::execute::format_sigfigs(f, 6.0)
             }
         }
         0x06 => strings

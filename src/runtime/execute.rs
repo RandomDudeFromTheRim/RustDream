@@ -173,7 +173,7 @@ impl<'a> Vm<'a> {
                     let l = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let top = *stack.last().unwrap_or(&Val::null());
-                    if top.truthy() {
+                    if self.truthy(&top) {
                         pc = l;
                     } else {
                         stack.pop();
@@ -183,7 +183,7 @@ impl<'a> Vm<'a> {
                     let l = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let top = *stack.last().unwrap_or(&Val::null());
-                    if !top.truthy() {
+                    if !self.truthy(&top) {
                         pc = l;
                     } else {
                         stack.pop();
@@ -197,7 +197,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0d => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    f.flag = v.truthy();
+                    f.flag = self.truthy(&v);
                 }
                 0x0da => {
                     let seed = stack.pop().unwrap_or(Val::null());
@@ -206,7 +206,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0e => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    stack.push(Val::num(if v.truthy() { 0.0 } else { 1.0 }));
+                    stack.push(Val::num(if self.truthy(&v) { 0.0 } else { 1.0 }));
                 }
                 0x0f => {
                     pc = *words.get(pc).unwrap_or(&0) as usize;
@@ -738,7 +738,7 @@ impl<'a> Vm<'a> {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                             return Ok(Outcome::Yielded);
                         }
-                        f.flag = out.truthy();
+                        f.flag = self.truthy(&out);
                     }
                     stack.push(out);
                 }
@@ -810,6 +810,41 @@ impl<'a> Vm<'a> {
                         };
                         let id = f.push_list(out);
                         Val { tag: 0x28, data: id }
+                    } else if a.tag == VEC_TAG || b.tag == VEC_TAG {
+                        let va = vector_of(self, a);
+                        let vb = vector_of(self, b);
+                        match (op, va, vb) {
+                            (0x3e | 0x3f, Some(va), Some(vb)) => {
+                                let dim = va.dim.max(vb.dim);
+                                let sign = if op == 0x3e { 1.0 } else { -1.0 };
+                                stack.push(push_vector(self, dim, [
+                                    va.x + sign * vb.x,
+                                    va.y + sign * vb.y,
+                                    va.z + sign * vb.z,
+                                ]));
+                                continue;
+                            }
+                            (0x40, Some(va), None) if b.tag == 0x2a => {
+                                let k = b.as_f32();
+                                stack.push(push_vector(self, va.dim, [va.x * k, va.y * k, va.z * k]));
+                                continue;
+                            }
+                            (0x41, Some(va), None) if b.tag == 0x2a => {
+                                let k = b.as_f32();
+                                stack.push(push_vector(self, va.dim, [va.x / k, va.y / k, va.z / k]));
+                                continue;
+                            }
+                            _ => {
+                                let (x, y) = (a.as_f32(), b.as_f32());
+                                Val::num(match op {
+                                    0x3f => x - y,
+                                    0x40 => x * y,
+                                    0x41 => x / y,
+                                    0x42 => x % y,
+                                    _ => x.powf(y),
+                                })
+                            }
+                        }
                     } else if op == 0x3e {
                         self.dm_add(f, a, b)
                     } else {
@@ -1501,12 +1536,35 @@ impl<'a> Vm<'a> {
                                     .unwrap_or_else(|| {
                                         let lists = f.dmlists.borrow();
                                         let items = lists.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
-                                        items.get(index as usize - 1).copied().unwrap_or_else(Val::null)
+                                        let offset = index as usize - 1;
+                                        let is_alist = f.alist_ids.borrow().contains(&lst.data);
+                                        items.get(offset).copied().or_else(|| {
+                                            if is_alist {
+                                                return None;
+                                            }
+                                            let entry_offset = offset.checked_sub(items.len())?;
+                                            entries.iter().filter(|&&(key, _)| {
+                                                !items.iter().any(|item| (item.tag, item.data) == key)
+                                            }).nth(entry_offset).map(|&((tag, data), value)| {
+                                                if tag == 0x2a { value } else { Val { tag, data } }
+                                            })
+                                        }).unwrap_or_else(Val::null)
                                     });
                             } else if let Some(value) = entries.iter()
                                 .find_map(|&(key, val)| (key == (idx.tag, idx.data)).then_some(val))
                             {
                                 out = value;
+                            }
+                        }
+                    } else if lst.tag == VEC_TAG {
+                        if let Some(vec) = vector_of(self, lst) {
+                            if idx.tag == 0x2a && idx.as_f32() >= 1.0 && idx.as_f32().fract() == 0.0 {
+                                out = match idx.as_f32() as usize {
+                                    1 => Val::num(vec.x),
+                                    2 => Val::num(vec.y),
+                                    3 if vec.dim >= 3 => Val::num(vec.z),
+                                    _ => Val::null(),
+                                };
                             }
                         }
                     }
@@ -1602,7 +1660,9 @@ impl<'a> Vm<'a> {
                 0x7d => {
                     let ty = stack.pop().unwrap_or(Val::null());
                     let v = stack.pop().unwrap_or(Val::null());
-                    let ok = if matches!(ty.tag, 0x08..=0x0b | 0x20) {
+                    let ok = if ty.tag == 0x59 {
+                        v.tag == VEC_TAG
+                    } else if matches!(ty.tag, 0x08..=0x0b | 0x20) {
                         self.is_object_type(f, v, ty)
                     } else {
                         v.tag != 0
@@ -2270,8 +2330,12 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(if t { 1.0 } else { 0.0 }));
                 }
                 0x3d => {
-                    let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(-x));
+                    let v = stack.pop().unwrap_or(Val::null());
+                    if let Some(vec) = vector_of(self, v) {
+                        stack.push(push_vector(self, vec.dim, [-vec.x, -vec.y, -vec.z]));
+                    } else {
+                        stack.push(Val::num(-v.as_f32()));
+                    }
                 }
                 0x43 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -2645,6 +2709,7 @@ impl<'a> Vm<'a> {
                     entries.reverse();
                     entries.sort_by_key(|((tag, _), _)| if *tag == 0x00 { 1u8 } else { 0u8 });
                     let id = f.push_list(Vec::new());
+                    f.alist_ids.borrow_mut().insert(id);
                     let mut assocs = f.assoc.borrow_mut();
                     while assocs.len() <= id as usize {
                         assocs.push(Vec::new());
@@ -2670,6 +2735,64 @@ impl<'a> Vm<'a> {
                     );
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
+                }
+                0x180 => {
+                    let count = *words.get(pc).ok_or("missing NewVector arg count")? as usize;
+                    pc += 1;
+                    let mut args: Vec<Val> = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        args.push(stack.pop().unwrap_or_else(Val::null));
+                    }
+                    args.reverse();
+                    let mut coords = [0.0f32; 3];
+                    for (i, v) in args.iter().take(3).enumerate() {
+                        coords[i] = v.as_f32();
+                    }
+                    let dim = (count.clamp(2, 3)) as u8;
+                    stack.push(push_vector(self, dim, coords));
+                }
+                0x167 => {
+                    let _argc = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    let flags = stack.pop().unwrap_or_else(Val::null);
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    let mut text = self.json_encode_val(f, &value);
+                    let flag_bits = flags.as_f32();
+                    if flag_bits == 1.0 || flag_bits == 3.0 {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
+                            text = json_pretty_byond(&parsed, 0);
+                        }
+                    }
+                    let id = self.alloc_string(text);
+                    stack.push(Val { tag: 0x06, data: id });
+                }
+                0x2e => {
+                    let pid = self.cur_proc.get();
+                    let r = self.call(pid, Vec::new(), depth + 1, f.src)?;
+                    if self.suspended.get() {
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        return Ok(Outcome::Yielded);
+                    }
+                    stack.push(r);
+                }
+                0x2f => {
+                    let argc = *words.get(pc).ok_or("missing CallSelfArgs count")? as usize;
+                    pc += 1;
+                    let arglist = (argc == u16::MAX as usize).then(|| stack.pop().unwrap_or_else(Val::null));
+                    let argv = if let Some(list) = arglist {
+                        self.bind_arglist(self.cur_proc.get(), list, f)
+                    } else {
+                        let mut args: Vec<Val> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
+                        args.reverse();
+                        args
+                    };
+                    let pid = self.cur_proc.get();
+                    let r = self.call(pid, argv, depth + 1, f.src)?;
+                    if self.suspended.get() {
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        return Ok(Outcome::Yielded);
+                    }
+                    stack.push(r);
                 }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }
@@ -2817,6 +2940,10 @@ impl<'a> Vm<'a> {
         let index = index.as_f32() as usize;
         let text = self.string_of(text.data);
         if index == 0 || index > text.len() {
+            if std::env::var("DM_DEBUG_TEXTIDX").is_ok() {
+                let proc = self.proc_paths.get(self.cur_proc.get()).cloned().unwrap_or_default();
+                eprintln!("[textidx-oob] proc={proc} text={:?} bytes={} index={}", text, text.len(), index);
+            }
             return Err("list index out of bounds".into());
         }
         let character = text.get(index - 1..).and_then(|suffix| suffix.chars().next())
@@ -2832,6 +2959,10 @@ impl<'a> Vm<'a> {
             let receiver = self.read_var(f, base)?;
             f.cache.set(receiver);
             if receiver.tag == 0 && let Var::Field(id) = **member {
+                // BYOND: null.len is 0, but other member reads on null are runtime errors.
+                if id == f.len_id {
+                    return Ok(Val::num(0.0));
+                }
                 return Err(format!("Cannot read null.{}", self.string_of(id)));
             }
             return self.read_var(f, member);
@@ -2916,7 +3047,7 @@ fn roll_text(vm: &Vm<'_>, text: &str) -> Result<f32, String> {
     }
 }
 
-fn format_sigfigs(x: f32, digits: f32) -> String {
+pub(crate) fn format_sigfigs(x: f32, digits: f32) -> String {
     let v = f64::from(x);
     if v.is_nan() {
         return "nan".to_string();
@@ -3066,4 +3197,67 @@ fn render_time_format(
         i += 1;
     }
     out
+}
+
+
+fn push_vector(vm: &Vm<'_>, dim: u8, coords: [f32; 3]) -> Val {
+    let mut vecs = vm.vectors.borrow_mut();
+    let id = vecs.len() as u32;
+    vecs.push(Vector { dim, x: coords[0], y: coords[1], z: coords[2] });
+    Val { tag: VEC_TAG, data: id }
+}
+
+fn vector_of(vm: &Vm<'_>, v: Val) -> Option<Vector> {
+    if v.tag != VEC_TAG {
+        return None;
+    }
+    vm.vectors.borrow().get(v.data as usize).copied()
+}
+
+
+fn json_pretty_byond(value: &serde_json::Value, indent: usize) -> String {
+    let tabs = "\t".repeat(indent);
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return "{}".to_string();
+            }
+            let inner_tabs = "\t".repeat(indent + 1);
+            let mut out = String::from("{\n");
+            let len = map.len();
+            for (i, (k, val)) in map.iter().enumerate() {
+                out.push_str(&inner_tabs);
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+                out.push_str(": ");
+                out.push_str(&json_pretty_byond(val, indent + 1));
+                if i + 1 < len {
+                    out.push_str(", ");
+                }
+                out.push('\n');
+            }
+            out.push_str(&tabs);
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return "[]".to_string();
+            }
+            let inner_tabs = "\t".repeat(indent + 1);
+            let mut out = String::from("[\n");
+            let len = items.len();
+            for (i, val) in items.iter().enumerate() {
+                out.push_str(&inner_tabs);
+                out.push_str(&json_pretty_byond(val, indent + 1));
+                if i + 1 < len {
+                    out.push_str(", ");
+                }
+                out.push('\n');
+            }
+            out.push_str(&tabs);
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
 }
