@@ -21,6 +21,7 @@ fn main() {
     let started = std::time::Instant::now();
     let args: Vec<String> = env::args().collect();
     let path = &args[1];
+    let progress = progress::BootProgress::from_args(&args, started);
     let mut lists_off: usize = args
         .iter()
         .position(|a| a == "--lists")
@@ -63,6 +64,21 @@ fn main() {
             .expect("--until-mc requires a positive tick limit")
     });
     assert!(mc_deadline.is_none() || boot, "--until-mc requires --boot");
+    let queue_trace: Vec<u64> = args.iter().position(|a| a == "--audit-queue").map(|i| {
+        args.get(i + 1).expect("--audit-queue requires a comma-separated tick list")
+            .split(',').map(|tick| tick.parse().expect("invalid --audit-queue tick")).collect()
+    }).unwrap_or_default();
+    assert!(queue_trace.is_empty() || boot, "--audit-queue requires --boot");
+    let headless_round = args.iter().position(|a| a == "--headless-round").map(|i| {
+        args.get(i + 1).and_then(|n| n.parse::<u64>().ok()).filter(|&n| n > 0)
+            .expect("--headless-round requires a positive setup tick limit")
+    });
+    let round_sim = args.iter().position(|a| a == "--round-sim").map(|i| {
+        args.get(i + 1).and_then(|n| n.parse::<u64>().ok())
+            .expect("--round-sim requires a tick count")
+    });
+    assert!(headless_round.is_none() || mc_deadline.is_some(), "--headless-round requires --until-mc");
+    assert!(round_sim.is_none() || headless_round.is_some(), "--round-sim requires --headless-round");
     let lenient = args.iter().any(|a| a == "--lenient");
     let disasm_idx: Vec<usize> = args
         .iter()
@@ -80,6 +96,7 @@ fn main() {
         .and_then(|i| args[i + 1].parse().ok())
         .unwrap_or(usize::MAX);
 
+    if let Some(p) = &progress { p.report("read_dmb", true, || serde_json::Value::Null); }
     let data = fs::read(path).expect("read dmb");
     let base_dir = std::path::Path::new(path)
         .parent()
@@ -183,6 +200,7 @@ fn main() {
         }
     }
 
+    if let Some(p) = &progress { p.report("script_layout", true, || serde_json::Value::Null); }
     let layout = compute_layout(&data, &h);
     if let Some(l) = &layout {
         for (i, c) in l.class_list.iter().take(8).enumerate() {
@@ -543,7 +561,9 @@ fn main() {
         .map(|l| l.class_list.iter().map(|c| c.initializer).collect())
         .unwrap_or_default();
     let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
+    if let Some(p) = &progress { p.report("map_load", true, || serde_json::Value::Null); }
     let mut grid_turfs: Vec<u32> = Vec::new();
+    let mut mapped_areas = Vec::new();
     let mut turf_pos_map: std::collections::HashMap<u32, (i32, i32, i32)> =
         std::collections::HashMap::new();
     let mut world_dims: (i32, i32, i32) = (255, 255, 1);
@@ -591,6 +611,7 @@ fn main() {
                                 let mut fields: HashMap<_, _> = defaults[class_id as usize].iter().copied().collect();
                                 fields.insert(type_field, Val { tag: 0x0B, data: class_id });
                                 o.push(ObjSlot { class_id, fields });
+                                mapped_areas.push((id, class_id));
                                 areas += 1;
                                 id
                             })
@@ -876,6 +897,7 @@ fn main() {
     let tick_lag = layout.as_ref().filter(|l| l.tick_millis != 0)
         .map_or(1.0, |l| l.tick_millis as f32 / 100.0);
     let world = Rc::new(WorldState {
+        grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
         log: Cell::new(CONSOLE_LOG),
@@ -883,7 +905,8 @@ fn main() {
             (id_of("name"), Val { tag: 0x06, data: world_name }),
             (id_of("maxx"), Val::num(world_dims.0 as f32)),
             (id_of("maxy"), Val::num(world_dims.1 as f32)),
-            (id_of("maxz"), Val::num(world_dims.2 as f32)),
+            (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
+            (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
             (id_of("port"), Val::num(0.0)),
             (id_of("host"), Val { tag: 0x06, data: id_of("") }),
         ]),
@@ -891,17 +914,42 @@ fn main() {
         tick_lag_id: id_of("tick_lag"),
         fps_id: id_of("fps"),
         log_id: id_of("log"),
+        maxz_id: id_of("maxz"),
+        default_turf: layout.as_ref().map_or(0xffff, |l| l.world_turf),
+        default_area: layout.as_ref().map_or(0xffff, |l| l.world_area),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
         &objects.borrow(),
         loc_id_spatial,
     )));
-    let proc_index: HashMap<String, usize> = proc_paths
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.clone(), i))
-        .collect();
+    let mut proc_index = HashMap::new();
+    let previous_proc: Vec<_> = proc_paths.iter().enumerate().map(|(i, path)| {
+        let previous = proc_index.insert(path.clone(), i);
+        if path.starts_with('/') { previous } else { None }
+    }).collect();
+    let mut type_ranks = HashMap::new();
+    for (index, path) in class_paths.iter().enumerate() {
+        for ancestor in path.match_indices('/').skip(1).map(|(end, _)| &path[..end]) {
+            type_ranks.entry(ancestor).or_insert(index);
+        }
+        type_ranks.entry(path.as_str()).or_insert(index);
+    }
+    let mut type_order: Vec<_> = (0..class_paths.len()).collect();
+    type_order.sort_by_cached_key(|&index| {
+        let path = &class_paths[index];
+        path.match_indices('/').skip(1).map(|(end, _)| &path[..end]).chain(std::iter::once(path.as_str()))
+            .map(|prefix| type_ranks[prefix]).collect::<Vec<_>>()
+    });
+    let global_initializer = layout.as_ref().map(|layout| layout.global_initializer)
+        .filter(|&id| id != 0xffff && id != u32::MAX);
+    let initialize_globals = |vm: &Vm<'_>| {
+        if let Some(id) = global_initializer {
+            if let Err(error) = vm.call(id as usize, Vec::new(), 0, WORLD) {
+                eprintln!("BOOT global initializer error: {error}");
+            }
+        }
+    };
     if exec_idx != usize::MAX || boot {
         if std::env::var("DM_DEBUG_VAS").is_ok() {
             for key in [
@@ -913,8 +961,15 @@ fn main() {
             }
         }
         let mut vm = Vm {
+            regex_store: RegexStore::new(&strings),
+            icon_store: IconStore {
+                archive: std::path::Path::new(path).with_extension("rsc"),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), icons: Default::default(),
+            },
+            icon_field: id_of("icon"),
             name_id,
-            boot_audit: args.iter().any(|a| a == "--boot-audit").then(Default::default),
+            boot_progress: progress.as_ref(),
+            boot_audit: (headless_round.is_some() || !queue_trace.is_empty() || args.iter().any(|a| a == "--boot-audit")).then(Default::default),
             var_names: &var_names,
             world: world.clone(),
             mob_classes,
@@ -926,9 +981,7 @@ fn main() {
                 .map(|i| i as u32)
                 .unwrap_or(57),
             t2t_seen: Cell::new(0),
-            grid_turfs: Rc::new(grid_turfs.clone()),
-            turf_pos: Rc::new(turf_pos_map.clone()),
-            world_dims,
+            contents_id: id_of("contents"),
             x_id,
             y_id,
             z_id,
@@ -956,6 +1009,8 @@ fn main() {
             proc_class: &proc_class,
             proc_suffix: &proc_suffix,
             proc_index: &proc_index,
+            previous_proc: &previous_proc,
+            type_order: &type_order,
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
@@ -969,7 +1024,6 @@ fn main() {
             lenient: false,
             serve: false,
             gv_newop_seen: Cell::new(0),
-            resume_slot: Cell::new(false),
             suspended: Cell::new(false),
             sleep_seen: Cell::new(0),
             master_new_seen: Cell::new(0),
@@ -991,7 +1045,11 @@ fn main() {
             missing: RefCell::new(std::collections::HashSet::new()),
         };
         vm.lenient = lenient;
+        vm.trace_queue_at(&queue_trace);
+        vm.boot_progress("global_init", true, None);
+        initialize_globals(&vm);
         if boot {
+            vm.boot_progress("genesis", true, None);
             let genesis = proc_index
                 .get("/world/Genesis")
                 .or_else(|| proc_index.get("/world/proc/Genesis"))
@@ -1005,6 +1063,19 @@ fn main() {
             } else {
                 println!("BOOT no /world/Genesis proc");
             }
+            vm.boot_progress("mapped_area_constructors", true, None);
+            for &(id, class_id) in &mapped_areas {
+                let area = Val::object(id);
+                if let Err(error) = vm.run_initializers(class_id, area, 0) {
+                    eprintln!("BOOT mapped area initializer error: {error}");
+                }
+                if let Some(new) = vm.find_new_proc(class_id) {
+                    if let Err(error) = vm.call(new, Vec::new(), 0, area) {
+                        eprintln!("BOOT mapped area New error: {error}");
+                    }
+                }
+            }
+            vm.boot_progress("world_new", true, None);
             if let Some(w) = wnew {
                 match vm.call(w, Vec::new(), 0, WORLD) {
                     Ok(v) => println!("BOOT /world/New ok result={} (tag 0x{:02x})", v.as_f32(), v.tag),
@@ -1026,6 +1097,7 @@ fn main() {
                         vm.advance_tick();
                     }
                     if let Some(tick) = vm.master_completed.get() {
+                        vm.boot_progress("master_ready", true, None);
                         println!("MC initialized at tick {tick}, wall_seconds={:.3}", started.elapsed().as_secs_f64());
                     } else {
                         println!("MC initialization timeout at tick {}, wall_seconds={:.3}",
@@ -1038,6 +1110,12 @@ fn main() {
                         vm.advance_tick();
                     }
                 }
+                let round_result = headless_round.map(|timeout| {
+                    if vm.master_completed.get().is_none() {
+                        return Err(String::from("Master did not complete"));
+                    }
+                    vm.headless_round(timeout, round_sim.unwrap_or(0))
+                });
                 println!(
                     "ACTIVITY: proc_calls={} master_Init={} sub_any={} subsystem_Init={} subsystem_fire={} now={} pending={}",
                     vm.proc_calls.get(),
@@ -1105,6 +1183,10 @@ fn main() {
                         }
                     }
                 }
+                if let Some(Err(error)) = round_result {
+                    eprintln!("ROUND error: {error}");
+                    std::process::exit(1);
+                }
             }
         } else {
             let argv: Vec<Val> = arg_floats.iter().map(|&v| Val::num(v)).collect();
@@ -1124,7 +1206,14 @@ fn main() {
 
     if !exec_seq.is_empty() {
         let vm = Vm {
+            regex_store: RegexStore::new(&strings),
+            icon_store: IconStore {
+                archive: std::path::Path::new(path).with_extension("rsc"),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), icons: Default::default(),
+            },
+            icon_field: id_of("icon"),
             name_id,
+            boot_progress: None,
             boot_audit: None,
             var_names: &var_names,
             world,
@@ -1137,9 +1226,7 @@ fn main() {
                 .map(|i| i as u32)
                 .unwrap_or(57),
             t2t_seen: Cell::new(0),
-            grid_turfs: Rc::new(grid_turfs.clone()),
-            turf_pos: Rc::new(turf_pos_map.clone()),
-            world_dims,
+            contents_id: id_of("contents"),
             x_id,
             y_id,
             z_id,
@@ -1167,6 +1254,8 @@ fn main() {
             proc_class: &proc_class,
             proc_suffix: &proc_suffix,
             proc_index: &proc_index,
+            previous_proc: &previous_proc,
+            type_order: &type_order,
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
@@ -1180,7 +1269,6 @@ fn main() {
             lenient: false,
             serve: false,
             gv_newop_seen: Cell::new(0),
-            resume_slot: Cell::new(false),
             suspended: Cell::new(false),
             sleep_seen: Cell::new(0),
             master_new_seen: Cell::new(0),
@@ -1201,6 +1289,9 @@ fn main() {
             err_log: RefCell::new(Vec::new()),
             missing: RefCell::new(std::collections::HashSet::new()),
         };
+        if exec_idx == usize::MAX && !boot {
+            initialize_globals(&vm);
+        }
         for idx in &exec_seq {
             match vm.call(*idx, Vec::new(), 0, Val::null()) {
                 Ok(v) => println!("SEQ proc[{idx}] -> {} (tag 0x{:02x})",
@@ -1210,6 +1301,7 @@ fn main() {
                     break;
                 }
             }
+            vm.drain();
             vm.advance_tick();
             vm.drain();
         }

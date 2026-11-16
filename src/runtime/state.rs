@@ -16,9 +16,11 @@ pub(crate) struct Val {
 pub(crate) type Assoc = Vec<((u8, u32), Val)>;
 
 pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
+pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
 pub(crate) const CONSOLE_LOG: Val = Val { tag: 0x27, data: u32::MAX };
 
 pub(crate) struct WorldState {
+    pub(crate) grid: RefCell<MapGrid>,
     pub(crate) time: Cell<f64>,
     pub(crate) tick_lag: Cell<f32>,
     pub(crate) log: Cell<Val>,
@@ -27,6 +29,15 @@ pub(crate) struct WorldState {
     pub(crate) tick_lag_id: u32,
     pub(crate) fps_id: u32,
     pub(crate) log_id: u32,
+    pub(crate) maxz_id: u32,
+    pub(crate) default_turf: u32,
+    pub(crate) default_area: u32,
+}
+
+pub(crate) struct MapGrid {
+    pub(crate) dimensions: (i32, i32, i32),
+    pub(crate) turfs: Vec<u32>,
+    pub(crate) positions: HashMap<u32, (i32, i32, i32)>,
 }
 
 impl WorldState {
@@ -36,6 +47,7 @@ impl WorldState {
             id if id == self.tick_lag_id => Val::num(self.tick_lag.get()),
             id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
             id if id == self.log_id => self.log.get(),
+            id if id == self.maxz_id => Val::num(self.grid.borrow().dimensions.2 as f32),
             _ => self.fields.get(&id).copied().unwrap_or_else(Val::null),
         }
     }
@@ -96,6 +108,7 @@ impl Val {
 
 pub(crate) enum Var {
     Arg(usize),
+    Args,
     Local(usize),
     Src,
     Usr,
@@ -129,8 +142,10 @@ pub(crate) enum VarProxy {
 
 #[derive(Clone)]
 pub(crate) struct Frame {
+    pub(crate) detached_spawn: bool,
     pub(crate) world: Rc<WorldState>,
     pub(crate) args: Vec<Val>,
+    pub(crate) args_list: Cell<Option<u32>>,
     pub(crate) locals: Vec<Val>,
     pub(crate) src: Val,
     pub(crate) usr: Val,
@@ -151,9 +166,7 @@ pub(crate) struct Frame {
     pub(crate) parents: Rc<Vec<u32>>,
     pub(crate) class_tags: Rc<Vec<u8>>,
     pub(crate) parent_type_id: u32,
-    pub(crate) grid_turfs: Rc<Vec<u32>>,
-    pub(crate) turf_pos: Rc<std::collections::HashMap<u32, (i32, i32, i32)>>,
-    pub(crate) world_dims: (i32, i32, i32),
+    pub(crate) contents_id: u32,
     pub(crate) x_id: u32,
     pub(crate) y_id: u32,
     pub(crate) z_id: u32,
@@ -189,6 +202,7 @@ pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
             Var::Global(id)
         }
         AM_SRC => Var::Src,
+        AM_ARGS => Var::Args,
         AM_USR => Var::Usr,
         AM_DOT => Var::Dot,
         AM_CACHE => Var::Cache,
@@ -437,7 +451,7 @@ pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
         }
         _ => return None,
     };
-    f.turf_pos.get(&position_id).copied()
+    f.world.grid.borrow().positions.get(&position_id).copied()
 }
 
 /// Coordinate delta for a BYOND direction bitfield.
@@ -467,9 +481,100 @@ pub(crate) fn delta_dir(dx: i32, dy: i32) -> f32 {
     d as f32
 }
 
+impl Frame {
+    pub(crate) fn argument(&self, index: usize) -> Val {
+        let value = if let Some(id) = self.args_list.get() {
+            self.dmlists.borrow().get(id as usize).and_then(|args| args.get(index)).copied()
+        } else {
+            self.args.get(index).copied()
+        };
+        value.unwrap_or_else(Val::null)
+    }
+
+    pub(crate) fn argument_list(&self) -> Val {
+        let id = self.args_list.get().unwrap_or_else(|| {
+            let id = self.push_list(self.args.clone());
+            self.args_list.set(Some(id));
+            id
+        });
+        Val { tag: 0x28, data: id }
+    }
+
+    pub(crate) fn forwarded_args(&self) -> Vec<Val> {
+        self.args_list.get().map_or_else(|| self.args.clone(), |id| self.list_items(id))
+    }
+
+    fn world_atoms<'b>(&'b self, objects: &'b [ObjSlot]) -> impl Iterator<Item = Val> + 'b {
+        objects.iter().enumerate().filter_map(move |(id, object)| {
+            matches!(self.class_tags.get(object.class_id as usize), Some(0x08..=0x0b))
+                .then_some(Val::object(id as u32))
+        })
+    }
+
+    pub(crate) fn list_items(&self, id: u32) -> Vec<Val> {
+        if id == WORLD_CONTENTS.data {
+            return self.world_atoms(&self.objects.borrow()).collect();
+        }
+        let contents = self.contents.borrow();
+        if let Some(area) = contents.area_of_view(id) {
+            return contents.area_items(area).map(Val::object).collect();
+        }
+        self.dmlists.borrow().get(id as usize).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn list_keys(&self, id: u32) -> Vec<Val> {
+        let mut items = self.list_items(id);
+        if let Some(entries) = self.assoc.borrow().get(id as usize) {
+            for &((tag, data), _) in entries {
+                let key = Val { tag, data };
+                if !items.iter().any(|value| val_eq(value, &key)) {
+                    items.push(key);
+                }
+            }
+        }
+        items
+    }
+
+    pub(crate) fn contained_atoms(&self, id: u32) -> Vec<Val> {
+        let contents = self.contents.borrow();
+        if object_tag(self, id) == 0x0b {
+            return contents.area_items(id).map(Val::object).collect();
+        }
+        contents.get(id).iter().copied().map(Val::object).collect()
+    }
+
+    pub(crate) fn area_contents_len(&self, list: u32) -> Option<usize> {
+        let contents = self.contents.borrow();
+        let area = contents.area_of_view(list)?;
+        Some(contents.area_items(area).count())
+    }
+
+    pub(crate) fn area_contents_index(&self, list: u32, key: Val) -> Option<Val> {
+        let contents = self.contents.borrow();
+        let area = contents.area_of_view(list)?;
+        let index = key.as_f32() as usize;
+        Some(index.checked_sub(1).and_then(|index| contents.area_items(area).nth(index))
+            .map_or_else(Val::null, Val::object))
+    }
+
+    pub(crate) fn world_contents_len(&self) -> usize {
+        self.world_atoms(&self.objects.borrow()).count()
+    }
+
+    pub(crate) fn world_contents_index(&self, key: Val) -> Val {
+        let index = key.as_f32();
+        if index >= 1.0 && index.fract() == 0.0 {
+            return self.world_atoms(&self.objects.borrow()).nth(index as usize - 1)
+                .unwrap_or_else(Val::null);
+        }
+        Val::null()
+    }
+}
+
 pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
     match v {
-        Var::Arg(n) => f.args.get(*n).copied().unwrap_or(Val::null()),
+        Var::Arg(n) => f.argument(*n),
+        Var::Args => f.argument_list(),
         Var::Local(n) => f.locals.get(*n).copied().unwrap_or(Val::null()),
         Var::Src => f.src,
         Var::Usr => f.usr,
@@ -479,7 +584,13 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
         Var::CacheIndex => {
             let lst = f.cache.get();
             let key = f.cache_key.get();
+            if lst == WORLD_CONTENTS {
+                return f.world_contents_index(key);
+            }
             if lst.tag == 0x28 {
+                if let Some(value) = f.area_contents_index(lst.data, key) {
+                    return value;
+                }
                 let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                 if let Some(proxy) = proxy_opt {
                     if key.tag == 0x06 {
@@ -488,6 +599,13 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     return Val::null();
                 }
                 if key.tag == 0x2a {
+                    if let Some(a) = f.assoc.borrow().get(lst.data as usize) {
+                        for (k, val) in a {
+                            if k.0 == 0x2a && k.1 == key.data {
+                                return *val;
+                            }
+                        }
+                    }
                     let idx = key.as_f32() as i64;
                     if idx >= 1 {
                         return f
@@ -540,7 +658,24 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                 return make_vars_list(f);
             }
             if f.cache.get() == WORLD {
+                if *id == f.contents_id {
+                    return WORLD_CONTENTS;
+                }
                 return f.world.get(*id);
+            }
+            if *id == f.contents_id && let Some(receiver) = field_target(f)
+                && object_tag(f, receiver as u32) == 0x0b
+            {
+                let area = receiver as u32;
+                let list = f.contents.borrow().area_views.get(&area).copied();
+                let id = list.unwrap_or_else(|| {
+                    let id = f.push_list(Vec::new());
+                    let mut contents = f.contents.borrow_mut();
+                    contents.area_views.insert(area, id);
+                    contents.view_areas.insert(id, area);
+                    id
+                });
+                return Val { tag: 0x28, data: id };
             }
             // `.len` is the built-in length var of a list (real BYOND: 516 accepts
             // `L.len` reads and `L.len = n` resizes the list).
@@ -603,12 +738,19 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     None
                 };
                 if let Some(lst) = subject {
-                    let n = f
-                        .dmlists
-                        .borrow()
-                        .get(lst.data as usize)
-                        .map(|l| l.len())
-                        .unwrap_or(0);
+                    if lst == WORLD_CONTENTS {
+                        return Val::num(f.world_contents_len() as f32);
+                    }
+                    if let Some(count) = f.area_contents_len(lst.data) {
+                        return Val::num(count as f32);
+                    }
+                    let lists = f.dmlists.borrow();
+                    let assocs = f.assoc.borrow();
+                    let items = lists.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
+                    let assoc = assocs.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
+                    let n = items.len() + assoc.iter().filter(|&&(key, _)| {
+                        !items.iter().any(|item| (item.tag, item.data) == key)
+                    }).count();
                     return Val::num(n as f32);
                 }
             }
@@ -640,7 +782,14 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             set_var(f, *rhs, val);
         }
         Var::Arg(n) => {
-            if n < f.args.len() {
+            if let Some(id) = f.args_list.get() {
+                let mut lists = f.dmlists.borrow_mut();
+                let args = &mut lists[id as usize];
+                if n >= args.len() {
+                    args.resize(n + 1, Val::null());
+                }
+                args[n] = val;
+            } else if n < f.args.len() {
                 f.args[n] = val;
             }
         }
@@ -657,7 +806,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         Var::CacheIndex => {
             let lst = f.cache.get();
             let key = f.cache_key.get();
-            if lst.tag != 0x28 {
+            if lst.tag != 0x28 || lst == WORLD_CONTENTS {
                 return;
             }
             let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
@@ -752,7 +901,11 @@ pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 
 /// Direct contents of turfs, areas and movable containers in insertion order.
 #[derive(Default)]
-pub(crate) struct ContentsIndex(HashMap<u32, Vec<u32>>);
+pub(crate) struct ContentsIndex {
+    members: HashMap<u32, Vec<u32>>,
+    area_views: HashMap<u32, u32>,
+    view_areas: HashMap<u32, u32>,
+}
 
 impl ContentsIndex {
     pub(crate) fn from_objects(objects: &[ObjSlot], loc_field: u32) -> Self {
@@ -765,16 +918,29 @@ impl ContentsIndex {
         index
     }
 
+    pub(crate) fn entry_count(&self) -> usize {
+        self.members.values().map(Vec::len).sum()
+    }
+
     pub(crate) fn get(&self, loc: u32) -> &[u32] {
-        self.0.get(&loc).map_or(&[], Vec::as_slice)
+        self.members.get(&loc).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn area_of_view(&self, list: u32) -> Option<u32> {
+        self.view_areas.get(&list).copied()
+    }
+
+    pub(crate) fn area_items(&self, area: u32) -> impl Iterator<Item = u32> + '_ {
+        self.get(area).iter().copied()
+            .flat_map(|turf| std::iter::once(turf).chain(self.get(turf).iter().copied()))
     }
 
     fn insert(&mut self, loc: u32, id: u32) {
-        self.0.entry(loc).or_default().push(id);
+        self.members.entry(loc).or_default().push(id);
     }
 
     fn remove(&mut self, loc: u32, id: u32) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.0.entry(loc) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.members.entry(loc) {
             let ids = entry.get_mut();
             if let Some(pos) = ids.iter().position(|&item| item == id) {
                 ids.remove(pos);
@@ -826,7 +992,6 @@ pub(crate) struct Cont {
 pub(crate) struct TaskState {
     pub(crate) frames: Vec<Cont>,
     pub(crate) wake: u64,
-    pub(crate) call: Option<(usize, Vec<Val>, Val)>,
 }
 
 pub(crate) enum Outcome {
@@ -835,6 +1000,10 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Vm<'a> {
+    pub(crate) regex_store: super::regex::RegexStore,
+    pub(crate) boot_progress: Option<&'a super::progress::BootProgress>,
+    pub(crate) icon_store: super::icons::IconStore<'a>,
+    pub(crate) icon_field: u32,
     pub(crate) name_id: u32,
     pub(crate) boot_audit: Option<RefCell<super::scheduler::BootAudit>>,
     pub(crate) var_names: &'a [u32],
@@ -855,6 +1024,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) proc_class: &'a [u32],
     pub(crate) proc_suffix: &'a [String],
     pub(crate) proc_index: &'a HashMap<String, usize>,
+    pub(crate) previous_proc: &'a [Option<usize>],
+    pub(crate) type_order: &'a [usize],
     pub(crate) proc_paths: &'a [String],
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<Vec<TaskState>>,
@@ -868,7 +1039,6 @@ pub(crate) struct Vm<'a> {
     pub(crate) lenient: bool,
     pub(crate) serve: bool,
     pub(crate) gv_newop_seen: Cell<u32>,
-    pub(crate) resume_slot: Cell<bool>,
     /// Set when a synchronous callee suspended (sleep); the enclosing exec frame must
     /// store its continuation and unwind instead of continuing with a null result.
     pub(crate) suspended: Cell<bool>,
@@ -890,9 +1060,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) parents_rc: Rc<Vec<u32>>,
     pub(crate) class_tags_rc: Rc<Vec<u8>>,
     pub(crate) parent_type_id: u32,
-    pub(crate) grid_turfs: Rc<Vec<u32>>,
-    pub(crate) turf_pos: Rc<std::collections::HashMap<u32, (i32, i32, i32)>>,
-    pub(crate) world_dims: (i32, i32, i32),
+    pub(crate) contents_id: u32,
     pub(crate) x_id: u32,
     pub(crate) y_id: u32,
     pub(crate) z_id: u32,

@@ -1,0 +1,155 @@
+pub(crate) fn html_decode(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut remaining = input;
+    while let Some(amp) = remaining.find('&') {
+        output.push_str(&remaining[..amp]);
+        remaining = &remaining[amp + 1..];
+        // Entity names and numeric byte references are short and ASCII.
+        let end = remaining
+            .bytes()
+            .take(12)
+            .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'#' | b';'))
+            .position(|byte| byte == b';');
+        if let Some(end) = end {
+            if let Some(value) = decode_entity(&remaining[..end]) {
+                output.push(value);
+                remaining = &remaining[end + 1..];
+                continue;
+            }
+        }
+        output.push('&');
+    }
+    output.push_str(remaining);
+    output
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    let byte = match entity {
+        "apos" => return Some('\''),
+        "nbsp" => return Some(' '),
+        "yuml" => return Some(char::REPLACEMENT_CHARACTER),
+        "AElig" => 198,
+        "Aacute" => 193,
+        "Acirc" => 194,
+        "Agrave" => 192,
+        "Aring" => 197,
+        "Atilde" => 195,
+        "Auml" => 196,
+        "Ccedil" => 199,
+        "Eacute" => 201,
+        "Ecirc" => 202,
+        "Egrave" => 200,
+        "Euml" => 203,
+        "Iacute" => 205,
+        "Icirc" => 206,
+        "Igrave" => 204,
+        "Iuml" => 207,
+        "Ntilde" => 209,
+        "Oacute" => 211,
+        "Ocirc" => 212,
+        "Ograve" => 210,
+        "Oslash" => 216,
+        "Otilde" => 213,
+        "Ouml" => 214,
+        "THORN" => 222,
+        "Uacute" => 218,
+        "Ucirc" => 219,
+        "Ugrave" => 217,
+        "Uuml" => 220,
+        "Yacute" => 221,
+        "aacute" => 225,
+        "acirc" => 226,
+        "agrave" => 224,
+        "amp" => 38,
+        "aring" => 229,
+        "atilde" => 227,
+        "auml" => 230,
+        "ccedil" => 231,
+        "cent" => 162,
+        "copy" => 169,
+        "curren" => 164,
+        "deg" => 176,
+        "divide" => 247,
+        "eacute" => 233,
+        "ecirc" => 234,
+        "egrave" => 232,
+        "eth" => 240,
+        "euml" => 235,
+        "gt" => 62,
+        "iacute" => 237,
+        "icirc" => 238,
+        "iexcl" => 161,
+        "igrave" => 236,
+        "iquest" => 191,
+        "iuml" => 239,
+        "laquo" => 171,
+        "lt" => 60,
+        "micro" => 181,
+        "middot" => 183,
+        "ntilde" => 241,
+        "oacute" => 243,
+        "ocirc" => 244,
+        "ograve" => 242,
+        "oslash" => 248,
+        "otilde" => 245,
+        "ouml" => 246,
+        "para" => 182,
+        "plusmn" => 177,
+        "pound" => 163,
+        "quot" => 34,
+        "raquo" => 187,
+        "reg" => 174,
+        "sect" => 167,
+        "szlig" => 223,
+        "thorn" => 254,
+        "times" => 215,
+        "uacute" => 250,
+        "ucirc" => 251,
+        "ugrave" => 249,
+        "uuml" => 252,
+        "yacute" => 253,
+        "yen" => 165,
+        _ => {
+            let digits = entity.strip_prefix('#')?;
+            let (radix, digits) = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => (16, hex),
+                None => (10, digits),
+            };
+            u8::from_str_radix(digits, radix).ok()?
+        }
+    };
+    match byte {
+        32..=126 => Some(char::from(byte)),
+        160 => Some(' '),
+        161..=255 => Some(ansi_character(byte)),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn ansi_character(byte: u8) -> char {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            bytes: *const u8,
+            byte_count: i32,
+            dest: *mut u16,
+            dest_count: i32,
+        ) -> i32;
+    }
+    let mut unit = 0;
+    // Both buffers contain one code unit. Code page zero selects the system ANSI page.
+    let len = unsafe { MultiByteToWideChar(0, 0, &byte, 1, &mut unit, 1) };
+    if len == 1 {
+        char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER)
+    } else {
+        char::REPLACEMENT_CHARACTER
+    }
+}
+
+#[cfg(not(windows))]
+fn ansi_character(byte: u8) -> char {
+    char::from(byte)
+}

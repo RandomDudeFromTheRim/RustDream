@@ -104,6 +104,9 @@ pub(crate) struct Layout {
     pub(crate) map_add_end: usize,
     pub(crate) view_size: (i32, i32),
     pub(crate) world_name: u32,
+    pub(crate) world_turf: u32,
+    pub(crate) world_area: u32,
+    pub(crate) global_initializer: u32,
     pub(crate) tick_millis: u32,
 }
 
@@ -469,7 +472,12 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     // 516 stores world.view as unsigned height and width, including the center.
     // The standard-object header before them contains nine ids and 17 bytes.
     let id_bytes = if h.large { 4 } else { 2 };
-    let mut world = Reader::new(data, map_add_end + 6 * id_bytes);
+    let mut world = Reader::new(data, map_add_end + id_bytes);
+    let world_turf = world.id(h.large);
+    let world_area = world.id(h.large);
+    world.id(h.large); // world proc list
+    let global_initializer = world.id(h.large);
+    world.id(h.large); // world.domain
     let world_name = world.id(h.large);
     if h.vgen < 368 {
         world.id(h.large);
@@ -501,6 +509,9 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         map_add_end,
         view_size,
         world_name,
+        world_turf,
+        world_area,
+        global_initializer,
         tick_millis,
     })
 }

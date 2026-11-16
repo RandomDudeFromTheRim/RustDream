@@ -1,10 +1,18 @@
 //! Runtime values, VM execution, and scheduling.
 
 mod builtins;
+mod colors;
 mod dispatch;
 mod execute;
+mod icons;
+pub(crate) mod progress;
+mod regex;
+mod round;
 mod scheduler;
 mod spatial;
 mod state;
+mod text;
 
 pub(crate) use state::*;
+pub(crate) use icons::IconStore;
+pub(crate) use regex::RegexStore;

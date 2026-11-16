@@ -6,20 +6,109 @@ type Coords = (i32, i32, i32);
 
 impl Vm<'_> {
     pub(crate) fn turf_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
-        let (w, h, d) = self.world_dims;
+        let grid = self.world.grid.borrow();
+        let (w, h, d) = grid.dimensions;
         if x < 1 || y < 1 || z < 1 || x > w || y > h || z > d {
             return None;
         }
         let idx =
             ((z - 1) as usize * h as usize + (y - 1) as usize) * w as usize + (x - 1) as usize;
-        self.grid_turfs
+        grid.turfs
             .get(idx)
             .copied()
             .filter(|&id| id != u32::MAX)
     }
 
+    pub(crate) fn resize_z(&self, f: &Frame, value: Val, depth: usize) -> Result<(), String> {
+        let n = value.as_f32();
+        if !n.is_finite() || n < 1.0 || n.fract() != 0.0 || n >= i32::MAX as f32 {
+            return Err("invalid world.maxz".into());
+        }
+        let new_z = n as i32;
+        let (width, height, old_z) = self.world.grid.borrow().dimensions;
+        if new_z == old_z {
+            return Ok(());
+        }
+        let plane = (width as usize).checked_mul(height as usize).ok_or("map size overflow")?;
+        let size = plane.checked_mul(new_z as usize).ok_or("map size overflow")?;
+        if new_z < old_z {
+            let removed = {
+                let mut grid = self.world.grid.borrow_mut();
+                grid.dimensions.2 = new_z;
+                let split = size.min(grid.turfs.len());
+                let removed = grid.turfs.split_off(split);
+                for id in &removed {
+                    grid.positions.remove(id);
+                }
+                removed
+            };
+            for id in removed.into_iter().filter(|&id| id != u32::MAX) {
+                self.delete_movable(f, id);
+            }
+            return Ok(());
+        }
+
+        let turf_class = self.world.default_turf;
+        let area_class = self.world.default_area;
+        if f.class_tags.get(turf_class as usize) != Some(&0x0a)
+            || f.class_tags.get(area_class as usize) != Some(&0x0b)
+        {
+            return Err("world defaults do not identify a turf and area class".into());
+        }
+        let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
+        let create = |class_id, tag| {
+            let mut fields: HashMap<_, _> = self.class_defaults[class_id as usize].iter().copied().collect();
+            fields.insert(self.type_field, Val { tag, data: class_id });
+            let mut objects = f.objects.borrow_mut();
+            let id = objects.len() as u32;
+            objects.push(ObjSlot { class_id, fields });
+            id
+        };
+        let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
+        let new_turfs = {
+            let mut grid = self.world.grid.borrow_mut();
+            let additional = size.saturating_sub(grid.turfs.len());
+            grid.turfs.try_reserve(additional).map_err(|err| format!("allocating map: {err}"))?;
+            grid.turfs.resize(plane * old_z as usize, u32::MAX);
+            grid.dimensions.2 = new_z;
+            let mut created = Vec::new();
+            for z in old_z + 1..=new_z {
+                for y in 1..=height {
+                    for x in 1..=width {
+                        let id = create(turf_class, 0x0a);
+                        grid.turfs.push(id);
+                        grid.positions.insert(id, (x, y, z));
+                        created.push(id);
+                    }
+                }
+            }
+            grid.positions.entry(area).or_insert((1, 1, old_z + 1));
+            created
+        };
+        for &id in &new_turfs {
+            set_loc(f, id, Val::object(area));
+        }
+        self.boot_progress("z_allocated", true, None);
+        let initialize = |class, id| -> Result<(), String> {
+            let obj = Val::object(id);
+            self.run_initializers(class, obj, depth)?;
+            if let Some(proc) = self.find_new_proc(class) {
+                self.call(proc, Vec::new(), depth + 1, obj)?;
+                self.suspended.set(false);
+            }
+            Ok(())
+        };
+        if existing_area.is_none() {
+            initialize(area_class, area)?;
+        }
+        for id in new_turfs {
+            initialize(turf_class, id)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn block_coords(&self, a: Coords, b: Coords) -> Vec<Val> {
-        let (w, h, d) = self.world_dims;
+        let (w, h, d) = self.world.grid.borrow().dimensions;
         let mut out = Vec::new();
         for z in a.2.min(b.2).max(1)..=a.2.max(b.2).min(d) {
             for y in a.1.min(b.1).max(1)..=a.1.max(b.1).min(h) {
@@ -36,7 +125,10 @@ impl Vm<'_> {
             && b.tag == 0x29
             && object_tag(f, a.data) == 0x0A
             && object_tag(f, b.data) == 0x0A
-            && let (Some(&a), Some(&b)) = (f.turf_pos.get(&a.data), f.turf_pos.get(&b.data))
+            && let (Some(a), Some(b)) = {
+                let grid = f.world.grid.borrow();
+                (grid.positions.get(&a.data).copied(), grid.positions.get(&b.data).copied())
+            }
         {
             return self.block_coords(a, b);
         }
@@ -44,6 +136,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
+        self.regex_store.remove(id);
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
@@ -132,7 +225,7 @@ impl Vm<'_> {
             }
             return out;
         };
-        let (w, h, _) = self.world_dims;
+        let (w, h, _) = self.world.grid.borrow().dimensions;
         let (rx, ry) = if distance.tag == 0 {
             (self.view_size.0 / 2, self.view_size.1 / 2)
         } else {
@@ -236,7 +329,7 @@ impl Vm<'_> {
             return None;
         }
         atom_turf(f, v.data)
-            .and_then(|id| f.turf_pos.get(&id).copied())
+            .and_then(|id| f.world.grid.borrow().positions.get(&id).copied())
             .or_else(|| atom_coords(f, v.data))
     }
 

@@ -4,50 +4,54 @@ use super::state::*;
 use std::cell::Cell;
 
 impl<'a> Vm<'a> {
-    pub(crate) fn call_new(&self, obj: Val, argv: Vec<Val>, depth: usize) -> Result<Val, String> {
-        if depth > 200 {
-            return Err("new depth exceeded".into());
-        }
-        if obj.tag != 0x29 {
-            return Ok(Val::null());
-        }
-        let class_id = {
-            let objs = self.objects.borrow();
-            match objs.get(obj.data as usize) {
-                Some(o) => o.class_id as usize,
-                None => return Ok(Val::null()),
-            }
-        };
-        let mut ci = class_id;
-        for _ in 0..64 {
-            let cp = match self.class_paths.get(ci) {
-                Some(p) => p.clone(),
-                None => break,
-            };
-            if !cp.is_empty() {
-                let want = format!("{}/New", cp);
-                let want2 = format!("{}/proc/New", cp);
-                for (i, p) in self.proc_paths.iter().enumerate() {
-                    if *p == want || *p == want2 {
-                        let _ = self.call(i, argv.clone(), depth + 1, obj)?;
-                        return Ok(obj);
-                    }
-                }
-            }
-            let parent = *self.class_parents.get(ci).unwrap_or(&0xFFFF);
-            if parent == 0xFFFF || parent as usize >= self.class_paths.len() {
-                break;
-            }
-            ci = parent as usize;
-        }
-        Ok(obj)
+    fn world_proc(&self, name: &str) -> Option<usize> {
+        self.proc_index.get(&format!("/world/proc/{name}"))
+            .or_else(|| self.proc_index.get(&format!("/world/{name}"))).copied()
     }
 
-    pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize) -> Result<Val, String> {
+    pub(crate) fn has_call(&self, target: Val, name: &str) -> bool {
+        if target.tag == 0x28 {
+            return matches!(name, "Join" | "Add" | "Remove" | "Find" | "Copy" | "Cut" | "Insert" | "Swap" | "Splice");
+        }
+        let class = if target.tag == 0x29 {
+            self.objects.borrow().get(target.data as usize).map(|slot| slot.class_id)
+        } else if target == WORLD {
+            return self.world_proc(&name.replace(' ', "_")).is_some();
+        } else {
+            None
+        };
+        let name = name.replace(' ', "_");
+        std::iter::successors(class, |class| {
+            self.class_parents.get(*class as usize).copied().filter(|&id| id != 0xffff)
+        }).take(64).any(|class| {
+            self.class_paths.get(class as usize).is_some_and(|path| {
+                self.proc_index.contains_key(&format!("{path}/proc/{name}"))
+                    || self.proc_index.contains_key(&format!("{path}/{name}"))
+            })
+        })
+    }
+
+    pub(crate) fn find_new_proc(&self, class_id: u32) -> Option<usize> {
+        let mut class = class_id as usize;
+        for _ in 0..64 {
+            let path = self.class_paths.get(class)?;
+            if !path.is_empty() {
+                let callback = format!("{path}/New");
+                let explicit = format!("{path}/proc/New");
+                if let Some(proc) = self.proc_index.get(&callback).or_else(|| self.proc_index.get(&explicit)) {
+                    return Some(*proc);
+                }
+            }
+            class = *self.class_parents.get(class)? as usize;
+        }
+        None
+    }
+
+    pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize, arglist: Option<Val>, receiver: Option<Val>) -> Result<Val, String> {
         if std::env::var("DM_DEBUG_MI").is_ok() {
             if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                 if pp.ends_with("/proc/init_subsystem") {
-                    let a0 = f.args.first().copied().unwrap_or(Val::null());
+                    let a0 = f.argument(0);
                     let cls = if a0.tag == 0x29 {
                         self.objects.borrow().get(a0.data as usize)
                             .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
@@ -71,8 +75,16 @@ impl<'a> Vm<'a> {
 
         // Implicit proc calls use the frame src; receiver calls that were not wrapped
         // in an explicit set_cache use whatever receiver the cache holds.
-        let mut target = if matches!(var, Var::StaticProc(_)) {
-            f.src
+        let mut target = if let Some(receiver) = receiver {
+            receiver
+        } else if let Var::StaticProc(id) = &var {
+            let owner = self.proc_class.get(*id as usize).copied();
+            let caller = self.proc_class.get(self.cur_proc.get()).copied();
+            if owner != caller && f.cache.get().tag == 0x29 {
+                f.cache.get()
+            } else {
+                f.src
+            }
         } else {
             f.cache.get()
         };
@@ -97,6 +109,21 @@ impl<'a> Vm<'a> {
                 let mut resolved = id as usize;
                 if let Some(pp) = self.proc_paths.get(resolved) {
                     let name = pp.rsplit('/').next().unwrap_or("").to_string();
+                    let cached = f.cache.get();
+                    if cached.tag == 0x28 {
+                        let owner = self.proc_class.get(resolved).copied();
+                        let class = if target.tag == 0x29 {
+                            self.objects.borrow().get(target.data as usize).map(|slot| slot.class_id)
+                        } else {
+                            None
+                        };
+                        let owned_by_source = std::iter::successors(class, |class| {
+                            self.class_parents.get(*class as usize).copied().filter(|&id| id != 0xffff)
+                        }).take(64).any(|class| Some(class) == owner);
+                        if !owned_by_source && let Some(result) = self.builtin_call(&name, cached, &argv, f) {
+                            return result;
+                        }
+                    }
                     if !name.is_empty() {
                         let mut ci = if target.tag == 0x29 {
                             self.objects
@@ -133,7 +160,8 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
-                r = self.call(resolved, argv.clone(), depth + 1, target)?;
+                let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(resolved, list, f));
+                r = self.call(resolved, args, depth + 1, target)?;
                 if self.suspended.get() {
                     return Ok(Val::null());
                 }
@@ -158,14 +186,15 @@ impl<'a> Vm<'a> {
                 };
                 if cname.starts_with('/') {
                     if let Some(i) = self.proc_index.get(&cname) {
-                        r = self.call(*i, argv.clone(), depth + 1, target)?;
+                        let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(*i, list, f));
+                        r = self.call(*i, args, depth + 1, target)?;
                         if self.suspended.get() {
                             return Ok(Val::null());
                         }
                         dispatched = true;
                     }
                 }
-                let mut found: Option<usize> = None;
+                let mut found = (target == WORLD).then(|| self.world_proc(&cname_path)).flatten();
                 // walk the class chain: <class>/proc/<name> or <class>/<name>
                 let mut ci: Option<usize> = None;
                 if target.tag == 0x29 {
@@ -285,7 +314,8 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    r = self.call(i, argv.clone(), depth + 1, target)?;
+                    let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(i, list, f));
+                    r = self.call(i, args, depth + 1, target)?;
                     if self.suspended.get() {
                         return Ok(Val::null());
                     }
@@ -422,20 +452,17 @@ impl<'a> Vm<'a> {
         if depth > 64 {
             return Err("call depth exceeded".into());
         }
-        if self.resume_slot.get() {
-            self.resume_slot.set(false);
-        } else if let Some(p) = self.procs.get(idx) {
-            if !p.waitfor {
-                self.pending.borrow_mut().push(TaskState {
-                    frames: Vec::new(),
-                    wake: self.now.get(),
-                    call: Some((idx, args.clone(), src)),
-                });
-                return Ok(Val::null());
-            }
-        }
+        let waitfor = self.procs.get(idx).is_none_or(|proc| proc.waitfor);
         self.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
+        if self.boot_progress.is_some() {
+            if let Some(value) = self.diagnose_skip_ship(idx) {
+                return Ok(value);
+            }
+            if self.proc_calls.get() % 8192 == 0 {
+                self.boot_progress("proc", false, None);
+            }
+        }
         if let Some(pp0) = self.proc_paths.get(idx) {
             if pp0.ends_with("/datum/controller/master/New") {
                 self.master_new_seen.set(self.master_new_seen.get() + 1);
@@ -471,7 +498,8 @@ impl<'a> Vm<'a> {
             }
         }
         if let Some(pp) = self.proc_paths.get(idx) {
-            self.audit_call(pp, &args);
+            self.audit_call(pp, src, &args);
+            self.audit_subsystem_init(idx, src, &args, None);
             if pp.ends_with("/datum/controller/master/Initialize") {
                 self.master_init.set(self.master_init.get() + 1);
                 eprintln!("[act] Master.Initialize called");
@@ -517,12 +545,14 @@ impl<'a> Vm<'a> {
         let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
         let code = self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?;
         let nlocals = self.lists.get(p.locals).map(|v| v.len()).unwrap_or(0);
-        let nargs = self.lists.get(p.args).map(|v| v.len()).unwrap_or(args.len());
+        let nargs = self.lists.get(p.args).map_or(0, |v| v.len() / 4);
         let mut argv = args;
-        argv.resize(nargs, Val::null());
+        argv.resize(argv.len().max(nargs), Val::null());
         let mut f = Frame {
+            detached_spawn: false,
             world: self.world.clone(),
             args: argv,
+            args_list: Cell::new(None),
             locals: vec![Val::null(); nlocals],
             src,
             usr: Val::null(),
@@ -542,9 +572,7 @@ impl<'a> Vm<'a> {
             parents: self.parents_rc.clone(),
             class_tags: self.class_tags_rc.clone(),
             parent_type_id: self.parent_type_id,
-            grid_turfs: self.grid_turfs.clone(),
-            turf_pos: self.turf_pos.clone(),
-            world_dims: self.world_dims,
+            contents_id: self.contents_id,
             x_id: self.x_id,
             y_id: self.y_id,
             z_id: self.z_id,
@@ -561,6 +589,12 @@ impl<'a> Vm<'a> {
             }
         }
         self.call_stack.borrow_mut().push(idx);
+        if self.boot_progress.is_some() && self.proc_paths.get(idx).is_some_and(|path| {
+            path == "/datum/controller/master/proc/init_subsystem"
+        }) {
+            self.boot_progress("subsystem_init", true, None);
+        }
+        self.report_boot_ship(idx, &f, None);
         self.audit_reagent_lookup(idx, &f);
         let mut stack: Vec<Val> = Vec::new();
         let out = self.exec(code, &mut f, depth, &mut stack, 0);
@@ -568,15 +602,19 @@ impl<'a> Vm<'a> {
         self.cur_proc.set(prev_proc);
         let result = match out {
             Ok(Outcome::Done(v)) => {
+                self.report_boot_ship(idx, &f, Some(v));
+                if !f.detached_spawn {
+                    self.audit_subsystem_init(idx, f.src, &f.args, Some(true));
+                }
                 self.audit_initializer_outcome(idx, "returned");
                 self.record_completion(idx);
                 Ok(v)
             }
             Ok(Outcome::Yielded) => {
-                // The callee chain suspended (sleep). The enclosing exec frame stores its
-                // own continuation when it sees `suspended`; nothing resumes here.
-                self.suspended.set(true);
-                Ok(Val::null())
+                // A non-waiting proc runs inline until its first yield. Its
+                // continuation is already queued, and its caller receives dot.
+                self.suspended.set(waitfor);
+                Ok(if waitfor { Val::null() } else { f.dot })
             }
             Err(e) => {
                 self.report_frame_error(idx, &f, &e);

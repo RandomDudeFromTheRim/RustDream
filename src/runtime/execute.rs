@@ -9,6 +9,9 @@ impl<'a> Vm<'a> {
         let mut budget: u64 = 0;
         while pc < words.len() {
             budget += 1;
+            if budget % 16384 == 0 && self.boot_progress.is_some() {
+                self.boot_progress("bytecode", false, Some(pc));
+            }
             if budget > 50_000_000 {
                 return Err(format!("instruction budget exceeded at pc {pc}"));
             }
@@ -22,14 +25,17 @@ impl<'a> Vm<'a> {
             pc += 1;
             match op {
                 0x00 => return Ok(Outcome::Done(f.dot)),
-                0x01 => {
-                    let argc = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    let mut nargs: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        nargs.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    nargs.reverse();
+                0x01 | 0xcf => {
+                    let arglist = (op == 0xcf).then(|| stack.pop().unwrap_or_else(Val::null));
+                    let mut nargs = if let Some(list) = arglist {
+                        f.dmlists.borrow().get(list.data as usize).filter(|_| list.tag == 0x28).cloned().unwrap_or_default()
+                    } else {
+                        let argc = *words.get(pc).ok_or("missing constructor argument count")? as usize;
+                        pc += 1;
+                        let mut args: Vec<_> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
+                        args.reverse();
+                        args
+                    };
                     let tp = stack.pop().unwrap_or(Val::null());
                     if tp.tag == 0x28 {
                         let n = nargs
@@ -56,7 +62,10 @@ impl<'a> Vm<'a> {
                         stack.push(Val { tag: 0x27, data: path_id });
                         continue;
                     }
-                    let class_id = if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
+                    let class_id = if tp.tag == 0x06 && self.string_of(tp.data) == "/icon" {
+                        self.class_paths.iter().position(|path| path == "/icon")
+                            .ok_or("DMB is missing its /icon class")? as u32
+                    } else if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
                         && (tp.data as usize) < self.class_paths.len()
                     {
                         tp.data
@@ -102,119 +111,9 @@ impl<'a> Vm<'a> {
                             chain
                         );
                     }
-                    let mut fields: HashMap<u32, Val> = HashMap::new();
-                    if let Some(d) = self.class_defaults.get(class_id as usize) {
-                        for (k, v) in d {
-                            fields.insert(*k, *v);
-                        }
-                    }
-                    {
-                        let tag = self
-                            .class_paths
-                            .get(class_id as usize)
-                            .map(|p| class_type_tag(p))
-                            .unwrap_or(0x20);
-                        fields.insert(self.type_field, Val { tag, data: class_id });
-                    }
-                    let id = {
-                        let mut objs = f.objects.borrow_mut();
-                        objs.push(ObjSlot { class_id, fields });
-                        (objs.len() - 1) as u32
-                    };
-                    let obj = Val { tag: 0x29, data: id };
-                    if matches!(object_tag(f, id), 0x08 | 0x09) {
-                        set_loc(f, id, nargs.first().copied().unwrap_or(Val::null()));
-                    }
-                    self.run_initializers(class_id, obj, depth)?;
-                    self.call_new(obj, nargs, depth)?;
-                    if self.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
-                        return Ok(Outcome::Yielded);
-                    }
-                    stack.push(obj);
-                }
-                0xcf => {
-                    let lst = stack.pop().unwrap_or(Val::null());
-                    let mut nargs: Vec<Val> = Vec::new();
-                    if lst.tag == 0x28 {
-                        nargs = f
-                            .dmlists
-                            .borrow()
-                            .get(lst.data as usize)
-                            .cloned()
-                            .unwrap_or_default();
-                    }
-                    let tp = stack.pop().unwrap_or(Val::null());
-                    if tp.tag == 0x28 {
-                        let n = nargs
-                            .first()
-                            .map(|v| v.as_f32().max(0.0) as usize)
-                            .unwrap_or(0)
-                            .min(1_000_000);
-                        let id = f.push_list(vec![Val::null(); n]);
-                        stack.push(Val { tag: 0x28, data: id });
-                        continue;
-                    }
-                    if tp.tag == 0x27 {
-                        let path_id = nargs
-                            .first()
-                            .map(|v| {
-                                if v.tag == 0x06 {
-                                    v.data
-                                } else {
-                                    let t = self.render_val(v);
-                                    self.alloc_string(t)
-                                }
-                            })
-                            .unwrap_or(0);
-                        stack.push(Val { tag: 0x27, data: path_id });
-                        continue;
-                    }
-                    let class_id = if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
-                        && (tp.data as usize) < self.class_paths.len()
-                    {
-                        tp.data
-                    } else {
-                        // new null()/non-typepath is a runtime error in BYOND; result is null.
-                        // Never silently instantiate class id 0.
-                        stack.push(Val::null());
-                        continue;
-                    };
-                    if self
-                        .class_paths
-                        .get(class_id as usize)
-                        .map(|p| p.contains("config_entry"))
-                        .unwrap_or(false)
-                    {
-                        self.created_cfg.set(self.created_cfg.get() + 1);
-                    }
-                    if self
-                        .class_paths
-                        .get(class_id as usize)
-                        .map(|p| p == "/datum/controller/global_vars")
-                        .unwrap_or(false)
-                        && self.gv_newop_seen.get() < 4
-                    {
-                        self.gv_newop_seen.set(self.gv_newop_seen.get() + 1);
-                        let cs = self.call_stack.borrow();
-                        let chain: Vec<String> = cs
-                            .iter()
-                            .rev()
-                            .take(7)
-                            .map(|i| {
-                                self.proc_paths
-                                    .get(*i)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("proc[{i}]"))
-                            })
-                            .collect();
-                        eprintln!(
-                            "[gvnewop] #{} now={} depth={} chain={:?}",
-                            self.gv_newop_seen.get(),
-                            self.now.get(),
-                            cs.len(),
-                            chain
-                        );
+                    let constructor = self.find_new_proc(class_id);
+                    if let (Some(list), Some(proc)) = (arglist, constructor) {
+                        nargs = self.bind_arglist(proc, list, f);
                     }
                     let mut fields: HashMap<u32, Val> = HashMap::new();
                     if let Some(d) = self.class_defaults.get(class_id as usize) {
@@ -222,25 +121,38 @@ impl<'a> Vm<'a> {
                             fields.insert(*k, *v);
                         }
                     }
-                    {
-                        let tag = self
-                            .class_paths
-                            .get(class_id as usize)
-                            .map(|p| class_type_tag(p))
-                            .unwrap_or(0x20);
-                        fields.insert(self.type_field, Val { tag, data: class_id });
-                    }
+                    let tag = class_type_tag(&self.class_paths[class_id as usize]);
+                    fields.insert(self.type_field, Val { tag, data: class_id });
+                    let location = nargs.first().copied().unwrap_or_else(Val::null);
+                    let replaced_turf = tag == 0x0a && location.tag == 0x29
+                        && f.world.grid.borrow().positions.contains_key(&location.data)
+                        && object_tag(f, location.data) == 0x0a;
                     let id = {
                         let mut objs = f.objects.borrow_mut();
-                        objs.push(ObjSlot { class_id, fields });
-                        (objs.len() - 1) as u32
+                        if replaced_turf {
+                            // A map cell and references to its turf keep the same identity.
+                            let slot = &mut objs[location.data as usize];
+                            if let Some(area) = slot.fields.get(&f.loc_id_spatial) {
+                                fields.insert(f.loc_id_spatial, *area);
+                            }
+                            *slot = ObjSlot { class_id, fields };
+                            location.data
+                        } else {
+                            objs.push(ObjSlot { class_id, fields });
+                            (objs.len() - 1) as u32
+                        }
                     };
                     let obj = Val { tag: 0x29, data: id };
-                    if matches!(object_tag(f, id), 0x08 | 0x09) {
-                        set_loc(f, id, nargs.first().copied().unwrap_or(Val::null()));
+                    if matches!(tag, 0x08 | 0x09) {
+                        set_loc(f, id, location);
                     }
                     self.run_initializers(class_id, obj, depth)?;
-                    self.call_new(obj, nargs, depth)?;
+                    if let Some(proc) = constructor {
+                        if depth > 200 {
+                            return Err("new depth exceeded".into());
+                        }
+                        self.call(proc, nargs, depth + 1, obj)?;
+                    }
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
                         return Ok(Outcome::Yielded);
@@ -250,9 +162,11 @@ impl<'a> Vm<'a> {
                 0x09b => {
                     let dst = stack.pop().unwrap_or(Val::null());
                     let src = stack.pop().unwrap_or(Val::null());
-                    let sp = self.resolve_path(&self.string_of(src.data));
-                    let dp = self.resolve_path(&self.string_of(dst.data));
-                    let ok = std::fs::copy(&sp, &dp).is_ok();
+                    let dp = self.resolve_path(&self.render_val(&dst));
+                    let ok = self.file_bytes(src).is_some_and(|bytes| {
+                        dp.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
+                            && std::fs::write(&dp, bytes).is_ok()
+                    });
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
                 0x0b2 => {
@@ -330,14 +244,12 @@ impl<'a> Vm<'a> {
                 }
                 0x109 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = self.string_of(v.data);
-                    use md5::{Digest, Md5};
-                    let mut h = Md5::new();
-                    h.update(text.as_bytes());
-                    let digest = h.finalize();
-                    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-                    let id = self.alloc_string(hex);
-                    stack.push(Val { tag: 0x06, data: id });
+                    let digest = match v.tag {
+                        0x06 => Some(Self::md5_text(self.string_of(v.data).as_bytes())),
+                        0x0c | 0x27 => self.file_bytes(v).map(|bytes| Self::md5_text(&bytes)),
+                        _ => None,
+                    };
+                    stack.push(digest.map_or_else(Val::null, |text| Val { tag: 0x06, data: self.alloc_string(text) }));
                 }
                 0x10a => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -345,7 +257,7 @@ impl<'a> Vm<'a> {
                     let mut out = Val::null();
                     for (i, p) in self.class_paths.iter().enumerate() {
                         if *p == text {
-                            out = Val { tag: 0x20, data: i as u32 };
+                            out = Val { tag: self.class_tags_rc[i], data: i as u32 };
                             break;
                         }
                     }
@@ -361,12 +273,64 @@ impl<'a> Vm<'a> {
                 0x116 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    for _ in 0..argc {
-                        stack.pop();
+                    let start = stack.len().checked_sub(argc).ok_or("missing external call arguments")?;
+                    let args = stack.split_off(start);
+                    let function = self.render_val(&stack.pop().unwrap_or_else(Val::null));
+                    let library = self.render_val(&stack.pop().unwrap_or_else(Val::null));
+                    let file_name = library.rsplit(['/', '\\']).next().unwrap_or("");
+                    if std::env::var("DM_DEBUG_CALLEXT").is_ok() {
+                        eprintln!("[callext] lib={:?} fn={:?} argc={}", library, function, argc);
                     }
-                    let _func = stack.pop();
-                    let _lib = stack.pop();
-                    stack.push(Val::null());
+                    let val_path = |v: &Val| -> String {
+                        if v.tag == 0x06 || v.tag == 0x27 {
+                            self.string_of(v.data)
+                        } else {
+                            self.render_val(v)
+                        }
+                    };
+                    let result = if matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so") {
+                        let text = match (function.as_str(), args.as_slice()) {
+                            ("file_read", [path, ..]) => {
+                                let path = self.resolve_path(&val_path(path));
+                                Some(std::fs::read_to_string(path).unwrap_or_default())
+                            }
+                            ("file_write", [text, path, ..]) => {
+                                let body = self.render_val(text);
+                                let path = self.resolve_path(&val_path(path));
+                                if let Some(parent) = path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::write(&path, body);
+                                Some(String::new())
+                            }
+                            ("file_append", [text, path, ..]) => {
+                                let body = self.render_val(text);
+                                let path = self.resolve_path(&val_path(path));
+                                if let Some(parent) = path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&path)
+                                    .and_then(|mut fh| std::io::Write::write_all(&mut fh, body.as_bytes()));
+                                Some(String::new())
+                            }
+                            ("file_exists", [path, ..]) => {
+                                let path = self.resolve_path(&val_path(path));
+                                Some(if path.exists() { "true".into() } else { "false".into() })
+                            }
+                            ("hash_file", [algo, path, ..]) if self.render_val(algo) == "md5" => {
+                                let path = self.resolve_path(&self.render_val(path));
+                                Some(std::fs::read(path).map(|bytes| Self::md5_text(&bytes)).unwrap_or_default())
+                            }
+                            _ => None,
+                        };
+                        text.map_or_else(Val::null, |text| Val { tag: 0x06, data: self.alloc_string(text) })
+                    } else {
+                        Val::null()
+                    };
+                    stack.push(result);
                 }
                 0x12 => return Ok(Outcome::Done(stack.pop().unwrap_or(Val::null()))),
                 0x12a => {
@@ -390,13 +354,21 @@ impl<'a> Vm<'a> {
                 0x12c | 0x12e => {
                     pc += 1;
                 }
-                0x130 | 0x131 => {
-                    let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
-                    let start = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
-                    let repl = self.render_val(&stack.pop().unwrap_or(Val::null()));
-                    let needle = self.render_val(&stack.pop().unwrap_or(Val::null()));
-                    let hay = self.render_val(&stack.pop().unwrap_or(Val::null()));
-                    let out = self.replace_text_impl(&hay, &needle, &repl, start, end, op == 0x130);
+                0x130 | 0x131 | 0x151 | 0x152 => {
+                    let end = stack.pop().unwrap_or_else(Val::null);
+                    let start = stack.pop().unwrap_or_else(Val::null);
+                    let repl = stack.pop().unwrap_or_else(Val::null);
+                    let needle = stack.pop().unwrap_or_else(Val::null);
+                    let hay = stack.pop().unwrap_or_else(Val::null);
+                    if self.regex_store.contains(needle) {
+                        stack.push(self.regex_replace(needle, hay, repl, start, end, op >= 0x151)?);
+                        continue;
+                    }
+                    if op >= 0x151 {
+                        return Err(format!("unimplemented opcode 0x{op:x} at word {here}"));
+                    }
+                    let out = self.replace_text_impl(&self.render_val(&hay), &self.render_val(&needle),
+                        &self.render_val(&repl), start.as_f32() as i64, end.as_f32() as i64, op == 0x130);
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -433,10 +405,15 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x13a => {
-                    let _flags = *words.get(pc).unwrap_or(&0);
+                    let count = words[pc];
                     pc += 1;
-                    let _pattern = stack.pop();
-                    stack.push(Val::null());
+                    let flags = if count >= 2 { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
+                    let pattern = if count >= 1 { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
+                    let src = if count == 3 { Some(stack.pop().unwrap_or_else(Val::null)) } else { None };
+                    if count > 3 {
+                        return Err("invalid operand count for RegexNew".into());
+                    }
+                    stack.push(self.regex_new(f, src, pattern, flags)?);
                 }
                 0x13b => {
                     let _args = stack.pop();
@@ -491,9 +468,13 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     stack.push(Val::num(if v.tag == 0x28 { 1.0 } else { 0.0 }));
                 }
+                0x149 => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    f.flag = value.tag == 0x29 && matches!(object_tag(f, value.data), 0x08 | 0x09);
+                }
                 0x148 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = format!("0x{:x}", ((v.tag as u32) << 24) | v.data);
+                    let text = format!("[0x{:x}]", ((v.tag as u32) << 24) | v.data);
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -542,13 +523,18 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x15d => {
-                    let _argc = *words.get(pc).unwrap_or(&0) as usize;
+                    let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let _tz = stack.pop().unwrap_or(Val::null());
-                    let _fmt = stack.pop().unwrap_or(Val::null());
+                    let tzv = if argc >= 3 { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
+                    let fmtv = if argc >= 2 { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
                     let t = stack.pop().unwrap_or(Val::null());
-                    let secs = (t.as_f32() as i64).max(0) / 10;
-                    let out = format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+                    let fmt_text = if fmtv.tag == 0x06 { self.string_of(fmtv.data) } else { String::new() };
+                    let tz_hours = if argc >= 3 { Some(tzv.as_f32()) } else { None };
+                    let out = format_time_text(
+                        if fmt_text.is_empty() { None } else { Some(fmt_text.as_str()) },
+                        t,
+                        tz_hours,
+                    );
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -602,6 +588,7 @@ impl<'a> Vm<'a> {
                     }
                     let d = stack.pop().unwrap_or(Val::null()).as_f32().max(0.0);
                     let wake = self.now.get() + ((d / self.world.tick_lag.get()).ceil() as u64).max(1);
+                    self.audit_master_sleep(here, d, wake);
                     if self.sleep_seen.get() < 12 {
                         self.sleep_seen.set(self.sleep_seen.get() + 1);
                         let cur = self
@@ -623,37 +610,55 @@ impl<'a> Vm<'a> {
                             action: ResumeAction::None,
                         }],
                         wake,
-                        call: None,
                     });
                     return Ok(Outcome::Yielded);
                 }
                 0x25 => {
-                    let l = *words.get(pc).unwrap_or(&0) as usize;
+                    let parent = *words.get(pc).ok_or("missing spawn destination")? as usize;
                     pc += 1;
-                    let wake = self.now.get();
-                    self.pending.borrow_mut().push(TaskState {
-                        frames: vec![Cont {
-                            words: words.to_vec(),
-                            pc: l,
-                            stack: Vec::new(),
-                            f: f.clone(),
-                            proc: self.cur_proc.get(),
-                            action: ResumeAction::None,
-                        }],
-                        wake,
-                        call: None,
-                    });
+                    let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    let mut spawned = f.clone();
+                    spawned.detached_spawn = true;
+                    if delay < 0.0 {
+                        let suspended = self.suspended.replace(false);
+                        let result = self.exec(words, &mut spawned, depth + 1, &mut Vec::new(), pc);
+                        self.suspended.set(suspended);
+                        if let Err(error) = result {
+                            self.report_frame_error(self.cur_proc.get(), &spawned, &error);
+                        }
+                    } else {
+                        let ticks = (delay / self.world.tick_lag.get()).ceil() as u64;
+                        self.pending.borrow_mut().push(TaskState {
+                            frames: vec![Cont {
+                                words: words.to_vec(),
+                                pc,
+                                stack: Vec::new(),
+                                f: spawned,
+                                proc: self.cur_proc.get(),
+                                action: ResumeAction::None,
+                            }],
+                            wake: self.now.get().saturating_add(ticks),
+                        });
+                    }
+                    pc = parent;
+                }
+                0x28 => {
+                    let item = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(Val::num(f32::from(self.is_icon(item))));
                 }
                 0x29 | 0x2a => {
                     let var = decode_var(words, &mut pc);
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
-                    let r = self.invoke(var, argv, f, depth)?;
+                    let arglist = (argc == u16::MAX as usize).then(|| stack.pop().unwrap_or_else(Val::null));
+                    let argv = if let Some(list) = arglist {
+                        f.dmlists.borrow().get(list.data as usize).filter(|_| list.tag == 0x28).cloned().unwrap_or_default()
+                    } else {
+                        let mut args: Vec<_> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
+                        args.reverse();
+                        args
+                    };
+                    let r = self.invoke(var, argv, f, depth, arglist, None)?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -692,33 +697,48 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(r);
                 }
-                0x2c => {
+                0x2c | 0x2d | 0xc9 => {
+                    let arglist = (op == 0xc9).then(|| stack.pop().unwrap_or_else(Val::null));
+                    let argv = if op == 0x2d {
+                        let argc = *words.get(pc).ok_or("missing parent argument count")? as usize;
+                        pc += 1;
+                        let start = stack.len().checked_sub(argc).ok_or("missing parent arguments")?;
+                        stack.split_off(start)
+                    } else if arglist.is_some() {
+                        Vec::new()
+                    } else {
+                        f.forwarded_args()
+                    };
                     let cur = self.cur_proc.get();
                     let mut out = Val::null();
-                    if cur != usize::MAX {
+                    let parent_proc = self.previous_proc.get(cur).copied().flatten().or_else(|| {
                         let cid = *self.proc_class.get(cur).unwrap_or(&0xFFFF);
-                        if cid != 0xFFFF {
-                            let parent = *self.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
-                            if parent != 0xFFFF && (parent as usize) < self.class_paths.len() {
-                                let suffix = self.proc_suffix.get(cur).cloned().unwrap_or_default();
-                                let ppath = &self.class_paths[parent as usize];
-                                let seg = suffix.trim_start_matches('/');
-                                let want = format!("{}{}", ppath, suffix);
-                                let want_proc = format!("{}/proc/{}", ppath, seg);
-                                let found = self
-                                    .proc_index
-                                    .get(&want)
-                                    .or_else(|| self.proc_index.get(&want_proc));
-                                if let Some(pidx) = found {
-                                    out = self.call(*pidx, f.args.clone(), depth + 1, f.src)?;
-                                    if self.suspended.get() {
-                                        self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
-                                        return Ok(Outcome::Yielded);
-                                    }
-                                    f.flag = out.truthy();
-                                }
+                        let suffix = self.proc_suffix.get(cur).map(String::as_str).unwrap_or("");
+                        let seg = suffix.trim_start_matches('/');
+                        let mut parent = *self.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
+                        while parent != 0xFFFF {
+                            let Some(ppath) = self.class_paths.get(parent as usize) else { break };
+                            let want = format!("{}{}", ppath, suffix);
+                            let want_proc = format!("{}/proc/{}", ppath, seg);
+                            let found = self
+                                .proc_index
+                                .get(&want)
+                                .or_else(|| self.proc_index.get(&want_proc));
+                            if let Some(&pidx) = found {
+                                return Some(pidx);
                             }
+                            parent = *self.class_parents.get(parent as usize).unwrap_or(&0xFFFF);
                         }
+                        None
+                    });
+                    if let Some(pidx) = parent_proc {
+                        let argv = arglist.map_or(argv, |list| self.bind_arglist(pidx, list, f));
+                        out = self.call(pidx, argv, depth + 1, f.src)?;
+                        if self.suspended.get() {
+                            self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                            return Ok(Outcome::Yielded);
+                        }
+                        f.flag = out.truthy();
                     }
                     stack.push(out);
                 }
@@ -747,7 +767,7 @@ impl<'a> Vm<'a> {
                 0x34 | 0x35 => {
                     let var = decode_var(words, &mut pc);
                     let v = stack.pop().unwrap_or(Val::null());
-                    set_var(f, var, v);
+                    self.assign(f, var, v, depth)?;
                     if op == 0x35 {
                         stack.push(v);
                     }
@@ -756,6 +776,13 @@ impl<'a> Vm<'a> {
                 0x3e | 0x3f | 0x40 | 0x41 | 0x42 | 0x6a => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
+                    if op == 0x3f && a.tag == 0x28 {
+                        let id = f.push_list(f.list_items(a.data));
+                        let entries = f.assoc.borrow().get(a.data as usize).cloned().unwrap_or_default();
+                        f.assoc.borrow_mut()[id as usize] = entries;
+                        stack.push(self.dm_sub_inplace(f, Val { tag: 0x28, data: id }, b));
+                        continue;
+                    }
                     let list_op = (op == 0x3e || op == 0x3f) && (a.tag == 0x28 || b.tag == 0x28);
                     let r = if list_op {
                         let a_items = if a.tag == 0x28 {
@@ -825,7 +852,7 @@ impl<'a> Vm<'a> {
                 0x35 => {
                     let var = decode_var(words, &mut pc);
                     let v = stack.pop().unwrap_or(Val::null());
-                    set_var(f, var, v);
+                    self.assign(f, var, v, depth)?;
                     stack.push(v);
                 }
                 0x79 => {
@@ -857,52 +884,9 @@ impl<'a> Vm<'a> {
                     pc = dest;
                 }
                 0x97 => {
-                    let cont = stack.pop().unwrap_or(Val::null());
-                    let ty = stack.pop().unwrap_or(Val::null());
-                    let mut out = Val::null();
-                    let tc = ty.data as usize;
-                    let is_sub = |ci: usize| -> bool {
-                        let mut c = ci;
-                        for _ in 0..64 {
-                            if c == tc {
-                                return true;
-                            }
-                            let p = *self.class_parents.get(c).unwrap_or(&0xFFFF);
-                            if p == 0xFFFF || p as usize >= self.class_paths.len() {
-                                return false;
-                            }
-                            c = p as usize;
-                        }
-                        false
-                    };
-                    if cont.tag == 0x28 {
-                        let items = f
-                            .dmlists
-                            .borrow()
-                            .get(cont.data as usize)
-                            .cloned()
-                            .unwrap_or_default();
-                        for it in items {
-                            if it.tag == 0x29 {
-                                let ci = f.objects.borrow().get(it.data as usize).map(|o| o.class_id as usize);
-                                if let Some(ci) = ci {
-                                    if is_sub(ci) {
-                                        out = it;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let objs = f.objects.borrow();
-                        for (i, o) in objs.iter().enumerate() {
-                            if is_sub(o.class_id as usize) {
-                                out = Val { tag: 0x29, data: i as u32 };
-                                break;
-                            }
-                        }
-                    }
-                    stack.push(out);
+                    let container = stack.pop().unwrap_or_else(Val::null);
+                    let kind = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(self.locate_type(f, kind, container));
                 }
                 0x128 => {
                     let lst = stack.pop().unwrap_or(Val::null());
@@ -929,6 +913,27 @@ impl<'a> Vm<'a> {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
                     stack.push(Val::num(x * x));
                 }
+                0x169 | 0x182 => {
+                    let value = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    let result = if op == 0x169 {
+                        value.ceil()
+                    } else {
+                        f64::from(value).to_radians().sin() as f32
+                    };
+                    stack.push(Val::num(result));
+                }
+                0xa8 => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    if value.tag == 0x06 {
+                        let key: String = self.string_of(value.data).bytes()
+                            .filter(u8::is_ascii_alphanumeric)
+                            .map(|byte| char::from(byte.to_ascii_lowercase()))
+                            .collect();
+                        stack.push(Val { tag: 0x06, data: self.alloc_string(key) });
+                    } else {
+                        stack.push(Val::null());
+                    }
+                }
                 0xbe => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let t = self.render_val(&v);
@@ -940,6 +945,12 @@ impl<'a> Vm<'a> {
                         .replace('\'', "&#39;");
                     let id = self.alloc_string(esc);
                     stack.push(Val { tag: 0x06, data: id });
+                }
+                0xbf => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    let text = self.render_val(&value);
+                    let decoded = super::text::html_decode(&text);
+                    stack.push(Val { tag: 0x06, data: self.alloc_string(decoded) });
                 }
                 0x99 => {
                     let file = stack.pop().unwrap_or(Val::null());
@@ -953,13 +964,16 @@ impl<'a> Vm<'a> {
                     };
                     let mut prev = std::fs::read_to_string(&full).unwrap_or_default();
                     prev.push_str(&t);
-                    let ok = std::fs::write(&full, prev).is_ok();
-                    stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
+                    let written = std::fs::write(&full, prev);
+                    if self.boot_progress.is_some() && let Err(error) = &written {
+                        eprintln!("BOOT-IO text2file {full:?}: {error}");
+                    }
+                    stack.push(Val::num(f32::from(written.is_ok())));
                 }
                 0x17e => {
                     let var = decode_var(words, &mut pc);
                     let v = stack.pop().unwrap_or(Val::null());
-                    set_var(f, var, v);
+                    self.assign(f, var, v, depth)?;
                 }
                 0x1b..=0x1e | 0x59 | 0xad => {
                     let b = stack.pop().unwrap_or(Val::null());
@@ -968,6 +982,80 @@ impl<'a> Vm<'a> {
                     let visible = matches!(op, 0x1b..=0x1e);
                     let id = f.push_list(self.range_items(f, a, b, outer, visible));
                     stack.push(Val { tag: 0x28, data: id });
+                }
+                0xdd | 0x114 => {
+                    if op == 0x114 {
+                        stack.pop().ok_or("missing icon_states mode")?;
+                    }
+                    let icon = stack.pop().unwrap_or_else(Val::null);
+                    let states = self.icon_states(icon)?;
+                    stack.push(Val { tag: 0x28, data: f.push_list(states) });
+                }
+                0xde | 0x115 => {
+                    let argc = *words.get(pc).ok_or("missing icon argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing icon arguments")?;
+                    let args = stack.split_off(start);
+                    let value = if op == 0xde { self.icon_new(&args)? } else { self.icon_pixel(&args)? };
+                    stack.push(value);
+                }
+                0x106 | 0x110 => {
+                    let count = *words.get(pc).ok_or("missing icon argument count")? as usize;
+                    pc += 1;
+                    let var = decode_var(words, &mut pc);
+                    let count = count + usize::from(op == 0x110);
+                    let start = stack.len().checked_sub(count).ok_or("missing icon arguments")?;
+                    let args = stack.split_off(start);
+                    let transformed = if op == 0x106 {
+                        self.insert_icon(&args)?
+                    } else {
+                        self.map_icon_colors(&args)?
+                    };
+                    self.assign(f, var, transformed, depth)?;
+                    stack.push(transformed);
+                }
+                0xe3 | 0x111 | 0x112 => {
+                    let var = decode_var(words, &mut pc);
+                    let mut integer = || stack.pop().unwrap_or_else(Val::null).as_f32() as i32;
+                    let transformed = match op {
+                        0xe3 => {
+                            let wrap = integer() != 0;
+                            let amount = integer();
+                            let direction = integer();
+                            self.shift_icon(self.read_var(f, &var)?, direction, amount, wrap)?
+                        }
+                        0x111 => {
+                            let height = integer();
+                            let width = integer();
+                            self.scale_icon(stack.pop().unwrap_or_else(Val::null), width, height)?
+                        }
+                        _ => {
+                            let y2 = integer();
+                            let x2 = integer();
+                            let y1 = integer();
+                            let x1 = integer();
+                            self.crop_icon(stack.pop().unwrap_or_else(Val::null), [x1, y1, x2, y2])?
+                        }
+                    };
+                    self.assign(f, var, transformed, depth)?;
+                    if op != 0xe3 {
+                        stack.push(transformed);
+                    }
+                }
+                0x119 => {
+                    let var = decode_var(words, &mut pc);
+                    let y = stack.pop().unwrap_or_else(Val::null);
+                    let x = stack.pop().unwrap_or_else(Val::null);
+                    let mode = stack.pop().unwrap_or_else(Val::null);
+                    let source = stack.pop().unwrap_or_else(Val::null);
+                    let base = self.read_var(f, &var)?;
+                    let blended = self.icon_blend(base, source, mode, x, y)?;
+                    self.assign(f, var, blended, depth)?;
+                }
+                0x11a => {
+                    let axis = stack.pop().unwrap_or_else(Val::null);
+                    let icon = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(self.icon_size(icon, axis)?);
                 }
                 0xac => {
                     let path = stack.pop().unwrap_or(Val::null());
@@ -1065,6 +1153,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let top = stack.pop().unwrap_or(Val::null());
                     let mut items: Vec<Val> = Vec::new();
+                    let atom_contents = kind == 5 && top.tag == 0x29;
                     match kind {
                         6 => {
                             let a = stack.pop().unwrap_or(Val::null());
@@ -1079,16 +1168,14 @@ impl<'a> Vm<'a> {
                             let (a, b) = pop_block_coords(stack);
                             items = self.block_coords(a, b);
                         }
+                        _ if atom_contents => {
+                            items = f.contained_atoms(top.data);
+                        }
                         _ => {
                             let coll = top;
                             if coll.tag == 0x28 {
                                 if kind == 20 {
-                                    let pos = f
-                                        .dmlists
-                                        .borrow()
-                                        .get(coll.data as usize)
-                                        .cloned()
-                                        .unwrap_or_default();
+                                    let pos = f.list_items(coll.data);
                                     for (i, v) in pos.iter().enumerate() {
                                         items.push(Val::num((i + 1) as f32));
                                         items.push(*v);
@@ -1104,12 +1191,7 @@ impl<'a> Vm<'a> {
                                         items.push(v);
                                     }
                                 } else {
-                                    items = f
-                                        .dmlists
-                                        .borrow()
-                                        .get(coll.data as usize)
-                                        .cloned()
-                                        .unwrap_or_default();
+                                    items = f.list_items(coll.data);
                                     let keys: Vec<Val> = f
                                         .assoc
                                         .borrow()
@@ -1125,7 +1207,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    if matches!(kind, 6..=8 | 13 | 14 | 19) && filter != 0 && filter & 0x1000 == 0 {
+                    if (atom_contents || matches!(kind, 6..=8 | 13 | 14 | 19)) && filter != 0 && filter & 0x1000 == 0 {
                         items.retain(|item| {
                             let bit = match object_tag(f, item.data) {
                                 0x08 => 0x1,
@@ -1192,23 +1274,19 @@ impl<'a> Vm<'a> {
                 0x5b => {
                     let tp = stack.pop().unwrap_or(Val::null());
                     let mut found = Val::null();
-                    if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
-                        let target = tp.data as usize;
-                        let objs = f.objects.borrow();
-                        'outer: for (i, o) in objs.iter().enumerate() {
-                            let mut ci = o.class_id as usize;
-                            for _ in 0..64 {
-                                if ci == target {
-                                    found = Val { tag: 0x29, data: i as u32 };
-                                    break 'outer;
-                                }
-                                let p = *self.class_parents.get(ci).unwrap_or(&0xFFFF);
-                                if p == 0xFFFF || p as usize >= self.class_paths.len() {
-                                    break;
-                                }
-                                ci = p as usize;
+                    if tp.tag == 0x06 {
+                        let text = self.string_of(tp.data);
+                        if let Some(value) = text.strip_prefix("[0x").and_then(|s| s.strip_suffix(']'))
+                            .and_then(|s| u32::from_str_radix(s, 16).ok())
+                            && value >> 24 == 0x29
+                        {
+                            let id = value & 0x00ff_ffff;
+                            if object_tag(f, id) != 0 {
+                                found = Val::object(id);
                             }
                         }
+                    } else {
+                        found = self.locate_type(f, tp, WORLD);
                     }
                     stack.push(found);
                 }
@@ -1230,12 +1308,17 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(v);
                 }
+                0x61 => {
+                    let second = stack.pop().unwrap_or_else(Val::null);
+                    let icon = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(self.new_image(f, &[icon, second], Val::null())?);
+                }
                 0x62 | 0x63 | 0x64 | 0x65 => {
                     let var = decode_var(words, &mut pc);
                     let old = get_var(f, &var);
                     let delta = if op == 0x62 || op == 0x63 { 1.0 } else { -1.0 };
                     let new = Val::num(old.as_f32() + delta);
-                    set_var(f, var, new);
+                    self.assign(f, var, new, depth)?;
                     if op == 0x62 || op == 0x64 {
                         stack.push(new);
                     } else {
@@ -1246,7 +1329,7 @@ impl<'a> Vm<'a> {
                     let var = decode_var(words, &mut pc);
                     let cur = get_var(f, &var).as_f32();
                     let nv = if op == 0x66 { cur + 1.0 } else { cur - 1.0 };
-                    set_var(f, var, Val::num(nv));
+                    self.assign(f, var, Val::num(nv), depth)?;
                 }
                 0x68 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -1287,7 +1370,12 @@ impl<'a> Vm<'a> {
                         }
                     }
                     let n = match v.tag {
+                        0x28 if v == WORLD_CONTENTS => f.world_contents_len(),
                         0x28 => {
+                            if let Some(count) = f.area_contents_len(v.data) {
+                                stack.push(Val::num(count as f32));
+                                continue;
+                            }
                             let pos = f
                                 .dmlists
                                 .borrow()
@@ -1305,8 +1393,7 @@ impl<'a> Vm<'a> {
                         0x06 => self
                             .string_raw
                             .get(v.data as usize)
-                            .map(|s| s.len())
-                            .unwrap_or(0),
+                            .map_or_else(|| self.string_of(v.data).len(), Vec::len),
                         _ => 0,
                     };
                     stack.push(Val::num(n as f32));
@@ -1318,8 +1405,12 @@ impl<'a> Vm<'a> {
                     let text = self.string_of(tv.data);
                     let bytes = text.as_bytes();
                     let len = bytes.len() as i64;
-                    let s0 = if start < 1 { 0 } else { (start - 1).min(len) } as usize;
-                    let e0 = if end <= 0 { len } else { (end - 1).min(len) } as usize;
+                    let boundary = |position: i64| {
+                        if position < 0 { (len + position).max(0) }
+                        else { position.saturating_sub(1).max(0).min(len) }
+                    };
+                    let s0 = boundary(start) as usize;
+                    let e0 = if end == 0 { len } else { boundary(end) } as usize;
                     let e0 = e0.max(s0);
                     let out = String::from_utf8_lossy(&bytes[s0..e0]).into_owned();
                     let id = self.alloc_string(out);
@@ -1339,12 +1430,11 @@ impl<'a> Vm<'a> {
                 }
                 0x76 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = self.string_of(v.data);
-                    let t = text.trim();
-                    let out = if let Ok(n) = t.parse::<f64>() {
-                        Val::num(n as f32)
-                    } else {
-                        Val::null()
+                    let out = match v.tag {
+                        0x2a => v,
+                        0x06 => self.string_of(v.data).trim().parse::<f64>()
+                            .map_or_else(|_| Val::null(), |number| Val::num(number as f32)),
+                        _ => Val::null(),
                     };
                     stack.push(out);
                 }
@@ -1387,34 +1477,37 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let mut out = Val::null();
-                    if lst.tag == 0x28 {
+                    if lst.tag == 0x06 {
+                        out = self.text_index(lst, idx)?;
+                    } else if lst == WORLD_CONTENTS {
+                        out = f.world_contents_index(idx);
+                    } else if lst.tag == 0x28 {
+                        if let Some(value) = f.area_contents_index(lst.data, idx) {
+                            stack.push(value);
+                            continue;
+                        }
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
                                 out = vars_value(f, proxy, idx.data);
                             }
                         } else {
-                        let key = (idx.tag, idx.data);
-                        {
-                            let a = f.assoc.borrow();
-                            if let Some(m) = a.get(lst.data as usize) {
-                                if let Some(x) = assoc_find(m, key) {
-                                    out = *x;
-                                }
+                            let assoc = f.assoc.borrow();
+                            let entries = assoc.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
+                            let index = idx.as_f32();
+                            if idx.tag == 0x2a && index >= 1.0 && index.fract() == 0.0 {
+                                out = entries.iter()
+                                    .find_map(|&(key, val)| (key == (0x2a, idx.data)).then_some(val))
+                                    .unwrap_or_else(|| {
+                                        let lists = f.dmlists.borrow();
+                                        let items = lists.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
+                                        items.get(index as usize - 1).copied().unwrap_or_else(Val::null)
+                                    });
+                            } else if let Some(value) = entries.iter()
+                                .find_map(|&(key, val)| (key == (idx.tag, idx.data)).then_some(val))
+                            {
+                                out = value;
                             }
-                        }
-                        if out.tag == 0x00 {
-                            let i = idx.as_f32();
-                            if i >= 1.0 && i.fract() == 0.0 {
-                                let n = i as usize - 1;
-                                let ls = f.dmlists.borrow();
-                                if let Some(v) = ls.get(lst.data as usize) {
-                                    if let Some(x) = v.get(n) {
-                                        out = *x;
-                                    }
-                                }
-                            }
-                        }
                         }
                     }
                     stack.push(out);
@@ -1427,6 +1520,9 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
+                    if lst == WORLD_CONTENTS {
+                        return Err("cannot write to indexed value in this type of list".into());
+                    }
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
@@ -1465,36 +1561,52 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
+                0x162 => {
+                    let space = stack.pop().unwrap_or_else(Val::null).as_f32() as i32;
+                    let color = stack.pop().unwrap_or_else(Val::null);
+                    let text = match color.tag {
+                        0 => None,
+                        0x06 => Some(self.string_of(color.data)),
+                        _ => return Err("bad color".into()),
+                    };
+                    let values = super::colors::channels(text.as_deref(), space)?;
+                    stack.push(Val { tag: 0x28, data: f.push_list(values) });
+                }
+                0x16d => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    f.flag = value.tag == 0x2a && value.as_f32().is_infinite();
+                }
+                0x185 => {
+                    let expected = stack.pop().unwrap_or_else(Val::null);
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    let valid = value.tag == 0x29 && self.is_object_type(f, value, expected);
+                    stack.push(if valid { value } else { Val::null() });
+                }
+                0xdb => {
+                    let index = stack.pop().unwrap_or_else(Val::null).as_f32() as i64;
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    let mut code = 0;
+                    if value.tag == 0x06 {
+                        let text = self.string_of(value.data);
+                        let offset = if index < 0 { text.len() as i64 + index }
+                            else { index.saturating_sub(1).max(0) };
+                        if let Ok(offset) = usize::try_from(offset)
+                            && offset < text.len()
+                        {
+                            code = text.get(offset..).and_then(|tail| tail.chars().next())
+                                .unwrap_or(char::REPLACEMENT_CHARACTER) as u32;
+                        }
+                    }
+                    stack.push(Val::num(code as f32));
+                }
                 0x7d => {
                     let ty = stack.pop().unwrap_or(Val::null());
                     let v = stack.pop().unwrap_or(Val::null());
-                    let mut ok = false;
-                    if matches!(ty.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
-                        let tc = ty.data as usize;
-                        let subj = if v.tag == 0x29 {
-                            let objs = f.objects.borrow();
-                            objs.get(v.data as usize).map(|o| o.class_id as usize)
-                        } else if matches!(v.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
-                            Some(v.data as usize)
-                        } else {
-                            None
-                        };
-                        if let Some(mut ci) = subj {
-                            for _ in 0..64 {
-                                if ci == tc {
-                                    ok = true;
-                                    break;
-                                }
-                                let p = *self.class_parents.get(ci).unwrap_or(&0xFFFF);
-                                if p == 0xFFFF || p as usize >= self.class_paths.len() {
-                                    break;
-                                }
-                                ci = p as usize;
-                            }
-                        }
+                    let ok = if matches!(ty.tag, 0x08..=0x0b | 0x20) {
+                        self.is_object_type(f, v, ty)
                     } else {
-                        ok = v.tag != 0x00;
-                    }
+                        v.tag != 0
+                    };
                     if std::env::var("DM_DEBUG_STAGE").is_ok() && self.gv_newop_seen.get() < 200 && pc - 1 > 1200 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
@@ -1560,23 +1672,15 @@ impl<'a> Vm<'a> {
                 }
                 0x9a => {
                     let name = stack.pop().unwrap_or(Val::null());
-                    let rel = self.string_of(name.data);
-                    let mut p = std::path::PathBuf::from(&self.base_dir);
-                    for part in rel.split('/') {
-                        if part.is_empty() || part == "." {
-                            continue;
-                        }
-                        p.push(part);
-                    }
-                    let text = std::fs::read(p)
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    let text = self.file_bytes(name)
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                         .unwrap_or_default();
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0xe4 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    stack.push(Val::num(f32::from(v.tag == 0x27)));
+                    stack.push(Val::num(f32::from(matches!(v.tag, 0x0c | 0x27))));
                 }
                 0x9e => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -1662,7 +1766,8 @@ impl<'a> Vm<'a> {
                         }
                         if let Some(root) = self.class_paths.get(a.data as usize) {
                             let prefix = format!("{}/", root);
-                            for (i, cp) in self.class_paths.iter().enumerate() {
+                            for &i in self.type_order {
+                                let cp = &self.class_paths[i];
                                 if cp == root || cp.starts_with(&prefix) {
                                     items.push(Val { tag, data: i as u32 });
                                 }
@@ -1715,12 +1820,7 @@ impl<'a> Vm<'a> {
                             let needle = stack.pop().unwrap_or(Val::null());
                             let cont = stack.pop().unwrap_or(Val::null());
                             if cont.tag == 0x28 {
-                                let items = f
-                                    .dmlists
-                                    .borrow()
-                                    .get(cont.data as usize)
-                                    .cloned()
-                                    .unwrap_or_default();
+                                let items = f.list_items(cont.data);
                                 if std::env::var("DM_DEBUG_ISIN").is_ok() {
                                     eprintln!(
                                         "[isin2] cont={} len={} items={:?} needle=({},{},{})",
@@ -1739,9 +1839,8 @@ impl<'a> Vm<'a> {
                                 if !found {
                                     let a = f.assoc.borrow();
                                     if let Some(m) = a.get(cont.data as usize) {
-                                        found = m.iter().any(|(k, v)| {
+                                        found = m.iter().any(|(k, _)| {
                                             val_eq(&Val { tag: k.0, data: k.1 }, &needle)
-                                                || val_eq(v, &needle)
                                         });
                                     }
                                 }
@@ -1819,6 +1918,16 @@ impl<'a> Vm<'a> {
                     }
                     return Err(format!("CRASH: {text}"));
                 }
+                0xb7 => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(self.list_to_params(f, value)?);
+                }
+                0xbc => {
+                    let name = stack.pop().unwrap_or_else(Val::null);
+                    let target = stack.pop().unwrap_or_else(Val::null);
+                    let found = name.tag == 0x06 && self.has_call(target, &self.string_of(name.data));
+                    stack.push(Val::num(f32::from(found)));
+                }
                 0xc8 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
@@ -1873,6 +1982,31 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(r);
                 }
+                0xcc => {
+                    let list = stack.pop().unwrap_or_else(Val::null);
+                    let proc = stack.pop().unwrap_or_else(Val::null);
+                    let receiver = stack.pop().unwrap_or_else(Val::null);
+                    let result = match proc.tag {
+                        0x26 => {
+                            let pid = proc.data as usize;
+                            self.call(pid, self.bind_arglist(pid, list, f), depth + 1, receiver)?
+                        }
+                        0x06 => {
+                            let args = if list.tag == 0x28 {
+                                f.dmlists.borrow().get(list.data as usize).cloned().unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            self.invoke(Var::DynamicProc(proc.data), args, f, depth, Some(list), Some(receiver))?
+                        }
+                        _ => return Err("invalid procedure in call()".into()),
+                    };
+                    if self.suspended.get() {
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        return Ok(Outcome::Yielded);
+                    }
+                    stack.push(result);
+                }
                 0xd0 | 0xd1 => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let mut best: Option<f32> = None;
@@ -1907,12 +2041,7 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let r = self.next_rand();
                     if v.tag == 0x28 {
-                        let items = f
-                            .dmlists
-                            .borrow()
-                            .get(v.data as usize)
-                            .cloned()
-                            .unwrap_or_default();
+                        let items = f.list_keys(v.data);
                         if items.is_empty() {
                             stack.push(Val::null());
                         } else {
@@ -1925,40 +2054,26 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0xd3 => {
-                    let _args = stack.pop();
-                    let img_cls = self
-                        .class_paths
-                        .iter()
-                        .position(|p| p == "/image")
-                        .map(|i| i as u32)
-                        .unwrap_or(0);
-                    let mut objs = f.objects.borrow_mut();
-                    objs.push(ObjSlot { class_id: img_cls, fields: HashMap::new() });
-                    let oid = objs.len() as u32 - 1;
-                    drop(objs);
-                    stack.push(Val { tag: 0x29, data: oid });
+                    let list = stack.pop().ok_or("missing image arglist")?;
+                    stack.push(self.new_image(f, &[], list)?);
                 }
                 0xd4 => {
-                    let argc = *words.get(pc).unwrap_or(&0) as usize;
+                    let argc = *words.get(pc).ok_or("missing image argument count")? as usize;
                     pc += 1;
-                    for _ in 0..argc {
-                        stack.pop();
-                    }
-                    let cls = self
-                        .class_paths
-                        .iter()
-                        .position(|p| p == "/image")
-                        .map(|i| i as u32)
-                        .unwrap_or(0);
-                    let mut objs = f.objects.borrow_mut();
-                    objs.push(ObjSlot { class_id: cls, fields: HashMap::new() });
-                    let oid = objs.len() as u32 - 1;
-                    drop(objs);
-                    stack.push(Val { tag: 0x29, data: oid });
+                    let start = stack.len().checked_sub(argc).ok_or("missing image arguments")?;
+                    let args = stack.split_off(start);
+                    stack.push(self.new_image(f, &args, Val::null())?);
                 }
                 0xd7 => {
-                    let v = stack.pop().unwrap_or(Val::null());
-                    stack.push(v);
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    let resource = if matches!(value.tag, 0x06 | 0x27) {
+                        self.file_bytes(value).map(|bytes| {
+                            self.icon_store.cache_resource(self.render_val(&value), bytes.into_owned())
+                        }).unwrap_or_else(Val::null)
+                    } else {
+                        value
+                    };
+                    stack.push(resource);
                 }
                 0xf5 => {
                     let thing = stack.pop().unwrap_or(Val::null());
@@ -2010,7 +2125,7 @@ impl<'a> Vm<'a> {
                     let end_v = stack.pop().unwrap_or(Val::null()).as_f32();
                     let start_v = stack.pop().unwrap_or(Val::null()).as_f32();
                     stack.push(Val::num(start_v));
-                    stack.push(Val::num(end_v - start_v));
+                    stack.push(Val::num(end_v));
                 }
                 0xfe => {
                     let step_v = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -2043,18 +2158,13 @@ impl<'a> Vm<'a> {
                             self.now.get()
                         ));
                     }
-                    let rem = stack[n - 1].as_f32();
+                    let end = stack[n - 1].as_f32();
                     let cur = stack[n - 2].as_f32();
-                    if rem.is_nan() {
-                        pc = label;
-                    } else if rem == 0.0 {
-                        set_var(f, var, Val::num(cur));
-                        stack[n - 1] = Val::num(f32::NAN);
+                    if cur <= end {
+                        self.assign(f, var, Val::num(cur), depth)?;
+                        stack[n - 2] = Val::num(cur + 1.0);
                     } else {
-                        let dir = if rem > 0.0 { 1.0 } else { -1.0 };
-                        set_var(f, var, Val::num(cur));
-                        stack[n - 2] = Val::num(cur + dir);
-                        stack[n - 1] = Val::num(rem - dir);
+                        pc = label;
                     }
                 }
                 0xff => {
@@ -2075,7 +2185,7 @@ impl<'a> Vm<'a> {
                     if done {
                         pc = label;
                     } else {
-                        set_var(f, var, Val::num(cur));
+                        self.assign(f, var, Val::num(cur), depth)?;
                         stack[n - 3] = Val::num(cur + step);
                     }
                 }
@@ -2177,8 +2287,22 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e => {
-                    let var = decode_var(words, &mut pc);
+                    let var = self.assignment_target(f, decode_var(words, &mut pc));
                     let b = stack.pop().unwrap_or(Val::null());
+                    let receiver = f.cache.get();
+                    if op == 0x45 && matches!(var, Var::Field(id) if id == f.contents_id)
+                        && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
+                    {
+                        let turfs = if b.tag == 0x28 {
+                            f.dmlists.borrow().get(b.data as usize).cloned().unwrap_or_default()
+                        } else { vec![b] };
+                        for turf in turfs {
+                            if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0a {
+                                set_loc(f, turf.data, receiver);
+                            }
+                        }
+                        continue;
+                    }
                     let a = get_var(f, &var);
                     if std::env::var("DM_DEBUG_ASSIGN").is_ok() && self.copy_seen.get() < 600 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
@@ -2210,7 +2334,7 @@ impl<'a> Vm<'a> {
                             _ => Val::num(((x as i64) >> ((y as i64) & 31)) as f32),
                         }
                     };
-                    set_var(f, var, r);
+                    self.assign(f, var, r, depth)?;
                 }
                 0x22 => {
                     let n = stack.pop().unwrap_or(Val::null());
@@ -2230,52 +2354,7 @@ impl<'a> Vm<'a> {
                     let pid = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let lst = stack.pop().unwrap_or(Val::null());
-                    let mut argv: Vec<Val> = Vec::new();
-                    if lst.tag == 0x28 {
-                        argv = f
-                            .dmlists
-                            .borrow()
-                            .get(lst.data as usize)
-                            .cloned()
-                            .unwrap_or_default();
-                        let assoc_items = f
-                            .assoc
-                            .borrow()
-                            .get(lst.data as usize)
-                            .cloned()
-                            .unwrap_or_default();
-                        // Argument descriptors store four words per parameter.
-                        // The third word indexes the variable table.
-                        let params = self.procs.get(pid)
-                            .and_then(|proc| self.lists.get(proc.args));
-                        for ((tag, data), v) in assoc_items {
-                            let slot = match tag {
-                                0x06 => {
-                                    let name = self.string_of(data);
-                                    params.and_then(|p| p.chunks_exact(4).position(|arg| {
-                                        self.var_names.get(arg[2] as usize)
-                                            .and_then(|&id| self.strings.get(id as usize))
-                                            .is_some_and(|param| param == &name)
-                                    }))
-                                }
-                                0x2A => {
-                                    let index = Val { tag, data }.as_f32();
-                                    if index >= 1.0 && index.fract() == 0.0 {
-                                        Some(index as usize - 1)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some(slot) = slot.filter(|&i| i < u16::MAX as usize) {
-                                if slot >= argv.len() {
-                                    argv.resize(slot + 1, Val::null());
-                                }
-                                argv[slot] = v;
-                            }
-                        }
-                    }
+                    let argv = self.bind_arglist(pid, lst, f);
                     let r = self.call(pid, argv, depth + 1, Val::null())?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
@@ -2283,11 +2362,18 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(r);
                 }
-                0x6f | 0x70 | 0x132 | 0x133 => {
+                0x6f | 0x70 | 0x132 | 0x133 | 0x14f | 0x150 => {
                     let end_v = stack.pop().unwrap_or(Val::null());
                     let start_v = stack.pop().unwrap_or(Val::null());
                     let needle_v = stack.pop().unwrap_or(Val::null());
                     let hay_v = stack.pop().unwrap_or(Val::null());
+                    if matches!(op, 0x6f | 0x70 | 0x14f | 0x150) && self.regex_store.contains(needle_v) {
+                        stack.push(self.regex_find(f, needle_v, hay_v, start_v, end_v, op >= 0x14f)?);
+                        continue;
+                    }
+                    if op >= 0x14f {
+                        return Err(format!("unimplemented opcode 0x{op:x} at word {here}"));
+                    }
                     let hay = self.string_of(hay_v.data);
                     let needle = self.string_of(needle_v.data);
                     let fold = op == 0x6f || op == 0x132;
@@ -2413,14 +2499,11 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x31 | 0x32 => {
-                    let b = stack.pop().unwrap_or(Val::null());
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
                     let r = if op == 0x31 {
-                        x.log10()
-                    } else if b.tag == 0x00 {
                         x.ln()
                     } else {
-                        let base = b.as_f32();
+                        let base = stack.pop().unwrap_or(Val::null()).as_f32();
                         if base > 0.0 && base != 1.0 {
                             x.ln() / base.ln()
                         } else {
@@ -2504,13 +2587,247 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
+                0x16c => {
+                    let v = stack.pop().unwrap_or(Val::null());
+                    f.flag = v.tag == 0x2a && v.as_f32().is_nan();
+                }
+                0xbb => {
+                    let b = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    let g = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    let r = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    let comp = |v: f32| -> u8 {
+                        let t = v.trunc();
+                        if t.is_nan() { 0 } else { t.clamp(0.0, 255.0) as u8 }
+                    };
+                    let text = format!("#{:02x}{:02x}{:02x}", comp(r), comp(g), comp(b));
+                    let id = self.alloc_string(text);
+                    stack.push(Val { tag: 0x06, data: id });
+                }
+                0x57 => {
+                    let sides = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    let dice = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    stack.push(Val::num(roll_dice(self, dice, sides)));
+                }
+                0x5f => {
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let text = if v.tag == 0x06 {
+                        self.string_of(v.data)
+                    } else {
+                        self.render_val(&v)
+                    };
+                    let n = roll_text(self, &text)?;
+                    stack.push(Val::num(n));
+                }
+                0x129 => {
+                    let _ = stack.pop();
+                    stack.push(Val::null());
+                }
+                0x56 => {
+                    let digits = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    let x = stack.pop().unwrap_or(Val::null());
+                    let text = if x.tag == 0x2a {
+                        format_sigfigs(x.as_f32(), digits)
+                    } else {
+                        "0".to_string()
+                    };
+                    let id = self.alloc_string(text);
+                    stack.push(Val { tag: 0x06, data: id });
+                }
+                0x17c => {
+                    let pairs = *words.get(pc).ok_or("missing NewAlist pair count")? as usize;
+                    pc += 1;
+                    let mut entries: Vec<((u8, u32), Val)> = Vec::with_capacity(pairs);
+                    for _ in 0..pairs {
+                        let value = stack.pop().unwrap_or_else(Val::null);
+                        let key = stack.pop().unwrap_or_else(Val::null);
+                        entries.push(((key.tag, key.data), value));
+                    }
+                    entries.reverse();
+                    entries.sort_by_key(|((tag, _), _)| if *tag == 0x00 { 1u8 } else { 0u8 });
+                    let id = f.push_list(Vec::new());
+                    let mut assocs = f.assoc.borrow_mut();
+                    while assocs.len() <= id as usize {
+                        assocs.push(Vec::new());
+                    }
+                    let entry = &mut assocs[id as usize];
+                    for (key, value) in entries {
+                        if let Some(slot) = entry.iter_mut().find(|(k, _)| *k == key) {
+                            slot.1 = value;
+                        } else {
+                            entry.push((key, value));
+                        }
+                    }
+                    stack.push(Val { tag: 0x28, data: id });
+                }
+                0xc0 => {
+                    let fmtv = stack.pop().unwrap_or(Val::null());
+                    let t = stack.pop().unwrap_or(Val::null());
+                    let fmt_text = if fmtv.tag == 0x06 { self.string_of(fmtv.data) } else { String::new() };
+                    let out = format_time_text(
+                        if fmt_text.is_empty() { None } else { Some(fmt_text.as_str()) },
+                        t,
+                        None,
+                    );
+                    let id = self.alloc_string(out);
+                    stack.push(Val { tag: 0x06, data: id });
+                }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }
         }
         Ok(Outcome::Done(f.dot))
     }
 
+    fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
+        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20) {
+            return false;
+        }
+        let objects = f.objects.borrow();
+        let Some(object) = objects.get(value.data as usize) else { return false };
+        let mut class = object.class_id;
+        for _ in 0..64 {
+            if class == expected.data {
+                return true;
+            }
+            let Some(&parent) = self.class_parents.get(class as usize) else { break };
+            class = parent;
+        }
+        false
+    }
+
+    fn locate_type(&self, f: &Frame, kind: Val, container: Val) -> Val {
+        if !matches!(kind.tag, 0x08..=0x0b | 0x20) {
+            return Val::null();
+        }
+        let objects = f.objects.borrow();
+        let matches_type = |value: &Val| {
+            if value.tag != 0x29 {
+                return false;
+            }
+            let mut class = objects.get(value.data as usize).map_or(DELETED_CLASS, |o| o.class_id);
+            for _ in 0..64 {
+                if class == kind.data {
+                    return true;
+                }
+                let Some(&parent) = self.class_parents.get(class as usize) else { break };
+                class = parent;
+            }
+            false
+        };
+        let found = match container {
+            WORLD => objects.iter().enumerate()
+                .filter(|(_, obj)| matches!(f.class_tags.get(obj.class_id as usize), Some(0x08..=0x0b)))
+                .map(|(id, _)| Val::object(id as u32)).find(matches_type),
+            Val { tag: 0x28, data } => f.list_items(data).into_iter().find(matches_type),
+            Val { tag: 0x29, data } => {
+                let contents = f.contents.borrow();
+                let direct = contents.get(data).iter().copied();
+                let is_area = objects.get(data as usize).is_some_and(|object| {
+                    f.class_tags.get(object.class_id as usize) == Some(&0x0b)
+                });
+                if is_area {
+                    direct.flat_map(|id| std::iter::once(id).chain(contents.get(id).iter().copied()))
+                        .map(Val::object).find(matches_type)
+                } else {
+                    direct.map(Val::object).find(matches_type)
+                }
+            }
+            _ => None,
+        };
+        found.unwrap_or_else(Val::null)
+    }
+
+    pub(crate) fn bind_arglist(&self, pid: usize, lst: Val, f: &Frame) -> Vec<Val> {
+        let mut argv: Vec<Val> = Vec::new();
+        if lst.tag == 0x28 {
+            argv = f
+                .dmlists
+                .borrow()
+                .get(lst.data as usize)
+                .cloned()
+                .unwrap_or_default();
+            let assoc_items = f
+                .assoc
+                .borrow()
+                .get(lst.data as usize)
+                .cloned()
+                .unwrap_or_default();
+            // Argument descriptors store four words per parameter.
+            // The third word indexes the variable table.
+            let params = self.procs.get(pid)
+                .and_then(|proc| self.lists.get(proc.args));
+            for ((tag, data), v) in assoc_items {
+                let slot = match tag {
+                    0x06 => {
+                        let name = self.string_of(data);
+                        params.and_then(|p| p.chunks_exact(4).position(|arg| {
+                            self.var_names.get(arg[2] as usize)
+                                .and_then(|&id| self.strings.get(id as usize))
+                                .is_some_and(|param| param == &name)
+                        }))
+                    }
+                    0x2A => {
+                        let index = Val { tag, data }.as_f32();
+                        if index >= 1.0 && index.fract() == 0.0 {
+                            Some(index as usize - 1)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(slot) = slot.filter(|&i| i < u16::MAX as usize) {
+                    if slot >= argv.len() {
+                        argv.resize(slot + 1, Val::null());
+                    }
+                    argv[slot] = v;
+                }
+            }
+        }
+        argv
+    }
+
+    fn assignment_target(&self, f: &Frame, mut var: Var) -> Var {
+        while let Var::SetCache(receiver, field) = var {
+            f.cache.set(get_var(f, &receiver));
+            var = *field;
+        }
+        var
+    }
+
+    fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        let var = self.assignment_target(f, var);
+        if f.cache.get() == WORLD && matches!(var, Var::Field(id) if id == f.world.maxz_id) {
+            return self.resize_z(f, value, depth);
+        }
+        if f.cache.get() == WORLD_CONTENTS {
+            match var {
+                Var::CacheIndex => return Err("cannot write to indexed value in this type of list".into()),
+                Var::Field(id) if id == f.len_id => return Err("special list may not be cut".into()),
+                _ => {}
+            }
+        }
+        set_var(f, var, value);
+        Ok(())
+    }
+
+    fn text_index(&self, text: Val, index: Val) -> Result<Val, String> {
+        if index.tag != 0x2a {
+            return Err("bad index".into());
+        }
+        let index = index.as_f32() as usize;
+        let text = self.string_of(text.data);
+        if index == 0 || index > text.len() {
+            return Err("list index out of bounds".into());
+        }
+        let character = text.get(index - 1..).and_then(|suffix| suffix.chars().next())
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        Ok(Val { tag: 0x06, data: self.alloc_string(character.to_string()) })
+    }
+
     fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x06 {
+            return self.text_index(f.cache.get(), f.cache_key.get());
+        }
         if let Var::SetCache(base, member) = var {
             let receiver = self.read_var(f, base)?;
             f.cache.set(receiver);
@@ -2528,4 +2845,225 @@ fn pop_block_coords(stack: &mut Vec<Val>) -> ((i32, i32, i32), (i32, i32, i32)) 
     let mut pop = || stack.pop().unwrap_or(Val::null()).as_f32() as i32;
     let (z2, y2, x2, z1, y1, x1) = (pop(), pop(), pop(), pop(), pop(), pop());
     ((x1, y1, z1), (x2, y2, z2))
+}
+
+
+fn roll_dice(vm: &Vm<'_>, dice: f32, sides: f32) -> f32 {
+    let count = dice.trunc();
+    if !count.is_finite() || count <= 0.0 {
+        return 0.0;
+    }
+    let count = count.min(1_000_000.0) as i64;
+    let hi = sides.trunc();
+    let n = if hi.is_finite() { hi.max(1.0) as f32 } else { 1.0 };
+    let mut sum = 0.0f32;
+    for _ in 0..count {
+        sum += 1.0 + (vm.next_rand() * n) as i64 as f32;
+    }
+    sum
+}
+
+fn roll_text(vm: &Vm<'_>, text: &str) -> Result<f32, String> {
+    let invalid = || "Invalid dice value.".to_string();
+    if let Some(dpos) = text.find('d') {
+        let left = &text[..dpos];
+        let rest = &text[dpos + 1..];
+        let dice: i64 = if left.is_empty() {
+            0
+        } else {
+            left.parse::<i64>().map_err(|_| invalid())?
+        };
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let sides: i64 = if i == 0 {
+            0
+        } else {
+            rest[..i].parse::<i64>().map_err(|_| invalid())?
+        };
+        let mut modifier = 0i64;
+        if i < rest.len() {
+            let sign = bytes[i];
+            if sign != b'+' && sign != b'-' {
+                return Err(invalid());
+            }
+            let num_part = &rest[i + 1..];
+            let mut j = 0usize;
+            while j < num_part.len() && num_part.as_bytes()[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j != num_part.len() {
+                return Err(invalid());
+            }
+            let value = if j == 0 {
+                0
+            } else {
+                num_part.parse::<i64>().map_err(|_| invalid())?
+            };
+            modifier = if sign == b'-' { -value } else { value };
+        }
+        let base = roll_dice(vm, dice as f32, sides as f32);
+        Ok(base + modifier as f32)
+    } else {
+        let sides: i64 = if text.is_empty() {
+            0
+        } else {
+            text.parse::<i64>().map_err(|_| invalid())?
+        };
+        Ok(roll_dice(vm, 1.0, sides as f32))
+    }
+}
+
+fn format_sigfigs(x: f32, digits: f32) -> String {
+    let v = f64::from(x);
+    if v.is_nan() {
+        return "nan".to_string();
+    }
+    if v.is_infinite() {
+        return if v < 0.0 { "-inf".to_string() } else { "inf".to_string() };
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let mut p = digits.trunc();
+    if !p.is_finite() {
+        p = 0.0;
+    }
+    let p = p.clamp(0.0, 100.0) as usize;
+    let p = p.max(1);
+    let exp = v.abs().log10().floor() as i32;
+    if exp < -4 || exp >= p as i32 {
+        let raw = format!("{:.*e}", p - 1, v.abs());
+        let (mantissa, exponent) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+        let mut mantissa = mantissa.to_string();
+        if mantissa.contains('.') {
+            while mantissa.ends_with('0') {
+                mantissa.pop();
+            }
+            if mantissa.ends_with('.') {
+                mantissa.pop();
+            }
+        }
+        let e: i32 = exponent.parse().unwrap_or(0);
+        let sign = if v < 0.0 { "-" } else { "" };
+        let esign = if e < 0 { '-' } else { '+' };
+        format!("{}{}e{}{:02}", sign, mantissa, esign, e.abs())
+    } else {
+        let decimals = (p as i32 - 1 - exp).max(0) as usize;
+        let mut out = format!("{:.*}", decimals, v);
+        if out.contains('.') {
+            while out.ends_with('0') {
+                out.pop();
+            }
+            if out.ends_with('.') {
+                out.pop();
+            }
+        }
+        out
+    }
+}
+
+
+
+fn civil_from_days(days_since_1970: i64) -> (i64, u32, u32) {
+    let z = days_since_1970 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn format_time_text(fmt: Option<&str>, t: Val, tz: Option<f32>) -> String {
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    const MONTHS_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let tz_hours = tz.unwrap_or(0.0) as f64;
+    let stamp = t.as_f32() as f64;
+    let (days, sod) = if t.tag != 0x2a || stamp == 0.0 || !stamp.is_finite() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let adjusted = now + tz_hours * 3600.0;
+        let days = (adjusted / 86400.0).floor();
+        (days as i64, adjusted - days * 86400.0)
+    } else {
+        let adjusted = stamp / 10.0 + tz_hours * 3600.0;
+        let days = (adjusted / 86400.0).floor();
+        (days as i64, adjusted - days * 86400.0)
+    };
+    let mut days = days;
+    let mut sod = sod;
+    if sod < 0.0 {
+        sod += 86400.0;
+        days -= 1;
+    }
+    let (year, month, day) = civil_from_days(days);
+    let hour = (sod / 3600.0) as u32;
+    let minute = ((sod % 3600.0) / 60.0) as u32;
+    let second = (sod % 60.0) as u32;
+    let weekday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
+    let month_name = MONTHS[(month - 1) as usize];
+    let month_short = MONTHS_SHORT[(month - 1) as usize];
+    let format = fmt.unwrap_or("DDD MMM DD hh:mm:ss YYYY");
+    render_time_format(format, year, month, day, hour, minute, second, weekday, month_name, month_short)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_time_format(
+    format: &str,
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    weekday: &str,
+    month_name: &str,
+    month_short: &str,
+) -> String {
+    let tokens: [(&str, String); 11] = [
+        ("YYYY", format!("{:04}", year)),
+        ("Month", month_name.to_string()),
+        ("MMM", month_short.to_string()),
+        ("MM", format!("{:02}", month)),
+        ("DDD", weekday.to_string()),
+        ("DD", format!("{:02}", day)),
+        ("YY", format!("{:02}", year.rem_euclid(100))),
+        ("hh", format!("{:02}", hour)),
+        ("mm", format!("{:02}", minute)),
+        ("ss", format!("{:02}", second)),
+        ("DAY", String::new()),
+    ];
+    let mut out = String::new();
+    let bytes = format.as_bytes();
+    let mut i = 0usize;
+    'outer: while i < bytes.len() {
+        for (tok, value) in tokens.iter() {
+            if tok.is_empty() {
+                continue;
+            }
+            if bytes[i..].starts_with(tok.as_bytes()) {
+                out.push_str(value);
+                i += tok.len();
+                continue 'outer;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }

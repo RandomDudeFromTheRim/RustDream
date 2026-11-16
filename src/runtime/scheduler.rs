@@ -4,18 +4,57 @@ use super::state::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
+struct InitCalls {
+    entered: u64,
+    returned: u64,
+    failed: u64,
+    initialized_before: Option<bool>,
+    flags_before: Option<f32>,
+}
+
+#[derive(Default)]
 pub(crate) struct BootAudit {
-    errors: BTreeMap<(String, String), (u64, u64, Vec<String>, Vec<String>)>,
-    attempted: BTreeSet<u32>,
-    fired: BTreeSet<String>,
+    errors: BTreeMap<(String, String, Vec<usize>), (u64, u64, Vec<String>)>,
+    subsystem_init: BTreeMap<u32, BTreeMap<String, InitCalls>>,
+    fire: BTreeMap<u64, BTreeMap<String, u64>>,
+    queue_outcomes: BTreeMap<u64, [u64; 2]>,
+    queue_trace_ticks: BTreeSet<u64>,
+    master_sleeps: Vec<(u64, u64, usize, f32, f32)>,
     initializers: Vec<(u64, String)>,
     initializer_outcomes: Vec<(u64, String, String)>,
     first_reagent_lookup: bool,
+    round_errors: Option<BTreeMap<(u64, String, String, Vec<usize>), u64>>,
+}
+
+impl BootAudit {
+    pub(crate) fn retained(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error_rows": self.errors.len(), "fire_ticks": self.fire.len(),
+            "sleep_rows": self.master_sleeps.len(),
+            "round_error_rows": self.round_errors.as_ref().map_or(0, BTreeMap::len),
+        })
+    }
 }
 
 impl Vm<'_> {
+    pub(crate) fn trace_queue_at(&self, ticks: &[u64]) {
+        if let Some(audit) = &self.boot_audit {
+            audit.borrow_mut().queue_trace_ticks.extend(ticks);
+        }
+    }
+
+    pub(crate) fn begin_round_audit(&self) {
+        if let Some(audit) = &self.boot_audit {
+            audit.borrow_mut().round_errors = Some(BTreeMap::new());
+        }
+    }
+
     pub(crate) fn audit_initializer_outcome(&self, proc: usize, outcome: &str) {
         let Some(audit) = &self.boot_audit else { return };
+        if self.proc_paths.get(proc).is_some_and(|path| path == "/datum/controller/master/proc/RunQueue") {
+            let slot = usize::from(outcome == "failed");
+            audit.borrow_mut().queue_outcomes.entry(self.now.get()).or_default()[slot] += 1;
+        }
         if let Some(path) = self.proc_paths.get(proc)
             && path.starts_with("/datum/controller/global_vars/proc/InitGlobal")
         {
@@ -25,6 +64,9 @@ impl Vm<'_> {
 
     pub(crate) fn report_frame_error(&self, proc: usize, frame: &Frame, error: &str) {
         self.audit_initializer_outcome(proc, "failed");
+        if !frame.detached_spawn {
+            self.audit_subsystem_init(proc, frame.src, &frame.args, Some(false));
+        }
         self.audit_error(proc, frame, error);
         if self.serve {
             let mut log = self.err_log.borrow_mut();
@@ -39,8 +81,13 @@ impl Vm<'_> {
     pub(crate) fn audit_error(&self, proc: usize, frame: &Frame, error: &str) {
         let Some(audit) = &self.boot_audit else { return };
         let proc = self.proc_paths.get(proc).cloned().unwrap_or_default();
+        let callers = self.call_stack.borrow().clone();
         let mut audit = audit.borrow_mut();
-        let entry = audit.errors.entry((proc, error.to_owned())).or_insert_with(|| {
+        if let Some(round) = &mut audit.round_errors {
+            *round.entry((self.now.get(), proc.clone(), error.to_owned(), callers.clone()))
+                .or_default() += 1;
+        }
+        let entry = audit.errors.entry((proc, error.to_owned(), callers)).or_insert_with(|| {
             let describe = |v: &Val| {
                 let class = if v.tag == 0x29 {
                     self.objects.borrow().get(v.data as usize)
@@ -48,25 +95,103 @@ impl Vm<'_> {
                 } else { None };
                 format!("tag={:#04x} data={} value={:?} class={class:?}", v.tag, v.data, self.render_val(v))
             };
-            (0, self.now.get(), frame.args.iter().take(8).map(describe).collect(),
-                self.call_stack.borrow().iter().filter_map(|i| self.proc_paths.get(*i)).cloned().collect())
+            (0, self.now.get(), frame.args.iter().take(8).map(describe).collect())
         });
         entry.0 += 1;
     }
 
-    pub(crate) fn audit_call(&self, proc: &str, args: &[Val]) {
+    pub(crate) fn audit_subsystem_init(&self, proc: usize, src: Val, args: &[Val], returned: Option<bool>) {
+        let Some(audit) = &self.boot_audit else { return };
+        let Some(path) = self.proc_paths.get(proc) else { return };
+        let target = if path == "/datum/controller/master/proc/init_subsystem" {
+            args.first().copied().unwrap_or_else(Val::null)
+        } else if path.starts_with("/datum/controller/subsystem/") && path.ends_with("/Initialize")
+        {
+            src
+        } else {
+            return;
+        };
+        if target.tag != 0x29 { return; }
+        let mut audit = audit.borrow_mut();
+        let counts = audit.subsystem_init.entry(target.data).or_default()
+            .entry(path.clone()).or_default();
+        match returned {
+            None => {
+                counts.entered += 1;
+                if path.ends_with("/init_subsystem") && counts.entered == 1 {
+                    let objects = self.objects.borrow();
+                    if let Some(object) = objects.get(target.data as usize) {
+                        let field = |name: &str| self.strings.iter().position(|s| s == name)
+                            .and_then(|id| object.fields.get(&(id as u32))).copied();
+                        counts.initialized_before = Some(field("initialized").is_some_and(|v| v.truthy()));
+                        counts.flags_before = field("flags").map(|v| v.as_f32());
+                    }
+                }
+            }
+            Some(true) => counts.returned += 1,
+            Some(false) => counts.failed += 1,
+        }
+    }
+
+    pub(crate) fn audit_call(&self, proc: &str, src: Val, args: &[Val]) {
         let Some(audit) = &self.boot_audit else { return };
         if proc.starts_with("/datum/controller/global_vars/proc/InitGlobal")
             || matches!(proc, "/proc/init_chemical_reagent_list" | "/proc/init_chemical_reaction_list" | "/proc/build_chemical_reactions_lists")
         {
             audit.borrow_mut().initializers.push((self.now.get(), proc.to_owned()));
         }
-        if proc == "/datum/controller/master/proc/init_subsystem" {
-            if let Some(arg) = args.first().filter(|arg| arg.tag == 0x29) {
-                audit.borrow_mut().attempted.insert(arg.data);
-            }
-        } else if proc.contains("/subsystem/") && proc.ends_with("/fire") {
-            audit.borrow_mut().fired.insert(proc.to_owned());
+        if matches!(proc, "/datum/controller/master/proc/StartProcessing"
+            | "/datum/controller/master/proc/Loop" | "/datum/controller/master/proc/CheckQueue"
+            | "/datum/controller/master/proc/RunQueue" | "/datum/controller/subsystem/proc/ignite")
+            || (proc.starts_with("/datum/controller/subsystem/") && proc.ends_with("/fire"))
+        {
+            *audit.borrow_mut().fire.entry(self.now.get()).or_default().entry(proc.to_owned()).or_default() += 1;
+        }
+        if proc == "/datum/controller/master/proc/CheckQueue"
+            && audit.borrow().queue_trace_ticks.contains(&self.now.get())
+        {
+            let objects = self.objects.borrow();
+            let lists = self.dmlists.borrow();
+            let list = args.first().copied().unwrap_or_else(Val::null);
+            let candidates = if list.tag == 0x28 {
+                lists.get(list.data as usize).map_or(&[][..], Vec::as_slice)
+            } else { &[] };
+            let master_names = ["current_runlevel", "processing", "queue_head", "iteration"];
+            let subsystem_names = ["state", "can_fire", "flags", "next_fire", "last_fire", "wait", "postponed_fires"];
+            let field_ids: BTreeMap<_, _> = master_names.iter().chain(&subsystem_names).map(|&name| {
+                (name, self.strings.iter().position(|s| s == name).map(|i| i as u32))
+            }).collect();
+            let fields = |obj: &ObjSlot, names: &[&str]| {
+                names.iter().map(|&name| {
+                    let value = field_ids[name].and_then(|id| obj.fields.get(&id)).copied();
+                    (name.to_owned(), value.map(|v| (v.tag, v.data, v.as_f32())))
+                }).collect::<BTreeMap<_, _>>()
+            };
+            let master = objects.get(src.data as usize)
+                .filter(|_| src.tag == 0x29)
+                .map(|obj| fields(obj, &master_names));
+            let subsystems = candidates.iter().filter_map(|v| {
+                let obj = objects.get(v.data as usize).filter(|_| v.tag == 0x29)?;
+                Some(serde_json::json!({
+                    "id":v.data, "path":self.class_paths.get(obj.class_id as usize),
+                    "fields":fields(obj, &subsystem_names)
+                }))
+            }).collect::<Vec<_>>();
+            let pending = self.pending.borrow().iter().map(|task| {
+                (task.wake, task.frames.iter().filter_map(|f| self.proc_paths.get(f.proc)).collect::<Vec<_>>())
+            }).collect::<Vec<_>>();
+            println!("AUDIT-QUEUE {}", serde_json::json!({
+                "tick":self.now.get(), "time":self.world.time.get(), "master_id":src.data,
+                "master":master,"candidate_tag":list.tag,"candidate_id":list.data,
+                "candidates":candidates.len(),"subsystems":subsystems,"pending":pending,
+            }));
+        }
+    }
+
+    pub(crate) fn audit_master_sleep(&self, pc: usize, duration: f32, wake: u64) {
+        let Some(audit) = &self.boot_audit else { return };
+        if self.proc_paths.get(self.cur_proc.get()).is_some_and(|proc| proc == "/datum/controller/master/proc/Loop") {
+            audit.borrow_mut().master_sleeps.push((self.now.get(), wake, pc, duration, self.world.tick_lag.get()));
         }
     }
 
@@ -122,23 +247,56 @@ impl Vm<'_> {
         let audit = audit.borrow();
         let mut errors: Vec<_> = audit.errors.iter().collect();
         errors.sort_by_key(|(key, (count, ..))| (std::cmp::Reverse(*count), *key));
-        println!("AUDIT total={} distinct={}", errors.iter().map(|(_, row)| row.0).sum::<u64>(), errors.len());
-        for ((proc, message), (count, tick, args, callers)) in errors {
+        let distinct: BTreeSet<_> = errors.iter().map(|((proc, message, _), _)| (proc, message)).collect();
+        println!("AUDIT total={} distinct={} chain_rows={}", errors.iter().map(|(_, row)| row.0).sum::<u64>(), distinct.len(), errors.len());
+        for ((proc, message, callers), (count, tick, args)) in errors {
+            let callers: Vec<_> = callers.iter().filter_map(|&id| self.proc_paths.get(id)).collect();
             println!("AUDIT-ERROR {}", serde_json::json!({
                 "proc":proc,"message":message,"count":count,"first_tick":tick,"args":args,"callers":callers
             }));
+        }
+        if let Some(round) = &audit.round_errors {
+            for ((tick, proc, message, callers), count) in round {
+                let callers: Vec<_> = callers.iter().filter_map(|&id| self.proc_paths.get(id)).collect();
+                println!("AUDIT-ROUND-ERROR {}", serde_json::json!({
+                    "tick":tick,"proc":proc,"message":message,"count":count,"callers":callers
+                }));
+            }
         }
         for (tick, proc, outcome) in &audit.initializer_outcomes {
             println!("AUDIT-INIT {}", serde_json::json!({"tick":tick,"proc":proc,"outcome":outcome}));
         }
         let initialized = self.strings.iter().position(|s| s == "initialized").map(|id| id as u32);
-        for &id in &audit.attempted {
+        for (&id, calls) in &audit.subsystem_init {
             if let Some(object) = self.objects.borrow().get(id as usize) {
                 let status = initialized.and_then(|field| object.fields.get(&field)).is_some_and(Val::truthy);
-                println!("AUDIT-SUBSYSTEM {} id={id} initialized={status}", self.class_paths[object.class_id as usize]);
+                let calls: Vec<_> = calls.iter().map(|(path, count)| serde_json::json!({
+                    "proc":path, "entered":count.entered, "returned":count.returned, "failed":count.failed,
+                    "initialized_before":count.initialized_before, "flags_before":count.flags_before,
+                })).collect();
+                println!("AUDIT-SUBSYSTEM {}", serde_json::json!({
+                    "type":self.class_paths[object.class_id as usize], "id":id, "initialized":status, "calls":calls,
+                }));
             }
         }
-        println!("AUDIT-FIRE {:?}", audit.fired);
+        let first = audit.fire.keys().next().copied().or(self.master_completed.get());
+        if let Some(first) = first {
+            for tick in first..=self.now.get() {
+                let [returned, failed] = audit.queue_outcomes.get(&tick).copied().unwrap_or_default();
+                println!("AUDIT-FIRE {}", serde_json::json!({
+                    "tick":tick,"calls":audit.fire.get(&tick),"queue_returns":returned,"queue_failures":failed,
+                }));
+            }
+        }
+        for task in self.pending.borrow().iter() {
+            let stack: Vec<_> = task.frames.iter().filter_map(|frame| self.proc_paths.get(frame.proc)).collect();
+            println!("AUDIT-PENDING {}", serde_json::json!({"wake":task.wake,"stack":stack}));
+        }
+        for &(tick, wake, pc, duration, tick_lag) in &audit.master_sleeps {
+            println!("AUDIT-MC-SLEEP {}", serde_json::json!({
+                "tick":tick,"wake":wake,"pc":pc,"duration":duration,"tick_lag":tick_lag,
+            }));
+        }
     }
 }
 
@@ -154,6 +312,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn advance_tick(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
+        self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
     }
 
     pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
@@ -226,8 +385,12 @@ impl<'a> Vm<'a> {
             }
             match out {
                 Ok(Outcome::Done(v)) => {
-                    self.audit_initializer_outcome(c.proc, "returned");
-                    self.record_completion(c.proc);
+                    if !c.f.detached_spawn {
+                        self.report_boot_ship(c.proc, &c.f, Some(v));
+                        self.audit_subsystem_init(c.proc, c.f.src, &c.f.args, Some(true));
+                        self.audit_initializer_outcome(c.proc, "returned");
+                        self.record_completion(c.proc);
+                    }
                     value = Some(v);
                     k += 1;
                 }
@@ -257,13 +420,8 @@ impl<'a> Vm<'a> {
                     None => None,
                 }
             };
-            let Some(mut task) = next else { break };
-            if let Some((i, a, srcv)) = task.call.take() {
-                self.resume_slot.set(true);
-                let _ = self.call(i, a, 0, srcv);
-            } else {
-                self.resume_chain(task.frames);
-            }
+            let Some(task) = next else { break };
+            self.resume_chain(task.frames);
         }
     }
 

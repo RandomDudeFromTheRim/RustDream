@@ -43,11 +43,56 @@ impl<'a> Vm<'a> {
         (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
     }
 
+    pub(crate) fn list_to_params(&self, f: &Frame, value: Val) -> Result<Val, String> {
+        if value.tag != 0x28 {
+            return Err("list2params requires a list".into());
+        }
+        let lists = f.dmlists.borrow();
+        let assocs = f.assoc.borrow();
+        let items = lists.get(value.data as usize).ok_or("invalid list2params list")?;
+        let assoc = assocs.get(value.data as usize).ok_or("invalid list2params list")?;
+        let mut encoded = Vec::with_capacity(items.len() + assoc.len());
+        let encode = |value: &Val| {
+            let mut out = String::new();
+            for byte in self.render_val(value).bytes() {
+                match byte {
+                    b' ' => out.push('+'),
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(char::from(byte)),
+                    _ => out.push_str(&format!("%{byte:02x}")),
+                }
+            }
+            out
+        };
+        let encode_entry = |key: Val, value: Option<&Val>| {
+            let mut field = encode(&key);
+            if let Some(value) = value.filter(|value| value.tag != 0) {
+                field.push('=');
+                field.push_str(&encode(value));
+            }
+            field
+        };
+        for &item in items {
+            encoded.push(encode_entry(item, assoc_find(assoc, (item.tag, item.data))));
+        }
+        for &((tag, data), value) in assoc {
+            if tag == 0x2a {
+                encoded.push(encode_entry(value, assoc_find(assoc, (value.tag, value.data)).filter(|_| value.tag != 0x2a)));
+            } else if !items.iter().any(|item| item.tag == tag && item.data == data)
+                && !assoc.iter().any(|((key_tag, _), item)| *key_tag == 0x2a && item.tag == tag && item.data == data)
+            {
+                encoded.push(encode_entry(Val { tag, data }, Some(&value)));
+            }
+        }
+        Ok(Val { tag: 0x06, data: self.alloc_string(encoded.join("&")) })
+    }
+
     pub(crate) fn render_val(&self, v: &Val) -> String {
         match v.tag {
             0x00 => String::new(),
             0x2A => format_val(v, self.strings),
             0x06 => self.string_of(v.data),
+            0x0c => self.icon_store.resource_name(v.data)
+                .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
             0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
             0x08 | 0x09 | 0x0A | 0x0B | 0x20 => self
@@ -158,6 +203,20 @@ impl<'a> Vm<'a> {
         p
     }
 
+    pub(crate) fn file_bytes(&self, file: Val) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match file.tag {
+            0x0c => self.icon_store.resource(file.data),
+            0x06 | 0x27 => std::fs::read(self.resolve_path(&self.string_of(file.data)))
+                .ok().map(std::borrow::Cow::Owned),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn md5_text(bytes: &[u8]) -> String {
+        use md5::{Digest, Md5};
+        Md5::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     pub(crate) fn flist(&self, value: Val) -> Result<Vec<Val>, String> {
         // BYOND treats a non-text argument like an omitted path.
         let path = if value.tag == 0x06 {
@@ -233,22 +292,23 @@ impl<'a> Vm<'a> {
     pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
             let rm = if b.tag == 0x28 {
-                f.dmlists
-                    .borrow()
-                    .get(b.data as usize)
-                    .cloned()
-                    .unwrap_or_default()
+                f.list_keys(b.data)
             } else {
                 vec![b]
             };
             let mut dl = f.dmlists.borrow_mut();
+            let mut lists = f.assoc.borrow_mut();
             if let Some(l) = dl.get_mut(a.data as usize) {
-                if rm.iter().any(|r| val_eq(r, &a)) {
-                    // keep non-list elements only (handled below)
-                }
                 for r in &rm {
                     if let Some(pos) = l.iter().rposition(|x| val_eq(x, r)) {
                         l.remove(pos);
+                    }
+                    if let Some(entries) = lists.get_mut(a.data as usize)
+                        && let Some(position) = entries.iter().rposition(|&((tag, data), value)| {
+                            if tag == 0x2a { val_eq(&value, r) } else { val_eq(&Val { tag, data }, r) }
+                        })
+                    {
+                        entries.remove(position);
                     }
                 }
             }
@@ -370,6 +430,7 @@ impl<'a> Vm<'a> {
     ) -> Option<Result<Val, String>> {
         if cname == "length" || cname == "file" || cname == "file2text"
             || cname == "fexists" || cname == "text2file" || cname == "text2path"
+            || cname == "fcopy" || cname == "fdel" || cname == "frename"
         {
             let a0 = argv.first().copied().unwrap_or(Val::null());
             match cname {
@@ -407,11 +468,17 @@ impl<'a> Vm<'a> {
                 }
                 "length" => {
                     let n = if a0.tag == 0x28 {
-                        f.dmlists
-                            .borrow()
-                            .get(a0.data as usize)
-                            .map(|l| l.len())
-                            .unwrap_or(0)
+                        let lists = f.dmlists.borrow();
+                        let items = lists.get(a0.data as usize).map_or(&[][..], Vec::as_slice);
+                        let assocs = f.assoc.borrow();
+                        let assoc = assocs.get(a0.data as usize).map_or(&[][..], Vec::as_slice);
+                        items.len()
+                            + assoc
+                                .iter()
+                                .filter(|&&(key, _)| {
+                                    !items.iter().any(|item| (item.tag, item.data) == key)
+                                })
+                                .count()
                     } else if a0.tag == 0x06 {
                         self.string_of(a0.data).len()
                     } else {
@@ -441,6 +508,28 @@ impl<'a> Vm<'a> {
                     }
                     let id = self.alloc_string(s);
                     return Some(Ok(Val { tag: 0x06, data: id }));
+                }
+                "fcopy" | "fdel" | "frename" => {
+                    let path_of = |v: &Val| -> String {
+                        if v.tag == 0x06 || v.tag == 0x27 {
+                            self.string_of(v.data)
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let src = self.resolve_path(&path_of(&a0));
+                    let dst = self.resolve_path(
+                        &argv
+                            .get(1)
+                            .map(path_of)
+                            .unwrap_or_default(),
+                    );
+                    let ok = match cname {
+                        "fcopy" => std::fs::copy(&src, &dst).is_ok(),
+                        "fdel" => std::fs::remove_file(&src).is_ok(),
+                        _ => std::fs::rename(&src, &dst).is_ok(),
+                    };
+                    return Some(Ok(Val::num(if ok { 1.0 } else { 0.0 })));
                 }
                 "text2file" => {
                     let text = argv
@@ -543,12 +632,33 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
-        let items = f
-            .dmlists
-            .borrow()
-            .get(id as usize)
-            .cloned()
-            .unwrap_or_default();
+        if id == WORLD_CONTENTS.data {
+            match name {
+                "Join" | "Find" | "Copy" => {}
+                "Add" | "Insert" => return Err("cannot append to list".into()),
+                "Cut" | "Remove" => return Err("special list may not be cut".into()),
+                _ => return Err(format!("{name} cannot modify world.contents")),
+            }
+        }
+        let area = f.contents.borrow().area_of_view(id);
+        if let Some(area) = area {
+            match name {
+                "Join" | "Find" | "Copy" => {}
+                "Add" => {
+                    for arg in argv {
+                        let members = if arg.tag == 0x28 { f.list_items(arg.data) } else { vec![*arg] };
+                        for turf in members {
+                            if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0a {
+                                set_loc(f, turf.data, Val::object(area));
+                            }
+                        }
+                    }
+                    return Ok(Val::null());
+                }
+                _ => return Err(format!("unsupported area.contents method {name}")),
+            }
+        }
+        let items = f.list_items(id);
         match name {
             "Join" => {
                 let sep = argv.first().copied().unwrap_or(Val::null());
@@ -613,10 +723,22 @@ impl<'a> Vm<'a> {
                 }
                 Ok(out)
             }
-            "Copy" => {
+            "Copy" | "Cut" => {
                 let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
-                let len = items.len();
+                let assocs = f.assoc.borrow();
+                let assoc = assocs.get(id as usize).map_or(&[][..], Vec::as_slice);
+                let mut tail = items.len();
+                let positions: Vec<_> = assoc.iter().map(|&(key, val)| {
+                    let position = items.iter().position(|item| (item.tag, item.data) == key)
+                        .unwrap_or_else(|| {
+                            let position = tail;
+                            tail += 1;
+                            position
+                        });
+                    (position, key, val)
+                }).collect();
+                let len = tail;
                 let s0 = if start < 1.0 {
                     0
                 } else {
@@ -628,28 +750,30 @@ impl<'a> Vm<'a> {
                     ((end as usize).saturating_sub(1)).min(len)
                 }
                 .max(s0);
-                let sub: Vec<Val> = items[s0..e0].to_vec();
-                let nid = f.push_list(sub);
-                Ok(Val { tag: 0x28, data: nid })
-            }
-            "Cut" => {
-                let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
-                let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
-                let len = items.len();
-                let s0 = if start < 1.0 {
-                    0
+                let copy = name == "Copy";
+                let positional_range = s0.min(items.len())..e0.min(items.len());
+                let assoc: Vec<_> = positions.into_iter().filter_map(|(position, key, value)| {
+                    if (s0..e0).contains(&position) != copy { return None; }
+                    let key = if key.0 == 0x2a && position >= items.len() {
+                        let index = if copy { position - s0 } else if position >= e0 {
+                            position - (e0 - s0)
+                        } else { position };
+                        (key.0, ((index + 1) as f32).to_bits())
+                    } else {
+                        key
+                    };
+                    Some((key, value))
+                }).collect();
+                drop(assocs);
+                if copy {
+                    let nid = f.push_list(items[positional_range].to_vec());
+                    f.assoc.borrow_mut()[nid as usize] = assoc;
+                    Ok(Val { tag: 0x28, data: nid })
                 } else {
-                    (start as usize - 1).min(len)
-                };
-                let e0 = if end <= 0.0 {
-                    len
-                } else {
-                    ((end as usize).saturating_sub(1)).min(len)
+                    f.dmlists.borrow_mut()[id as usize].drain(positional_range);
+                    f.assoc.borrow_mut()[id as usize] = assoc;
+                    Ok(Val::null())
                 }
-                .max(s0);
-                let mut ls = f.dmlists.borrow_mut();
-                ls[id as usize].drain(s0..e0);
-                Ok(Val::null())
             }
             "Insert" => {
                 let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
