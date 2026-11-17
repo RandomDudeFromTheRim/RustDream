@@ -26,6 +26,11 @@ Add `DM_DEBUG_CALLEXT=1` to log every `call_ext` argument and result, and
 | `4651ba7` | real native libraries for `call_ext` (`src/runtime/native.rs`; `rust_g` resolves to `rust_g64.dll` first) | 785 (all 223 DMI-metadata errors gone) |
 | `10b63f3` | `world.system_type` = "MS Windows" / "UNIX" (checked against DD) | ~800 (window noise; tgstation now picks the right library names) |
 | `4afd7c1` | `istype(x, /list)` and implicit `istype(L)` matched any non-null value; fixed. This caused the rust_g GAGS panics. | **751** |
+| `b4e861e` | real `try`/`catch`/`throw` (they were no-ops) and list index bounds checks; OpenDream corpus harness at 294/467 (`docs/audit/OPENDREAM-CORPUS-2026-11-17.md`); audit refresh in `docs/audit/REFRESH-2026-11-17.md` | 742 |
+
+At `b4e861e` the 300 s wall limit expires inside `/datum/component/proc/_GetInverseTypeList`
+(tick 145, reached from `paradox_clone/get_preview_icon` → `_AddComponent`), so that loop is
+now the boot blocker. The error mix is otherwise unchanged.
 
 MC is still not reached within 300 s. The differential suite stays at 227 PASS throughout.
 
