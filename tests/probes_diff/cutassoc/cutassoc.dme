@@ -1,0 +1,20 @@
+/proc/assoc_queue_drain()
+	var/obj/first = new
+	var/obj/second = new
+	var/list/queue = list(first = 3, second = 7)
+	var/seen = 0
+	var/limit = 4
+	while(length(queue) && limit-- > 0)
+		var/item = queue[1]
+		seen = seen * 10 + queue[item]
+		queue.Cut(1, 2)
+	return "[seen]|[queue.len]"
+
+/proc/assoc_cut_slice()
+	var/list/items = list("lead", "drop" = 11, "drop2", "last" = 55)
+	items.Cut(2, 4)
+	return "[items.len]|[items[1]]|[items[2]]|[items["last"]]|[isnull(items["drop"])]"
+
+/world/New()
+	text2file("assoc_queue_drain=[assoc_queue_drain()]\n", "oracle_cutassoc.txt")
+	text2file("assoc_cut_slice=[assoc_cut_slice()]\n", "oracle_cutassoc.txt")

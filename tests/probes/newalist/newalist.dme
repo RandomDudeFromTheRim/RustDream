@@ -1,0 +1,36 @@
+/proc/keys_of(list/L)
+	var/s = ""
+	for(var/k in L)
+		s += "[k],"
+	return s
+
+/proc/vals_of(list/L)
+	var/s = ""
+	for(var/k in L)
+		s += "[L[k]],"
+	return s
+
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	var/list/A = alist("a" = 1, "b" = 2)
+	L += "A len=[A.len]|[length(A)] keys=[keys_of(A)] vals=[vals_of(A)] geta=[A["a"]] getb=[A["b"]] missing=[isnull(A["z"])] in_a=[("a" in A)] in_1=[(1 in A)]"
+	L += "A numeric=[A[1]]|[A[2]] isnull1=[isnull(A[1])]"
+	var/list/N = alist(1 = "x", 2 = "y")
+	L += "N len=[N.len] keys=[keys_of(N)] get1=[N[1]] get2=[N[2]] in_1=[(1 in N)]"
+	var/list/M = alist("dup" = 1, "dup" = 2)
+	L += "M len=[M.len] keys=[keys_of(M)] get=[M["dup"]]"
+	var/list/E = alist()
+	L += "E len=[E.len] keys=[keys_of(E)]"
+	var/list/X = alist(null = "n", "k" = null)
+	L += "X len=[X.len] keys=[keys_of(X)] getnull=[X[null]] getk=[isnull(X["k"])]"
+	var/list/C = A.Copy()
+	L += "C len=[C.len] keys=[keys_of(C)] geta=[C["a"]]"
+	var/list/S = alist("z" = 9, "a" = 1, "m" = 5)
+	L += "S keys=[keys_of(S)] len=[S.len]"
+	var/list/R = alist("k" = A)
+	L += "R len=[R.len] nestedlen=[R["k"].len] nestedget=[R["k"]["a"]]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "NEWALIST_DONE"

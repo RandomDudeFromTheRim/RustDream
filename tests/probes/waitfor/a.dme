@@ -1,0 +1,9 @@
+/proc/async_proc()
+	set waitfor = 0
+	world.log << "async"
+/proc/sync_proc()
+	world.log << "sync"
+/world/New()
+	async_proc()
+	sync_proc()
+	world.log << "WAITFOR_DONE"

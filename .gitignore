@@ -1,1 +1,16 @@
-target/
+/target/
+
+# DreamMaker/DreamDaemon outputs in test worlds: the harnesses recompile them with dm.exe.
+/tests/**/*.dmb
+/tests/**/*.rsc
+/tests/**/*.int
+/tests/**/*.lk
+/tests/**/*.log
+
+# Third-party native libraries used by probes (e.g. tests/probes/callext/rust_g.dll):
+# fetch them from their own releases instead of committing them.
+/tests/**/*.dll
+/tests/**/*.so
+
+__pycache__/
+/logs/

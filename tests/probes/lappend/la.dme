@@ -1,0 +1,21 @@
+/datum/a
+/datum/a/b
+/datum/a/c
+/proc/t1()
+	var/list/L = list()
+	L += new /datum/a()
+	L += new /datum/a()
+	return L.len
+/proc/t2()
+	var/list/L = list()
+	var/obj = new /datum/a()
+	L += obj
+	return L[1] == obj
+/proc/t3()
+	return length(subtypesof(/datum/a))
+/world/New()
+	text2file("T1=[t1()]
+T2=[t2()]
+T3=[t3()]
+", "oracle_la.txt")
+	world.log << "LA_DONE"

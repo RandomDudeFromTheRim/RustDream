@@ -1,0 +1,5 @@
+﻿# ours runtime run log for probe 'listparams'
+# generated 2026-11-17 10:35:41Z
+[exec] params_mixed: PASS ours=first+word&a+b=x%26y%2bz&empty=&4&symbols=%2f%3a%40-_.%7e%21%2a%28%29%27 string
+[exec] params_assoc_values: PASS ours=nul&false=0&literal=%c3%a9 string
+[exec] params_positional: PASS ours=%2fdatum&&x& string

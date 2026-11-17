@@ -1,0 +1,23 @@
+﻿# ours runtime run log for probe 'strings'
+# generated 2026-11-17 10:35:56Z
+[exec] T1: PASS ours=find=5 string
+[exec] T2: PASS ours=findlast=7 string
+[exec] T3: PASS ours=from2=4 string
+[exec] T4: PASS ours=copy=bc string
+[exec] T5: PASS ours=len3=3|len0=0 string
+[exec] T6: PASS ours=upper=ABC-1|lower=abc-1 string
+[exec] T7: PASS ours=repl=a+b+c string
+[exec] T8: PASS ours=replstart=abcX string
+[exec] T9: PASS ours=n=3|join=a-b-c string
+[exec] T11: PASS ours=ispath=1|path=/datum/foo|missing=1 string
+[exec] T12: PASS ours=type=/datum/foo/bar|parent=/datum/foo string
+[exec] T13: PASS ours=enc=&lt;b&gt;&amp;|dec=<b>& string
+[exec] T14: PASS ours=num2text=3.5|t2n42=42|t2n35=3.5 string
+[exec] T15: PASS ours=findcase=1|findex=0 string
+[exec] T16: PASS ours=nl=3|tab=3 string
+[exec] T17: FAIL ours=cat=abcd|mix=n=5 string
+[exec] T18: PASS ours=tail=bc|bounds=bc string
+[exec] T20: PASS ours=nonnum=1 string
+[exec] T22: PASS ours=half=2.5|third=0.333333 string
+[exec] T23: PASS ours=missing=0 string
+[exec] T24: PASS ours=null=|isnull=1|empty=0 string

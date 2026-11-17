@@ -1,0 +1,45 @@
+/datum/log_category
+	var/category
+	var/master_category
+	var/schema_version = "1.0.0"
+
+/datum/log_category/internal
+	category = "internal-error"
+
+/datum/log_category/internal_unknown_category
+	category = "internal-category-not-found"
+	master_category = /datum/log_category/internal
+
+/datum/log_category/debug
+	category = "debug"
+
+/datum/log_category/debug_runtime
+	category = "debug-runtime"
+
+/datum/log_category/debug_runtime_runtime
+	category = "debug-runtime-runtime"
+	master_category = /datum/log_category/debug
+
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	var/list/all = typesof(/datum/log_category) - /datum/log_category
+	var/list/tree = list()
+	var/list/subcats = list()
+	for(var/datum/log_category/t as anything in all)
+		var/master = initial(t.master_category)
+		if(master)
+			subcats[master] += list(t)
+		else
+			tree[t] = list()
+	for(var/datum/log_category/m as anything in subcats)
+		L += "master=[m] in_tree=[(m in tree)] subs=[length(subcats[m])]"
+		for(var/datum/log_category/s as anything in subcats[m])
+			L += "  sub=[s]"
+			tree[m] += list(s)
+			L += "  tree_after=[length(tree[m])] tree1=[tree[m][1]]"
+	L += "all_count=[length(all)] tree_count=[length(tree)] subcat_masters=[length(subcats)]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "CATTREE_DONE"

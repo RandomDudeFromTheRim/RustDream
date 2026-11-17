@@ -1,0 +1,20 @@
+/datum/foo
+	var/list/L = list()
+	var/list/M = list(1,2,3)
+/proc/t1()
+	var/datum/foo/a = new
+	var/datum/foo/b = new
+	a.L += 7
+	return length(b.L)
+/proc/t2()
+	var/datum/foo/a = new
+	a.L += 7
+	return length(a.L)
+/proc/t3()
+	var/datum/foo/a = new
+	a.M += 9
+	var/datum/foo/b = new
+	return "[length(a.M)]/[length(b.M)]"
+/world/New()
+	text2file("T1=[t1()]`nT2=[t2()]`nT3=[t3()]`n", "oracle_ld.txt")
+	world.log << "LD_DONE"

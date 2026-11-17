@@ -1,0 +1,14 @@
+/datum/a
+/datum/a/b
+/datum/a/proc/f()
+	return 1
+/datum/a/b/f()
+	return 2
+/proc/t1()
+	var/datum/a/x = new /datum/a/b()
+	return x.f()
+/proc/t3()
+	return (new /datum/a/b()).f()
+/world/New()
+	text2file("T1=[t1()]\nT3=[t3()]\n", "oracle_virt.txt")
+	world.log << "ORACLE_VIRT_DONE"

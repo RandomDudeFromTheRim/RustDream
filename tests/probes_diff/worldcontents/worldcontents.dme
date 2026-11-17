@@ -1,0 +1,26 @@
+/proc/world_contents_counts()
+	var/before = world.contents.len
+	var/obj/on_map = new(locate(1,1,1))
+	var/after_map = world.contents.len
+	var/obj/off_map = new(null)
+	var/after_null = world.contents.len
+	del(on_map)
+	var/result = "[after_map-before]|[after_null-after_map]|[world.contents.len-after_null]|[off_map in world.contents]"
+	del(off_map)
+	return result
+
+/proc/world_contents_view()
+	var/list/view = world.contents
+	var/datum/plain = new
+	var/original = view.len
+	var/obj/added = new(null)
+	var/same_view = (view == world.contents)
+	var/list/copied = view.Copy()
+	var/result = "[original]|[view.len - original]|[same_view]|[added in view]|[plain in view]|[istype(view[1], /atom)]|[copied.len == view.len]|[length(view) == view.len]"
+	del(added)
+	return "[result]|[view.len == original]|[copied.len - view.len]"
+
+/world/New()
+	text2file("world_contents_counts=[world_contents_counts()]\nworld_contents_view=[world_contents_view()]\n", "oracle_worldcontents.txt")
+
+#include "worldcontents.dmm"

@@ -1,0 +1,5 @@
+﻿# ours runtime run log for probe 'parenticon'
+# generated 2026-11-17 10:35:49Z
+[exec] test_parent: PASS ours=1,2,3|9,5,7 string
+[exec] test_icon: PASS ours=1|1|0|0|0|0|0 string
+[exec] test_image: PASS ours=1|1|marked|1|1| string

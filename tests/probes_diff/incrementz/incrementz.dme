@@ -1,0 +1,25 @@
+var/global/turf_news = 0
+/turf/test/New()
+	turf_news++
+/area/test
+/world
+	turf = /turf/test
+	area = /area/test
+
+/world/proc/incrementMaxZ()
+	maxz++
+
+/proc/test_incrementz()
+	var/before = world.maxz
+	var/news = turf_news
+	var/turf/original = locate(1,1,1)
+	var/result
+	if(world.maxz < before + 1)
+		result = world.incrementMaxZ()
+	var/turf/created = locate(1,1,world.maxz)
+	return "[isnull(result)]|[result]|[before]|[world.maxz]|[istype(created,/turf/test)]|[istype(created.loc,/area/test)]|[created != original]|[turf_news-news]"
+
+/world/New()
+	text2file("test_incrementz=[test_incrementz()]\n","oracle_incrementz.txt")
+
+#include "incrementz.dmm"

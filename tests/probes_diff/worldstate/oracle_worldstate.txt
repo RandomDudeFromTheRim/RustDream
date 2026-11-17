@@ -1,0 +1,6 @@
+T1=name=World State Probe|lag=1|fps=10|dims=2,3,2|time=1|port=1|host=0|log=1
+
+sleep_time=3
+
+T2=5/2/20/0.5
+

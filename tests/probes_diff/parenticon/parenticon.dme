@@ -1,0 +1,27 @@
+/datum/base/proc/check(a = 9,b = 8,c = 7)
+	return "[a],[b],[c]"
+/datum/base/sub/check(a,b,c)
+	var/list/options = list(1,"c"=3,"b"=2)
+	var/first = ..(arglist(options))
+	var/list/partial = list("b"=5)
+	return "[first]|[..(arglist(partial))]"
+/proc/test_parent()
+	var/datum/base/sub/item = new
+	return item.check()
+
+/proc/icon_predicate(item)
+	return isicon(item) ? 1 : 0
+
+/proc/test_icon()
+	var/resource = 'base.png'
+	var/icon/i = icon(resource)
+	return "[icon_predicate(resource)]|[icon_predicate(i)]|[icon_predicate(/icon)]|[icon_predicate(null)]|[icon_predicate("base.png")]|[icon_predicate(file("base.png"))]|[icon_predicate('parenticon.dme')]"
+
+/proc/test_image()
+	var/image/by_state = image('base.png',"marked")
+	var/obj/holder = new
+	var/image/by_loc = image('base.png',holder)
+	return "[istype(by_state,/image)]|[by_state.icon == 'base.png']|[by_state.icon_state]|[isnull(by_state.loc)]|[by_loc.loc == holder]|[by_loc.icon_state]"
+
+/world/New()
+	text2file("test_parent=[test_parent()]\ntest_icon=[test_icon()]\ntest_image=[test_image()]\n","oracle_parenticon.txt")

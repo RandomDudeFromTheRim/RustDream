@@ -1,0 +1,155 @@
+file=C:\Users\moffer\Documents\deepseek-harness\default-workspace\byond500\probe\math\math.dmb
+header gen=516 lhs=514 rhs=468 large=False classes=24 mobtypes=1
+strings=598 lists=122 procs=70
+proc code words decoded=1597 (non-empty procs=70)
+decode-bad procs=0
+
+== ACCESS MODIFIER usage in proc bytecode ==
+  0xFFCD usr            count=0
+  0xFFCE src            count=85
+          e.g. /sound/New @word 33
+          e.g. /sound/proc/operator:= @word 1
+          e.g. /sound/proc/RscFile @word 2
+          e.g. /icon/New @word 19
+          e.g. /icon/proc/operator:= @word 1
+          e.g. /icon/proc/Icon @word 2
+  0xFFCF args           count=21
+          e.g. /icon/proc/MapColors @word 99
+          e.g. /matrix/New @word 2
+          e.g. /database/query/New @word 6
+          e.g. /database/query/proc/Add @word 6
+          e.g. /generator/proc/operator- @word 5
+  0xFFD0 dot            count=7
+          e.g. /sound/proc/operator:= @word 3
+          e.g. /icon/proc/operator:= @word 3
+          e.g. /matrix/proc/operator:= @word 3
+          e.g. /generator/proc/operator+= @word 3
+          e.g. /generator/proc/operator-= @word 3
+          e.g. /generator/proc/operator*= @word 3
+  0xFFD1 0xD1?          count=0
+  0xFFD2 0xD2?          count=0
+  0xFFD3 0xD3?          count=0
+  0xFFD4 0xD4?          count=0
+  0xFFD5 ptr_deref      count=0
+  0xFFD6 0xD6?          count=0
+  0xFFD7 0xD7?          count=0
+  0xFFD8 cache          count=0
+  0xFFD9 arg            count=193
+          e.g. /proc/add2 @word 1
+          e.g. /proc/fact @word 1
+          e.g. /proc/looptest @word 20
+          e.g. /sound/New @word 1
+          e.g. /sound/proc/operator:= @word 5
+          e.g. /icon/New @word 1
+  0xFFDA local          count=16
+          e.g. /proc/looptest @word 3
+          e.g. /sound/proc/operator:= @word 24
+  0xFFDB global         count=0
+  0xFFDC set_cache      count=55
+          e.g. /sound/New @word 32
+          e.g. /sound/proc/operator:= @word 15
+          e.g. /sound/proc/RscFile @word 1
+          e.g. /icon/New @word 18
+          e.g. /icon/proc/operator:= @word 10
+          e.g. /icon/proc/Icon @word 1
+  0xFFDD dynamic_proc   count=1
+          e.g. /sound/proc/operator:= @word 51
+  0xFFDE dynamic_verb   count=0
+  0xFFDF static_proc    count=1
+          e.g. /database/New @word 12
+  0xFFE0 static_verb    count=0
+  0xFFE1 0xE1?          count=0
+  0xFFE2 0xE2?          count=0
+  0xFFE3 cache_key      count=0
+  0xFFE4 cache_index    count=0
+  0xFFE5 world          count=0
+  0xFFE6 null           count=0
+  0xFFE7 initial        count=0
+  0xFFE8 is_saved       count=0
+  0xFFE9 0xE9?          count=0
+  0xFFEA 0xEA?          count=0
+  0xFFEB 0xEB?          count=0
+  0xFFEC 0xEC?          count=0
+  0xFFED 0xED?          count=0
+  0xFFEE 0xEE?          count=0
+  0xFFEF ptr_ref        count=0
+  0xFFF0 caller         count=0
+  0xFFF1 callee         count=0
+
+== class per-type default tables (profile-dependent) ==
+  classes with initializer proc = 0
+  classes with var_list        = 10
+  classes with overrides       = 0
+
+== opcode usage (all, sorted by count) ==
+  0x033 268                        268
+  0x000 70                         70
+  0x050 64                         64
+  0x034 50                         50
+  0x012 41                         41
+  0x011 35                         35
+  0x00D 33                         33
+  0x051 17                         17
+  0x09E 16                         16
+  0x07B 15                         15
+  0x12B 15                         15
+  0x060 13                         13
+  0x00F 12                         12
+  0x12A 10                         10
+  0x001 6                          6
+  0x03F 4                          4
+  0x110 4                          4
+  0x03B 3                          3
+  0x07D 3                          3
+  0x0DF 3                          3
+  0x03E 2                          2
+  0x040 2                          2
+  0x045 2                          2
+  0x0F8 2                          2
+  0x0D7 2                          2
+  0x0DE 2                          2
+  0x00E 2                          2
+  0x11A 2                          2
+  0x03A 2                          2
+  0x0B2 2                          2
+  0x06B 2                          2
+  0x030 1                          1
+  0x066 1                          1
+  0x02C 1                          1
+  0x052 1                          1
+  0x147 1                          1
+  0x029 1                          1
+  0x07C 1                          1
+  0x0E4 1                          1
+  0x0C7 1                          1
+  0x114 1                          1
+  0x0E3 1                          1
+  0x0E1 1                          1
+  0x119 1                          1
+  0x0E2 1                          1
+  0x105 1                          1
+  0x106 1                          1
+  0x0A0 1                          1
+  0x111 1                          1
+  0x112 1                          1
+  0x115 1                          1
+  0x037 1                          1
+  0x02A 1                          1
+  0x0B3 1                          1
+  0x09F 1                          1
+  0x13A 1                          1
+  0x06F 1                          1
+  0x130 1                          1
+  0x14F 1                          1
+  0x151 1                          1
+  0x15E 1                          1
+  0x022 1                          1
+  0x03D 1                          1
+  0x041 1                          1
+  0x046 1                          1
+  0x047 1                          1
+  0x048 1                          1
+
+== unknown/undecodable opcodes ==
+
+sample bad procs:

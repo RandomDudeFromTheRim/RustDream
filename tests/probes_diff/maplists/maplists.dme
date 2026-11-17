@@ -1,0 +1,17 @@
+/proc/assoc_pick()
+	var/list/choices = list("Cerulean" = "#0000ff")
+	var/key = pick(choices)
+	return "[key]|[choices[key]]"
+
+/proc/assoc_subtract()
+	var/list/items = list("bottom", "space", "bottom")
+	var/list/blocked = list("bottom" = TRUE)
+	var/list/filtered = items - blocked
+	var/list/by_value = items - "bottom"
+	var/list/mapping = list("bottom" = 10, "space" = 20)
+	var/list/remaining = mapping - blocked
+	var/list/kept_value = items - list("unknown" = "space")
+	return "[jointext(filtered,",")]|[jointext(by_value,",")]|[remaining.len]|[remaining[1]]|[remaining["space"]]|[jointext(kept_value,",")]|[items.len]"
+
+/world/New()
+	text2file("assoc_pick=[assoc_pick()]\nassoc_subtract=[assoc_subtract()]\n","oracle_maplists.txt")

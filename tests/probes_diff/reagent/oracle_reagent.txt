@@ -1,0 +1,6 @@
+T1=size=2|key=/datum/reagent/consumable/soymilk|path=1|need=10|type=1|class=/datum/reagent/consumable/soymilk
+
+T2=procs=/datum/registry/proc/InitGlobalchemical_reagents_list,/datum/registry/proc/second|strings=0|verbs=/datum/registry/verb/test_verb|child=/datum/registry/child/proc/child_only|missing=0|dispatch=second
+
+T3=0/2/0/2
+

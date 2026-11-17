@@ -1,0 +1,7 @@
+/proc/test()
+	var/list/L = list()
+	L += "a"
+	L += "b"
+	L += "c"
+	var/s = L.Join("-")
+	return s

@@ -1,0 +1,15 @@
+/proc/count6()
+	var/hits = 0
+	var/i = 0
+	while(i < 600)
+		i += 1
+		if(rand(1,6) == 6)
+			hits += 1
+	return hits
+/proc/avg()
+	var/s = 0
+	var/i = 0
+	while(i < 1000)
+		i += 1
+		s += rand()
+	return s / 1000

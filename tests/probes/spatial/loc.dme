@@ -1,0 +1,11 @@
+world
+	maxx = 3
+	maxy = 3
+	maxz = 1
+/turf
+/area
+/turf/proc/selfloc()
+	return loc
+/proc/test()
+	var/turf/T = locate(/turf)
+	return T.selfloc() == T

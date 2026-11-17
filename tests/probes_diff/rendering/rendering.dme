@@ -1,0 +1,48 @@
+/datum/render_probe
+/datum/render_probe/named
+	var/name = "named datum"
+/datum/render_probe/blank
+	var/name = ""
+
+/obj/render_probe
+	name = "named object"
+/obj/render_probe/blank
+	name = ""
+/obj/render_probe/nulled
+	name = null
+/obj/render_probe/proper
+	name = "\proper Proper Name"
+/obj/render_probe/improper
+	name = "\improper Capital Name"
+/obj/render_probe/capital
+	name = "Capital Name"
+
+/proc/t1()
+	var/datum/render_probe/plain = new
+	var/datum/render_probe/named/named = new
+	var/datum/render_probe/blank/blank = new
+	return "[plain]|[named]|[blank]"
+
+/proc/t2()
+	var/obj/render_probe/named = new
+	var/obj/render_probe/blank/blank = new
+	var/obj/render_probe/nulled/nulled = new
+	var/obj/item = new
+	var/s = "[named]|[blank]|[nulled]|[item]"
+	named.name = "renamed"
+	return "[s]|[named]"
+
+/proc/t3()
+	var/obj/render_probe/proper/p = new
+	var/obj/render_probe/improper/i = new
+	var/obj/render_probe/capital/c = new
+	var/obj/render_probe/o = new
+	var/s = "a [o], [p], [i], [c], \the [o], \a [o]. [o]"
+	o.name = null
+	return "[s]|[o]|[o.name]"
+
+/world/New()
+	text2file("T1=[t1()]\n", "oracle_rendering.txt")
+	text2file("T2=[t2()]\n", "oracle_rendering.txt")
+	text2file("T3=[t3()]\n", "oracle_rendering.txt")
+	world.log << "RENDERING_DONE"

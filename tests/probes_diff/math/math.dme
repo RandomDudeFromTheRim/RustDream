@@ -1,0 +1,105 @@
+// Math / bitwise / increment semantics differential probe.
+// Each t<n> runs standalone under --exec; /world/New writes oracle_math.txt.
+
+/datum/counter
+	var/n = 10
+
+/proc/t1()
+	return "prec=[7 + 3 * 2]|paren=[(7 + 3) * 2]"
+
+/proc/t2()
+	return "div=[7 / 2]|mod=[7 % 3]|mod2=[8 % 4]"
+
+/proc/t3()
+	return "pow=[2 ** 10]|pow0=[2 ** 0]"
+
+/proc/t4()
+	return "band=[12 & 10]|bor=[12 | 10]|bxor=[12 ^ 10]"
+
+/proc/t5()
+	return "shl=[1 << 4]|shr=[256 >> 3]"
+
+/proc/t6()
+	return "negband=[-1 & 255]|big=[1024 << 2]"
+
+/proc/t7()
+	return "abs=[abs(-5)]|sqrt=[sqrt(16)]|round=[round(3.7)]|round2=[round(2.5)]"
+
+/proc/t8()
+	return "floor=[floor(3.7)]|ceil=[ceil(3.2)]|min=[min(3, 9)]|max=[max(3, 9)]"
+
+/proc/t9()
+	var/i = 5
+	i++
+	var/a = i
+	i--
+	return "i=[i]|a=[a]"
+
+/proc/t10()
+	var/datum/counter/c = new
+	c.n++
+	c.n += 5
+	return "n=[c.n]"
+
+/proc/t11()
+	var/list/L = list(3)
+	L[1]++
+	L[1]--
+	L[1] += 10
+	return "v=[L[1]]"
+
+/proc/t12()
+	var/x = 10
+	x += 5
+	x -= 3
+	x *= 2
+	x /= 4
+	return "x=[x]"
+
+/proc/t13()
+	return "neg=[-7]|negmod=[(-7) % 3]|negdiv=[(-7) / 2]"
+
+/proc/t14()
+	return "lt=[3 < 2]|gt=[3 > 2]|ge=[2 >= 3]|eq=[2 == 2]|ne=[2 != 2]"
+
+/proc/t15()
+	return "and=[1 && 0]|or=[1 || 0]|not0=[!0]|not5=[!5]"
+
+/proc/t16()
+	var/a = 1
+	var/b = 2
+	var/t = a
+	a = b
+	b = t
+	return "a=[a]|b=[b]"
+
+/proc/t17()
+	var/sum = 0
+	for(var/i = 1, i <= 4, i++)
+		sum += i * i
+	return "sum=[sum]"
+
+/proc/t18()
+	return "fadd=[1.5 + 2.25]|fsub=[0.5 - 0.25]|fmul=[0.5 * 3]"
+
+/world/New()
+	var/f = "oracle_math.txt"
+	text2file("T1=[t1()]\n", f)
+	text2file("T2=[t2()]\n", f)
+	text2file("T3=[t3()]\n", f)
+	text2file("T4=[t4()]\n", f)
+	text2file("T5=[t5()]\n", f)
+	text2file("T6=[t6()]\n", f)
+	text2file("T7=[t7()]\n", f)
+	text2file("T8=[t8()]\n", f)
+	text2file("T9=[t9()]\n", f)
+	text2file("T10=[t10()]\n", f)
+	text2file("T11=[t11()]\n", f)
+	text2file("T12=[t12()]\n", f)
+	text2file("T13=[t13()]\n", f)
+	text2file("T14=[t14()]\n", f)
+	text2file("T15=[t15()]\n", f)
+	text2file("T16=[t16()]\n", f)
+	text2file("T17=[t17()]\n", f)
+	text2file("T18=[t18()]\n", f)
+	world.log << "MATH_DONE"

@@ -1,0 +1,9 @@
+/proc/movable_values()
+	var/list/values = list(new /obj, new /mob, new /datum, /obj, /mob, /atom/movable, /turf, /area, world, null)
+	var/list/results = list()
+	for(var/value in values)
+		results += "[ismovable(value)]"
+	return jointext(results, "|")
+
+/world/New()
+	text2file("movable_values=[movable_values()]\n", "oracle_movable.txt")

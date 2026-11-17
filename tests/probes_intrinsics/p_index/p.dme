@@ -1,0 +1,42 @@
+/proc/note(var/s)
+	text2file("[s]\n", "oracle.txt")
+
+/proc/probe()
+	var/t = ""
+	var/list/L
+	note("IDX_START")
+
+	L = list(1,2)
+	note("A_SET_3_ON_LEN2_START")
+	L[3] = 3
+	t += "A_SET3=[L.len]/[L.Join(",")]\n"
+	note(t)
+
+	L = list(1,2)
+	note("B_SET_4_ON_LEN2_START")
+	L[4] = 4
+	t += "B_SET4=[L.len]/[L.Join(",")]\n"
+	note(t)
+
+	L = list(1,2,3)
+	note("C_SET_5_ON_LEN3_START")
+	L[5] = 9
+	t += "C_SET5=[L.len]/[L.Join(",")]\n"
+	note(t)
+
+	L = list()
+	note("D_SET_1_ON_EMPTY_START")
+	L[1] = 1
+	t += "D_SET1=[L.len]/[L.Join(",")]\n"
+	note(t)
+
+	L = list()
+	note("E_SET_0_START")
+	L[0] = 1
+	t += "E_SET0=[L.len]\n"
+	note(t)
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+	world.log << "INDEX_DONE"

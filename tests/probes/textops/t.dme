@@ -1,0 +1,10 @@
+/proc/t1()
+	return findtext("$include game_options.txt", " ")
+/proc/t2()
+	var/L = "$include game_options.txt"
+	var/pos = findtext(L, " ")
+	return copytext(L, 1, pos)
+/proc/t3()
+	return lowertext(copytext("$INCLUDE X", 1, 9))
+/proc/t4()
+	return length("ab")

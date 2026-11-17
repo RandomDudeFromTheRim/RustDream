@@ -1,0 +1,72 @@
+/datum/log_category
+	var/category
+	var/master_category
+	var/schema_version = "1.0.0"
+
+/datum/log_category/internal
+	category = "internal"
+
+/datum/log_category/unknown
+	category = "unknown"
+	master_category = /datum/log_category/internal
+
+/datum/log_category/debug
+	category = "debug"
+
+/datum/log_category/debug_child
+	category = "debug-child"
+	master_category = /datum/log_category/debug
+
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	var/list/all = typesof(/datum/log_category) - /datum/log_category
+	var/list/tree = list()
+	var/list/subcats = list()
+	for(var/datum/log_category/t as anything in all)
+		var/master = initial(t.master_category)
+		if(master)
+			subcats[master] += list(t)
+		else
+			tree[t] = list()
+	L += "outer_len=[subcats.len] all_len=[length(all)] tree_len=[length(tree)]"
+	var/datum/log_category/first = null
+	for(var/datum/log_category/mm as anything in subcats)
+		if(!first)
+			first = mm
+	var/list/direct = subcats[first]
+	L += "direct_islist=[islist(direct)] direct_len=[length(direct)] direct_text=[istext(direct)] direct_num=[isnum(direct)] direct_null=[isnull(direct)] direct_val=[direct] first=[first]"
+	L += "indexed_islist=[islist(subcats[first])] indexed_len=[length(subcats[first])]"
+	for(var/m in subcats)
+		var/list/nested = subcats[m]
+		L += "u_m=[m] same_key=[m == first] nested_islist=[islist(nested)] nested_len=[length(nested)]"
+		for(var/s in nested)
+			L += "u_local=[s]"
+		for(var/s in subcats[m])
+			L += "u_indexed=[s]"
+	for(var/datum/log_category/m as anything in subcats)
+		var/list/nested = subcats[m]
+		L += "t_m=[m] t_nested_len=[length(nested)]"
+		for(var/s in nested)
+			L += "t_local=[s]"
+		for(var/s in subcats[m])
+			L += "t_indexed=[s]"
+		for(var/datum/log_category/s as anything in nested)
+			L += "t_typed_local=[s]"
+		for(var/datum/log_category/s as anything in subcats[m])
+			L += "t_typed_indexed=[s]"
+	for(var/m in subcats)
+		tree[m] += list("X")
+	L += "tree_out_len=[length(tree)]"
+	for(var/m in tree)
+		L += "tree_m_len=[length(tree[m])] m=[m]"
+	var/list/tree2 = list()
+	for(var/m in subcats)
+		tree2[m] += list("Y")
+	L += "tree2_out_len=[length(tree2)]"
+	for(var/m in tree2)
+		L += "tree2_m_len=[length(tree2[m])] m=[m]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "ASSOCDIAG_DONE"

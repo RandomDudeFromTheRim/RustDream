@@ -1,0 +1,70 @@
+/proc/key_cases()
+	var/t = " A_B-ÇÉz09 😀 "
+	var/none = null
+	var/n = 725
+	return "[ckey(t)]|[isnull(ckey(none))]|[isnull(ckey(n))]|[isnull(ckey(" -_ "))]"
+
+/proc/ceil_cases()
+	var/a = -1.5
+	var/b = 1.5
+	var/z = null
+	var/t = "3.2"
+	return "[ceil(a)]|[ceil(b)]|[ceil(z)]|[ceil(t)]"
+
+/proc/sin_cases()
+	var/a = 30
+	var/b = -90
+	var/c = 180
+	var/d = 450
+	return "[round(sin(a),0.0001)]|[sin(b)]|[round(sin(c),0.0001)]|[sin(d)]"
+
+/proc/html_cases()
+	var/a = "&lt;&gt;&amp;&quot;&apos;&nbsp;"
+	var/b = "&#65;&#x41;&#x1F600;&#233;"
+	var/c = "&LT;&bogus;&amp;lt;&copy;&euro;&AMP;"
+	var/d = "&#xZZ;|&#0;|&#1114112;|&#65|&lt"
+	return "[html_decode(a)] [html_decode(b)] [html_decode(c)] [html_decode(d)]"
+
+/proc/html_entity_limits()
+	var/t = "&#255;|&#256;|&#160;|&#x80;|&#1;|&#32;|&Aacute;|&frac12;|&yen;|&mdash;|&OElig;|&ltx;|&notin;"
+	return html_decode(t)
+
+/proc/html_named()
+	var/list/entities = list(
+		"AElig","Aacute","Acirc","Agrave","Aring","Atilde","Auml","Ccedil",
+		"ETH","Eacute","Ecirc","Egrave","Euml","Iacute","Icirc","Igrave",
+		"Iuml","Ntilde","Oacute","Ocirc","Ograve","Oslash","Otilde","Ouml",
+		"THORN","Uacute","Ucirc","Ugrave","Uuml","Yacute","aacute","acirc",
+		"acute","aelig","agrave","amp","aring","atilde","auml","brvbar",
+		"ccedil","cedil","cent","copy","curren","deg","divide","eacute",
+		"ecirc","egrave","eth","euml","frac12","frac14","frac34","gt",
+		"iacute","icirc","iexcl","igrave","iquest","iuml","laquo","lt",
+		"macr","micro","middot","nbsp","not","ntilde","oacute","ocirc",
+		"ograve","ordf","ordm","oslash","otilde","ouml","para","plusmn",
+		"pound","quot","raquo","reg","sect","shy","sup1","sup2",
+		"sup3","szlig","thorn","times","uacute","ucirc","ugrave","uml",
+		"uuml","yacute","yen","yuml","apos")
+	var/list/out = list()
+	for(var/name in entities)
+		var/source = "&[name];"
+		var/result = html_decode(source)
+		if(result != source)
+			out += name
+	return jointext(out,",")
+
+/proc/html_nontext()
+	var/t = 125
+	var/u = null
+	return "[html_decode(t)]|[isnull(html_decode(t))]|[isnull(html_decode(u))]"
+
+/proc/html_numeric()
+	var/list/out = list()
+	for(var/byte in 0 to 256)
+		var/source = "&#[byte];"
+		var/result = html_decode(source)
+		if(result != source)
+			out += "[byte]"
+	return jointext(out,",")
+
+/world/New()
+	text2file("key_cases=[key_cases()]\nceil_cases=[ceil_cases()]\nsin_cases=[sin_cases()]\nhtml_cases=[html_cases()]\nhtml_entity_limits=[html_entity_limits()]\nhtml_named=[html_named()]\nhtml_nontext=[html_nontext()]\nhtml_numeric=[html_numeric()]\n","oracle_textmath.txt")

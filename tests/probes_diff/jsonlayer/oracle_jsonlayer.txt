@@ -1,0 +1,4 @@
+json_layer_blend=3
+
+json_layer_remove_type=1|overlay|1|icon_state
+

@@ -1,0 +1,6 @@
+/obj/thing
+	var/value = 0
+/proc/test()
+	var/obj/thing/t = new()
+	t.value = 7
+	return t.value

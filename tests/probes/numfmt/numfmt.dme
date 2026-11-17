@@ -1,0 +1,14 @@
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	var/list/vals = list(0, 1, 2, -1, 1.5, 123.456, 123456789, 0.000123, 0.00001234, 1e20, -0.0000012345, 0.33333334, 2.236068, 7.071068, 1e-5, 1000000, 999999, 1234567, 123456, 0.0001, 0.00001, 1e6, 1e7, 1e-4)
+	for(var/v in vals)
+		L += "num([v])=[v] n2t=[num2text(v)]"
+	var/list/J = list("a" = 1, "b" = list(1, 2, "x"), "c" = list("n" = 3))
+	for(var/f in list(0, 1, 2, 3, 4, -1))
+		L += "json([f])=[json_encode(J, f)]"
+	L += "json0=[json_encode(J)]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "NUMFMT_DONE"

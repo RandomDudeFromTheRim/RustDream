@@ -1,0 +1,5 @@
+﻿# ours runtime run log for probe 'containment'
+# generated 2026-11-17 10:35:32Z
+[exec] T1: PASS ours=returned=dot set before the error|null=0|continued=1 string
+[exec] T2: PASS ours=3 value
+[exec] T3: PASS ours=before;after;second; string

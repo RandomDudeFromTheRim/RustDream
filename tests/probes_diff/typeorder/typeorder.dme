@@ -1,0 +1,16 @@
+/obj/sign_probe/z_parent/directional/north
+
+/obj/sign_probe/a_other
+
+/obj/sign_probe/z_parent
+
+/obj/sign_probe/z_parent/directional/east
+
+/proc/sign_type_order()
+	var/list/paths = list()
+	for(var/path in typesof(/obj/sign_probe) - /obj/sign_probe)
+		paths += "[path]"
+	return jointext(paths, "|")
+
+/world/New()
+	text2file("sign_type_order=[sign_type_order()]\n", "oracle_typeorder.txt")

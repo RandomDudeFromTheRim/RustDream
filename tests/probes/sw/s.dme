@@ -1,0 +1,14 @@
+/proc/test(n)
+	switch(n)
+		if(1) return 10
+		if(2) return 20
+		if("x") return 40
+		else return 30
+/proc/test2()
+	. = 0
+	for(var/i in 1 to 3)
+		switch(i)
+			if(1) . += 1
+			if(2) . += 10
+			else . += 100
+	return .

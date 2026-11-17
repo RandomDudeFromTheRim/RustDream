@@ -1,0 +1,6 @@
+/proc/test()
+	var/list/L = list(1,2,3,4)
+	var/s = 0
+	for(var/x in L)
+		s += x
+	return s

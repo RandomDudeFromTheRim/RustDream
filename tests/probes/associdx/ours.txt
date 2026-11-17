@@ -1,0 +1,9 @@
+literal len=2 1=a 2=b a=3 null1=0
+alist len=2 1= 2= a=3 null1=1
+objkeys len=2 1=first eqfirst=0 2=second get1=
+mixed len=4 1=lead 2=drop 3=drop2 4=last last=55
+
+literal len=2 1= 2= a=3 null1=1
+alist len=2 1= 2= a=3 null1=1
+objkeys len=2 1= eqfirst=0 2= get1=
+mixed len=4 1=lead 2= 3=drop2 4= last=55

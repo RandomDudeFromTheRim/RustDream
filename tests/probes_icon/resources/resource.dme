@@ -1,0 +1,13 @@
+/world/New()
+	var/resource = 'fixture.json'
+	var/list/data = json_decode(call_ext("rust_g", "file_read")("[resource]"))
+	var/missing = call_ext("rust_g", "file_read")("nofile.json")
+	var/count = length(data["walk"]["frames"])
+	var/icon/from_disk = icon("base.png")
+	var/copied = fcopy(resource, "created/copied.json")
+	var/actual_hash = md5(file("created/copied.json"))
+	var/expected_hash = md5(resource)
+	var/cached = fcopy_rsc("fixture.json")
+	var/native_hash = call_ext("rust_g", "hash_file")("md5", "created/copied.json")
+	var/list/file_checks = list(copied, actual_hash == expected_hash, !!actual_hash, file2text(resource) == file2text("created/copied.json"), isfile(cached), "[cached]", md5(cached) == expected_hash, native_hash == expected_hash)
+	text2file("[resource]|[count]|[isnull(missing)]|[missing]|[from_disk.GetPixel(1, 1)]|[jointext(file_checks, "|")]\n", "result.txt")

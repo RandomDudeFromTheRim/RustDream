@@ -1,0 +1,21 @@
+/proc/probe()
+	var/t = ""
+	var/list/L
+	var/s = ""
+	var/n = 0
+	L = list("a"=1,"b"=2)
+	for(var/k in L) s += "[k],"
+	t += "FOR_ASSOC_KEYS=[s]\n"
+	L = list(7)
+	L["z"] = 9
+	s = ""
+	for(var/k in L) s += "[k],"
+	t += "FOR_MIX_KEYS=[s]\n"
+	L = list(10,20)
+	for(var/v in L) n += v
+	t += "FOR_POS_SUM=[n]\n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+

@@ -1,0 +1,8 @@
+master=/datum/log_category/internal in_tree=1 subs=1
+  sub=/datum/log_category/internal_unknown_category
+  tree_after=1 tree1=/datum/log_category/internal_unknown_category
+master=/datum/log_category/debug in_tree=1 subs=1
+  sub=/datum/log_category/debug_runtime_runtime
+  tree_after=1 tree1=/datum/log_category/debug_runtime_runtime
+all_count=5 tree_count=3 subcat_masters=2
+

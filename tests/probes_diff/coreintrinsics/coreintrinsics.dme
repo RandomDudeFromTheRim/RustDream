@@ -1,0 +1,52 @@
+/proc/channels(value, space)
+	var/list/color = rgb2num(value, space)
+	return isnull(color) ? "null" : jointext(color,",")
+
+/proc/test_rgb()
+	return "[channels("#c82")]|[channels("#801040aa")]|[channels("ff00ff")]|[channels("red")]|[channels(null)]|[channels("#ff0000", COLORSPACE_HSV)]|[channels("#00ff00", COLORSPACE_HSL)]"
+
+/proc/test_rgb_names()
+	return "[channels("ALICEBLUE")]|[channels("rebeccapurple")]|[channels(" blue ")]|[channels("transparent")]|[channels("#fff",4)]|[channels("rgb(1,2,3)")]"
+
+/proc/test_rgb_limits()
+	var/list/hsv = rgb2num("#012345aa",COLORSPACE_HSV)
+	var/hsv_ok = hsv[1] == 210 && abs(hsv[2] - 98.5507) < 0.0001 && abs(hsv[3] - 27.0588) < 0.0001 && hsv[4] == 170
+	return "[channels("RED")]|[channels("green")]|[channels("aliceblue")]|[channels("orange")]|[channels("gray")]|[channels("grey")]|[hsv_ok]|[channels(12)]"
+
+/proc/test_rgb_other()
+	var/list/hcy = rgb2num("#012345", COLORSPACE_HCY)
+	var/hcy_ok = hcy[1] == 210 && abs(hcy[2] - 96.5169) < 0.0001 && abs(hcy[3] - 11.2588) < 0.0001
+	return "[channels("#aabb")]|[hcy_ok]|[channels("#ff0", COLORSPACE_HSV)]"
+
+/proc/check_inf(value)
+	return isinf(value) ? 1 : 0
+
+/proc/test_rgb_palette()
+	var/list/names = list("black","white","blue","yellow","cyan","magenta","purple","silver","brown","navy","lime","aqua","fuchsia","maroon","olive","teal","gray","grey")
+	var/list/result = list()
+	for(var/name in names)
+		var/color = channels(name)
+		result += isnull(color) ? "_" : color
+	return jointext(result,"|")
+
+/proc/test_inf()
+	return "[check_inf(1.#INF)]|[check_inf(-1.#INF)]|[check_inf(1.#IND)]|[check_inf(6)]|[check_inf("inf")]|[check_inf(null)]"
+
+/obj/base
+/obj/base/sub
+/datum/example
+
+/proc/test_astype()
+	var/obj/base/sub/o = new
+	var/datum/example/d = new
+	var/obj/base/accepted = astype(o)
+	var/obj/base/rejected = astype(d)
+	var/obj/base/path = astype(/obj/base/sub)
+	return "[accepted == o]|[isnull(rejected)]|[isnull(path)]"
+
+/proc/test_ascii()
+	var/text = "Aé💥"
+	return "[text2ascii(text)]|[text2ascii(text,2)]|[text2ascii(text,3)]|[text2ascii(text,0)]|[text2ascii(text,-1)]|[text2ascii(text,20)]|[text2ascii(null)]|[text2ascii(text,4)]|[text2ascii(text,-2)]|[text2ascii(65)]"
+
+/world/New()
+	text2file("test_rgb=[test_rgb()]\ntest_rgb_other=[test_rgb_other()]\ntest_rgb_names=[test_rgb_names()]\ntest_rgb_limits=[test_rgb_limits()]\ntest_rgb_palette=[test_rgb_palette()]\ntest_inf=[test_inf()]\ntest_astype=[test_astype()]\ntest_ascii=[test_ascii()]\n", "oracle_coreintrinsics.txt")

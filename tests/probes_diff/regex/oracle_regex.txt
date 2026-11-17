@@ -1,0 +1,10 @@
+regex_find=2|2|6|Axbb|A|bb|0|7|7|8|a|a|1|0|7||0|0|0
+regex_replace=x<ab/a/b/\1>y<a/a//\1>|||||
+regex_bounds=3|3||A|A|1|1|3|0|1
+regex_cursor=a|1|1|1|1|3|0|1|3|2|0|2
+regex_replace_state=za<a/a/$/>a|3|a|a|(a)
+regex_reader=1|aa|24|1|1|name|test|1|/obj{name = 2}|16|/area
+regex_zero=1|1|2|0|0|1|2|2|3|0|2|
+regex_names=0||
+regex_quote=!\?\.~;:,\|\+_`-\^\$\(\)\[\]\{\}\*\\/ =|!?.~;:,|+_`-^$$()[]{}*\/ =
+regex_letters=100|101|010|010|010|010|010|010

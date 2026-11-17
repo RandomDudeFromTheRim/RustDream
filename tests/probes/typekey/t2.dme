@@ -1,0 +1,22 @@
+/datum/config_entry
+	var/abstract_type = /datum/config_entry
+/datum/config_entry/str_list
+	abstract_type = /datum/config_entry/str_list
+/datum/config_entry/str_list/motd
+
+/proc/abstractcheck()
+	var/count = 0
+	for(var/I in typesof(/datum/config_entry))
+		var/datum/config_entry/E = I
+		if(initial(E.abstract_type) == I)
+			continue
+		count++
+	return count
+
+/proc/initval()
+	var/datum/config_entry/E = /datum/config_entry/str_list/motd
+	var/at = initial(E.abstract_type)
+	return at
+
+/proc/runprobe2()
+	return abstractcheck()

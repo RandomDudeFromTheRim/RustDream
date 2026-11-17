@@ -1,0 +1,4 @@
+/proc/test()
+	var/list/L = list(10, 20, 30)
+	L[2] = 99
+	return L[2] + L[1]

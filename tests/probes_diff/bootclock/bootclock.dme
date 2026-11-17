@@ -1,0 +1,36 @@
+/datum/boot_canary
+	var/datum/boot_weak/owner
+
+/datum/boot_weak
+	var/reference
+
+/datum/boot_weak/New(datum/boot_canary/canary)
+	reference = ref(canary)
+	canary.owner = src
+
+/datum/boot_weak/proc/check()
+	var/datum/boot_canary/canary = locate(reference)
+	return !isnull(canary) && canary.owner == src
+
+/proc/boot_runlevel()
+	var/base = 2
+	var/level = 1
+	var/x = 10
+	return "[log(base, level) + 1]|[log(base, 8)]|[round(log(x), 0.001)]"
+
+/proc/boot_live_ref()
+	var/datum/boot_canary/canary = new
+	var/datum/boot_weak/weak = new(canary)
+	var/bare = copytext(weak.reference, 2, -1)
+	return "[weak.check()]|[copytext(weak.reference, 1, 4)]|[locate(bare) == canary]"
+
+/proc/boot_deleted_ref()
+	var/obj/item = new
+	var/reference = ref(item)
+	del(item)
+	return !isnull(locate(reference))
+
+/world/New()
+	text2file("boot_runlevel=[boot_runlevel()]\n", "oracle_bootclock.txt")
+	text2file("boot_live_ref=[boot_live_ref()]\n", "oracle_bootclock.txt")
+	text2file("boot_deleted_ref=[boot_deleted_ref()]\n", "oracle_bootclock.txt")

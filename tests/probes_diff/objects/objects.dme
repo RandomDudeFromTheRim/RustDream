@@ -1,0 +1,154 @@
+// Object model / inheritance / type semantics differential probe.
+// Each t<n> runs standalone under --exec; /world/New writes oracle_objects.txt.
+// Note (DM 516): overriding procs uses bare names or full paths in subtype blocks;
+// subtypesof()/type2top()/type2parent() do not exist in this compiler version.
+
+/datum/base
+	var/x = 5
+	var/label = "base"
+	var/kind = 0
+	var/list/tags = list()
+	var/list/items = list(1, 2)
+
+/datum/base/child
+	x = 7
+	label = "child"
+	kind = 9
+
+/datum/base/proc/virt()
+	return "base"
+
+/datum/base/proc/virt2()
+	return "A"
+
+/datum/base/proc/initval()
+	return initial(x)
+
+/datum/base/child/virt()
+	return "child"
+
+/datum/base/child/initval()
+	return initial(x)
+
+/datum/base/child2/virt2()
+	return ..() + "B"
+
+/datum/base/grandchild/virt()
+	return "grand"
+
+/datum/withnew
+	var/v = 0
+
+/datum/withnew/New(n = 0)
+	v = n
+
+/proc/t1()
+	var/datum/base/d = new
+	return "x=[d.x]|label=[d.label]|kind=[d.kind]"
+
+/proc/t2()
+	var/datum/base/child/d = new
+	return "x=[d.x]|label=[d.label]|kind=[d.kind]"
+
+/proc/t3()
+	var/datum/base/d = new /datum/base/child()
+	return "virt=[d.virt()]|label=[d.label]"
+
+/proc/t4()
+	var/datum/base/child2/d = new
+	return "virt2=[d.virt2()]"
+
+/proc/t5()
+	var/datum/base/a = new
+	var/datum/base/b = new
+	a.tags += "x"
+	a.items += 3
+	return "b_tags=[length(b.tags)]|a_items=[length(a.items)]|b_items=[length(b.items)]"
+
+/proc/t6()
+	var/datum/withnew/d = new(42)
+	return "v=[d.v]"
+
+/proc/t7()
+	var/datum/base/d = new
+	var/datum/base/child/c = new
+	return "base_init=[d.initval()]|child_init=[c.initval()]"
+
+/proc/t8()
+	var/a = istype(new /datum/base/child(), /datum/base)
+	var/b = istype(new /datum/base(), /datum/base/child)
+	return "is1=[a]|is2=[b]"
+
+/proc/t9()
+	return "p1=[ispath(/datum/base/child, /datum/base)]|p2=[ispath(/datum/base, /datum/base/child)]"
+
+/proc/t10()
+	var/list/L = typesof(/datum/base)
+	var/has_gc = 0
+	for(var/t in L)
+		if(t == /datum/base/grandchild)
+			has_gc = 1
+	return "n=[length(L)]|hasgc=[has_gc]"
+
+/proc/t11()
+	var/datum/base/child/d = new
+	return "is_self=[istype(d, /datum/base/child)]|is_gc=[istype(d, /datum/base/grandchild)]"
+
+/proc/t12()
+	var/datum/base/child/d = new
+	return "type=[d.type]|parent=[d.parent_type]"
+
+/proc/t13()
+	return "nulltype=[istype(null, /datum)]|numpath=[ispath(5)]"
+
+/proc/t14()
+	var/datum/base/grandchild/d = new
+	return "virt=[d.virt()]"
+
+/proc/t15()
+	var/datum/base/a = new
+	a.x = 33
+	return "inst=[a.x]|initial=[a.initval()]"
+
+/proc/t16()
+	var/datum/base/child/d = new
+	d.items += 9
+	var/datum/base/e = new
+	return "childitems=[length(d.items)]|baseitems=[length(e.items)]"
+
+/proc/t17()
+	var/datum/base/d = new
+	d.vars["x"] = 21
+	return "varsx=[d.vars["x"]]|x=[d.x]"
+
+/proc/t18()
+	var/datum/withnew/d = new(7)
+	var/datum/withnew/e = new
+	return "d=[d.v]|e=[e.v]"
+
+/proc/t19()
+	var/datum/base/child/c = new
+	return "type=[c.type]|grandparent=[c.parent_type]"
+
+/world/New()
+	var/f = "oracle_objects.txt"
+	text2file("T1=[t1()]\n", f)
+	text2file("T2=[t2()]\n", f)
+	text2file("T3=[t3()]\n", f)
+	text2file("T4=[t4()]\n", f)
+	text2file("T5=[t5()]\n", f)
+	text2file("T6=[t6()]\n", f)
+	text2file("T7=[t7()]\n", f)
+	text2file("T8=[t8()]\n", f)
+	text2file("T9=[t9()]\n", f)
+	text2file("T10=[t10()]\n", f)
+	text2file("T11=[t11()]\n", f)
+	text2file("T12=[t12()]\n", f)
+	text2file("T13=[t13()]\n", f)
+	text2file("T14=[t14()]\n", f)
+	text2file("T15=[t15()]\n", f)
+	text2file("T16=[t16()]\n", f)
+	text2file("T17=[t17()]\n", f)
+	text2file("T18=[t18()]\n", f)
+	text2file("T19=[t19()]\n", f)
+	world.log << "OBJECTS_DONE"

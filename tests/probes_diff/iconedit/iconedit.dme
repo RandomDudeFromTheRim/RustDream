@@ -1,0 +1,54 @@
+/proc/insert_state()
+	var/icon/dest = icon('grid.png')
+	var/icon/source = icon('grid.png')
+	source.Shift(EAST,1)
+	dest.Insert(source,"extra")
+	return "[jointext(dest.IconStates(),",")]|[dest.GetPixel(1,1)]|[dest.GetPixel(1,1,"extra")]|[dest.GetPixel(2,1,"extra")]|[source.GetPixel(2,1)]|[source.GetPixel(2,1,"",NORTH)]|[dest.GetPixel(2,1,"extra",NORTH)]"
+
+/proc/insert_frame()
+	var/icon/dest = icon('variants.dmi')
+	var/icon/source = icon('variants.dmi',"walk",WEST,2)
+	var/keep = dest.GetPixel(1,1,"walk",NORTH,2)
+	var/paint = source.GetPixel(1,1)
+	dest.Insert(source,"walk",NORTH,1)
+	return "[dest.GetPixel(1,1,"walk",NORTH,1)]|[paint]|[dest.GetPixel(1,1,"walk",NORTH,2) == keep]"
+
+/proc/map_colours()
+	var/icon/I = icon('grid.png')
+	I.MapColors("#0000ff","#00ff00","#ff0000")
+	var/icon/J = icon('alpha.png')
+	J.MapColors(0.5,0,0, 0,1,0, 0,0,1)
+	var/icon/K = icon('alpha.png')
+	K.MapColors(list(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,0.5, 0.25,0,0,0))
+	return "[I.GetPixel(1,2)]|[I.GetPixel(3,2)]|[J.GetPixel(1,1)]|[J.GetPixel(2,1)]|[K.GetPixel(1,1)]|[K.GetPixel(2,1)]|[K.GetPixel(3,1)]"
+
+/proc/insert_all()
+	var/icon/I = icon('grid.png')
+	I.Insert('variants.dmi',"walk")
+	var/icon/K = icon('variants.dmi')
+	K.Insert('grid.png')
+	return "[jointext(I.IconStates(),",")]|[I.GetPixel(1,1,"walk",NORTH,2)]|[I.GetPixel(1,1,"walk",NORTH,1)]|[I.GetPixel(1,1,"walk",SOUTH,1)]|[I.GetPixel(1,1)]|[I.Width()]x[I.Height()]|[jointext(K.IconStates(),",")]|[K.GetPixel(1,1)]|[K.GetPixel(1,1,"walk",NORTH,2)]|[K.GetPixel(1,2,"walk",NORTH,2)]|[K.Width()]x[K.Height()]"
+
+/proc/map_matrix()
+	var/icon/I = icon('alpha.png')
+	I.MapColors(0,1,0,0, 0,0,1,0, 1,0,0,0, 0,0,0,0.5, 0.25,0,0,0)
+	return "[I.GetPixel(1,1)]|[I.GetPixel(2,1)]|[I.GetPixel(3,1)]"
+
+/proc/insert_resource_frame()
+	var/icon/I = icon('variants.dmi')
+	I.Insert('variants.dmi',"walk",NORTH,2)
+	return "[I.GetPixel(1,1,"walk",NORTH,2)]|[I.GetPixel(1,1,"walk",SOUTH,1)]"
+
+/proc/map_colour_offsets()
+	var/icon/I = icon('alpha.png')
+	I.MapColors("#000000","#000000","#000000","#20406080")
+	var/icon/J = icon('alpha.png')
+	J.MapColors("#000000","#000000","#000000","#20406080","#20406080")
+	var/icon/K = icon('alpha.png')
+	K.MapColors("#00000040","#00000040","#00000040","#20406000","#102030")
+	var/icon/L = icon('alpha.png')
+	L.MapColors("#00000040","#00000040","#00000040","#20406000","#10203000")
+	return "[I.GetPixel(1,1)]|[I.GetPixel(2,1)]|[J.GetPixel(1,1)]|[J.GetPixel(2,1)]|[K.GetPixel(1,1)]|[K.GetPixel(2,1)]|[L.GetPixel(1,1)]|[L.GetPixel(2,1)]"
+
+/world/New()
+	text2file("insert_state=[insert_state()]\ninsert_frame=[insert_frame()]\nmap_colours=[map_colours()]\ninsert_all=[insert_all()]\nmap_matrix=[map_matrix()]\ninsert_resource_frame=[insert_resource_frame()]\nmap_colour_offsets=[map_colour_offsets()]\n","oracle_iconedit.txt")

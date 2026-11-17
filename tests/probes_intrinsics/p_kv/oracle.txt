@@ -1,0 +1,5 @@
+KV_ASSOC=a=5,b=6,
+KV_POS=10:,20:,30:,
+KV_MIX=7:,z:9,
+KV_COUNT=4
+

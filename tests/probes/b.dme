@@ -1,0 +1,12 @@
+world
+	maxx = 13
+	maxy = 17
+	maxz = 2
+
+/turf
+/area
+
+/world/New()
+	..()
+	world.log << "PROBE_B [maxx]x[maxy]x[maxz]"
+	shutdown()

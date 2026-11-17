@@ -1,0 +1,8 @@
+world
+	maxx = 10
+	maxy = 5
+	maxz = 1
+
+/turf
+/area
+

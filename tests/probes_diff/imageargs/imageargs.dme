@@ -1,0 +1,51 @@
+/obj/image_holder
+
+/proc/image_values(image/I, obj/holder)
+	return "[I.icon == 'grid.png']|[I.loc == holder]|[I.icon_state]|[I.layer]|[I.dir]|[I.pixel_x]|[I.pixel_y]"
+
+/proc/image_positional()
+	var/obj/holder = new
+	return image_values(image('grid.png',holder,"sprite",5,NORTH,7,-2),holder)
+
+/proc/image_without_loc()
+	return image_values(image('grid.png',"sprite",5,NORTH,7,-2),null)
+
+/proc/image_named()
+	var/obj/holder = new
+	return image_values(image(pixel_y=-2, icon='grid.png', dir=NORTH, loc=holder, icon_state="sprite", pixel_x=7),holder)
+
+/proc/image_named_list()
+	var/obj/holder = new
+	var/list/L = list('grid.png', "pixel_x"=7, "layer"=5, "loc"=holder, "icon_state"="sprite")
+	return image_values(image(arglist(L)),holder)
+
+/proc/invalid_image()
+	var/list/L = list('grid.png', "unknown"=99)
+	image(arglist(L))
+	return "unexpected"
+
+/proc/image_bad_name()
+	return "caller:[invalid_image()]"
+
+/proc/image_defaults()
+	return image_values(image('grid.png'),null)
+
+/proc/image_clone()
+	var/image/original = image('grid.png',"sprite",5,NORTH,7,-2)
+	return image_values(image(original),null)
+
+/proc/image_atom()
+	var/obj/holder = new
+	holder.icon = 'grid.png'
+	holder.icon_state = "appearance"
+	holder.layer = 9
+	holder.dir = WEST
+	holder.pixel_x = -7
+	holder.pixel_y = 2
+	return image_values(image(holder),null)
+
+/proc/image_null_loc()
+	return image_values(image('grid.png',null,"sprite",5,NORTH,7,-2),null)
+
+/world/New()
+	text2file("image_positional=[image_positional()]\nimage_without_loc=[image_without_loc()]\nimage_named=[image_named()]\nimage_named_list=[image_named_list()]\nimage_bad_name=[image_bad_name()]\nimage_defaults=[image_defaults()]\nimage_clone=[image_clone()]\nimage_atom=[image_atom()]\nimage_null_loc=[image_null_loc()]\n","oracle_imageargs.txt")

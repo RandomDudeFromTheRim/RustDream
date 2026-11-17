@@ -1,0 +1,16 @@
+"aa" = (
+/obj/imported{
+	setting = 42
+	},
+/obj/docking_port/mobile/imported{
+	dir = 4;
+	width = 9;
+	height = 7
+	},
+/turf/imported{
+	baseturf_marker = 23
+	},
+/area/imported)
+(1,1,1) = {"
+aa
+"}

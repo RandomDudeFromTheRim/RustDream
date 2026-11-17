@@ -1,0 +1,14 @@
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	L += "empty1_null=[isnull(""[1])] value=[(""[1])]"
+	L += "a2_null=[isnull("a"[2])] a2=[("a"[2])]"
+	L += "a0_null=[isnull("a"[0])] a0=[("a"[0])]"
+	L += "aneg_null=[isnull("a"[-1])]"
+	L += "abc2=[("abc"[2])] abc3=[("abc"[3])]"
+	L += "ascii_len=[length("abc")]"
+	L += "index_float=[("abc"[2.7])] index_str=[isnull("abc"["2"])]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "STRIDX_DONE"

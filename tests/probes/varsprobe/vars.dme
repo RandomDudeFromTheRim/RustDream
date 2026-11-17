@@ -1,0 +1,78 @@
+#include "vars.dmm"
+
+/turf/open/floor/iron
+/turf/open/floor/plating
+/turf/closed/wall/mineral/titanium
+/area/shuttle/voidcrew/test_modular
+/obj/structure/chair
+/obj/machinery/computer/helm
+/obj/machinery/door/airlock/shuttle
+/obj/docking_port/mobile/voidcrew/test_modular
+/obj/effect/spawner/structure/window/reinforced/shuttle
+/obj/modular_map_root/ship_upgrade
+	var/key
+
+/datum/vtest
+	var/a = 1
+	var/b = "two"
+
+/datum/vtest/child
+	var/c = 3
+
+/obj/vtest
+	var/o1 = 5
+
+/mob/vtest
+	var/m1 = 6
+
+/proc/try_newkey(datum/D)
+	D.vars["zzz"] = 9
+
+/proc/try_read_missing(datum/D)
+	return D.vars["nope"]
+
+/proc/keylist(list/L)
+	var/s = ""
+	for(var/k in L)
+		s += "[k],"
+	return s
+
+/world/New()
+	var/list/OUT = list()
+	var/datum/vtest/child/D = new
+	var/list/V = D.vars
+	OUT += "len=[length(V)]"
+	OUT += "keys=[keylist(V)]"
+	OUT += "vals=a[V["a"]]/b[V["b"]]/c[V["c"]]"
+	OUT += "builtin_type=[V["type"]] parent=[V["parent_type"]]"
+	OUT += "missing_find=[V.Find("nope")]"
+	V["a"] = 21
+	OUT += "write_via_vars=D.a[D.a]"
+	OUT += "write_via_vars_read=[V["a"]]"
+	D.b = "changed"
+	OUT += "object_write_then_vars=[V["b"]]"
+	var/list/V2 = D.vars
+	try_newkey(D)
+	OUT += "after_newkey_write_find=[V2.Find("zzz")]"
+	var/read_missing = try_read_missing(D)
+	OUT += "read_missing=[isnull(read_missing)]"
+	OUT += "second_len=[length(V2)] second_a=[V2["a"]] second_b=[V2["b"]]"
+	V2["c"] = 44
+	OUT += "second_write=D.c[D.c] V2c=[V2["c"]]"
+	D.vars["a"] = 33
+	OUT += "direct_write=D.a[D.a]"
+	var/zzz_find = V.Find("zzz")
+	OUT += "newkey_find=[zzz_find] second_keys=[keylist(V2)]"
+	var/obj/vtest/O = new
+	var/list/OV = O.vars
+	OUT += "obj_len=[length(OV)] obj_keys=[keylist(OV)]"
+	OUT += "obj_x=[OV["x"]] obj_locnull=[isnull(OV["loc"])] obj_name=[OV["name"]] obj_density=[OV["density"]] obj_dir=[OV["dir"]] obj_type=[OV["type"]]"
+	var/mob/vtest/M = new
+	var/list/MV = M.vars
+	OUT += "mob_len=[length(MV)] mob_keys=[keylist(MV)] mob_x=[MV["x"]] mob_type=[MV["type"]]"
+	OUT += "world_vars_len=[length(world.vars)] world_name=[world.vars["name"]] world_time=[world.vars["time"]]"
+	OUT += "turf_len=[length(locate(1,1,1).vars)] turf_keys=[keylist(locate(1,1,1).vars)]"
+	OUT += "area_len=[length(locate(/area).vars)] area_keys=[keylist(locate(/area).vars)]"
+	OUT += "world_keys=[keylist(world.vars)]"
+	text2file(jointext(OUT, "\n") + "\n", "oracle_vars.txt")
+	world.log << "VARS_DONE"

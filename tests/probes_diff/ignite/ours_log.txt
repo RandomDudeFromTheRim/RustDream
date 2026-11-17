@@ -1,0 +1,5 @@
+﻿# ours runtime run log for probe 'ignite'
+# generated 2026-11-17 10:35:38Z
+[exec] ignite_inline: PASS ours=2|1 string
+[exec] ignite_detach: PASS ours=4|123 string
+[seq] ignite_resumed: PASS ours=12345 seq procs=3,4 last=4

@@ -1,0 +1,7 @@
+/obj/a
+	var/va = 11
+/obj/b
+	var/vb = 22
+/proc/test()
+	var/obj/a/A = new()
+	return A.va

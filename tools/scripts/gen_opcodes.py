@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Generate runtime/src/opcodes.rs from dmasm/src/instructions.rs."""
+import re
+import sys
+
+# usage: gen_opcodes.py <dmasm checkout>/src/instructions.rs [out=src/opcodes.rs]
+import sys as _sys, os as _os
+SRC = _sys.argv[1]
+OUT = _sys.argv[2] if len(_sys.argv) > 2 else _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "..", "src", "opcodes.rs")
+
+TYPE_MAP = {
+    "u32": "U32",
+    "i32": "I32",
+    "f32": "F32",
+    "Label": "Label",
+    "Proc": "Proc",
+    "DMString": "DmString",
+    "Value": "Value",
+    "Variable": "Variable",
+    "IsInParams": "Opaque",
+    "SwitchParams": "Opaque",
+    "PickSwitchParams": "Opaque",
+    "SwitchRangeParams": "Opaque",
+    "PickProbParams": "Opaque",
+    "TypeFilter": "Opaque",
+    "function": "Opaque",
+    "other": "Opaque",
+}
+
+line_re = re.compile(r"^\s*0x([0-9a-fA-F]+)\s*=\s*(\w+)\s*(?:\((.*)\))?\s*,?\s*(?://.*)?$")
+
+
+def main():
+    entries = []
+    with open(SRC, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = line_re.match(line)
+            if not m:
+                continue
+            op = int(m.group(1), 16)
+            name = m.group(2)
+            params = m.group(3)
+            kinds = []
+            if params:
+                # split on commas, take the type after the last ':'
+                for part in params.split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    typ = part.split(":")[-1].strip()
+                    kinds.append(TYPE_MAP.get(typ, "Opaque"))
+            entries.append((op, name, kinds))
+
+    lines = []
+    lines.append("// Generated from dmasm/src/instructions.rs — do not edit by hand.")
+    lines.append("#[derive(Copy, Clone, PartialEq, Eq, Debug)]")
+    lines.append("pub enum OpKind { U32, I32, F32, Label, Proc, DmString, Value, Variable, Opaque }")
+    lines.append("")
+    lines.append("pub fn opcode(op: u32) -> Option<(&'static str, &'static [OpKind])> {")
+    lines.append("    match op {")
+    for op, name, kinds in entries:
+        arr = ", ".join(f"OpKind::{k}" for k in kinds)
+        lines.append(f"        0x{op:03x} => Some((\"{name}\", &[{arr}])),")
+    lines.append("        _ => None,")
+    lines.append("    }")
+    lines.append("}")
+    lines.append("")
+    lines.append(f"pub const OPCODE_COUNT: usize = {len(entries)};")
+    with open(OUT, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"wrote {len(entries)} opcodes to {OUT}")
+
+
+if __name__ == "__main__":
+    main()

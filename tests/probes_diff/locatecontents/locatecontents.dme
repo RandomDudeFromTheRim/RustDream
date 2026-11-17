@@ -1,0 +1,36 @@
+/obj/marker
+/obj/marker/child
+/obj/box
+/datum/marker
+/obj/offmap_only
+/obj/area_marker
+/obj/nested_area_marker
+
+/proc/locate_contents()
+	var/turf/occupied = locate(1,1,1)
+	var/turf/vacant = locate(2,1,1)
+	var/obj/marker/child/marker = new(occupied)
+	var/type_to_find = /obj/marker
+	var/empty = isnull(locate(type_to_find) in vacant)
+	var/direct = locate(type_to_find) in occupied
+	var/obj/box/box = new(vacant)
+	var/obj/marker/nested = new(box)
+	var/inside = locate(type_to_find) in box
+	var/nonrecursive = isnull(locate(type_to_find) in vacant)
+	var/list/items = list(nested, marker)
+	return "[empty]|[direct == marker]|[inside == nested]|[nonrecursive]|[(locate(type_to_find) in items) == nested]|[!isnull(locate(type_to_find) in world)]|[isnull(locate(type_to_find) in null)]"
+
+/proc/locate_world()
+	var/datum/marker/datum_marker = new
+	var/obj/offmap_only/offmap = new(null)
+	var/turf/spot = locate(1,1,1)
+	var/area/place = spot.loc
+	var/obj/box/box = new(spot)
+	var/obj/area_marker/mapped = new(spot)
+	var/obj/nested_area_marker/nested = new(box)
+	return "[locate(/datum/marker) == datum_marker]|[isnull(locate(/datum/marker) in world)]|[locate(/obj/offmap_only) == offmap]|[isnull(locate(/obj/offmap_only) in world)]|[(locate(/turf) in place) == spot]|[(locate(/obj/area_marker) in place) == mapped]|[(locate(/obj/nested_area_marker) in place) == nested]"
+
+/world/New()
+	text2file("locate_contents=[locate_contents()]\nlocate_world=[locate_world()]\n", "oracle_locatecontents.txt")
+
+#include "locatecontents.dmm"

@@ -1,0 +1,44 @@
+/datum/containment_probe
+	var/marker = 1
+
+/proc/failing_read()
+	var/datum/containment_probe/receiver = null
+	. = "dot set before the error"
+	var/result = receiver.marker
+	return result
+
+/proc/failing_crash()
+	CRASH("containment marker")
+
+/proc/t1()
+	var/result = failing_read()
+	return "returned=[result]|null=[isnull(result)]|continued=1"
+
+/proc/t2()
+	var/count = 0
+	for(var/i = 1, i <= 3, i++)
+		failing_crash()
+		count++
+	return count
+
+/datum/managed_probe
+	var/result = ""
+/datum/managed_probe/proc/first()
+	result += "before;"
+	failing_crash()
+	result += "after;"
+	CRASH("initializer marker")
+/datum/managed_probe/proc/second()
+	result += "second;"
+
+/proc/t3()
+	var/datum/managed_probe/d = new
+	for(var/p in typesof(/datum/managed_probe/proc))
+		call(d, p)()
+	return d.result
+
+/world/New()
+	text2file("T1=[t1()]\n", "oracle_containment.txt")
+	text2file("T2=[t2()]\n", "oracle_containment.txt")
+	text2file("T3=[t3()]\n", "oracle_containment.txt")
+	world.log << "CONTAINMENT_DONE"

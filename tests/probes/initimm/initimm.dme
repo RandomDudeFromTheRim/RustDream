@@ -1,0 +1,54 @@
+#define INITIALIZED_1 1
+#define INITIALIZATION_INSSATOMS 0
+#define INITIALIZATION_INNEW_MAPLOAD 1
+
+var/datum/controller/subsystem/atoms/SSatoms
+
+/datum/controller/subsystem/atoms
+	var/initialized = 0
+
+/datum/controller/subsystem/atoms/proc/InitAtom(atom/A, from_template = FALSE, list/arguments)
+	text2file("InitAtom enter type=[A.type] args=[arguments] mapload=[arguments?[1]]\n", "out.txt")
+	var/result = A.Initialize(arglist(arguments))
+	text2file("InitAtom exit result=[result]\n", "out.txt")
+	return result
+
+/atom/New(loc, ...)
+	text2file("atom New enter type=[src.type] initialized=[SSatoms.initialized]\n", "out.txt")
+	var/do_initialize = SSatoms.initialized
+	if(do_initialize != INITIALIZATION_INSSATOMS)
+		args[1] = do_initialize == INITIALIZATION_INNEW_MAPLOAD
+		SSatoms.InitAtom(src, FALSE, args)
+
+/atom/proc/Initialize(mapload)
+	text2file("atom Initialize type=[src.type] mapload=[mapload]\n", "out.txt")
+	return 0
+
+/obj/imm
+/obj/imm/New(loc, ...)
+	. = ..()
+	text2file("imm New after parent\n", "out.txt")
+	if(!(flags_1 & INITIALIZED_1))
+		var/previous_initialized_value = SSatoms.initialized
+		SSatoms.initialized = INITIALIZATION_INNEW_MAPLOAD
+		args[1] = TRUE
+		SSatoms.InitAtom(src, FALSE, args)
+		SSatoms.initialized = previous_initialized_value
+
+/obj/imm/Initialize(mapload)
+	text2file("imm Initialize enter mapload=[mapload]\n", "out.txt")
+	spawn(-1) {
+		text2file("imm async ran\n", "out.txt")
+	}
+	text2file("imm Initialize exit\n", "out.txt")
+	return 0
+
+/world/New()
+	SSatoms = new
+	SSatoms.initialized = INITIALIZATION_INSSATOMS
+	text2file("world New begin\n", "out.txt")
+	var/obj/imm/A = new()
+	text2file("created A\n", "out.txt")
+	var/obj/imm/B = new(null)
+	text2file("created B\n", "out.txt")
+	text2file("world New end\n", "out.txt")

@@ -1,0 +1,30 @@
+/datum/a
+/datum/a/b
+/datum/q
+/proc/t1()
+	var/list/L = list(new /datum/a, new /datum/a/b, new /datum/a, new /datum/q)
+	var/n = 0
+	for(var/datum/a/x in L)
+		n++
+	return n
+/proc/t2()
+	var/list/L = list(new /datum/a, new /datum/a/b, new /datum/a, new /datum/q)
+	var/n = 0
+	for(var/datum/a/b/x in L)
+		n++
+	return n
+/proc/t3()
+	var/list/L = list(1,2,3,4,5)
+	var/s = 0
+	for(var/x as anything in L)
+		s += x
+	return s
+/proc/t4()
+	var/list/L = list(new /datum/a, new /datum/a/b, 7, "s")
+	var/c = 0
+	for(var/datum/a/x as anything in L)
+		c++
+	return c
+/world/New()
+	text2file("T1=[t1()]`nT2=[t2()]`nT3=[t3()]`nT4=[t4()]`n", "oracle_lf.txt")
+	world.log << "LF_DONE"

@@ -1,0 +1,18 @@
+/datum/foo/bar
+/obj/item/weapon
+/datum/testdatum
+	var/mine = 7
+
+/world/New()
+	var/list/out = list()
+	out += "t2t_datum=[type2top(/datum/foo/bar)]"
+	out += "t2t_obj=[type2top(/obj/item/weapon)]"
+	out += "t2t_root=[type2top(/datum)]"
+	var/datum/testdatum/d = new /datum/testdatum()
+	out += "d_type=[d.type]"
+	out += "d_type2top=[type2top(d.type)]"
+	out += "vars_len=[d.vars.len]"
+	out += "mine=[d.vars["mine"]]"
+	out += "params_len=[params.len]"
+	world.log << "NATIVES: " + out.Join(" | ")
+	world.log << "NATIVE_DONE"

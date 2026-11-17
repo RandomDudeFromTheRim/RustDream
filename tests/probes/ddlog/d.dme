@@ -1,0 +1,4 @@
+/world/New()
+	world.log << "DDLOG_MARKER"
+	sleep(5)
+	world.log << "DDLOG_SECOND"

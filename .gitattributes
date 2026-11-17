@@ -1,0 +1,6 @@
+# Store files byte-for-byte; no line-ending conversion.
+* -text
+
+*.bin binary
+*.png binary
+*.dmi binary

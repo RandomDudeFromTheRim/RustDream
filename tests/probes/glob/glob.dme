@@ -1,0 +1,7 @@
+/var/foo = 42
+/var/bar = "hello"
+/proc/getfoo()
+	return foo
+/proc/bump()
+	foo = foo + 1
+	return foo

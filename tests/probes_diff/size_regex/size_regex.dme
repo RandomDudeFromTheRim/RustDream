@@ -1,0 +1,14 @@
+/proc/size_regex()
+	var/text = {"\"aa\" = (/turf,/area)
+(1,1,1) = {\"aaaa
+aaaa\"}"}
+	var/regex/map_tokens = new(@'"([a-zA-Z]+)" = (?:\(\n|\()((?:.|\n)*?)\)\n(?!\t)|\((\d+),(\d+),(\d+)\) = \{"([a-zA-Z\n]*)"\}', "g")
+	var/model = map_tokens.Find(text, 1)
+	var/model_key = map_tokens.group?[1]
+	var/coordinates = map_tokens.Find(text, map_tokens.next)
+	var/width = coordinates ? length(splittext(map_tokens.group[6], "\n")[1]) / length(model_key) : 0
+	var/height = coordinates ? length(splittext(map_tokens.group[6], "\n")) : 0
+	return "[!!model]|[model_key]|[!!coordinates]|[width]|[height]"
+
+/world/New()
+	text2file("size_regex=[size_regex()]\n", "oracle_size_regex.txt")

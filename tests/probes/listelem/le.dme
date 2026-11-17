@@ -1,0 +1,17 @@
+/proc/t1()
+	var/list/L = list(5,6,7)
+	L[2] -= 1
+	L[1] += 10
+	return "[L[1]]/[L[2]]/[L[3]]"
+/proc/t2()
+	var/list/L = list(5,6,7)
+	L[2]++
+	L[3]--
+	return "[L[1]]/[L[2]]/[L[3]]"
+/proc/t3()
+	var/list/L = list("a" = 5)
+	L["a"] -= 2
+	return "[L["a"]]/[length(L)]"
+/world/New()
+	text2file("T1=[t1()]`nT2=[t2()]`nT3=[t3()]`n", "oracle_le.txt")
+	world.log << "LE_DONE"

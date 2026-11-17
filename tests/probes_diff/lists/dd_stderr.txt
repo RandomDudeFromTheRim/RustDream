@@ -1,0 +1,6 @@
+Logging in...Sat Nov 14 17:58:38 2026
+World opened on network port 53841.
+Welcome BYOND! (5.0 Public Version 516.1667)
+LISTS_DONE
+connected
+Logged in as RandomDudeFromTheRim.

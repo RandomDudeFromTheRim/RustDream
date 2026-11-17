@@ -1,0 +1,18 @@
+/proc/t1()
+	var/list/L = list(1,2,3,4)
+	L.len--
+	var/a = L.len
+	L.len++
+	return "[length(L)]/[a]/[L.len]"
+/proc/t2()
+	var/list/L = list(1,2,3,4)
+	L.len -= 2
+	return "[length(L)]"
+/proc/t3()
+	var/list/L = list(1,2,3)
+	L += 4
+	L -= 1
+	return "[length(L)]/[L.Join(",")]"
+/world/New()
+	text2file("T1=[t1()]`nT2=[t2()]`nT3=[t3()]`n", "oracle_lo.txt")
+	world.log << "LO_DONE"

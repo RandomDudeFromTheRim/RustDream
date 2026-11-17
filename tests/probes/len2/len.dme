@@ -1,0 +1,18 @@
+/proc/t1()
+	var/list/L = list(1,2,3,4)
+	return L.len
+/proc/t2()
+	var/list/L = list(1,2)
+	L.len = 0
+	return L.len
+/proc/t5()
+	var/list/L = list(1,2)
+	L.len = 5
+	return L.len
+/proc/t6()
+	var/list/L = list(1,2)
+	L.len = 2
+	return L.len*10 + L[2]
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT5=[t5()]\nT6=[t6()]\n", "oracle_len.txt")
+	world.log << "ORACLE_LEN_DONE"

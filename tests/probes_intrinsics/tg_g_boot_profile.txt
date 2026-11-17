@@ -1,0 +1,49 @@
+file=G:\Voidcrew-mothgen\tgstation.dmb
+
+### /world/proc/Genesis (proc 31) code_words=217 decoded_to=217
+  AM: global=5, set_cache=5, local=5, arg=3, src=3, dynamic_proc=3, static_proc=2, world=1
+  ops: 0x085 DbgLine=20, 0x060 PushVal=13, 0x033 GetVar=7, 0x034 SetVar=7, 0x00D Test=5, 0x011 Jz=5, 0x050 PushInt=5, 0x051 Pop=5, 0x001 New=4, 0x02A CallStatement=4, 0x09E IsNull=2, 0x00E Not=2, 0x0C8 NewAssocList=2, 0x000 End=2, 0x084 DbgFile=1, 0x0A9 IsIn=1, 0x0F7 FExists=1, 0x010 Jnz=1, 0x004 OutputFormat=1, 0x0B4 FDel=1, 0x0B3 JmpAnd=1, 0x029 Call=1, 0x030 CallGlob=1, 0x002 Format=1
+
+### /world/Genesis -- NOT FOUND
+
+### /datum/controller/master/proc/Initialize -- NOT FOUND
+
+### /world/New (proc 59) code_words=100 decoded_to=100
+  AM: set_cache=6, dynamic_proc=4, global=3, src=3, world=1, static_proc=1
+  ops: 0x085 DbgLine=9, 0x051 Pop=6, 0x02A CallStatement=5, 0x050 PushInt=4, 0x033 GetVar=3, 0x030 CallGlob=2, 0x060 PushVal=2, 0x000 End=2, 0x084 DbgFile=1, 0x002 Format=1, 0x040 Mul=1, 0x034 SetVar=1, 0x07B ListGet=1, 0x0A9 IsIn=1, 0x011 Jz=1
+
+### /datum/controller/master/New (proc 2974) code_words=295 decoded_to=295
+  AM: local=22, global=14, src=4, set_cache=2, dynamic_proc=2, null=1, usr=1
+  ops: 0x085 DbgLine=27, 0x033 GetVar=24, 0x034 SetVar=14, 0x060 PushVal=10, 0x011 Jz=9, 0x00D Test=7, 0x051 Pop=4, 0x00E Not=3, 0x001 New=3, 0x07B ListGet=3, 0x045 AugAdd=3, 0x01A NewList=2, 0x07D IsType=2, 0x030 CallGlob=2, 0x00F Jmp=2, 0x052 IterLoad=2, 0x0F8 JmpLoop=2, 0x084 DbgFile=1, 0x050 PushInt=1, 0x023 RandRange=1, 0x0DA RandSeed=1, 0x038 Tne=1, 0x02A CallStatement=1, 0x0A7 TypesOf=1, 0x03F Sub=1, 0x029 Call=1, 0x000 End=1
+
+### /datum/controller/master/Initialize (proc 2995) code_words=1711 decoded_to=1711
+  AM: local=165, set_cache=61, global=16, src=14, world=14, dynamic_proc=8, arg=4, static_proc=3, cache_key=2, cache=2, cache_index=2, null=1
+  ops: 0x033 GetVar=137, 0x085 DbgLine=118, 0x034 SetVar=67, 0x060 PushVal=50, 0x050 PushInt=41, 0x011 Jz=39, 0x051 Pop=24, 0x00D Test=23, 0x0F8 JmpLoop=19, 0x030 CallGlob=16, 0x052 IterLoad=13, 0x002 Format=11, 0x045 AugAdd=11, 0x07B ListGet=10, 0x01A NewList=9, 0x03E Add=9, 0x00F Jmp=8, 0x038 Tne=7, 0x02A CallStatement=7, 0x00E Not=6, 0x06D Length=6, 0x037 Teq=5, 0x040 Mul=5, 0x03A Tg=4, 0x029 Call=4, 0x07C ListSet=3, 0x039 Tl=3, 0x03F Sub=3
+
+### /datum/controller/global_vars/New (proc 1320) code_words=143 decoded_to=143
+  AM: local=7, set_cache=4, src=3, global=2, dynamic_proc=2, null=1
+  ops: 0x060 PushVal=12, 0x085 DbgLine=9, 0x033 GetVar=7, 0x050 PushInt=6, 0x034 SetVar=4, 0x00D Test=2, 0x011 Jz=2, 0x001 New=2, 0x051 Pop=2, 0x084 DbgFile=1, 0x0C7 Crash=1, 0x029 Call=1, 0x07C ListSet=1, 0x01A NewList=1, 0x03E Add=1, 0x03A Tg=1, 0x030 CallGlob=1, 0x00F Jmp=1, 0x0C8 NewAssocList=1, 0x0CD CallGlobalArgList=1, 0x02A CallStatement=1, 0x000 End=1
+
+### /datum/controller/global_vars/proc/Initialize -- NOT FOUND
+
+### /world/proc/SetupLogs (proc 37) code_words=388 decoded_to=388
+  AM: global=28, local=18, set_cache=11, world=3, src=2, static_proc=2, dynamic_proc=1
+  ops: 0x085 DbgLine=28, 0x033 GetVar=28, 0x002 Format=17, 0x034 SetVar=13, 0x060 PushVal=11, 0x00D Test=6, 0x011 Jz=6, 0x045 AugAdd=6, 0x050 PushInt=5, 0x030 CallGlob=4, 0x051 Pop=4, 0x15D Time2TextTZ=3, 0x00F Jmp=3, 0x03E Add=2, 0x001 New=2, 0x029 Call=2, 0x084 DbgFile=1, 0x07B ListGet=1, 0x00E Not=1, 0x130 ReplaceText=1, 0x02A CallStatement=1, 0x0B2 JmpOr=1, 0x116 CallLib=1, 0x0F7 FExists=1, 0x109 Md5=1, 0x000 End=1
+
+### /world/Reboot (proc 61) code_words=240 decoded_to=240
+  AM: global=9, arg=6, dynamic_proc=4, null=4, usr=3, set_cache=3, world=2, src=2
+  ops: 0x085 DbgLine=22, 0x033 GetVar=17, 0x030 CallGlob=16, 0x051 Pop=16, 0x034 SetVar=6, 0x00D Test=5, 0x011 Jz=5, 0x002 Format=4, 0x02A CallStatement=3, 0x09E IsNull=2, 0x050 PushInt=2, 0x060 PushVal=2, 0x02C CallParent=2, 0x084 DbgFile=1, 0x0B2 JmpOr=1, 0x00F Jmp=1, 0x029 Call=1, 0x012 Ret=1, 0x000 End=1
+
+### /datum/controller/subsystem/Initialize (proc 1431) code_words=10 decoded_to=10
+  AM: 
+  ops: 0x084 DbgFile=1, 0x085 DbgLine=1, 0x060 PushVal=1, 0x012 Ret=1, 0x000 End=1
+
+### /datum/controller/subsystem/New -- NOT FOUND
+
+### /world/proc/ConfigLoaded (proc 33) code_words=79 decoded_to=79
+  AM: set_cache=2, global=2, static_proc=2, src=1, dynamic_proc=1
+  ops: 0x085 DbgLine=8, 0x051 Pop=6, 0x060 PushVal=5, 0x02A CallStatement=3, 0x030 CallGlob=2, 0x084 DbgFile=1, 0x050 PushInt=1, 0x0C8 NewAssocList=1, 0x0CD CallGlobalArgList=1, 0x0F7 FExists=1, 0x00D Test=1, 0x011 Jz=1, 0x09A File2Text=1, 0x076 Text2Num=1, 0x034 SetVar=1, 0x0B4 FDel=1, 0x000 End=1
+
+### /world/proc/InitTgs (proc 32) code_words=32 decoded_to=32
+  AM: set_cache=3, global=2, src=1, dynamic_proc=1, static_proc=1
+  ops: 0x085 DbgLine=2, 0x02A CallStatement=2, 0x051 Pop=2, 0x084 DbgFile=1, 0x060 PushVal=1, 0x001 New=1, 0x050 PushInt=1, 0x000 End=1

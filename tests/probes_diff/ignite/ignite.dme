@@ -1,0 +1,35 @@
+var/global/ignite_order = 0
+
+/proc/ignite_sleep_leaf()
+	ignite_order = ignite_order * 10 + 2
+	sleep(1)
+	ignite_order = ignite_order * 10 + 4
+
+/proc/ignite_like(should_sleep)
+	set waitfor = FALSE
+	ignite_order = ignite_order * 10 + 1
+	. = 4
+	if(should_sleep)
+		ignite_sleep_leaf()
+		ignite_order = ignite_order * 10 + 5
+	return 2
+
+/proc/ignite_inline()
+	ignite_order = 0
+	var/result = ignite_like(FALSE)
+	return "[result]|[ignite_order]"
+
+/proc/ignite_detach()
+	ignite_order = 0
+	var/result = ignite_like(TRUE)
+	ignite_order = ignite_order * 10 + 3
+	return "[result]|[ignite_order]"
+
+/proc/ignite_resumed()
+	return ignite_order
+
+/world/New()
+	text2file("ignite_inline=[ignite_inline()]\n", "oracle_ignite.txt")
+	text2file("ignite_detach=[ignite_detach()]\n", "oracle_ignite.txt")
+	sleep(2)
+	text2file("ignite_resumed=[ignite_resumed()]\n", "oracle_ignite.txt")

@@ -1,0 +1,55 @@
+Logging in...
+BYOND pager is offline. Connecting as Guest.
+Sun Nov 15 13:25:55 2026
+World opened on network port 58528.
+Welcome BYOND! (5.0 Public Version 516.1667)
+runtime error: Cannot read null.marker
+proc name: failing read (/proc/failing_read)
+  usr: (src)
+  src: null
+  call stack:
+failing read()
+t1()
+world: New()
+runtime error: containment marker
+proc name: failing crash (/proc/failing_crash)
+  usr: (src)
+  src: null
+  call stack:
+failing crash()
+t2()
+world: New()
+runtime error: containment marker
+proc name: failing crash (/proc/failing_crash)
+  usr: (src)
+  src: null
+  call stack:
+failing crash()
+t2()
+world: New()
+runtime error: containment marker
+proc name: failing crash (/proc/failing_crash)
+  usr: (src)
+  src: null
+  call stack:
+failing crash()
+t2()
+world: New()
+runtime error: containment marker
+proc name: failing crash (/proc/failing_crash)
+  usr: (src)
+  src: null
+  call stack:
+failing crash()
+/datum/managed_probe (/datum/managed_probe): first()
+t3()
+world: New()
+runtime error: initializer marker
+proc name: first (/datum/managed_probe/proc/first)
+  usr: null
+  src: /datum/managed_probe (/datum/managed_probe)
+  call stack:
+/datum/managed_probe (/datum/managed_probe): first()
+t3()
+world: New()
+CONTAINMENT_DONE

@@ -1,0 +1,10 @@
+A len=2|2 keys=a,b, vals=1,2, geta=1 getb=2 missing=1 in_a=1 in_1=0
+A numeric=| isnull1=1
+N len=2 keys=1,2, get1=x get2=y in_1=1
+M len=1 keys=dup, get=2
+E len=0 keys=
+X len=2 keys=k,null, getnull= getk=1
+C len=2 keys=a,b, geta=1
+S keys=z,a,m, len=3
+R len=1 nestedlen=2 nestedget=1
+

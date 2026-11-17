@@ -1,0 +1,16 @@
+/var/order = 0
+/proc/a()
+	order = order * 10 + 1
+	sleep(0)
+	order = order * 10 + 2
+/proc/b()
+	order = order * 10 + 3
+/proc/start()
+	a()
+	b()
+/world/New()
+	start()
+	text2file("IMMEDIATE=[order]\n", "oracle_sched.txt")
+	sleep(10)
+	text2file("AFTER=[order]\n", "oracle_sched.txt")
+	world.log << "ORACLE_SCHED_DONE"

@@ -1,0 +1,8 @@
+/proc/t1()
+	var/list/L = splittext("phobia.json", "/")
+	return length(L)
+/proc/t2()
+	var/list/L = splittext("a/b/c", "/")
+	return L.Join(",")
+/proc/t3()
+	return jointext(list("a","b","c"), "-")

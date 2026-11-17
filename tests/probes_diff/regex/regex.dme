@@ -1,0 +1,80 @@
+/proc/regex_find()
+	var/regex/r = regex(@"(a)(?:x)?(b*)", "gi")
+	var/start = r.Find("zAxbb a", 2)
+	var/list/state = list(start,r.index,r.next,r.match,r.group?[1],r.group?[2],isnull(r.name))
+	var/second = r.Find("zAxbb a")
+	state += list(second,r.index,r.next,r.match,r.group?[1],isnull(r.group?[2]))
+	var/missing = r.Find("zAxbb a")
+	state += list(missing,r.index,r.next,isnull(r.match),isnull(r.group),isnull(r.name))
+	return jointext(state,"|")
+
+/proc/regex_replace()
+	var/regex/r = new(@"(a)(b)?", "g")
+	var/result = r.Replace("xabya", @"<$0/$1/$2/\1>", 2)
+	return "[result]|[r.index]|[r.next]|[r.match]|[r.group?[1]]|[r.group?[2]]"
+
+/proc/regex_bounds()
+	var/regex/r = new(@"^(a)(x)?()$", "im")
+	var/text = "q\nA\nb"
+	var/i = findtext(text,r)
+	var/result = "[i]|[r.index]|[r.next]|[r.match]|[r.group?[1]]|[isnull(r.group?[2])]|[isnull(r.group?[3])]"
+	return "[result]|[findtext(text,r,3)]|[findtext(text,r,2,3)]|[replacetext(text,r,"X") == "q\nX\nb"]"
+
+/proc/regex_cursor()
+	var/regex/r = regex("a","g")
+	var/list/L = list("[r.name]",isnull(r.index),isnull(r.next),isnull(r.match))
+	L += list(r.Find("aba"),r.Find("aba",1),r.Find("aba",2),r.Find("aba",1),r.Find("aba",0),r.Find("za"),r.Find("za"),r.Find("za"))
+	return jointext(L,"|")
+
+/proc/regex_replace_state()
+	var/regex/r = new("(a)")
+	r.Find("zza")
+	var/out = r.Replace("zaaa", @"<$0/$1/$$/$9>", 3, 5)
+	return "[out]|[r.index]|[r.match]|[r.group?[1]]|[r.name]"
+
+/proc/regex_reader()
+	var/regex/dmm_regex = new(@'"([a-zA-Z]+)" = (?:\(\n|\()((?:.|\n)*?)\)\n(?!\t)|\((\d+),(\d+),(\d+)\) = \{"([a-zA-Z\n]*)"\}', "g")
+	var/regex/matches_tgm = new(@'^"[A-z]*"[\s]*=[\s]*\([\s]*\n', "m")
+	var/regex/var_edits_tgm = new(@'^\t([A-z]*) = (.*?);?$')
+	var/regex/model_path = new(@'(\/[^\{]*?(?:\{.*?\})?)(?:,|$)', "g")
+	var/map = {"\"aa\" = (
+/turf,
+/area)
+(1,1,1) = {\"aaaa
+aaaa\"}"}
+	var/model = dmm_regex.Find(map,1)
+	var/model_key = dmm_regex.group?[1]
+	var/coords = dmm_regex.Find(map,dmm_regex.next)
+	var/tgm = findtext(map,matches_tgm)
+	var/edit = var_edits_tgm.Find("\tname = test;")
+	var/path1 = model_path.Find("/obj{name = 2},/area")
+	var/first = model_path.group?[1]
+	var/path2 = model_path.Find("/obj{name = 2},/area")
+	return "[model]|[model_key]|[coords]|[tgm]|[edit]|[var_edits_tgm.group?[1]]|[var_edits_tgm.group?[2]]|[path1]|[first]|[path2]|[model_path.group?[1]]"
+
+/proc/regex_zero()
+	var/regex/r = new("a*","g")
+	var/list/L = list(r.Find("X"),r.index,r.next,isnull(r.match),length(r.match),isnull(r.group))
+	L += list(r.Find("X"),r.index,r.next)
+	L += list(r.Find("X"),r.index,r.next)
+	return jointext(L,"|")
+
+/proc/regex_names()
+	var/regex/r = new(@"(?P<first>a)")
+	return "[r.Find("a")]|[r.name]|[r.group?[1]]"
+
+/proc/regex_quote()
+	var/input = @"!?.~;:,|+_`-^$()[]{}*\/ ="
+	return "[REGEX_QUOTE(input)]|[REGEX_QUOTE_REPLACEMENT(input)]"
+
+/proc/regex_letters()
+	var/list/result = list()
+	var/regex/letters = regex(@"^\l$")
+	var/regex/other = regex(@"^\L$")
+	var/regex/nested = regex(@"^[^aeiou\L]$", "i")
+	for(var/sample in list("A","b","é","β","И","2"," ","_"))
+		result += "[!!letters.Find(sample)][!!other.Find(sample)][!!nested.Find(sample)]"
+	return jointext(result,"|")
+
+/world/New()
+	text2file("regex_find=[regex_find()]\nregex_replace=[regex_replace()]\nregex_bounds=[regex_bounds()]\nregex_cursor=[regex_cursor()]\nregex_replace_state=[regex_replace_state()]\nregex_reader=[regex_reader()]\nregex_zero=[regex_zero()]\nregex_names=[regex_names()]\nregex_quote=[regex_quote()]\nregex_letters=[regex_letters()]\n","oracle_regex.txt")

@@ -1,0 +1,19 @@
+/datum/config_entry
+	var/abstract_type = /datum/config_entry
+/datum/config_entry/str_list
+	abstract_type = /datum/config_entry/str_list
+/datum/config_entry/str_list/motd
+
+/proc/build()
+	var/list/entries_by_type = list()
+	for(var/I in typesof(/datum/config_entry))
+		entries_by_type[I] = 1
+	return entries_by_type
+
+/proc/lookup(list/L)
+	return L[/datum/config_entry/str_list/motd]
+
+/proc/runprobe()
+	var/list/L = build()
+	var/v = lookup(L)
+	return v ? 7 : 3

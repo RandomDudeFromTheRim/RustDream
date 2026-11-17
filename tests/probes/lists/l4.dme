@@ -1,0 +1,10 @@
+/proc/test()
+	var/list/A = list(1,2)
+	var/list/B = list(10,20)
+	var/total = 0
+	for(var/a in A)
+		for(var/b in B)
+			total += a*b
+	return total
+/proc/stest()
+	return length("hello") + length("ab")

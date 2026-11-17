@@ -1,0 +1,22 @@
+/datum/parent_args/proc/value(a = 10, b = 20)
+	return a * 100 + b
+
+/datum/parent_args/middle
+
+/datum/parent_args/middle/leaf/value(a, b)
+	return ..(b, a)
+
+/datum/parent_args/child/value(a, b)
+	return ..(b)
+
+/proc/parent_args_swapped()
+	var/datum/parent_args/middle/leaf/item = new
+	return item.value(3, 5)
+
+/proc/parent_args_default()
+	var/datum/parent_args/child/item = new
+	return item.value(3, 5)
+
+/world/New()
+	text2file("parent_args_swapped=[parent_args_swapped()]\n", "oracle_parentargs.txt")
+	text2file("parent_args_default=[parent_args_default()]\n", "oracle_parentargs.txt")

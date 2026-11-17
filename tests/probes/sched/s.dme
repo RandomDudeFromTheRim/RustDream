@@ -1,0 +1,12 @@
+/var/order = 0
+/proc/a()
+	order = order * 10 + 1
+	sleep(0)
+	order = order * 10 + 2
+/proc/b()
+	order = order * 10 + 3
+/proc/start()
+	a()
+	b()
+/proc/getorder()
+	return order

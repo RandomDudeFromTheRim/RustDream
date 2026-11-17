@@ -1,0 +1,35 @@
+/datum/p1
+	var/px = 1
+
+/datum/p1/c1
+/datum/p1/c1/g1
+
+/proc/probe()
+	var/t = ""
+	// ---- istype ----
+	t += "ISTYPE_OBJ=[istype(new /datum/p1/c1, /datum/p1)]\n"
+	t += "ISTYPE_REV=[istype(new /datum/p1, /datum/p1/c1)]\n"
+	t += "ISTYPE_SELF=[istype(new /datum/p1/c1, /datum/p1/c1)]\n"
+	t += "ISTYPE_PATH=[istype(/datum/p1/c1, /datum/p1)]\n"
+	t += "ISTYPE_TEXT=[istype("x", /datum/p1)]\n"
+	t += "ISTYPE_NULL=[istype(null, /datum/p1)]\n"
+	// ---- ispath ----
+	t += "ISPATH_TYPE=[ispath(/datum/p1)]\n"
+	t += "ISPATH_OBJ=[ispath(new /datum/p1)]\n"
+	t += "ISPATH_TEXT=[ispath("x")]\n"
+	t += "ISPATH_NULL=[ispath(null)]\n"
+	// ---- typesof / subtypesof ----
+	var/list/TS = typesof(/datum/p1)
+	t += "TYPEOF_LEN=[length(TS)]\n"
+	t += "TYPEOF_TOP=[(/datum/p1 in TS)]\n"
+	// ---- text2path ----
+	t += "T2P_OK=[text2path("/datum/p1/c1")]\n"
+	t += "T2P_BAD=[isnull(text2path("/datum/nope"))]\n"
+	t += "T2P_NOSLASH=[text2path("datum/p1/c1")]\n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+	world.log << "TYPES_DONE"
+
+

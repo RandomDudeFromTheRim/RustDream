@@ -1,0 +1,46 @@
+var/global/g_test = 41
+
+/datum/foo
+	var/x = 7
+	var/list/L = list(1,2)
+
+/proc/arg3(a,b,c)
+	return length(args)
+
+/proc/probe()
+	var/t = ""
+	// ---- initial() ----
+	var/datum/foo/F = new
+	F.x = 99
+	t += "INITIAL_VAR=[initial(F.x)]\n"
+	t += "INITIAL_LIST=[length(initial(F.L))]\n"
+	// ---- .type ----
+	t += "TYPE_DATUM=[F.type]\n"
+	var/obj/O = new
+	t += "TYPE_OBJ=[O.type]\n"
+	t += "TYPE_ISTYPE=[istype(F, F.type)]\n"
+	t += "TYPE_ISPATH=[ispath(F.type)]\n"
+	// ---- world fields ----
+	world.name = "PROBE"
+	t += "WORLD_NAME=[world.name]\n"
+	t += "WORLD_MAXX=[world.maxx]\n"
+	t += "WORLD_TIME_NUM=[isnum(world.time)]\n"
+	t += "WORLD_FPS=[world.fps]\n"
+	t += "WORLD_TICKLAG=[world.tick_lag]\n"
+	// ---- usr / src / dot ----
+	t += "USR_NULL=[isnull(usr)]\n"
+	t += "ARGS0=[length(args)]\n"
+	t += "ARGS3=[arg3(1,2,3)]\n"
+	// ---- globals ----
+	t += "GLOBAL=[g_test]\n"
+	g_test = 42
+	t += "GLOBAL2=[g_test]\n"
+	// ---- static var ----
+	var/static/sv = 9
+	t += "STATIC=[sv]\n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+	world.log << "INTRINSICS_DONE"
+

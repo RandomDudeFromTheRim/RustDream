@@ -1,0 +1,12 @@
+﻿# ours runtime run log for probe 'regex'
+# generated 2026-11-17 10:35:51Z
+[exec] regex_find: PASS ours=2|2|6|Axbb|A|bb|0|7|7|8|a|a|1|0|7||0|0|0 string
+[exec] regex_replace: PASS ours=x<ab/a/b/\1>y<a/a//\1>||||| string
+[exec] regex_bounds: PASS ours=3|3||A|A|1|1|3|0|1 string
+[exec] regex_cursor: PASS ours=a|1|1|1|1|3|0|1|3|2|0|2 string
+[exec] regex_replace_state: PASS ours=za<a/a/$/>a|3|a|a|(a) string
+[exec] regex_reader: PASS ours=1|aa|24|1|1|name|test|1|/obj{name = 2}|16|/area string
+[exec] regex_zero: PASS ours=1|1|2|0|0|1|2|2|3|0|2| string
+[exec] regex_names: PASS ours=0|| string
+[exec] regex_quote: PASS ours=!\?\.~;:,\|\+_`-\^\$\(\)\[\]\{\}\*\\/ =|!?.~;:,|+_`-^$$()[]{}*\/ = string
+[exec] regex_letters: PASS ours=100|101|010|010|010|010|010|010 string

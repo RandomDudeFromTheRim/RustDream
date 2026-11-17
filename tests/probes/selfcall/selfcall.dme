@@ -1,0 +1,15 @@
+/world/New()
+	run_all()
+
+/proc/rec(a = 1, b = 2)
+	world.log << "REC a=[a] b=[b]"
+	if(a == 1)
+		return rec(a = 2, b = 7)
+	return a * 100 + b
+
+/proc/run_all()
+	var/list/L = list()
+	L += "top=[rec()]"
+	L += "named=[rec(b = 9)]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "SELFCALL_DONE"

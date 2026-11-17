@@ -1,0 +1,20 @@
+/proc/probe()
+	var/t = ""
+	var/list/L
+	var/s = ""
+	var/n = 0
+	L = list("a"=5,"b"=6)
+	t += "FIND_ASSOC=[L.Find(6)]\n"
+	t += "JOIN_ASSOC=[L.Join(",")]\n"
+	var/list/C2 = L.Copy()
+	t += "COPY_ASSOC=[C2.Join(",")]/[length(C2)]\n"
+	L = list(1,2,3)
+	L.Add(4)
+	t += "ADD_M=[L.Join(",")]\n"
+	L.Remove(2)
+	t += "REMOVE=[L.Join(",")]\n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+

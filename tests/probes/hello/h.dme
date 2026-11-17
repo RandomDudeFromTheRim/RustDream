@@ -1,0 +1,7 @@
+/proc/greet(name)
+	world.log << "hello [name], 2+2=[2+2]"
+	return 1
+/proc/say"hi"
+	return "x"
+/world/New()
+	greet("world")

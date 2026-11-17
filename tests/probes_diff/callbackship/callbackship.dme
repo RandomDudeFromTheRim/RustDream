@@ -1,0 +1,45 @@
+/datum/ship_template
+/datum/ship_template/example
+/datum/load_owner
+/datum/ship_loader
+/datum/ship_loader/proc/load(datum/callback/operation)
+	var/datum/load_owner/owner = new
+	return operation.Invoke(owner)
+/datum/ship_loader/proc/create(ship_template, list/options, datum/theme)
+	return load(new /datum/callback(src, nameof(.proc/create_impl), ship_template, options, theme))
+/datum/ship_loader/proc/create_impl(ship_template, list/options, datum/theme, datum/load_owner/owner)
+	return "[ispath(ship_template,/datum/ship_template)]|[options["test"]]|[!!theme]|[istype(owner)]"
+/datum/callback
+	var/datum/object
+	var/delegate
+	var/list/arguments
+/datum/callback/New(thingtocall, proctocall, ...)
+	object = thingtocall
+	delegate = proctocall
+	if(length(args) > 2)
+		arguments = args.Copy(3)
+/datum/callback/proc/Invoke(...)
+	var/list/calling_arguments = arguments
+	if(length(args))
+		if(length(arguments))
+			calling_arguments = calling_arguments + args
+		else
+			calling_arguments = args
+	return call(object, delegate)(arglist(calling_arguments))
+/proc/callbackship()
+	var/datum/ship_loader/loader = new
+	var/datum/theme = new
+	return loader.create(/datum/ship_template/example, list("test" = 42), theme)
+/proc/args_alias(a, b = 4, ...)
+	var/list/forward = args
+	var/before = "[forward.len]|[a]|[b]"
+	forward[1] = 8
+	var/read_back = a
+	a = 9
+	return "[before]|[read_back]|[forward[1]]|[args == forward]"
+
+/proc/callbackship_args()
+	return "[args_alias(1)]/[args_alias()]/[args_alias(1, null)]/[args_alias(1, 2, 3)]"
+
+/world/New()
+	text2file("callbackship=[callbackship()]\ncallbackship_args=[callbackship_args()]\n","oracle_callbackship.txt")

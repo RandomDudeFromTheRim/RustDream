@@ -1,0 +1,20 @@
+﻿# ours runtime run log for probe 'math'
+# generated 2026-11-17 10:35:45Z
+[exec] T1: PASS ours=prec=13|paren=20 string
+[exec] T2: PASS ours=div=3.5|mod=1|mod2=0 string
+[exec] T3: PASS ours=pow=1024|pow0=1 string
+[exec] T4: PASS ours=band=8|bor=14|bxor=6 string
+[exec] T5: PASS ours=shl=16|shr=32 string
+[exec] T6: PASS ours=negband=255|big=4096 string
+[exec] T7: PASS ours=abs=5|sqrt=4|round=3|round2=2 string
+[exec] T8: PASS ours=floor=3|ceil=4|min=3|max=9 string
+[exec] T9: PASS ours=i=5|a=6 string
+[exec] T10: PASS ours=n=16 string
+[exec] T11: PASS ours=v=13 string
+[exec] T12: PASS ours=x=6 string
+[exec] T13: PASS ours=neg=-7|negmod=-1|negdiv=-3.5 string
+[exec] T14: PASS ours=lt=0|gt=1|ge=0|eq=1|ne=0 string
+[exec] T15: PASS ours=and=0|or=1|not0=1|not5=0 string
+[exec] T16: PASS ours=a=2|b=1 string
+[exec] T17: PASS ours=sum=30 string
+[exec] T18: PASS ours=fadd=3.75|fsub=0.25|fmul=1.5 string

@@ -1,0 +1,4 @@
+﻿# ours runtime run log for probe 'maplists'
+# generated 2026-11-17 10:35:44Z
+[exec] assoc_pick: PASS ours=Cerulean|#0000ff string
+[exec] assoc_subtract: PASS ours=bottom,space|bottom,space|1|space|20|bottom,space,bottom|3 string

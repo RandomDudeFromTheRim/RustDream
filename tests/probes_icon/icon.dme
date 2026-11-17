@@ -1,0 +1,33 @@
+/world/New()
+	var/icon/base = icon('base.png')
+	var/icon/overlay = icon('overlay.png')
+	var/before = base.GetPixel(1, 1)
+	base.Blend(overlay, ICON_OVERLAY, 2, 1)
+	var/result = "[before]|[base.GetPixel(1, 1)]|[base.GetPixel(2, 1)]|[base.GetPixel(2, 2)]|[overlay.GetPixel(1, 1)]"
+	text2file("overlay=[result]\n", "oracle_icon.txt")
+	var/icon/selected = icon('states.dmi', "chosen")
+	var/selected_before = selected.GetPixel(1, 1)
+	selected.Blend(overlay, ICON_OVERLAY)
+	var/selected_result = "[selected.Width()]|[selected.Height()]|[selected_before]|[selected.GetPixel(1, 1)]|[selected.GetPixel(2, 1)]"
+	text2file("state=[selected_result]\n", "oracle_icon.txt")
+	var/icon/mixed = icon('base.png')
+	var/icon/translucent = icon('translucent.png')
+	mixed.Blend(translucent, ICON_OVERLAY, 1, 2)
+	var/alpha_result = "[mixed.GetPixel(1, 1)]|[mixed.GetPixel(1, 2)]|[translucent.GetPixel(1, 1)]|[isnull(mixed.GetPixel(3, 2))]"
+	text2file("alpha=[alpha_result]\n", "oracle_icon.txt")
+	var/list/colors = list()
+	for(var/mode in list(ICON_ADD, ICON_SUBTRACT, ICON_MULTIPLY, ICON_OVERLAY, ICON_AND, ICON_OR, ICON_UNDERLAY))
+		var/icon/painted = icon('translucent.png')
+		painted.Blend("#30609040", mode, 1, 1)
+		var/icon/other = icon('mid.png')
+		other.Blend("#30609040", mode)
+		colors += "[mode]:[painted.GetPixel(1, 1)]/[other.GetPixel(1, 1)]"
+	text2file("blends=[jointext(colors, ",")]\n", "oracle_icon.txt")
+	var/icon/all = icon('variants.dmi')
+	var/icon/walk = icon('variants.dmi', "walk")
+	var/icon/one = icon('variants.dmi', "walk", NORTH, 2)
+	var/list/directions = list(walk.GetPixel(1, 1, "", SOUTH, 1), walk.GetPixel(1, 1, "", NORTH, 2), walk.GetPixel(1, 1, "walk", NORTH, 2))
+	var/catalogs = "[jointext(icon_states('variants.dmi'), ",")]|[jointext(icon_states('variants.dmi', 1), ",")]|[jointext(icon_states('variants.dmi', 2), ",")]|[jointext(walk.IconStates(), ",")]|[jointext(one.IconStates(), ",")]"
+	var/pixels = "[all.GetPixel(1, 1, "walk", WEST, 2)]|[jointext(directions, ",")]|[one.GetPixel(1, 1)]"
+	text2file("variants=[catalogs]|[pixels]\n", "oracle_icon.txt")
+	world.log << "ICON_DONE"

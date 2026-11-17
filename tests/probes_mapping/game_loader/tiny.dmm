@@ -1,0 +1,16 @@
+"aa" = (
+/obj/effect/rustyond_map_audit{
+	audit_setting = 42
+	},
+/obj/docking_port/mobile/voidcrew/ship_nanobead{
+	dir = 4;
+	width = 9;
+	height = 7
+	},
+/turf/open/floor/plating/rustyond_map_audit{
+	audit_setting = 23
+	},
+/area/shuttle/voidcrew/ship_nanobead)
+(1,1,1) = {"
+aa
+"}

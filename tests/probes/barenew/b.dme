@@ -1,0 +1,14 @@
+/datum/foo
+	New()
+		var/datum/d = new
+		world.log << "bare_new_in_datum_type=[d.type]"
+		return ..()
+
+/proc/bare_new_global()
+	var/datum/g = new
+	world.log << "bare_new_in_global_proc=[g.type]"
+
+/world/New()
+	new /datum/foo()
+	bare_new_global()
+	world.log << "BARE_NEW_DONE"

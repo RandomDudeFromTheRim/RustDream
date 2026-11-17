@@ -1,0 +1,7 @@
+﻿# ours runtime run log for probe 'files'
+# generated 2026-11-17 10:35:35Z
+[exec] T1: PASS ours=7:.hidden|a.txt|B.TXT|empty/|sub/|t.png|z.txt string
+[exec] T2: PASS ours=1:tree//1:a.txt/0:/0: string
+[exec] T3: PASS ours=3:a.txt|B.TXT|z.txt/3:a.txt|B.TXT|z.txt/3:a.txt|B.TXT|z.txt/1:a.txt string
+[exec] T4: PASS ours=first_text=1|file_arg_root=1|slash=1:inner.txt string
+[exec] T5: PASS ours=1:sub//0:/1:a.txt/1:t.png/1:sub/ string

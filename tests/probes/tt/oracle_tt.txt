@@ -1,0 +1,1 @@
+T1=/datum/config_entry/string`nT2=comms_key`nT3=/datum/config_entry/string`nT4=/datum/config_entry/string`nU1=27`nU2=/datum/config_entry/string`nU3=1`nU4=2`nU5=comms_key`n

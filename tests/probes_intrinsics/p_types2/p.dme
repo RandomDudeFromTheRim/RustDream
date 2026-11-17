@@ -1,0 +1,35 @@
+/datum/p1
+/datum/p1/c1
+/datum/p1/c1/g1
+
+/proc/probe()
+	var/t = ""
+	// ---- istype with typepath values ----
+	var/tp = /datum/p1/c1
+	t += "ISTYPE_VARPATH=[istype(tp, /datum/p1)]\n"
+	t += "ISTYPE_SELF_PATH=[istype(tp, tp)]\n"
+	t += "ISTYPE_OBJ_VARPATH=[istype(new /datum/p1/c1, tp)]\n"
+	t += "ISPATH_VARPATH=[ispath(tp)]\n"
+	t += "ISTYPE_NUM=[istype(5, /datum/p1)]\n"
+	// ---- typesof element shape ----
+	var/list/TS = typesof(/datum/p1)
+	var/first = TS[1]
+	t += "TS_LEN=[length(TS)]\n"
+	t += "TS1=[first]\n"
+	t += "TS1_ISPATH=[ispath(first)]\n"
+	t += "TS1_ISTEXT=[istext(first)]\n"
+	t += "IN_TS_PATH=[(/datum/p1 in TS)]\n"
+	// ---- text2path ----
+	var/t2p = text2path("/datum/p1/c1")
+	t += "T2P_RENDER=[t2p]\n"
+	t += "T2P_ISPATH=[ispath(t2p)]\n"
+	t += "T2P_ISTEXT=[istext(t2p)]\n"
+	var/t2pp = text2path("/proc/probe")
+	t += "T2P_PROC=[t2pp]\n"
+	// ---- ispath proc path ----
+	t += "ISPATH_PROC_CONST=[ispath(/proc/probe)]\n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+	world.log << "TYPES2_DONE"

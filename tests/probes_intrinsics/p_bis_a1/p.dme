@@ -1,0 +1,11 @@
+/proc/probe()
+	var/t = ""
+	var/list/L
+	L = null
+	L += 5
+	t += "ADD_NULL=[islist(L)]/[isnum(L)]/[istext(L)]/[length(L)]`n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+

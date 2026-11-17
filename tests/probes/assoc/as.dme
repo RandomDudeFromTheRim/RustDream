@@ -1,0 +1,16 @@
+/datum/a
+/datum/b
+/proc/t1()
+	var/list/L = list()
+	L[/datum/a] = 5
+	L[/datum/b] = 7
+	var/datum/a/x = new
+	L[x] = 9
+	return "[length(L)]/[L[/datum/a]]/[L[/datum/b]]/[L[x]]"
+/proc/t2()
+	var/list/L = list()
+	L["k"] = 3
+	return "[length(L)]/[L["k"]]/[length(L)]"
+/world/New()
+	text2file("T1=[t1()]`nT2=[t2()]`n", "oracle_as.txt")
+	world.log << "AS_DONE"

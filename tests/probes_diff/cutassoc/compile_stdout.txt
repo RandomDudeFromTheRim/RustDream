@@ -1,0 +1,7 @@
+DM compiler version 516.1667
+loading cutassoc.dme
+cutassoc.dme:2:warning (unused_var): first: variable defined but not used
+cutassoc.dme:3:warning (unused_var): second: variable defined but not used
+saving cutassoc.dmb
+cutassoc.dmb - 0 errors, 2 warnings (11/17/26 10:35 am)
+Total time: 0:00

@@ -1,0 +1,15 @@
+/datum/proc_layer/proc/fire(value = 1)
+	return value
+
+/datum/proc_layer/child/fire(value = 1)
+	return ..(value + 2)
+
+/datum/proc_layer/child/fire(value = 1)
+	return ..() + 4
+
+/proc/same_path_parent()
+	var/datum/proc_layer/item = new /datum/proc_layer/child
+	return item.fire(10)
+
+/world/New()
+	text2file("same_path_parent=[same_path_parent()]\n", "oracle_proclayers.txt")

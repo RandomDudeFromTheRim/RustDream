@@ -1,0 +1,25 @@
+/obj/copy_other/proc/Copy()
+	return 99
+
+/obj/copy_user
+	var/callbacks = 0
+
+/obj/copy_user/proc/recipes() as /list
+	return list("recipe" = 42)
+
+/obj/copy_user/proc/on_copied(list/result)
+	callbacks++
+	return result["recipe"]
+
+/obj/copy_user/proc/initialize_tile()
+	var/list/copied = recipes().Copy()
+	var/proc_ref = /obj/copy_user/proc/on_copied
+	var/value = call(src, proc_ref)(arglist(list(copied)))
+	return "[copied.len]|[value]|[callbacks]"
+
+/proc/cached_list_copy()
+	var/obj/copy_user/item = new
+	return item.initialize_tile()
+
+/world/New()
+	text2file("cached_list_copy=[cached_list_copy()]\n", "oracle_cachedcopy.txt")

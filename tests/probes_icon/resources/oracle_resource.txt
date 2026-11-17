@@ -1,0 +1,2 @@
+fixture.json|2|0||#0000ff|1|1|1|1|1|fixture.json|1|1
+

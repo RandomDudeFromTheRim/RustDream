@@ -1,0 +1,19 @@
+/datum/json_layer_reader
+	var/static/list/blend_modes = list("overlay" = 3, "underlay" = 6)
+
+/datum/json_layer_reader/proc/read_blend(value)
+	return blend_modes[lowertext(value)]
+
+/proc/json_layer_blend()
+	var/datum/json_layer_reader/reader = new
+	return reader.read_blend("Overlay")
+
+/proc/json_layer_remove_type()
+	var/list/data = json_decode("{\"type\":\"icon_state\",\"blend_mode\":\"overlay\"}")
+	var/list/copy = data.Copy()
+	copy -= "type"
+	return "[copy.len]|[copy["blend_mode"]]|[isnull(copy["type"])]|[data["type"]]"
+
+/world/New()
+	text2file("json_layer_blend=[json_layer_blend()]\n", "oracle_jsonlayer.txt")
+	text2file("json_layer_remove_type=[json_layer_remove_type()]\n", "oracle_jsonlayer.txt")

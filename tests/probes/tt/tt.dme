@@ -1,0 +1,72 @@
+/datum
+/atom
+/atom/movable
+/obj
+/mob
+/area
+/turf
+/datum/config_entry
+/datum/config_entry/string
+/datum/config_entry/string/comms_key
+
+/proc/type2parent(child)
+	var/string_type = "[child]"
+	var/last_slash = findlasttext(string_type, "/")
+	if(last_slash == 1)
+		switch(child)
+			if(/datum)
+				return null
+			if(/obj, /mob)
+				return /atom/movable
+			if(/area, /turf)
+				return /atom
+			else
+				return /datum
+	return text2path(copytext(string_type, 1, last_slash))
+
+/proc/type2top(the_type)
+	if(!ispath(the_type))
+		return
+	switch(the_type)
+		if(/datum)
+			return "datum"
+		if(/atom)
+			return "atom"
+		if(/obj)
+			return "obj"
+		if(/mob)
+			return "mob"
+		if(/area)
+			return "area"
+		if(/turf)
+			return "turf"
+		else
+			return lowertext(replacetext("[the_type]", "[type2parent(the_type)]/", ""))
+
+/proc/t1()
+	return type2parent(/datum/config_entry/string/comms_key)
+/proc/t2()
+	return type2top(/datum/config_entry/string/comms_key)
+/proc/t3()
+	return text2path("/datum/config_entry/string")
+/proc/t4()
+	return "[type2parent(/datum/config_entry/string/comms_key)]"
+
+/proc/u1()
+	return findlasttext("/datum/config_entry/string/comms_key", "/")
+/proc/u2()
+	var/l = findlasttext("/datum/config_entry/string/comms_key", "/")
+	return copytext("/datum/config_entry/string/comms_key", 1, l)
+/proc/u3()
+	return ispath(/datum/config_entry/string/comms_key)
+/proc/u4()
+	switch(/datum/config_entry/string/comms_key)
+		if(/datum)
+			return 1
+		else
+			return 2
+/proc/u5()
+	return replacetext("/datum/config_entry/string/comms_key", "/datum/config_entry/string/", "")
+/world/New()
+	text2file("T1=[t1()]`nT2=[t2()]`nT3=[t3()]`nT4=[t4()]`nU1=[u1()]`nU2=[u2()]`nU3=[u3()]`nU4=[u4()]`nU5=[u5()]`n", "oracle_tt.txt")
+	world.log << "ORACLE_TT_DONE"

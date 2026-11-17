@@ -1,0 +1,468 @@
+file=C:\Users\moffer\Documents\OculisStation-PC-PC\tgstation.dmb
+header gen=516 lhs=516 rhs=516 large=True classes=66274 mobtypes=895
+strings=441645 lists=205237 procs=97523
+proc code words decoded=9259013 (non-empty procs=97522)
+decode-bad procs=0
+
+== ACCESS MODIFIER usage in proc bytecode ==
+  0xFFCD usr            count=4779
+          e.g. /world/proc/push_usr @word 5
+          e.g. /world/proc/WrapAdminProcCall @word 58
+          e.g. /world/proc/SDQL2_query @word 80
+          e.g. /world/proc/SDQL_var @word 134
+          e.g. /world/Reboot @word 46
+          e.g. /world/Error @word 867
+  0xFFCE src            count=255963
+          e.g. /world/proc/jatum_serialize @word 17
+          e.g. /world/proc/_jatum_serialize_value @word 183
+          e.g. /world/proc/jatum_deserialize @word 103
+          e.g. /world/proc/_jatum_deserialize_value @word 303
+          e.g. /world/proc/Genesis @word 43
+          e.g. /world/proc/InitTgs @word 13
+  0xFFCF args           count=937
+          e.g. /world/proc/push_usr @word 19
+          e.g. /world/Topic @word 5
+          e.g. /world/IsBanned @word 31
+          e.g. /datum/controller/subsystem/admin_verbs/proc/dynamic_invoke_verb @word 182
+          e.g. /datum/controller/subsystem/map_vote/proc/send_map_vote_notice @word 39
+          e.g. /datum/controller/subsystem/materials/proc/initialize_material @word 35
+  0xFFD0 dot            count=32554
+          e.g. /world/proc/_jatum_deserialize_value @word 206
+          e.g. /world/proc/push_usr @word 45
+          e.g. /world/proc/shelleo @word 364
+          e.g. /world/Del @word 34
+          e.g. /world/Profile @word 40
+          e.g. /world/IsBanned @word 1150
+  0xFFD1 0xD1?          count=0
+  0xFFD2 0xD2?          count=0
+  0xFFD3 0xD3?          count=0
+  0xFFD4 0xD4?          count=0
+  0xFFD5 ptr_deref      count=0
+  0xFFD6 0xD6?          count=0
+  0xFFD7 0xD7?          count=0
+  0xFFD8 cache          count=18996
+          e.g. /world/proc/AnnouncePR @word 64
+          e.g. /world/proc/increase_max_x @word 228
+          e.g. /world/proc/increase_max_y @word 226
+          e.g. /world/IsBanned @word 230
+          e.g. /world/Error @word 105
+          e.g. /datum/controller/global_vars/proc/InitGlobalmob_spawner_biome_grass @word 57
+  0xFFD9 arg            count=203047
+          e.g. /world/proc/TgsNew @word 5
+          e.g. /world/proc/TgsTargetedChatBroadcast @word 5
+          e.g. /world/proc/TgsChatBroadcast @word 5
+          e.g. /world/proc/TgsTriggerEvent @word 5
+          e.g. /world/proc/jatum_serialize @word 11
+          e.g. /world/proc/_jatum_serialize_value @word 5
+  0xFFDA local          count=327771
+          e.g. /world/proc/jatum_serialize @word 22
+          e.g. /world/proc/_jatum_serialize_value @word 81
+          e.g. /world/proc/jatum_deserialize @word 25
+          e.g. /world/proc/_jatum_deserialize_value @word 26
+          e.g. /world/proc/push_usr @word 7
+          e.g. /world/proc/shelleo @word 10
+  0xFFDB global         count=33239
+          e.g. /world/proc/shelleo @word 50
+          e.g. /world/proc/Genesis @word 35
+          e.g. /world/proc/InitTgs @word 22
+          e.g. /world/proc/ConfigLoaded @word 6
+          e.g. /world/proc/HandleTestRun @word 8
+          e.g. /world/proc/queue_performance_tests @word 8
+  0xFFDC set_cache      count=362164
+          e.g. /world/proc/jatum_serialize @word 16
+          e.g. /world/proc/_jatum_serialize_value @word 123
+          e.g. /world/proc/jatum_deserialize @word 102
+          e.g. /world/proc/_jatum_deserialize_value @word 302
+          e.g. /world/proc/push_usr @word 32
+          e.g. /world/proc/shelleo @word 53
+  0xFFDD dynamic_proc   count=100416
+          e.g. /world/proc/_jatum_serialize_value @word 613
+          e.g. /world/proc/push_usr @word 34
+          e.g. /world/proc/Genesis @word 150
+          e.g. /world/proc/InitTgs @word 14
+          e.g. /world/proc/SetupLogs @word 364
+          e.g. /world/proc/FinishTestRun @word 111
+  0xFFDE dynamic_verb   count=52
+          e.g. /datum/action/vote/Trigger @word 25
+          e.g. /datum/hotkeys_help/ui_act @word 73
+          e.g. /datum/secrets_menu/ui_act @word 8038
+          e.g. /datum/ghost_menu/ui_act @word 100
+          e.g. /client/proc/close_popup @word 20
+          e.g. /client/proc/__gvb_keyDown @word 351
+  0xFFDF static_proc    count=38551
+          e.g. /world/proc/jatum_serialize @word 18
+          e.g. /world/proc/_jatum_serialize_value @word 184
+          e.g. /world/proc/jatum_deserialize @word 104
+          e.g. /world/proc/_jatum_deserialize_value @word 304
+          e.g. /world/proc/push_usr @word 41
+          e.g. /world/proc/Genesis @word 118
+  0xFFE0 static_verb    count=77
+          e.g. /datum/admin_verb/admin_ghost/__avd_do_verb @word 108
+          e.g. /datum/mind/proc/grab_ghost @word 42
+          e.g. /datum/action/innate/leave_soulcatcher/Activate @word 36
+          e.g. /datum/emote/living/shift_layer_up/run_emote @word 48
+          e.g. /datum/emote/living/shift_layer_down/run_emote @word 48
+          e.g. /datum/component/temporary_body/proc/return_mind @word 186
+  0xFFE1 0xE1?          count=0
+  0xFFE2 0xE2?          count=0
+  0xFFE3 cache_key      count=4155
+          e.g. /world/proc/AnnouncePR @word 62
+          e.g. /world/proc/increase_max_x @word 226
+          e.g. /world/proc/increase_max_y @word 224
+          e.g. /world/IsBanned @word 228
+          e.g. /world/Error @word 103
+          e.g. /datum/controller/subsystem/ticker/proc/gather_roundend_feedback @word 844
+  0xFFE4 cache_index    count=4333
+          e.g. /world/proc/AnnouncePR @word 66
+          e.g. /world/proc/increase_max_x @word 230
+          e.g. /world/proc/increase_max_y @word 228
+          e.g. /world/IsBanned @word 232
+          e.g. /world/Error @word 107
+          e.g. /datum/controller/subsystem/ticker/proc/gather_roundend_feedback @word 848
+  0xFFE5 world          count=4242
+          e.g. /world/proc/shelleo @word 54
+          e.g. /world/proc/Genesis @word 87
+          e.g. /world/proc/get_world_state_for_logging @word 13
+          e.g. /world/proc/SetupLogs @word 28
+          e.g. /world/proc/increase_max_x @word 40
+          e.g. /world/proc/increase_max_y @word 71
+  0xFFE6 null           count=14131
+          e.g. /world/proc/TgsChatBroadcast @word 14
+          e.g. /world/proc/_jatum_serialize_value @word 14
+          e.g. /world/proc/_jatum_deserialize_value @word 14
+          e.g. /world/proc/_initialize_log_files @word 14
+          e.g. /world/proc/on_tickrate_change @word 62
+          e.g. /world/proc/SDQL_var @word 153
+  0xFFE7 initial        count=4849
+          e.g. /world/Topic @word 103
+          e.g. /world/Error @word 756
+          e.g. /datum/controller/subsystem/ticker/proc/gather_roundend_feedback @word 782
+          e.g. /datum/controller/subsystem/ticker/proc/HandleRandomHardcoreScore @word 118
+          e.g. /datum/controller/subsystem/job/proc/generate_config_singletons @word 49
+          e.g. /datum/controller/subsystem/job/proc/generate_config @word 38
+  0xFFE8 is_saved       count=1
+          e.g. /proc/generate_tgm_metadata @word 111
+  0xFFE9 0xE9?          count=0
+  0xFFEA 0xEA?          count=0
+  0xFFEB 0xEB?          count=0
+  0xFFEC 0xEC?          count=0
+  0xFFED 0xED?          count=0
+  0xFFEE 0xEE?          count=0
+  0xFFEF ptr_ref        count=0
+  0xFFF0 caller         count=2
+          e.g. /world/Error @word 76
+          e.g. /proc/dump_stack @word 42
+  0xFFF1 callee         count=1
+          e.g. /obj/machinery/ore_silo/proc/attempt_ban_toggle @word 28
+
+== class per-type default tables (profile-dependent) ==
+  classes with initializer proc = 18620
+  classes with var_list        = 7226
+  classes with overrides       = 54388
+
+== opcode usage (all, sorted by count) ==
+  0x033 623880                     623880
+  0x085 618309                     618309
+  0x060 453505                     453505
+  0x050 276043                     276043
+  0x034 239755                     239755
+  0x011 176529                     176529
+  0x00D 155731                     155731
+  0x051 154609                     154609
+  0x000 128652                     128652
+  0x084 110980                     110980
+  0x02A 89659                      89659
+  0x00E 60973                      60973
+  0x00F 57634                      57634
+  0x012 56325                      56325
+  0x029 49437                      49437
+  0x030 48958                      48958
+  0x01A 47918                      47918
+  0x002 41043                      41043
+  0x0C8 40201                      40201
+  0x07B 39894                      39894
+  0x03E 38865                      38865
+  0x02C 28685                      28685
+  0x13D 26133                      26133
+  0x142 23229                      23229
+  0x143 23229                      23229
+  0x045 22244                      22244
+  0x0F8 21850                      21850
+  0x0B2 21005                      21005
+  0x0B3 19825                      19825
+  0x09E 18792                      18792
+  0x07D 18431                      18431
+  0x001 16606                      16606
+  0x07C 14531                      14531
+  0x037 14230                      14230
+  0x052 14188                      14188
+  0x040 12232                      12232
+  0x06D 9344                       9344
+  0x07E 9176                       9176
+  0x036 8614                       8614
+  0x03F 7638                       7638
+  0x0CD 7499                       7499
+  0x046 6803                       6803
+  0x090 6735                       6735
+  0x038 6434                       6434
+  0x03A 5767                       5767
+  0x04B 4287                       4287
+  0x03B 4091                       4091
+  0x041 4017                       4017
+  0x0FA 3873                       3873
+  0x0A9 3367                       3367
+  0x039 3283                       3283
+  0x03C 3143                       3143
+  0x021 3114                       3114
+  0x025 2933                       2933
+  0x078 2631                       2631
+  0x023 2537                       2537
+  0x0D2 2179                       2179
+  0x0FB 1744                       1744
+  0x0FC 1704                       1704
+  0x0FD 1704                       1704
+  0x097 1579                       1579
+  0x147 1561                       1561
+  0x035 1461                       1461
+  0x0B5 1432                       1432
+  0x02B 1420                       1420
+  0x0A6 1415                       1415
+  0x043 1362                       1362
+  0x09F 1296                       1296
+  0x010 1252                       1252
+  0x066 1235                       1235
+  0x055 1175                       1175
+  0x0C7 1172                       1172
+  0x054 1141                       1141
+  0x047 1127                       1127
+  0x0A5 1124                       1124
+  0x044 1056                       1056
+  0x03D 1049                       1049
+  0x128 1042                       1042
+  0x06A 1030                       1030
+  0x0CF 1023                       1023
+  0x079 967                        967
+  0x04A 907                        907
+  0x0A7 855                        855
+  0x14A 823                        823
+  0x017 797                        797
+  0x076 744                        744
+  0x095 732                        732
+  0x016 688                        688
+  0x014 684                        684
+  0x0F6 667                        667
+  0x0F5 648                        648
+  0x067 619                        619
+  0x0D3 597                        597
+  0x07F 526                        526
+  0x042 462                        462
+  0x024 437                        437
+  0x096 434                        434
+  0x07A 408                        408
+  0x130 364                        364
+  0x13E 359                        359
+  0x06E 327                        327
+  0x068 327                        327
+  0x013 298                        298
+  0x12A 297                        297
+  0x06F 291                        291
+  0x075 288                        288
+  0x0BA 281                        281
+  0x05A 280                        280
+  0x0C1 275                        275
+  0x13C 268                        268
+  0x17E 267                        267
+  0x149 242                        242
+  0x0A0 241                        241
+  0x05C 240                        240
+  0x003 238                        238
+  0x082 238                        238
+  0x083 232                        232
+  0x10A 222                        222
+  0x137 217                        217
+  0x02D 211                        211
+  0x116 208                        208
+  0x06B 178                        178
+  0x0F7 171                        171
+  0x0D4 162                        162
+  0x136 152                        152
+  0x173 151                        151
+  0x185 150                        150
+  0x048 149                        149
+  0x13A 145                        145
+  0x0B8 144                        144
+  0x169 141                        141
+  0x148 130                        130
+  0x0BE 130                        130
+  0x05B 129                        129
+  0x138 125                        125
+  0x139 114                        114
+  0x0A8 114                        114
+  0x081 113                        113
+  0x170 109                        109
+  0x17C 101                        101
+  0x14E 96                         96
+  0x062 95                         95
+  0x022 95                         95
+  0x061 95                         95
+  0x074 94                         94
+  0x09A 91                         91
+  0x0AE 90                         90
+  0x069 87                         87
+  0x086 86                         86
+  0x0B4 83                         83
+  0x04C 82                         82
+  0x0E5 81                         81
+  0x077 74                         74
+  0x10C 73                         73
+  0x0CC 67                         67
+  0x059 66                         66
+  0x162 65                         65
+  0x01B 64                         64
+  0x13F 63                         63
+  0x063 62                         62
+  0x0CB 58                         58
+  0x0BF 58                         58
+  0x158 55                         55
+  0x182 52                         52
+  0x080 49                         49
+  0x0AB 49                         49
+  0x14D 47                         47
+  0x0BB 46                         46
+  0x183 44                         44
+  0x0B7 43                         43
+  0x0F9 41                         41
+  0x159 41                         41
+  0x0FE 40                         40
+  0x0FF 40                         40
+  0x092 38                         38
+  0x09B 35                         35
+  0x01C 34                         34
+  0x0D7 33                         33
+  0x089 33                         33
+  0x018 32                         32
+  0x176 32                         32
+  0x186 31                         31
+  0x180 30                         30
+  0x16C 30                         30
+  0x109 29                         29
+  0x0E4 28                         28
+  0x0C0 27                         27
+  0x093 27                         27
+  0x0DB 27                         27
+  0x072 27                         27
+  0x0DD 26                         26
+  0x15D 25                         25
+  0x0D1 25                         25
+  0x032 24                         24
+  0x0D0 24                         24
+  0x0AD 24                         24
+  0x0C9 24                         24
+  0x131 23                         23
+  0x070 22                         22
+  0x16D 22                         22
+  0x007 21                         21
+  0x019 21                         21
+  0x129 21                         21
+  0x12C 19                         19
+  0x12E 19                         19
+  0x099 19                         19
+  0x028 19                         19
+  0x10B 18                         18
+  0x00C 18                         18
+  0x188 18                         18
+  0x0C5 18                         18
+  0x161 16                         16
+  0x0AC 15                         15
+  0x031 15                         15
+  0x056 15                         15
+  0x12B 15                         15
+  0x113 14                         14
+  0x0B0 14                         14
+  0x13B 13                         13
+  0x008 13                         13
+  0x027 13                         13
+  0x164 13                         13
+  0x088 13                         13
+  0x065 12                         12
+  0x049 12                         12
+  0x0E7 12                         12
+  0x145 11                         11
+  0x064 10                         10
+  0x004 9                          9
+  0x0BC 9                          9
+  0x167 9                          9
+  0x140 9                          9
+  0x0E6 9                          9
+  0x05F 9                          9
+  0x01F 8                          8
+  0x132 8                          8
+  0x0DC 8                          8
+  0x16E 7                          7
+  0x15F 7                          7
+  0x18A 7                          7
+  0x094 6                          6
+  0x10D 6                          6
+  0x0C6 6                          6
+  0x0AF 6                          6
+  0x091 5                          5
+  0x08A 5                          5
+  0x151 4                          4
+  0x118 4                          4
+  0x10F 4                          4
+  0x087 4                          4
+  0x110 4                          4
+  0x02F 3                          3
+  0x157 3                          3
+  0x071 3                          3
+  0x06C 3                          3
+  0x0C4 3                          3
+  0x12F 3                          3
+  0x146 3                          3
+  0x04D 3                          3
+  0x0DF 3                          3
+  0x098 2                          2
+  0x178 2                          2
+  0x16B 2                          2
+  0x04E 2                          2
+  0x18B 2                          2
+  0x14B 2                          2
+  0x141 2                          2
+  0x0B9 2                          2
+  0x14F 2                          2
+  0x02E 2                          2
+  0x0DE 2                          2
+  0x11A 2                          2
+  0x05D 1                          1
+  0x0DA 1                          1
+  0x187 1                          1
+  0x12D 1                          1
+  0x10E 1                          1
+  0x009 1                          1
+  0x11D 1                          1
+  0x0E8 1                          1
+  0x08B 1                          1
+  0x08E 1                          1
+  0x08C 1                          1
+  0x08D 1                          1
+  0x08F 1                          1
+  0x160 1                          1
+  0x152 1                          1
+  0x184 1                          1
+  0x155 1                          1
+  0x174 1                          1
+  0x114 1                          1
+  0x0E3 1                          1
+  0x0E1 1                          1
+  0x119 1                          1
+  0x0E2 1                          1
+  0x105 1                          1
+  0x106 1                          1
+  0x111 1                          1
+  0x112 1                          1
+  0x115 1                          1
+  0x15E 1                          1
+
+== unknown/undecodable opcodes ==
+
+sample bad procs:

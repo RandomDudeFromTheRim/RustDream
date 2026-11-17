@@ -1,0 +1,8 @@
+/obj/thing
+	var/value = 0
+/proc/test()
+	var/obj/thing/a = new()
+	var/obj/thing/b = new()
+	a.value = 1
+	b.value = 2
+	return a.value * 10 + b.value

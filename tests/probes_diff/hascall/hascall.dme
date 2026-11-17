@@ -1,0 +1,13 @@
+/datum/hascall_probe/proc/real_proc()
+	return 1
+
+/datum/hascall_probe/child
+
+/proc/hascall_values()
+	var/datum/hascall_probe/item = new /datum/hascall_probe/child
+	var/list/items = list()
+	var/result = "[hascall(item, "real_proc")]|[hascall(item, "real proc")]|[hascall(item, "REAL_PROC")]|[hascall(item, "missing")]|[hascall(/datum/hascall_probe, "real_proc")]|[hascall(items, "Copy")]|[hascall(null, "real_proc")]"
+	return result
+
+/world/New()
+	text2file("hascall_values=[hascall_values()]\n", "oracle_hascall.txt")

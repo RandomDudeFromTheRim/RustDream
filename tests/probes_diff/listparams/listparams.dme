@@ -1,0 +1,15 @@
+/proc/params_mixed()
+	return list2params(list("first word", "a b" = "x&y+z", "empty" = "", 4, "symbols" = "/:@-_.~!*()'"))
+
+/proc/params_assoc_values()
+	var/list/entries = list("nul", "false" = 0, "literal" = "é")
+	entries["nul"] = null
+	return list2params(entries)
+
+/proc/params_positional()
+	return list2params(list(/datum, null, "x", ""))
+
+/world/New()
+	text2file("params_mixed=[params_mixed()]\n", "oracle_listparams.txt")
+	text2file("params_assoc_values=[params_assoc_values()]\n", "oracle_listparams.txt")
+	text2file("params_positional=[params_positional()]\n", "oracle_listparams.txt")

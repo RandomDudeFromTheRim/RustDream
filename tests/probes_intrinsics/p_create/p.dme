@@ -1,0 +1,71 @@
+/obj/foo
+	var/vx = 5
+	var/list/L = list(1,2)
+	var/name2 = "foo"
+
+/obj/foo/sub
+	vx = 7
+	name2 = "sub"
+
+/obj/foo/sub/sub2
+	vx = 9
+
+/obj/foo/New(var/a)
+	..()
+	if(!isnull(a))
+		vx = a
+
+/obj/base
+	var/a = 1
+	var/msg = "base"
+
+/obj/base/sub
+	var/b = 2
+	msg = "sub"
+
+/obj/nonew
+
+/proc/probe()
+	var/t = ""
+	// ---- class defaults ----
+	var/obj/foo/F = new
+	t += "DEF_X=[F.vx]\n"
+	t += "DEF_LIST=[length(F.L)]/[F.L.Join(",")]\n"
+	t += "DEF_NAME=[F.name2]\n"
+	// ---- per-type overrides (child wins) ----
+	t += "OVR_X=[new /obj/foo/sub().vx]\n"
+	t += "OVR2_X=[new /obj/foo/sub/sub2().vx]\n"
+	t += "OVR_NAME=[new /obj/foo/sub().name2]\n"
+	// ---- inherited own-var defaults ----
+	var/obj/base/sub/BS = new
+	t += "INHERIT_VARS=[BS.a]/[BS.b]/[BS.msg]\n"
+	// ---- per-instance list defaults (must not alias) ----
+	var/obj/foo/A = new
+	var/obj/foo/B = new
+	A.L += 3
+	t += "SEP_LIST=[length(A.L)]/[length(B.L)]\n"
+	// ---- New() args ----
+	var/obj/foo/N = new /obj/foo(42)
+	t += "NEWARG=[N.vx]\n"
+	// inherited New when child has none
+	var/obj/foo/sub/Q = new /obj/foo/sub(8)
+	t += "NEWARG_INHERIT=[Q.vx]\n"
+	// no New proc at all
+	var/obj/nonew/Z = new
+	t += "NONEW=[Z.type]\n"
+	// ---- .type / istype ----
+	var/obj/foo/sub/P = new
+	t += "TYPE=[P.type]\n"
+	t += "ISTYPE=[istype(P, /obj/foo)]/[istype(P, /obj/foo/sub)]/[istype(P, /obj/foo/sub/sub2)]\n"
+	t += "INITIAL_X=[initial(P.vx)]\n"
+	t += "INITIAL_MSG=[initial(P.name2)]\n"
+	// ---- bare new() ----
+	var/datum/d = new()
+	t += "BARENEW=[d.type]\n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+	world.log << "CREATE_DONE"
+
+

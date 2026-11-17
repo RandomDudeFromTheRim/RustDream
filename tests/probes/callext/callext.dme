@@ -1,0 +1,39 @@
+/proc/tw(txt, path)
+	return call_ext("rust_g", "file_write")(txt, path)
+
+/proc/ta(txt, path)
+	return call_ext("rust_g", "file_append")(txt, path)
+
+/proc/tr(path)
+	return call_ext("rust_g", "file_read")(path)
+
+/proc/te(path)
+	return call_ext("rust_g", "file_exists")(path)
+
+/proc/tcopy(a, b)
+	return fcopy(a, b)
+
+/proc/tdel(p)
+	return fdel(p)
+
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	L += "exists_missing=[te("ce_missing.txt")] type=[isnull(te("ce_missing.txt"))]"
+	var/w = tw("hello", "ce_out/sub/one.txt")
+	L += "write_null=[isnull(w)] write_str=[istext(w)] write_num=[isnum(w)] write=[w]"
+	L += "exists_after=[te("ce_out/sub/one.txt")]"
+	L += "read_after=[tr("ce_out/sub/one.txt")]"
+	var/ap = ta(" world", "ce_out/sub/one.txt")
+	L += "append=[ap] read2=[tr("ce_out/sub/one.txt")]"
+	var/w2 = tw("x", "ce_out/two.txt")
+	L += "write2=[w2] exists2=[te("ce_out/two.txt")]"
+	var/cp = tcopy("ce_out/two.txt", "ce_out/copy.txt")
+	L += "fcopy=[cp] copy_exists=[te("ce_out/copy.txt")] copy_read=[tr("ce_out/copy.txt")]"
+	var/dl = tdel("ce_out/copy.txt")
+	L += "fdel=[dl] exists_deleted=[te("ce_out/copy.txt")]"
+	L += "read_missing=[isnull(tr("ce_missing2.txt"))] value=[tr("ce_missing2.txt")]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "CALLEXT_DONE"

@@ -1,0 +1,34 @@
+/datum/tracy
+	var/initialized = 0
+/datum/tracy/New()
+	if(Tracy)
+		CRASH("Tracy already initialized")
+	Tracy = src
+	world.log << "TRACY NEW"
+	return ..()
+/datum/tracy/proc/enable(reason)
+	world.log << "TRACY ENABLE [reason]"
+	return 1
+/datum/debugger/New()
+	if(Debugger)
+		CRASH("Debugger already initialized")
+	Debugger = src
+	world.log << "DEBUGGER NEW"
+	return ..()
+/var/datum/tracy/Tracy
+/var/datum/debugger/Debugger
+
+/world/proc/Genesis(tracy_initialized = FALSE)
+	world.log << "GENESIS enter tracy_arg=[tracy_initialized] Tracy=[Tracy]"
+	if(!tracy_initialized)
+		Tracy = new
+		if(Tracy.enable("test"))
+			Genesis(tracy_initialized = TRUE)
+			return
+	Debugger = new
+	world.log << "GENESIS done"
+
+/world/New()
+	world.log << "WORLD NEW enter"
+	world.log << "WORLD NEW done"
+	text2file("done\n", "result.txt")

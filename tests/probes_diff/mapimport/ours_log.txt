@@ -1,0 +1,7 @@
+﻿# ours runtime run log for probe 'mapimport'
+# generated 2026-11-17 10:35:43Z
+[exec] string_indices: PASS ours=0:1:65|0:2:233|0:3:65533||||0:1:65| string
+[exec] path_slices: PASS ours=ab|bc||abc|1|1|1 string
+[exec] atom_iteration: PASS ours=2|1|1|1|1|1 string
+[exec] area_contents_add: PASS ours=1|1|0|2|2|1 string
+[exec] import_cell: PASS ours=1|1|1|aa|/obj/imported,/obj/docking_port/mobile/imported,/turf/imported,/area/imported|4|42|9|23|/turf/imported|/area/imported|23|42|1|4|9|7|1 string

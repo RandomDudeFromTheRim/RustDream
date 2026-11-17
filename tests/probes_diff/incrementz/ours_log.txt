@@ -1,0 +1,3 @@
+﻿# ours runtime run log for probe 'incrementz'
+# generated 2026-11-17 10:35:40Z
+[exec] test_incrementz: PASS ours=1||1|2|1|1|1|2 string

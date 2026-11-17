@@ -1,0 +1,11 @@
+/proc/probe()
+	var/t = ""
+	var/list/L
+	L = list(1,2,3)
+	L &= list(2,3,4)
+	t += "AND=[L.Join(",")]`n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+

@@ -1,0 +1,2 @@
+sign_type_order=/obj/sign_probe/z_parent|/obj/sign_probe/z_parent/directional|/obj/sign_probe/z_parent/directional/north|/obj/sign_probe/z_parent/directional/east|/obj/sign_probe/a_other
+

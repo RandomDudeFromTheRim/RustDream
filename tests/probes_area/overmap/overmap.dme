@@ -1,0 +1,36 @@
+var/global/list/areas_by_type = list()
+var/global/list/area_order = list()
+
+/area/New()
+	areas_by_type[type] = src
+	area_order += type
+	return ..()
+
+/area/source
+/area/near
+/area/destination
+/area/growth_default
+
+/world
+	area = /area/growth_default
+
+/turf/proc/change_area(area/destination)
+	destination.contents += src
+	return loc == destination
+
+/world/New()
+	var/area/near/near_area = areas_by_type[/area/near]
+	var/area/destination/destination = new
+	world.maxz++
+	var/turf/source = locate(1, 1, 1)
+	var/turf/near_turf = locate(2, 1, 1)
+	var/turf/grown = locate(1, 1, 2)
+	var/near_registered = near_area == near_turf.loc
+	var/dynamic_registered = areas_by_type[/area/destination] == destination
+	var/growth_registered = areas_by_type[/area/growth_default] == grown.loc
+	var/moved = source.change_area(destination)
+	moved += grown.change_area(destination)
+	var/result = "[near_registered]|[dynamic_registered]|[growth_registered]|[moved]|[destination.contents.len]|[source in destination.contents]|[grown in destination.contents]|[isnull(destination.loc)]"
+	text2file("[result]\n[jointext(area_order, ",")]\n", "result.txt")
+
+#include "overmap.dmm"

@@ -1,0 +1,5 @@
+﻿# ours runtime run log for probe 'spawnmarker'
+# generated 2026-11-17 10:35:54Z
+[exec] inline_spawn: PASS ours=child-parent|0 string
+[exec] zero_spawn: PASS ours=parent string
+[exec] delayed_spawn: PASS ours=parent string

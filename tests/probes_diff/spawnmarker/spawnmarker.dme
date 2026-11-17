@@ -1,0 +1,36 @@
+var/global/order = ""
+
+/proc/detach_marker()
+	order += "child"
+	sleep(0)
+	order += "-resumed"
+
+/obj/module_marker/New()
+	spawn(-1)
+		detach_marker()
+		loc = null
+	order += "-parent"
+
+/proc/inline_spawn()
+	order = ""
+	var/obj/module_marker/marker = new(locate(1, 1, 1))
+	return "[order]|[isnull(marker.loc)]"
+
+/proc/zero_spawn()
+	order = "parent"
+	spawn(0)
+		order += "-child"
+	return order
+
+/proc/delayed_spawn()
+	order = "parent"
+	spawn(3)
+		order += "-child"
+	return order
+
+/world/New()
+	var/inline_result = inline_spawn()
+	var/zero_result = zero_spawn()
+	var/delayed_result = delayed_spawn()
+	text2file("inline_spawn=[inline_result]\nzero_spawn=[zero_result]\ndelayed_spawn=[delayed_result]\n","oracle_spawnmarker.txt")
+#include "tiny.dmm"

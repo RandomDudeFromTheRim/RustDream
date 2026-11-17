@@ -1,0 +1,37 @@
+/proc/kv_assoc()
+	var/list/L = list("a"=5,"b"=6)
+	var/s = ""
+	for(var/k, v in L) s += "[k]=[v],"
+	return s
+
+/proc/kv_pos()
+	var/list/L = list(10,20,30)
+	var/s = ""
+	for(var/k, v in L) s += "[k]:[v],"
+	return s
+
+/proc/kv_mix()
+	var/list/L = list(7)
+	L["z"] = 9
+	var/s = ""
+	for(var/k, v in L) s += "[k]:[v],"
+	return s
+
+/proc/kv_count()
+	var/list/L = list("a"=1,"b"=2)
+	var/n = 0
+	for(var/k in L) n++
+	for(var/k, v in L) n++
+	return n
+
+/proc/probe()
+	var/t = ""
+	t += "KV_ASSOC=[kv_assoc()]\n"
+	t += "KV_POS=[kv_pos()]\n"
+	t += "KV_MIX=[kv_mix()]\n"
+	t += "KV_COUNT=[kv_count()]\n"
+	return t
+
+/world/New()
+	text2file(probe(), "oracle.txt")
+	world.log << "KV_DONE"

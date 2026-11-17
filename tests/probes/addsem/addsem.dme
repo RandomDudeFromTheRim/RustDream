@@ -1,0 +1,44 @@
+/world/New()
+	run_all()
+
+/proc/plus(a, b)
+	return a + b
+
+/proc/describe(x)
+	var/s = "islist=[islist(x)] istext=[istext(x)] isnum=[isnum(x)] isnull=[isnull(x)] length=[length(x)]"
+	if(islist(x))
+		if(length(x) > 0)
+			s += " first=[x[1]]"
+	else
+		s += " val=[x]"
+	return s
+
+/proc/run_all()
+	var/list/L = list()
+	world.log << "step1"
+	L += "null_list [describe(plus(null, list(1)))]"
+	world.log << "step2"
+	L += "null_text [describe(plus(null, "abc"))]"
+	world.log << "step3"
+	L += "null_num [describe(plus(null, 5))]"
+	world.log << "step4"
+	L += "num_list [describe(plus(5, list(1)))]"
+	world.log << "step5"
+	L += "text_list [describe(plus("a", list(1)))]"
+	world.log << "step6"
+	L += "list_null [describe(plus(list(1), null))]"
+	world.log << "step7"
+	L += "null_null [describe(plus(null, null))]"
+	world.log << "step8"
+	L += "list_list [describe(plus(list(1), list(2)))]"
+	world.log << "step9"
+	var/list/m = list()
+	m["k"] += list("v")
+	world.log << "step10"
+	L += "aug_missing [describe(m["k"])]"
+	var/list/m2 = list("k" = list("a"))
+	m2["k"] += list("b")
+	L += "aug_existing [describe(m2["k"])]"
+	world.log << "step11"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "ADDSEM_DONE"

@@ -1,0 +1,22 @@
+/datum/foo
+	var/list/L
+/datum/a
+/datum/b
+/proc/t1()
+	var/datum/foo/d = new
+	d.L += 5
+	return "[islist(d.L)]/[length(d.L)]"
+/proc/t2()
+	var/datum/foo/d = new
+	d.L |= /datum/a
+	return "[islist(d.L)]/[length(d.L)]/[d.L[1]]"
+/proc/t3()
+	var/datum/foo/d = new
+	d.L = list(1,2)
+	d.L |= 3
+	d.L |= 3
+	d.L += 3
+	return "[length(d.L)]/[d.L.Join(",")]"
+/world/New()
+	text2file("T1=[t1()]`nT2=[t2()]`nT3=[t3()]`n", "oracle_nl.txt")
+	world.log << "NL_DONE"

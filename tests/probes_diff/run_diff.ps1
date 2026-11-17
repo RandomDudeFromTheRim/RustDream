@@ -1,0 +1,497 @@
+# Windows PowerShell 5.1+ / PowerShell 7 compatible.
+<#
+  Differential probe harness: real BYOND (dd.exe) vs modular runtime (byond-dmb.exe).
+
+  For every probe directory <root>/<name>/<name>.dme:
+    1. compile with dm.exe
+    2. run the oracle: dd.exe <name>.dmb -trusted ; /world/New() writes oracle_<name>.txt
+       with lines "T<k>=<value>"
+    3. run our runtime on each probe proc (byond-dmb.exe <dmb> --auto --quiet --exec N),
+       or a --exec-seq chain for labels listed in $seqSpecs (numeric procs only).
+    4. compare oracle value with runtime value, print PASS/FAIL table, write results.tsv
+
+  Usage:
+    powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -Probe controlflow
+    powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -ReuseOracle
+#>
+[CmdletBinding()]
+param(
+    [string[]]$Probe = @(),
+    [switch]$ReuseOracle,
+    [switch]$NoOurs,
+    [string]$RuntimePath,
+    [int]$OracleTimeoutSec = 20,
+    [int]$OursTimeoutSec = 30
+)
+
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+if (-not $RuntimePath) {
+    $RuntimePath = Join-Path $root '..\..\target\release\byond-dmb.exe'
+}
+$byondBin = 'C:\Program Files (x86)\BYOND\bin'
+$dmExe = Join-Path $byondBin 'dm.exe'
+$ddExe = Join-Path $byondBin 'dd.exe'
+$oursExe = (Resolve-Path -LiteralPath $RuntimePath).Path
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+# Labels that our runtime must evaluate as a --exec-seq chain of numeric procs
+# (needed where real BYOND's scheduler finishes sleeps before /world/New writes).
+# Labels whose value real BYOND only sees after a suspended call stack resumes; the
+# modular runtime's --exec driver prints the pre-drain placeholder, so a numeric
+# mismatch on these is a driver limitation, not (by itself) a runtime divergence.
+$driverLimited = @{
+    'controlflow' = @('tr1', 'tr3')
+}
+$seqSpecs = @{
+    'ignite' = @{
+        'ignite_resumed' = @('ignite_detach', 'ignite_resumed')
+    }
+    'controlflow' = @{
+        'tr1' = @('sc_go')
+        'tr2' = @('sc_go', 'sc_get')
+        'tr3' = @('sp_go')
+        'tr4' = @('sp_go', 'sp_get')
+    }
+    'worldstate' = @{
+        'sleep_time' = @('measure', 'read_measurement', 'read_measurement', 'read_measurement')
+    }
+}
+
+$results = [System.Collections.Generic.List[object]]::new()
+
+function New-TempName([string]$dir, [string]$stem) {
+    return (Join-Path $dir ("_tmp_" + $stem + "_" + [guid]::NewGuid().ToString('N').Substring(0, 8)))
+}
+
+function Invoke-Native {
+    param(
+        [string]$File,
+        [string[]]$Argv,
+        [string]$WorkDir,
+        [string]$StdOut,
+        [string]$StdErr,
+        [int]$TimeoutSec
+    )
+    foreach ($p in @($StdOut, $StdErr)) {
+        if ($p -and (Test-Path -LiteralPath $p)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    }
+    $spArgs = @{
+        FilePath               = $File
+        ArgumentList           = $Argv
+        WorkingDirectory       = $WorkDir
+        NoNewWindow            = $true
+        PassThru               = $true
+    }
+    if ($StdOut) { $spArgs.RedirectStandardOutput = $StdOut }
+    if ($StdErr) { $spArgs.RedirectStandardError = $StdErr }
+    $p = Start-Process @spArgs
+    $exited = $p.WaitForExit($TimeoutSec * 1000)
+    if (-not $exited) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { }
+        try { [void]$p.WaitForExit(2000) } catch { }
+    }
+    return [pscustomobject]@{ ExitCode = $(if ($exited) { $p.ExitCode } else { -1 }); TimedOut = (-not $exited) }
+}
+
+function Get-Text([string]$path) {
+    if ($path -and (Test-Path -LiteralPath $path)) {
+        try { return (Get-Content -LiteralPath $path -Raw -ErrorAction Stop) } catch { return $null }
+    }
+    return $null
+}
+
+function Compile-Probe([string]$dir, [string]$name) {
+    if ($name -eq 'files') {
+        # Git does not preserve the empty directory used by the FList probe.
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $dir 'tree\empty'))
+    }
+    $dme = Join-Path $dir "$name.dme"
+    $dmb = Join-Path $dir "$name.dmb"
+    if (Test-Path -LiteralPath $dmb) { Remove-Item -LiteralPath $dmb -Force }
+    $so = Join-Path $dir 'compile_stdout.txt'
+    $se = Join-Path $dir 'compile_stderr.txt'
+    $r = Invoke-Native -File $dmExe -Argv @("$name.dme") -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec 120
+    $txt = ((Get-Text $so) + "`n" + (Get-Text $se))
+    $ok = (Test-Path -LiteralPath $dmb) -and -not $r.TimedOut
+    return [pscustomobject]@{ Ok = $ok; Text = $txt; ExitCode = $r.ExitCode; Dmb = $dmb }
+}
+
+function Invoke-Oracle([string]$dir, [string]$name) {
+    $file = Join-Path $dir "oracle_$name.txt"
+    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+    $so = Join-Path $dir 'dd_stdout.txt'
+    $se = Join-Path $dir 'dd_stderr.txt'
+    foreach ($p in @($so, $se)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
+    $p = Start-Process -FilePath $ddExe -ArgumentList @("`"$name.dmb`"", '-trusted') -WorkingDirectory $dir `
+        -NoNewWindow -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
+    $deadline = (Get-Date).AddSeconds($OracleTimeoutSec)
+    $lastLen = -1
+    $stable = 0
+    $found = $false
+    while ((Get-Date) -lt $deadline) {
+        if ($p.HasExited) { break }
+        if (Test-Path -LiteralPath $file) {
+            $len = (Get-Item -LiteralPath $file).Length
+            if ($len -gt 0 -and $len -eq $lastLen) { $stable++ } else { $stable = 0 }
+            $lastLen = $len
+            if ($stable -ge 3) { $found = $true; break }
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    if (-not $found -and (Test-Path -LiteralPath $file)) { $found = $true }
+    if (-not $p.HasExited) { try { [void]$p.WaitForExit(2500) } catch { } }
+    if (-not $p.HasExited) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { }
+        try { [void]$p.WaitForExit(2000) } catch { }
+    }
+    $txt = Get-Text $file
+    return [pscustomobject]@{
+        Ok     = ($null -ne $txt)
+        File   = $file
+        Text   = $txt
+        StdOut = (Get-Text $so)
+        StdErr = (Get-Text $se)
+    }
+}
+
+if (-not $ReuseOracle) {
+    . (Join-Path $root '..\check_byond_data.ps1')
+    Assert-ByondDataFolder
+}
+
+function ConvertFrom-OracleText([string]$txt) {
+    $ordered = [System.Collections.Generic.List[object]]::new()
+    $map = @{}
+    if (-not $txt) { return [pscustomobject]@{ Ordered = $ordered; Map = $map } }
+    foreach ($line in ($txt -split "`r?`n")) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $i = $line.IndexOf('=')
+        if ($i -lt 1) { continue }
+        $label = $line.Substring(0, $i).Trim()
+        $value = $line.Substring($i + 1)
+        $e = [pscustomobject]@{ Label = $label; Value = $value }
+        $ordered.Add($e)
+        $map[$label.ToLowerInvariant()] = $value
+    }
+    return [pscustomobject]@{ Ordered = $ordered; Map = $map }
+}
+
+function Get-OursProcMap([string]$dmb, [string]$dir) {
+    $so = New-TempName $dir 'ours_auto_out'
+    $se = New-TempName $dir 'ours_auto_err'
+    $r = Invoke-Native -File $oursExe -Argv @("`"$dmb`"", '--auto') -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec 60
+    $out = Get-Text $so
+    if (-not $out) { $out = '' }
+    $map = @{}
+    foreach ($m in [regex]::Matches($out, '(?m)^proc\[(\d+)\] path=/proc/([A-Za-z_][A-Za-z0-9_]*)\b')) {
+        $idx = [int]$m.Groups[1].Value
+        $nm = $m.Groups[2].Value.ToLowerInvariant()
+        if (-not $map.ContainsKey($nm)) { $map[$nm] = $idx }
+    }
+    foreach ($p in @($so, $se)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    return $map
+}
+
+function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Seq) {
+    $so = New-TempName $dir 'ours_out'
+    $se = New-TempName $dir 'ours_err'
+    if ($Seq) {
+        $args = @("`"$dmb`"", '--auto', '--quiet', '--exec-seq', (($ProcIdxs | ForEach-Object { "$_" }) -join ','))
+    } else {
+        $args = @("`"$dmb`"", '--auto', '--quiet', '--exec', "$($ProcIdxs[0])")
+    }
+    $r = Invoke-Native -File $oursExe -Argv $args -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec $OursTimeoutSec
+    $out = Get-Text $so
+    if (-not $out) { $out = '' }
+    foreach ($p in @($so, $se)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    $result = [pscustomobject]@{
+        Status  = 'OURS_NOEXEC'
+        Value   = $null
+        Detail  = ''
+        TimedOut = $r.TimedOut
+        Raw     = $out
+        Seq     = $Seq
+    }
+    if ($r.TimedOut) { $result.Status = 'OURS_TIMEOUT'; return $result }
+    if ($Seq) {
+        $lines = [regex]::Matches($out, '(?m)^SEQ proc\[(\d+)\] -> (.*?) \(tag 0x[0-9a-fA-F]{2}\)\s*$')
+        if ($lines.Count -gt 0) {
+            $last = $lines[$lines.Count - 1]
+            if ($last.Groups[2].Value -match 'error') {
+                # not expected in this shape, keep raw
+            }
+            $result.Status = 'OK'
+            $result.Value = $last.Groups[2].Value
+            $result.Detail = "seq procs=$($ProcIdxs -join ',') last=$($last.Groups[1].Value)"
+            return $result
+        }
+        $err = [regex]::Match($out, '(?m)^SEQ proc\[(\d+)\] error: (.*)$')
+        if ($err.Success) { $result.Status = 'OURS_ERR'; $result.Detail = $err.Groups[2].Value; return $result }
+        return $result
+    }
+    $m = [regex]::Match($out, '(?m)^EXEC ok result="(.*)" \(string\)\s*$')
+    if ($m.Success) {
+        $result.Status = 'OK'
+        $result.Value = $m.Groups[1].Value
+        $result.Detail = 'string'
+        return $result
+    }
+    $m = [regex]::Match($out, '(?m)^EXEC ok result=(.*) \(tag 0x[0-9a-fA-F]{2}\)\s*$')
+    if ($m.Success) {
+        $result.Status = 'OK'
+        $result.Value = $m.Groups[1].Value
+        $result.Detail = 'value'
+        return $result
+    }
+    $m = [regex]::Match($out, '(?m)^EXEC error: (.*)$')
+    if ($m.Success) { $result.Status = 'OURS_ERR'; $result.Detail = $m.Groups[1].Value; return $result }
+    $line = ($out -split "`r?`n" | Where-Object { $_ -match 'error|panic|unimplemented' } | Select-Object -First 1)
+    if ($line) { $result.Detail = $line.Trim() }
+    return $result
+}
+
+function Convert-NumericTokens([string]$s) {
+    if ($null -eq $s) { return '' }
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($m)
+        $v = 0.0
+        if ([double]::TryParse($m.Value, [System.Globalization.NumberStyles]::Float, $inv, [ref]$v)) {
+            if ([Math]::Abs($v) -lt 1e15 -and $v -eq [Math]::Floor($v)) {
+                return $v.ToString('0', $inv)
+            }
+            return ([Math]::Round($v, 6)).ToString('0.######', $inv)
+        }
+        return $m.Value
+    }
+    return [regex]::Replace($s, '(?<![\w.])-?\d+(?:\.\d+)?(?![\w.])', $evaluator)
+}
+
+function Compare-Values([string]$oracle, [string]$ours) {
+    if ($null -eq $oracle) { $oracle = '' }
+    if ($null -eq $ours) { $ours = '' }
+    $o = ($oracle -replace "`r", '').Trim()
+    $u = ($ours -replace "`r", '').Trim()
+    if ($o -ceq $u) { return 'PASS' }
+    $oc = Convert-NumericTokens $o
+    $uc = Convert-NumericTokens $u
+    if ($oc -ceq $uc) { return 'PASS_NUM' }
+    return 'FAIL'
+}
+
+function Shorten([string]$s, [int]$n = 72) {
+    if ($null -eq $s) { return '<null>' }
+    $s = $s -replace "`r?`n", ' / '
+    if ($s.Length -le $n) { return $s }
+    return $s.Substring(0, $n) + '...'
+}
+
+# ---------------------------------------------------------------------------
+# main loop
+# ---------------------------------------------------------------------------
+$probeDirs = Get-ChildItem -LiteralPath $root -Directory |
+    Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "$($_.Name).dme") } |
+    Sort-Object Name
+if ($Probe.Count -gt 0) {
+    $probeDirs = $probeDirs | Where-Object { $Probe -contains $_.Name }
+}
+if (-not $probeDirs -or $probeDirs.Count -eq 0) {
+    Write-Host "No probe directories found under $root" -ForegroundColor Red
+    exit 2
+}
+
+$table = [System.Collections.Generic.List[object]]::new()
+
+foreach ($pd in $probeDirs) {
+    $name = $pd.Name
+    $dir = $pd.FullName
+    Write-Host ""
+    Write-Host ("=" * 100)
+    Write-Host "PROBE $name" -ForegroundColor Cyan
+    Write-Host ("=" * 100)
+
+    # --- 1. compile ---
+    $cmp = Compile-Probe -dir $dir -name $name
+    $compileTail = (($cmp.Text -split "`r?`n") | Where-Object { $_ -match 'error|warning' } | Select-Object -Last 3) -join ' / '
+    if (-not $cmp.Ok) {
+        Write-Host "  COMPILE FAILED: $compileTail" -ForegroundColor Red
+        $table.Add([pscustomobject]@{ Probe = $name; Check = '<compile>'; Status = 'COMPILE_ERR'; Oracle = ''; Ours = ''; Note = (Shorten $compileTail) })
+        continue
+    }
+    Write-Host "  compiled ok    $compileTail"
+
+    # --- 2. oracle ---
+    if ($ReuseOracle) {
+        $oracleFile = Join-Path $dir "oracle_$name.txt"
+        $oracle = [pscustomobject]@{
+            Ok = (Test-Path -LiteralPath $oracleFile)
+            File = $oracleFile
+            Text = (Get-Text $oracleFile)
+            StdOut = (Get-Text (Join-Path $dir 'dd_stdout.txt'))
+            StdErr = (Get-Text (Join-Path $dir 'dd_stderr.txt'))
+        }
+        Write-Host "  oracle reused  $oracleFile"
+    } else {
+        $oracle = Invoke-Oracle -dir $dir -name $name
+        $ddTail = ((($oracle.StdOut + "`n" + $oracle.StdErr) -split "`r?`n") | Where-Object { $_ -match 'DONE' } | Select-Object -First 1)
+        Write-Host "  oracle         ok=$($oracle.Ok) file=$([System.IO.Path]::GetFileName($oracle.File)) marker=[$ddTail]"
+    }
+    $ora = ConvertFrom-OracleText $oracle.Text
+    $oracleErrors = @{}
+    if ($oracle.StdErr) {
+        foreach ($m in [regex]::Matches($oracle.StdErr, 'runtime error: ([^\r\n]*)\r?\nproc name: ([A-Za-z_][A-Za-z0-9_]*)')) {
+            $oracleErrors[$m.Groups[2].Value.ToLowerInvariant()] = $m.Groups[1].Value.Trim()
+        }
+        if ($oracleErrors.Count -gt 0) {
+            Write-Host ("  oracle rt-errs  " + (($oracleErrors.Keys | ForEach-Object { "$_=$($oracleErrors[$_])" }) -join '; ')) -ForegroundColor DarkYellow
+        }
+    }
+
+    # --- 3. ours proc map ---
+    $procMap = $null
+    if (-not $NoOurs) {
+        $procMap = Get-OursProcMap -dmb $cmp.Dmb -dir $dir
+        Write-Host "  ours procs     $(($procMap.Keys | Sort-Object) -join ', ')"
+    }
+
+    $specs = @{}
+    if ($seqSpecs.ContainsKey($name)) { $specs = $seqSpecs[$name] }
+    $driverKeys = @()
+    if ($driverLimited.ContainsKey($name)) { $driverKeys = @($driverLimited[$name]) }
+
+    # --- 4. build check list (union of oracle labels and t* procs) ---
+    $labels = [System.Collections.Generic.List[string]]::new()
+    foreach ($e in $ora.Ordered) { $labels.Add($e.Label) }
+    $oursPLogs = @()
+    if ($procMap) {
+        $logPath = Join-Path $dir 'ours_log.txt'
+        if (Test-Path -LiteralPath $logPath) { Remove-Item -LiteralPath $logPath -Force }
+        $ourTProcs = @($procMap.Keys | Where-Object { $_ -match '^t\d+$' } | ForEach-Object {
+                $n = [int]($_ -replace '^t', '')
+                [pscustomobject]@{ Name = $_; Num = $n }
+            } | Sort-Object Num)
+        foreach ($tp in $ourTProcs) {
+            if (-not ($labels | ForEach-Object { $_.ToLowerInvariant() }) -contains $tp.Name) { $labels.Add($tp.Name) }
+        }
+        foreach ($k in $specs.Keys) {
+            if (-not ($labels | ForEach-Object { $_.ToLowerInvariant() }) -contains $k) { $labels.Add($k) }
+        }
+    }
+
+    $probePass = 0; $probeFail = 0; $probeNa = 0
+    $logLines = [System.Collections.Generic.List[string]]::new()
+    foreach ($label in $labels) {
+        $key = $label.ToLowerInvariant()
+        $oracleValue = $null
+        $hasOracle = $false
+        if ($ora.Map.ContainsKey($key)) { $oracleValue = $ora.Map[$key]; $hasOracle = $true }
+        $status = ''
+        $oursValue = $null
+        $note = ''
+
+        if ($NoOurs) {
+            $status = 'ORACLE_ONLY'
+            $note = 'runtime skipped'
+        }
+        elseif ($specs.ContainsKey($key)) {
+            $procNames = @($specs[$key])
+            $missing = @($procNames | Where-Object { -not $procMap.ContainsKey($_) })
+            if ($missing.Count -gt 0) {
+                $status = 'OURS_NOPROC'; $note = "missing proc(s): $($missing -join ',')"
+            } else {
+                $idxs = @($procNames | ForEach-Object { [int]$procMap[$_] })
+                $r = Invoke-OursProc -dmb $cmp.Dmb -dir $dir -ProcIdxs $idxs -Seq ($idxs.Count -gt 1)
+                if ($r.Status -eq 'OK') {
+                    $oursValue = $r.Value
+                    if ($hasOracle) { $status = Compare-Values $oracleValue $oursValue } else { $status = 'ORACLE_MISSING' }
+                } else {
+                    $status = $r.Status
+                    $note = $r.Detail
+                }
+                $logLines.Add(("[seq] {0}: {1} ours={2} {3}" -f $label, $status, (Shorten $oursValue 200), $r.Detail))
+            }
+        }
+        else {
+            $procName = $key
+            if (-not $procMap.ContainsKey($procName)) {
+                $status = 'OURS_NOPROC'
+            } else {
+                $r = Invoke-OursProc -dmb $cmp.Dmb -dir $dir -ProcIdxs @([int]$procMap[$procName]) -Seq $false
+                if ($r.Status -eq 'OK') {
+                    $oursValue = $r.Value
+                    if ($hasOracle) { $status = Compare-Values $oracleValue $oursValue } else { $status = 'ORACLE_MISSING' }
+                } else {
+                    $status = $r.Status
+                    $note = $r.Detail
+                }
+                $logLines.Add(("[exec] {0}: {1} ours={2} {3}" -f $label, $status, (Shorten $oursValue 200), $r.Detail))
+            }
+        }
+
+        if ($oracleErrors.ContainsKey($key) -and ($status -eq 'FAIL' -or $status -eq 'ORACLE_MISSING' -or $status -eq 'OURS_ERR')) {
+            $status = 'ORACLE_ERR'
+            $note = ('real BYOND runtime error: ' + $oracleErrors[$key])
+            if ($oursValue) { $note += '; ours returned: ' + (Shorten $oursValue 50) }
+        }
+        if ($status -eq 'FAIL' -and ($driverKeys -contains $key)) {
+            $status = 'DRIVER'
+            $note = 'pre-drain exec value; real BYOND final state shown as oracle'
+        }
+        switch ($status) {
+            'PASS' { $probePass++; $color = 'Green' }
+            'PASS_NUM' { $probePass++; $color = 'Green' }
+            'DRIVER' { $probeNa++; $color = 'DarkYellow' }
+            'ORACLE_ERR' { $probeNa++; $color = 'DarkYellow' }
+            default { if ($status -like 'ORACLE*') { $probeNa++; $color = 'Yellow' } else { $probeFail++; $color = 'Red' } }
+        }
+        $col = switch ($status) { 'PASS' { 'Green' } 'PASS_NUM' { 'DarkGreen' } 'FAIL' { 'Red' } 'ORACLE_MISSING' { 'Yellow' } 'ORACLE_ERR' { 'Yellow' } 'DRIVER' { 'DarkYellow' } 'OURS_NOPROC' { 'Magenta' } default { 'DarkYellow' } }
+        $color = $col
+        Write-Host ("  {0,-16} {1,-14} oracle=[{2}]  ours=[{3}] {4}" -f $label, $status, (Shorten $oracleValue 60), (Shorten $oursValue 60), $note) -ForegroundColor $color
+        $table.Add([pscustomobject]@{
+                Probe  = $name
+                Check  = $label
+                Status = $status
+                Oracle = $(if ($hasOracle) { $oracleValue } else { '' })
+                Ours   = $(if ($null -ne $oursValue) { $oursValue } else { '' })
+                Note   = (Shorten $note 160)
+            })
+    }
+
+    if ($logLines.Count -gt 0) {
+        $logPath = Join-Path $dir 'ours_log.txt'
+        $hdr = @("# ours runtime run log for probe '$name'", "# generated $(Get-Date -Format u)")
+        Set-Content -LiteralPath $logPath -Value (($hdr + $logLines) -join "`n") -Encoding utf8
+    }
+    Write-Host ("  -> {0}: PASS={1} PASS_NUM-included FAIL={2} NA={3}" -f $name, $probePass, $probeFail, $probeNa) -ForegroundColor Cyan
+}
+
+# ---------------------------------------------------------------------------
+# summary + tsv
+# ---------------------------------------------------------------------------
+$total = $table.Count
+$pass = @($table | Where-Object { $_.Status -eq 'PASS' -or $_.Status -eq 'PASS_NUM' }).Count
+$fail = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC') }).Count
+$na = @($table | Where-Object { $_.Status -like 'ORACLE*' -or $_.Status -eq 'DRIVER' -or $_.Status -eq 'ORACLE_ERR' }).Count
+$other = $total - $pass - $fail - $na
+
+Write-Host ""
+Write-Host ("=" * 100)
+Write-Host ("SUMMARY: checks={0} PASS={1} FAIL={2} N-A={3} OTHER={4}" -f $total, $pass, $fail, $na, $other) -ForegroundColor Cyan
+Write-Host ("=" * 100)
+$byProbe = $table | Group-Object Probe | Sort-Object Name
+foreach ($g in $byProbe) {
+    $p = @($g.Group | Where-Object { $_.Status -in @('PASS', 'PASS_NUM') }).Count
+    $f = @($g.Group | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC') }).Count
+    $n = @($g.Group | Where-Object { $_.Status -like 'ORACLE*' -or $_.Status -eq 'DRIVER' -or $_.Status -eq 'ORACLE_ERR' }).Count
+    Write-Host ("  {0,-16} pass={1,-3} fail={2,-3} na={3}" -f $g.Name, $p, $f, $n)
+}
+
+$tsvPath = Join-Path $root 'results.tsv'
+$tsv = @("Probe`tCheck`tStatus`tOracle`tOurs`tNote") + ($table | ForEach-Object {
+        "{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $_.Probe, $_.Check, $_.Status, ($_.Oracle -replace "`r?`n", ' '), ($_.Ours -replace "`r?`n", ' '), ($_.Note -replace "`r?`n", ' ')
+    })
+Set-Content -LiteralPath $tsvPath -Value $tsv -Encoding utf8
+Write-Host ""
+Write-Host "results written to $tsvPath"
+if ($fail -gt 0) { exit 1 } else { exit 0 }

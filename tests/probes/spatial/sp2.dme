@@ -1,0 +1,11 @@
+world
+	maxx = 3
+	maxy = 3
+	maxz = 1
+/turf
+	var/marker = 5
+/turf/proc/getmarker()
+	return marker
+/proc/test()
+	var/turf/T = locate(/turf)
+	return T.getmarker()

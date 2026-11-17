@@ -1,0 +1,8 @@
+/obj/thing
+	var/value = 0
+	proc/get_value()
+		return value
+/proc/test()
+	var/obj/thing/t = new()
+	t.value = 9
+	return t.get_value()

@@ -1,0 +1,8 @@
+/proc/t1()
+	return rand(1,6)
+/proc/t2()
+	var/c = 0
+	for(var/i in 1 to 600)
+		if(rand(1,6) == 6)
+			c++
+	return c

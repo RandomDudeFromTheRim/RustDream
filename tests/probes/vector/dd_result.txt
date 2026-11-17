@@ -1,0 +1,14 @@
+v=vector(1,2) w=vector(3,4,5)
+vxy=1,2 vsize=2.23607
+wz=5 wsize=7.07107
+sum=vector(4,6) diff=vector(2,2)
+mul=vector(3,6) mul2=0 div=vector(2,3)
+neg=vector(-1,-2)
+eq=0 neq=0
+zero=vector(0,0) sizezero=0
+isnum=0 istext=0 islist=0 istypev=1 istypedatum=0
+idx1=1 idx2=2
+json="vector(1,2)"
+frac=vector(1.5,-2.25) fracxy=1.5,-2.25
+v3d=vector(1,2,3) v3size=3.74166 v3z=3
+

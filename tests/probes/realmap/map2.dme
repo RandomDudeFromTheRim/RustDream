@@ -1,0 +1,18 @@
+#include "map.dmm"
+
+/turf/open/floor/iron
+/turf/open/floor/plating
+/turf/closed/wall/mineral/titanium
+/area/shuttle/voidcrew/test_modular
+/obj/structure/chair
+/obj/machinery/computer/helm
+/obj/machinery/door/airlock/shuttle
+/obj/docking_port/mobile/voidcrew/test_modular
+/obj/effect/spawner/structure/window/reinforced/shuttle
+/obj/modular_map_root/ship_upgrade
+	var/key
+
+/proc/test()
+	var/obj/structure/chair/C = locate(/obj/structure/chair)
+	var/turf/T = C.loc
+	return T.loc == T

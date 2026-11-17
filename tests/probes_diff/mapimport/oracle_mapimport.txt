@@ -1,0 +1,5 @@
+string_indices=0:1:65|0:2:233|0:3:65533||||0:1:65|
+path_slices=ab|bc||abc|1|1|1
+atom_iteration=2|1|1|1|1|1
+area_contents_add=1|1|0|2|2|1
+import_cell=1|1|1|aa|/obj/imported,/obj/docking_port/mobile/imported,/turf/imported,/area/imported|4|42|9|23|/turf/imported|/area/imported|23|42|1|4|9|7|1

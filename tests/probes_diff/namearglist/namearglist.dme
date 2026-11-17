@@ -1,0 +1,24 @@
+/datum/name_args/proc/render(a = 10, b = 20)
+	return a * 100 + b
+
+/datum/name_args/child/render(a = 10, b = 20)
+	return 10000 + a * 100 + b
+
+/proc/name_arg_list_named()
+	var/datum/name_args/item = new /datum/name_args/child
+	var/list/arguments = list("b" = 7, "a" = 3)
+	return call(item, "render")(arglist(arguments))
+
+/proc/name_arg_list_positional()
+	var/datum/name_args/item = new
+	return call(item, "render")(arglist(list(5)))
+
+/proc/name_arg_list_proc_reference()
+	var/datum/name_args/item = new /datum/name_args/child
+	var/callback = /datum/name_args/proc/render
+	return call(item, callback)(arglist(list(6)))
+
+/world/New()
+	text2file("name_arg_list_named=[name_arg_list_named()]\n", "oracle_namearglist.txt")
+	text2file("name_arg_list_positional=[name_arg_list_positional()]\n", "oracle_namearglist.txt")
+	text2file("name_arg_list_proc_reference=[name_arg_list_proc_reference()]\n", "oracle_namearglist.txt")

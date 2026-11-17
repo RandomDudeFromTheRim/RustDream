@@ -1,0 +1,158 @@
+// Control flow & scheduler-order differential probe.
+// Oracle: /world/New writes oracle_controlflow.txt via text2file.
+// Runtime: each t<n> proc runs standalone via --exec; TR1..TR4 use --exec-seq chains.
+
+/var/sched_order = 0
+/var/pause_order = 0
+
+/proc/t1()
+	var/s = 0
+	for(var/i = 1, i <= 5, i++)
+		s += i
+	return "sum=[s]"
+
+/proc/t2()
+	var/s = 0
+	for(var/i in 1 to 5 step 2)
+		s += i
+	return "sum=[s]"
+
+/proc/t3()
+	var/s = 0
+	var/n = 0
+	for(var/x in list(10, 20, 30))
+		s += x
+		n++
+	return "sum=[s]|n=[n]"
+
+/proc/t4()
+	var/s = 0
+	var/i = 0
+	while(i < 10)
+		i++
+		if(i % 2 == 1)
+			continue
+		if(i > 8)
+			break
+		s += i
+	return "sum=[s]"
+
+/proc/t5()
+	var/n = 2
+	var/r1 = "?"
+	switch(n)
+		if(1) r1 = "one"
+		if(2) r1 = "two"
+		else r1 = "other"
+	var/k = "b"
+	var/r2 = "?"
+	switch(k)
+		if("a") r2 = "alpha"
+		if("b") r2 = "beta"
+		else r2 = "other"
+	return "num=[r1]|str=[r2]"
+
+/proc/t6()
+	return "fact=[fact(6)]"
+
+/proc/fact(n)
+	if(n <= 1)
+		return 1
+	return n * fact(n - 1)
+
+/proc/t7()
+	var/s = 0
+	for(var/i = 1, i <= 3, i++)
+		for(var/j = 1, j <= 3, j++)
+			if(j == 2)
+				break
+			s += i * j
+	return "sum=[s]"
+
+/proc/t8()
+	var/s = 0
+	for(var/i = 3, i >= 1, i--)
+		s += i * 10
+	return "sum=[s]"
+
+/proc/t9()
+	var/s = 0
+	for(var/i = 1, i <= 9, i++)
+		if(i % 2 == 0)
+			continue
+		s += i
+	return "sum=[s]"
+
+/proc/t10()
+	var/s = 0
+	var/n = 4
+	while(n > 0)
+		s = s * 10 + n
+		n--
+	return "s=[s]"
+
+/proc/t11()
+	var/s = 0
+	var/i = 0
+	for(, i < 3, i++)
+		s += i
+	return "s=[s]"
+
+// Scheduler scenario A: calling a proc that sleeps from another proc.
+/proc/sc_a()
+	sched_order = sched_order * 10 + 1
+	sleep(0)
+	sched_order = sched_order * 10 + 2
+
+/proc/sc_b()
+	sched_order = sched_order * 10 + 3
+
+/proc/sc_go()
+	sched_order = 0
+	sc_a()
+	sc_b()
+	return sched_order
+
+/proc/sc_get()
+	return sched_order
+
+// Scheduler scenario B: spawn(0) then sleep(0).
+/proc/sp_a()
+	pause_order = pause_order * 10 + 1
+	sleep(0)
+	pause_order = pause_order * 10 + 2
+
+/proc/sp_b()
+	pause_order = pause_order * 10 + 3
+
+/proc/sp_go()
+	pause_order = 0
+	spawn(0)
+		sp_a()
+	spawn(0)
+		sp_b()
+	sleep(0)
+	return pause_order
+
+/proc/sp_get()
+	return pause_order
+
+/world/New()
+	var/f = "oracle_controlflow.txt"
+	text2file("T1=[t1()]\n", f)
+	text2file("T2=[t2()]\n", f)
+	text2file("T3=[t3()]\n", f)
+	text2file("T4=[t4()]\n", f)
+	text2file("T5=[t5()]\n", f)
+	text2file("T6=[t6()]\n", f)
+	text2file("T7=[t7()]\n", f)
+	text2file("T8=[t8()]\n", f)
+	text2file("T9=[t9()]\n", f)
+	text2file("T10=[t10()]\n", f)
+	text2file("T11=[t11()]\n", f)
+	text2file("TR1=[sc_go()]\n", f)
+	text2file("TR3=[sp_go()]\n", f)
+	sleep(1)
+	text2file("TR2=[sched_order]\n", f)
+	text2file("TR4=[pause_order]\n", f)
+	world.log << "CONTROLFLOW_DONE"

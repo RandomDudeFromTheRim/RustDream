@@ -1,0 +1,9 @@
+/var/started = 0
+/var/counter = 100
+/world/New()
+	started = 1
+	counter = counter + 5
+/proc/getstarted()
+	return started
+/proc/getcounter()
+	return counter

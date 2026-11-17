@@ -1,0 +1,22 @@
+/proc/truth(x)
+	return x ? 1 : 0
+
+/proc/notx(x)
+	return !x
+
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	L += "empty=[truth("")] not_empty=[notx("")]"
+	L += "nonempty=[truth("x")] not_nonempty=[notx("x")]"
+	L += "zero=[truth(0)] not_zero=[notx(0)]"
+	L += "zerofloat=[truth(0.0)] not_zerofloat=[notx(0.0)]"
+	L += "neg=[truth(-1)] not_neg=[notx(-1)]"
+	L += "nullv=[truth(null)] not_null=[notx(null)]"
+	L += "emptylist=[truth(list())] not_emptylist=[notx(list())]"
+	L += "onlist=[truth(list(1))] not_onelist=[notx(list(1))]"
+	L += "emptyassoc=[truth(alist())]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "TRUTH_DONE"

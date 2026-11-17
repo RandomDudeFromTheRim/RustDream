@@ -1,0 +1,28 @@
+var/global/growth_turfs = 0
+var/global/growth_areas = 0
+
+/area/source_area
+
+/area/growth_default/New()
+	growth_areas++
+
+/turf/growth_default/New()
+	growth_turfs++
+
+/world
+	turf = /turf/growth_default
+	area = /area/growth_default
+
+/world/New()
+	var/turf/original = locate(1, 1, 1)
+	var/original_count = growth_turfs
+	var/original_areas = growth_areas
+	world.maxz++
+	world.maxz++
+	var/turf/a = locate(1, 1, 2)
+	var/turf/b = locate(1, 1, 3)
+	var/result = "[world.maxz]|[locate(1,1,1) == original]|[istype(a,/turf/growth_default)]|[istype(a.loc,/area/growth_default)]|[a.loc == b.loc]|[growth_turfs - original_count]|[growth_areas - original_areas]"
+	world.maxz = 2
+	text2file("[result]|[world.maxz]|[isnull(locate(1,1,3))]|[isnull(b)]\n","growth.txt")
+
+#include "transfer.dmm"

@@ -1,0 +1,11 @@
+﻿# ours runtime run log for probe 'imageargs'
+# generated 2026-11-17 10:35:39Z
+[exec] image_positional: PASS ours=1|1|sprite|5|1|7|-2 string
+[exec] image_without_loc: PASS ours=1|1|sprite|5|1|7|-2 string
+[exec] image_named: PASS ours=1|1|sprite|-1|1|7|-2 string
+[exec] image_named_list: PASS ours=1|1|sprite|5|2|7|0 string
+[exec] image_bad_name: PASS ours=caller: string
+[exec] image_defaults: PASS ours=1|1||-1|2|0|0 string
+[exec] image_clone: PASS ours=1|1|sprite|5|1|7|-2 string
+[exec] image_atom: PASS ours=1|1|appearance|9|8|-7|2 string
+[exec] image_null_loc: PASS ours=1|1|sprite|5|1|7|-2 string

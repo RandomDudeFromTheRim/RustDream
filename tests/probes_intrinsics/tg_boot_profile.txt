@@ -1,0 +1,43 @@
+file=C:\Users\moffer\Documents\OculisStation-PC-PC\tgstation.dmb
+
+### /world/Genesis -- NOT FOUND
+
+### /world/New (proc 60) code_words=88 decoded_to=17
+  AM: set_cache=1
+  ops: 0x085 DbgLine=2, 0x030 CallGlob=2, 0x084 DbgFile=1, 0x002 Format=1, 0x051 Pop=1, 0x02A CallStatement=1
+
+### /datum/controller/master/New (proc 2883) code_words=295 decoded_to=5
+  AM: null=1
+  ops: 0x084 DbgFile=1, 0x085 DbgLine=1, 0x033 GetVar=1
+
+### /datum/controller/master/Initialize (proc 2904) code_words=1643 decoded_to=7
+  AM: arg=1
+  ops: 0x085 DbgLine=2, 0x084 DbgFile=1, 0x033 GetVar=1
+
+### /datum/controller/global_vars/New (proc 1439) code_words=143 decoded_to=5
+  AM: global=1
+  ops: 0x084 DbgFile=1, 0x085 DbgLine=1, 0x033 GetVar=1
+
+### /datum/controller/global_vars/proc/Initialize -- NOT FOUND
+
+### /world/proc/SetupLogs (proc 38) code_words=388 decoded_to=5
+  AM: set_cache=1
+  ops: 0x084 DbgFile=1, 0x085 DbgLine=1, 0x033 GetVar=1
+
+### /world/Reboot (proc 63) code_words=237 decoded_to=5
+  AM: arg=1
+  ops: 0x084 DbgFile=1, 0x085 DbgLine=1, 0x033 GetVar=1
+
+### /datum/controller/subsystem/Initialize (proc 1547) code_words=10 decoded_to=10
+  AM: 
+  ops: 0x084 DbgFile=1, 0x085 DbgLine=1, 0x060 PushVal=1, 0x012 Ret=1, 0x000 End=1
+
+### /datum/controller/subsystem/New -- NOT FOUND
+
+### /world/proc/ConfigLoaded (proc 32) code_words=75 decoded_to=5
+  AM: set_cache=1
+  ops: 0x084 DbgFile=1, 0x085 DbgLine=1, 0x02A CallStatement=1
+
+### /world/proc/InitTgs (proc 31) code_words=32 decoded_to=12
+  AM: set_cache=1
+  ops: 0x084 DbgFile=1, 0x085 DbgLine=1, 0x060 PushVal=1, 0x001 New=1, 0x050 PushInt=1, 0x02A CallStatement=1

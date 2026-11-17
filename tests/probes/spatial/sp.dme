@@ -1,0 +1,11 @@
+world
+	maxx = 3
+	maxy = 3
+	maxz = 1
+/turf
+/area
+/turf/proc/summary()
+	return 7
+/proc/test()
+	var/turf/T = locate(/turf)
+	return T.summary()

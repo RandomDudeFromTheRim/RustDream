@@ -1,0 +1,30 @@
+/datum/log_category
+	var/category
+	var/master_category
+
+/datum/log_category/internal
+	category = "internal-error"
+
+/datum/log_category/internal_unknown_category
+	category = "internal-category-not-found"
+	master_category = /datum/log_category/internal
+
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	var/datum/log_category/master = /datum/log_category/internal
+	var/T = /datum/log_category/internal_unknown_category
+	var/m2 = initial(T.master_category)
+	var/list/tree = list()
+	tree[master] = list("x")
+	L += "m2=[m2] isnull=[isnull(m2)] eq=[m2 == master]"
+	L += "tree_master=[tree[master]] tree_m2=[tree[m2]] key_works=[!isnull(tree[m2])]"
+	var/list/all = typesof(/datum/log_category) - /datum/log_category
+	var/s = ""
+	for(var/datum/log_category/t as anything in all)
+		s += "[t],"
+	L += "typed_loop=[s]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "INITIALPATH_DONE"

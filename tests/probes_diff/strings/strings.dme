@@ -1,0 +1,99 @@
+// Text/string semantics differential probe.
+// Each t<n> runs standalone under --exec; /world/New writes oracle_strings.txt.
+
+/datum/foo
+/datum/foo/bar
+
+/proc/t1()
+	return "find=[findtext("hello world", "o")]"
+
+/proc/t2()
+	return "findlast=[findlasttext("abcabcabc", "abc")]"
+
+/proc/t3()
+	return "from2=[findtext("abcabc", "abc", 2)]"
+
+/proc/t4()
+	return "copy=[copytext("abcdef", 2, 4)]"
+
+/proc/t5()
+	return "len3=[length("abc")]|len0=[length("")]"
+
+/proc/t6()
+	return "upper=[uppertext("Abc-1")]|lower=[lowertext("AbC-1")]"
+
+/proc/t7()
+	return "repl=[replacetext("a-b-c", "-", "+")]"
+
+/proc/t8()
+	return "replstart=[replacetext("abcabc", "abc", "X", 2)]"
+
+/proc/t9()
+	var/list/L = splittext("a,b,c", ",")
+	return "n=[length(L)]|join=[jointext(L, "-")]"
+
+/proc/t11()
+	var/p = text2path("/datum/foo")
+	return "ispath=[ispath(p)]|path=[p]|missing=[isnull(text2path("/datum/nope"))]"
+
+// DM 516 does not provide type2top/type2parent (compile-checked), so probe the
+// type/parent_type object vars instead.
+/proc/t12()
+	var/datum/foo/bar/d = new
+	return "type=[d.type]|parent=[d.parent_type]"
+
+/proc/t13()
+	return "enc=[html_encode("<b>&")]|dec=[html_decode("&lt;b&gt;&amp;")]"
+
+/proc/t14()
+	return "num2text=[num2text(3.5)]|t2n42=[text2num("42")]|t2n35=[text2num("3.5")]"
+
+/proc/t15()
+	return "findcase=[findtext("AbC", "abc")]|findex=[findtextEx("AbC", "abc")]"
+
+/proc/t16()
+	return "nl=[length("a\nb")]|tab=[length("a\tb")]"
+
+/proc/t17()
+	return "cat=[("ab" + "cd")]|mix=[("n=" + 5)]"
+
+/proc/t18()
+	return "tail=[copytext("abc", 2)]|bounds=[copytext("abc", 2, 99)]"
+
+/proc/t20()
+	return "nonnum=[isnull(text2num("abc"))]"
+
+/proc/t22()
+	return "half=[5/2]|third=[1/3]"
+
+/proc/t23()
+	return "missing=[findtext("abc", "z")]"
+
+/proc/t24()
+	var/x = null
+	return "null=[x]|isnull=[isnull(x)]|empty=[length("")]"
+
+/world/New()
+	var/f = "oracle_strings.txt"
+	text2file("T1=[t1()]\n", f)
+	text2file("T2=[t2()]\n", f)
+	text2file("T3=[t3()]\n", f)
+	text2file("T4=[t4()]\n", f)
+	text2file("T5=[t5()]\n", f)
+	text2file("T6=[t6()]\n", f)
+	text2file("T7=[t7()]\n", f)
+	text2file("T8=[t8()]\n", f)
+	text2file("T9=[t9()]\n", f)
+	text2file("T11=[t11()]\n", f)
+	text2file("T12=[t12()]\n", f)
+	text2file("T13=[t13()]\n", f)
+	text2file("T14=[t14()]\n", f)
+	text2file("T15=[t15()]\n", f)
+	text2file("T16=[t16()]\n", f)
+	text2file("T17=[t17()]\n", f)
+	text2file("T18=[t18()]\n", f)
+	text2file("T20=[t20()]\n", f)
+	text2file("T22=[t22()]\n", f)
+	text2file("T23=[t23()]\n", f)
+	text2file("T24=[t24()]\n", f)
+	world.log << "STRINGS_DONE"

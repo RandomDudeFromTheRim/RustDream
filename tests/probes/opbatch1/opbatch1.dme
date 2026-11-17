@@ -1,0 +1,70 @@
+#include "map.dmm"
+
+/turf/open/floor/iron
+/turf/open/floor/plating
+/turf/closed/wall/mineral/titanium
+/area/shuttle/voidcrew/test_modular
+/obj/structure/chair
+/obj/machinery/computer/helm
+/obj/machinery/door/airlock/shuttle
+/obj/docking_port/mobile/voidcrew/test_modular
+/obj/effect/spawner/structure/window/reinforced/shuttle
+/obj/modular_map_root/ship_upgrade
+	var/key
+
+/proc/try_roll(s)
+	return roll(s)
+
+/proc/try_roll2(a, b)
+	return roll(a, b)
+
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/L = list()
+	L += "isnan_1=[isnan(1)] isnan_str=[isnan("x")] isnan_null=[isnan(null)] isnan_num=[isnan(2.5)] isnan_inf=[isnan(1e30 * 1e30)]"
+	L += "rgb_123=[rgb(1,2,3)] rgb_000=[rgb(0,0,0)] rgb_255=[rgb(255,255,255)]"
+	L += "rgb_256=[rgb(256,0,0)] rgb_neg=[rgb(-1,0,0)] rgb_frac=[rgb(1.9,2.9,3.9)] rgb_half=[rgb(0.5,0.5,0.5)] rgb_255dot9=[rgb(255.9,256.9,-0.9)]"
+	L += "rgb_isnum=[isnum(rgb(1,2,3))] rgb_num2text=[num2text(rgb(1,2,3))] rgb2num=[rgb2num(rgb(1,2,3))] plain_num=[65793] plain_n2t=[num2text(65793)]"
+	var/obj/O = new()
+	var/a = animate(O)
+	L += "animate_null=[isnull(a)] animate_eq=[a == O]"
+	var/list/vals = list(123.456, 0.000123, 123456789, -1.5, 0)
+	var/list/digs = list(0,1,2,3,4,6,10,100,101,-1)
+	for(var/v in vals)
+		for(var/d in digs)
+			L += "n2t([v],[d])=[num2text(v,d)]"
+	L += "n2t_str=[num2text("abc",3)] n2t_null=[num2text(null,3)]"
+	L += "n2t_fracdigits=[num2text(123.456,3.9)]|[num2text(123.456,"3")]|[num2text(123.456,null)]"
+	var/list/rolls = list("d6","2d6","2d6+3","2d6-1","1d1","1d2","10d1","2D6"," 2d6 ","2d","x","","2d6+","-2d6","2d0","0d6","2d6*2","1d6+1d4","6","2d6 + 3","1d6+2d4","2d6-0")
+	for(var/rs in rolls)
+		var/first = try_roll(rs)
+		if(isnull(first))
+			L += "rollstr([rs]) invalid"
+		else
+			var/rlo = 999
+			var/rhi = -999
+			var/ri = 0
+			while(ri < 300)
+				ri++
+				var/rv = try_roll(rs)
+				if(rv < rlo) rlo = rv
+				if(rv > rhi) rhi = rv
+			L += "rollstr([rs]) first=[first] min=[rlo] max=[rhi]"
+	var/r2first = try_roll2(2,6)
+	if(isnull(r2first))
+		L += "roll_2_6 invalid"
+	else
+		var/lo2 = 999
+		var/hi2 = -999
+		var/i2 = 0
+		while(i2 < 300)
+			i2++
+			var/r2 = try_roll2(2,6)
+			if(r2 < lo2) lo2 = r2
+			if(r2 > hi2) hi2 = r2
+		L += "roll_2_6 first=[r2first] range=[lo2]-[hi2]"
+	L += "roll_0_6=[try_roll2(0,6)] roll_2_0=[try_roll2(2,0)] roll_neg=[try_roll2(-1,6)]"
+	text2file(jointext(L, "\n") + "\n", "oracle.txt")
+	world.log << "OPBATCH1_DONE"

@@ -1,0 +1,18 @@
+"a" = (/turf/floor,/area/test)
+"b" = (/turf/wall,/area/test)
+"c" = (/obj/marker/d,/turf/floor,/area/test/other)
+
+(1,1,1) = {"
+aaaaa
+aaaaa
+caaaa
+aabaa
+aaaaa
+"}
+(1,1,2) = {"
+aaaaa
+aaaaa
+aaaaa
+aaaaa
+aaaaa
+"}

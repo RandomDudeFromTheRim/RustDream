@@ -1,0 +1,6 @@
+DM compiler version 516.1667
+loading spawnmarker.dme
+loading tiny.dmm
+saving spawnmarker.dmb
+spawnmarker.dmb - 0 errors, 0 warnings (11/17/26 10:35 am)
+Total time: 0:00

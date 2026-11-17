@@ -1,0 +1,24 @@
+/world/New()
+	run_all()
+
+/proc/fmt(t, f)
+	return time2text(t, f)
+
+/proc/fmt_tz(t, f, z)
+	return time2text(t, f, z)
+
+/proc/run_all()
+	var/list/L = list()
+	var/list/stamps = list(0, 1000000000, 1700000000, 1730000000)
+	var/list/formats = list("YYYY/MM/DD", "YYYY-MM-DD hh:mm:ss", "YYYYMMDD", "YYYY-MM", "YY/MM/DD", "hh:mm:ss", "MM/DD/YYYY", "DD.MM.YYYY", "YYYY/MM/DD hh:mm:ss", "Month DD, YYYY", "hh:mm", "ss", "YYYY")
+	for(var/t in stamps)
+		for(var/f in formats)
+			L += "t2t([t],[f])=[fmt(t, f)]"
+	L += "tz0=[fmt_tz(1700000000, "YYYY/MM/DD hh:mm:ss", 0)]"
+	L += "tz1=[fmt_tz(1700000000, "YYYY/MM/DD hh:mm:ss", 1)]"
+	L += "tz2=[fmt_tz(1700000000, "YYYY/MM/DD hh:mm:ss", 2)]"
+	L += "default=[time2text(1700000000)]"
+	L += "nullfmt=[time2text(1700000000, null)]"
+	L += "noargs=[time2text()]"
+	text2file(jointext(L, "\n") + "\n", "result.txt")
+	world.log << "TIMEFMT_DONE"

@@ -1,0 +1,10 @@
+null_list islist=1 istext=0 isnum=0 isnull=0 length=1 first=1
+null_text islist=0 istext=1 isnum=0 isnull=0 length=3 val=abc
+null_num islist=0 istext=0 isnum=1 isnull=0 length=0 val=5
+num_list islist=0 istext=0 isnum=0 isnull=1 length=0 val=
+text_list islist=0 istext=0 isnum=0 isnull=1 length=0 val=
+list_null islist=1 istext=0 isnum=0 isnull=0 length=2 first=1
+null_null islist=0 istext=0 isnum=0 isnull=1 length=0 val=
+list_list islist=1 istext=0 isnum=0 isnull=0 length=2 first=1
+aug_missing islist=1 istext=0 isnum=0 isnull=0 length=1 first=v
+aug_existing islist=1 istext=0 isnum=0 isnull=0 length=2 first=a

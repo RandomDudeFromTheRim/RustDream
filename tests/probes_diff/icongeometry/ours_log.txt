@@ -1,0 +1,8 @@
+﻿# ours runtime run log for probe 'icongeometry'
+# generated 2026-11-17 10:35:38Z
+[exec] shift_pixels: PASS ours=3x2:,#ffff00,#00ffff,,#ff0000,#00ff00|3x2:#00ff00,#0000ff,#ff0000,#00ffff,#ff00ff,#ffff00|3x2:,,,#ffff00,#00ffff,#ff00ff string
+[exec] scale_pixels: PASS ours=2x1:#aaaa2a,#5555d4|4x3:#ffff00,#ffff00,#00ffff,#ff00ff,#ff0000,#ff0000,#00ff00,#0000ff,#ff0000,#ff0000,#00ff00,#0000ff string
+[exec] crop_pixels: PASS ours=2x2:#00ffff,#ff00ff,#00ff00,#0000ff|3x3:,,,,#ffff00,#00ffff,,#ff0000,#00ff00 string
+[exec] alpha_scale: PASS ours=1x1:#7f7f007f string
+[exec] size_edges: PASS ours=3x2:#ffff00,#00ffff,#ff00ff,#ff0000,#00ff00,#0000ff|2x2:#00ffff,#ff00ff,#00ff00,#0000ff string
+[exec] geometry_states: PASS ours=1x3|,walk|1|1 string

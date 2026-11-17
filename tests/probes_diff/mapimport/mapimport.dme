@@ -1,0 +1,157 @@
+var/global/list/pending
+var/global/target_path
+/area/imported
+/turf/imported
+	var/baseturf_marker = 0
+/turf/imported/New()
+	..()
+	world.preloader_load(src)
+/obj/imported
+	var/setting = 0
+	var/seen_in_new
+/obj/imported/New()
+	..()
+	world.preloader_load(src)
+	seen_in_new = setting
+/obj/docking_port/mobile/imported
+	var/width = 0
+	var/height = 0
+/obj/docking_port/mobile/imported/New()
+	..()
+	world.preloader_load(src)
+
+/world/proc/preloader_setup(list/attributes, path)
+	if(attributes.len)
+		pending = attributes
+		target_path = path
+/world/proc/preloader_load(atom/target)
+	if(target.type != target_path || !pending)
+		return
+	for(var/key in pending)
+		target.vars[key] = pending[key]
+	pending = null
+
+/proc/one_index(text, index)
+	var/value = text[index]
+	return "[isnull(value)]:[length(value)]:[text2ascii(value)]"
+
+/proc/string_indices()
+	var/text = "Aé"
+	return "[one_index(text,1)]|[one_index(text,2)]|[one_index(text,3)]|[one_index(text,-1)]|[one_index(text,0)]|[one_index(text,4)]|[one_index(text,1.9)]|[one_index(text,"1")]"
+
+/proc/path_slices()
+	return "[copytext("abc",1,-1)]|[copytext("abc",-2)]|[copytext("abc",1,-10)]|[copytext("abc",-10,0)]|[text2path("/obj/imported") == /obj/imported]|[text2path("/turf/imported") == /turf/imported]|[text2path("/area/imported") == /area/imported]"
+
+/proc/atom_iteration()
+	var/turf/site = locate(1,1,1)
+	var/obj/imported/item = new(site)
+	var/obj/docking_port/mobile/imported/port = new(site)
+	var/obj/imported/nested = new(item)
+	var/all = 0
+	var/typed = 0
+	var/other = 0
+	for(var/atom/a in site)
+		all++
+	for(var/obj/docking_port/mobile/p in site)
+		typed++
+	for(var/obj/imported/o in site)
+		other++
+	var/area/a = site.loc
+	var/in_area = 0
+	var/turfs = 0
+	for(var/obj/docking_port/mobile/p in a)
+		in_area++
+	for(var/turf/t in a)
+		turfs++
+	var/result = "[all]|[typed]|[other]|[in_area]|[turfs]|[nested.loc == item]"
+	del(nested)
+	del(item)
+	del(port)
+	return result
+
+/proc/area_contents_add()
+	var/turf/site = locate(1,1,1)
+	var/area/original = site.loc
+	var/area/imported/dest = new
+	var/obj/imported/item = new(site)
+	var/list/view = dest.contents
+	view.Add(site)
+	view.Add(site)
+	var/result = "[site.loc == dest]|[site in dest.contents]|[site in original.contents]|[view.len]|[dest.contents.len]|[item in view]"
+	original.contents.Add(site)
+	del(item)
+	return result
+
+/proc/import_cell()
+	var/regex/token = regex(@'"([a-z]+)" = \(\n((?:.|\n)*?)\)\n(?!\t)|\((\d+),(\d+),(\d+)\) = \{"([a-z\n]*)"\}',"g")
+	var/text = file2text("template.dmm")
+	var/list/grid_models = list()
+	var/list/grid_sets = list()
+	while(token.Find(text))
+		var/list/groups = token.group
+		if(groups[1])
+			grid_models[groups[1]] = groups[2]
+		else
+			grid_sets += groups[6]
+	var/list/model_cache = list()
+	var/list/empty_attributes = list()
+	var/list/wrapped_default = list(empty_attributes)
+	var/regex/edit = regex(@"^\t([A-z]*) = (.*?);?$")
+	for(var/key in grid_models)
+		var/list/members = list()
+		var/list/attributes = list()
+		var/list/current
+		for(var/line in splittext(grid_models[key],"\n"))
+			var/path_text = line
+			switch(line[length(line)])
+				if("{")
+					current = list()
+					attributes += list(current)
+					path_text = copytext(line,1,-1)
+				if(",")
+					if(current)
+						current = null
+						continue
+					attributes += wrapped_default
+					path_text = copytext(line,1,-1)
+				else
+					if(current)
+						edit.Find(line)
+						current[edit.group[1]] = text2num(edit.group[2])
+						continue
+					attributes += wrapped_default
+			members += text2path(path_text)
+		model_cache[key] = list(members,attributes)
+	var/list/model = model_cache["aa"]
+	var/list/members = model[1]
+	var/list/attributes = model[2]
+	var/list/obj_map = attributes[1]
+	var/list/port_map = attributes[2]
+	var/list/turf_map = attributes[3]
+	var/list/keys = list()
+	for(var/cached_key in grid_models)
+		keys += cached_key
+	var/counts = "[grid_models.len]|[grid_sets.len]|[model_cache.len]|[jointext(keys,",")]|[jointext(members,",")]|[attributes.len]|[obj_map?["setting"]]|[port_map?["width"]]|[turf_map?["baseturf_marker"]]"
+	world.log << "MAP-CACHE [counts]"
+	var/turf/site = locate(1,1,1)
+	var/area/imported/area = new
+	area.contents.Add(site)
+	world.preloader_setup(turf_map, members[3])
+	var/turf_path = members[3]
+	var/turf/imported/placed = new turf_path(site)
+	world.preloader_setup(obj_map, members[1])
+	var/obj_path = members[1]
+	var/obj/imported/created = new obj_path(placed)
+	world.preloader_setup(port_map, members[2])
+	var/port_path = members[2]
+	var/obj/docking_port/mobile/imported/port = new port_path(placed)
+	world.log << "MAP-CREATED turf=[placed?.type] object=[created?.type] docking_port=[port?.type]"
+	var/found = 0
+	for(var/obj/docking_port/mobile/p in placed)
+		found++
+	return "[counts]|[placed.type]|[placed.loc.type]|[placed.baseturf_marker]|[created.seen_in_new]|[created.loc == placed]|[port.dir]|[port.width]|[port.height]|[found]"
+
+/world/New()
+	text2file("string_indices=[string_indices()]\npath_slices=[path_slices()]\natom_iteration=[atom_iteration()]\narea_contents_add=[area_contents_add()]\nimport_cell=[import_cell()]\n","oracle_mapimport.txt")
+
+#include "mapimport.dmm"

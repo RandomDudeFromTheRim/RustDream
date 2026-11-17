@@ -1,0 +1,6 @@
+/proc/test()
+	var/list/L = list()
+	L[/datum] = 5
+	var/a = L[/datum]
+	var/b = L[/obj]
+	return a*10 + isnull(b)

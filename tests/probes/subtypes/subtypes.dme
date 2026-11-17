@@ -1,0 +1,17 @@
+/datum/foo
+/datum/foo/bar
+/datum/foo/bar/baz
+/datum/other
+
+/world/New()
+	run_all()
+
+/proc/run_all()
+	var/list/T = typesof(/datum/foo)
+	var/list/S = subtypesof(/datum/foo)
+	var/t = ""
+	for(var/x in T) t += "[x],"
+	var/s = ""
+	for(var/x in S) s += "[x],"
+	text2file("typesof=[t]\nsubtypesof=[s]\n", "result.txt")
+	world.log << "SUBTYPES_DONE"
