@@ -363,7 +363,11 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         let mut var_list = 0xFFFFu32;
         let mut overrides = 0xFFFFu32;
         let mut layer = 0.0f32;
-        if profile516 {
+        // Every GEN 516 class entry that reaches this generic path (small-ID builds
+        // outside small_516_profile, e.g. rhs=468 probe worlds) carries the 516 tail.
+        // The large-ID 516 profile has already been handled above and `continue`d, so
+        // testing `profile516` here would always be false and desync every class.
+        if h.vgen >= 516 {
             atom_flags = data.get(r.p - 4).copied().unwrap_or(0);
             r.u32(); // +0x20 unknown
             let mut tail_ids = [0u32; 6];

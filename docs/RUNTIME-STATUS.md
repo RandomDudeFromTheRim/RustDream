@@ -11,11 +11,13 @@ the handoff's `src/net/` layer. Sections below this one describe the byond500 st
 | `cargo build --release` | ok, 71 warnings |
 | `cargo test --release` | 27 passed (all in `net/`) |
 | Differential suite, handoff build (`3b722fe`) | **5 PASS / 232.** Regression: the handoff's `src/format/layout.rs` primary parser fails on small map-less worlds ("LAYOUT failed"). The fallback layout finds a truncated string table (438 vs 671 strings on `math`), so procs print as `#439` instead of `/proc/t1`, and the harness reports `OURS_NOPROC`. |
+| Differential suite after the layout fix | **227 PASS**, 2 FAIL (`textmath html_cases`, `html_entity_limits`: numeric HTML entities decode to a different encoding than DD), 2 DRIVER, 1 ORACLE_ERR. This is identical to the pre-handoff archive binary. |
+| /tg/station headless boot (`-DCBT` build of 516.1667, `--until-mc 3000`, 300 s wall limit) | MC not reached within 300 s; 1,025 runtime errors. Top: `null.appearance` 338, DMI metadata 223 (rust_g not loaded), `null.icon` 133, call depth exceeded 72 (`grant_language`), blank 72 (greyscale), instruction budget 46 (`_GetInverseTypeList`), `null.layer` 40. Unchanged by the layout fix. |
 | Same suite, archive binary (`byond500/runtime-modular/target/release`, built before the handoff) | 227 PASS, 2 FAIL (`textmath html_cases`, `html_entity_limits`), 2 DRIVER (`controlflow TR1`, `TR3`), 1 ORACLE_ERR (`strings T17`). This shows the harness and oracle data moved intact. |
 | Fixed during the split | `3b722fe`: panic at `main.rs:1167` when only the fallback layout parses (it crashed every probe with exit code 101). |
 
-**Next:** restore small-world layout parsing in `src/format/layout.rs` without losing the
-handoff's tgstation 516 support, and get the suite back to at least 227.
+**Next:** load the real rust_g instead of the five hand-written `call_ext` functions, then
+the /tg/station boot errors above (see the roadmap in the project notes).
 
 ---
 
