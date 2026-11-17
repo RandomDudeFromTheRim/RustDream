@@ -1,5 +1,60 @@
 # RUNTIME STATUS — 2026-11-17
 
+## START HERE (latest, 2026-11-17 evening)
+
+**Goal:** /tg/station running on this runtime, with stock DreamSeeker connecting. The
+runtime must be **64-bit**; 32-bit builds are ruled out.
+
+**Environment:**
+- /tg/station checkout: `C:\Users\viher\Documents\GitHub\SS13\tgstation`, compiled with
+  BYOND 516.1667 through `BUILD.cmd`, which defines `CBT` (or `dm.exe -DCBT tgstation.dme`).
+  Always build with `CBT`: without it, 144 `MAP_SWITCH` uses compile to map-editor values.
+- 64-bit rust_g is in place: `rust_g64.dll` plus `rust_g64.pdb` (rust_g 7.0.0, checksums
+  verified) next to tgstation's `rust_g.dll`.
+- Reverse-engineering workspace: `C:\Users\viher\Documents\GitHub\SS13\byond-re`. It is
+  local-only, never pushed, and its README has the clean-room rules. Decompilation is
+  paused; resume from `ghidra/annotated/PROGRESS.md`, "Resume here".
+
+**Boot test** (5 minutes, 300 s wall limit), run from the tgstation folder:
+`target\release\byond-dmb.exe tgstation.dmb --auto --boot --until-mc 3000 --quiet`.
+Add `DM_DEBUG_CALLEXT=1` to log every `call_ext` argument and result, and
+`RUST_BACKTRACE=1` for symbolized rust_g panics.
+
+| Commit | Change | /tg/station runtime errors in 300 s |
+|---|---|---|
+| `ead96e3` | baseline after the split | 1,025 |
+| `4651ba7` | real native libraries for `call_ext` (`src/runtime/native.rs`; `rust_g` resolves to `rust_g64.dll` first) | 785 (all 223 DMI-metadata errors gone) |
+| `10b63f3` | `world.system_type` = "MS Windows" / "UNIX" (checked against DD) | ~800 (window noise; tgstation now picks the right library names) |
+| `4afd7c1` | `istype(x, /list)` and implicit `istype(L)` matched any non-null value; fixed. This caused the rust_g GAGS panics. | **751** |
+
+MC is still not reached within 300 s. The differential suite stays at 227 PASS throughout.
+
+**Remaining top errors** (at `4afd7c1`), roughly in order of payoff:
+1. `Cannot read null.appearance` ×347 (`/atom/movable/Initialize`), `null.icon` ×134
+   (`/obj/item/proc/worn_overlays`), `null.layer` ×40: appearance and icon values missing
+   during atom init. Find what is null and why; probe against DD first.
+2. `call depth exceeded` ×74 (`/atom/movable/proc/grant_language`): infinite recursion, so a
+   VM semantics bug.
+3. `instruction budget exceeded` ×48 (`/datum/component/proc/_GetInverseTypeList`): a loop
+   that never ends, also a VM bug.
+4. `unimplemented opcode 0x178` (RefCount) ×13.
+5. Wrong-type errors (`point_of_interest/New`, armor types, `display_order`, `is_dimorphic`):
+   probably type-path or istype edge cases, like the one just fixed.
+
+**Known VM divergences not yet fixed:**
+- Calling a method on null or a non-list (e.g. `null.Join()`) returns null silently; DD
+  raises "Cannot execute null.Join().". Probe: `byond-re/tests/istype-implicit-null`.
+- `textmath html_cases` / `html_entity_limits`: numeric HTML entities decode to a
+  different encoding than DD.
+- byondapi (`byond:` functions) is not implemented, so dreamluau calls warn and return null.
+  dreamluau has no 64-bit release; until byondapi exists, consider building tgstation
+  with `DISABLE_DREAMLUAU`.
+
+**Workflow:** probe a behaviour against `dd.exe` first (`byond-re/tests/run-dd.sh` or the
+differential suite), fix it, keep `tests/probes_diff` at 227 or better, then rerun the boot.
+
+---
+
 ## Post-split baseline (rustyond, 2026-11-17)
 
 The runtime now lives in the `rustyond` repository with the crate at the root, and includes
