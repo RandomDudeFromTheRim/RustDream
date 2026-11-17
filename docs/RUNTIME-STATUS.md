@@ -1,129 +1,154 @@
-# RUNTIME STATUS — 2026-11-17
+# RUNTIME STATUS — 2026-11-18
 
-## START HERE (latest, 2026-11-17 evening)
+## START HERE (current state, 2026-11-18)
 
 **Goal:** /tg/station running on this runtime, with stock DreamSeeker connecting. The
 runtime must be **64-bit**; 32-bit builds are ruled out.
 
-**Environment:**
-- /tg/station checkout: `C:\Users\viher\Documents\GitHub\SS13\tgstation`, compiled with
-  BYOND 516.1667 through `BUILD.cmd`, which defines `CBT` (or `dm.exe -DCBT tgstation.dme`).
-  Always build with `CBT`: without it, 144 `MAP_SWITCH` uses compile to map-editor values.
-- 64-bit rust_g is in place: `rust_g64.dll` plus `rust_g64.pdb` (rust_g 7.0.0, checksums
-  verified) next to tgstation's `rust_g.dll`.
-- Reverse-engineering workspace: `C:\Users\viher\Documents\GitHub\SS13\byond-re`. It is
-  local-only, never pushed, and its README has the clean-room rules. Decompilation is
-  paused; resume from `ghidra/annotated/PROGRESS.md`, "Resume here".
+### Where it stands
 
-**Boot test** (5 minutes, 300 s wall limit), run from the tgstation folder:
-`target\release\byond-dmb.exe tgstation.dmb --auto --boot --until-mc 3000 --quiet`.
-Add `DM_DEBUG_CALLEXT=1` to log every `call_ext` argument and result, and
-`RUST_BACKTRACE=1` for symbolized rust_g panics.
+A clean 300 s /tg/station boot initializes the whole map and logs **`MC initialized at tick
+112` (197 s)**, with **18,646 runtime errors at 878 distinct sites** (commit `a6eaed5`).
+The differential suite is at 227/229, with the two known `textmath` HTML-entity failures.
+The OpenDream corpus is at 297/467.
 
-| Commit | Change | /tg/station runtime errors in 300 s |
-|---|---|---|
-| `ead96e3` | baseline after the split | 1,025 |
-| `4651ba7` | real native libraries for `call_ext` (`src/runtime/native.rs`; `rust_g` resolves to `rust_g64.dll` first) | 785 (all 223 DMI-metadata errors gone) |
-| `10b63f3` | `world.system_type` = "MS Windows" / "UNIX" (checked against DD) | ~800 (window noise; tgstation now picks the right library names) |
-| `4afd7c1` | `istype(x, /list)` and implicit `istype(L)` matched any non-null value; fixed. This caused the rust_g GAGS panics. | **751** |
-| `b4e861e` | real `try`/`catch`/`throw` (they were no-ops) and list index bounds checks; OpenDream corpus harness at 294/467 (`docs/audit/OPENDREAM-CORPUS-2026-11-17.md`); audit refresh in `docs/audit/REFRESH-2026-11-17.md` | 742 |
+Top error sites at `a6eaed5` (from `--error-sites`):
 
-At `b4e861e` the 300 s wall limit expires inside `/datum/component/proc/_GetInverseTypeList`
-(tick 145, reached from `paradox_clone/get_preview_icon` → `_AddComponent`), so that loop is
-now the boot blocker. The error mix is otherwise unchanged.
+| Count | Site | Notes |
+|---:|---|---|
+| 3,415 | `Cannot read null.name`, `cmp.dm:34` `cmp_name_asc` | sort comparator gets a null; find who builds the list |
+| 2,810 | `unimplemented opcode 0x15F` SpliceText | `_design.dm:93`, `research_designs.dm:67`, `paintable_decals.dm:150`; the 1,251 `Invalid sprite_name ""` errors are downstream |
+| 1,626 | `unimplemented opcode 0x5C` Flick | `vent_pump.dm:213/222` |
+| 1,416 | `Cannot read null.display_order`, `cmp.dm:148` | |
+| 857 | `unimplemented opcode 0x186` Sign | `maths.dm:59` `get_line` |
+| 473 | `Incorrect target type provided to /datum/point_of_interest/New` | |
+| 458 | `list index out of bounds`, `_movespeed_modifier.dm:89` | possibly fallout from the new bounds check; compare with dd.exe |
+| ~1,500 | `turf_change` / `turf_reset_elevation overridden` stack traces | |
 
-**Next commit: `T::parent_type` / `T::type` fixed, and the MC initializes for the first
-time.** `T::var` compiles to `initial(var)` on the type in the cache. rustyond looked for
-`type`/`parent_type` in the class's default-var table, didn't find them there, and returned
-null, so `_GetInverseTypeList`'s `while (current_type != /datum/component)` never ended.
-Checked against dd.exe on root, bare, overridden-`parent_type` and instance cases. The boot
-now logs `MC initialized at tick 151, wall_seconds=92.806`: 75 subsystems initialize and 22
-subsystem fires run within 300 s. The error count is not comparable with the rows above,
-because the boot now runs far more code: 179,475 errors in 300 s.
+### Plan for the next session, in order of leverage
 
-**Then: built-in movement procs behind `..()`.** A `..()` with no DM parent now runs BYOND's
-built-in proc for `Move`, `Enter`, `Exit`, `Cross`, `Uncross`, `Entered`, `Exited`, `Crossed`,
-`Uncrossed` and `Bump` (`src/runtime/movement.rs`), and so does a call to one of those procs on
-an atom with no DM override. `step()` now goes through the `Move` proc instead of setting `loc`.
-Hook order, arguments and return values match dd.exe in a probe that traces every hook.
-During a boot, the `..()` calls with no DM parent are almost all `/datum/X/New`, whose built-in
-does nothing and returns null, so boot behaviour barely moves: MC initialized at tick 135
-(81.9 s), with 178,082 errors in 300 s. Client and world built-ins (`/client/New` → `mob.Login`,
-`/client/Topic`, `/client/Move`, `/world/Reboot`, ...) are still null. They belong with real
-connection handling: `src/main.rs` currently fakes `/client/New` for tg.
-`world.movement_mode` reads null instead of 0.
+1. **Make silent fallbacks loud.** Every big bug so far behaved this way: no error, just a
+   wrong value, and thousands of downstream symptoms. Examples: `try` was a no-op,
+   `for(x in world)` was empty, `new` on an unknown type tag pushed null, a class-entry byte
+   was read and discarded, and kinds were decided by path prefix. Sweep for the rest.
+   - grep for `Val::null()` fallbacks and `_ =>` catch-alls;
+   - check comments like "keep booting with null" in `dispatch.rs`;
+   - in particular, a method call on null currently *runs the proc with src = null*;
+     dd.exe raises "Cannot execute null.X()".
 
-Top errors now:
-1. `Lighting object created in nullspace` ×85,583 (`_stack_trace`) and `null.moles` ×85,566
-   (`/datum/gas_mixture/proc/compare`). Both are per-turf. The likely suspect is `..()`
-   with no DM parent (from `docs/audit/REFRESH-2026-11-17.md`, unverified): built-in
-   `/atom/movable/New(loc)` and `Move` never run, so `loc` is never set.
-2. `unimplemented opcode 0x15F` SpliceText ×2,813 (`get_decal_info`, `get_design_id`), then
-   0xB0 Index ×140 (`icon2base64`), 0x158 Text2NumRadix ×111, 0x186 Sign ×101
-   (`cmp_quirk_asc`), 0x178 RefCount ×5 (`garbage/HandleQueue`), 0x164 Gradient ×5 and
-   0x98 Shell ×1.
-3. `null.appearance` ×2,316, `Invalid sprite_name ""` ×1,251 (`/datum/design/New`, probably
-   downstream of SpliceText), `null.display_order` ×870, `call depth exceeded` ×177
-   (`grant_language`).
+   Raise the runtime error where dd.exe does, and a diagnostic otherwise, so
+   `--error-sites` finds them directly.
+2. **Diff error sites against dd.exe on the same dmb.** dd.exe can boot tg. Capture its
+   boot-time runtime errors (the runtime log, or `world.log`) and compare sites. A site that
+   only rustyond hits is a rustyond bug by definition. Measure progress with MC init tick,
+   subsystems initialized and fired, and distinct sites, not the raw error count, which
+   rises whenever more code runs.
+3. **Batch the missing opcodes** that the boot hits: SpliceText 0x15F, Flick 0x5C, Sign
+   0x186, Text2NumRadix 0x158, Index 0xB0, Gradient 0x164, RefCount 0x178, Shell 0x98.
+   `docs/audit/REFRESH-2026-11-17.md` lists every unimplemented opcode with tg usage counts.
+4. **Use tg's own unit tests** (`UNIT_TESTS` build) as a second oracle once the boot is
+   quieter.
+5. **The OpenDream corpus backlog.** 170 verified failures, grouped by payoff in
+   `docs/audit/OPENDREAM-CORPUS-2026-11-17.md`: matrix procs, alist and list proc edges,
+   `initial()`, text procs with negative indexes, vectors.
 
-MC is still not reached within 300 s. The differential suite stays at 227 PASS throughout.
+### Known open items
 
-**Remaining top errors** (at `4afd7c1`), roughly in order of payoff:
-1. `Cannot read null.appearance` ×347 (`/atom/movable/Initialize`), `null.icon` ×134
-   (`/obj/item/proc/worn_overlays`), `null.layer` ×40: appearance and icon values missing
-   during atom init. Find what is null and why; probe against DD first.
-2. `call depth exceeded` ×74 (`/atom/movable/proc/grant_language`): infinite recursion, so a
-   VM semantics bug.
-3. `instruction budget exceeded` ×48 (`/datum/component/proc/_GetInverseTypeList`): a loop
-   that never ends, also a VM bug.
-4. `unimplemented opcode 0x178` (RefCount) ×13.
-5. Wrong-type errors (`point_of_interest/New`, armor types, `display_order`, `is_dimorphic`):
-   probably type-path or istype edge cases, like the one just fixed.
+- **`plane`/`alpha` class overrides in large-ID dmbs are not located.** In tg's dmb they
+  are in neither the override lists nor `var_list`. In a small world with a 178-entry var
+  table, they sit in the override list under ids past the table: alpha 241, color 242,
+  blend_mode 254, plane 269, pixel_z 218, pixel_w 279, filters 284, render_source 297,
+  render_target 298, vis_flags 299, icon_w 353, icon_z 354. Whether those ids are offsets
+  from the table size (alpha = +63) is unverified: check with a world that has a different
+  table size. rustyond still drops them. Other built-ins (`pixel_x`, `layer`,
+  `invisibility`, `appearance_flags`, `maptext_*`, ...) never appeared in the list at all. A large-ID probe needs header
+  `rhs >= 516`; 70k strings plus `alist()` only gave `rhs=468`. Find what raises it, then
+  diff one construct at a time as for dir/density.
+- **`class_type_tag` still classifies by path prefix** (`/atom/movable` was patched in).
+  It should come from the inheritance chain.
+- **Turf/obj/mob `contents` is a snapshot**, so `+=`/`-=` through it don't move atoms. Area
+  contents is live.
+- **Obj refs print `[0x29…`**; dd.exe prints `[0x20…`.
+- **`world.movement_mode`** reads null instead of 0. **`world.icon_size`** isn't read for
+  slide results (32 is hard-coded).
+- **Client/world built-ins behind `..()`** (`/client/New` → `mob.Login`, `/client/Topic`,
+  `/client/Move`, `/world/Reboot`, ...) return null. `src/main.rs` fakes `/client/New` for
+  tg's snapshot path; replace that with real connection handling later.
+- **`/exception`** has `name`, `file`, `line` and `desc`, but `caller`/`callee` aren't
+  implemented.
+- **`--disasm`** stops decoding a proc at its first `switch`, `for-in` or `in` operand.
+- **Numeric HTML entities** decode differently from dd.exe (`textmath`).
+- **byondapi** (`byond:` call_ext) is not implemented; dreamluau has no 64-bit build.
+- **Boot speed:** 197 s to the MC. Profile before it becomes the bottleneck.
 
-**Known VM divergences not yet fixed:**
-- Calling a method on null or a non-list (e.g. `null.Join()`) returns null silently; DD
-  raises "Cannot execute null.Join().". Probe: `byond-re/tests/istype-implicit-null`.
-- `textmath html_cases` / `html_entity_limits`: numeric HTML entities decode to a
-  different encoding than DD.
-- byondapi (`byond:` functions) is not implemented, so dreamluau calls warn and return null.
-  dreamluau has no 64-bit release; until byondapi exists, consider building tgstation
-  with `DISABLE_DREAMLUAU`.
+### Environment
 
-**2026-11-18: map atoms now initialize.** `for(x in world)` yielded nothing, so SSatoms
-never initialized a single map-loaded atom: no turf `air`, no lighting objects, and so on.
-That is fixed, along with:
-- `/atom/movable/x` instances being treated as datums (no `loc` from `new`, not `isobj`);
-- turf/obj/mob `contents` reading empty;
-- every class's `dir`/`density`/`opacity` being read from the wrong class-entry bytes (in tg
-  nothing was dense or opaque);
-- `new /mutable_appearance` returning null, and the missing `appearance` semantics;
-- `values_sum`.
+- /tg/station checkout: `C:\Users\viher\Documents\GitHub\SS13\tgstation`. Build with
+  `dm.exe -DCBT tgstation.dme` (or `BUILD.cmd`). Always use `CBT`, or 144 `MAP_SWITCH` uses
+  compile to map-editor values. `tgstation.dme` defines `DEBUG`, so the dmb has line info.
+  The checkout has some modified `.dmi` files that predate this work; leave them alone.
+- 64-bit rust_g: `rust_g64.dll` + `.pdb` (7.0.0) next to tgstation's `rust_g.dll`.
+- OpenDream checkout (MIT, corpus source): `C:\Users\viher\Documents\GitHub\SS13\OpenDream`.
+- Reverse-engineering workspace: `C:\Users\viher\Documents\GitHub\SS13\byond-re`
+  (local-only; clean-room rules in its README: notes describe behaviour, never code).
+  Decompilation is paused; resume from `ghidra/annotated/PROGRESS.md`.
 
-Clean boot (`--error-sites`): **MC initialized at tick 112 (197 s), 18,646 errors at 878 sites**,
-down from 173,780 at 44 sites with the map uninitialized. Top sites now:
-`null.name` in `cmp_name_asc` ×3,415, `null.display_order` ×1,416, `Flick` 0x5C ×1,626
-(`vent_pump`), `SpliceText` 0x15F ×2,810, `Sign` 0x186 ×857 (`get_line`),
-`point_of_interest` wrong type ×473, `list index out of bounds` in `add_movespeed_modifier` ×458.
+### Commands
 
-Still open from this round:
-- tg's large-ID dmb keeps `plane`/`alpha` class overrides somewhere not yet found. Small
-  worlds put them in the override list under built-in var ids (alpha 241, plane 269, ...),
-  which are still dropped.
-- Turf/obj/mob `contents` is a snapshot, not a live list.
-- Obj refs print `[0x29...` where dd.exe prints `[0x20...`.
+```
+# boot test, from the tgstation folder (300 s wall limit, grouped error sites at the end)
+..\rustyond\target\release\byond-dmb.exe tgstation.dmb --auto --boot --until-mc 3000 --quiet --boot-wall-limit 300 --error-sites
 
-**Error reports (now):** runtime errors print in dd.exe's format, with `source file: file,line`,
-`usr`, `src`, `src.loc` and the call stack (from tg's `DbgFile`/`DbgLine`; `src/runtime/errors.rs`).
-The full report is printed for the first occurrence of each site; repeats print the two-line form.
-Add `--error-sites` to a boot to get `ERROR-SITE {json}` lines at the end (also when a guard stops
-the run), grouped by message+file+line, most frequent first, each with a sample report and the
-call chain with per-frame lines. A 300 s boot gives 177,250 errors at 49 distinct sites.
-Caught `/exception`s now carry `file`, `line` and `desc`, as in dd.exe.
+# differential suite (dd.exe oracle cached), from rustyond
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -ReuseOracle
 
-**Workflow:** probe a behaviour against `dd.exe` first (`byond-re/tests/run-dd.sh` or the
-differential suite), fix it, keep `tests/probes_diff` at 227 or better, then rerun the boot.
+# OpenDream corpus (~1 min); -k <substring> for a subset
+python tests/opendream/run_od.py -j 8
+```
+
+- **`--error-sites`** prints `ERROR-SITE {json}` lines, most frequent first: message, file,
+  line, count, first tick, a sample report in dd.exe's format, and the call chain with
+  per-frame lines. They print at run end and also when a guard stops the run.
+- **Runtime errors print in dd.exe's format** (`source file`, `usr`, `src`, `src.loc`,
+  `call stack`). The full report prints once per site; repeats print two lines.
+- **Debug environment variables:** `DM_DEBUG_PARENT=1` logs `..()` calls that find no DM
+  parent and no built-in. `DM_DEBUG_CALLEXT=1` logs `call_ext` calls. `RUST_BACKTRACE=1`
+  gives rust_g panic backtraces.
+- **The diff suite rewrites its logs** under `tests/probes_diff/`;
+  `git checkout -- tests/probes_diff` afterwards, unless the oracle changed.
+
+### Workflow that works
+
+1. Pick a site from `--error-sites` and read its call chain and source line.
+2. Reduce it to a probe and run it under both engines: `dd.exe <probe>.dmb -trusted`,
+   grepping `world.log` lines, against `byond-dmb.exe <probe>.dmb --auto --boot --quiet`.
+3. If the probe agrees but tg still fails, add temporary `world.log` lines to tg tagged
+   `// RUSTYOND-DEBUG`, rebuild with `-DCBT`, boot, then remove them
+   (`grep -rn RUSTYOND-DEBUG code` must be empty) and rebuild clean.
+4. For dmb-format questions, diff two dmbs that differ in exactly one construct.
+5. Fix, then rerun the probe, both suites and the boot. Record the result here and commit.
+
+Line endings: `src/format/layout.rs` and `src/runtime/builtins.rs` are CRLF; the rest are
+LF. Preserve them when scripting edits.
 
 ---
+
+## History: 2026-11-17 → 2026-11-18
+
+| Commit | Change | Boot result (300 s) |
+|---|---|---|
+| `ead96e3` | baseline after the split | 1,025 errors, no MC |
+| `4651ba7` | real native libraries for `call_ext` (`src/runtime/native.rs`) | 785 |
+| `10b63f3` | `world.system_type` | ~800 |
+| `4afd7c1` | `istype(x, /list)` fix (rust_g GAGS panics) | 751 |
+| `b4e861e` | real `try`/`catch`/`throw`; list index bounds; OpenDream harness; audit refresh | 742, stuck in `_GetInverseTypeList` |
+| `c81d50b` | `T::parent_type` / `T::type` (`initial()` of built-in type vars) | **MC at tick 151**; 179k errors |
+| `9522309` | built-in movement procs behind `..()` (`movement.rs`); `step()` calls `Move` | MC at tick 135; 178k |
+| `6a2ccfe` | dd.exe-format error reports, file/line tracking, `--error-sites` (`errors.rs`) | 177k at 49 sites |
+| `3ee95e3` | class `dir`/`density`/`opacity` read from the right entry bytes; `mutable_appearance` + `appearance` (`appearance.rs`) | 44 sites, MC at tick 151 |
+| `a6eaed5` | `for(x in world)`; `/atom/movable` subtypes are objs; atom `contents`; `values_sum` | **whole map initializes**; MC at tick 112; 18,646 errors at 878 sites |
+
+Error counts aren't comparable across rows: each step lets more code run.
 
 ## Post-split baseline (rustyond, 2026-11-17)
 
