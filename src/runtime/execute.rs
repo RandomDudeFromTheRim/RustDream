@@ -3349,8 +3349,38 @@ impl<'a> Vm<'a> {
         if matches!(var, Var::CacheIndex) {
             self.check_list_index(f)?;
         }
+        if let Var::Initial(inner) = var
+            && let Var::Field(id) = **inner
+            && (id == self.type_field || id == f.parent_type_id)
+        {
+            return Ok(self.initial_type_var(f, id == f.parent_type_id));
+        }
         let out = get_var(f, var);
         Ok(out)
+    }
+
+    /// `initial(x.type)` / `initial(x.parent_type)`, which is also what `T::type` and
+    /// `T::parent_type` compile to, on an instance or a type path. These are built-in
+    /// vars of the class itself, not entries in its default-var table (checked against
+    /// dd.exe: `/datum/component::parent_type` is `/datum`).
+    fn initial_type_var(&self, f: &Frame, parent: bool) -> Val {
+        let subject = f.cache.get();
+        let class = if subject.tag == 0x29 {
+            f.objects.borrow().get(subject.data as usize).map(|o| o.class_id as usize)
+        } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+            Some(subject.data as usize)
+        } else {
+            None
+        };
+        let Some(mut cid) = class else { return Val::null() };
+        if parent {
+            match f.parents.get(cid) {
+                Some(&p) if p != 0xFFFF && (p as usize) < self.class_paths.len()
+                    && !matches!(self.class_paths[p as usize].as_str(), "" | "/") => cid = p as usize,
+                _ => return Val::null(),
+            }
+        }
+        Val { tag: *f.class_tags.get(cid).unwrap_or(&0x20), data: cid as u32 }
     }
 
 }

@@ -32,6 +32,28 @@ At `b4e861e` the 300 s wall limit expires inside `/datum/component/proc/_GetInve
 (tick 145, reached from `paradox_clone/get_preview_icon` → `_AddComponent`), so that loop is
 now the boot blocker. The error mix is otherwise unchanged.
 
+**Next commit: `T::parent_type` / `T::type` fixed, and the MC initializes for the first
+time.** `T::var` compiles to `initial(var)` on the type in the cache. rustyond looked for
+`type`/`parent_type` in the class's default-var table, didn't find them there, and returned
+null, so `_GetInverseTypeList`'s `while (current_type != /datum/component)` never ended.
+Checked against dd.exe on root, bare, overridden-`parent_type` and instance cases. The boot
+now logs `MC initialized at tick 151, wall_seconds=92.806`: 75 subsystems initialize and 22
+subsystem fires run within 300 s. The error count is not comparable with the rows above,
+because the boot now runs far more code: 179,475 errors in 300 s.
+
+Top errors now:
+1. `Lighting object created in nullspace` ×85,583 (`_stack_trace`) and `null.moles` ×85,566
+   (`/datum/gas_mixture/proc/compare`). Both are per-turf. The likely suspect is `..()`
+   with no DM parent (from `docs/audit/REFRESH-2026-11-17.md`, unverified): built-in
+   `/atom/movable/New(loc)` and `Move` never run, so `loc` is never set.
+2. `unimplemented opcode 0x15F` SpliceText ×2,813 (`get_decal_info`, `get_design_id`), then
+   0xB0 Index ×140 (`icon2base64`), 0x158 Text2NumRadix ×111, 0x186 Sign ×101
+   (`cmp_quirk_asc`), 0x178 RefCount ×5 (`garbage/HandleQueue`), 0x164 Gradient ×5 and
+   0x98 Shell ×1.
+3. `null.appearance` ×2,316, `Invalid sprite_name ""` ×1,251 (`/datum/design/New`, probably
+   downstream of SpliceText), `null.display_order` ×870, `call depth exceeded` ×177
+   (`grant_language`).
+
 MC is still not reached within 300 s. The differential suite stays at 227 PASS throughout.
 
 **Remaining top errors** (at `4afd7c1`), roughly in order of payoff:

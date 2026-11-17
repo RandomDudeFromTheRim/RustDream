@@ -424,11 +424,11 @@ SpecialProcs/initial/initial_global.dm	SKIP_FLAG								COMPILE ERROR
 SpecialProcs/initial/initial_global_var.dm	FAIL_ERR	null	0		<unset>	1	test.dm:7:Assertion Failed: initial(A) == 6	runtime error: unimplemented opcode 0x5d at word 109	
 SpecialProcs/initial/initial_list_idx.dm	FAIL_ERR	null	0		<unset>	1	test.dm:9:Assertion Failed: initial(o.L[3]) == 3	runtime error: unimplemented opcode 0x5d at word 109	
 SpecialProcs/initial/initial_null.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-SpecialProcs/initial/initial_parent_type.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: initial(F.parent_type) == /datum	runtime error: unimplemented opcode 0x5d at word 109	
+SpecialProcs/initial/initial_parent_type.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 SpecialProcs/initial/initial_path.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 SpecialProcs/initial/initial_proc_args.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: initial(a) == "3"	runtime error: unimplemented opcode 0x5d at word 109	
 SpecialProcs/initial/initial_procself.dm	FAIL_ERR	text:foo	0		<unset>	1	test.dm:3:Assertion Failed: initial(.) == "foo"	runtime error: unimplemented opcode 0x5d at word 109	
-SpecialProcs/initial/initial_type.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: initial(D.type) == /datum	runtime error: unimplemented opcode 0x5d at word 109	
+SpecialProcs/initial/initial_type.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 SpecialProcs/initial/initial_var_non_object.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 SpecialProcs/initial/initial_vars_index.dm	FAIL_ERR	null	0		<unset>	1	test.dm:15:Assertion Failed: initial(test.vars["A"]) == 5	runtime error: unimplemented opcode 0x5d at word 109	
 SpecialProcs/issaved/isnt_saved.dm	SKIP_FLAG								COMPILE ERROR
