@@ -1096,6 +1096,15 @@ fn run() {
         }
     }
 
+    // world.system_type is text: "MS Windows" on Windows, "UNIX" elsewhere (checked against
+    // dd.exe 516.1667; DM's MS_WINDOWS/UNIX constants expand to the same text). Make sure
+    // the string table holds it so the world var below can reference it.
+    let system_type_text = if cfg!(windows) { "MS Windows" } else { "UNIX" };
+    if !strings.iter().any(|s| s == system_type_text) {
+        strings.push(system_type_text.to_string());
+        string_raw.push(system_type_text.as_bytes().to_vec());
+    }
+
     let mut defaults: Vec<Vec<(u32, Val)>> = Vec::new();
     let id_of = |name: &str| {
         strings.iter().position(|s| s == name).map_or(0xFFFF, |i| i as u32)
@@ -1624,6 +1633,7 @@ fn run() {
             (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
             (id_of("port"), Val::num(0.0)),
             (id_of("host"), Val { tag: 0x06, data: id_of("") }),
+            (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
         ]),
         time_id: id_of("time"),
         tick_lag_id: id_of("tick_lag"),
