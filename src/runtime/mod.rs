@@ -3,6 +3,7 @@
 mod builtins;
 mod colors;
 mod dispatch;
+mod errors;
 mod execute;
 mod icons;
 mod movement;

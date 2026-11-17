@@ -75,8 +75,9 @@ impl Vm<'_> {
                 log.push(error.to_owned());
             }
         }
-        let path = self.proc_paths.get(proc).map_or("<unknown>", String::as_str);
-        eprintln!("runtime error: {}\nproc name: {path}", error.strip_prefix("CRASH: ").unwrap_or(error));
+        let origin = self.take_error_origin(frame, error);
+        let _ = proc;
+        self.print_runtime_error(&origin);
     }
 
     pub(crate) fn audit_error(&self, proc: usize, frame: &Frame, error: &str) {
@@ -364,6 +365,7 @@ impl<'a> Vm<'a> {
             let prev_proc = self.cur_proc.get();
             self.cur_proc.set(c.proc);
             self.call_stack.borrow_mut().push(c.proc);
+            self.trace.borrow_mut().push(super::errors::TraceFrame::of(c.proc, &c.f));
             self.suspended.set(false);
             // Suspended outer frames' `try` blocks still cover this frame's callees.
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
@@ -371,6 +373,7 @@ impl<'a> Vm<'a> {
             let out = self.exec(&c.words, &mut c.f, 0, &mut c.stack, c.pc);
             self.open_tries.set(saved_tries);
             self.call_stack.borrow_mut().pop();
+            self.trace.borrow_mut().pop();
             self.cur_proc.set(prev_proc);
             if std::env::var("DM_DEBUG_MI").is_ok() {
                 if let Some(pp) = self.proc_paths.get(c.proc) {

@@ -598,6 +598,8 @@ impl<'a> Vm<'a> {
             vars_proxies: self.vars_proxies.clone(),
             alist_ids: self.alist_ids.clone(),
             tries: Vec::new(),
+            dbg_file: super::errors::NO_FILE,
+            dbg_line: 0,
         };
         if let Some(pp) = self.proc_paths.get(idx) {
             if pp.contains("/datum/controller/global_vars/") {
@@ -605,6 +607,7 @@ impl<'a> Vm<'a> {
             }
         }
         self.call_stack.borrow_mut().push(idx);
+        self.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
         if self.boot_progress.is_some() && self.proc_paths.get(idx).is_some_and(|path| {
             path == "/datum/controller/master/proc/init_subsystem"
         }) {
@@ -615,6 +618,7 @@ impl<'a> Vm<'a> {
         let mut stack: Vec<Val> = Vec::new();
         let out = self.exec(code, &mut f, depth, &mut stack, 0);
         self.call_stack.borrow_mut().pop();
+        self.trace.borrow_mut().pop();
         self.cur_proc.set(prev_proc);
         let result = match out {
             Ok(Outcome::Done(v)) => {

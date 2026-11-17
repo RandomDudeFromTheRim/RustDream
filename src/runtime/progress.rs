@@ -28,9 +28,17 @@ impl BootProgress {
     }
 
     pub(crate) fn report(&self, phase: &str, force: bool, counters: impl FnOnce() -> Value) {
+        if let Some(reason) = self.sample(phase, force, counters) {
+            let _ = reason;
+            std::process::exit(75);
+        }
+    }
+
+    /// Like `report`, but returns the guard that tripped instead of exiting.
+    pub(crate) fn sample(&self, phase: &str, force: bool, counters: impl FnOnce() -> Value) -> Option<&'static str> {
         let now = Instant::now();
         if !force && now < self.next_sample.get() {
-            return;
+            return None;
         }
         let (rss, private, faults) = process_memory();
         let elapsed = now.duration_since(self.started);
@@ -47,9 +55,7 @@ impl BootProgress {
             "private_bytes": private, "page_faults": faults, "guard": reason,
             "vm": counters(),
         }));
-        if reason.is_some() {
-            std::process::exit(75);
-        }
+        reason
     }
 }
 
@@ -59,7 +65,7 @@ impl Vm<'_> {
         if self.master_completed.get().is_some() && !force {
             return;
         }
-        progress.report(phase, force, || {
+        let tripped = progress.sample(phase, force, || {
             let objects = self.objects.borrow();
             let lists = self.dmlists.borrow();
             let assoc = self.assoc.borrow();
@@ -91,6 +97,10 @@ impl Vm<'_> {
                 "audit": self.boot_audit.as_ref().map(|audit| audit.borrow().retained()),
             })
         });
+        if tripped.is_some() {
+            self.print_error_sites();
+            std::process::exit(75);
+        }
     }
 
     fn is_ship_loader(&self, proc: usize) -> bool {

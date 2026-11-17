@@ -1770,6 +1770,10 @@ fn run() {
             open_tries: Cell::new(0),
             pending_throw: Cell::new(None),
             move_obstacle: Cell::new(None),
+            trace: RefCell::new(Vec::new()),
+            error_origin: RefCell::new(None),
+            error_sites: RefCell::new(Default::default()),
+            error_sites_enabled: args.iter().any(|a| a == "--error-sites"),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_init: Cell::new(0),
@@ -1950,6 +1954,7 @@ fn run() {
                     vm.pending.borrow().len()
                 );
                 println!("ACTIVITY stack_depth={} copy_seen={}", vm.call_stack.borrow().len(), vm.copy_seen.get());
+                vm.print_error_sites();
                 println!("CLOCK world_time={} tick_lag={} next_wake={:?}",
                     vm.world.time.get(), vm.world.tick_lag.get(), vm.pending.borrow().iter().map(|t| t.wake).min());
                 if std::env::var("DM_DEBUG_SUB").is_ok() {
@@ -2107,6 +2112,10 @@ fn run() {
             open_tries: Cell::new(0),
             pending_throw: Cell::new(None),
             move_obstacle: Cell::new(None),
+            trace: RefCell::new(Vec::new()),
+            error_origin: RefCell::new(None),
+            error_sites: RefCell::new(Default::default()),
+            error_sites_enabled: args.iter().any(|a| a == "--error-sites"),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_init: Cell::new(0),

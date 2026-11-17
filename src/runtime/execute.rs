@@ -9,7 +9,11 @@ impl<'a> Vm<'a> {
     pub(crate) fn exec(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize) -> Result<Outcome, String> {
         self.open_tries.set(self.open_tries.get() + f.tries.len());
         loop {
-            match self.exec_body(words, f, depth, stack, pc) {
+            let out = self.exec_body(words, f, depth, stack, pc);
+            if let Err(e) = &out {
+                self.capture_error_origin(f, e);
+            }
+            match out {
                 Err(e) if !f.tries.is_empty() => {
                     self.open_tries.set(self.open_tries.get() - 1);
                     pc = self.enter_catch(f, stack, &e);
@@ -28,21 +32,29 @@ impl<'a> Vm<'a> {
     pub(crate) fn enter_catch(&self, f: &mut Frame, stack: &mut Vec<Val>, error: &str) -> usize {
         let t = f.tries.pop().expect("enter_catch needs an open try");
         stack.truncate(t.depth);
+        let origin = self.take_error_origin(f, error);
         let value = match self.pending_throw.take() {
             Some(v) => v,
-            None => self.new_exception(f, error.strip_prefix("CRASH: ").unwrap_or(error)),
+            None => self.new_exception(f, &origin),
         };
         stack.push(value);
         t.catch_pc
     }
 
-    fn new_exception(&self, f: &Frame, text: &str) -> Val {
-        let name = self.alloc_string(text.to_owned());
+    fn new_exception(&self, f: &Frame, origin: &super::errors::ErrorOrigin) -> Val {
+        let name = self.alloc_string(origin.message.clone());
         let Some(cls) = self.class_paths.iter().position(|p| p == "/exception") else {
             return Val { tag: 0x06, data: name };
         };
         let mut fields = HashMap::new();
         fields.insert(self.alloc_string("name".to_owned()), Val { tag: 0x06, data: name });
+        let desc = self.alloc_string(origin.desc.clone());
+        fields.insert(self.alloc_string("desc".to_owned()), Val { tag: 0x06, data: desc });
+        if let Some(file) = &origin.file {
+            let file = self.alloc_string(file.clone());
+            fields.insert(self.alloc_string("file".to_owned()), Val { tag: 0x06, data: file });
+            fields.insert(self.alloc_string("line".to_owned()), Val::num(origin.line as f32));
+        }
         let mut objs = f.objects.borrow_mut();
         objs.push(ObjSlot { class_id: cls as u32, fields });
         Val { tag: 0x29, data: objs.len() as u32 - 1 }
@@ -1852,12 +1864,16 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num((a >> (b & 31)) as f32));
                 }
                 0x84 => {
-                    // DbgFile(strId): debug metadata, no runtime effect
+                    // DbgFile(strId): source file for error reports.
+                    let id = *words.get(pc).unwrap_or(&super::errors::NO_FILE);
                     pc += 1;
+                    self.note_dbg_file(f, id);
                 }
                 0x85 => {
-                    // DbgLine(line): debug metadata, no runtime effect
+                    // DbgLine(line): source line for error reports.
+                    let line = *words.get(pc).unwrap_or(&0);
                     pc += 1;
+                    self.note_dbg_line(f, line);
                 }
                 0x87 | 0x88 | 0x89 => {
                     stack.pop();

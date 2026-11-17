@@ -89,6 +89,14 @@ MC is still not reached within 300 s. The differential suite stays at 227 PASS t
   dreamluau has no 64-bit release; until byondapi exists, consider building tgstation
   with `DISABLE_DREAMLUAU`.
 
+**Error reports (now):** runtime errors print in dd.exe's format, with `source file: file,line`,
+`usr`, `src`, `src.loc` and the call stack (from tg's `DbgFile`/`DbgLine`; `src/runtime/errors.rs`).
+The full report is printed for the first occurrence of each site; repeats print the two-line form.
+Add `--error-sites` to a boot to get `ERROR-SITE {json}` lines at the end (also when a guard stops
+the run), grouped by message+file+line, most frequent first, each with a sample report and the
+call chain with per-frame lines. A 300 s boot gives 177,250 errors at 49 distinct sites.
+Caught `/exception`s now carry `file`, `line` and `desc`, as in dd.exe.
+
 **Workflow:** probe a behaviour against `dd.exe` first (`byond-re/tests/run-dd.sh` or the
 differential suite), fix it, keep `tests/probes_diff` at 227 or better, then rerun the boot.
 

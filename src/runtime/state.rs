@@ -191,6 +191,9 @@ pub(crate) struct Frame {
     pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
     /// Open `try` blocks in this frame, innermost last.
     pub(crate) tries: Vec<TryFrame>,
+    /// Last `DbgFile` string id executed (`errors::NO_FILE` before any) and `DbgLine`.
+    pub(crate) dbg_file: u32,
+    pub(crate) dbg_line: u32,
 }
 
 /// One open `try`: `Try` sits at `start`, its catch block begins at `catch_pc`, and a
@@ -1151,6 +1154,14 @@ pub(crate) struct Vm<'a> {
     /// The atom whose `Cross` failed inside the most recent built-in `Enter`; the
     /// built-in `Move` bumps it.
     pub(crate) move_obstacle: Cell<Option<Val>>,
+    /// Active calls with their src/args/current line, parallel to `call_stack`.
+    pub(crate) trace: RefCell<Vec<super::errors::TraceFrame>>,
+    /// Where the error currently unwinding started.
+    pub(crate) error_origin: RefCell<Option<super::errors::ErrorOrigin>>,
+    /// Uncaught errors grouped by (message, file, line).
+    pub(crate) error_sites: RefCell<super::errors::ErrorSites>,
+    /// `--error-sites`: print the grouped summary when the run ends.
+    pub(crate) error_sites_enabled: bool,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_init: Cell<u32>,
