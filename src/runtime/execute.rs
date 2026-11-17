@@ -2940,10 +2940,6 @@ impl<'a> Vm<'a> {
         let index = index.as_f32() as usize;
         let text = self.string_of(text.data);
         if index == 0 || index > text.len() {
-            if std::env::var("DM_DEBUG_TEXTIDX").is_ok() {
-                let proc = self.proc_paths.get(self.cur_proc.get()).cloned().unwrap_or_default();
-                eprintln!("[textidx-oob] proc={proc} text={:?} bytes={} index={}", text, text.len(), index);
-            }
             return Err("list index out of bounds".into());
         }
         let character = text.get(index - 1..).and_then(|suffix| suffix.chars().next())
@@ -2967,7 +2963,8 @@ impl<'a> Vm<'a> {
             }
             return self.read_var(f, member);
         }
-        Ok(get_var(f, var))
+        let out = get_var(f, var);
+        Ok(out)
     }
 
 }
