@@ -5,6 +5,7 @@ mod colors;
 mod dispatch;
 mod execute;
 mod icons;
+mod native;
 pub(crate) mod progress;
 mod regex;
 mod round;

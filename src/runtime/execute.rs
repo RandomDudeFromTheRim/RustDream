@@ -288,7 +288,22 @@ impl<'a> Vm<'a> {
                             self.render_val(v)
                         }
                     };
-                    let result = if matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so") {
+                    // Real native library first (see runtime/native.rs). DM passes every
+                    // argument as text; strings and file references pass their raw path.
+                    let rendered: Vec<String> = args.iter().map(&val_path).collect();
+                    let native_result = super::native::call(&self.base_dir, &library, &function, &rendered);
+                    let native_failed = match &native_result {
+                        Ok(_) => false,
+                        Err(e) => {
+                            super::native::warn_once(&library, &function, e);
+                            true
+                        }
+                    };
+                    let result = if let Ok(text) = native_result {
+                        Val { tag: 0x06, data: self.alloc_string(text) }
+                    } else if native_failed && matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so") {
+                        // Compatibility shim, used only when no 64-bit rust_g can be loaded:
+                        // the handful of rust_g file functions needed to boot, reimplemented.
                         let text = match (function.as_str(), args.as_slice()) {
                             ("file_read", [path, ..]) => {
                                 let path = self.resolve_path(&val_path(path));
