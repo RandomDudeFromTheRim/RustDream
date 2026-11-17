@@ -1164,7 +1164,11 @@ fn run() {
                     }
                 }
             }
-            if h.vgen >= 516 && matches!(class_type_tag(&class_paths[i]), 0x08..=0x0B) {
+            // class_paths comes from the primary layout; when only the fallback layout
+            // parsed (small map-less worlds), it is empty, so look it up checked.
+            if h.vgen >= 516
+                && class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
+            {
                 let name = l.class_list[i].obj_name;
                 if (name as usize) < strings.len() {
                     map.insert(name_id, Val { tag: 0x06, data: name });
