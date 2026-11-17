@@ -498,17 +498,7 @@ impl<'a> Vm<'a> {
                     let mut out = Val::null();
                     for (i, cp) in self.class_paths.iter().enumerate() {
                         if *cp == full {
-                            let tag = if cp.starts_with("/mob") {
-                                0x08
-                            } else if cp.starts_with("/obj") {
-                                0x09
-                            } else if cp.starts_with("/turf") {
-                                0x0A
-                            } else if cp.starts_with("/area") {
-                                0x0B
-                            } else {
-                                0x20
-                            };
+                            let tag = class_type_tag(cp);
                             out = Val { tag, data: i as u32 };
                             break;
                         }

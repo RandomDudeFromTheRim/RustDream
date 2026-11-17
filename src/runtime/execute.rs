@@ -1018,17 +1018,13 @@ impl<'a> Vm<'a> {
                     let ok = if v.tag == 0x29 {
                         let objs = f.objects.borrow();
                         if let Some(o) = objs.get(v.data as usize) {
-                            let p = self
-                                .class_paths
-                                .get(o.class_id as usize)
-                                .cloned()
-                                .unwrap_or_default();
+                            let kind = f.class_tags.get(o.class_id as usize).copied().unwrap_or(0x20);
                             match op {
                                 0x13 => true,
-                                0x14 => p.starts_with("/mob"),
-                                0x15 => p.starts_with("/obj"),
-                                0x16 => p.starts_with("/area"),
-                                _ => p.starts_with("/turf"),
+                                0x14 => kind == 0x08,
+                                0x15 => kind == 0x09,
+                                0x16 => kind == 0x0B,
+                                _ => kind == 0x0A,
                             }
                         } else {
                             false
@@ -1349,6 +1345,8 @@ impl<'a> Vm<'a> {
                     let top = stack.pop().unwrap_or(Val::null());
                     let mut items: Vec<Val> = Vec::new();
                     let atom_contents = kind == 5 && top.tag == 0x29;
+                    // `for(x in world)`: every atom (dd.exe order: mobs, objs, areas, turfs).
+                    let world_atoms = kind == 5 && top == WORLD;
                     match kind {
                         6 => {
                             let a = stack.pop().unwrap_or(Val::null());
@@ -1365,6 +1363,9 @@ impl<'a> Vm<'a> {
                         }
                         _ if atom_contents => {
                             items = f.contained_atoms(top.data);
+                        }
+                        _ if world_atoms => {
+                            items = f.list_items(WORLD_CONTENTS.data);
                         }
                         _ => {
                             let coll = top;
@@ -1402,7 +1403,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    if (atom_contents || matches!(kind, 6..=8 | 13 | 14 | 19)) && filter != 0 && filter & 0x1000 == 0 {
+                    if (atom_contents || world_atoms || matches!(kind, 6..=8 | 13 | 14 | 19)) && filter != 0 && filter & 0x1000 == 0 {
                         items.retain(|item| {
                             let bit = match object_tag(f, item.data) {
                                 0x08 => 0x1,
@@ -1791,6 +1792,24 @@ impl<'a> Vm<'a> {
                     };
                     let values = super::colors::channels(text.as_deref(), space)?;
                     stack.push(Val { tag: 0x28, data: f.push_list(values) });
+                }
+                0x188 => {
+                    // values_sum(L): the sum of L's associated values that are numbers
+                    // (DM reference; 0 for a list with no associations).
+                    let list = stack.pop().unwrap_or_else(Val::null);
+                    let mut sum = 0.0f32;
+                    if list.tag == 0x28 {
+                        // A plain list's numeric "keys" are positions, not associations.
+                        let alist = f.alist_ids.borrow().contains(&list.data);
+                        if let Some(entries) = f.assoc.borrow().get(list.data as usize) {
+                            for (key, value) in entries {
+                                if value.tag == 0x2a && (alist || key.0 != 0x2a) {
+                                    sum += value.as_f32();
+                                }
+                            }
+                        }
+                    }
+                    stack.push(Val::num(sum));
                 }
                 0x16d => {
                     let value = stack.pop().unwrap_or_else(Val::null);

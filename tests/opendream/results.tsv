@@ -98,7 +98,7 @@ Builtins/turn.dm	FAIL_ERR	null	0		<unset>	1	test.dm:28:Assertion Failed: turn(EA
 Builtins/values_cut.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x18b at word 35	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/values_dot.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x18a at word 40	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/values_product.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x189 at word 6	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/values_sum.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x188 at word 6	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/values_sum.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/world_config.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: istext(path) && length(path)	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/world_error_infinite_loop.dm	PASS	<unset>	1	we're doing an error!	<unset>	1	we're doing an error!	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/world_opendream_topic_port.dm	SKIP_FLAG								NOBYOND

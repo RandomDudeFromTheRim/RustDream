@@ -166,16 +166,9 @@ fn default_layer(kind: u8) -> f32 {
 /// `/obj` and `/mob` as 0x08, so the class path disambiguates them.
 fn visual_kind(vm: &Vm<'_>, class_id: u32, fallback: u8) -> u8 {
     let path = vm.class_paths.get(class_id as usize).map_or("", String::as_str);
-    if path.starts_with("/area") {
-        0x0b
-    } else if path.starts_with("/turf") {
-        0x0a
-    } else if path.starts_with("/obj") {
-        0x09
-    } else if path.starts_with("/mob") {
-        0x08
-    } else {
-        fallback
+    match crate::runtime::class_type_tag(path) {
+        0x20 => fallback,
+        kind => kind,
     }
 }
 

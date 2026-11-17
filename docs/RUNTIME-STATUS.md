@@ -89,6 +89,29 @@ MC is still not reached within 300 s. The differential suite stays at 227 PASS t
   dreamluau has no 64-bit release; until byondapi exists, consider building tgstation
   with `DISABLE_DREAMLUAU`.
 
+**2026-11-18: map atoms now initialize.** `for(x in world)` yielded nothing, so SSatoms
+never initialized a single map-loaded atom: no turf `air`, no lighting objects, and so on.
+That is fixed, along with:
+- `/atom/movable/x` instances being treated as datums (no `loc` from `new`, not `isobj`);
+- turf/obj/mob `contents` reading empty;
+- every class's `dir`/`density`/`opacity` being read from the wrong class-entry bytes (in tg
+  nothing was dense or opaque);
+- `new /mutable_appearance` returning null, and the missing `appearance` semantics;
+- `values_sum`.
+
+Clean boot (`--error-sites`): **MC initialized at tick 112 (197 s), 18,646 errors at 878 sites**,
+down from 173,780 at 44 sites with the map uninitialized. Top sites now:
+`null.name` in `cmp_name_asc` ×3,415, `null.display_order` ×1,416, `Flick` 0x5C ×1,626
+(`vent_pump`), `SpliceText` 0x15F ×2,810, `Sign` 0x186 ×857 (`get_line`),
+`point_of_interest` wrong type ×473, `list index out of bounds` in `add_movespeed_modifier` ×458.
+
+Still open from this round:
+- tg's large-ID dmb keeps `plane`/`alpha` class overrides somewhere not yet found. Small
+  worlds put them in the override list under built-in var ids (alpha 241, plane 269, ...),
+  which are still dropped.
+- Turf/obj/mob `contents` is a snapshot, not a live list.
+- Obj refs print `[0x29...` where dd.exe prints `[0x20...`.
+
 **Error reports (now):** runtime errors print in dd.exe's format, with `source file: file,line`,
 `usr`, `src`, `src.loc` and the call stack (from tg's `DbgFile`/`DbgLine`; `src/runtime/errors.rs`).
 The full report is printed for the first occurrence of each site; repeats print the two-line form.

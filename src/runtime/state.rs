@@ -531,10 +531,13 @@ impl Frame {
         self.args_list.get().map_or_else(|| self.args.clone(), |id| self.list_items(id))
     }
 
+    /// Every atom in the world in dd.exe's `for(x in world)` order: mobs, objs, areas,
+    /// then turfs, each in creation order.
     fn world_atoms<'b>(&'b self, objects: &'b [ObjSlot]) -> impl Iterator<Item = Val> + 'b {
-        objects.iter().enumerate().filter_map(move |(id, object)| {
-            matches!(self.class_tags.get(object.class_id as usize), Some(0x08..=0x0b))
-                .then_some(Val::object(id as u32))
+        [0x08u8, 0x09, 0x0B, 0x0A].into_iter().flat_map(move |kind| {
+            objects.iter().enumerate().filter_map(move |(id, object)| {
+                (self.class_tags.get(object.class_id as usize) == Some(&kind)).then_some(Val::object(id as u32))
+            })
         })
     }
 
@@ -729,6 +732,15 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     id
                 });
                 return Val { tag: 0x28, data: id };
+            }
+            // A turf, obj or mob's contents are what the contents index holds (dd.exe:
+            // `new /obj(T)` shows up in T.contents). Returned as a snapshot list, so
+            // adding to or removing from it does not move anything yet.
+            if *id == f.contents_id && let Some(receiver) = field_target(f)
+                && matches!(object_tag(f, receiver as u32), 0x08 | 0x09 | 0x0A)
+            {
+                let items: Vec<Val> = f.contents.borrow().get(receiver as u32).iter().copied().map(Val::object).collect();
+                return Val { tag: 0x28, data: f.push_list(items) };
             }
             // `.len` is the built-in length var of a list (real BYOND: 516 accepts
             // `L.len` reads and `L.len = n` resizes the list).
@@ -1208,7 +1220,8 @@ pub(crate) struct Vm<'a> {
 pub(crate) fn class_type_tag(path: &str) -> u8 {
     if path.starts_with("/mob") {
         0x08
-    } else if path.starts_with("/obj") {
+    } else if path.starts_with("/obj") || path.starts_with("/atom/movable") {
+        // dd.exe: an /atom/movable/x instance is an obj (isobj, obj ref, loc set by new).
         0x09
     } else if path.starts_with("/turf") {
         0x0A

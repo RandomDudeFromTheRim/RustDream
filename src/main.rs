@@ -1265,7 +1265,8 @@ fn run() {
             .map(|p| {
                 if p.starts_with("/mob") {
                     0x08u8
-                } else if p.starts_with("/obj") {
+                } else if p.starts_with("/obj") || p.starts_with("/atom/movable") {
+                    // dd.exe: /atom/movable/x instances are objs.
                     0x09
                 } else if p.starts_with("/turf") {
                     0x0A
