@@ -1,5 +1,24 @@
 # RUNTIME STATUS — 2026-11-17
 
+## Post-split baseline (rustyond, 2026-11-17)
+
+The runtime now lives in the `rustyond` repository with the crate at the root, and includes
+the handoff's `src/net/` layer. Sections below this one describe the byond500 state at
+`632bac7`, before the handoff, and their paths use the old `runtime-modular/` layout.
+
+| Check | Result |
+|---|---|
+| `cargo build --release` | ok, 71 warnings |
+| `cargo test --release` | 27 passed (all in `net/`) |
+| Differential suite, handoff build (`3b722fe`) | **5 PASS / 232.** Regression: the handoff's `src/format/layout.rs` primary parser fails on small map-less worlds ("LAYOUT failed"). The fallback layout finds a truncated string table (438 vs 671 strings on `math`), so procs print as `#439` instead of `/proc/t1`, and the harness reports `OURS_NOPROC`. |
+| Same suite, archive binary (`byond500/runtime-modular/target/release`, built before the handoff) | 227 PASS, 2 FAIL (`textmath html_cases`, `html_entity_limits`), 2 DRIVER (`controlflow TR1`, `TR3`), 1 ORACLE_ERR (`strings T17`). This shows the harness and oracle data moved intact. |
+| Fixed during the split | `3b722fe`: panic at `main.rs:1167` when only the fallback layout parses (it crashed every probe with exit code 101). |
+
+**Next:** restore small-world layout parsing in `src/format/layout.rs` without losing the
+handoff's tgstation 516 support, and get the suite back to at least 227.
+
+---
+
 Active runtime: `runtime-modular/` in this repo (`byond500`).
 Runtime commit at time of writing: **`632bac7`** (docs commit follows it).
 Binary: `runtime-modular/target/release/byond-dmb.exe`.
