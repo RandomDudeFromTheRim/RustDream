@@ -425,4 +425,22 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// Remove and return every queued client message (net loop side).
+    pub(crate) fn take_outbound(&self) -> Vec<Outbound> {
+        std::mem::take(&mut *self.outbound.borrow_mut())
+    }
+
+    /// Deliver a client's `winget` answer: pushes the reply string onto the parked
+    /// frame's stack and resumes the whole suspended call chain.
+    pub(crate) fn resolve_winget(&self, req: u32, value: &str) {
+        let pos = self.pending.borrow().iter().position(|t| t.winget == Some(req));
+        let Some(pos) = pos else { return };
+        let task = self.pending.borrow_mut().remove(pos);
+        let mut frames = task.frames;
+        if let Some(inner) = frames.first_mut() {
+            inner.stack.push(Val { tag: 0x06, data: self.alloc_string(value.to_string()) });
+        }
+        self.resume_chain(frames);
+    }
+
 }

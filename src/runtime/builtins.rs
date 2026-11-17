@@ -175,6 +175,10 @@ impl<'a> Vm<'a> {
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .map_err(|err| format!("output to {}: {err}", path.display()))?;
             writeln!(file, "{text}").map_err(|err| format!("output to {}: {err}", path.display()))?;
+        } else if let Some(clients) = self.wire_targets(&target) {
+            // A client/mob/world target on the wire server: stock DD sends this
+            // to the connection instead of a console.
+            self.outbound.borrow_mut().push(Outbound::Output { clients, text: text.to_string(), control: None });
         } else {
             println!("{text}");
         }

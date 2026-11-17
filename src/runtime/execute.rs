@@ -610,6 +610,7 @@ impl<'a> Vm<'a> {
                             action: ResumeAction::None,
                         }],
                         wake,
+                        winget: None,
                     });
                     return Ok(Outcome::Yielded);
                 }
@@ -638,6 +639,7 @@ impl<'a> Vm<'a> {
                                 action: ResumeAction::None,
                             }],
                             wake: self.now.get().saturating_add(ticks),
+                            winget: None,
                         });
                     }
                     pc = parent;
@@ -2798,6 +2800,109 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(r);
                 }
+                // browse_rsc: `target << browse_rsc(file, name)`; stack is target, file, name.
+                0x027 => {
+                    let name = stack.pop().unwrap_or(Val::null());
+                    let file = stack.pop().unwrap_or(Val::null());
+                    let target = stack.pop().unwrap_or(Val::null());
+                    if let Some(clients) = self.wire_targets(&target) {
+                        let data = self.file_bytes(file).map(|bytes| bytes.to_vec()).unwrap_or_default();
+                        if data.is_empty() {
+                            eprintln!("[browse_rsc] missing file {}", self.render_val(&file));
+                        } else {
+                            let mut name = self.wire_text(name);
+                            if name.is_empty() {
+                                let path = self.render_val(&file);
+                                name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+                            }
+                            self.outbound.borrow_mut().push(Outbound::BrowseRsc { clients, data, name });
+                        }
+                    }
+                }
+                // browse: `target << browse(body)`; stack is target, body.
+                0x0aa => {
+                    let body = stack.pop().unwrap_or(Val::null());
+                    let target = stack.pop().unwrap_or(Val::null());
+                    self.queue_browse(target, body, Val::null());
+                }
+                // browse with options: `target << browse(body, options)`; stack is target, body, options.
+                0x0ab => {
+                    let options = stack.pop().unwrap_or(Val::null());
+                    let body = stack.pop().unwrap_or(Val::null());
+                    let target = stack.pop().unwrap_or(Val::null());
+                    self.queue_browse(target, body, options);
+                }
+                // winoutput: `target << output(text, control)`; stack is target, text, control.
+                0x10b => {
+                    let control = stack.pop().unwrap_or(Val::null());
+                    let text = stack.pop().unwrap_or(Val::null());
+                    let target = stack.pop().unwrap_or(Val::null());
+                    if let Some(clients) = self.wire_targets(&target) {
+                        self.outbound.borrow_mut().push(Outbound::WinOutput {
+                            clients,
+                            text: self.wire_text(text),
+                            control: self.wire_text(control),
+                        });
+                    }
+                }
+                // winset(player, control, params); stack is player, control, params.
+                0x10c => {
+                    let params = stack.pop().unwrap_or(Val::null());
+                    let control = stack.pop().unwrap_or(Val::null());
+                    let player = stack.pop().unwrap_or(Val::null());
+                    if let Some(clients) = self.wire_targets(&player) {
+                        self.outbound.borrow_mut().push(Outbound::WinSet {
+                            clients,
+                            control: self.wire_text(control),
+                            params: self.winset_params(params),
+                        });
+                    }
+                }
+                // winget(player, control, params); stack is player, control, params.
+                // The query goes out and the proc parks until the client's 0x00a9
+                // reply resolves it, exactly like sleep parks on the tick loop.
+                0x10d => {
+                    let params = stack.pop().unwrap_or(Val::null());
+                    let control = stack.pop().unwrap_or(Val::null());
+                    let player = stack.pop().unwrap_or(Val::null());
+                    let client = match self.wire_targets(&player) {
+                        Some(clients) if clients.len() == 1 => Some(clients[0]),
+                        _ => None,
+                    };
+                    match client {
+                        Some(client) => {
+                            let req = self.winget_next.get() + 1;
+                            self.winget_next.set(req);
+                            self.outbound.borrow_mut().push(Outbound::WinGet {
+                                client,
+                                control: self.wire_text(control),
+                                prop: self.wire_text(params),
+                                req,
+                            });
+                            self.pending.borrow_mut().push(TaskState {
+                                frames: vec![Cont {
+                                    words: words.to_vec(),
+                                    pc,
+                                    stack: stack.clone(),
+                                    f: f.clone(),
+                                    proc: self.cur_proc.get(),
+                                    action: ResumeAction::None,
+                                }],
+                                wake: u64::MAX,
+                                winget: Some(req),
+                            });
+                            return Ok(Outcome::Yielded);
+                        }
+                        None => stack.push(Val { tag: 0x06, data: self.alloc_string(String::new()) }),
+                    }
+                }
+                // params2list(text); stack is text. Parses `?a=1&b=2;c` style
+                // params into a runtime list of keys with assoc values.
+                0xb8 => {
+                    let text = stack.pop().unwrap_or(Val::null());
+                    let s = if text.tag == 0x06 { self.string_of(text.data) } else { String::new() };
+                    stack.push(self.params2list(f, &s));
+                }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }
         }
@@ -2819,6 +2924,155 @@ impl<'a> Vm<'a> {
             class = parent;
         }
         false
+    }
+
+    /// True when the class is `/client` or derives from it.
+    fn class_is_client(&self, class: u32) -> bool {
+        let mut class = class;
+        for _ in 0..64 {
+            if self.class_paths.get(class as usize).is_some_and(|p| p == "/client") {
+                return true;
+            }
+            let Some(&parent) = self.class_parents.get(class as usize) else { break };
+            if parent == class || parent == 0xFFFF { break; }
+            class = parent;
+        }
+        false
+    }
+
+    /// Resolve a DM output target to VM object ids of `/client` instances.
+    /// `None` = nothing to send to; `Some(empty)` = broadcast (the `world` target).
+    /// Mobs route through their `client` field, lists flatten, null drops.
+    pub(crate) fn wire_targets(&self, target: &Val) -> Option<Vec<u32>> {
+        let mut out = Vec::new();
+        let mut broadcast = false;
+        let mut todo = vec![*target];
+        let mut visited = 0usize;
+        while let Some(v) = todo.pop() {
+            visited += 1;
+            if visited > 4096 {
+                break;
+            }
+            match v.tag {
+                0x0e => broadcast = true, // world
+                0x28 => {
+                    let items = self.dmlists.borrow().get(v.data as usize).cloned().unwrap_or_default();
+                    todo.extend(items);
+                }
+                0x29 => {
+                    let class = self.objects.borrow().get(v.data as usize).map(|s| s.class_id);
+                    let Some(class) = class else { continue };
+                    if self.class_is_client(class) {
+                        out.push(v.data);
+                        continue;
+                    }
+                    if self.class_tags_rc.get(class as usize) == Some(&0x08) {
+                        let bound = self.objects.borrow().get(v.data as usize)
+                            .and_then(|slot| slot.fields.get(&self.client_field))
+                            .copied()
+                            .filter(|c| c.tag == 0x29);
+                        if let Some(c) = bound {
+                            let client_class = self.objects.borrow().get(c.data as usize).map(|s| s.class_id);
+                            if client_class.is_some_and(|class| self.class_is_client(class)) {
+                                out.push(c.data);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if broadcast {
+            Some(Vec::new())
+        } else if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    /// Render a value as a wire text argument (control id, prop list, cache name):
+    /// null becomes empty, everything else renders as DM would.
+    fn wire_text(&self, v: Val) -> String {
+        match v.tag {
+            0x00 => String::new(),
+            _ => self.render_val(&v),
+        }
+    }
+
+    /// `browse` body: a file value renders as its contents, not its path.
+    fn browse_body(&self, v: Val) -> String {
+        match v.tag {
+            0x00 => String::new(),
+            0x27 => self.file_bytes(v)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default(),
+            _ => self.render_val(&v),
+        }
+    }
+
+    /// `winset` params: a string passes through; a list encodes as `key=value;...`
+    /// with valueless keys kept bare, as stock winset(list) does.
+    fn winset_params(&self, v: Val) -> String {
+        match v.tag {
+            0x00 => String::new(),
+            0x28 => {
+                let items = self.dmlists.borrow().get(v.data as usize).cloned().unwrap_or_default();
+                let assoc = self.assoc.borrow().get(v.data as usize).cloned().unwrap_or_default();
+                let mut parts = Vec::new();
+                for item in items {
+                    let key = self.render_val(&item);
+                    if key.is_empty() {
+                        continue;
+                    }
+                    match assoc_find(&assoc, (item.tag, item.data)).filter(|value| value.tag != 0x00) {
+                        Some(value) => parts.push(format!("{key}={}", self.render_val(value))),
+                        None => parts.push(key),
+                    }
+                }
+                parts.join(";")
+            }
+            _ => self.render_val(&v),
+        }
+    }
+
+    fn queue_browse(&self, target: Val, body: Val, options: Val) {
+        if let Some(clients) = self.wire_targets(&target) {
+            self.outbound.borrow_mut().push(Outbound::Browse {
+                clients,
+                body: self.browse_body(body),
+                options: self.wire_text(options),
+                close: body.tag == 0x00,
+            });
+        }
+    }
+
+    /// `params2list` (0xb8): splits params text on `&` and `;`, skips a leading
+    /// `?`, keys become list items and `key=value` pairs become assoc entries.
+    fn params2list(&self, f: &Frame, text: &str) -> Val {
+        let mut items: Vec<Val> = Vec::new();
+        let mut entries: Assoc = Vec::new();
+        let body = text.strip_prefix('?').unwrap_or(text);
+        for part in body.split(['&', ';']) {
+            if part.is_empty() {
+                continue;
+            }
+            let (raw_key, raw_value) = match part.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (part, None),
+            };
+            let key = Val { tag: 0x06, data: self.alloc_string(params_decode(raw_key)) };
+            items.push(key);
+            if let Some(raw_value) = raw_value {
+                let value = Val { tag: 0x06, data: self.alloc_string(params_decode(raw_value)) };
+                entries.push(((key.tag, key.data), value));
+            }
+        }
+        let id = f.push_list(items);
+        if !entries.is_empty() {
+            f.assoc.borrow_mut()[id as usize] = entries;
+        }
+        Val { tag: 0x28, data: id }
     }
 
     fn locate_type(&self, f: &Frame, kind: Val, container: Val) -> Val {
@@ -3046,6 +3300,40 @@ fn roll_text(vm: &Vm<'_>, text: &str) -> Result<f32, String> {
         };
         Ok(roll_dice(vm, 1.0, sides as f32))
     }
+}
+
+fn hexv(c: u8) -> i32 {
+    match c {
+        b'0'..=b'9' => (c - b'0') as i32,
+        b'a'..=b'f' => (c - b'a') as i32 + 10,
+        b'A'..=b'F' => (c - b'A') as i32 + 10,
+        _ => -1,
+    }
+}
+
+/// Percent-decode with `+` as space, as BYOND reads params text. An invalid
+/// `%` escape passes through literally, like the stock client's reader.
+fn params_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() && hexv(bytes[i + 1]) >= 0 && hexv(bytes[i + 2]) >= 0 => {
+                out.push((hexv(bytes[i + 1]) * 16 + hexv(bytes[i + 2])) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub(crate) fn format_sigfigs(x: f32, digits: f32) -> String {

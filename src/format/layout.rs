@@ -2,18 +2,96 @@
 
 use crate::binary::{parse_grid, Header, Reader};
 
+/// Locate the odd view diameter stored just after the world header. The number
+/// of fields between `tick_millis` and `view_size` varies with the DMB profile
+/// (small-ID and large-ID 516 builds differ by eleven bytes), so scan the short
+/// window for the characteristic duplicated odd byte pair instead of using a
+/// fixed offset. Values of 0/1 and `0xff` are header Sentinels, not view sizes.
+fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (usize, (i32, i32)) {
+    let end = start.saturating_add(64).min(data.len());
+    for at in start..end.saturating_sub(1) {
+        let diameter = data[at];
+        if (3..=101).contains(&diameter)
+            && diameter % 2 == 1
+            && data[at + 1] == diameter
+        {
+            if debug {
+                eprintln!("[layout] view_offset=0x{at:x} view_size=({diameter},{diameter})");
+            }
+            return (at, (i32::from(diameter), i32::from(diameter)));
+        }
+    }
+    if debug {
+        eprintln!("[layout] view_size not found after 0x{start:x}; using (15,15)");
+    }
+    (start, (15, 15))
+}
+
 pub(crate) struct ClassInfo {
     pub(crate) name: u32,
     pub(crate) parent: u32,
     pub(crate) obj_name: u32,
     pub(crate) flags: u32,
     pub(crate) atom_flags: u8,
+    pub(crate) icon: u32,
+    pub(crate) icon_state: u32,
+    pub(crate) layer: f32,
     pub(crate) var_table: u32,
     pub(crate) initialized_vars: u32,
     pub(crate) initializer: u32,
     pub(crate) var_list: u32,
     pub(crate) overrides: u32,
     pub(crate) entry_off: usize,
+}
+
+/// Small-ID GEN 516 class entries are 56 bytes, plus four bytes when the
+/// `dmSpecialType` byte is 0x0f. The older Eden-shaped parser does not apply to
+/// this profile: it consumes optional transform/colour blocks that are not
+/// present here and desynchronises after the first class.
+fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)> {
+    let u16at = |off: usize| -> Option<u32> {
+        Some(u16::from_le_bytes(data.get(start + off..start + off + 2)?.try_into().ok()?) as u32)
+    };
+    let u32at = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(data.get(start + off..start + off + 4)?.try_into().ok()?))
+    };
+    let name = u16at(0x00)?;
+    let parent = u16at(0x02)?;
+    let obj_name = u16at(0x04)?;
+    let icon = u16at(0x08)?;
+    let icon_state = u16at(0x0A)?;
+    let atom_flags = *data.get(start + 0x0C)?;
+    let special = *data.get(start + 0x0D)?;
+    let shift = if special == 0x0F { 4usize } else { 0usize };
+    let flags = u32at(0x1C + shift)?;
+    let initializer = u16at(0x24 + shift)?;
+    let initialized_vars = u16at(0x26 + shift)?;
+    let var_table = u16at(0x28 + shift)?;
+    let layer = f32::from_bits(u32at(0x30 + shift)?);
+    let overrides = u16at(0x36 + shift)?;
+    Some((
+        ClassInfo {
+            name,
+            parent,
+            obj_name,
+            flags,
+            atom_flags,
+            icon,
+            icon_state,
+            layer,
+            var_table,
+            initialized_vars,
+            initializer,
+            var_list: 0xFFFF,
+            overrides,
+            entry_off: start,
+        },
+        start + 0x38 + shift,
+    ))
+}
+
+fn small_516_profile(h: &Header) -> bool {
+    h.vgen >= 516 && !h.large && h.rhs >= 500
 }
 
 pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<ClassInfo>, usize)> {
@@ -24,6 +102,12 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
     }
     let mut out = Vec::with_capacity(n.min(65536));
     for _ in 0..n {
+        if small_516_profile(h) {
+            let (entry, next) = parse_class_small_516(data, r.p)?;
+            r.p = next;
+            out.push(entry);
+            continue;
+        }
         let name = r.id(h.large);
         let parent = r.id(h.large);
         let obj_name = r.id(h.large);
@@ -79,7 +163,7 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
         if r.p > data.len() {
             return None;
         }
-        out.push(ClassInfo { name, parent, obj_name, flags, atom_flags: 0, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, entry_off: 0 });
+        out.push(ClassInfo { name, parent, obj_name, flags, atom_flags: 0, icon: 0xFFFF, icon_state: 0xFFFF, layer: 0.0, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, entry_off: 0 });
     }
     Some((out, r.p))
 }
@@ -138,7 +222,9 @@ pub(crate) fn skip_string_entry(data: &[u8], base: usize, p: &mut usize) -> Opti
 }
 
 pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
+    let debug = std::env::var_os("DM_DEBUG_LAYOUT").is_some();
     let (_, _, _, _, post_str) = parse_grid(data, h);
+    if debug { eprintln!("[layout] post_str=0x{:x}", post_str); }
     let mut r = Reader::new(data, post_str);
 
     // classes
@@ -150,14 +236,20 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     let mut class_list: Vec<ClassInfo> = Vec::with_capacity(class_count.min(65536));
     let profile516 = h.large && h.vgen >= 516 && h.rhs >= 516;
     for _ in 0..class_count {
+        if small_516_profile(h) {
+            let (entry, next) = parse_class_small_516(data, r.p)?;
+            r.p = next;
+            class_list.push(entry);
+            continue;
+        }
         if profile516 {
             let entry_start = r.p;
             let cname = r.u32();
             let cparent = r.u32();
             let cobj = r.u32();
             let _desc = r.u32();
-            let _icon = r.u32();
-            let _icon_state = r.u32();
+            let icon = r.u32();
+            let icon_state = r.u32();
             let _dir = r.u8();
             let special = r.u8();
             let sh = if special == 0x0F { 4usize } else { 0usize };
@@ -211,12 +303,19 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             } else {
                 0xFFFF
             };
+            // The cached atom layer is an unaligned f32 after the optional
+            // special-type block. Like the table offsets below, its position
+            // shifts by four bytes when `dmSpecialType` is 0x0f.
+            let layer = f32::from_bits(read_u32(entry_start + 0x4E + sh));
             class_list.push(ClassInfo {
                 name: cname,
                 parent: cparent,
                 obj_name: cobj,
                 flags: 0,
                 atom_flags: data[entry_start + 0x24 + sh],
+                icon,
+                icon_state,
+                layer,
                 var_table: 0,
                 initialized_vars,
                 initializer,
@@ -230,8 +329,8 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         let cparent = r.id(h.large);
         let cobj = r.id(h.large);
         r.id(h.large); // desc
-        r.id(h.large); // icon
-        r.id(h.large); // iconState
+        let icon = r.id(h.large);
+        let icon_state = r.id(h.large);
         r.u8(); // direction
         if h.vgen >= 307 {
             let st = r.u8();
@@ -263,7 +362,8 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         let mut atom_flags = 0;
         let mut var_list = 0xFFFFu32;
         let mut overrides = 0xFFFFu32;
-        if h.vgen >= 516 {
+        let mut layer = 0.0f32;
+        if profile516 {
             atom_flags = data.get(r.p - 4).copied().unwrap_or(0);
             r.u32(); // +0x20 unknown
             let mut tail_ids = [0u32; 6];
@@ -273,12 +373,12 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             initializer = tail_ids[2];
             overrides = tail_ids[3];
             var_list = tail_ids[4];
-            r.f32(); // layer
+            layer = r.f32();
             r.u16();
             r.u16();
         } else {
             if h.vgen >= 267 {
-                r.f32();
+                layer = r.f32();
             }
             if h.rhs >= 500 {
                 let has = r.u8();
@@ -309,6 +409,9 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             obj_name: cobj,
             flags: 0,
             atom_flags,
+            icon,
+            icon_state,
+            layer,
             var_table,
             initialized_vars,
             initializer,
@@ -317,6 +420,8 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             entry_off: 0,
         });
     }
+
+    if debug { eprintln!("[layout] classes_end=0x{:x}", r.p); }
 
     // mobtypes
     let mobtypes = r.p;
@@ -339,6 +444,8 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         }
     }
 
+    if debug { eprintln!("[layout] mobtypes_end=0x{:x} count={}", r.p, mobtype_count); }
+
     // strings
     let strings = r.p;
     let string_count = r.id(h.large) as usize;
@@ -349,6 +456,8 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     for _ in 0..string_count {
         skip_string_entry(data, h.base, &mut sp)?;
     }
+    if debug { eprintln!("[layout] strings_end=0x{:x} count={}", sp, string_count); }
+
     // string table hash
     if h.vgen >= 468 && sp + 4 <= data.len() {
         sp += 4;
@@ -356,6 +465,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
 
     // lists
     let lists = sp;
+    if debug { eprintln!("[layout] lists=0x{:x}", lists); }
     let mut lr = Reader::new(data, lists);
     let list_count = lr.id(h.large) as usize;
     if list_count == 0 || list_count > 4_000_000 {
@@ -483,12 +593,12 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         world.id(h.large);
     }
     let tick_millis = world.u32();
-    let view_offset = map_add_end + 9 * id_bytes + 17;
-    let view_size = data
-        .get(view_offset..view_offset + 2)
-        .filter(|_| h.vgen >= 516)
-        .map(|dims| (i32::from(dims[1]), i32::from(dims[0])))
-        .unwrap_or((15, 15));
+    if debug { eprintln!("[layout] map_add_end=0x{:x}", map_add_end); }
+    let (_, view_size) = if h.vgen >= 516 {
+        discover_view_size(data, map_add_end + 9 * id_bytes, debug)
+    } else {
+        (0, (15, 15))
+    };
     Some(Layout {
         class_list,
         inst_list,
@@ -498,6 +608,174 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         mobtype_count,
         mob_classes,
         strings,
+        string_count,
+        lists,
+        procs,
+        vars,
+        sb7,
+        instances,
+        instances_end: ir.p,
+        map_add,
+        map_add_end,
+        view_size,
+        world_name,
+        world_turf,
+        world_area,
+        global_initializer,
+        tick_millis,
+    })
+}
+
+/// Build a usable layout when the pre-string tables cannot be walked (GEN 516
+/// small-ID worlds have an undocumented mobtype layout), but the string and
+/// table boundaries were found by `--auto`. Only the tail after the list table
+/// is parsed here; class records come from `parse_classes`.
+pub(crate) fn compute_layout_from_offsets(
+    data: &[u8],
+    h: &Header,
+    class_list: Vec<ClassInfo>,
+    classes: usize,
+    string_start: usize,
+    string_count: usize,
+    lists: usize,
+    procs: usize,
+) -> Option<Layout> {
+    let debug = std::env::var_os("DM_DEBUG_LAYOUT").is_some();
+    let mut lr = Reader::new(data, lists);
+    let list_count = lr.id(h.large) as usize;
+    if list_count == 0 || list_count > 4_000_000 {
+        return None;
+    }
+    for _ in 0..list_count {
+        let n = lr.u16() as usize;
+        for _ in 0..n {
+            lr.id(h.large);
+        }
+        if lr.p > data.len() {
+            return None;
+        }
+    }
+
+    let mut pr = Reader::new(data, procs);
+    let proc_count = pr.id(h.large) as usize;
+    if proc_count == 0 || proc_count > 1_000_000 {
+        return None;
+    }
+    for _ in 0..proc_count {
+        if h.vgen >= 224 || h.large {
+            pr.id(h.large);
+        }
+        pr.id(h.large);
+        pr.id(h.large);
+        pr.id(h.large);
+        pr.u8();
+        pr.u8();
+        let flags = pr.u8();
+        if flags >= 0x80 {
+            pr.u32();
+            pr.u8();
+        }
+        pr.id(h.large);
+        pr.id(h.large);
+        pr.id(h.large);
+        if pr.p > data.len() {
+            return None;
+        }
+    }
+
+    let vars = pr.p;
+    let mut vr = Reader::new(data, vars);
+    let var_count = vr.id(h.large) as usize;
+    if var_count > 1_000_000 {
+        return None;
+    }
+    for _ in 0..var_count {
+        vr.u8();
+        vr.u32();
+        vr.id(h.large);
+    }
+    if h.vgen >= 512 && h.lhs >= 512 {
+        vr.u32();
+    }
+
+    let sb7 = vr.p;
+    let mut sr = Reader::new(data, sb7);
+    let sb7_count = sr.id(h.large) as usize;
+    if sb7_count > 1_000_000 {
+        return None;
+    }
+    for _ in 0..sb7_count {
+        sr.id(h.large);
+    }
+
+    let instances = sr.p;
+    let mut ir = Reader::new(data, instances);
+    let inst_count = ir.id(h.large) as usize;
+    if inst_count > 1_000_000 {
+        return None;
+    }
+    let mut inst_list = Vec::with_capacity(inst_count.min(65536));
+    for _ in 0..inst_count {
+        let tag = ir.u8();
+        let val = ir.u32();
+        ir.id(h.large);
+        if ir.p > data.len() {
+            return None;
+        }
+        // Without a mobtype table, a mob instance's `val` is already the class
+        // id in the small-ID profile.
+        inst_list.push((tag, val));
+    }
+
+    let mut map_add = Vec::new();
+    let map_add_start = ir.p;
+    let mut map_add_end = map_add_start;
+    if map_add_start + 4 <= data.len() {
+        let mut mr = Reader::new(data, map_add_start);
+        let mac = mr.u32() as usize;
+        if mac <= 4_000_000 {
+            for _ in 0..mac {
+                let off = mr.u16();
+                let inst = mr.id(h.large);
+                map_add.push((off, inst));
+                if mr.p > data.len() {
+                    map_add.clear();
+                    break;
+                }
+            }
+            map_add_end = mr.p;
+        }
+    }
+
+    let id_bytes = if h.large { 4 } else { 2 };
+    let mut world = Reader::new(data, map_add_end + id_bytes);
+    let world_turf = world.id(h.large);
+    let world_area = world.id(h.large);
+    world.id(h.large);
+    let global_initializer = world.id(h.large);
+    world.id(h.large);
+    let world_name = world.id(h.large);
+    if h.vgen < 368 {
+        world.id(h.large);
+    }
+    let tick_millis = world.u32();
+    if debug { eprintln!("[layout] map_add_end=0x{:x}", map_add_end); }
+    let (_, view_size) = if h.vgen >= 516 {
+        discover_view_size(data, map_add_end + 9 * id_bytes, debug)
+    } else {
+        (0, (15, 15))
+    };
+
+    let class_count = class_list.len();
+    Some(Layout {
+        class_list,
+        inst_list,
+        classes,
+        class_count,
+        mobtypes: 0,
+        mobtype_count: 0,
+        mob_classes: Vec::new(),
+        strings: string_start.saturating_sub(id_bytes),
         string_count,
         lists,
         procs,

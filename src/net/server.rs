@@ -1,0 +1,1115 @@
+//! Single-threaded TCP game server. One thread owns the listener and every
+//! client socket (all non-blocking), so no locks are needed and the VM on the
+//! main thread can drive it between polls.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::bytes::le32;
+use super::cipher::{decrypt_body, encrypt_body};
+use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
+use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
+use super::messages::*;
+use super::resource::{make_data, make_offer, build_bundle, BundleFile};
+use super::tg_login;
+use super::wire::WireWorld;
+use super::world;
+
+const RES_CHUNK: usize = 1400;
+
+fn wire_log_enabled() -> bool {
+    std::env::var_os("RUSTYOND_WIRE_LOG").is_some()
+}
+
+fn hex_dump(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 3);
+    for x in b {
+        s.push_str(&format!("{x:02x} "));
+    }
+    s
+}
+
+/// Read one percent-encoded query value from a `0x0081` topic href.
+fn topic_param<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+    let href = body[..end].strip_prefix(b"?").unwrap_or(&body[..end]);
+    let mut part_iter = href.split(|&b| b == b'&').skip_while(|part| {
+        part.len() <= key.len() || &part[..key.len()] != key || part[key.len()] != b'='
+    });
+    part_iter.next().map(|part| &part[key.len() + 1..])
+}
+
+#[derive(Clone, Debug)]
+pub struct ResourceFile {
+    pub id: u32,
+    pub name: String,
+    pub kind: u8,
+    pub data: Vec<u8>,
+}
+
+impl ResourceFile {
+    pub fn new(name: &str, data: Vec<u8>) -> Self {
+        Self { id: super::resource::res_id(&data), name: name.into(), kind: 0, data }
+    }
+}
+
+/// A decoded status-panel/command-bar verb click waiting for the VM tick.
+#[derive(Clone, Debug)]
+pub struct VerbIvocation {
+    pub client: usize,
+    pub id: u16,
+    pub src_kind: u8,
+    pub src_ref: u32,
+    pub self_ref: u32,
+    pub args: Vec<VerbArg>,
+}
+
+#[derive(Clone)]
+pub struct ServerConfig {
+    pub listen: SocketAddr,
+    /// Server protocol major version reported in the handshake reply.
+    pub version: u32,
+    /// FormatFlags word in the 0x003b config frame.
+    pub world_flags: u32,
+    pub skin: String,
+    pub hub: String,
+    /// The world's resource availability list. Ordinals are indices in this vec.
+    pub resources: Vec<ResourceFile>,
+    /// True when `resources` follows the captured stock TG `0x000e` order.
+    pub stock_manifest: bool,
+    /// Lines sent as 0x00a7 output to the default control after login.
+    pub motd: Vec<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:4000".parse().unwrap(),
+            version: 516,
+            world_flags: 0x2100,
+            skin: String::new(),
+            hub: String::new(),
+            resources: Vec::new(),
+            stock_manifest: false,
+            motd: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Handshake,
+    AwaitingLogin,
+    Active,
+}
+
+struct Transfer {
+    total: u32,
+    payload: Vec<u8>,
+}
+
+struct Client {
+    stream: TcpStream,
+    addr: SocketAddr,
+    reader: C2sFrameReader,
+    out: Vec<u8>,
+    phase: Phase,
+    key: Option<u32>,
+    seq: u16,
+    res_ordinals: Vec<u32>,
+    transfers: HashMap<u32, Transfer>,
+    sent_refresh: bool,
+    sent_login_tail: bool,
+    topic_init_sent: bool,
+    vm_bound: bool,
+    keepalive: u16,
+    last_keepalive: Instant,
+    connected: Instant,
+    peer_log: Vec<String>,
+    player_x: u16,
+    player_y: u16,
+    player_dir: u8,
+    self_ref: u32,
+}
+
+impl Client {
+    fn new(stream: TcpStream, addr: SocketAddr) -> Self {
+        Self {
+            stream,
+            addr,
+            reader: C2sFrameReader::new(),
+            out: Vec::new(),
+            phase: Phase::Handshake,
+            key: None,
+            seq: 1,
+            res_ordinals: Vec::new(),
+            transfers: HashMap::new(),
+            sent_refresh: false,
+            sent_login_tail: false,
+            topic_init_sent: false,
+            vm_bound: false,
+            keepalive: 0,
+            last_keepalive: Instant::now(),
+            connected: Instant::now(),
+            peer_log: Vec::new(),
+            player_x: world::START_X,
+            player_y: world::START_Y,
+            player_dir: world::DIR_SOUTH,
+            self_ref: 0,
+        }
+    }
+
+    fn log(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        if self.peer_log.len() < 64 {
+            self.peer_log.push(s);
+        }
+    }
+
+    /// Queue an encrypted s2c frame.
+    fn send(&mut self, typ: u16, plain: &[u8]) {
+        let Some(key) = self.key else { return };
+        let body = encrypt_body(plain, key);
+        if let Some(frame) = encode_frame(typ, &body) {
+            if wire_log_enabled() {
+                eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
+            }
+            self.out.extend_from_slice(&frame);
+        }
+    }
+
+    fn send_raw_frame(&mut self, typ: u16, encrypted_body: Vec<u8>) {
+        if let Some(frame) = encode_frame(typ, &encrypted_body) {
+            if wire_log_enabled() {
+                eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
+            }
+            self.out.extend_from_slice(&frame);
+        }
+    }
+
+    /// Flush as much of the output buffer as the socket accepts.
+    fn flush(&mut self) -> io::Result<()> {
+        while !self.out.is_empty() {
+            match self.stream.write(&self.out) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
+                Ok(n) => {
+                    self.out.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Called on the server thread for every plaintext c2s frame after login.
+pub type FrameHook = dyn FnMut(usize, u16, &[u8]);
+
+pub struct Server {
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+    clients: Vec<Client>,
+    hook: Option<Box<FrameHook>>,
+    world: Option<Arc<WireWorld>>,
+    verbs: Vec<VerbIvocation>,
+    /// VM object id of the listen mode's synthetic `/client`, for routing
+    /// VM-queued client messages to the connection.
+    vm_client: u32,
+    /// c2s 0x00a9 winget answers: (req id, decoded value), oldest first.
+    winget_replies: Vec<(u32, String)>,
+    /// Resources stamped after boot (browse_rsc of files outside the .rsc).
+    /// Their ordinals continue after `config.resources`.
+    dynamic_resources: Vec<ResourceFile>,
+}
+
+impl Server {
+    pub fn bind(config: ServerConfig) -> io::Result<Self> {
+        let listener = TcpListener::bind(config.listen)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener, config: Arc::new(config), clients: Vec::new(), hook: None, world: None,
+            verbs: Vec::new(), vm_client: 0, winget_replies: Vec::new(), dynamic_resources: Vec::new(),
+        })
+    }
+
+    /// Install the VM-derived world snapshot used by every new client.
+    pub fn set_world(&mut self, world: WireWorld) {
+        for client in &mut self.clients {
+            if client.phase == Phase::Handshake {
+                client.player_x = world.player.x;
+                client.player_y = world.player.y;
+                client.player_dir = world.player.dir;
+            }
+        }
+        self.world = Some(Arc::new(world));
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// Bound address, useful when `config.listen` uses port 0.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub fn set_frame_hook(&mut self, hook: Box<FrameHook>) {
+        self.hook = Some(hook);
+    }
+
+    /// Verbs decoded since the previous poll, for the main thread to dispatch.
+    pub fn take_verbs(&mut self) -> Vec<VerbIvocation> {
+        std::mem::take(&mut self.verbs)
+    }
+
+    /// Winget answers decoded since the previous poll: (req id, value).
+    pub fn take_winget_replies(&mut self) -> Vec<(u32, String)> {
+        std::mem::take(&mut self.winget_replies)
+    }
+
+    /// Remember the VM object id of the synthetic `/client` the listen loop
+    /// dispatches through, so VM-queued messages reach this connection.
+    pub fn set_vm_client(&mut self, object: u32) {
+        self.vm_client = object;
+    }
+
+    /// Send a frame to the clients a VM outbound action targets: the ids name
+    /// `/client` objects; an empty slice is a `world` broadcast.
+    pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
+        for c in &mut self.clients {
+            if c.phase != Phase::Active {
+                continue;
+            }
+            if targets.is_empty() || targets.contains(&self.vm_client) {
+                c.send(typ, body);
+            }
+        }
+    }
+
+    /// Stamp a runtime file (browse_rsc) into the resource manifest after boot.
+    /// Returns its absolute ordinal; declaration answers serve it from here.
+    pub fn add_dynamic_resource(&mut self, file: ResourceFile) -> u32 {
+        let ordinal = (self.config.resources.len() + self.dynamic_resources.len()) as u32;
+        self.dynamic_resources.push(file);
+        ordinal
+    }
+
+    /// The absolute ordinal of a resource by content id, across the static and
+    /// dynamic manifests. `None` when the bytes were never stamped.
+    pub fn resource_ordinal(&self, id: u32) -> Option<u32> {
+        self.config.resources.iter().position(|r| r.id == id).map(|i| i as u32)
+            .or_else(|| {
+                self.dynamic_resources.iter().position(|r| r.id == id)
+                    .map(|i| (self.config.resources.len() + i) as u32)
+            })
+    }
+
+    /// 0x00fe browse_rsc record: [ordinal u32][cache name cstring]. The client
+    /// caches the file under `name` and pulls the bytes by ordinal.
+    pub fn send_browse_rsc(&mut self, ordinal: u32, name: &str) {
+        let body = browse_rsc(&[(ordinal, name)]);
+        for c in &mut self.clients {
+            if c.phase == Phase::Active {
+                c.send(S2C_BROWSE_RSC, &body);
+            }
+        }
+    }
+
+    /// s2c 0x00a9 winget query; the client's answer resumes the parked VM task.
+    pub fn send_winget_query(&mut self, control: &str, prop: &str, req: u32) {
+        let body = winget_query(control, prop, req, 0);
+        for c in &mut self.clients {
+            if c.phase == Phase::Active {
+                c.send(S2C_WINGET, &body);
+            }
+        }
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    pub fn client_addr(&self, i: usize) -> Option<SocketAddr> {
+        self.clients.get(i).map(|c| c.addr)
+    }
+
+    /// One pass: accept new clients, read and handle frames, send keepalives, flush.
+    pub fn poll(&mut self, timeout: Duration) -> io::Result<()> {
+        let mut had_work = false;
+        loop {
+            match self.listener.accept() {
+                Ok((s, addr)) => {
+                    s.set_nonblocking(true)?;
+                    let _ = s.set_nodelay(true);
+                    let c = Client::new(s, addr);
+                    eprintln!("[net] connect {}", c.addr);
+                    self.clients.push(c);
+                    had_work = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let mut closed = Vec::new();
+
+        // 1. Read bytes into each client's frame reader.
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            let mut buf = [0u8; 65536];
+            loop {
+                match client.stream.read(&mut buf) {
+                    Ok(0) => {
+                        closed.push(i);
+                        break;
+                    }
+                    Ok(n) => {
+                        if wire_log_enabled() {
+                            eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
+                        }
+                        client.reader.feed(&buf[..n]);
+                        had_work = true;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if wire_log_enabled() {
+                            eprintln!("[net] !! {} read error: {e}", client.addr);
+                        }
+                        client.log(format!("read error: {e}"));
+                        closed.push(i);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Drain complete frames. Collect them first so the mutable borrow of
+        //    `self.clients` ends before `handle_frame` mutably borrows `self`.
+        let mut frames: Vec<Vec<(u16, Frame)>> = vec![Vec::new(); self.clients.len()];
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            loop {
+                match client.reader.next() {
+                    Ok(Some(item)) => frames[i].push(item),
+                    Ok(None) => break,
+                    Err(e) => {
+                        if wire_log_enabled() {
+                            eprintln!("[net] !! {} framing error: {e}", client.addr);
+                        }
+                        client.log(format!("framing error: {e}"));
+                        closed.push(i);
+                        break;
+                    }
+                }
+            }
+        }
+        for (i, fs) in frames.into_iter().enumerate() {
+            if closed.contains(&i) {
+                continue;
+            }
+            for (seq, f) in fs {
+                let err = self.handle_frame(i, seq, f);
+                if let Err(e) = err {
+                    if wire_log_enabled() {
+                        eprintln!("[net] !! {} handle error: {e}", self.clients[i].addr);
+                    }
+                    self.clients[i].log(e);
+                    closed.push(i);
+                    break;
+                }
+            }
+        }
+
+        // 3. Keepalives and writes.
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            if closed.contains(&i) {
+                continue;
+            }
+            if client.phase == Phase::Active && client.last_keepalive.elapsed() >= Duration::from_secs(2) {
+                client.last_keepalive = Instant::now();
+                client.keepalive = client.keepalive.wrapping_add(1);
+                client.send(S2C_WORLDSTATE, &[0u8; 12]);
+            }
+            if let Err(e) = client.flush() {
+                if wire_log_enabled() {
+                    eprintln!("[net] !! {} write error: {e}", client.addr);
+                }
+                client.log(format!("write error: {e}"));
+                closed.push(i);
+            }
+        }
+
+        for i in closed.into_iter().rev() {
+            let c = self.clients.remove(i);
+            eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
+        }
+
+        if !had_work {
+            std::thread::sleep(timeout.min(Duration::from_millis(20)));
+        }
+        Ok(())
+    }
+
+    pub fn run_forever(&mut self, mut tick: impl FnMut(&mut Server)) -> io::Result<()> {
+        loop {
+            self.poll(Duration::from_millis(20))?;
+            tick(self);
+        }
+    }
+
+    fn handle_frame(&mut self, idx: usize, seq: u16, f: Frame) -> Result<(), String> {
+        let typ = f.typ;
+
+        // The first handshake is unsequenced and unencrypted. C2sFrameReader
+        // strips the 2-byte sequence from every later frame.
+        if self.clients[idx].phase == Phase::Handshake {
+            if typ != C2S_HANDSHAKE {
+                return Err(format!("expected handshake, got 0x{typ:04x}"));
+            }
+            self.on_handshake(idx, seq, &f.payload)?;
+            return Ok(());
+        }
+
+        // All other bodies are encrypted with K_login, including a reboot
+        // re-handshake (0x0001) on the same connection.
+        let key = self.clients[idx].key.ok_or("no session key")?;
+        let plain = decrypt_body(&f.payload, key).map_err(|_| "bad body checksum".to_string())?;
+        if typ == C2S_HANDSHAKE {
+            self.on_rehandshake(idx, &plain);
+            return Ok(());
+        }
+        if self.clients[idx].phase == Phase::AwaitingLogin {
+            if typ != C2S_LOGIN {
+                return Err(format!("expected 0x1a login, got 0x{typ:04x}"));
+            }
+            self.on_login(idx, &plain);
+            return Ok(());
+        }
+
+        self.on_command(idx, typ, &plain);
+        if let Some(hook) = self.hook.as_mut() {
+            hook(idx, typ, &plain);
+        }
+        Ok(())
+    }
+
+    fn on_handshake(&mut self, idx: usize, seq: u16, body: &[u8]) -> Result<(), String> {
+        let hs = Handshake::decode(body).ok_or("malformed handshake body")?;
+        let base = session_key(&hs);
+        let seq = if seq != 0 { seq } else { hs.first_seq().max(1) };
+        self.establish_key(idx, &hs, seq);
+        let key = self.clients[idx].key.unwrap();
+        self.clients[idx].log(format!(
+            "handshake proto={} build={} seq={} base={:08x} key={:08x}",
+            hs.proto, hs.build(), seq, base, key
+        ));
+        Ok(())
+    }
+
+    /// Send the encrypted 0x0001 reply and install K_login for both directions.
+    fn establish_key(&mut self, idx: usize, hs: &Handshake, seq: u16) {
+        let base = session_key(hs);
+        // Pick a K_login we control and encode the nonce so Fugue derives exactly it.
+        let key = base.wrapping_add(0x1357_9bdf);
+        let nonce = nonce_for_key(base, key);
+        // Stock-style reply: field2=490 and all three flag bytes set. Fugue's
+        // fake-stock servers use exactly this shape, including a 16-byte nonce.
+        // Stock 516.1667 TG sends [1, 1, 3]; the last bit is what makes the
+        // client honour the skin resource in 0x00ef and request missing assets.
+        let reply = make_reply_plain(self.config.version, 490, [1, 1, 3], &nonce);
+        let c = &mut self.clients[idx];
+        c.send_raw_frame(S2C_HANDSHAKE, encrypt_body(&reply, base));
+        c.reader.set_mode(C2sMode::Sequenced);
+        c.key = Some(key);
+        c.seq = seq;
+        c.phase = Phase::AwaitingLogin;
+    }
+
+    /// World reboot: Fugue re-handshakes on the same connection, with the
+    /// 0x0001 body encrypted under the previous K_login.
+    fn on_rehandshake(&mut self, idx: usize, plain: &[u8]) {
+        let Some(hs) = Handshake::decode(plain) else {
+            self.clients[idx].log("malformed reboot handshake");
+            return;
+        };
+        let seq = self.clients[idx].seq;
+        self.establish_key(idx, &hs, seq);
+        self.clients[idx].sent_refresh = false;
+        self.clients[idx].sent_login_tail = false;
+        self.clients[idx].vm_bound = false;
+        self.clients[idx].transfers.clear();
+        self.clients[idx].log("re-handshake (reboot)");
+        self.send_init_burst(idx);
+    }
+
+    fn on_login(&mut self, idx: usize, body: &[u8]) {
+        {
+            let c = &mut self.clients[idx];
+            c.phase = Phase::Active;
+            c.log(format!("login 0x1a ({} bytes)", body.len()));
+        }
+        self.send_init_burst(idx);
+    }
+
+    /// First half of the stock login sequence: config, skin-by-resource,
+    /// resource list, then the empty 0x00cd "continue" frame. Stock DreamDaemon
+    /// sends these before it expects the client's 0x003c resource declaration.
+    fn send_init_burst(&mut self, idx: usize) {
+        {
+            let c = &mut self.clients[idx];
+            if self.config.stock_manifest {
+                c.send(S2C_CONFIG, tg_login::INIT_CONFIG);
+                c.send(S2C_SKIN_RES, tg_login::INIT_SKIN_RES);
+            } else {
+                c.send(S2C_CONFIG, &world_config(self.config.world_flags));
+                c.send(S2C_SKIN_RES, &skin_resource(0xffff_ffff, &self.config.hub, 0));
+            }
+        }
+        let res_entries: Vec<(u32, u8)> = self.config.resources.iter().map(|r| (r.id, r.kind)).collect();
+        if !res_entries.is_empty() {
+            let initial = if self.config.stock_manifest {
+                tg_login::RES_INITIAL.min(res_entries.len())
+            } else {
+                res_entries.len()
+            };
+            let c = &mut self.clients[idx];
+            c.res_ordinals = res_entries.iter().map(|&(id, _)| id).collect();
+            if self.config.stock_manifest {
+                // Stock DD declares only its first 7,324 resources before
+                // 0x00cd; the login fixture appends the rest as the lobby loads.
+                let mut at = 0;
+                for &count in tg_login::RES_INITIAL_CHUNKS {
+                    let end = (at + count).min(initial);
+                    if at < end {
+                        c.send(S2C_RESLIST, &res_list(&res_entries[at..end]));
+                    }
+                    at = end;
+                }
+                if at < initial {
+                    for chunk in res_entries[at..initial].chunks(1000) {
+                        c.send(S2C_RESLIST, &res_list(chunk));
+                    }
+                }
+            } else {
+                // Split large lists so each frame stays well below the extended-escape threshold.
+                for chunk in res_entries.chunks(1000) {
+                    c.send(S2C_RESLIST, &res_list(chunk));
+                }
+            }
+        }
+        {
+            let c = &mut self.clients[idx];
+            c.send(S2C_CLIENT_READY, &[]);
+            for line in &self.config.motd {
+                c.send(S2C_OUTPUT, &output(line, ""));
+            }
+            c.last_keepalive = Instant::now();
+        }
+        if res_entries.is_empty() {
+            self.send_world_burst(idx);
+        }
+    }
+
+    /// Second half of world init, sent after the client has declared/preloaded
+    /// resources (its 0x00b7). The bodies are a capture of stock 516.1667 DD
+    /// running the minimal 12x12 test world, so the client gets a real floor
+    /// grid, the player mob and the second player-shaped obstacle.
+    fn send_world_burst(&mut self, idx: usize) {
+        if self.clients[idx].sent_refresh {
+            return;
+        }
+        let Some(snapshot) = self.world.clone() else {
+            // Regression-fixture path used by the protocol tests, which do not
+            // boot a VM. Production listen mode always installs a snapshot.
+            let c = &mut self.clients[idx];
+            c.sent_refresh = true;
+            c.player_x = world::START_X;
+            c.player_y = world::START_Y;
+            c.player_dir = world::DIR_SOUTH;
+            c.send(0x0037, world::INIT_CONFIG_EXT);
+            c.send(0x00c8, world::INIT_TILE_SIZE);
+            c.send(0x003e, world::INIT_BOUNDS_1);
+            c.send(0x008d, world::INIT_EMPTY_8D);
+            c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
+            c.send(0x0072, world::INIT_WORLD_INFO);
+            c.send(S2C_SELFREF, world::INIT_SELF_REF);
+            c.send(S2C_APPEARANCE, world::APP_MOB);
+            c.send(S2C_REFBIND, world::BIND_MOB);
+            c.send(S2C_APPEARANCE, world::APP_CLIENT);
+            c.send(S2C_CLIENTBIND, world::BIND_CLIENT);
+            c.send(0x003e, world::INIT_BOUNDS_2);
+            c.send(S2C_APPEARANCE, world::APP_FLOOR);
+            c.send(S2C_MAPGRID, world::MAP_GRID);
+            c.send(S2C_APPEARANCE, world::APP_AREA);
+            c.send(S2C_TURFGRID, world::TURF_GRID);
+            c.send(S2C_APPEARANCE, world::APP_OBSTACLE);
+            c.send(S2C_INVIEW, world::INVIEW_OBSTACLE);
+            c.send(S2C_WORLDSTATE, world::WORLDSTATE_INIT);
+            c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
+            c.last_keepalive = Instant::now();
+            return;
+        };
+
+        // Stock DD keeps the new-player client's eye over the lobby spawn while
+        // the splash screen is up. Both captured empty viewport grids are
+        // centred on this tile; the VM's own spawn may still be at (0, 0).
+        let (x, y, dir) = (tg_login::LOBBY_X, tg_login::LOBBY_Y, snapshot.player.dir);
+        let mut appearances: Vec<(u32, Vec<u8>)> = snapshot.appearances.clone();
+        appearances.sort_by_key(|(id, _)| *id);
+
+        {
+            let c = &mut self.clients[idx];
+            c.sent_refresh = true;
+            c.player_x = x;
+            c.player_y = y;
+            c.player_dir = dir;
+            // The stock login capture supplies every skin, browse, verb and
+            // client-bound UI appearance the lobby needs. VM-derived atoms use
+            // low ids (1..617), so they can be sent alongside it; the earlier
+            // crash was the handshake flag, not these appearances.
+            tg_login::for_each_frame(tg_login::LOGIN_A, |typ, body| {
+                if typ == S2C_SELFREF {
+                    if let Some(r) = le32(body) {
+                        c.self_ref = r;
+                    }
+                }
+                c.send(typ, body);
+            });
+            for (_, body) in &appearances {
+                c.send(S2C_APPEARANCE, body);
+            }
+            c.last_keepalive = Instant::now();
+        }
+    }
+
+    /// Apply one arrow-key step. Coordinates on the wire are zero-based, with
+    /// south decreasing y, matching the captured stock-DD movement frames.
+    fn move_player(&mut self, idx: usize, dir: u8) {
+        let snapshot = self.world.clone();
+        let (max_x, max_y) = snapshot.as_ref()
+            .map(|w| (w.width.saturating_sub(1), w.height.saturating_sub(1)))
+            .unwrap_or((world::WORLD_WIDTH - 1, world::WORLD_HEIGHT - 1));
+        let (x, y) = {
+            let c = &self.clients[idx];
+            let mut x = c.player_x;
+            let mut y = c.player_y;
+            match dir {
+                world::DIR_NORTH => y = (y + 1).min(max_y),
+                world::DIR_SOUTH => y = y.saturating_sub(1),
+                world::DIR_EAST => x = (x + 1).min(max_x),
+                world::DIR_WEST => x = x.saturating_sub(1),
+                _ => return,
+            }
+            (x, y)
+        };
+
+        let c = &mut self.clients[idx];
+        c.player_x = x;
+        c.player_y = y;
+        c.player_dir = dir;
+        if let Some(snapshot) = snapshot {
+            // The lobby fixture binds the client to the captured player. Rebind
+            // to the real VM mob the first time the desktop player moves.
+            if !c.vm_bound {
+                c.send(S2C_REFBIND, &snapshot.refbind_body());
+                c.vm_bound = true;
+            }
+            let appid = snapshot.player_appid(dir);
+            if let Some(body) = snapshot.appearance_body(appid) {
+                c.send(S2C_APPEARANCE, body);
+            }
+            c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, false));
+            c.send(S2C_INVIEW, &snapshot.inview_body(x, y));
+        } else {
+            c.send(S2C_APPEARANCE, world::appearance_for_dir(dir));
+            c.send(S2C_WORLDSTATE, &world::worldstate_for_move(dir, x, y));
+        }
+        c.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
+        if wire_log_enabled() {
+            c.log(format!("move dir={dir} to ({x},{y})"));
+        }
+    }
+
+    fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) {
+        match typ {
+            C2S_RESDECLARE => {
+                let ords = parse_res_declare(body);
+                self.answer_declaration(idx, &ords);
+            }
+            C2S_RESOURCE => {
+                if let Some(pull) = parse_resource_pull(body) {
+                    self.answer_pull(idx, &pull);
+                }
+            }
+            C2S_KEEPALIVE => { /* 0x16 echoes keepalive state; nothing to send */ }
+            C2S_IDLE_REPLY => { /* 0x90 answers our 0x8f */ }
+            C2S_PRODUCED => {
+                // Stock DD waits for this before continuing world init.
+                self.send_world_burst(idx);
+            }
+            0x000d => {
+                // In the VM-backed path the stock login fixture sends the
+                // matching refbind and 0x0018 after 0x0019. The fallback path
+                // used by protocol tests still needs them here.
+                if self.world.is_none() {
+                    let c = &mut self.clients[idx];
+                    c.send(S2C_REFBIND, world::BIND_MOB);
+                    c.send(0x0018, &[]);
+                }
+            }
+            0x0019 => {
+                let has_world = self.world.is_some();
+                let already_sent = self.clients[idx].sent_login_tail;
+                if has_world && !already_sent {
+                    self.clients[idx].sent_login_tail = true;
+                    self.clients[idx].vm_bound = false;
+                    let c = &mut self.clients[idx];
+                    tg_login::for_each_frame(tg_login::LOGIN_B, |typ, body| c.send(typ, body));
+                    c.player_x = tg_login::LOBBY_X;
+                    c.player_y = tg_login::LOBBY_Y;
+                    c.last_keepalive = Instant::now();
+                }
+            }
+            0x0081 => {
+                let href = String::from_utf8_lossy(body).into_owned();
+                let c = &mut self.clients[idx];
+                c.log(format!("topic {href:?}"));
+                // TG's tgui browsers ask for their initial state with `ready`.
+                // Stock DD answers with one large output burst; replaying it
+                // here is what populates chat and the status/verb panel.
+                if topic_param(body, b"type") == Some(&b"ready"[..]) && !c.topic_init_sent {
+                    c.topic_init_sent = true;
+                    tg_login::for_each_frame(tg_login::TOPIC_INIT, |typ, frame| c.send(typ, frame));
+                    c.log(format!(
+                        "sent {} bytes of tgui topic init",
+                        tg_login::TOPIC_INIT.len()
+                    ));
+                }
+            }
+            0x00a9 => {
+                // Reply to our winget query: [value\0][reqid u32], backslashes
+                // doubled. The stock client must answer or the DM proc parks.
+                if let Some(value_end) = body.iter().position(|&b| b == 0) {
+                    let raw = String::from_utf8_lossy(&body[..value_end]);
+                    let value = raw.replace("\\\\", "\\");
+                    let req_id = body
+                        .get(value_end + 1..value_end + 5)
+                        .and_then(le32);
+                    if let Some(req_id) = req_id {
+                        self.clients[idx].log(format!("winget answer {value:?} reqid={req_id}"));
+                        self.winget_replies.push((req_id, value));
+                    }
+                }
+            }
+            0x0092 => {
+                // Alert answer: [id u32][\0].
+                if body.len() >= 4 {
+                    self.clients[idx].log(format!("alert answer id={}", u32::from_le_bytes(body[..4].try_into().unwrap())));
+                }
+            }
+            0x0062 => {
+                // Input answer: [value\0][id u32] or the cancel bytes.
+                self.clients[idx].log(format!("input answer ({} bytes)", body.len()));
+            }
+            0x00fc => {
+                if let Some(req) = parse_measure_text(body) {
+                    let w = (req.text.chars().count() * 8).min(req.width.max(1) as usize).min(0xffff) as u16;
+                    self.clients[idx].send(S2C_MEASURE_TEXT, &measure_text_reply(w, 16, req.id));
+                }
+            }
+            C2S_INPUT => {
+                if let Some(cmd) = parse_input(body) {
+                    self.clients[idx].log(format!("input {cmd:?}"));
+                    match cmd {
+                        InputCommand::Move { dir } => self.move_player(idx, dir),
+                        InputCommand::Verb { id, src_kind, src_ref, args } => {
+                            let self_ref = self.clients[idx].self_ref;
+                            self.clients[idx].log(format!(
+                                "verb id={id} src_kind={src_kind} src_ref={src_ref} self={}",
+                                src_ref == self_ref
+                            ));
+                            self.verbs.push(VerbIvocation {
+                                client: idx,
+                                id,
+                                src_kind,
+                                src_ref,
+                                self_ref,
+                                args,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
+            _ => {}
+        }
+    }
+
+    fn answer_declaration(&mut self, idx: usize, ords: &[u32]) {
+        if ords.is_empty() {
+            return;
+        }
+        let static_count = self.config.resources.len();
+        let files: Vec<BundleFile> = ords
+            .iter()
+            .filter_map(|&ord| {
+                self.config.resources.get(ord as usize)
+                    .or_else(|| self.dynamic_resources.get(ord as usize - static_count))
+            })
+            .map(|r| BundleFile { id: r.id, name: r.name.clone(), data: r.data.clone() })
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let payload = build_bundle(&files);
+        let total = 1 + ((payload.len() + RES_CHUNK - 1) / RES_CHUNK) as u32;
+        let rid = files[0].id;
+        let c = &mut self.clients[idx];
+        c.send(
+            S2C_RESOURCE,
+            &make_offer(rid, total, payload.len() as u32, 0, "resources.bundle", "load_rsc"),
+        );
+        c.transfers.insert(rid, Transfer { total, payload });
+    }
+
+    fn answer_pull(&mut self, idx: usize, pull: &ResourcePull) {
+        let c = &mut self.clients[idx];
+        let Some(t) = c.transfers.get(&pull.rid) else { return };
+        let total = t.total;
+        let payload_len = t.payload.len();
+        if pull.next_pkt == 0 || pull.next_pkt >= total {
+            return;
+        }
+        let pkt = pull.next_pkt;
+        let off = ((pkt - 1) as usize) * RES_CHUNK;
+        let end = (off + RES_CHUNK).min(payload_len);
+        if off >= payload_len {
+            return;
+        }
+        let body = make_data(pull.rid, pkt, total, off as u32, &t.payload[off..end]);
+        c.send(S2C_RESOURCE, &body);
+        if pkt + 1 >= total {
+            c.transfers.remove(&pull.rid);
+        }
+    }
+
+    // ---- broadcast helpers -------------------------------------------------
+
+    pub fn broadcast_output(&mut self, value: &str, control: &str) {
+        let body = output(value, control);
+        for c in &mut self.clients {
+            if c.phase == Phase::Active {
+                c.send(S2C_OUTPUT, &body);
+            }
+        }
+    }
+
+    pub fn broadcast_winset(&mut self, control: &str, props: &str) {
+        let body = winset(control, props);
+        for c in &mut self.clients {
+            if c.phase == Phase::Active {
+                c.send(S2C_WINSET, &body);
+            }
+        }
+    }
+
+    pub fn broadcast_browse(&mut self, html: &str, params: &str) {
+        let body = browse(html, params, false);
+        for c in &mut self.clients {
+            if c.phase == Phase::Active {
+                c.send(S2C_BROWSE, &body);
+            }
+        }
+    }
+
+    pub fn broadcast_config(&mut self, flags: u32) {
+        let body = world_config(flags);
+        for c in &mut self.clients {
+            if c.phase == Phase::Active {
+                c.send(S2C_CONFIG, &body);
+            }
+        }
+    }
+
+    /// Send a whole-file resource push (0x009f offer + packets) with an optional
+    /// "##action=..." directive in the offer params.
+    pub fn push_resource(&mut self, file: &ResourceFile, params: &str) {
+        let payload = file.data.clone();
+        let total = 1 + ((payload.len() + RES_CHUNK - 1) / RES_CHUNK) as u32;
+        let offer = make_offer(file.id, total, payload.len() as u32, file.kind, &file.name, params);
+        for c in &mut self.clients {
+            if c.phase != Phase::Active {
+                continue;
+            }
+            c.send(S2C_RESOURCE, &offer);
+            c.transfers.insert(file.id, Transfer { total, payload: payload.clone() });
+        }
+    }
+
+    /// Send a world reboot / session-end frame to every client.
+    pub fn broadcast_session_end(&mut self, reason: u16, version: u32) {
+        let body = session_end(reason, version);
+        for c in &mut self.clients {
+            c.send(S2C_SESSION_END, &body);
+        }
+    }
+
+    pub fn broadcast_reboot(&mut self) {
+        for c in &mut self.clients {
+            c.send(S2C_DISCONNECT, &[]);
+        }
+    }
+
+    pub fn peer_log(&self, idx: usize) -> &[String] {
+        self.clients.get(idx).map(|c| c.peer_log.as_slice()).unwrap_or(&[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::cipher::decrypt_body;
+    use super::super::frame::{encode_c2s, encode_frame, FrameReader};
+    use super::super::handshake::login_key;
+    use super::super::resource::make_pull;
+
+    fn recv_frame(stream: &mut TcpStream, reader: &mut FrameReader) -> Frame {
+        loop {
+            if let Some(f) = reader.next().unwrap() {
+                return f;
+            }
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            assert_ne!(n, 0, "server closed the connection");
+            reader.feed(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn mock_client_handshake_login_and_resource_pull() {
+        let data = vec![0x5a; 3000];
+        let res = ResourceFile::new("icon.dmi", data.clone());
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: vec![res.clone()],
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = FrameReader::new();
+
+        // 1. Unsequenced, unencrypted 0x0001 handshake.
+        let hs = Handshake {
+            proto: 516,
+            field2: 276,
+            field3: 0x1122_3344,
+            tail: 0x4000,
+            extended: true,
+            extra1: (0x0694 << 16) | 7,
+            extra2: 0,
+        };
+        let base = session_key(&hs);
+        stream.write_all(&encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap()).unwrap();
+        server.poll(Duration::ZERO).unwrap();
+
+        let reply = recv_frame(&mut stream, &mut reader);
+        assert_eq!(reply.typ, S2C_HANDSHAKE);
+        let plain = decrypt_body(&reply.payload, base).expect("handshake reply must decrypt under base key");
+        assert!(plain.len() >= 11);
+        let nonce = &plain[11..];
+        let key = login_key(base, nonce);
+        assert_eq!(key, base.wrapping_add(0x1357_9bdf));
+
+        // 2. Sequenced, encrypted 0x1a login.
+        stream
+            .write_all(&encode_c2s(7, C2S_LOGIN, b"guest", key).unwrap())
+            .unwrap();
+        server.poll(Duration::ZERO).unwrap();
+
+        let mut init_types = Vec::new();
+        for _ in 0..8 {
+            let f = recv_frame(&mut stream, &mut reader);
+            let body = decrypt_body(&f.payload, key).unwrap();
+            init_types.push(f.typ);
+            if f.typ == S2C_RESLIST {
+                assert_eq!(body.len(), 5);
+                assert_eq!(le32(&body[..4]), Some(res.id));
+                assert_eq!(body[4], res.kind);
+            }
+            if init_types.contains(&S2C_RESLIST)
+                && init_types.contains(&S2C_CONFIG)
+                && init_types.contains(&S2C_CLIENT_READY)
+            {
+                break;
+            }
+        }
+        assert!(init_types.contains(&S2C_RESLIST), "{init_types:?}");
+        assert!(init_types.contains(&S2C_CONFIG), "{init_types:?}");
+        assert!(init_types.contains(&S2C_CLIENT_READY), "{init_types:?}");
+
+        // The client's 0x00b7 after resource preload releases the rest of init.
+        stream
+            .write_all(&encode_c2s(7, C2S_PRODUCED, &[], key).unwrap())
+            .unwrap();
+        server.poll(Duration::ZERO).unwrap();
+        let mut world_types = Vec::new();
+        for _ in 0..20 {
+            let f = recv_frame(&mut stream, &mut reader);
+            let _ = decrypt_body(&f.payload, key).unwrap();
+            world_types.push(f.typ);
+            if f.typ == S2C_STAT_PANEL {
+                break;
+            }
+        }
+        assert!(world_types.contains(&S2C_SELFREF), "{world_types:?}");
+        assert!(world_types.contains(&S2C_MAPGRID), "{world_types:?}");
+        assert!(world_types.contains(&S2C_TURFGRID), "{world_types:?}");
+        assert!(world_types.contains(&S2C_WORLDSTATE), "{world_types:?}");
+        assert_eq!(world_types.last(), Some(&S2C_STAT_PANEL), "{world_types:?}");
+
+        // 3. Declare ordinal 0, then answer the offer's pull requests.
+        stream
+            .write_all(&encode_c2s(8, C2S_RESDECLARE, &0u32.to_le_bytes(), key).unwrap())
+            .unwrap();
+        server.poll(Duration::ZERO).unwrap();
+
+        let offer = recv_frame(&mut stream, &mut reader);
+        assert_eq!(offer.typ, S2C_RESOURCE);
+        let offer_body = decrypt_body(&offer.payload, key).unwrap();
+        assert_eq!(le32(&offer_body[..4]), Some(res.id));
+        assert_eq!(le32(&offer_body[8..12]), Some(0)); // packet 0 = offer
+        let total = le32(&offer_body[12..16]).unwrap();
+        assert!(total > 1);
+        assert_eq!(&offer_body[22..22 + "resources.bundle".len()], b"resources.bundle");
+
+        let expected = build_bundle(&[BundleFile {
+            id: res.id,
+            name: res.name.clone(),
+            data: data.clone(),
+        }]);
+        let mut reassembled = Vec::new();
+        for pkt in 1..total {
+            stream
+                .write_all(&encode_c2s(8 + pkt as u16, C2S_RESOURCE, &make_pull(res.id, pkt), key).unwrap())
+                .unwrap();
+            server.poll(Duration::ZERO).unwrap();
+            let f = recv_frame(&mut stream, &mut reader);
+            assert_eq!(f.typ, S2C_RESOURCE);
+            let body = decrypt_body(&f.payload, key).unwrap();
+            assert_eq!(le32(&body[..4]), Some(res.id));
+            assert_eq!(le32(&body[8..12]), Some(pkt));
+            assert_eq!(le32(&body[12..16]), Some(total));
+            reassembled.extend_from_slice(&body[20..]);
+        }
+        assert_eq!(reassembled, expected);
+    }
+}

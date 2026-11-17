@@ -3,6 +3,7 @@
 mod binary;
 mod bytecode;
 mod format;
+mod net;
 mod opcodes;
 mod runtime;
 
@@ -17,10 +18,656 @@ use bytecode::*;
 use format::*;
 use runtime::*;
 
+fn parse_listen_addr(s: &str) -> Option<std::net::SocketAddr> {
+    let normalized = if s.starts_with(':') {
+        format!("127.0.0.1{s}")
+    } else if !s.contains(':') {
+        format!("127.0.0.1:{s}")
+    } else {
+        s.to_string()
+    };
+    normalized.parse().ok()
+}
+
+fn option_values<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a == name {
+            if let Some(v) = args.get(i + 1) {
+                out.push(v.as_str());
+            }
+        }
+    }
+    out
+}
+
+fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(|s| s.as_str())
+}
+
+fn load_server_skin(path: &std::path::Path, args: &[String]) -> String {
+    if let Some(p) = option_value(args, "--skin") {
+        if let Ok(s) = fs::read_to_string(p) {
+            return s;
+        }
+        eprintln!("[net] cannot read skin {p:?}");
+        return String::new();
+    }
+    let dmf = path.with_extension("dmf");
+    fs::read_to_string(dmf).unwrap_or_default()
+}
+
+fn load_server_resources(path: &std::path::Path, args: &[String]) -> (Vec<net::server::ResourceFile>, bool) {
+    use net::resource::{kind_for_name, parse_rsc, RscResource};
+    use std::collections::{HashMap, HashSet};
+
+    let sibling = path.with_extension("rsc");
+    let dynamic = path.with_extension("dyn.rsc");
+
+    let mut static_records: Vec<RscResource> = Vec::new();
+    let mut extra_records: Vec<RscResource> = Vec::new();
+    let mut load = |archive: &std::path::Path, into: &mut Vec<RscResource>| {
+        match fs::read(archive).map_err(|e| e.to_string()).and_then(|b| parse_rsc(&b)) {
+            Ok(records) => into.extend(records),
+            Err(e) => eprintln!("[net] cannot load rsc {:?}: {e}", archive),
+        }
+    };
+    if sibling.exists() {
+        load(&sibling, &mut static_records);
+    }
+    if dynamic.exists() {
+        load(&dynamic, &mut extra_records);
+    }
+    for a in option_values(args, "--rsc") {
+        load(std::path::Path::new(a), &mut extra_records);
+    }
+
+    // Stock DreamSeeker numbers manifest entries (and appearance icon fields)
+    // by the DMB cache table, not by the physical .rsc archive order. The
+    // dynamic archive is appended after the cached entries.
+    let mut cache_keys: Vec<(u32, u8)> = Vec::new();
+    if sibling.exists() {
+        if let Ok(dmb) = fs::read(path) {
+            let header = binary::parse_header(&dmb);
+            if let Ok(resources) = format::resources::Resources::open(&sibling, &dmb, header.large) {
+                cache_keys = resources.cache_entries().to_vec();
+            }
+        }
+    }
+
+    let mut by_key: HashMap<(u32, u8), &RscResource> = HashMap::new();
+    for r in static_records.iter().chain(extra_records.iter()) {
+        by_key.entry((r.id, r.kind)).or_insert(r);
+    }
+
+    let mut out: Vec<net::server::ResourceFile> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut push = |id: u32, kind: u8, name: String, data: Vec<u8>| {
+        if seen.insert(id) {
+            out.push(net::server::ResourceFile { id, kind, name, data });
+        }
+    };
+    let mut push_key = |key: (u32, u8)| {
+        if let Some(r) = by_key.get(&key) {
+            push(r.id, r.kind, r.name.clone(), r.data.clone());
+        }
+    };
+
+    if cache_keys.is_empty() {
+        for r in static_records.iter().chain(extra_records.iter()) {
+            push_key((r.id, r.kind));
+        }
+    } else {
+        for key in cache_keys {
+            push_key(key);
+        }
+        for r in &extra_records {
+            push_key((r.id, r.kind));
+        }
+    }
+
+    // Extra loose files (icons, sounds, skins referenced by browse()).
+    for a in option_values(args, "--asset") {
+        match fs::read(std::path::Path::new(a)) {
+            Ok(data) => {
+                let name = std::path::Path::new(a)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| a.to_string());
+                let id = net::resource::res_id(&data);
+                push(id, kind_for_name(&name), name, data);
+            }
+            Err(e) => eprintln!("[net] cannot read asset {a:?}: {e}"),
+        }
+    }
+
+    // DreamSeeker numbers appearance icon fields by the server's 0x000e
+    // manifest ordinal, not by DMB cache order. If this world contains every
+    // resource in the stock TG capture, rebuild the table in that exact order
+    // and let the login fixture append the later declarations. Worlds without
+    // a complete match keep the generic cache-ordered table.
+    let mut by_out_key: HashMap<(u32, u8), &net::server::ResourceFile> = HashMap::new();
+    for r in &out {
+        by_out_key.entry((r.id, r.kind)).or_insert(r);
+    }
+    let mut ordered: Vec<net::server::ResourceFile> = Vec::with_capacity(out.len());
+    let mut ordered_ids: HashSet<u32> = HashSet::new();
+    let mut stock_order = true;
+    net::tg_login::for_each_manifest_entry(|id, kind| {
+        if !stock_order {
+            return;
+        }
+        match by_out_key.get(&(id, kind)) {
+            Some(r) => {
+                if ordered_ids.insert(r.id) {
+                    ordered.push((*r).clone());
+                }
+            }
+            None => stock_order = false,
+        }
+    });
+    if stock_order {
+        for r in &out {
+            if !ordered_ids.contains(&r.id) {
+                ordered.push(r.clone());
+            }
+        }
+        out = ordered;
+    }
+
+    (out, stock_order)
+}
+
+fn parse_u32_arg(s: &str) -> Option<u32> {
+    let t = s.trim_start_matches("0x").trim_start_matches("0X");
+    u32::from_str_radix(t, 16).ok().or_else(|| s.parse().ok())
+}
+
+/// Stock DreamSeeker creates the client's mob on login. For the wire server we
+/// create the equivalent VM object before taking the snapshot so the desktop
+/// player is a real `/mob` from the DMB instead of a synthetic center fallback.
+fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
+    let mob_id = vm.strings.iter().position(|s| s == "mob").map(|i| i as u32);
+    let from_world = mob_id
+        .and_then(|id| vm.world.fields.get(&id).copied())
+        .filter(|v| matches!(v.tag, 0x08 | 0x0b) && (v.data as usize) < vm.class_paths.len())
+        .map(|v| v.data);
+    let class_id = from_world.or_else(|| {
+        for preferred in ["/mob/player", "/mob/dead/new_player", "/mob"] {
+            if let Some(id) = vm.class_paths.iter().position(|p| p == preferred) {
+                return Some(id as u32);
+            }
+        }
+        vm.class_paths.iter().position(|p| class_type_tag(p) == 0x08).map(|id| id as u32)
+    })?;
+
+    let already_created = {
+        let objects = vm.objects.borrow();
+        objects.iter().enumerate().find_map(|(id, slot)| {
+            let placed = slot.fields.get(&vm.loc_id_spatial).is_some_and(|v| v.tag == 0x29);
+            (slot.class_id == class_id && placed).then_some(id as u32)
+        })
+    };
+    if let Some(id) = already_created {
+        return Some(id);
+    }
+
+    let mut fields: HashMap<u32, Val> = vm.class_defaults
+        .get(class_id as usize)?
+        .iter()
+        .copied()
+        .collect();
+    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x08);
+    fields.insert(vm.type_field, Val { tag, data: class_id });
+    let id = {
+        let mut objects = vm.objects.borrow_mut();
+        let id = objects.len() as u32;
+        objects.push(ObjSlot { class_id, fields });
+        id
+    };
+    let object = Val::object(id);
+    if let Err(error) = vm.run_initializers(class_id, object, 0) {
+        eprintln!("[net] player initializer error: {error}");
+    }
+    if let Some(new) = vm.find_new_proc(class_id) {
+        if let Err(error) = vm.call(new, Vec::new(), 0, object) {
+            eprintln!("[net] player New error: {error}");
+        }
+    }
+    Some(id)
+}
+
+/// Creates one object from its DMB class defaults without calling New. This is
+/// used for synthetic client-side objects (client/preferences) that stock DS
+/// already created in its own process but which are absent from the VM's map.
+fn object_from_defaults(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
+    let mut fields: HashMap<u32, Val> = vm.class_defaults
+        .get(class_id as usize)?
+        .iter()
+        .copied()
+        .collect();
+    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+    fields.insert(vm.type_field, Val { tag, data: class_id });
+    let id = {
+        let mut objects = vm.objects.borrow_mut();
+        let id = objects.len() as u32;
+        objects.push(ObjSlot { class_id, fields });
+        id
+    };
+    Some(id)
+}
+
+fn append_list(vm: &Vm<'_>, items: Vec<Val>) -> Val {
+    let id = {
+        let mut lists = vm.dmlists.borrow_mut();
+        lists.push(items);
+        (lists.len() - 1) as u32
+    };
+    let mut assoc = vm.assoc.borrow_mut();
+    if assoc.len() <= id as usize {
+        assoc.resize(id as usize + 1, Vec::new());
+    }
+    Val { tag: 0x28, data: id }
+}
+
+/// Appends one item to an existing runtime list Val, in place. Static DMB
+/// list-table indices are left alone: they are shared defaults.
+fn push_into_list(vm: &Vm<'_>, list: Val, item: Val) {
+    if list.tag == 0x28 {
+        if let Some(entries) = vm.dmlists.borrow_mut().get_mut(list.data as usize) {
+            entries.push(item);
+        }
+    }
+}
+
+/// Adds a `list[key] = value` entry to an existing runtime list Val.
+fn assoc_insert(vm: &Vm<'_>, list: Val, key: Val, value: Val) {
+    if list.tag != 0x28 {
+        return;
+    }
+    let mut assoc = vm.assoc.borrow_mut();
+    if assoc.len() <= list.data as usize {
+        assoc.resize(list.data as usize + 1, Vec::new());
+    }
+    assoc_setv(&mut assoc[list.data as usize], (key.tag, key.data), value);
+}
+
+/// Binds a defaults-only `/client` and `/datum/preferences` to the listen
+/// player so stock client verbs can read `usr.client`, `client.eye`, and
+/// `client.prefs.key_bindings_by_key`. No DMB data or opcode is changed.
+fn bind_listen_client(vm: &Vm<'_>, player_id: u32) -> Option<u32> {
+    let field_id = |name: &str| {
+        vm.strings.iter().position(|s| s == name).map(|i| i as u32)
+    };
+    let class_id = |path: &str| {
+        vm.class_paths.iter().position(|p| p == path).map(|i| i as u32)
+    };
+    let client_class = class_id("/client")?;
+    let prefs_class = class_id("/datum/preferences")?;
+
+    let client_object = object_from_defaults(vm, client_class)?;
+    let prefs_object = object_from_defaults(vm, prefs_class)?;
+    // Stock DS created the tgui objects on login. The VM snapshot only has the
+    // DMB defaults, so supply defaults-only instances too; otherwise to_chat
+    // calls send_message on a null window and reports "Cannot read null.client".
+    let panel_object = class_id("/datum/tgui_panel")
+        .and_then(|id| object_from_defaults(vm, id));
+    let window_object = class_id("/datum/tgui_window")
+        .and_then(|id| object_from_defaults(vm, id));
+    let client = Val::object(client_object);
+    let prefs = Val::object(prefs_object);
+    let player = Val::object(player_id);
+    let ckey = Val { tag: 0x06, data: vm.alloc_string("guest".to_string()) };
+
+    let client_field = field_id("client");
+    let mob_field = field_id("mob");
+    let eye_field = field_id("eye");
+    let prefs_field = field_id("prefs");
+    let ckey_field = field_id("ckey");
+    let key_field = field_id("key");
+    let fully_created_field = field_id("fully_created");
+    let canon_client_field = field_id("canon_client");
+    let bindings_field = field_id("key_bindings_by_key");
+    let tgui_panel_field = field_id("tgui_panel");
+    let tgui_windows_field = field_id("tgui_windows");
+    let window_field = field_id("window");
+    let key_bindings = bindings_field
+        .and_then(|id| vm.class_defaults.get(prefs_class as usize).and_then(|defaults| {
+            defaults.iter().find(|(key, _)| *key == id).map(|(_, value)| *value)
+        }))
+        .filter(|value| value.tag == 0x28)
+        .unwrap_or_else(|| append_list(vm, Vec::new()));
+
+    {
+        let mut objects = vm.objects.borrow_mut();
+        if let Some(slot) = objects.get_mut(prefs_object as usize) {
+            if let Some(id) = bindings_field {
+                slot.fields.insert(id, key_bindings);
+            }
+        }
+        if let Some(slot) = objects.get_mut(client_object as usize) {
+            if let Some(id) = client_field {
+                slot.fields.insert(id, client);
+            }
+            if let Some(id) = mob_field {
+                slot.fields.insert(id, player);
+            }
+            if let Some(id) = eye_field {
+                slot.fields.insert(id, player);
+            }
+            if let Some(id) = prefs_field {
+                slot.fields.insert(id, prefs);
+            }
+            if let Some(id) = ckey_field {
+                slot.fields.insert(id, ckey);
+            }
+            if let Some(id) = key_field {
+                slot.fields.insert(id, ckey);
+            }
+            // Stock /client/New ends by setting this; OOC and other verbs
+            // reject the client while it is false.
+            if let Some(id) = fully_created_field {
+                slot.fields.insert(id, Val::num(1.0));
+            }
+            if let Some(id) = tgui_panel_field {
+                if let Some(panel) = panel_object {
+                    slot.fields.insert(id, Val::object(panel));
+                }
+            }
+            if let Some(id) = tgui_windows_field {
+                slot.fields.insert(id, append_list(vm, Vec::new()));
+            }
+        }
+        if let (Some(panel), Some(window)) = (panel_object, window_object) {
+            if let Some(slot) = objects.get_mut(panel as usize) {
+                if let Some(id) = client_field {
+                    slot.fields.insert(id, client);
+                }
+                if let Some(id) = window_field {
+                    slot.fields.insert(id, Val::object(window));
+                }
+            }
+            if let Some(slot) = objects.get_mut(window as usize) {
+                if let Some(id) = client_field {
+                    slot.fields.insert(id, client);
+                }
+            }
+        }
+        if let Some(slot) = objects.get_mut(player_id as usize) {
+            if let Some(id) = client_field {
+                slot.fields.insert(id, client);
+            }
+            if let Some(id) = canon_client_field {
+                slot.fields.insert(id, client);
+            }
+            if let Some(id) = prefs_field {
+                slot.fields.insert(id, prefs);
+            }
+        }
+    }
+
+    // Stock /client/New registers the connection with GLOB: the client in
+    // `clients`, `directory[ckey]`, and the mob in `player_list`. The snapshot
+    // path skips /client/New, so mirror its final bookkeeping here.
+    let glob_object = vm
+        .strings
+        .iter()
+        .position(|s| s == "GLOB")
+        .map(|i| i as u32)
+        .and_then(|string_id| vm.var_names.iter().position(|&n| n == string_id))
+        .and_then(|n| vm.globals.borrow().get(n).copied())
+        .filter(|v| v.tag == 0x29)
+        .map(|v| v.data);
+    let glob_field = |name: &str| -> Option<Val> {
+        let glob_object = glob_object?;
+        let id = field_id(name)?;
+        vm.objects
+            .borrow()
+            .get(glob_object as usize)?
+            .fields
+            .get(&id)
+            .copied()
+    };
+    if let Some(glob_object) = glob_object {
+        if let Some(clients) = glob_field("clients") {
+            push_into_list(vm, clients, client);
+        }
+        if let Some(directory) = glob_field("directory") {
+            push_into_list(vm, directory, ckey);
+            assoc_insert(vm, directory, ckey, client);
+        }
+        if let Some(player_list) = glob_field("player_list") {
+            push_into_list(vm, player_list, player);
+        }
+    } else {
+        eprintln!("[net] GLOB object not found; client not registered");
+    }
+
+    // Stock /client/New binds a /datum/persistent_client and points both the
+    // client and the mob at it; the say path logs through its `logging` list.
+    if let Some(pc_object) = class_id("/datum/persistent_client").and_then(|id| object_from_defaults(vm, id)) {
+        let pc = Val::object(pc_object);
+        {
+            let mut objects = vm.objects.borrow_mut();
+            if let Some(slot) = objects.get_mut(pc_object as usize) {
+                for (name, value) in [
+                    ("client", client),
+                    ("mob", player),
+                    ("logging", append_list(vm, Vec::new())),
+                    ("player_actions", append_list(vm, Vec::new())),
+                    ("played_names", append_list(vm, Vec::new())),
+                ] {
+                    if let Some(id) = field_id(name) {
+                        slot.fields.insert(id, value);
+                    }
+                }
+            }
+            if let Some(id) = field_id("persistent_client") {
+                for object in [client_object, player_id] {
+                    if let Some(slot) = objects.get_mut(object as usize) {
+                        slot.fields.insert(id, pc);
+                    }
+                }
+            }
+        }
+        if let Some(by_ckey) = glob_field("persistent_clients_by_ckey") {
+            push_into_list(vm, by_ckey, ckey);
+            assoc_insert(vm, by_ckey, ckey, pc);
+        }
+        if let Some(all) = glob_field("persistent_clients") {
+            push_into_list(vm, all, pc);
+        }
+    }
+    Some(client_object)
+}
+
+fn verb_ref_val(
+    vm: &Vm<'_>,
+    kind: u8,
+    ref_id: u32,
+    self_ref: u32,
+    client: Val,
+    player: Val,
+) -> Val {
+    if kind == 0x08 || kind == 0x00 || (kind == 0x02 && ref_id == self_ref) {
+        return client;
+    }
+    if kind == 0x02 && ref_id == player.data {
+        return player;
+    }
+    let object = ref_id as usize;
+    if matches!(kind, 0x01 | 0x02 | 0x04) && vm.objects.borrow().get(object).is_some() {
+        Val::object(ref_id)
+    } else {
+        // Turf refs encode coordinates rather than an object id, and the wire
+        // snapshot has no reverse ref map yet.
+        Val::null()
+    }
+}
+
+fn dispatch_verbs(
+    vm: &Vm<'_>,
+    verbs: Vec<net::server::VerbIvocation>,
+    player_id: u32,
+    client_id: Option<u32>,
+    verb_proc_ids: &std::collections::HashSet<usize>,
+) {
+    let player = Val::object(player_id);
+    // Before the synthetic client existed, client verbs had to run with the
+    // player mob as `src`. Now that the VM has the real `/client` object, keep
+    // `usr` as the player mob but give verbs their stock client as `src`.
+    let client = client_id.map(Val::object).unwrap_or(player);
+    for verb in verbs {
+        let Some(path) = vm.proc_paths.get(verb.id as usize).cloned() else {
+            eprintln!("[verb] id={} outside DMB proc table", verb.id);
+            continue;
+        };
+        if !verb_proc_ids.contains(&(verb.id as usize)) {
+            eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
+            continue;
+        }
+        let src = verb_ref_val(vm, verb.src_kind, verb.src_ref, verb.self_ref, client, player);
+        let args = verb.args.iter().map(|arg| match arg {
+            net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
+            net::messages::VerbArg::Number(number) => Val::num(*number),
+            net::messages::VerbArg::Atom { kind, ref_id, .. } => {
+                verb_ref_val(vm, *kind, *ref_id, verb.self_ref, client, player)
+            }
+        }).collect();
+        eprintln!(
+            "[verb] client={} id={} src_kind={} src_ref={:#x} -> {path}",
+            verb.client, verb.id, verb.src_kind, verb.src_ref
+        );
+        match vm.call_as(verb.id as usize, args, 0, src, player) {
+            Ok(_) => {}
+            Err(error) => eprintln!("[verb] {path} error: {error}"),
+        }
+    }
+}
+
+/// Deliver the VM's queued client messages (browse, winset, output, ...) to the
+/// wire, then feed any winget answers back into parked procs. Runs between VM
+/// quiescence and the next poll, on the single VM thread.
+fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
+    for action in vm.take_outbound() {
+        if trace {
+            let preview = |s: &str| -> String {
+                let mut t: String = s.chars().take(160).collect();
+                if t.len() < s.len() {
+                    t.push('…');
+                }
+                t.replace('\n', "\\n")
+            };
+            match &action {
+                Outbound::Output { clients, text, control } => {
+                    eprintln!("[out] output ctl={control:?} targets={:?} text={}", clients, preview(text));
+                }
+                Outbound::WinOutput { clients, text, control } => {
+                    eprintln!("[out] winoutput ctl={control:?} targets={clients:?} text={}", preview(text));
+                }
+                Outbound::Browse { clients, body, options, close } => {
+                    eprintln!("[out] browse opts={options:?} close={close} targets={clients:?} body={}", preview(body));
+                }
+                Outbound::BrowseRsc { clients, data, name } => {
+                    eprintln!("[out] browse_rsc name={name:?} bytes={} targets={clients:?}", data.len());
+                }
+                Outbound::WinSet { clients, control, params } => {
+                    eprintln!("[out] winset ctl={control:?} targets={clients:?} params={}", preview(params));
+                }
+                Outbound::WinGet { client, control, prop, req } => {
+                    eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} target={client}");
+                }
+            }
+        }
+        match action {
+            Outbound::Output { clients, text, control } => {
+                let body = net::messages::output(&text, control.as_deref().unwrap_or(""));
+                server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
+            }
+            Outbound::WinOutput { clients, text, control } => {
+                let body = net::messages::output(&text, &control);
+                server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
+            }
+            Outbound::Browse { clients, body, options, close } => {
+                let frame = net::messages::browse(&body, &options, close);
+                server.send_to_clients(&clients, net::messages::S2C_BROWSE, &frame);
+            }
+            Outbound::BrowseRsc { clients, data, name } => {
+                let file = net::server::ResourceFile::new(&name, data);
+                let ordinal = match server.resource_ordinal(file.id) {
+                    Some(ordinal) => ordinal,
+                    None => server.add_dynamic_resource(file),
+                };
+                let frame = net::messages::browse_rsc(&[(ordinal, name.as_str())]);
+                server.send_to_clients(&clients, net::messages::S2C_BROWSE_RSC, &frame);
+            }
+            Outbound::WinSet { clients, control, params } => {
+                let body = net::messages::winset(&control, &params);
+                server.send_to_clients(&clients, net::messages::S2C_WINSET, &body);
+            }
+            Outbound::WinGet { client: _, control, prop, req } => {
+                server.send_winget_query(&control, &prop, req);
+            }
+        }
+    }
+    for (req, value) in server.take_winget_replies() {
+        vm.resolve_winget(req, &value);
+    }
+}
+
+fn build_server_config(path: &str, args: &[String], listen: &str) -> Option<net::server::ServerConfig> {
+    let addr = match parse_listen_addr(listen) {
+        Some(a) => a,
+        None => {
+            eprintln!("[net] invalid --listen address {listen:?}");
+            return None;
+        }
+    };
+    let dmb_path = std::path::Path::new(path);
+    let mut config = net::server::ServerConfig::default();
+    config.listen = addr;
+    if let Some(v) = option_value(args, "--version").and_then(parse_u32_arg) {
+        config.version = v;
+    }
+    if let Some(v) = option_value(args, "--world-flags").and_then(parse_u32_arg) {
+        config.world_flags = v;
+    }
+    if let Some(h) = option_value(args, "--hub") {
+        config.hub = h.to_string();
+    }
+    config.skin = load_server_skin(dmb_path, args);
+    let (resources, stock_manifest) = load_server_resources(dmb_path, args);
+    config.resources = resources;
+    config.stock_manifest = stock_manifest;
+    config.motd = option_values(args, "--motd").into_iter().map(str::to_string).collect();
+    Some(config)
+}
+
 fn main() {
+    // DM global initializers recurse much deeper than the default 8 MiB main
+    // thread stack on a full tgstation world. The VM is non-Send, so instead
+    // of moving it we run the entire program body on a large-stack worker.
+    let worker = std::thread::Builder::new()
+        .name("rustyond-vm".to_string())
+        .stack_size(128 * 1024 * 1024)
+        .spawn(run)
+        .expect("spawn VM worker");
+    worker.join().unwrap();
+}
+
+fn run() {
     let started = std::time::Instant::now();
     let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: {} <world.dmb> [--listen host:port] [options]", args[0]);
+        return;
+    }
     let path = &args[1];
+    let listen = option_value(&args, "--listen").map(str::to_string);
     let progress = progress::BootProgress::from_args(&args, started);
     let mut lists_off: usize = args
         .iter()
@@ -53,7 +700,9 @@ fn main() {
         })
         .unwrap_or_default();
     let quiet = args.iter().any(|a| a == "--quiet");
-    let boot = args.iter().any(|a| a == "--boot");
+    // A wire server must boot the DMB: desktop frames come from the VM, never
+    // from captured fixtures.
+    let boot = args.iter().any(|a| a == "--boot") || listen.is_some();
     let serve_ticks: usize = args
         .iter()
         .position(|a| a == "--serve")
@@ -201,7 +850,7 @@ fn main() {
     }
 
     if let Some(p) = &progress { p.report("script_layout", true, || serde_json::Value::Null); }
-    let layout = compute_layout(&data, &h);
+    let mut layout = compute_layout(&data, &h);
     if let Some(l) = &layout {
         for (i, c) in l.class_list.iter().take(8).enumerate() {
             println!(
@@ -276,6 +925,7 @@ fn main() {
         println!("(pass --lists and --procs offsets to parse tables)");
         return;
     }
+    let mut discovered_strings = None;
     if strings.is_empty() {
         if let Some(l) = &layout {
             let str_start = l.strings + if h.large { 4 } else { 2 };
@@ -288,6 +938,20 @@ fn main() {
                 string_raw = parse_strings(&data, h.base, st, sn, se + 1);
                 strings = string_raw.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
                 println!("AUTO strings start=0x{:x} n={}", st, strings.len());
+                discovered_strings = Some((st, sn, se));
+            }
+        }
+    }
+    if std::env::var("DM_DEBUG_CLS").is_ok() && layout.is_none() {
+        if let Some((classes, cend)) = parse_classes(&data, &h, post_str) {
+            eprintln!("[cls-discover] class_end=0x{cend:x} count={}", classes.len());
+            for (i, c) in classes.iter().enumerate() {
+                eprintln!(
+                    "[cls-discover] {i} name={:?} obj={:?} parent={} varTable={} init={} ivars={}",
+                    strings.get(c.name as usize).map(String::as_str).unwrap_or("?"),
+                    strings.get(c.obj_name as usize).map(String::as_str).unwrap_or("?"),
+                    c.parent, c.var_table, c.initializer, c.initialized_vars
+                );
             }
         }
     }
@@ -387,10 +1051,11 @@ fn main() {
             waitfor: (flags & 0x04) != 0,
         });
     }
-    println!("procs_end=0x{:x}", pr.p);
+    let procs_end = pr.p;
+    println!("procs_end=0x{:x}", procs_end);
 
 
-    if let Some((vend, vn)) = parse_vars(&data, h.vgen, h.lhs, h.large, pr.p) {
+    if let Some((vend, vn)) = parse_vars(&data, h.vgen, h.lhs, h.large, procs_end) {
         let mut vr = Reader::new(&data, pr.p);
         let _ = vr.id(h.large);
         let _ = &h;
@@ -408,6 +1073,29 @@ fn main() {
         }
     }
 
+    if layout.is_none() {
+        if let (Some((classes, class_end)), Some((str_start, str_count, _))) =
+            (parse_classes(&data, &h, post_str), discovered_strings)
+        {
+            if let Some(fallback) = compute_layout_from_offsets(
+                &data,
+                &h,
+                classes,
+                post_str,
+                str_start,
+                str_count,
+                lists_off,
+                procs_off,
+            ) {
+                println!(
+                    "FALLBACK layout classes_end=0x{:x} lists@0x{:x} procs@0x{:x}",
+                    class_end, lists_off, procs_off
+                );
+                layout = Some(fallback);
+            }
+        }
+    }
+
     let mut defaults: Vec<Vec<(u32, Val)>> = Vec::new();
     let id_of = |name: &str| {
         strings.iter().position(|s| s == name).map_or(0xFFFF, |i| i as u32)
@@ -416,6 +1104,9 @@ fn main() {
     let dir_id = id_of("dir");
     let name_id = id_of("name");
     let opacity_id = id_of("opacity");
+    let icon_field = id_of("icon");
+    let icon_state_id = id_of("icon_state");
+    let layer_id = id_of("layer");
     let type_field = id_of("type");
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
@@ -459,6 +1150,17 @@ fn main() {
                                 map.insert(var_names[vid], val);
                             }
                         }
+                    }
+                }
+                if h.vgen >= 516 {
+                    if c.icon != 0xFFFF {
+                        map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
+                    }
+                    if c.icon_state != 0xFFFF {
+                        map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                    }
+                    if c.layer.is_finite() {
+                        map.insert(layer_id, Val::num(c.layer));
                     }
                 }
             }
@@ -748,6 +1450,9 @@ fn main() {
         proc_suffix.push(suffix);
     }
     let view_size = layout.as_ref().map_or((15, 15), |l| l.view_size);
+    if std::env::var("DM_DEBUG_LAYOUT").is_ok() {
+        eprintln!("[layout] view_size={view_size:?}");
+    }
     let vars_id: u32 = strings
         .iter()
         .position(|s| s == "vars")
@@ -929,6 +1634,12 @@ fn main() {
         &objects.borrow(),
         loc_id_spatial,
     )));
+    let verb_proc_ids: std::collections::HashSet<usize> = proc_paths
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| path.contains("/verb/"))
+        .map(|(i, _)| i)
+        .collect();
     let mut proc_index = HashMap::new();
     let previous_proc: Vec<_> = proc_paths.iter().enumerate().map(|(i, path)| {
         let previous = proc_index.insert(path.clone(), i);
@@ -1024,6 +1735,9 @@ fn main() {
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
+            outbound: RefCell::new(Vec::new()),
+            winget_next: Cell::new(0),
+            client_field: id_of("client"),
             now: Cell::new(0),
             rng: Cell::new(0x2545F4914F6CDD1D),
             dyn_strings: RefCell::new(Vec::new()),
@@ -1101,6 +1815,86 @@ fn main() {
                 vm.created_cfg.get(),
                 vm.typekey_sets.get()
             );
+            if let Some(listen) = listen.as_deref() {
+                let listen_player = ensure_listen_player(&vm);
+                let mut listen_client = None;
+                if let Some(player_id) = listen_player {
+                    if let Some(client_id) = bind_listen_client(&vm, player_id) {
+                        eprintln!("[net] VM client object={client_id} bound to player={player_id}");
+                        listen_client = Some(client_id);
+                    } else {
+                        eprintln!("[net] no /client or /datum/preferences class for VM client");
+                    }
+                    vm.drain();
+                    let class_path = vm.objects.borrow()
+                        .get(player_id as usize)
+                        .and_then(|slot| vm.class_paths.get(slot.class_id as usize))
+                        .cloned()
+                        .unwrap_or_else(|| "?".to_string());
+                    eprintln!("[net] VM player object={player_id} class={class_path}");
+                } else {
+                    eprintln!("[net] no /mob class found for VM player");
+                }
+                let Some(config) = build_server_config(path, &args, listen) else { return };
+                let addr = config.listen;
+                let snapshot = net::wire::from_vm(&vm, &config.resources);
+                eprintln!(
+                    "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
+                    snapshot.width, snapshot.height, snapshot.depth,
+                    snapshot.appearances.len(), snapshot.objects.len(), snapshot.area_appids.len(),
+                    snapshot.player.x, snapshot.player.y, snapshot.player.z, snapshot.player.appid
+                );
+                let mut server = match net::server::Server::bind(config) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("[net] cannot bind {addr}: {e}");
+                        return;
+                    }
+                };
+                server.set_world(snapshot);
+                if let Some(client_id) = listen_client {
+                    server.set_vm_client(client_id);
+                }
+                eprintln!("[net] listening on {addr}");
+                // A full DM tick on tgstation is far slower than a network poll
+                // and would starve the handshake/world burst. The desktop wire
+                // snapshot is static after boot; ticks are opt-in for worlds
+                // that explicitly need them.
+                let drive_vm_ticks = args.iter().any(|a| a == "--ticks");
+                let mut last_tick = std::time::Instant::now();
+                loop {
+                    if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
+                        eprintln!("[net] server error: {e}");
+                        break;
+                    }
+                    // A winget answer resumes the parked proc, which may queue
+                    // more outbound messages before the flush below.
+                    let replies = server.take_winget_replies();
+                    if !replies.is_empty() {
+                        for (req, value) in replies {
+                            vm.resolve_winget(req, &value);
+                        }
+                        flush_outbound(&mut server, &vm);
+                    }
+                    let verbs = server.take_verbs();
+                    if !verbs.is_empty() {
+                        if let Some(player_id) = listen_player {
+                            dispatch_verbs(&vm, verbs, player_id, listen_client, &verb_proc_ids);
+                            flush_outbound(&mut server, &vm);
+                        } else {
+                            eprintln!("[verb] dropped {} click(s): no VM player", verbs.len());
+                        }
+                    }
+                    if drive_vm_ticks && last_tick.elapsed() >= std::time::Duration::from_millis(100) {
+                        vm.drain();
+                        vm.advance_tick();
+                        vm.drain();
+                        flush_outbound(&mut server, &vm);
+                        last_tick = std::time::Instant::now();
+                    }
+                }
+                return;
+            }
             if serve_ticks > 0 || mc_deadline.is_some() {
                 vm.serve = true;
                 if let Some(limit) = mc_deadline {
@@ -1275,6 +2069,9 @@ fn main() {
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
+            outbound: RefCell::new(Vec::new()),
+            winget_next: Cell::new(0),
+            client_field: id_of("client"),
             now: Cell::new(0),
             rng: Cell::new(0x2545F4914F6CDD1D),
             dyn_strings: RefCell::new(Vec::new()),

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
-type ResourceKey = (u32, u8);
+pub(crate) type ResourceKey = (u32, u8);
 
 struct Resource {
     name: String,
@@ -96,5 +96,17 @@ impl Resources {
     pub(crate) fn name(&self, id: u32) -> Option<&str> {
         let key = self.cache.get(id as usize)?;
         Some(&self.entries.get(key)?.name)
+    }
+
+    /// Translate a DMB cache ordinal into the CRC id used by the desktop
+    /// resource list. The wire appearance record needs the latter.
+    pub(crate) fn cache_key(&self, id: u32) -> Option<ResourceKey> {
+        self.cache.get(id as usize).copied()
+    }
+
+    /// DMB cache order. The desktop manifest and appearance icon ordinals use
+    /// this order, not the physical `.rsc` archive order.
+    pub(crate) fn cache_entries(&self) -> &[ResourceKey] {
+        &self.cache
     }
 }

@@ -1045,6 +1045,31 @@ pub(crate) struct Cont {
 pub(crate) struct TaskState {
     pub(crate) frames: Vec<Cont>,
     pub(crate) wake: u64,
+    /// Set while the task is parked on a `winget` reply (0x10d): the request id
+    /// whose answer resumes it. `wake` is u64::MAX so the tick drain skips it.
+    pub(crate) winget: Option<u32>,
+}
+
+/// One VM-issued client message, queued for the net loop to deliver. Clients are
+/// VM object ids of `/client` instances; an empty vec means every connected client
+/// (a `world` target).
+#[derive(Clone, Debug)]
+pub(crate) enum Outbound {
+    /// `target << text` (0x03/0x04) aimed at a client.
+    Output { clients: Vec<u32>, text: String, control: Option<String> },
+    /// `target << output(text, control)` (WinOutput, 0x10b).
+    WinOutput { clients: Vec<u32>, text: String, control: String },
+    /// `target << browse(body[, options])` (0xaa/0xab). `close` marks a null
+    /// body (0x0084 flag 1).
+    Browse { clients: Vec<u32>, body: String, options: String, close: bool },
+    /// `target << browse_rsc(file, name)` (0x27). The net loop stamps the bytes
+    /// into its resource manifest; the client pulls them by the cache name.
+    BrowseRsc { clients: Vec<u32>, data: Vec<u8>, name: String },
+    /// `winset(player, control, params)` (0x10c).
+    WinSet { clients: Vec<u32>, control: String, params: String },
+    /// `winget(player, control, params)` (0x10d): query only. The client's reply
+    /// resumes the parked proc through `Vm::resolve_winget`.
+    WinGet { client: u32, control: String, prop: String, req: u32 },
 }
 
 pub(crate) enum Outcome {
@@ -1082,6 +1107,12 @@ pub(crate) struct Vm<'a> {
     pub(crate) proc_paths: &'a [String],
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<Vec<TaskState>>,
+    /// Client-bound output/browse/winset/winget messages waiting for the net loop.
+    pub(crate) outbound: RefCell<Vec<Outbound>>,
+    /// Last winget request id handed out (monotonic, never 0).
+    pub(crate) winget_next: Cell<u32>,
+    /// Interned string id of the `client` field, for mob → client routing.
+    pub(crate) client_field: u32,
     pub(crate) now: Cell<u64>,
     pub(crate) rng: Cell<u64>,
     pub(crate) dyn_strings: RefCell<Vec<String>>,

@@ -424,6 +424,10 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn call(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val) -> Result<Val, String> {
+        self.call_as(idx, args, depth, src, Val::null())
+    }
+
+    pub(crate) fn call_as(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val) -> Result<Val, String> {
         let args_dbg = args.first().copied();
         if std::env::var("DM_DEBUG_MI").is_ok() && self.gv_newop_seen.get() < 400 {
             if let Some(cp) = self.proc_paths.get(self.cur_proc.get()) {
@@ -560,7 +564,7 @@ impl<'a> Vm<'a> {
             args_list: Cell::new(None),
             locals: vec![Val::null(); nlocals],
             src,
-            usr: Val::null(),
+            usr,
             dot: Val::null(),
             cache: Cell::new(Val::null()),
             cache_key: Cell::new(Val::null()),
