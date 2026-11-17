@@ -1,5 +1,6 @@
 //! Runtime values, VM execution, and scheduling.
 
+mod appearance;
 mod builtins;
 mod colors;
 mod dispatch;

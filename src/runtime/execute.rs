@@ -131,9 +131,10 @@ impl<'a> Vm<'a> {
                     let class_id = if tp.tag == 0x06 && self.string_of(tp.data) == "/icon" {
                         self.class_paths.iter().position(|path| path == "/icon")
                             .ok_or("DMB is missing its /icon class")? as u32
-                    } else if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
+                    } else if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F)
                         && (tp.data as usize) < self.class_paths.len()
                     {
+                        // 0x3F: an /image or /mutable_appearance type path.
                         tp.data
                     } else {
                         // new null()/non-typepath is a runtime error in BYOND; result is null.
@@ -188,7 +189,11 @@ impl<'a> Vm<'a> {
                         }
                     }
                     let tag = class_type_tag(&self.class_paths[class_id as usize]);
-                    fields.insert(self.type_field, Val { tag, data: class_id });
+                    let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
+                    fields.insert(self.type_field, Val { tag: type_tag, data: class_id });
+                    if tp.tag == 0x3F {
+                        self.image_defaults(&mut fields);
+                    }
                     let location = nargs.first().copied().unwrap_or_else(Val::null);
                     let replaced_turf = tag == 0x0a && location.tag == 0x29
                         && f.world.grid.borrow().positions.contains_key(&location.data)
@@ -218,6 +223,8 @@ impl<'a> Vm<'a> {
                             return Err("new depth exceeded".into());
                         }
                         self.call(proc, nargs, depth + 1, obj)?;
+                    } else {
+                        self.image_builtin_new(obj, &nargs, f);
                     }
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
@@ -868,7 +875,10 @@ impl<'a> Vm<'a> {
                                 .filter(|_| list.tag == 0x28).cloned().unwrap_or_default(),
                             None => argv,
                         };
-                        if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
+                        if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
+                            out = v;
+                            f.flag = false;
+                        } else if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
                             if self.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
@@ -1819,7 +1829,7 @@ impl<'a> Vm<'a> {
                         // form istype(L) on a `var/list/L`. Only list values match, as in
                         // islist() and IsList; dd.exe 516.1667 gives 0 for text and null.
                         v.tag == 0x28
-                    } else if matches!(ty.tag, 0x08..=0x0b | 0x20) {
+                    } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x3F) {
                         self.is_object_type(f, v, ty)
                     } else {
                         v.tag != 0
@@ -2528,6 +2538,7 @@ impl<'a> Vm<'a> {
                         }
                         continue;
                     }
+                    self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
                     if std::env::var("DM_DEBUG_ASSIGN").is_ok() && self.copy_seen.get() < 600 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
@@ -3065,7 +3076,7 @@ impl<'a> Vm<'a> {
     }
 
     fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
-        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20) {
+        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x3F) {
             return false;
         }
         let objects = f.objects.borrow();
@@ -3345,6 +3356,14 @@ impl<'a> Vm<'a> {
         if matches!(var, Var::CacheIndex) {
             self.check_list_index(f)?;
         }
+        if let Var::Field(id) = var
+            && id == self.appearance_id()
+            && let Some(owner) = field_target(f)
+            && self.has_appearance_var(f, Val::object(owner as u32))
+        {
+            self.write_appearance(f, owner as u32, value);
+            return Ok(());
+        }
         set_var(f, var, value);
         Ok(())
     }
@@ -3395,6 +3414,19 @@ impl<'a> Vm<'a> {
             && (id == self.type_field || id == f.parent_type_id)
         {
             return Ok(self.initial_type_var(f, id == f.parent_type_id));
+        }
+        self.ensure_overlay_list(f, var);
+        if let Var::Field(id) = *var {
+            let cache = f.cache.get();
+            if cache.tag == super::appearance::APPEARANCE {
+                return Ok(self.appearance_field(cache, id));
+            }
+            if id == self.appearance_id() {
+                let owner = field_target(f).map_or_else(Val::null, |o| Val::object(o as u32));
+                if self.has_appearance_var(f, owner) {
+                    return Ok(self.read_appearance(f, owner));
+                }
+            }
         }
         let out = get_var(f, var);
         Ok(out)

@@ -1,0 +1,207 @@
+//! Appearances and `/mutable_appearance`.
+//!
+//! The DM reference ("appearance var (atom)", "mutable appearance") plus dd.exe probes:
+//!
+//! - `new /mutable_appearance(source)` copies the appearance of `source`, which may be
+//!   an atom, an image, a mutable appearance or an appearance value. That includes
+//!   `density` and `dir`. With no source, the class defaults stand (layer -1, dir 2,
+//!   alpha 255, plane 0).
+//! - Reading `x.appearance` on an atom, image or mutable appearance gives an immutable
+//!   appearance value. It is not a datum or an image, and it prints as "". Equal
+//!   appearances are shared, so `A.appearance == B.appearance` holds when they match.
+//! - Assigning `x.appearance = y` copies the appearance var list (`APPEARANCE_VARS`)
+//!   from `y`. When `y` is a mutable appearance, `density`, `dir`, `screen_loc` and
+//!   `verbs` are copied too.
+//!
+//! Appearance values use the `APPEARANCE` tag and index `Vm::appearances`. The value
+//! is interned on the sorted (var id, value) list, so list-valued vars such as
+//! `overlays` compare by list identity, not contents. That divergence is accepted for
+//! now.
+
+use super::state::*;
+use std::collections::HashMap;
+
+/// Value tag for an immutable appearance (index into `Vm::appearances`).
+pub(crate) const APPEARANCE: u8 = 0x3A;
+
+/// Vars that assigning `appearance` copies, per the DM reference.
+const APPEARANCE_VARS: &[&str] = &[
+    "alpha", "appearance_flags", "blend_mode", "color", "desc", "gender", "icon",
+    "icon_state", "icon_w", "icon_z", "invisibility", "infra_luminosity", "filters", "layer",
+    "luminosity", "maptext", "maptext_width", "maptext_height", "maptext_x", "maptext_y",
+    "mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer", "mouse_drop_zone",
+    "mouse_opacity", "name", "opacity", "overlays", "override", "pixel_x", "pixel_y",
+    "pixel_w", "pixel_z", "plane", "render_source", "render_target", "suffix", "text",
+    "transform", "underlays", "vis_flags",
+];
+
+/// Also part of an appearance, but only copied from a mutable appearance (and by
+/// `new /mutable_appearance(src)`).
+const MUTABLE_EXTRA_VARS: &[&str] = &["density", "dir", "screen_loc", "verbs"];
+
+#[derive(Default)]
+pub(crate) struct AppearanceStore {
+    pub(crate) entries: Vec<HashMap<u32, Val>>,
+    index: HashMap<Vec<(u32, u8, u32)>, u32>,
+}
+
+impl<'a> Vm<'a> {
+    fn var_ids(&self, names: &[&str]) -> Vec<u32> {
+        names.iter().map(|n| self.alloc_string((*n).to_owned())).collect()
+    }
+
+    /// `/image`, `/mutable_appearance` and their subtypes.
+    pub(crate) fn is_image_family(&self, class_id: u32) -> bool {
+        let mut c = Some(class_id as usize);
+        for _ in 0..64 {
+            let Some(id) = c else { return false };
+            match self.class_paths.get(id).map(String::as_str) {
+                Some("/image" | "/mutable_appearance") => return true,
+                None => return false,
+                _ => {}
+            }
+            c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
+        }
+        false
+    }
+
+    fn is_mutable_appearance(&self, f: &Frame, v: Val) -> bool {
+        let class = (v.tag == 0x29).then(|| f.objects.borrow().get(v.data as usize).map(|o| o.class_id)).flatten();
+        let mut c = class.map(|c| c as usize);
+        for _ in 0..64 {
+            let Some(id) = c else { return false };
+            if self.class_paths.get(id).is_some_and(|p| p == "/mutable_appearance") {
+                return true;
+            }
+            c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
+        }
+        false
+    }
+
+    /// The value of var `id` on an object (own field, else class default) or on an
+    /// appearance value.
+    fn appearance_source_var(&self, f: &Frame, source: Val, id: u32) -> Option<Val> {
+        match source.tag {
+            0x29 => {
+                let objects = f.objects.borrow();
+                let slot = objects.get(source.data as usize)?;
+                slot.fields.get(&id).copied().or_else(|| {
+                    self.class_defaults.get(slot.class_id as usize)?
+                        .iter().find_map(|&(k, v)| (k == id).then_some(v))
+                })
+            }
+            APPEARANCE => self.appearances.borrow().entries.get(source.data as usize)?.get(&id).copied(),
+            _ => None,
+        }
+    }
+
+    fn copy_appearance_vars(&self, f: &Frame, target: u32, source: Val, with_mutable_extras: bool) {
+        let mut ids = self.var_ids(APPEARANCE_VARS);
+        if with_mutable_extras {
+            ids.extend(self.var_ids(MUTABLE_EXTRA_VARS));
+        }
+        let values: Vec<(u32, Val)> = ids.into_iter()
+            .filter_map(|id| self.appearance_source_var(f, source, id).map(|v| (id, v)))
+            .collect();
+        if let Some(slot) = f.objects.borrow_mut().get_mut(target as usize) {
+            for (id, v) in values {
+                slot.fields.insert(id, v);
+            }
+        }
+    }
+
+    /// Built-in `New` for the image family: `new /mutable_appearance(source)` copies
+    /// `source`'s appearance. Returns None when `src` isn't a mutable appearance.
+    pub(crate) fn image_builtin_new(&self, src: Val, argv: &[Val], f: &Frame) -> Option<Val> {
+        if !self.is_mutable_appearance(f, src) {
+            return None;
+        }
+        if let Some(&source) = argv.first()
+            && matches!(source.tag, 0x29 | APPEARANCE)
+        {
+            self.copy_appearance_vars(f, src.data, source, true);
+        }
+        Some(Val::null())
+    }
+
+    /// `x.appearance` on an atom, image or mutable appearance: the interned appearance.
+    pub(crate) fn read_appearance(&self, f: &Frame, owner: Val) -> Val {
+        let mut ids = self.var_ids(APPEARANCE_VARS);
+        ids.extend(self.var_ids(MUTABLE_EXTRA_VARS));
+        let mut fields: Vec<(u32, Val)> = ids.into_iter()
+            .filter_map(|id| self.appearance_source_var(f, owner, id).map(|v| (id, v)))
+            .collect();
+        fields.sort_by_key(|(id, _)| *id);
+        let key: Vec<(u32, u8, u32)> = fields.iter().map(|(id, v)| (*id, v.tag, v.data)).collect();
+        let mut store = self.appearances.borrow_mut();
+        if let Some(&id) = store.index.get(&key) {
+            return Val { tag: APPEARANCE, data: id };
+        }
+        let id = store.entries.len() as u32;
+        store.entries.push(fields.into_iter().collect());
+        store.index.insert(key, id);
+        Val { tag: APPEARANCE, data: id }
+    }
+
+    /// `x.appearance = value`.
+    pub(crate) fn write_appearance(&self, f: &Frame, owner: u32, value: Val) {
+        let extras = self.is_mutable_appearance(f, value);
+        if matches!(value.tag, 0x29 | APPEARANCE) {
+            self.copy_appearance_vars(f, owner, value, extras);
+        }
+    }
+
+    /// A var read on an appearance value.
+    pub(crate) fn appearance_field(&self, value: Val, id: u32) -> Val {
+        self.appearances.borrow().entries.get(value.data as usize)
+            .and_then(|m| m.get(&id).copied())
+            .unwrap_or_else(Val::null)
+    }
+
+    pub(crate) fn appearance_id(&self) -> u32 {
+        if self.appearance_var.get() == u32::MAX {
+            self.appearance_var.set(self.alloc_string("appearance".to_owned()));
+        }
+        self.appearance_var.get()
+    }
+
+    /// `overlays` / `underlays` on an atom or image-family object are always lists
+    /// in dd.exe. Create the empty list the first time a null one is read.
+    pub(crate) fn ensure_overlay_list(&self, f: &Frame, var: &Var) {
+        let Var::Field(id) = *var else { return };
+        let (over, under) = self.overlay_vars.get().unwrap_or_else(|| {
+            let ids = (self.alloc_string("overlays".to_owned()), self.alloc_string("underlays".to_owned()));
+            self.overlay_vars.set(Some(ids));
+            ids
+        });
+        if id != over && id != under {
+            return;
+        }
+        let Some(owner) = field_target(f) else { return };
+        if !self.has_appearance_var(f, Val::object(owner as u32)) {
+            return;
+        }
+        let missing = f.objects.borrow().get(owner).is_some_and(|o| o.fields.get(&id).is_none_or(|v| v.tag == 0));
+        if missing {
+            let list = f.push_list(Vec::new());
+            if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
+                slot.fields.insert(id, Val { tag: 0x28, data: list });
+            }
+        }
+    }
+
+    /// Built-in defaults for a new image-family object that its class table lacks
+    /// (dd.exe: an empty mutable appearance has dir 2, plane 0, alpha 255).
+    pub(crate) fn image_defaults(&self, fields: &mut HashMap<u32, Val>) {
+        for (name, value) in [("dir", 2.0), ("plane", 0.0), ("alpha", 255.0)] {
+            fields.entry(self.alloc_string(name.to_owned())).or_insert(Val::num(value));
+        }
+    }
+
+    /// Whether `v` is something with an appearance var: an atom or an image-family object.
+    pub(crate) fn has_appearance_var(&self, f: &Frame, v: Val) -> bool {
+        v.tag == 0x29 && f.objects.borrow().get(v.data as usize).is_some_and(|o| {
+            matches!(f.class_tags.get(o.class_id as usize), Some(0x08..=0x0B)) || self.is_image_family(o.class_id)
+        })
+    }
+}

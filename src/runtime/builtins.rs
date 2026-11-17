@@ -95,7 +95,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn render_val(&self, v: &Val) -> String {
         match v.tag {
-            0x00 => String::new(),
+            0x00 | super::appearance::APPEARANCE => String::new(),
             0x2A => format_val(v, self.strings),
             0x06 => self.string_of(v.data),
             0x0c => self.icon_store.resource_name(v.data)
@@ -120,7 +120,7 @@ impl<'a> Vm<'a> {
                     None => "vector(0,0)".to_string(),
                 }
             }
-            0x08 | 0x09 | 0x0A | 0x0B | 0x20 => self
+            0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F => self
                 .class_paths
                 .get(v.data as usize)
                 .cloned()

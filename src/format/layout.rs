@@ -32,7 +32,10 @@ pub(crate) struct ClassInfo {
     pub(crate) parent: u32,
     pub(crate) obj_name: u32,
     pub(crate) flags: u32,
+    /// Low byte of the class's atom flags word: 0x01 opacity, 0x02 density.
     pub(crate) atom_flags: u8,
+    /// The class's `dir` (0 when the entry shape carries none).
+    pub(crate) dir: u8,
     pub(crate) icon: u32,
     pub(crate) icon_state: u32,
     pub(crate) layer: f32,
@@ -60,10 +63,13 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
     let obj_name = u16at(0x04)?;
     let icon = u16at(0x08)?;
     let icon_state = u16at(0x0A)?;
-    let atom_flags = *data.get(start + 0x0C)?;
+    // 0x0C is the class's dir byte; the atom flags word is at 0x1C. Found by diffing
+    // dmbs that differ only in `dir = 4`, `density = 1` or `opacity = 1`.
+    let dir = *data.get(start + 0x0C)?;
     let special = *data.get(start + 0x0D)?;
     let shift = if special == 0x0F { 4usize } else { 0usize };
     let flags = u32at(0x1C + shift)?;
+    let atom_flags = flags as u8;
     let initializer = u16at(0x24 + shift)?;
     let initialized_vars = u16at(0x26 + shift)?;
     let var_table = u16at(0x28 + shift)?;
@@ -76,6 +82,7 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
             obj_name,
             flags,
             atom_flags,
+            dir,
             icon,
             icon_state,
             layer,
@@ -163,7 +170,7 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
         if r.p > data.len() {
             return None;
         }
-        out.push(ClassInfo { name, parent, obj_name, flags, atom_flags: 0, icon: 0xFFFF, icon_state: 0xFFFF, layer: 0.0, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, entry_off: 0 });
+        out.push(ClassInfo { name, parent, obj_name, flags, atom_flags: 0, dir: 0, icon: 0xFFFF, icon_state: 0xFFFF, layer: 0.0, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, entry_off: 0 });
     }
     Some((out, r.p))
 }
@@ -250,7 +257,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             let _desc = r.u32();
             let icon = r.u32();
             let icon_state = r.u32();
-            let _dir = r.u8();
+            let dir = r.u8();
             let special = r.u8();
             let sh = if special == 0x0F { 4usize } else { 0usize };
             let tpos = entry_start + 0x52 + sh;
@@ -312,7 +319,10 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                 parent: cparent,
                 obj_name: cobj,
                 flags: 0,
-                atom_flags: data[entry_start + 0x24 + sh],
+                // The atom flags word sits at 0x2E (0x24 is the bound height). Checked
+                // on /tg/station entries: /obj/structure/window 0x06, /obj 0x04.
+                atom_flags: data[entry_start + 0x2E + sh],
+                dir,
                 icon,
                 icon_state,
                 layer,
@@ -331,7 +341,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         r.id(h.large); // desc
         let icon = r.id(h.large);
         let icon_state = r.id(h.large);
-        r.u8(); // direction
+        let dir = r.u8();
         if h.vgen >= 307 {
             let st = r.u8();
             if st == 0x0F {
@@ -413,6 +423,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             obj_name: cobj,
             flags: 0,
             atom_flags,
+            dir,
             icon,
             icon_state,
             layer,

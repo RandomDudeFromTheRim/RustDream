@@ -1111,6 +1111,8 @@ fn run() {
     };
     let density_id = id_of("density");
     let dir_id = id_of("dir");
+    let alpha_id = id_of("alpha");
+    let plane_id = id_of("plane");
     let name_id = id_of("name");
     let opacity_id = id_of("opacity");
     let icon_field = id_of("icon");
@@ -1188,8 +1190,17 @@ fn run() {
                         map.insert(id, Val::num(f32::from(flags & mask != 0)));
                     }
                 }
+                // Built-in defaults the class entry doesn't carry (dd.exe: alpha 255,
+                // plane 0). Overrides already in the map win.
+                for (id, value) in [(alpha_id, 255.0), (plane_id, 0.0)] {
+                    if id != 0xFFFF {
+                        map.entry(id).or_insert(Val::num(value));
+                    }
+                }
                 if dir_id != 0xFFFF {
-                    map.insert(dir_id, Val::num(2.0)); // SOUTH is the atom default direction
+                    // The class entry's own dir; SOUTH (2) is the default.
+                    let dir = match l.class_list[i].dir { 0 => 2, d => d };
+                    map.insert(dir_id, Val::num(f32::from(dir)));
                 }
             }
             defaults.push(map.into_iter().collect());
@@ -1774,6 +1785,9 @@ fn run() {
             error_origin: RefCell::new(None),
             error_sites: RefCell::new(Default::default()),
             error_sites_enabled: args.iter().any(|a| a == "--error-sites"),
+            appearances: RefCell::new(Default::default()),
+            appearance_var: Cell::new(u32::MAX),
+            overlay_vars: Cell::new(None),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_init: Cell::new(0),
@@ -2116,6 +2130,9 @@ fn run() {
             error_origin: RefCell::new(None),
             error_sites: RefCell::new(Default::default()),
             error_sites_enabled: args.iter().any(|a| a == "--error-sites"),
+            appearances: RefCell::new(Default::default()),
+            appearance_var: Cell::new(u32::MAX),
+            overlay_vars: Cell::new(None),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_init: Cell::new(0),

@@ -1162,6 +1162,12 @@ pub(crate) struct Vm<'a> {
     pub(crate) error_sites: RefCell<super::errors::ErrorSites>,
     /// `--error-sites`: print the grouped summary when the run ends.
     pub(crate) error_sites_enabled: bool,
+    /// Interned immutable appearances (`appearance::APPEARANCE` values).
+    pub(crate) appearances: RefCell<super::appearance::AppearanceStore>,
+    /// String id of the `appearance` var, resolved on first use.
+    pub(crate) appearance_var: Cell<u32>,
+    /// String ids of `overlays` and `underlays`, resolved on first use.
+    pub(crate) overlay_vars: Cell<Option<(u32, u32)>>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_init: Cell<u32>,
