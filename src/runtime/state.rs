@@ -1148,6 +1148,9 @@ pub(crate) struct Vm<'a> {
     pub(crate) open_tries: Cell<usize>,
     /// The value of the `throw` that produced the current error, if any.
     pub(crate) pending_throw: Cell<Option<Val>>,
+    /// The atom whose `Cross` failed inside the most recent built-in `Enter`; the
+    /// built-in `Move` bumps it.
+    pub(crate) move_obstacle: Cell<Option<Val>>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_init: Cell<u32>,

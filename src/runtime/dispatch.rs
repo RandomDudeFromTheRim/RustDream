@@ -272,6 +272,9 @@ impl<'a> Vm<'a> {
                     );
                 }
                 if found.is_none() {
+                    if let Some(res) = self.atom_builtin(&cname_path, target, &argv, f, depth) {
+                        return res;
+                    }
                     // native/builtin methods (list.Join, list.Copy, ...) take priority
                     if let Some(res) = self.builtin_call(&cname, target, &argv, f) {
                         return res;

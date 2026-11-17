@@ -848,6 +848,25 @@ impl<'a> Vm<'a> {
                             return Ok(Outcome::Yielded);
                         }
                         f.flag = self.truthy(&out);
+                    } else {
+                        // No DM parent: `..()` runs BYOND's built-in proc of the same name.
+                        let name = self.proc_paths.get(cur).and_then(|p| p.rsplit('/').next()).unwrap_or("");
+                        let argv = match arglist {
+                            Some(list) => f.dmlists.borrow().get(list.data as usize)
+                                .filter(|_| list.tag == 0x28).cloned().unwrap_or_default(),
+                            None => argv,
+                        };
+                        if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
+                            out = result?;
+                            if self.suspended.get() {
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                                return Ok(Outcome::Yielded);
+                            }
+                            f.flag = self.truthy(&out);
+                        } else if std::env::var_os("DM_DEBUG_PARENT").is_some() {
+                            let path = self.proc_paths.get(cur).map_or("<unknown>", String::as_str);
+                            eprintln!("[noparent] {path}");
+                        }
                     }
                     stack.push(out);
                 }
@@ -1249,10 +1268,16 @@ impl<'a> Vm<'a> {
                     let from = stack.pop().unwrap_or(Val::null());
                     f.flag = false;
                     if from.tag == 0x29 && matches!(object_tag(f, from.data), 0x08 | 0x09) {
+                        // step() moves through the Move proc, so overrides and the built-in
+                        // Enter/Exit/Cross checks all run (checked against dd.exe).
                         let target = self.step_dir(f, from, dir);
                         if target.tag != 0 {
-                            set_loc(f, from.data, target);
-                            f.flag = true;
+                            let moved = self.call_hook(from, "Move", vec![target, Val::num(dir as f32)], f, depth)?;
+                            if self.suspended.get() {
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
+                                return Ok(Outcome::Yielded);
+                            }
+                            f.flag = self.truthy(&moved);
                         }
                     }
                 }

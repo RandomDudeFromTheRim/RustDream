@@ -41,6 +41,18 @@ now logs `MC initialized at tick 151, wall_seconds=92.806`: 75 subsystems initia
 subsystem fires run within 300 s. The error count is not comparable with the rows above,
 because the boot now runs far more code: 179,475 errors in 300 s.
 
+**Then: built-in movement procs behind `..()`.** A `..()` with no DM parent now runs BYOND's
+built-in proc for `Move`, `Enter`, `Exit`, `Cross`, `Uncross`, `Entered`, `Exited`, `Crossed`,
+`Uncrossed` and `Bump` (`src/runtime/movement.rs`), and so does a call to one of those procs on
+an atom with no DM override. `step()` now goes through the `Move` proc instead of setting `loc`.
+Hook order, arguments and return values match dd.exe in a probe that traces every hook.
+During a boot, the `..()` calls with no DM parent are almost all `/datum/X/New`, whose built-in
+does nothing and returns null, so boot behaviour barely moves: MC initialized at tick 135
+(81.9 s), with 178,082 errors in 300 s. Client and world built-ins (`/client/New` → `mob.Login`,
+`/client/Topic`, `/client/Move`, `/world/Reboot`, ...) are still null. They belong with real
+connection handling: `src/main.rs` currently fakes `/client/New` for tg.
+`world.movement_mode` reads null instead of 0.
+
 Top errors now:
 1. `Lighting object created in nullspace` ×85,583 (`_stack_trace`) and `null.moles` ×85,566
    (`/datum/gas_mixture/proc/compare`). Both are per-turf. The likely suspect is `..()`
