@@ -14,3 +14,6 @@
 
 __pycache__/
 /logs/
+
+# OpenDream corpus harness scratch worlds
+/tests/opendream/work/

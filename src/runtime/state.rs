@@ -189,6 +189,17 @@ pub(crate) struct Frame {
     pub(crate) world_var_ids: Rc<Vec<u32>>,
     pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
     pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
+    /// Open `try` blocks in this frame, innermost last.
+    pub(crate) tries: Vec<TryFrame>,
+}
+
+/// One open `try`: `Try` sits at `start`, its catch block begins at `catch_pc`, and a
+/// throw truncates the operand stack back to `depth` before pushing the caught value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TryFrame {
+    pub(crate) start: usize,
+    pub(crate) catch_pc: usize,
+    pub(crate) depth: usize,
 }
 
 pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
@@ -1131,6 +1142,12 @@ pub(crate) struct Vm<'a> {
     pub(crate) master_new_seen: Cell<u32>,
     pub(crate) gv_new_seen: Cell<u32>,
     pub(crate) crash_seen: Cell<u32>,
+    /// Open `try` blocks across every frame on the native call stack, plus the suspended
+    /// outer frames of a resumed chain. While non-zero, a runtime error unwinds to the
+    /// nearest one instead of being reported.
+    pub(crate) open_tries: Cell<usize>,
+    /// The value of the `throw` that produced the current error, if any.
+    pub(crate) pending_throw: Cell<Option<Val>>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_init: Cell<u32>,

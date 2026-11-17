@@ -594,6 +594,7 @@ impl<'a> Vm<'a> {
             world_var_ids: self.world_var_ids.clone(),
             vars_proxies: self.vars_proxies.clone(),
             alist_ids: self.alist_ids.clone(),
+            tries: Vec::new(),
         };
         if let Some(pp) = self.proc_paths.get(idx) {
             if pp.contains("/datum/controller/global_vars/") {
@@ -628,6 +629,8 @@ impl<'a> Vm<'a> {
                 self.suspended.set(waitfor);
                 Ok(if waitfor { Val::null() } else { f.dot })
             }
+            // A caller up the chain has an open `try`: unwind to it unreported.
+            Err(e) if self.open_tries.get() > 0 => Err(e),
             Err(e) => {
                 self.report_frame_error(idx, &f, &e);
                 if self.serve || depth != 0 {

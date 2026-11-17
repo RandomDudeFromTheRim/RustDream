@@ -5,7 +5,61 @@ use std::collections::HashMap;
 use crate::opcodes::{opcode, OpKind};
 
 impl<'a> Vm<'a> {
+    /// Run `words` from `pc`, landing runtime errors on this frame's open `try` blocks.
     pub(crate) fn exec(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize) -> Result<Outcome, String> {
+        self.open_tries.set(self.open_tries.get() + f.tries.len());
+        loop {
+            match self.exec_body(words, f, depth, stack, pc) {
+                Err(e) if !f.tries.is_empty() => {
+                    self.open_tries.set(self.open_tries.get() - 1);
+                    pc = self.enter_catch(f, stack, &e);
+                }
+                other => {
+                    self.open_tries.set(self.open_tries.get() - f.tries.len());
+                    return other;
+                }
+            }
+        }
+    }
+
+    /// Pop the innermost open `try`, reset the operand stack and push the caught value:
+    /// the thrown value for `throw`, else a new /exception named by the error text.
+    /// Returns the catch block's pc. Callers keep `open_tries` in step.
+    pub(crate) fn enter_catch(&self, f: &mut Frame, stack: &mut Vec<Val>, error: &str) -> usize {
+        let t = f.tries.pop().expect("enter_catch needs an open try");
+        stack.truncate(t.depth);
+        let value = match self.pending_throw.take() {
+            Some(v) => v,
+            None => self.new_exception(f, error.strip_prefix("CRASH: ").unwrap_or(error)),
+        };
+        stack.push(value);
+        t.catch_pc
+    }
+
+    fn new_exception(&self, f: &Frame, text: &str) -> Val {
+        let name = self.alloc_string(text.to_owned());
+        let Some(cls) = self.class_paths.iter().position(|p| p == "/exception") else {
+            return Val { tag: 0x06, data: name };
+        };
+        let mut fields = HashMap::new();
+        fields.insert(self.alloc_string("name".to_owned()), Val { tag: 0x06, data: name });
+        let mut objs = f.objects.borrow_mut();
+        objs.push(ObjSlot { class_id: cls as u32, fields });
+        Val { tag: 0x29, data: objs.len() as u32 - 1 }
+    }
+
+    /// Leave every open `try` whose body does not contain `dest` (`Catch`, `TryJmp`).
+    fn leave_tries(&self, f: &mut Frame, dest: usize) {
+        while let Some(t) = f.tries.last() {
+            if dest >= t.start && dest < t.catch_pc {
+                break;
+            }
+            f.tries.pop();
+            self.open_tries.set(self.open_tries.get() - 1);
+        }
+    }
+
+    fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize) -> Result<Outcome, String> {
         let mut budget: u64 = 0;
         while pc < words.len() {
             budget += 1;
@@ -386,8 +440,22 @@ impl<'a> Vm<'a> {
                     drop(objs);
                     stack.push(Val { tag: 0x29, data: oid });
                 }
-                0x12c | 0x12e => {
+                0x12c => {
+                    let catch_pc = *words.get(pc).ok_or("missing try label")? as usize;
                     pc += 1;
+                    f.tries.push(TryFrame { start: here, catch_pc, depth: stack.len() });
+                    self.open_tries.set(self.open_tries.get() + 1);
+                }
+                0x12d => {
+                    let v = stack.pop().unwrap_or_else(Val::null);
+                    let text = self.render_val(&v);
+                    self.pending_throw.set(Some(v));
+                    return Err(text);
+                }
+                0x12e | 0x12f => {
+                    let dest = *words.get(pc).ok_or("missing try jump label")? as usize;
+                    self.leave_tries(f, dest);
+                    pc = dest;
                 }
                 0x130 | 0x131 | 0x151 | 0x152 => {
                     let end = stack.pop().unwrap_or_else(Val::null);
@@ -655,9 +723,13 @@ impl<'a> Vm<'a> {
                     let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
                     let mut spawned = f.clone();
                     spawned.detached_spawn = true;
+                    // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
+                    spawned.tries.clear();
                     if delay < 0.0 {
                         let suspended = self.suspended.replace(false);
+                        let outer_tries = self.open_tries.replace(0);
                         let result = self.exec(words, &mut spawned, depth + 1, &mut Vec::new(), pc);
+                        self.open_tries.set(outer_tries);
                         self.suspended.set(suspended);
                         if let Err(error) = result {
                             self.report_frame_error(self.cur_proc.get(), &spawned, &error);
@@ -1552,6 +1624,7 @@ impl<'a> Vm<'a> {
                 0x7b => {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
+                    list_index_in_bounds(f, lst, idx)?;
                     let mut out = Val::null();
                     if lst.tag == 0x06 {
                         out = self.text_index(lst, idx)?;
@@ -1622,6 +1695,7 @@ impl<'a> Vm<'a> {
                     if lst == WORLD_CONTENTS {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
+                    list_index_in_bounds(f, lst, idx)?;
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
@@ -3227,8 +3301,19 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
         }
+        if matches!(var, Var::CacheIndex) {
+            self.check_list_index(f)?;
+        }
         set_var(f, var, value);
         Ok(())
+    }
+
+    /// `L[i]` with a numeric index on an ordinary list must satisfy 1 <= i <= len, for
+    /// reads and writes alike (checked against dd.exe: no implicit growth on write).
+    /// Associative-only lists (alist), `vars` proxies, world and area contents views
+    /// resolve numeric keys their own way and are left to `get_var` / `set_var`.
+    fn check_list_index(&self, f: &Frame) -> Result<(), String> {
+        list_index_in_bounds(f, f.cache.get(), f.cache_key.get())
     }
 
     fn text_index(&self, text: Val, index: Val) -> Result<Val, String> {
@@ -3261,10 +3346,44 @@ impl<'a> Vm<'a> {
             }
             return self.read_var(f, member);
         }
+        if matches!(var, Var::CacheIndex) {
+            self.check_list_index(f)?;
+        }
         let out = get_var(f, var);
         Ok(out)
     }
 
+}
+
+/// Bounds check for `L[i]` with a numeric `i` on an ordinary list: 1 <= i <= len(L),
+/// for reads and writes alike (dd.exe raises "list index out of bounds"; a write never
+/// grows the list). alists, `vars` proxies, world and area contents views, and numbers
+/// stored as associative keys are resolved by the callers' own paths and pass here.
+fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
+    if lst.tag != 0x28 || idx.tag != 0x2a || lst == WORLD_CONTENTS {
+        return Ok(());
+    }
+    if f.vars_proxies.borrow().contains_key(&lst.data)
+        || f.alist_ids.borrow().contains(&lst.data)
+        || f.area_contents_index(lst.data, idx).is_some()
+    {
+        return Ok(());
+    }
+    let lists = f.dmlists.borrow();
+    let assocs = f.assoc.borrow();
+    let items = lists.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
+    let assoc = assocs.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
+    if assoc.iter().any(|&(key, _)| key == (0x2a, idx.data)) {
+        return Ok(());
+    }
+    let len = items.len() + assoc.iter()
+        .filter(|&&(key, _)| !items.iter().any(|item| (item.tag, item.data) == key))
+        .count();
+    let i = idx.as_f32();
+    if !(i >= 1.0) || i as usize > len {
+        return Err("list index out of bounds".into());
+    }
+    Ok(())
 }
 
 fn pop_block_coords(stack: &mut Vec<Val>) -> ((i32, i32, i32), (i32, i32, i32)) {

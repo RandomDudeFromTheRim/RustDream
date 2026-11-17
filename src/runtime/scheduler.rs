@@ -63,6 +63,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn report_frame_error(&self, proc: usize, frame: &Frame, error: &str) {
+        self.pending_throw.set(None);
         self.audit_initializer_outcome(proc, "failed");
         if !frame.detached_spawn {
             self.audit_subsystem_init(proc, frame.src, &frame.args, Some(false));
@@ -364,7 +365,11 @@ impl<'a> Vm<'a> {
             self.cur_proc.set(c.proc);
             self.call_stack.borrow_mut().push(c.proc);
             self.suspended.set(false);
+            // Suspended outer frames' `try` blocks still cover this frame's callees.
+            let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
+            let saved_tries = self.open_tries.replace(outer_tries);
             let out = self.exec(&c.words, &mut c.f, 0, &mut c.stack, c.pc);
+            self.open_tries.set(saved_tries);
             self.call_stack.borrow_mut().pop();
             self.cur_proc.set(prev_proc);
             if std::env::var("DM_DEBUG_MI").is_ok() {
@@ -402,6 +407,15 @@ impl<'a> Vm<'a> {
                     return;
                 }
                 Err(e) => {
+                    // Unwind to the nearest suspended caller with an open `try`, if any.
+                    if let Some(j) = (k + 1..frames.len()).find(|&j| !frames[j].f.tries.is_empty()) {
+                        let mut catcher = frames[j].clone();
+                        catcher.pc = self.enter_catch(&mut catcher.f, &mut catcher.stack, &e);
+                        catcher.action = ResumeAction::None;
+                        frames[j] = catcher;
+                        k = j;
+                        continue;
+                    }
                     self.report_frame_error(c.proc, &c.f, &e);
                     value = Some(c.f.dot);
                     k += 1;
