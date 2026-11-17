@@ -278,9 +278,7 @@ impl<'a> Vm<'a> {
                     let function = self.render_val(&stack.pop().unwrap_or_else(Val::null));
                     let library = self.render_val(&stack.pop().unwrap_or_else(Val::null));
                     let file_name = library.rsplit(['/', '\\']).next().unwrap_or("");
-                    if std::env::var("DM_DEBUG_CALLEXT").is_ok() {
-                        eprintln!("[callext] lib={:?} fn={:?} argc={}", library, function, argc);
-                    }
+                    let debug_callext = std::env::var_os("DM_DEBUG_CALLEXT").is_some();
                     let val_path = |v: &Val| -> String {
                         if v.tag == 0x06 || v.tag == 0x27 {
                             self.string_of(v.data)
@@ -291,7 +289,29 @@ impl<'a> Vm<'a> {
                     // Real native library first (see runtime/native.rs). DM passes every
                     // argument as text; strings and file references pass their raw path.
                     let rendered: Vec<String> = args.iter().map(&val_path).collect();
+                    // DM_DEBUG_CALLEXT=1: show each argument (its value tag and the text
+                    // actually passed) and the result, truncated, to compare with what
+                    // DreamDaemon would pass.
+                    let clip = |s: &str| -> String {
+                        let mut t: String = s.chars().take(300).collect();
+                        if s.chars().count() > 300 {
+                            t.push_str("...");
+                        }
+                        t
+                    };
+                    if debug_callext {
+                        eprintln!("[callext] lib={library:?} fn={function:?} argc={argc}");
+                        for (i, (v, text)) in args.iter().zip(&rendered).enumerate() {
+                            eprintln!("[callext]   arg{i} tag=0x{:02x} {:?}", v.tag, clip(text));
+                        }
+                    }
                     let native_result = super::native::call(&self.base_dir, &library, &function, &rendered);
+                    if debug_callext {
+                        match &native_result {
+                            Ok(text) => eprintln!("[callext]   -> {:?}", clip(text)),
+                            Err(e) => eprintln!("[callext]   -> error: {e}"),
+                        }
+                    }
                     let native_failed = match &native_result {
                         Ok(_) => false,
                         Err(e) => {
@@ -1683,6 +1703,11 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let ok = if ty.tag == 0x59 {
                         v.tag == VEC_TAG
+                    } else if ty.tag == 0x28 {
+                        // `/list` type, as pushed for istype(x, /list) and for the implicit
+                        // form istype(L) on a `var/list/L`. Only list values match, as in
+                        // islist() and IsList; dd.exe 516.1667 gives 0 for text and null.
+                        v.tag == 0x28
                     } else if matches!(ty.tag, 0x08..=0x0b | 0x20) {
                         self.is_object_type(f, v, ty)
                     } else {
