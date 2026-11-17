@@ -1,0 +1,3360 @@
+// Operand-type rules of DM's binary operators: every operator x {num, null, text,
+// datum, list, type} pair, as "a_b=ok:<result>" or "a_b=err:<message>". Generated;
+// src/runtime/arith.rs tabulates the rules.
+
+/proc/arith_show(r)
+	if(islist(r))
+		var/list/L = r
+		return "list([L.len])"
+	if(istype(r, /datum))
+		return "datum"
+	return "[r]"
+
+/proc/arith_add()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a + b)]"
+	catch(var/exception/e1)
+		cells += "num_num=err:[e1.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a + b)]"
+	catch(var/exception/e2)
+		cells += "num_nul=err:[e2.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a + b)]"
+	catch(var/exception/e3)
+		cells += "num_txt=err:[e3.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a + b)]"
+	catch(var/exception/e4)
+		cells += "num_obj=err:[e4.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a + b)]"
+	catch(var/exception/e5)
+		cells += "num_lst=err:[e5.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a + b)]"
+	catch(var/exception/e6)
+		cells += "num_typ=err:[e6.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a + b)]"
+	catch(var/exception/e7)
+		cells += "nul_num=err:[e7.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a + b)]"
+	catch(var/exception/e8)
+		cells += "nul_nul=err:[e8.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a + b)]"
+	catch(var/exception/e9)
+		cells += "nul_txt=err:[e9.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a + b)]"
+	catch(var/exception/e10)
+		cells += "nul_obj=err:[e10.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a + b)]"
+	catch(var/exception/e11)
+		cells += "nul_lst=err:[e11.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a + b)]"
+	catch(var/exception/e12)
+		cells += "nul_typ=err:[e12.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a + b)]"
+	catch(var/exception/e13)
+		cells += "txt_num=err:[e13.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a + b)]"
+	catch(var/exception/e14)
+		cells += "txt_nul=err:[e14.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a + b)]"
+	catch(var/exception/e15)
+		cells += "txt_txt=err:[e15.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a + b)]"
+	catch(var/exception/e16)
+		cells += "txt_obj=err:[e16.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a + b)]"
+	catch(var/exception/e17)
+		cells += "txt_lst=err:[e17.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a + b)]"
+	catch(var/exception/e18)
+		cells += "txt_typ=err:[e18.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a + b)]"
+	catch(var/exception/e19)
+		cells += "obj_num=err:[e19.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a + b)]"
+	catch(var/exception/e20)
+		cells += "obj_nul=err:[e20.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a + b)]"
+	catch(var/exception/e21)
+		cells += "obj_txt=err:[e21.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a + b)]"
+	catch(var/exception/e22)
+		cells += "obj_obj=err:[e22.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a + b)]"
+	catch(var/exception/e23)
+		cells += "obj_lst=err:[e23.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a + b)]"
+	catch(var/exception/e24)
+		cells += "obj_typ=err:[e24.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a + b)]"
+	catch(var/exception/e25)
+		cells += "lst_num=err:[e25.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a + b)]"
+	catch(var/exception/e26)
+		cells += "lst_nul=err:[e26.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a + b)]"
+	catch(var/exception/e27)
+		cells += "lst_txt=err:[e27.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a + b)]"
+	catch(var/exception/e28)
+		cells += "lst_obj=err:[e28.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a + b)]"
+	catch(var/exception/e29)
+		cells += "lst_lst=err:[e29.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a + b)]"
+	catch(var/exception/e30)
+		cells += "lst_typ=err:[e30.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a + b)]"
+	catch(var/exception/e31)
+		cells += "typ_num=err:[e31.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a + b)]"
+	catch(var/exception/e32)
+		cells += "typ_nul=err:[e32.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a + b)]"
+	catch(var/exception/e33)
+		cells += "typ_txt=err:[e33.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a + b)]"
+	catch(var/exception/e34)
+		cells += "typ_obj=err:[e34.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a + b)]"
+	catch(var/exception/e35)
+		cells += "typ_lst=err:[e35.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a + b)]"
+	catch(var/exception/e36)
+		cells += "typ_typ=err:[e36.name]"
+	return jointext(cells, ";")
+
+/proc/arith_sub()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a - b)]"
+	catch(var/exception/e37)
+		cells += "num_num=err:[e37.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a - b)]"
+	catch(var/exception/e38)
+		cells += "num_nul=err:[e38.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a - b)]"
+	catch(var/exception/e39)
+		cells += "num_txt=err:[e39.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a - b)]"
+	catch(var/exception/e40)
+		cells += "num_obj=err:[e40.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a - b)]"
+	catch(var/exception/e41)
+		cells += "num_lst=err:[e41.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a - b)]"
+	catch(var/exception/e42)
+		cells += "num_typ=err:[e42.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a - b)]"
+	catch(var/exception/e43)
+		cells += "nul_num=err:[e43.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a - b)]"
+	catch(var/exception/e44)
+		cells += "nul_nul=err:[e44.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a - b)]"
+	catch(var/exception/e45)
+		cells += "nul_txt=err:[e45.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a - b)]"
+	catch(var/exception/e46)
+		cells += "nul_obj=err:[e46.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a - b)]"
+	catch(var/exception/e47)
+		cells += "nul_lst=err:[e47.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a - b)]"
+	catch(var/exception/e48)
+		cells += "nul_typ=err:[e48.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a - b)]"
+	catch(var/exception/e49)
+		cells += "txt_num=err:[e49.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a - b)]"
+	catch(var/exception/e50)
+		cells += "txt_nul=err:[e50.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a - b)]"
+	catch(var/exception/e51)
+		cells += "txt_txt=err:[e51.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a - b)]"
+	catch(var/exception/e52)
+		cells += "txt_obj=err:[e52.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a - b)]"
+	catch(var/exception/e53)
+		cells += "txt_lst=err:[e53.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a - b)]"
+	catch(var/exception/e54)
+		cells += "txt_typ=err:[e54.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a - b)]"
+	catch(var/exception/e55)
+		cells += "obj_num=err:[e55.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a - b)]"
+	catch(var/exception/e56)
+		cells += "obj_nul=err:[e56.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a - b)]"
+	catch(var/exception/e57)
+		cells += "obj_txt=err:[e57.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a - b)]"
+	catch(var/exception/e58)
+		cells += "obj_obj=err:[e58.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a - b)]"
+	catch(var/exception/e59)
+		cells += "obj_lst=err:[e59.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a - b)]"
+	catch(var/exception/e60)
+		cells += "obj_typ=err:[e60.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a - b)]"
+	catch(var/exception/e61)
+		cells += "lst_num=err:[e61.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a - b)]"
+	catch(var/exception/e62)
+		cells += "lst_nul=err:[e62.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a - b)]"
+	catch(var/exception/e63)
+		cells += "lst_txt=err:[e63.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a - b)]"
+	catch(var/exception/e64)
+		cells += "lst_obj=err:[e64.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a - b)]"
+	catch(var/exception/e65)
+		cells += "lst_lst=err:[e65.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a - b)]"
+	catch(var/exception/e66)
+		cells += "lst_typ=err:[e66.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a - b)]"
+	catch(var/exception/e67)
+		cells += "typ_num=err:[e67.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a - b)]"
+	catch(var/exception/e68)
+		cells += "typ_nul=err:[e68.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a - b)]"
+	catch(var/exception/e69)
+		cells += "typ_txt=err:[e69.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a - b)]"
+	catch(var/exception/e70)
+		cells += "typ_obj=err:[e70.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a - b)]"
+	catch(var/exception/e71)
+		cells += "typ_lst=err:[e71.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a - b)]"
+	catch(var/exception/e72)
+		cells += "typ_typ=err:[e72.name]"
+	return jointext(cells, ";")
+
+/proc/arith_mul()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a * b)]"
+	catch(var/exception/e73)
+		cells += "num_num=err:[e73.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a * b)]"
+	catch(var/exception/e74)
+		cells += "num_nul=err:[e74.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a * b)]"
+	catch(var/exception/e75)
+		cells += "num_txt=err:[e75.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a * b)]"
+	catch(var/exception/e76)
+		cells += "num_obj=err:[e76.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a * b)]"
+	catch(var/exception/e77)
+		cells += "num_lst=err:[e77.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a * b)]"
+	catch(var/exception/e78)
+		cells += "num_typ=err:[e78.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a * b)]"
+	catch(var/exception/e79)
+		cells += "nul_num=err:[e79.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a * b)]"
+	catch(var/exception/e80)
+		cells += "nul_nul=err:[e80.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a * b)]"
+	catch(var/exception/e81)
+		cells += "nul_txt=err:[e81.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a * b)]"
+	catch(var/exception/e82)
+		cells += "nul_obj=err:[e82.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a * b)]"
+	catch(var/exception/e83)
+		cells += "nul_lst=err:[e83.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a * b)]"
+	catch(var/exception/e84)
+		cells += "nul_typ=err:[e84.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a * b)]"
+	catch(var/exception/e85)
+		cells += "txt_num=err:[e85.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a * b)]"
+	catch(var/exception/e86)
+		cells += "txt_nul=err:[e86.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a * b)]"
+	catch(var/exception/e87)
+		cells += "txt_txt=err:[e87.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a * b)]"
+	catch(var/exception/e88)
+		cells += "txt_obj=err:[e88.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a * b)]"
+	catch(var/exception/e89)
+		cells += "txt_lst=err:[e89.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a * b)]"
+	catch(var/exception/e90)
+		cells += "txt_typ=err:[e90.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a * b)]"
+	catch(var/exception/e91)
+		cells += "obj_num=err:[e91.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a * b)]"
+	catch(var/exception/e92)
+		cells += "obj_nul=err:[e92.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a * b)]"
+	catch(var/exception/e93)
+		cells += "obj_txt=err:[e93.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a * b)]"
+	catch(var/exception/e94)
+		cells += "obj_obj=err:[e94.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a * b)]"
+	catch(var/exception/e95)
+		cells += "obj_lst=err:[e95.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a * b)]"
+	catch(var/exception/e96)
+		cells += "obj_typ=err:[e96.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a * b)]"
+	catch(var/exception/e97)
+		cells += "lst_num=err:[e97.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a * b)]"
+	catch(var/exception/e98)
+		cells += "lst_nul=err:[e98.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a * b)]"
+	catch(var/exception/e99)
+		cells += "lst_txt=err:[e99.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a * b)]"
+	catch(var/exception/e100)
+		cells += "lst_obj=err:[e100.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a * b)]"
+	catch(var/exception/e101)
+		cells += "lst_lst=err:[e101.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a * b)]"
+	catch(var/exception/e102)
+		cells += "lst_typ=err:[e102.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a * b)]"
+	catch(var/exception/e103)
+		cells += "typ_num=err:[e103.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a * b)]"
+	catch(var/exception/e104)
+		cells += "typ_nul=err:[e104.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a * b)]"
+	catch(var/exception/e105)
+		cells += "typ_txt=err:[e105.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a * b)]"
+	catch(var/exception/e106)
+		cells += "typ_obj=err:[e106.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a * b)]"
+	catch(var/exception/e107)
+		cells += "typ_lst=err:[e107.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a * b)]"
+	catch(var/exception/e108)
+		cells += "typ_typ=err:[e108.name]"
+	return jointext(cells, ";")
+
+/proc/arith_div()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a / b)]"
+	catch(var/exception/e109)
+		cells += "num_num=err:[e109.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a / b)]"
+	catch(var/exception/e110)
+		cells += "num_nul=err:[e110.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a / b)]"
+	catch(var/exception/e111)
+		cells += "num_txt=err:[e111.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a / b)]"
+	catch(var/exception/e112)
+		cells += "num_obj=err:[e112.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a / b)]"
+	catch(var/exception/e113)
+		cells += "num_lst=err:[e113.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a / b)]"
+	catch(var/exception/e114)
+		cells += "num_typ=err:[e114.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a / b)]"
+	catch(var/exception/e115)
+		cells += "nul_num=err:[e115.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a / b)]"
+	catch(var/exception/e116)
+		cells += "nul_nul=err:[e116.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a / b)]"
+	catch(var/exception/e117)
+		cells += "nul_txt=err:[e117.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a / b)]"
+	catch(var/exception/e118)
+		cells += "nul_obj=err:[e118.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a / b)]"
+	catch(var/exception/e119)
+		cells += "nul_lst=err:[e119.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a / b)]"
+	catch(var/exception/e120)
+		cells += "nul_typ=err:[e120.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a / b)]"
+	catch(var/exception/e121)
+		cells += "txt_num=err:[e121.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a / b)]"
+	catch(var/exception/e122)
+		cells += "txt_nul=err:[e122.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a / b)]"
+	catch(var/exception/e123)
+		cells += "txt_txt=err:[e123.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a / b)]"
+	catch(var/exception/e124)
+		cells += "txt_obj=err:[e124.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a / b)]"
+	catch(var/exception/e125)
+		cells += "txt_lst=err:[e125.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a / b)]"
+	catch(var/exception/e126)
+		cells += "txt_typ=err:[e126.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a / b)]"
+	catch(var/exception/e127)
+		cells += "obj_num=err:[e127.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a / b)]"
+	catch(var/exception/e128)
+		cells += "obj_nul=err:[e128.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a / b)]"
+	catch(var/exception/e129)
+		cells += "obj_txt=err:[e129.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a / b)]"
+	catch(var/exception/e130)
+		cells += "obj_obj=err:[e130.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a / b)]"
+	catch(var/exception/e131)
+		cells += "obj_lst=err:[e131.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a / b)]"
+	catch(var/exception/e132)
+		cells += "obj_typ=err:[e132.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a / b)]"
+	catch(var/exception/e133)
+		cells += "lst_num=err:[e133.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a / b)]"
+	catch(var/exception/e134)
+		cells += "lst_nul=err:[e134.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a / b)]"
+	catch(var/exception/e135)
+		cells += "lst_txt=err:[e135.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a / b)]"
+	catch(var/exception/e136)
+		cells += "lst_obj=err:[e136.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a / b)]"
+	catch(var/exception/e137)
+		cells += "lst_lst=err:[e137.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a / b)]"
+	catch(var/exception/e138)
+		cells += "lst_typ=err:[e138.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a / b)]"
+	catch(var/exception/e139)
+		cells += "typ_num=err:[e139.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a / b)]"
+	catch(var/exception/e140)
+		cells += "typ_nul=err:[e140.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a / b)]"
+	catch(var/exception/e141)
+		cells += "typ_txt=err:[e141.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a / b)]"
+	catch(var/exception/e142)
+		cells += "typ_obj=err:[e142.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a / b)]"
+	catch(var/exception/e143)
+		cells += "typ_lst=err:[e143.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a / b)]"
+	catch(var/exception/e144)
+		cells += "typ_typ=err:[e144.name]"
+	return jointext(cells, ";")
+
+/proc/arith_mod()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a % b)]"
+	catch(var/exception/e145)
+		cells += "num_num=err:[e145.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a % b)]"
+	catch(var/exception/e146)
+		cells += "num_nul=err:[e146.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a % b)]"
+	catch(var/exception/e147)
+		cells += "num_txt=err:[e147.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a % b)]"
+	catch(var/exception/e148)
+		cells += "num_obj=err:[e148.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a % b)]"
+	catch(var/exception/e149)
+		cells += "num_lst=err:[e149.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a % b)]"
+	catch(var/exception/e150)
+		cells += "num_typ=err:[e150.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a % b)]"
+	catch(var/exception/e151)
+		cells += "nul_num=err:[e151.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a % b)]"
+	catch(var/exception/e152)
+		cells += "nul_nul=err:[e152.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a % b)]"
+	catch(var/exception/e153)
+		cells += "nul_txt=err:[e153.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a % b)]"
+	catch(var/exception/e154)
+		cells += "nul_obj=err:[e154.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a % b)]"
+	catch(var/exception/e155)
+		cells += "nul_lst=err:[e155.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a % b)]"
+	catch(var/exception/e156)
+		cells += "nul_typ=err:[e156.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a % b)]"
+	catch(var/exception/e157)
+		cells += "txt_num=err:[e157.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a % b)]"
+	catch(var/exception/e158)
+		cells += "txt_nul=err:[e158.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a % b)]"
+	catch(var/exception/e159)
+		cells += "txt_txt=err:[e159.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a % b)]"
+	catch(var/exception/e160)
+		cells += "txt_obj=err:[e160.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a % b)]"
+	catch(var/exception/e161)
+		cells += "txt_lst=err:[e161.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a % b)]"
+	catch(var/exception/e162)
+		cells += "txt_typ=err:[e162.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a % b)]"
+	catch(var/exception/e163)
+		cells += "obj_num=err:[e163.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a % b)]"
+	catch(var/exception/e164)
+		cells += "obj_nul=err:[e164.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a % b)]"
+	catch(var/exception/e165)
+		cells += "obj_txt=err:[e165.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a % b)]"
+	catch(var/exception/e166)
+		cells += "obj_obj=err:[e166.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a % b)]"
+	catch(var/exception/e167)
+		cells += "obj_lst=err:[e167.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a % b)]"
+	catch(var/exception/e168)
+		cells += "obj_typ=err:[e168.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a % b)]"
+	catch(var/exception/e169)
+		cells += "lst_num=err:[e169.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a % b)]"
+	catch(var/exception/e170)
+		cells += "lst_nul=err:[e170.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a % b)]"
+	catch(var/exception/e171)
+		cells += "lst_txt=err:[e171.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a % b)]"
+	catch(var/exception/e172)
+		cells += "lst_obj=err:[e172.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a % b)]"
+	catch(var/exception/e173)
+		cells += "lst_lst=err:[e173.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a % b)]"
+	catch(var/exception/e174)
+		cells += "lst_typ=err:[e174.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a % b)]"
+	catch(var/exception/e175)
+		cells += "typ_num=err:[e175.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a % b)]"
+	catch(var/exception/e176)
+		cells += "typ_nul=err:[e176.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a % b)]"
+	catch(var/exception/e177)
+		cells += "typ_txt=err:[e177.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a % b)]"
+	catch(var/exception/e178)
+		cells += "typ_obj=err:[e178.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a % b)]"
+	catch(var/exception/e179)
+		cells += "typ_lst=err:[e179.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a % b)]"
+	catch(var/exception/e180)
+		cells += "typ_typ=err:[e180.name]"
+	return jointext(cells, ";")
+
+/proc/arith_pow()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a ** b)]"
+	catch(var/exception/e181)
+		cells += "num_num=err:[e181.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a ** b)]"
+	catch(var/exception/e182)
+		cells += "num_nul=err:[e182.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a ** b)]"
+	catch(var/exception/e183)
+		cells += "num_txt=err:[e183.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a ** b)]"
+	catch(var/exception/e184)
+		cells += "num_obj=err:[e184.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a ** b)]"
+	catch(var/exception/e185)
+		cells += "num_lst=err:[e185.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a ** b)]"
+	catch(var/exception/e186)
+		cells += "num_typ=err:[e186.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a ** b)]"
+	catch(var/exception/e187)
+		cells += "nul_num=err:[e187.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a ** b)]"
+	catch(var/exception/e188)
+		cells += "nul_nul=err:[e188.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a ** b)]"
+	catch(var/exception/e189)
+		cells += "nul_txt=err:[e189.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a ** b)]"
+	catch(var/exception/e190)
+		cells += "nul_obj=err:[e190.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a ** b)]"
+	catch(var/exception/e191)
+		cells += "nul_lst=err:[e191.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a ** b)]"
+	catch(var/exception/e192)
+		cells += "nul_typ=err:[e192.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a ** b)]"
+	catch(var/exception/e193)
+		cells += "txt_num=err:[e193.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a ** b)]"
+	catch(var/exception/e194)
+		cells += "txt_nul=err:[e194.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a ** b)]"
+	catch(var/exception/e195)
+		cells += "txt_txt=err:[e195.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a ** b)]"
+	catch(var/exception/e196)
+		cells += "txt_obj=err:[e196.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a ** b)]"
+	catch(var/exception/e197)
+		cells += "txt_lst=err:[e197.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a ** b)]"
+	catch(var/exception/e198)
+		cells += "txt_typ=err:[e198.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a ** b)]"
+	catch(var/exception/e199)
+		cells += "obj_num=err:[e199.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a ** b)]"
+	catch(var/exception/e200)
+		cells += "obj_nul=err:[e200.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a ** b)]"
+	catch(var/exception/e201)
+		cells += "obj_txt=err:[e201.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a ** b)]"
+	catch(var/exception/e202)
+		cells += "obj_obj=err:[e202.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a ** b)]"
+	catch(var/exception/e203)
+		cells += "obj_lst=err:[e203.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a ** b)]"
+	catch(var/exception/e204)
+		cells += "obj_typ=err:[e204.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a ** b)]"
+	catch(var/exception/e205)
+		cells += "lst_num=err:[e205.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a ** b)]"
+	catch(var/exception/e206)
+		cells += "lst_nul=err:[e206.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a ** b)]"
+	catch(var/exception/e207)
+		cells += "lst_txt=err:[e207.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a ** b)]"
+	catch(var/exception/e208)
+		cells += "lst_obj=err:[e208.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a ** b)]"
+	catch(var/exception/e209)
+		cells += "lst_lst=err:[e209.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a ** b)]"
+	catch(var/exception/e210)
+		cells += "lst_typ=err:[e210.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a ** b)]"
+	catch(var/exception/e211)
+		cells += "typ_num=err:[e211.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a ** b)]"
+	catch(var/exception/e212)
+		cells += "typ_nul=err:[e212.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a ** b)]"
+	catch(var/exception/e213)
+		cells += "typ_txt=err:[e213.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a ** b)]"
+	catch(var/exception/e214)
+		cells += "typ_obj=err:[e214.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a ** b)]"
+	catch(var/exception/e215)
+		cells += "typ_lst=err:[e215.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a ** b)]"
+	catch(var/exception/e216)
+		cells += "typ_typ=err:[e216.name]"
+	return jointext(cells, ";")
+
+/proc/arith_band()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a & b)]"
+	catch(var/exception/e217)
+		cells += "num_num=err:[e217.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a & b)]"
+	catch(var/exception/e218)
+		cells += "num_nul=err:[e218.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a & b)]"
+	catch(var/exception/e219)
+		cells += "num_txt=err:[e219.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a & b)]"
+	catch(var/exception/e220)
+		cells += "num_obj=err:[e220.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a & b)]"
+	catch(var/exception/e221)
+		cells += "num_lst=err:[e221.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a & b)]"
+	catch(var/exception/e222)
+		cells += "num_typ=err:[e222.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a & b)]"
+	catch(var/exception/e223)
+		cells += "nul_num=err:[e223.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a & b)]"
+	catch(var/exception/e224)
+		cells += "nul_nul=err:[e224.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a & b)]"
+	catch(var/exception/e225)
+		cells += "nul_txt=err:[e225.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a & b)]"
+	catch(var/exception/e226)
+		cells += "nul_obj=err:[e226.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a & b)]"
+	catch(var/exception/e227)
+		cells += "nul_lst=err:[e227.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a & b)]"
+	catch(var/exception/e228)
+		cells += "nul_typ=err:[e228.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a & b)]"
+	catch(var/exception/e229)
+		cells += "txt_num=err:[e229.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a & b)]"
+	catch(var/exception/e230)
+		cells += "txt_nul=err:[e230.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a & b)]"
+	catch(var/exception/e231)
+		cells += "txt_txt=err:[e231.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a & b)]"
+	catch(var/exception/e232)
+		cells += "txt_obj=err:[e232.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a & b)]"
+	catch(var/exception/e233)
+		cells += "txt_lst=err:[e233.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a & b)]"
+	catch(var/exception/e234)
+		cells += "txt_typ=err:[e234.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a & b)]"
+	catch(var/exception/e235)
+		cells += "obj_num=err:[e235.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a & b)]"
+	catch(var/exception/e236)
+		cells += "obj_nul=err:[e236.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a & b)]"
+	catch(var/exception/e237)
+		cells += "obj_txt=err:[e237.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a & b)]"
+	catch(var/exception/e238)
+		cells += "obj_obj=err:[e238.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a & b)]"
+	catch(var/exception/e239)
+		cells += "obj_lst=err:[e239.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a & b)]"
+	catch(var/exception/e240)
+		cells += "obj_typ=err:[e240.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a & b)]"
+	catch(var/exception/e241)
+		cells += "lst_num=err:[e241.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a & b)]"
+	catch(var/exception/e242)
+		cells += "lst_nul=err:[e242.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a & b)]"
+	catch(var/exception/e243)
+		cells += "lst_txt=err:[e243.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a & b)]"
+	catch(var/exception/e244)
+		cells += "lst_obj=err:[e244.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a & b)]"
+	catch(var/exception/e245)
+		cells += "lst_lst=err:[e245.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a & b)]"
+	catch(var/exception/e246)
+		cells += "lst_typ=err:[e246.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a & b)]"
+	catch(var/exception/e247)
+		cells += "typ_num=err:[e247.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a & b)]"
+	catch(var/exception/e248)
+		cells += "typ_nul=err:[e248.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a & b)]"
+	catch(var/exception/e249)
+		cells += "typ_txt=err:[e249.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a & b)]"
+	catch(var/exception/e250)
+		cells += "typ_obj=err:[e250.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a & b)]"
+	catch(var/exception/e251)
+		cells += "typ_lst=err:[e251.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a & b)]"
+	catch(var/exception/e252)
+		cells += "typ_typ=err:[e252.name]"
+	return jointext(cells, ";")
+
+/proc/arith_bor()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a | b)]"
+	catch(var/exception/e253)
+		cells += "num_num=err:[e253.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a | b)]"
+	catch(var/exception/e254)
+		cells += "num_nul=err:[e254.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a | b)]"
+	catch(var/exception/e255)
+		cells += "num_txt=err:[e255.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a | b)]"
+	catch(var/exception/e256)
+		cells += "num_obj=err:[e256.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a | b)]"
+	catch(var/exception/e257)
+		cells += "num_lst=err:[e257.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a | b)]"
+	catch(var/exception/e258)
+		cells += "num_typ=err:[e258.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a | b)]"
+	catch(var/exception/e259)
+		cells += "nul_num=err:[e259.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a | b)]"
+	catch(var/exception/e260)
+		cells += "nul_nul=err:[e260.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a | b)]"
+	catch(var/exception/e261)
+		cells += "nul_txt=err:[e261.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a | b)]"
+	catch(var/exception/e262)
+		cells += "nul_obj=err:[e262.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a | b)]"
+	catch(var/exception/e263)
+		cells += "nul_lst=err:[e263.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a | b)]"
+	catch(var/exception/e264)
+		cells += "nul_typ=err:[e264.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a | b)]"
+	catch(var/exception/e265)
+		cells += "txt_num=err:[e265.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a | b)]"
+	catch(var/exception/e266)
+		cells += "txt_nul=err:[e266.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a | b)]"
+	catch(var/exception/e267)
+		cells += "txt_txt=err:[e267.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a | b)]"
+	catch(var/exception/e268)
+		cells += "txt_obj=err:[e268.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a | b)]"
+	catch(var/exception/e269)
+		cells += "txt_lst=err:[e269.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a | b)]"
+	catch(var/exception/e270)
+		cells += "txt_typ=err:[e270.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a | b)]"
+	catch(var/exception/e271)
+		cells += "obj_num=err:[e271.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a | b)]"
+	catch(var/exception/e272)
+		cells += "obj_nul=err:[e272.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a | b)]"
+	catch(var/exception/e273)
+		cells += "obj_txt=err:[e273.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a | b)]"
+	catch(var/exception/e274)
+		cells += "obj_obj=err:[e274.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a | b)]"
+	catch(var/exception/e275)
+		cells += "obj_lst=err:[e275.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a | b)]"
+	catch(var/exception/e276)
+		cells += "obj_typ=err:[e276.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a | b)]"
+	catch(var/exception/e277)
+		cells += "lst_num=err:[e277.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a | b)]"
+	catch(var/exception/e278)
+		cells += "lst_nul=err:[e278.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a | b)]"
+	catch(var/exception/e279)
+		cells += "lst_txt=err:[e279.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a | b)]"
+	catch(var/exception/e280)
+		cells += "lst_obj=err:[e280.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a | b)]"
+	catch(var/exception/e281)
+		cells += "lst_lst=err:[e281.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a | b)]"
+	catch(var/exception/e282)
+		cells += "lst_typ=err:[e282.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a | b)]"
+	catch(var/exception/e283)
+		cells += "typ_num=err:[e283.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a | b)]"
+	catch(var/exception/e284)
+		cells += "typ_nul=err:[e284.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a | b)]"
+	catch(var/exception/e285)
+		cells += "typ_txt=err:[e285.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a | b)]"
+	catch(var/exception/e286)
+		cells += "typ_obj=err:[e286.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a | b)]"
+	catch(var/exception/e287)
+		cells += "typ_lst=err:[e287.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a | b)]"
+	catch(var/exception/e288)
+		cells += "typ_typ=err:[e288.name]"
+	return jointext(cells, ";")
+
+/proc/arith_bxor()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e289)
+		cells += "num_num=err:[e289.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e290)
+		cells += "num_nul=err:[e290.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e291)
+		cells += "num_txt=err:[e291.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e292)
+		cells += "num_obj=err:[e292.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e293)
+		cells += "num_lst=err:[e293.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e294)
+		cells += "num_typ=err:[e294.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e295)
+		cells += "nul_num=err:[e295.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e296)
+		cells += "nul_nul=err:[e296.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e297)
+		cells += "nul_txt=err:[e297.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e298)
+		cells += "nul_obj=err:[e298.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e299)
+		cells += "nul_lst=err:[e299.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e300)
+		cells += "nul_typ=err:[e300.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e301)
+		cells += "txt_num=err:[e301.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e302)
+		cells += "txt_nul=err:[e302.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e303)
+		cells += "txt_txt=err:[e303.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e304)
+		cells += "txt_obj=err:[e304.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e305)
+		cells += "txt_lst=err:[e305.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e306)
+		cells += "txt_typ=err:[e306.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e307)
+		cells += "obj_num=err:[e307.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e308)
+		cells += "obj_nul=err:[e308.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e309)
+		cells += "obj_txt=err:[e309.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e310)
+		cells += "obj_obj=err:[e310.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e311)
+		cells += "obj_lst=err:[e311.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e312)
+		cells += "obj_typ=err:[e312.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e313)
+		cells += "lst_num=err:[e313.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e314)
+		cells += "lst_nul=err:[e314.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e315)
+		cells += "lst_txt=err:[e315.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e316)
+		cells += "lst_obj=err:[e316.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e317)
+		cells += "lst_lst=err:[e317.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e318)
+		cells += "lst_typ=err:[e318.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e319)
+		cells += "typ_num=err:[e319.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e320)
+		cells += "typ_nul=err:[e320.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e321)
+		cells += "typ_txt=err:[e321.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e322)
+		cells += "typ_obj=err:[e322.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e323)
+		cells += "typ_lst=err:[e323.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a ^ b)]"
+	catch(var/exception/e324)
+		cells += "typ_typ=err:[e324.name]"
+	return jointext(cells, ";")
+
+/proc/arith_shl()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a << b)]"
+	catch(var/exception/e325)
+		cells += "num_num=err:[e325.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a << b)]"
+	catch(var/exception/e326)
+		cells += "num_nul=err:[e326.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a << b)]"
+	catch(var/exception/e327)
+		cells += "num_txt=err:[e327.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a << b)]"
+	catch(var/exception/e328)
+		cells += "num_obj=err:[e328.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a << b)]"
+	catch(var/exception/e329)
+		cells += "num_lst=err:[e329.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a << b)]"
+	catch(var/exception/e330)
+		cells += "num_typ=err:[e330.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a << b)]"
+	catch(var/exception/e331)
+		cells += "nul_num=err:[e331.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a << b)]"
+	catch(var/exception/e332)
+		cells += "nul_nul=err:[e332.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a << b)]"
+	catch(var/exception/e333)
+		cells += "nul_txt=err:[e333.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a << b)]"
+	catch(var/exception/e334)
+		cells += "nul_obj=err:[e334.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a << b)]"
+	catch(var/exception/e335)
+		cells += "nul_lst=err:[e335.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a << b)]"
+	catch(var/exception/e336)
+		cells += "nul_typ=err:[e336.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a << b)]"
+	catch(var/exception/e337)
+		cells += "txt_num=err:[e337.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a << b)]"
+	catch(var/exception/e338)
+		cells += "txt_nul=err:[e338.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a << b)]"
+	catch(var/exception/e339)
+		cells += "txt_txt=err:[e339.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a << b)]"
+	catch(var/exception/e340)
+		cells += "txt_obj=err:[e340.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a << b)]"
+	catch(var/exception/e341)
+		cells += "txt_lst=err:[e341.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a << b)]"
+	catch(var/exception/e342)
+		cells += "txt_typ=err:[e342.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a << b)]"
+	catch(var/exception/e343)
+		cells += "obj_num=err:[e343.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a << b)]"
+	catch(var/exception/e344)
+		cells += "obj_nul=err:[e344.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a << b)]"
+	catch(var/exception/e345)
+		cells += "obj_txt=err:[e345.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a << b)]"
+	catch(var/exception/e346)
+		cells += "obj_obj=err:[e346.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a << b)]"
+	catch(var/exception/e347)
+		cells += "obj_lst=err:[e347.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a << b)]"
+	catch(var/exception/e348)
+		cells += "obj_typ=err:[e348.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a << b)]"
+	catch(var/exception/e349)
+		cells += "lst_num=err:[e349.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a << b)]"
+	catch(var/exception/e350)
+		cells += "lst_nul=err:[e350.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a << b)]"
+	catch(var/exception/e351)
+		cells += "lst_txt=err:[e351.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a << b)]"
+	catch(var/exception/e352)
+		cells += "lst_obj=err:[e352.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a << b)]"
+	catch(var/exception/e353)
+		cells += "lst_lst=err:[e353.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a << b)]"
+	catch(var/exception/e354)
+		cells += "lst_typ=err:[e354.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a << b)]"
+	catch(var/exception/e355)
+		cells += "typ_num=err:[e355.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a << b)]"
+	catch(var/exception/e356)
+		cells += "typ_nul=err:[e356.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a << b)]"
+	catch(var/exception/e357)
+		cells += "typ_txt=err:[e357.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a << b)]"
+	catch(var/exception/e358)
+		cells += "typ_obj=err:[e358.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a << b)]"
+	catch(var/exception/e359)
+		cells += "typ_lst=err:[e359.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a << b)]"
+	catch(var/exception/e360)
+		cells += "typ_typ=err:[e360.name]"
+	return jointext(cells, ";")
+
+/proc/arith_shr()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a >> b)]"
+	catch(var/exception/e361)
+		cells += "num_num=err:[e361.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a >> b)]"
+	catch(var/exception/e362)
+		cells += "num_nul=err:[e362.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a >> b)]"
+	catch(var/exception/e363)
+		cells += "num_txt=err:[e363.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a >> b)]"
+	catch(var/exception/e364)
+		cells += "num_obj=err:[e364.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a >> b)]"
+	catch(var/exception/e365)
+		cells += "num_lst=err:[e365.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a >> b)]"
+	catch(var/exception/e366)
+		cells += "num_typ=err:[e366.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a >> b)]"
+	catch(var/exception/e367)
+		cells += "nul_num=err:[e367.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a >> b)]"
+	catch(var/exception/e368)
+		cells += "nul_nul=err:[e368.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a >> b)]"
+	catch(var/exception/e369)
+		cells += "nul_txt=err:[e369.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a >> b)]"
+	catch(var/exception/e370)
+		cells += "nul_obj=err:[e370.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a >> b)]"
+	catch(var/exception/e371)
+		cells += "nul_lst=err:[e371.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a >> b)]"
+	catch(var/exception/e372)
+		cells += "nul_typ=err:[e372.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a >> b)]"
+	catch(var/exception/e373)
+		cells += "txt_num=err:[e373.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a >> b)]"
+	catch(var/exception/e374)
+		cells += "txt_nul=err:[e374.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a >> b)]"
+	catch(var/exception/e375)
+		cells += "txt_txt=err:[e375.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a >> b)]"
+	catch(var/exception/e376)
+		cells += "txt_obj=err:[e376.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a >> b)]"
+	catch(var/exception/e377)
+		cells += "txt_lst=err:[e377.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a >> b)]"
+	catch(var/exception/e378)
+		cells += "txt_typ=err:[e378.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a >> b)]"
+	catch(var/exception/e379)
+		cells += "obj_num=err:[e379.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a >> b)]"
+	catch(var/exception/e380)
+		cells += "obj_nul=err:[e380.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a >> b)]"
+	catch(var/exception/e381)
+		cells += "obj_txt=err:[e381.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a >> b)]"
+	catch(var/exception/e382)
+		cells += "obj_obj=err:[e382.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a >> b)]"
+	catch(var/exception/e383)
+		cells += "obj_lst=err:[e383.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a >> b)]"
+	catch(var/exception/e384)
+		cells += "obj_typ=err:[e384.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a >> b)]"
+	catch(var/exception/e385)
+		cells += "lst_num=err:[e385.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a >> b)]"
+	catch(var/exception/e386)
+		cells += "lst_nul=err:[e386.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a >> b)]"
+	catch(var/exception/e387)
+		cells += "lst_txt=err:[e387.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a >> b)]"
+	catch(var/exception/e388)
+		cells += "lst_obj=err:[e388.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a >> b)]"
+	catch(var/exception/e389)
+		cells += "lst_lst=err:[e389.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a >> b)]"
+	catch(var/exception/e390)
+		cells += "lst_typ=err:[e390.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a >> b)]"
+	catch(var/exception/e391)
+		cells += "typ_num=err:[e391.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a >> b)]"
+	catch(var/exception/e392)
+		cells += "typ_nul=err:[e392.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a >> b)]"
+	catch(var/exception/e393)
+		cells += "typ_txt=err:[e393.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a >> b)]"
+	catch(var/exception/e394)
+		cells += "typ_obj=err:[e394.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a >> b)]"
+	catch(var/exception/e395)
+		cells += "typ_lst=err:[e395.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a >> b)]"
+	catch(var/exception/e396)
+		cells += "typ_typ=err:[e396.name]"
+	return jointext(cells, ";")
+
+/proc/arith_lt()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a < b)]"
+	catch(var/exception/e397)
+		cells += "num_num=err:[e397.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a < b)]"
+	catch(var/exception/e398)
+		cells += "num_nul=err:[e398.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a < b)]"
+	catch(var/exception/e399)
+		cells += "num_txt=err:[e399.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a < b)]"
+	catch(var/exception/e400)
+		cells += "num_obj=err:[e400.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a < b)]"
+	catch(var/exception/e401)
+		cells += "num_lst=err:[e401.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a < b)]"
+	catch(var/exception/e402)
+		cells += "num_typ=err:[e402.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a < b)]"
+	catch(var/exception/e403)
+		cells += "nul_num=err:[e403.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a < b)]"
+	catch(var/exception/e404)
+		cells += "nul_nul=err:[e404.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a < b)]"
+	catch(var/exception/e405)
+		cells += "nul_txt=err:[e405.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a < b)]"
+	catch(var/exception/e406)
+		cells += "nul_obj=err:[e406.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a < b)]"
+	catch(var/exception/e407)
+		cells += "nul_lst=err:[e407.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a < b)]"
+	catch(var/exception/e408)
+		cells += "nul_typ=err:[e408.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a < b)]"
+	catch(var/exception/e409)
+		cells += "txt_num=err:[e409.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a < b)]"
+	catch(var/exception/e410)
+		cells += "txt_nul=err:[e410.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a < b)]"
+	catch(var/exception/e411)
+		cells += "txt_txt=err:[e411.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a < b)]"
+	catch(var/exception/e412)
+		cells += "txt_obj=err:[e412.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a < b)]"
+	catch(var/exception/e413)
+		cells += "txt_lst=err:[e413.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a < b)]"
+	catch(var/exception/e414)
+		cells += "txt_typ=err:[e414.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a < b)]"
+	catch(var/exception/e415)
+		cells += "obj_num=err:[e415.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a < b)]"
+	catch(var/exception/e416)
+		cells += "obj_nul=err:[e416.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a < b)]"
+	catch(var/exception/e417)
+		cells += "obj_txt=err:[e417.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a < b)]"
+	catch(var/exception/e418)
+		cells += "obj_obj=err:[e418.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a < b)]"
+	catch(var/exception/e419)
+		cells += "obj_lst=err:[e419.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a < b)]"
+	catch(var/exception/e420)
+		cells += "obj_typ=err:[e420.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a < b)]"
+	catch(var/exception/e421)
+		cells += "lst_num=err:[e421.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a < b)]"
+	catch(var/exception/e422)
+		cells += "lst_nul=err:[e422.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a < b)]"
+	catch(var/exception/e423)
+		cells += "lst_txt=err:[e423.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a < b)]"
+	catch(var/exception/e424)
+		cells += "lst_obj=err:[e424.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a < b)]"
+	catch(var/exception/e425)
+		cells += "lst_lst=err:[e425.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a < b)]"
+	catch(var/exception/e426)
+		cells += "lst_typ=err:[e426.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a < b)]"
+	catch(var/exception/e427)
+		cells += "typ_num=err:[e427.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a < b)]"
+	catch(var/exception/e428)
+		cells += "typ_nul=err:[e428.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a < b)]"
+	catch(var/exception/e429)
+		cells += "typ_txt=err:[e429.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a < b)]"
+	catch(var/exception/e430)
+		cells += "typ_obj=err:[e430.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a < b)]"
+	catch(var/exception/e431)
+		cells += "typ_lst=err:[e431.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a < b)]"
+	catch(var/exception/e432)
+		cells += "typ_typ=err:[e432.name]"
+	return jointext(cells, ";")
+
+/proc/arith_gt()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a > b)]"
+	catch(var/exception/e433)
+		cells += "num_num=err:[e433.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a > b)]"
+	catch(var/exception/e434)
+		cells += "num_nul=err:[e434.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a > b)]"
+	catch(var/exception/e435)
+		cells += "num_txt=err:[e435.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a > b)]"
+	catch(var/exception/e436)
+		cells += "num_obj=err:[e436.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a > b)]"
+	catch(var/exception/e437)
+		cells += "num_lst=err:[e437.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a > b)]"
+	catch(var/exception/e438)
+		cells += "num_typ=err:[e438.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a > b)]"
+	catch(var/exception/e439)
+		cells += "nul_num=err:[e439.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a > b)]"
+	catch(var/exception/e440)
+		cells += "nul_nul=err:[e440.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a > b)]"
+	catch(var/exception/e441)
+		cells += "nul_txt=err:[e441.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a > b)]"
+	catch(var/exception/e442)
+		cells += "nul_obj=err:[e442.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a > b)]"
+	catch(var/exception/e443)
+		cells += "nul_lst=err:[e443.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a > b)]"
+	catch(var/exception/e444)
+		cells += "nul_typ=err:[e444.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a > b)]"
+	catch(var/exception/e445)
+		cells += "txt_num=err:[e445.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a > b)]"
+	catch(var/exception/e446)
+		cells += "txt_nul=err:[e446.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a > b)]"
+	catch(var/exception/e447)
+		cells += "txt_txt=err:[e447.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a > b)]"
+	catch(var/exception/e448)
+		cells += "txt_obj=err:[e448.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a > b)]"
+	catch(var/exception/e449)
+		cells += "txt_lst=err:[e449.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a > b)]"
+	catch(var/exception/e450)
+		cells += "txt_typ=err:[e450.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a > b)]"
+	catch(var/exception/e451)
+		cells += "obj_num=err:[e451.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a > b)]"
+	catch(var/exception/e452)
+		cells += "obj_nul=err:[e452.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a > b)]"
+	catch(var/exception/e453)
+		cells += "obj_txt=err:[e453.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a > b)]"
+	catch(var/exception/e454)
+		cells += "obj_obj=err:[e454.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a > b)]"
+	catch(var/exception/e455)
+		cells += "obj_lst=err:[e455.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a > b)]"
+	catch(var/exception/e456)
+		cells += "obj_typ=err:[e456.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a > b)]"
+	catch(var/exception/e457)
+		cells += "lst_num=err:[e457.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a > b)]"
+	catch(var/exception/e458)
+		cells += "lst_nul=err:[e458.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a > b)]"
+	catch(var/exception/e459)
+		cells += "lst_txt=err:[e459.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a > b)]"
+	catch(var/exception/e460)
+		cells += "lst_obj=err:[e460.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a > b)]"
+	catch(var/exception/e461)
+		cells += "lst_lst=err:[e461.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a > b)]"
+	catch(var/exception/e462)
+		cells += "lst_typ=err:[e462.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a > b)]"
+	catch(var/exception/e463)
+		cells += "typ_num=err:[e463.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a > b)]"
+	catch(var/exception/e464)
+		cells += "typ_nul=err:[e464.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a > b)]"
+	catch(var/exception/e465)
+		cells += "typ_txt=err:[e465.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a > b)]"
+	catch(var/exception/e466)
+		cells += "typ_obj=err:[e466.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a > b)]"
+	catch(var/exception/e467)
+		cells += "typ_lst=err:[e467.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a > b)]"
+	catch(var/exception/e468)
+		cells += "typ_typ=err:[e468.name]"
+	return jointext(cells, ";")
+
+/proc/arith_le()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a <= b)]"
+	catch(var/exception/e469)
+		cells += "num_num=err:[e469.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a <= b)]"
+	catch(var/exception/e470)
+		cells += "num_nul=err:[e470.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a <= b)]"
+	catch(var/exception/e471)
+		cells += "num_txt=err:[e471.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a <= b)]"
+	catch(var/exception/e472)
+		cells += "num_obj=err:[e472.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a <= b)]"
+	catch(var/exception/e473)
+		cells += "num_lst=err:[e473.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a <= b)]"
+	catch(var/exception/e474)
+		cells += "num_typ=err:[e474.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a <= b)]"
+	catch(var/exception/e475)
+		cells += "nul_num=err:[e475.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a <= b)]"
+	catch(var/exception/e476)
+		cells += "nul_nul=err:[e476.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a <= b)]"
+	catch(var/exception/e477)
+		cells += "nul_txt=err:[e477.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a <= b)]"
+	catch(var/exception/e478)
+		cells += "nul_obj=err:[e478.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a <= b)]"
+	catch(var/exception/e479)
+		cells += "nul_lst=err:[e479.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a <= b)]"
+	catch(var/exception/e480)
+		cells += "nul_typ=err:[e480.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a <= b)]"
+	catch(var/exception/e481)
+		cells += "txt_num=err:[e481.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a <= b)]"
+	catch(var/exception/e482)
+		cells += "txt_nul=err:[e482.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a <= b)]"
+	catch(var/exception/e483)
+		cells += "txt_txt=err:[e483.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a <= b)]"
+	catch(var/exception/e484)
+		cells += "txt_obj=err:[e484.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a <= b)]"
+	catch(var/exception/e485)
+		cells += "txt_lst=err:[e485.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a <= b)]"
+	catch(var/exception/e486)
+		cells += "txt_typ=err:[e486.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a <= b)]"
+	catch(var/exception/e487)
+		cells += "obj_num=err:[e487.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a <= b)]"
+	catch(var/exception/e488)
+		cells += "obj_nul=err:[e488.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a <= b)]"
+	catch(var/exception/e489)
+		cells += "obj_txt=err:[e489.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a <= b)]"
+	catch(var/exception/e490)
+		cells += "obj_obj=err:[e490.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a <= b)]"
+	catch(var/exception/e491)
+		cells += "obj_lst=err:[e491.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a <= b)]"
+	catch(var/exception/e492)
+		cells += "obj_typ=err:[e492.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a <= b)]"
+	catch(var/exception/e493)
+		cells += "lst_num=err:[e493.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a <= b)]"
+	catch(var/exception/e494)
+		cells += "lst_nul=err:[e494.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a <= b)]"
+	catch(var/exception/e495)
+		cells += "lst_txt=err:[e495.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a <= b)]"
+	catch(var/exception/e496)
+		cells += "lst_obj=err:[e496.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a <= b)]"
+	catch(var/exception/e497)
+		cells += "lst_lst=err:[e497.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a <= b)]"
+	catch(var/exception/e498)
+		cells += "lst_typ=err:[e498.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a <= b)]"
+	catch(var/exception/e499)
+		cells += "typ_num=err:[e499.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a <= b)]"
+	catch(var/exception/e500)
+		cells += "typ_nul=err:[e500.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a <= b)]"
+	catch(var/exception/e501)
+		cells += "typ_txt=err:[e501.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a <= b)]"
+	catch(var/exception/e502)
+		cells += "typ_obj=err:[e502.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a <= b)]"
+	catch(var/exception/e503)
+		cells += "typ_lst=err:[e503.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a <= b)]"
+	catch(var/exception/e504)
+		cells += "typ_typ=err:[e504.name]"
+	return jointext(cells, ";")
+
+/proc/arith_ge()
+	var/a
+	var/b
+	var/list/cells = list()
+	a = 5
+	b = 5
+	try
+		cells += "num_num=ok:[arith_show(a >= b)]"
+	catch(var/exception/e505)
+		cells += "num_num=err:[e505.name]"
+	a = 5
+	b = null
+	try
+		cells += "num_nul=ok:[arith_show(a >= b)]"
+	catch(var/exception/e506)
+		cells += "num_nul=err:[e506.name]"
+	a = 5
+	b = "t"
+	try
+		cells += "num_txt=ok:[arith_show(a >= b)]"
+	catch(var/exception/e507)
+		cells += "num_txt=err:[e507.name]"
+	a = 5
+	b = new /datum
+	try
+		cells += "num_obj=ok:[arith_show(a >= b)]"
+	catch(var/exception/e508)
+		cells += "num_obj=err:[e508.name]"
+	a = 5
+	b = list(1)
+	try
+		cells += "num_lst=ok:[arith_show(a >= b)]"
+	catch(var/exception/e509)
+		cells += "num_lst=err:[e509.name]"
+	a = 5
+	b = /datum
+	try
+		cells += "num_typ=ok:[arith_show(a >= b)]"
+	catch(var/exception/e510)
+		cells += "num_typ=err:[e510.name]"
+	a = null
+	b = 5
+	try
+		cells += "nul_num=ok:[arith_show(a >= b)]"
+	catch(var/exception/e511)
+		cells += "nul_num=err:[e511.name]"
+	a = null
+	b = null
+	try
+		cells += "nul_nul=ok:[arith_show(a >= b)]"
+	catch(var/exception/e512)
+		cells += "nul_nul=err:[e512.name]"
+	a = null
+	b = "t"
+	try
+		cells += "nul_txt=ok:[arith_show(a >= b)]"
+	catch(var/exception/e513)
+		cells += "nul_txt=err:[e513.name]"
+	a = null
+	b = new /datum
+	try
+		cells += "nul_obj=ok:[arith_show(a >= b)]"
+	catch(var/exception/e514)
+		cells += "nul_obj=err:[e514.name]"
+	a = null
+	b = list(1)
+	try
+		cells += "nul_lst=ok:[arith_show(a >= b)]"
+	catch(var/exception/e515)
+		cells += "nul_lst=err:[e515.name]"
+	a = null
+	b = /datum
+	try
+		cells += "nul_typ=ok:[arith_show(a >= b)]"
+	catch(var/exception/e516)
+		cells += "nul_typ=err:[e516.name]"
+	a = "t"
+	b = 5
+	try
+		cells += "txt_num=ok:[arith_show(a >= b)]"
+	catch(var/exception/e517)
+		cells += "txt_num=err:[e517.name]"
+	a = "t"
+	b = null
+	try
+		cells += "txt_nul=ok:[arith_show(a >= b)]"
+	catch(var/exception/e518)
+		cells += "txt_nul=err:[e518.name]"
+	a = "t"
+	b = "t"
+	try
+		cells += "txt_txt=ok:[arith_show(a >= b)]"
+	catch(var/exception/e519)
+		cells += "txt_txt=err:[e519.name]"
+	a = "t"
+	b = new /datum
+	try
+		cells += "txt_obj=ok:[arith_show(a >= b)]"
+	catch(var/exception/e520)
+		cells += "txt_obj=err:[e520.name]"
+	a = "t"
+	b = list(1)
+	try
+		cells += "txt_lst=ok:[arith_show(a >= b)]"
+	catch(var/exception/e521)
+		cells += "txt_lst=err:[e521.name]"
+	a = "t"
+	b = /datum
+	try
+		cells += "txt_typ=ok:[arith_show(a >= b)]"
+	catch(var/exception/e522)
+		cells += "txt_typ=err:[e522.name]"
+	a = new /datum
+	b = 5
+	try
+		cells += "obj_num=ok:[arith_show(a >= b)]"
+	catch(var/exception/e523)
+		cells += "obj_num=err:[e523.name]"
+	a = new /datum
+	b = null
+	try
+		cells += "obj_nul=ok:[arith_show(a >= b)]"
+	catch(var/exception/e524)
+		cells += "obj_nul=err:[e524.name]"
+	a = new /datum
+	b = "t"
+	try
+		cells += "obj_txt=ok:[arith_show(a >= b)]"
+	catch(var/exception/e525)
+		cells += "obj_txt=err:[e525.name]"
+	a = new /datum
+	b = new /datum
+	try
+		cells += "obj_obj=ok:[arith_show(a >= b)]"
+	catch(var/exception/e526)
+		cells += "obj_obj=err:[e526.name]"
+	a = new /datum
+	b = list(1)
+	try
+		cells += "obj_lst=ok:[arith_show(a >= b)]"
+	catch(var/exception/e527)
+		cells += "obj_lst=err:[e527.name]"
+	a = new /datum
+	b = /datum
+	try
+		cells += "obj_typ=ok:[arith_show(a >= b)]"
+	catch(var/exception/e528)
+		cells += "obj_typ=err:[e528.name]"
+	a = list(1)
+	b = 5
+	try
+		cells += "lst_num=ok:[arith_show(a >= b)]"
+	catch(var/exception/e529)
+		cells += "lst_num=err:[e529.name]"
+	a = list(1)
+	b = null
+	try
+		cells += "lst_nul=ok:[arith_show(a >= b)]"
+	catch(var/exception/e530)
+		cells += "lst_nul=err:[e530.name]"
+	a = list(1)
+	b = "t"
+	try
+		cells += "lst_txt=ok:[arith_show(a >= b)]"
+	catch(var/exception/e531)
+		cells += "lst_txt=err:[e531.name]"
+	a = list(1)
+	b = new /datum
+	try
+		cells += "lst_obj=ok:[arith_show(a >= b)]"
+	catch(var/exception/e532)
+		cells += "lst_obj=err:[e532.name]"
+	a = list(1)
+	b = list(1)
+	try
+		cells += "lst_lst=ok:[arith_show(a >= b)]"
+	catch(var/exception/e533)
+		cells += "lst_lst=err:[e533.name]"
+	a = list(1)
+	b = /datum
+	try
+		cells += "lst_typ=ok:[arith_show(a >= b)]"
+	catch(var/exception/e534)
+		cells += "lst_typ=err:[e534.name]"
+	a = /datum
+	b = 5
+	try
+		cells += "typ_num=ok:[arith_show(a >= b)]"
+	catch(var/exception/e535)
+		cells += "typ_num=err:[e535.name]"
+	a = /datum
+	b = null
+	try
+		cells += "typ_nul=ok:[arith_show(a >= b)]"
+	catch(var/exception/e536)
+		cells += "typ_nul=err:[e536.name]"
+	a = /datum
+	b = "t"
+	try
+		cells += "typ_txt=ok:[arith_show(a >= b)]"
+	catch(var/exception/e537)
+		cells += "typ_txt=err:[e537.name]"
+	a = /datum
+	b = new /datum
+	try
+		cells += "typ_obj=ok:[arith_show(a >= b)]"
+	catch(var/exception/e538)
+		cells += "typ_obj=err:[e538.name]"
+	a = /datum
+	b = list(1)
+	try
+		cells += "typ_lst=ok:[arith_show(a >= b)]"
+	catch(var/exception/e539)
+		cells += "typ_lst=err:[e539.name]"
+	a = /datum
+	b = /datum
+	try
+		cells += "typ_typ=ok:[arith_show(a >= b)]"
+	catch(var/exception/e540)
+		cells += "typ_typ=err:[e540.name]"
+	return jointext(cells, ";")
+
+/world/New()
+	var/out = ""
+	out += "arith_add=[arith_add()]" + ascii2text(10)
+	out += "arith_sub=[arith_sub()]" + ascii2text(10)
+	out += "arith_mul=[arith_mul()]" + ascii2text(10)
+	out += "arith_div=[arith_div()]" + ascii2text(10)
+	out += "arith_mod=[arith_mod()]" + ascii2text(10)
+	out += "arith_pow=[arith_pow()]" + ascii2text(10)
+	out += "arith_band=[arith_band()]" + ascii2text(10)
+	out += "arith_bor=[arith_bor()]" + ascii2text(10)
+	out += "arith_bxor=[arith_bxor()]" + ascii2text(10)
+	out += "arith_shl=[arith_shl()]" + ascii2text(10)
+	out += "arith_shr=[arith_shr()]" + ascii2text(10)
+	out += "arith_lt=[arith_lt()]" + ascii2text(10)
+	out += "arith_gt=[arith_gt()]" + ascii2text(10)
+	out += "arith_le=[arith_le()]" + ascii2text(10)
+	out += "arith_ge=[arith_ge()]" + ascii2text(10)
+	text2file(out, "oracle_arith.txt")

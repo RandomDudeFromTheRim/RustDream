@@ -8,49 +8,90 @@ runtime must be **64-bit**; 32-bit builds are ruled out.
 ### Where it stands
 
 A clean 300 s /tg/station boot initializes the whole map and logs **`MC initialized at tick
-112` (197 s)**, with **18,646 runtime errors at 878 distinct sites** (commit `a6eaed5`).
-The differential suite is at 227/229, with the two known `textmath` HTML-entity failures.
-The OpenDream corpus is at 297/467.
+127` (195 s)**, with **16,956 runtime errors at 1,015 distinct sites** (silent-fallback sweep,
+after `0f8edf2`). Distinct sites went up on purpose: gaps that used to return null now report.
+The differential suite is at 336/341 (two known `textmath` HTML-entity failures, three N/A).
+The OpenDream corpus is at 303/467.
 
-Top error sites at `a6eaed5` (from `--error-sites`):
+Top error sites now (from `--error-sites`):
 
 | Count | Site | Notes |
 |---:|---|---|
-| 3,415 | `Cannot read null.name`, `cmp.dm:34` `cmp_name_asc` | sort comparator gets a null; find who builds the list |
-| 2,810 | `unimplemented opcode 0x15F` SpliceText | `_design.dm:93`, `research_designs.dm:67`, `paintable_decals.dm:150`; the 1,251 `Invalid sprite_name ""` errors are downstream |
+| 3,397 | `Cannot read null.name`, `cmp.dm:34` `cmp_name_asc` | sort comparator gets a null; find who builds the list |
+| 2,810 | `unimplemented opcode 0x15F` SpliceText | `_design.dm:93`, `research_designs.dm:67`, `paintable_decals.dm:150`; the 1,251 `Invalid sprite_name ""` and 418 `paintable_decals.dm:67` `cannot read from list` are downstream |
 | 1,626 | `unimplemented opcode 0x5C` Flick | `vent_pump.dm:213/222` |
-| 1,416 | `Cannot read null.display_order`, `cmp.dm:148` | |
-| 857 | `unimplemented opcode 0x186` Sign | `maths.dm:59` `get_line` |
-| 473 | `Incorrect target type provided to /datum/point_of_interest/New` | |
-| 458 | `list index out of bounds`, `_movespeed_modifier.dm:89` | possibly fallout from the new bounds check; compare with dd.exe |
-| ~1,500 | `turf_change` / `turf_reset_elevation overridden` stack traces | |
+| 617 | `unimplemented opcode 0x186` Sign | `maths.dm:59` `get_line`, `cmp.dm:127` |
+| 473 | `list index out of bounds`, `_movespeed_modifier.dm:89` | compare with dd.exe |
+| 471 | `Incorrect target type provided to /datum/point_of_interest/New` | |
+| 406 | `[rustyond] unimplemented built-in proc /list/RemoveAll()` | |
+| 204 | `Cannot execute null.Translate()`, `light_overlay.dm:69` | `atom.transform` is null: no matrix support |
+| 140+126 | `[rustyond] new on unsupported type value` `/savefile`, `/sound` | |
+
+### Silent-fallback sweep (plan step 1, done)
+
+Every case was checked against dd.exe; the probes are in `tests/probes_diff/{nullcall,
+arith,fallbacks,assocpos}`.
+
+- **Calls.** `a.f()` and implicit `f()` (compiled as `src.f()`) on null, a number or text
+  raise `Cannot execute null.f().`. A name no class proc, verb or built-in answers raises
+  `undefined proc or verb /type/f().
+` (the newline is dd.exe's). `call(obj, "name")()`
+  used to return null without calling anything; it now dispatches. Verbs (`/type/verb/x`)
+  resolve as methods. `call("/proc/nosuch")()` raises `bad proc`.
+- **`[rustyond]` diagnostics** (`Vm::diagnose`, `errors.rs`): reported and counted like
+  runtime errors but don't unwind. They mark places where dd.exe does something rustyond
+  doesn't: an unimplemented built-in proc (table in `dispatch.rs`, including behind
+  `..()`), `new` of an unsupported type value, a call on a value kind rustyond can't
+  dispatch on, an unresolved `call()` path.
+- **Operators** (`src/runtime/arith.rs`): dd.exe's operand-type rules for `+ - * / % ** & | ^
+  << >> < > <= >=` over {num, null, text, datum, list, type}, from a 504-cell probe. This
+  covers `type mismatch`, `Undefined operation` and `Division by zero`, list `& | ^`
+  (previously 0), text comparison (previously numeric), and `a < obj` returning `a`.
+  `/matrix`, `/icon` and classes with `operator` procs are excluded.
+- **Writes.** `null.x = v` raises `Cannot modify null.x.`. It used to **write src.x**.
+- **Lists.** `Copy/Cut/Splice/Insert/Swap` bounds are dd.exe's; `Insert` returns the index
+  after the inserted item. Positional edits work on lists whose keys came from `L[k] = v`.
+  `for(k in L)` no longer repeats a key that is both an item and an assoc key.
+- **Built-in values.** `world.params` is a list. `verbs` is a list like `overlays`. Indexing
+  null or a number raises `cannot read from list`.
+- **Procs.** `sqrt(-1)`, `pick(list())`, `new null`, `jointext(null)` and `json_decode`
+  errors raise. `pick(x)` with one non-list argument returns `x` (it was `rand(1, x)`).
+  `min/max` keep the value, compare text as text, and return null for none.
+  `upper/lowertext` pass non-text through. `replacetext` on non-text is null.
+  `ascii2text` (0xDC) is implemented.
+- **Shadowed opcode arms.** The live `time2text` (0xC0) ignored its format; the
+  format-aware arm was dead code. It now uses the 2000-01-01 epoch and local time, as
+  dd.exe does. Dead duplicates of 0x35, 0x131 and 0xF8–0xFB were removed.
+
+Found but not fixed:
+
+- `/matrix` is a stub: `MatrixNew` ignores its arguments, `transform` is null and the
+  matrix procs are missing (step 5).
+- `/list/RemoveAll`, vector procs, `generator()`, `/savefile`, `/sound` and
+  `world.GetConfig` are unimplemented. The diagnostics name each one.
+- `world.realtime` isn't implemented (`time2text(0)` means "now", which hides it).
+- dd.exe's `text2file` writes CRLF and appends a trailing newline; rustyond writes LF.
+- `tests/check_byond_data.ps1` (needed by `run_diff.ps1` without `-ReuseOracle`) isn't in
+  the repo. New probes' oracles were generated by hand with dd.exe.
 
 ### Plan for the next session, in order of leverage
 
-1. **Make silent fallbacks loud.** Every big bug so far behaved this way: no error, just a
-   wrong value, and thousands of downstream symptoms. Examples: `try` was a no-op,
-   `for(x in world)` was empty, `new` on an unknown type tag pushed null, a class-entry byte
-   was read and discarded, and kinds were decided by path prefix. Sweep for the rest.
-   - grep for `Val::null()` fallbacks and `_ =>` catch-alls;
-   - check comments like "keep booting with null" in `dispatch.rs`;
-   - in particular, a method call on null currently *runs the proc with src = null*;
-     dd.exe raises "Cannot execute null.X()".
-
-   Raise the runtime error where dd.exe does, and a diagnostic otherwise, so
-   `--error-sites` finds them directly.
-2. **Diff error sites against dd.exe on the same dmb.** dd.exe can boot tg. Capture its
+1. **Diff error sites against dd.exe on the same dmb.** dd.exe can boot tg. Capture its
    boot-time runtime errors (the runtime log, or `world.log`) and compare sites. A site that
    only rustyond hits is a rustyond bug by definition. Measure progress with MC init tick,
    subsystems initialized and fired, and distinct sites, not the raw error count, which
    rises whenever more code runs.
-3. **Batch the missing opcodes** that the boot hits: SpliceText 0x15F, Flick 0x5C, Sign
-   0x186, Text2NumRadix 0x158, Index 0xB0, Gradient 0x164, RefCount 0x178, Shell 0x98.
-   `docs/audit/REFRESH-2026-11-17.md` lists every unimplemented opcode with tg usage counts.
+2. **Batch the missing opcodes** that the boot hits: SpliceText 0x15F, Flick 0x5C, Sign
+   0x186, Text2NumRadix 0x158, Index 0xB0, Gradient 0x164, 0x18A/0x18B (`gas_mixture.dm`),
+   RefCount 0x178, Shell 0x98. `docs/audit/REFRESH-2026-11-17.md` lists every
+   unimplemented opcode with tg usage counts. Then the `[rustyond]` diagnostics, most
+   frequent first.
+3. **Matrices**: `transform` defaults, `MatrixNew` arguments, matrix procs and operators.
 4. **Use tg's own unit tests** (`UNIT_TESTS` build) as a second oracle once the boot is
    quieter.
-5. **The OpenDream corpus backlog.** 170 verified failures, grouped by payoff in
-   `docs/audit/OPENDREAM-CORPUS-2026-11-17.md`: matrix procs, alist and list proc edges,
-   `initial()`, text procs with negative indexes, vectors.
+5. **The OpenDream corpus backlog.** About 165 verified failures, grouped by payoff in
+   `docs/audit/OPENDREAM-CORPUS-2026-11-17.md`: alist and list proc edges, `initial()`,
+   text procs with negative indexes, vectors.
 
 ### Known open items
 
@@ -147,6 +188,7 @@ LF. Preserve them when scripting edits.
 | `6a2ccfe` | dd.exe-format error reports, file/line tracking, `--error-sites` (`errors.rs`) | 177k at 49 sites |
 | `3ee95e3` | class `dir`/`density`/`opacity` read from the right entry bytes; `mutable_appearance` + `appearance` (`appearance.rs`) | 44 sites, MC at tick 151 |
 | `a6eaed5` | `for(x in world)`; `/atom/movable` subtypes are objs; atom `contents`; `values_sum` | **whole map initializes**; MC at tick 112; 18,646 errors at 878 sites |
+| (this commit) | silent-fallback sweep: call/operator/write/list errors as dd.exe raises them, `[rustyond]` diagnostics, `world.params`, `time2text` | MC at tick 127; 16,956 errors at 1,015 sites |
 
 Error counts aren't comparable across rows: each step lets more code run.
 

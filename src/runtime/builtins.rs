@@ -702,6 +702,15 @@ impl<'a> Vm<'a> {
                 _ => return Err(format!("unsupported area.contents method {name}")),
             }
         }
+        if matches!(name, "Insert" | "Swap" | "Splice") && !f.alist_ids.borrow().contains(&id) {
+            // Keys first set by `L[k] = v` live only in the assoc table; positional
+            // edits need them in the item sequence, where `len` and `for` see them.
+            let missing: Vec<Val> = f.list_keys(id).into_iter().skip(f.list_items(id).len())
+                .filter(|key| key.tag != 0x2a).collect();
+            if !missing.is_empty() {
+                f.dmlists.borrow_mut()[id as usize].extend(missing);
+            }
+        }
         let items = f.list_items(id);
         match name {
             "Join" => {
@@ -783,17 +792,7 @@ impl<'a> Vm<'a> {
                     (position, key, val)
                 }).collect();
                 let len = tail;
-                let s0 = if start < 1.0 {
-                    0
-                } else {
-                    (start as usize - 1).min(len)
-                };
-                let e0 = if end <= 0.0 {
-                    len
-                } else {
-                    ((end as usize).saturating_sub(1)).min(len)
-                }
-                .max(s0);
+                let (s0, e0) = list_range(start, end, len)?;
                 let copy = name == "Copy";
                 let positional_range = s0.min(items.len())..e0.min(items.len());
                 let assoc: Vec<_> = positions.into_iter().filter_map(|(position, key, value)| {
@@ -820,27 +819,30 @@ impl<'a> Vm<'a> {
                 }
             }
             "Insert" => {
-                let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
-                if let Some(v) = argv.get(1) {
-                    let mut ls = f.dmlists.borrow_mut();
-                    let list = &mut ls[id as usize];
-                    let n = if idx < 1.0 {
-                        0
-                    } else {
-                        (idx as usize - 1).min(list.len())
-                    };
-                    list.insert(n, *v);
+                // dd.exe: an index of 0 or below appends; past len+1 is out of bounds.
+                // Returns the index just after the inserted items.
+                let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0) as i64;
+                let mut ls = f.dmlists.borrow_mut();
+                let list = &mut ls[id as usize];
+                if idx > list.len() as i64 + 1 {
+                    return Err("list index out of bounds".into());
                 }
-                Ok(Val::null())
+                let mut n = if idx < 1 { list.len() } else { idx as usize - 1 };
+                for v in argv.iter().skip(1) {
+                    list.insert(n, *v);
+                    n += 1;
+                }
+                Ok(Val::num((n + 1) as f32))
             }
             "Swap" => {
                 let a = argv.first().map(|v| v.as_f32()).unwrap_or(0.0) as usize;
                 let b = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0) as usize;
                 let mut ls = f.dmlists.borrow_mut();
                 let list = &mut ls[id as usize];
-                if a >= 1 && b >= 1 && a <= list.len() && b <= list.len() {
-                    list.swap(a - 1, b - 1);
+                if a < 1 || b < 1 || a > list.len() || b > list.len() {
+                    return Err("list index out of bounds".into());
                 }
+                list.swap(a - 1, b - 1);
                 Ok(Val::null())
             }
             "Splice" => {
@@ -861,14 +863,7 @@ impl<'a> Vm<'a> {
                 };
                 let mut ls = f.dmlists.borrow_mut();
                 let list = &mut ls[id as usize];
-                let len = list.len();
-                let s0 = (start.max(1.0) as usize - 1).min(len);
-                let e0 = if end <= 0.0 {
-                    len
-                } else {
-                    (end as usize - 1).min(len)
-                };
-                let e0 = e0.max(s0);
+                let (s0, e0) = list_range(start, end, list.len())?;
                 list.splice(s0..e0, repl.into_iter());
                 Ok(Val::null())
             }
@@ -959,4 +954,17 @@ impl<'a> Vm<'a> {
     }
 
 
+}
+
+/// `Copy`/`Cut`/`Splice` bounds as zero-based `start..end`. dd.exe accepts 0 (the
+/// default) through len+1 for both, and an end before the start is an empty range;
+/// anything else, negatives included, is `list index out of bounds`.
+fn list_range(start: f32, end: f32, len: usize) -> Result<(usize, usize), String> {
+    let (start, end, limit) = (start as i64, end as i64, len as i64 + 1);
+    if !(0..=limit).contains(&start) || !(0..=limit).contains(&end) {
+        return Err("list index out of bounds".into());
+    }
+    let s0 = start.max(1) as usize - 1;
+    let e0 = if end == 0 { len } else { end as usize - 1 };
+    Ok((s0, e0.max(s0)))
 }

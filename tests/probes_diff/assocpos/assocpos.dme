@@ -1,0 +1,35 @@
+/proc/assocpos_show(list/L)
+	var/list/parts = list()
+	for(var/k in L)
+		parts += "[k]=[L[k]]"
+	return "len=[L.len] [jointext(parts, ",")]"
+
+// Positional list edits (Insert/Swap/Cut) on lists whose keys were set by L[k] = v.
+
+/proc/assocpos_values()
+	var/list/out = list()
+	var/list/L = list("b"=1, "a"=2, "c"=3)
+	out += assocpos_show(L)
+	try
+		L.Insert(1, null)
+		out += "ins " + assocpos_show(L)
+		L.Swap(4, 1)
+		out += "swap " + assocpos_show(L)
+		L.Cut(4, 5)
+		out += "cut " + assocpos_show(L)
+	catch(var/exception/e)
+		out += "err [e.name] " + assocpos_show(L)
+	var/list/M = list()
+	M["x"] = 1
+	M["y"] = 2
+	try
+		M.Insert(3, "z")
+		out += "ins2 " + assocpos_show(M)
+		M.Swap(1, 3)
+		out += "swap2 " + assocpos_show(M)
+	catch(var/exception/e2)
+		out += "err2 [e2.name] " + assocpos_show(M)
+	return jointext(out, " | ")
+
+/world/New()
+	text2file("assocpos_values=[assocpos_values()]" + ascii2text(10), "oracle_assocpos.txt")

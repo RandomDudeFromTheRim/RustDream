@@ -1,0 +1,58 @@
+fallbacks_json_bad=err:json_decode error:
+fallbacks_json_empty=err:json_decode error:
+fallbacks_upper_num=ok:5 L=a,b,c
+fallbacks_upper_null=ok: L=a,b,c
+fallbacks_lower_list=ok:list(a,b,c) L=a,b,c
+fallbacks_length_num=ok:0 L=a,b,c
+fallbacks_findtext_num=ok:0 L=a,b,c
+fallbacks_copytext_num=ok: L=a,b,c
+fallbacks_new_null=err:Cannot create objects of type null.
+fallbacks_t2t_format=ok:2000-01-11 00:00:00 L=a,b,c
+fallbacks_t2t_default=ok:Tue Jan 11 00:00:00 2000 L=a,b,c
+fallbacks_call_nosuch=err:bad proc
+fallbacks_idx_null_vars=err:Cannot read null.vars
+fallbacks_listidx_text=ok: L=a,b,c
+fallbacks_listidx_0=err:list index out of bounds
+fallbacks_listidx_neg=err:list index out of bounds
+fallbacks_textidx_0=err:list index out of bounds
+fallbacks_numidx=err:cannot read from list
+fallbacks_nullidx=err:cannot read from list
+fallbacks_sqrt_neg=err:illegal: sqrt(-1.000000)
+fallbacks_div0=err:Division by zero
+fallbacks_mod0=err:Division by zero
+fallbacks_jointext_null=err:bad text or out of bounds
+fallbacks_replacetext_num=ok: L=a,b,c
+fallbacks_pick_empty=err:pick() from empty list
+fallbacks_max_empty=ok: L=a,b,c
+fallbacks_max_list=ok:c L=a,b,c
+fallbacks_max_text=ok:c L=a,b,c
+fallbacks_min_args=ok: L=a,b,c
+fallbacks_nullset=err:Cannot modify null.x.
+fallbacks_copy_0=ok:list(a,b,c) L=a,b,c
+fallbacks_copy_2_4=ok:list(b,c) L=a,b,c
+fallbacks_copy_2_5=err:list index out of bounds
+fallbacks_copy_4=ok:list() L=a,b,c
+fallbacks_copy_5=err:list index out of bounds
+fallbacks_copy_m1=err:list index out of bounds
+fallbacks_copy_1_m1=err:list index out of bounds
+fallbacks_copy_3_2=ok:list() L=a,b,c
+fallbacks_cut_0=ok: L=
+fallbacks_cut_2_4=ok: L=a
+fallbacks_cut_2_5=err:list index out of bounds
+fallbacks_cut_4=ok: L=a,b,c
+fallbacks_cut_5=err:list index out of bounds
+fallbacks_cut_m1=err:list index out of bounds
+fallbacks_cut_1_m1=err:list index out of bounds
+fallbacks_cut_3_2=ok: L=a,b,c
+fallbacks_insert_0_9=ok:5 L=a,b,c,9
+fallbacks_insert_1_9=ok:2 L=9,a,b,c
+fallbacks_insert_4_9=ok:5 L=a,b,c,9
+fallbacks_insert_5_9=err:list index out of bounds
+fallbacks_insert_m1_9=ok:5 L=a,b,c,9
+fallbacks_swap_1_3=ok: L=c,b,a
+fallbacks_swap_0_1=err:list index out of bounds
+fallbacks_swap_1_4=err:list index out of bounds
+fallbacks_splice_2_4_7=ok: L=a,7
+fallbacks_splice_5=err:list index out of bounds
+fallbacks_splice_m1=err:list index out of bounds
+

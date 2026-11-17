@@ -1,0 +1,5 @@
+DM compiler version 516.1667
+loading arith.dme
+saving arith.dmb
+arith.dmb - 0 errors, 0 warnings (11/18/26 1:45 am)
+Total time: 0:00

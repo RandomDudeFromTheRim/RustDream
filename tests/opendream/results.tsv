@@ -43,7 +43,7 @@ Builtins/Matrix/MatrixSubtract.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/S
 Builtins/Matrix/MatrixTranslate.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Translate result: null	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/Matrix/MatrixTurn.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Turn result: null	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/Matrix/MatrixUndocumented.dm	FAIL_MSG	<unset>	1	MATRIX_INVERT failed. Expected [-1.66667,0.666667,1,1.33333,-0.333333,-2], got [-1.66667,0.666667,1,1.33333,-0.333333,-2]	<unset>	1	MATRIX_COPY failed to copy a matrix, got /matrix instead.	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/Max.dm	FAIL_MSG	<unset>	1	test.dm:16:Assertion Failed: max("", null) == ""	<unset>	1	test.dm:11:Assertion Failed: max("a", "c", "b") == "c"	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Max.dm	FAIL_MSG	<unset>	1	test.dm:16:Assertion Failed: max("", null) == ""	<unset>	1	test.dm:15:Assertion Failed: max(null, "") == ""	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/Nonspantext.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x135 at word 14	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/Replacetext.dm	FAIL_ERR	null	0		<unset>	1	test.dm:9:Assertion Failed: replacetext(str, "A", "G", -5) == "ABCDEF"	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/SHA1.dm	SKIP_COMPILE								Total time: 0:00
@@ -64,7 +64,7 @@ Builtins/gradient_bad_idx.dm	FAIL_MSG	<unset>	1	missing index	<unset>	1	unimplem
 Builtins/gradient_empty.dm	FAIL_MSG	<unset>	1	bad gradient	<unset>	1	unimplemented opcode 0x164 at word 20	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/image_no_args.dm	SKIP_FLAG								COMPILE ERROR
 Builtins/initial_bad_arg.dm	SKIP_FLAG								COMPILE ERROR
-Builtins/initial_lvalue.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: initial(args)[1] == 6	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/initial_lvalue.dm	FAIL_ERR	null	0		<unset>	1	cannot read from list	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/isnull.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/istype_bad_path.dm	SKIP_FLAG								COMPILE ERROR
 Builtins/json_decode.dm	FAIL_ERR	null	0		<unset>	1	test.dm:35:Assertion Failed: isnan(JSON(1.#IND))	runtime error: unimplemented opcode 0x5d at word 109	
@@ -80,7 +80,7 @@ Builtins/nameof_lvalues.dm	SKIP_COMPILE								Total time: 0:00
 Builtins/nameof_type.dm	SKIP_FLAG								COMPILE ERROR
 Builtins/nameof_type2.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/params2list.dm	FAIL_ERR	null	0		<unset>	1	test.dm:2:Assertion Failed: params2list("a;b;c") ~= list(a="", b="", c="")	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/pick_list_empty.dm	FAIL_ERR	<unset>	1	pick() from empty list	null	0		runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/pick_list_empty.dm	PASS	<unset>	1	pick() from empty list	<unset>	1	pick() from empty list	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/prob.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/rgb/rgb.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/rgb/rgb2num.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -99,12 +99,12 @@ Builtins/values_cut.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x18b at 
 Builtins/values_dot.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x18a at word 40	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/values_product.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x189 at word 6	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/values_sum.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/world_config.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: istext(path) && length(path)	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/world_config.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: istext(path) && length(path)	runtime error: [rustyond] unimplemented built-in proc /world/GetConfig()	
 Builtins/world_error_infinite_loop.dm	PASS	<unset>	1	we're doing an error!	<unset>	1	we're doing an error!	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/world_opendream_topic_port.dm	SKIP_FLAG								NOBYOND
 Builtins/world_system_type.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Call/AsyncReturn.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Call/CallProcName.dm	FAIL_ERR	null	0		<unset>	1	test.dm:7:Assertion Failed: call(target, "call_target")() == 13	runtime error: unimplemented opcode 0x5d at word 109	
+Call/CallProcName.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Call/Crash.dm	PASS	<unset>	1	This should stop the current proc	<unset>	1	This should stop the current proc	runtime error: unimplemented opcode 0x5d at word 109	
 Call/LateralPointlessOverride.dm	SKIP_FLAG								NOBYOND
 Call/NonexistantProc.dm	SKIP_COMPILE								Total time: 0:00
@@ -116,7 +116,7 @@ Call/Synchronous.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5
 Call/call_no_params.dm	SKIP_FLAG								COMPILE ERROR
 Const/Const1.dm	PASS	num:1	0		num:1	0		runtime error: unimplemented opcode 0x5d at word 109	
 Const/Const2.dm	FAIL_MSG	<unset>	1	Maximum recursion level reached (perhaps there is an infinite loop)\nTo avoid this safety check, set world.loop_checks=0.	<unset>	1	call depth exceeded	runtime error: unimplemented opcode 0x5d at word 109	
-Const/Const3.dm	FAIL_ERR	<unset>	1	Division by zero	null	0		runtime error: unimplemented opcode 0x5d at word 109	
+Const/Const3.dm	PASS	<unset>	1	Division by zero	<unset>	1	Division by zero	runtime error: unimplemented opcode 0x5d at word 109	
 Const/Const4.dm	PASS	num:5	0		num:5	0		runtime error: unimplemented opcode 0x5d at word 109	
 Const/Const5.dm	PASS	num:5	0		num:5	0		runtime error: unimplemented opcode 0x5d at word 109	
 Const/Const6.dm	PASS	num:1	0		num:1	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -165,9 +165,9 @@ Expression/Derefs/new_fuzzy_deref.dm	FAIL_ERR	null	0		<unset>	1	test.dm:15:Asser
 Expression/Derefs/untyped/ident.dm	SKIP_FLAG								COMPILE ERROR
 Expression/Derefs/untyped/proccall.dm	SKIP_FLAG								COMPILE ERROR
 Expression/InferredType.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Expression/ModifiedType/basic.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.a	runtime error: unimplemented opcode 0x5d at word 109	
-Expression/ModifiedType/multi.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.a	runtime error: unimplemented opcode 0x5d at word 109	
-Expression/ModifiedType/space_before_brace.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.a	runtime error: unimplemented opcode 0x5d at word 109	
+Expression/ModifiedType/basic.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.a	runtime error: [rustyond] new on unsupported type value /datum (/datum)	
+Expression/ModifiedType/multi.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.a	runtime error: [rustyond] new on unsupported type value /datum (/datum)	
+Expression/ModifiedType/space_before_brace.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.a	runtime error: [rustyond] new on unsupported type value  ()	
 Expression/String/dot_interp.dm	PASS	num:5	0		num:5	0		runtime error: unimplemented opcode 0x5d at word 109	
 Expression/String/dotdotdot.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Expression/String/index.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -179,7 +179,7 @@ Expression/String/raw3.dm	PASS	null	0		null	0		runtime error: unimplemented opco
 Expression/String/rawlong1.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Expression/String/unicode.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Expression/const_eval.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x183 at word 38	runtime error: unimplemented opcode 0x5d at word 109	
-Expression/edge_comparison.dm	FAIL_ERR	null	0		<unset>	1	test.dm:17:Assertion Failed: (null < "abc") == 1 	runtime error: unimplemented opcode 0x5d at word 109	
+Expression/edge_comparison.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Expression/local_in_static.dm	SKIP_FLAG								COMPILE ERROR
 Expression/local_in_static_constfold.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Expression/proccall_keyword_param.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -218,7 +218,7 @@ List/ListLength.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d
 List/ListLengthSet.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/ListMutation.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: L ~= list(1, 30, 0)	runtime error: unimplemented opcode 0x5d at word 109	
 List/ListNegativeSizePragma.dm	SKIP_COMPILE								Total time: 0:00
-List/ListNullArg.dm	FAIL_MSG	<unset>	1	cannot read from list	<unset>	1	test.dm:4:Assertion Failed: a[1].len == 3	runtime error: unimplemented opcode 0x5d at word 109	
+List/ListNullArg.dm	PASS	<unset>	1	cannot read from list	<unset>	1	cannot read from list	runtime error: unimplemented opcode 0x5d at word 109	
 List/ListNullArg1.dm	FAIL_MSG	<unset>	1	Cannot read null.len	<unset>	1	test.dm:4:Assertion Failed: a.len == 5	runtime error: unimplemented opcode 0x5d at word 109	
 List/ListNullObj.dm	FAIL_ERR	null	0		<unset>	1	test.dm:9:Assertion Failed: islist(o.b[1])	runtime error: unimplemented opcode 0x5d at word 109	
 List/ListNullProc.dm	FAIL_ERR	null	0		<unset>	1	test.dm:7:Assertion Failed: islist(b[1])	runtime error: unimplemented opcode 0x5d at word 109	
@@ -237,7 +237,7 @@ List/alist/AListCopy.dm	PASS	null	0		null	0		runtime error: unimplemented opcode
 List/alist/AListCut.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListEquivalence.dm	FAIL_ERR	null	0		<unset>	1	test.dm:14:Assertion Failed: AL ~= L	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListFind.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: AL.Find("a")	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListInsert.dm	FAIL_ERR	<unset>	1	insert not allowed for this list	null	0		runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListInsert.dm	FAIL_MSG	<unset>	1	insert not allowed for this list	<unset>	1	list index out of bounds	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListJoin.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: string_output == "a,b,c"	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListLen1.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListLen2.dm	FAIL_ERR	<unset>	1	length of strict associative list can only be set to 0	null	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -247,12 +247,12 @@ List/alist/AListMask.dm	FAIL_ERR	null	0		<unset>	1	test.dm:12:Assertion Failed: 
 List/alist/AListOr.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: AL2["c"] == -4	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListProcInteractions.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x18c at word 36	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListRemove.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: AL.Remove("a", "b")	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListRemoveAll.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: AL.RemoveAll("a", "b")	runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListRemoveAll.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: AL.RemoveAll("a", "b")	runtime error: [rustyond] unimplemented built-in proc /list/RemoveAll()	
 List/alist/AListRemoveOp.dm	FAIL_ERR	<unset>	1	test.dm:23:Assertion Failed: !("b" in AL2)	null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListSetGet.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListSplice.dm	FAIL_ERR	<unset>	1	special list may not be spliced	null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListSubtract.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListSwap.dm	FAIL_ERR	<unset>	1	swap not allowed for this list	null	0		runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListSwap.dm	FAIL_MSG	<unset>	1	swap not allowed for this list	<unset>	1	list index out of bounds	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListValidKeys.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListValidValues.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/readonly1.dm	SKIP_FLAG								COMPILE ERROR
@@ -271,7 +271,7 @@ Math/Text.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: "[99999999]"
 Math/ceil.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Math/floor.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Math/fract.dm	FAIL_MSG	<unset>	1	test.dm:8:Assertion Failed: isnan(fract(1.#IND))	<unset>	1	unimplemented opcode 0x16b at word 98	runtime error: unimplemented opcode 0x5d at word 109	
-Math/minmax.dm	FAIL_MSG	<unset>	1	test.dm:8:Assertion Failed: min(0, null) == null	<unset>	1	test.dm:3:Assertion Failed: min(null, 1) == null	runtime error: unimplemented opcode 0x5d at word 109	
+Math/minmax.dm	PASS	<unset>	1	test.dm:8:Assertion Failed: min(0, null) == null	<unset>	1	test.dm:8:Assertion Failed: min(0, null) == null	runtime error: unimplemented opcode 0x5d at word 109	
 Math/modulus.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Math/trig.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Math/trunc.dm	FAIL_MSG	<unset>	1	test.dm:5:Assertion Failed: isinf(trunc(1.#INF))	<unset>	1	unimplemented opcode 0x16a at word 34	runtime error: unimplemented opcode 0x5d at word 109	
@@ -320,8 +320,8 @@ Operators/scope_proc_name.dm	PASS	null	0		null	0		runtime error: unimplemented o
 Operators/scope_proc_pointless.dm	SKIP_FLAG								COMPILE ERROR
 Operators/ternary_call.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Operators/ternary_string.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Operators/valid_and_null.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: !C(null) == C(1)	runtime error: unimplemented opcode 0x5d at word 109	
-Operators/valid_and_null_assign.dm	FAIL_ERR	null	0		<unset>	1	test.dm:7:Assertion Failed: a == C(2)	runtime error: unimplemented opcode 0x5d at word 109	
+Operators/valid_and_null.dm	FAIL_ERR	null	0		<unset>	1	test.dm:9:Assertion Failed: ~C(1) == 16777214	runtime error: unimplemented opcode 0x5d at word 109	
+Operators/valid_and_null_assign.dm	FAIL_ERR	null	0		<unset>	1	test.dm:70:Assertion Failed: a == C(1)	runtime error: unimplemented opcode 0x5d at word 109	
 Operators/valid_and_null_assign_const.dm	FAIL_ERR	null	0		<unset>	1	test.dm:70:Assertion Failed: a == C(1)	runtime error: unimplemented opcode 0x5d at word 109	
 Operators/valid_and_null_const.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Operators/void_in_ternary.dm	SKIP_FLAG								COMPILE ERROR
@@ -378,7 +378,7 @@ Preprocessor/whitespace_before_macro.dm	PASS	null	0		null	0		runtime error: unim
 Preprocessor/whitespace_inside_directive1.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Preprocessor/whitespace_inside_directive2.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Preprocessor/whitespace_with_macro_functor.dm	SKIP_FLAG								COMPILE ERROR
-Procs/Arglist/initial.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: initial(arglist(args))[1] == "foo"	runtime error: unimplemented opcode 0x5d at word 109	
+Procs/Arglist/initial.dm	FAIL_ERR	null	0		<unset>	1	cannot read from list	runtime error: unimplemented opcode 0x5d at word 109	
 Procs/Arglist/input.dm	SKIP_FLAG								COMPILE ERROR
 Procs/Arglist/istype.dm	SKIP_FLAG								COMPILE ERROR
 Procs/Arglist/locate.dm	SKIP_FLAG								COMPILE ERROR
@@ -407,11 +407,11 @@ Regex/regex_l_test.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0
 Regex/regex_proc_replacement.dm	FAIL_ERR	null	0		<unset>	1	test.dm:11:Assertion Failed: R.Replace("foo foo foo", /proc/bar) == "bar bar bar"	runtime error: unimplemented opcode 0x5d at word 109	
 Regex/regex_start.dm	FAIL_ERR	null	0		<unset>	1	test.dm:16:Assertion Failed: result == "foo bar"	runtime error: unimplemented opcode 0x5d at word 109	
 Runtime/world_remove_zlevel.dm	FAIL_ERR	null	0		<unset>	1	invalid world.maxz	runtime error: unimplemented opcode 0x5d at word 109	
-Savefile/BasicReadAndWrite.dm	FAIL_ERR	null	0		<unset>	1	test.dm:11:Assertion Failed: S["ABC"] == 5	runtime error: unimplemented opcode 0x5d at word 109	
-Savefile/DatumSaving.dm	FAIL_MSG	<unset>	1	test.dm:48:Assertion Failed: W.worst_map == "pl_badwater"	<unset>	1	unimplemented opcode 0xb0 at word 46	runtime error: unimplemented opcode 0x5d at word 109	
-Savefile/ExportText.dm	FAIL_ERR	null	0		<unset>	1	expected an icon with pixel data (tag 0x0, value 0)	runtime error: unimplemented opcode 0x5d at word 109	
-Savefile/SaveAndLoad.dm	FAIL_ERR	null	0		<unset>	1	test.dm:10:Assertion Failed: S["ABC"] == 5	runtime error: unimplemented opcode 0x5d at word 109	
-Savefile/SequenceRead.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0xb0 at word 141	runtime error: unimplemented opcode 0x5d at word 109	
+Savefile/BasicReadAndWrite.dm	FAIL_ERR	null	0		<unset>	1	cannot read from list	runtime error: [rustyond] new on unsupported type value type36	
+Savefile/DatumSaving.dm	FAIL_MSG	<unset>	1	test.dm:48:Assertion Failed: W.worst_map == "pl_badwater"	<unset>	1	unimplemented opcode 0xb0 at word 46	runtime error: [rustyond] new on unsupported type value type36	
+Savefile/ExportText.dm	FAIL_ERR	null	0		<unset>	1	expected an icon with pixel data (tag 0x0, value 0)	runtime error: [rustyond] new on unsupported type value type36	
+Savefile/SaveAndLoad.dm	FAIL_ERR	null	0		<unset>	1	cannot read from list	runtime error: [rustyond] new on unsupported type value type36	
+Savefile/SequenceRead.dm	FAIL_ERR	null	0		<unset>	1	cannot read from list	runtime error: [rustyond] new on unsupported type value type36	
 SetStatements/no_identifier.dm	SKIP_FLAG								COMPILE ERROR
 SetStatements/unimplemented_with_body.dm	SKIP_FLAG								COMPILE ERROR
 SetStatements/unimplemented_without_body.dm	SKIP_FLAG								COMPILE ERROR
@@ -533,7 +533,7 @@ Statements/thing_after_statement.dm	PASS	null	0		null	0		runtime error: unimplem
 Stdlib/Array/arg.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/Array/assign_blank.dm	PASS	<unset>	1	test.dm:8:Assertion Failed: !isnull(o.thing)	<unset>	1	test.dm:8:Assertion Failed: !isnull(o.thing)	runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/Array/list_var_in_obj.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Stdlib/Array/multidim.dm	FAIL_ERR	null	0		<unset>	1	test.dm:10:Assertion Failed: o.table[5][6] == 2	runtime error: unimplemented opcode 0x5d at word 109	
+Stdlib/Array/multidim.dm	FAIL_ERR	null	0		<unset>	1	cannot read from list	runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/Array/obj_var_decl.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/Array/proc_var_decl.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/List/append_uninit1.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -544,15 +544,15 @@ Stdlib/List/deref_assoc.dm	PASS	null	0		null	0		runtime error: unimplemented opc
 Stdlib/List/index_null.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/List/new_path.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/List/remove.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: L ~= list(1,2,3,1)	runtime error: unimplemented opcode 0x5d at word 109	
-Stdlib/List/removeall.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: L ~= list(1, 3, 1)	runtime error: unimplemented opcode 0x5d at word 109	
+Stdlib/List/removeall.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: L ~= list(1, 3, 1)	runtime error: [rustyond] unimplemented built-in proc /list/RemoveAll()	
 Stdlib/List/set_len_nonnum.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/List/type.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: L.type == /list	runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/addtext1.dm	SKIP_FLAG								COMPILE ERROR
 Stdlib/addtext2.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x6c at word 10	runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/file_in_var_decl.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Stdlib/generator_rand.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: isnum(result)	runtime error: unimplemented opcode 0x5d at word 109	
+Stdlib/generator_rand.dm	FAIL_ERR	null	0		<unset>	1	Cannot execute null.Rand().	runtime error: [rustyond] new on unsupported type value "/generator"	
 Stdlib/istype_implied.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Stdlib/jointext.dm	FAIL_ERR	null	0		<unset>	1	test.dm:16:Assertion Failed: jointext("Hello", ",") == "Hello"	runtime error: unimplemented opcode 0x5d at word 109	
+Stdlib/jointext.dm	FAIL_ERR	null	0		<unset>	1	bad text or out of bounds	runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/typesof.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Text/EmbeddedExpressionPassesErrors.dm	SKIP_FLAG								COMPILE ERROR
 Text/EndOfEmbeddedExpression.dm	SKIP_FLAG								COMPILE ERROR
@@ -588,8 +588,8 @@ Text/ref.dm	FAIL_ERR	null	0		<unset>	1	test.dm:9:Assertion Failed: test_thing ==
 Tree/Const/Assign/const_assign1.dm	SKIP_FLAG								COMPILE ERROR
 Tree/Const/Assign/const_assign2.dm	SKIP_FLAG								COMPILE ERROR
 Tree/Const/Assign/const_assign3.dm	SKIP_FLAG								COMPILE ERROR
-Tree/Const/Div_Zero/div_zero2.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Tree/Const/Div_Zero/div_zero5.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
+Tree/Const/Div_Zero/div_zero2.dm	PASS	null	0		null	0		runtime error: Division by zero	
+Tree/Const/Div_Zero/div_zero5.dm	PASS	null	0		null	0		runtime error: Division by zero	
 Tree/Const/const_fn.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Tree/Const/const_fn_badarg1.dm	SKIP_FLAG								COMPILE ERROR
 Tree/Const/const_fn_badarg2.dm	SKIP_FLAG								COMPILE ERROR
@@ -667,9 +667,9 @@ Typemaker/return_objvar_pass.dm	SKIP_FLAG								NOBYOND
 Typemaker/var_implicit_null.dm	SKIP_FLAG								COMPILE ERROR
 Typemaker/var_override_error.dm	SKIP_FLAG								COMPILE ERROR
 Typemaker/var_override_pass.dm	SKIP_FLAG								NOBYOND
-Vector/Dot.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: A.Dot(B) == 136	runtime error: unimplemented opcode 0x5d at word 109	
-Vector/Interpolate.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.x	runtime error: unimplemented opcode 0x5d at word 109	
-Vector/Normalize.dm	FAIL_MSG	<unset>	1	test.dm:9:Assertion Failed: A.size == 1	<unset>	1	test.dm:7:Assertion Failed: A.x == sqrt(2)/2	runtime error: unimplemented opcode 0x5d at word 109	
+Vector/Dot.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: A.Dot(B) == 136	runtime error: [rustyond] call to Dot() on unsupported value vector(1,1)	
+Vector/Interpolate.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.x	runtime error: [rustyond] call to Interpolate() on unsupported value vector(1,1)	
+Vector/Normalize.dm	FAIL_MSG	<unset>	1	test.dm:9:Assertion Failed: A.size == 1	<unset>	1	test.dm:7:Assertion Failed: A.x == sqrt(2)/2	runtime error: [rustyond] call to Normalize() on unsupported value vector(1,1)	
 Vector/VectorAdd.dm	FAIL_ERR	null	0		<unset>	1	Cannot read null.x	runtime error: unimplemented opcode 0x5d at word 109	
 Vector/VectorDivide.dm	FAIL_ERR	null	0		<unset>	1	test.dm:15:Assertion Failed: result.x == 0.75	runtime error: unimplemented opcode 0x5d at word 109	
 Vector/VectorMultiply.dm	FAIL_ERR	null	0		<unset>	1	test.dm:15:Assertion Failed: result.x == 12	runtime error: unimplemented opcode 0x5d at word 109	

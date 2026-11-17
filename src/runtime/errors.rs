@@ -164,7 +164,16 @@ impl<'a> Vm<'a> {
         self.render_val(&v)
     }
 
-    fn describe_arg(&self, f: &Frame, v: Val) -> String {
+    /// A place where dd.exe does something rustyond does not implement, so execution
+    /// continues with a stand-in value. It is reported and counted like a runtime error
+    /// (message prefixed `[rustyond]`) but doesn't unwind, so control flow matches dd.exe
+    /// as far as the stand-in allows.
+    pub(crate) fn diagnose(&self, f: &Frame, message: String) {
+        let origin = self.build_origin(f, &format!("[rustyond] {message}"));
+        self.print_runtime_error(&origin);
+    }
+
+    pub(crate) fn describe_arg(&self, f: &Frame, v: Val) -> String {
         if v.tag == 0x06 {
             return format!("\"{}\"", self.render_val(&v));
         }

@@ -1632,6 +1632,13 @@ fn run() {
     let world_name = layout.as_ref().map_or(0xFFFF, |l| l.world_name);
     let tick_lag = layout.as_ref().filter(|l| l.tick_millis != 0)
         .map_or(1.0, |l| l.tick_millis as f32 / 100.0);
+    // world.params is always a list in dd.exe (empty without launch parameters).
+    let world_params = {
+        let mut lists = lists_h.borrow_mut();
+        lists.push(Vec::new());
+        assoc_h.borrow_mut().resize(lists.len(), Vec::new());
+        Val { tag: 0x28, data: (lists.len() - 1) as u32 }
+    };
     let world = Rc::new(WorldState {
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
         time: Cell::new(0.0),
@@ -1646,6 +1653,7 @@ fn run() {
             (id_of("port"), Val::num(0.0)),
             (id_of("host"), Val { tag: 0x06, data: id_of("") }),
             (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
+            (id_of("params"), world_params),
         ]),
         time_id: id_of("time"),
         tick_lag_id: id_of("tick_lag"),

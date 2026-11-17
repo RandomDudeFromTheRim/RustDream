@@ -552,12 +552,23 @@ impl Frame {
         self.dmlists.borrow().get(id as usize).cloned().unwrap_or_default()
     }
 
+    /// The list's item sequence: its items, then keys that only the assoc table holds.
     pub(crate) fn list_keys(&self, id: u32) -> Vec<Val> {
         let mut items = self.list_items(id);
         if let Some(entries) = self.assoc.borrow().get(id as usize) {
+            if entries.is_empty() {
+                return items;
+            }
+            // As `val_eq`: numbers by value (0 is -0), any null equal, else tag and data.
+            let identity = |v: &Val| match v.tag {
+                0x00 => (0, 0),
+                0x2A => (0x2A, (v.as_f32() + 0.0).to_bits()),
+                _ => (v.tag, v.data),
+            };
+            let mut seen: std::collections::HashSet<(u8, u32)> = items.iter().map(identity).collect();
             for &((tag, data), _) in entries {
                 let key = Val { tag, data };
-                if !items.iter().any(|value| val_eq(value, &key)) {
+                if seen.insert(identity(&key)) {
                     items.push(key);
                 }
             }
@@ -1178,8 +1189,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) appearances: RefCell<super::appearance::AppearanceStore>,
     /// String id of the `appearance` var, resolved on first use.
     pub(crate) appearance_var: Cell<u32>,
-    /// String ids of `overlays` and `underlays`, resolved on first use.
-    pub(crate) overlay_vars: Cell<Option<(u32, u32)>>,
+    /// String ids of `overlays`, `underlays` and `verbs`, resolved on first use.
+    pub(crate) overlay_vars: Cell<Option<(u32, u32, u32)>>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_init: Cell<u32>,

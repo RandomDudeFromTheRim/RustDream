@@ -1,0 +1,1102 @@
+// Inputs where dd.exe raises an error or returns a specific value, and rustyond used
+// to fall back silently to null/0. Each label is "ok:<result> L=<list after>" or
+// "err:<message>" (json_decode messages: prefix only, the parser wording differs).
+
+/datum/fallbacks_thing
+	var/x = 1
+
+/proc/nullcall_set_field(datum/fallbacks_thing/n)
+	n.x = 5
+	return "set"
+
+/proc/fallbacks_show(r)
+	if(islist(r))
+		return "list([jointext(r, ",")])"
+	return "[r]"
+
+/proc/fallbacks_json_bad()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = json_decode(s_bad)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[copytext(e.name, 1, 19)]"
+
+/proc/fallbacks_json_empty()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = json_decode(s_empty)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[copytext(e.name, 1, 19)]"
+
+/proc/fallbacks_upper_num()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = uppertext(five)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_upper_null()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = uppertext(nul)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_lower_list()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = lowertext(L)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_length_num()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = length(five)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_findtext_num()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = findtext(five, "5")
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copytext_num()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = copytext(big, 2, 4)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_new_null()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = new nul
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_t2t_format()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = time2text(tenday, "YYYY-MM-DD hh:mm:ss", 0)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_t2t_default()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = time2text(tenday, null, 0)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_call_nosuch()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = call("/proc/nosuch")()
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_idx_null_vars()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = n.vars["x"]
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_listidx_text()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L["a"]
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_listidx_0()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L[zero]
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_listidx_neg()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L[neg]
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_textidx_0()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = s_bad[zero]
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_numidx()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = five[1]
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_nullidx()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = nul[1]
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_sqrt_neg()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = sqrt(neg)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_div0()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = five/zero
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_mod0()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = five%zero
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_jointext_null()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = jointext(nul, ",")
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_replacetext_num()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = replacetext(big, "2", "x")
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_pick_empty()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = pick(E)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_max_empty()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = max(E)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_max_list()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = max(L)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_max_text()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = max("b", "a", "c")
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_min_args()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = min(3, nul, 2)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_nullset()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = nullcall_set_field(n)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copy_0()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Copy(0)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copy_2_4()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Copy(2,4)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copy_2_5()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Copy(2,5)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copy_4()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Copy(4)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copy_5()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Copy(5)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copy_m1()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Copy(-1)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copy_1_m1()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Copy(1,-1)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_copy_3_2()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Copy(3,2)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_cut_0()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Cut(0)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_cut_2_4()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Cut(2,4)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_cut_2_5()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Cut(2,5)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_cut_4()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Cut(4)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_cut_5()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Cut(5)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_cut_m1()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Cut(-1)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_cut_1_m1()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Cut(1,-1)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_cut_3_2()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Cut(3,2)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_insert_0_9()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Insert(0,9)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_insert_1_9()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Insert(1,9)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_insert_4_9()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Insert(4,9)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_insert_5_9()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Insert(5,9)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_insert_m1_9()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Insert(-1,9)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_swap_1_3()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Swap(1,3)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_swap_0_1()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Swap(0,1)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_swap_1_4()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Swap(1,4)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_splice_2_4_7()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Splice(2,4,7)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_splice_5()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Splice(5)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/fallbacks_splice_m1()
+	var/datum/fallbacks_thing/n = null
+	var/list/L = list("a", "b", "c")
+	var/list/E = list()
+	var/nul = null
+	var/five = 5
+	var/zero = 0
+	var/neg = -1
+	var/big = 12321
+	var/tenday = 8640000
+	var/s_bad = "{bad"
+	var/s_empty = ""
+	try
+		var/r = L.Splice(-1)
+		return "ok:[fallbacks_show(r)] L=[jointext(L, ",")]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/world/New()
+	var/out = ""
+	out += "fallbacks_json_bad=[fallbacks_json_bad()]" + ascii2text(10)
+	out += "fallbacks_json_empty=[fallbacks_json_empty()]" + ascii2text(10)
+	out += "fallbacks_upper_num=[fallbacks_upper_num()]" + ascii2text(10)
+	out += "fallbacks_upper_null=[fallbacks_upper_null()]" + ascii2text(10)
+	out += "fallbacks_lower_list=[fallbacks_lower_list()]" + ascii2text(10)
+	out += "fallbacks_length_num=[fallbacks_length_num()]" + ascii2text(10)
+	out += "fallbacks_findtext_num=[fallbacks_findtext_num()]" + ascii2text(10)
+	out += "fallbacks_copytext_num=[fallbacks_copytext_num()]" + ascii2text(10)
+	out += "fallbacks_new_null=[fallbacks_new_null()]" + ascii2text(10)
+	out += "fallbacks_t2t_format=[fallbacks_t2t_format()]" + ascii2text(10)
+	out += "fallbacks_t2t_default=[fallbacks_t2t_default()]" + ascii2text(10)
+	out += "fallbacks_call_nosuch=[fallbacks_call_nosuch()]" + ascii2text(10)
+	out += "fallbacks_idx_null_vars=[fallbacks_idx_null_vars()]" + ascii2text(10)
+	out += "fallbacks_listidx_text=[fallbacks_listidx_text()]" + ascii2text(10)
+	out += "fallbacks_listidx_0=[fallbacks_listidx_0()]" + ascii2text(10)
+	out += "fallbacks_listidx_neg=[fallbacks_listidx_neg()]" + ascii2text(10)
+	out += "fallbacks_textidx_0=[fallbacks_textidx_0()]" + ascii2text(10)
+	out += "fallbacks_numidx=[fallbacks_numidx()]" + ascii2text(10)
+	out += "fallbacks_nullidx=[fallbacks_nullidx()]" + ascii2text(10)
+	out += "fallbacks_sqrt_neg=[fallbacks_sqrt_neg()]" + ascii2text(10)
+	out += "fallbacks_div0=[fallbacks_div0()]" + ascii2text(10)
+	out += "fallbacks_mod0=[fallbacks_mod0()]" + ascii2text(10)
+	out += "fallbacks_jointext_null=[fallbacks_jointext_null()]" + ascii2text(10)
+	out += "fallbacks_replacetext_num=[fallbacks_replacetext_num()]" + ascii2text(10)
+	out += "fallbacks_pick_empty=[fallbacks_pick_empty()]" + ascii2text(10)
+	out += "fallbacks_max_empty=[fallbacks_max_empty()]" + ascii2text(10)
+	out += "fallbacks_max_list=[fallbacks_max_list()]" + ascii2text(10)
+	out += "fallbacks_max_text=[fallbacks_max_text()]" + ascii2text(10)
+	out += "fallbacks_min_args=[fallbacks_min_args()]" + ascii2text(10)
+	out += "fallbacks_nullset=[fallbacks_nullset()]" + ascii2text(10)
+	out += "fallbacks_copy_0=[fallbacks_copy_0()]" + ascii2text(10)
+	out += "fallbacks_copy_2_4=[fallbacks_copy_2_4()]" + ascii2text(10)
+	out += "fallbacks_copy_2_5=[fallbacks_copy_2_5()]" + ascii2text(10)
+	out += "fallbacks_copy_4=[fallbacks_copy_4()]" + ascii2text(10)
+	out += "fallbacks_copy_5=[fallbacks_copy_5()]" + ascii2text(10)
+	out += "fallbacks_copy_m1=[fallbacks_copy_m1()]" + ascii2text(10)
+	out += "fallbacks_copy_1_m1=[fallbacks_copy_1_m1()]" + ascii2text(10)
+	out += "fallbacks_copy_3_2=[fallbacks_copy_3_2()]" + ascii2text(10)
+	out += "fallbacks_cut_0=[fallbacks_cut_0()]" + ascii2text(10)
+	out += "fallbacks_cut_2_4=[fallbacks_cut_2_4()]" + ascii2text(10)
+	out += "fallbacks_cut_2_5=[fallbacks_cut_2_5()]" + ascii2text(10)
+	out += "fallbacks_cut_4=[fallbacks_cut_4()]" + ascii2text(10)
+	out += "fallbacks_cut_5=[fallbacks_cut_5()]" + ascii2text(10)
+	out += "fallbacks_cut_m1=[fallbacks_cut_m1()]" + ascii2text(10)
+	out += "fallbacks_cut_1_m1=[fallbacks_cut_1_m1()]" + ascii2text(10)
+	out += "fallbacks_cut_3_2=[fallbacks_cut_3_2()]" + ascii2text(10)
+	out += "fallbacks_insert_0_9=[fallbacks_insert_0_9()]" + ascii2text(10)
+	out += "fallbacks_insert_1_9=[fallbacks_insert_1_9()]" + ascii2text(10)
+	out += "fallbacks_insert_4_9=[fallbacks_insert_4_9()]" + ascii2text(10)
+	out += "fallbacks_insert_5_9=[fallbacks_insert_5_9()]" + ascii2text(10)
+	out += "fallbacks_insert_m1_9=[fallbacks_insert_m1_9()]" + ascii2text(10)
+	out += "fallbacks_swap_1_3=[fallbacks_swap_1_3()]" + ascii2text(10)
+	out += "fallbacks_swap_0_1=[fallbacks_swap_0_1()]" + ascii2text(10)
+	out += "fallbacks_swap_1_4=[fallbacks_swap_1_4()]" + ascii2text(10)
+	out += "fallbacks_splice_2_4_7=[fallbacks_splice_2_4_7()]" + ascii2text(10)
+	out += "fallbacks_splice_5=[fallbacks_splice_5()]" + ascii2text(10)
+	out += "fallbacks_splice_m1=[fallbacks_splice_m1()]" + ascii2text(10)
+	text2file(out, "oracle_fallbacks.txt")

@@ -1,0 +1,88 @@
+// Calls on non-object receivers and unknown proc names: dd.exe raises
+// "Cannot execute X.f()." and "undefined proc or verb /type/f().\n".
+
+/datum/nullcall_probe/proc/hello()
+	return 7
+/datum/nullcall_probe/proc/via_src()
+	return hello()
+/mob/nullcall_probe/verb/wave()
+	return 5
+
+/proc/nullcall_try(receiver, name)
+	try
+		return "ok:[call(receiver, name)()]"
+	catch(var/exception/e)
+		// "undefined proc" messages end in a newline; keep the value on one line.
+		return "err:[replacetext(e.name, "\n", "\\n")]"
+
+/proc/nullcall_null_dot()
+	var/datum/nullcall_probe/p = null
+	try
+		return "ok:[p.hello()]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/nullcall_num_dot()
+	var/x = 5
+	try
+		return "ok:[x:hello()]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/nullcall_text_dot()
+	var/x = "str"
+	try
+		return "ok:[x:hello()]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/nullcall_null_list()
+	var/list/L = null
+	try
+		L.Add(1)
+		return "ok"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/nullcall_implicit_null_src()
+	try
+		return "ok:[call(/datum/nullcall_probe/proc/via_src)()]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/proc/nullcall_by_name()
+	return nullcall_try(new /datum/nullcall_probe, "hello")
+
+/proc/nullcall_verb_by_name()
+	return nullcall_try(new /mob/nullcall_probe, "wave")
+
+/proc/nullcall_unknown_datum()
+	return nullcall_try(new /datum/nullcall_probe, "nosuch")
+
+/proc/nullcall_unknown_obj()
+	return nullcall_try(new /obj, "nosuch")
+
+/proc/nullcall_unknown_list()
+	return nullcall_try(list(), "nosuch")
+
+/proc/nullcall_unknown_world()
+	return nullcall_try(world, "nosuch")
+
+/proc/nullcall_null_by_name()
+	return nullcall_try(null, "hello")
+
+/world/New()
+	var/out = ""
+	out += "nullcall_null_dot=[nullcall_null_dot()]\n"
+	out += "nullcall_num_dot=[nullcall_num_dot()]\n"
+	out += "nullcall_text_dot=[nullcall_text_dot()]\n"
+	out += "nullcall_null_list=[nullcall_null_list()]\n"
+	out += "nullcall_implicit_null_src=[nullcall_implicit_null_src()]\n"
+	out += "nullcall_by_name=[nullcall_by_name()]\n"
+	out += "nullcall_verb_by_name=[nullcall_verb_by_name()]\n"
+	out += "nullcall_unknown_datum=[nullcall_unknown_datum()]\n"
+	out += "nullcall_unknown_obj=[nullcall_unknown_obj()]\n"
+	out += "nullcall_unknown_list=[nullcall_unknown_list()]\n"
+	out += "nullcall_unknown_world=[nullcall_unknown_world()]\n"
+	out += "nullcall_null_by_name=[nullcall_null_by_name()]\n"
+	text2file(out, "oracle_nullcall.txt")

@@ -136,9 +136,11 @@ impl<'a> Vm<'a> {
                     {
                         // 0x3F: an /image or /mutable_appearance type path.
                         tp.data
+                    } else if tp.tag == 0x00 {
+                        return Err("Cannot create objects of type null.".into());
                     } else {
-                        // new null()/non-typepath is a runtime error in BYOND; result is null.
                         // Never silently instantiate class id 0.
+                        self.diagnose(f, format!("new on unsupported type value {}", self.describe_arg(f, tp)));
                         stack.push(Val::null());
                         continue;
                     };
@@ -489,25 +491,17 @@ impl<'a> Vm<'a> {
                     if op >= 0x151 {
                         return Err(format!("unimplemented opcode 0x{op:x} at word {here}"));
                     }
+                    if hay.tag != 0x06 {
+                        // dd.exe: replacetext() on a non-text haystack is empty.
+                        stack.push(Val::null());
+                        continue;
+                    }
                     let out = self.replace_text_impl(&self.render_val(&hay), &self.render_val(&needle),
                         &self.render_val(&repl), start.as_f32() as i64, end.as_f32() as i64, op == 0x130);
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
 
-                0x131 => {
-                    let _end = stack.pop();
-                    let _start = stack.pop();
-                    let repl = stack.pop().unwrap_or(Val::null());
-                    let needle = stack.pop().unwrap_or(Val::null());
-                    let hay = stack.pop().unwrap_or(Val::null());
-                    let h = self.string_of(hay.data);
-                    let n = self.string_of(needle.data);
-                    let r = self.string_of(repl.data);
-                    let out = if n.is_empty() { h } else { h.replace(&n, &r) };
-                    let id = self.alloc_string(out);
-                    stack.push(Val { tag: 0x06, data: id });
-                }
                 0x138 => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let out = self.json_encode_val(f, &v);
@@ -523,7 +517,8 @@ impl<'a> Vm<'a> {
                             let out = self.json_to_val(f, &j);
                             stack.push(out);
                         }
-                        Err(_) => stack.push(Val::null()),
+                        // dd.exe words its parser errors differently; the prefix matches.
+                        Err(error) => return Err(format!("json_decode error: {error}")),
                     }
                 }
                 0x13a => {
@@ -817,7 +812,7 @@ impl<'a> Vm<'a> {
                     }
                     let r = match found {
                         Some(i) => self.call(i, argv, depth + 1, Val::null())?,
-                        None => Val::null(),
+                        None => return Err("bad proc".into()),
                     };
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
@@ -885,9 +880,12 @@ impl<'a> Vm<'a> {
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
-                        } else if std::env::var_os("DM_DEBUG_PARENT").is_some() {
-                            let path = self.proc_paths.get(cur).map_or("<unknown>", String::as_str);
-                            eprintln!("[noparent] {path}");
+                        } else {
+                            self.unresolved_parent_call(f, name);
+                            if std::env::var_os("DM_DEBUG_PARENT").is_some() {
+                                let path = self.proc_paths.get(cur).map_or("<unknown>", String::as_str);
+                                eprintln!("[noparent] {path}");
+                            }
                         }
                     }
                     stack.push(out);
@@ -926,6 +924,16 @@ impl<'a> Vm<'a> {
                 0x3e | 0x3f | 0x40 | 0x41 | 0x42 | 0x6a => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
+                    let symbol = match op { 0x3e => "+", 0x3f => "-", 0x40 => "*", 0x41 => "/", 0x42 => "%", _ => "**" };
+                    if let Some(rule) = self.arith_rule(symbol, a, b) {
+                        if let Some(error) = self.arith_error(f, symbol, a, b, &rule) {
+                            return Err(error);
+                        }
+                        if let super::arith::Arith::Value(v) = rule {
+                            stack.push(v);
+                            continue;
+                        }
+                    }
                     if op == 0x3f && a.tag == 0x28 {
                         let id = f.push_list(f.list_items(a.data));
                         let entries = f.assoc.borrow().get(a.data as usize).cloned().unwrap_or_default();
@@ -1033,12 +1041,6 @@ impl<'a> Vm<'a> {
                         false
                     };
                     f.flag = ok;
-                }
-                0x35 => {
-                    let var = decode_var(words, &mut pc);
-                    let v = stack.pop().unwrap_or(Val::null());
-                    self.assign(f, var, v, depth)?;
-                    stack.push(v);
                 }
                 0x79 => {
                     // PickSwitch: count, then (threshold, label) pairs, then default label.
@@ -1387,18 +1389,7 @@ impl<'a> Vm<'a> {
                                         items.push(v);
                                     }
                                 } else {
-                                    items = f.list_items(coll.data);
-                                    let keys: Vec<Val> = f
-                                        .assoc
-                                        .borrow()
-                                        .get(coll.data as usize)
-                                        .map(|m| {
-                                            m.iter()
-                                                .map(|(k, _)| Val { tag: k.0, data: k.1 })
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    items.extend(keys);
+                                    items = f.list_keys(coll.data);
                                 }
                             }
                         }
@@ -1533,7 +1524,10 @@ impl<'a> Vm<'a> {
                 }
                 0x69 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(x.max(0.0).sqrt()));
+                    if x < 0.0 {
+                        return Err(format!("illegal: sqrt({x:.6})"));
+                    }
+                    stack.push(Val::num(x.sqrt()));
                 }
                 0x6b => {
                     let angle = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -1614,12 +1608,22 @@ impl<'a> Vm<'a> {
                 }
                 0x74 => {
                     let v = stack.pop().unwrap_or(Val::null());
+                    if v.tag != 0x06 {
+                        // dd.exe returns a non-text argument unchanged.
+                        stack.push(v);
+                        continue;
+                    }
                     let text = self.string_of(v.data).to_uppercase();
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x75 => {
                     let v = stack.pop().unwrap_or(Val::null());
+                    if v.tag != 0x06 {
+                        // dd.exe returns a non-text argument unchanged.
+                        stack.push(v);
+                        continue;
+                    }
                     let text = self.string_of(v.data).to_lowercase();
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
@@ -1673,6 +1677,9 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     list_index_in_bounds(f, lst, idx)?;
+                    if matches!(lst.tag, 0x00 | 0x2A) {
+                        return Err("cannot read from list".into());
+                    }
                     let mut out = Val::null();
                     if lst.tag == 0x06 {
                         out = self.text_index(lst, idx)?;
@@ -1838,6 +1845,13 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(Val::num(code as f32));
                 }
+                0xdc => {
+                    // ascii2text(code): the character with that code point; "" if invalid.
+                    let code = stack.pop().unwrap_or_else(Val::null).as_f32();
+                    let text = char::from_u32(code as u32).filter(|_| code >= 1.0).map(String::from).unwrap_or_default();
+                    let id = self.alloc_string(text);
+                    stack.push(Val { tag: 0x06, data: id });
+                }
                 0x7d => {
                     let ty = stack.pop().unwrap_or(Val::null());
                     let v = stack.pop().unwrap_or(Val::null());
@@ -1869,8 +1883,23 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
                 0x7e | 0x7f | 0x80 => {
-                    let b = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
-                    let a = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let bv = stack.pop().unwrap_or(Val::null());
+                    let av = stack.pop().unwrap_or(Val::null());
+                    let symbol = match op { 0x7e => "&", 0x7f => "|", _ => "^" };
+                    if av.tag == 0x28 {
+                        stack.push(self.list_bitwise(f, symbol, av, bv));
+                        continue;
+                    }
+                    if let Some(rule) = self.arith_rule(symbol, av, bv) {
+                        if let Some(error) = self.arith_error(f, symbol, av, bv, &rule) {
+                            return Err(error);
+                        }
+                        if let super::arith::Arith::Value(v) = rule {
+                            stack.push(v);
+                            continue;
+                        }
+                    }
+                    let (a, b) = (av.as_f32() as i32, bv.as_f32() as i32);
                     let r = match op {
                         0x7e => a & b,
                         0x7f => a | b,
@@ -1883,13 +1912,33 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num((!a) as f32));
                 }
                 0x82 => {
-                    let b = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
-                    let a = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let bv = stack.pop().unwrap_or(Val::null());
+                    let av = stack.pop().unwrap_or(Val::null());
+                    if let Some(rule) = self.arith_rule("<<", av, bv) {
+                        if let Some(error) = self.arith_error(f, "<<", av, bv, &rule) {
+                            return Err(error);
+                        }
+                        if let super::arith::Arith::Value(v) = rule {
+                            stack.push(v);
+                            continue;
+                        }
+                    }
+                    let (a, b) = (av.as_f32() as i32, bv.as_f32() as i32);
                     stack.push(Val::num((a << (b & 31)) as f32));
                 }
                 0x83 => {
-                    let b = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
-                    let a = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let bv = stack.pop().unwrap_or(Val::null());
+                    let av = stack.pop().unwrap_or(Val::null());
+                    if let Some(rule) = self.arith_rule(">>", av, bv) {
+                        if let Some(error) = self.arith_error(f, ">>", av, bv, &rule) {
+                            return Err(error);
+                        }
+                        if let super::arith::Arith::Value(v) = rule {
+                            stack.push(v);
+                            continue;
+                        }
+                    }
+                    let (a, b) = (av.as_f32() as i32, bv.as_f32() as i32);
                     stack.push(Val::num((a >> (b & 31)) as f32));
                 }
                 0x84 => {
@@ -1960,25 +2009,13 @@ impl<'a> Vm<'a> {
                 0xa5 | 0xa6 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut vals: Vec<f32> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        vals.push(stack.pop().unwrap_or(Val::null()).as_f32());
+                    let mut vals: Vec<Val> = (0..argc).map(|_| stack.pop().unwrap_or(Val::null())).collect();
+                    vals.reverse();
+                    // min(L)/max(L) take the list's items; an empty list gives null.
+                    if let [list] = vals[..] && list.tag == 0x28 {
+                        vals = f.list_items(list.data);
                     }
-                    let mut best = if op == 0xa5 {
-                        f32::INFINITY
-                    } else {
-                        f32::NEG_INFINITY
-                    };
-                    for v in vals {
-                        if op == 0xa5 {
-                            if v < best {
-                                best = v;
-                            }
-                        } else if v > best {
-                            best = v;
-                        }
-                    }
-                    stack.push(Val::num(best));
+                    stack.push(self.extremum(op == 0xa5, vals));
                 }
                 0xa7 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
@@ -2112,6 +2149,16 @@ impl<'a> Vm<'a> {
                     let recv = stack.pop().unwrap_or(Val::null());
                     let mut out = Val::null();
                     let mut found = None;
+                    if name.tag == 0x06 && !self.string_of(name.data).starts_with('/') {
+                        // call(object, "name")(): a virtual call by name on the receiver.
+                        out = self.invoke(Var::DynamicProc(name.data), argv, f, depth, None, Some(recv))?;
+                        if self.suspended.get() {
+                            self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                            return Ok(Outcome::Yielded);
+                        }
+                        stack.push(out);
+                        continue;
+                    }
                     if name.tag == 0x06 {
                         let path = self.string_of(name.data);
                         if path.starts_with('/') {
@@ -2134,17 +2181,10 @@ impl<'a> Vm<'a> {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
                         }
+                    } else {
+                        self.diagnose(f, format!("call() target {} not resolved", self.describe_arg(f, name)));
                     }
                     stack.push(out);
-                }
-                0xc0 => {
-                    let fmt = stack.pop().unwrap_or(Val::null());
-                    let t = stack.pop().unwrap_or(Val::null());
-                    let _ = fmt;
-                    let secs = (t.as_f32() as i64).max(0) / 10;
-                    let out = format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60);
-                    let id = self.alloc_string(out);
-                    stack.push(Val { tag: 0x06, data: id });
                 }
                 0xc7 => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -2224,7 +2264,7 @@ impl<'a> Vm<'a> {
                     }
                     let r = match found {
                         Some(i) => self.call(i, argv, depth + 1, Val::null())?,
-                        None => Val::null(),
+                        None => return Err("bad proc".into()),
                     };
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
@@ -2259,33 +2299,8 @@ impl<'a> Vm<'a> {
                 }
                 0xd0 | 0xd1 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let mut best: Option<f32> = None;
-                    let mut consider = |x: f32| {
-                        best = Some(match best {
-                            None => x,
-                            Some(b) => {
-                                if op == 0xd0 {
-                                    b.min(x)
-                                } else {
-                                    b.max(x)
-                                }
-                            }
-                        });
-                    };
-                    if v.tag == 0x28 {
-                        let items = f
-                            .dmlists
-                            .borrow()
-                            .get(v.data as usize)
-                            .cloned()
-                            .unwrap_or_default();
-                        for it in items {
-                            consider(it.as_f32());
-                        }
-                    } else {
-                        consider(v.as_f32());
-                    }
-                    stack.push(Val::num(best.unwrap_or(0.0)));
+                    let vals = if v.tag == 0x28 { f.list_items(v.data) } else { vec![v] };
+                    stack.push(self.extremum(op == 0xd0, vals));
                 }
                 0xd2 => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -2293,14 +2308,14 @@ impl<'a> Vm<'a> {
                     if v.tag == 0x28 {
                         let items = f.list_keys(v.data);
                         if items.is_empty() {
-                            stack.push(Val::null());
+                            return Err("pick() from empty list".into());
                         } else {
                             let idx = ((r as f64) * items.len() as f64) as usize;
                             stack.push(items[idx.min(items.len() - 1)]);
                         }
                     } else {
-                        let n = v.as_f32().max(0.0) as i64;
-                        stack.push(Val::num((1 + (r * n as f32) as i64) as f32));
+                        // pick(x) with one non-list argument is x (checked with dd.exe).
+                        stack.push(v);
                     }
                 }
                 0xd3 => {
@@ -2344,32 +2359,6 @@ impl<'a> Vm<'a> {
                         exists = true;
                     }
                     stack.push(Val::num(if exists { 1.0 } else { 0.0 }));
-                }
-                0xf8 => {
-                    let l = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    pc = l;
-                }
-                0xf9 => {
-                    let l = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    if f.flag {
-                        pc = l;
-                    }
-                }
-                0xfa => {
-                    let l = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    if !f.flag {
-                        pc = l;
-                    }
-                }
-                0xfb => {
-                    let n = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    for _ in 0..n {
-                        stack.pop();
-                    }
                 }
                 0xfc => {
                     let end_v = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -2475,6 +2464,9 @@ impl<'a> Vm<'a> {
                     let start_v = stack.pop().unwrap_or(Val::null());
                     let glue_v = stack.pop().unwrap_or(Val::null());
                     let list_v = stack.pop().unwrap_or(Val::null());
+                    if list_v.tag != 0x28 {
+                        return Err("bad text or out of bounds".into());
+                    }
                     let glue = if glue_v.tag == 0x06 { self.string_of(glue_v.data) } else { String::new() };
                     let mut parts: Vec<String> = Vec::new();
                     if list_v.tag == 0x28 {
@@ -2507,6 +2499,25 @@ impl<'a> Vm<'a> {
                 0x37 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
+                    if op >= 0x39 {
+                        use super::arith::Compare;
+                        match super::arith::compare_rule(a, b) {
+                            Some(Compare::Left) => {
+                                f.flag = self.truthy(&a);
+                                stack.push(a);
+                                continue;
+                            }
+                            Some(Compare::Mismatch) => return Err(self.compare_error(f, a, b)),
+                            Some(Compare::Texts) => {
+                                let (x, y) = (self.render_val(&a), self.render_val(&b));
+                                let t = match op { 0x39 => x < y, 0x3a => x > y, 0x3b => x <= y, _ => x >= y };
+                                f.flag = t;
+                                stack.push(Val::num(if t { 1.0 } else { 0.0 }));
+                                continue;
+                            }
+                            Some(Compare::Numbers) | None => {}
+                        }
+                    }
                     let (x, y) = (a.as_f32(), b.as_f32());
                     let t = match op {
                         0x37 => val_eq(&a, &b),
@@ -2541,7 +2552,7 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e => {
-                    let var = self.assignment_target(f, decode_var(words, &mut pc));
+                    let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.contents_id)
@@ -3352,16 +3363,46 @@ impl<'a> Vm<'a> {
         argv
     }
 
-    fn assignment_target(&self, f: &Frame, mut var: Var) -> Var {
-        while let Var::SetCache(receiver, field) = var {
-            f.cache.set(get_var(f, &receiver));
-            var = *field;
+    /// min()/max(): the first extreme value itself (text compares as text), or null
+    /// when there are none.
+    fn extremum(&self, min: bool, vals: Vec<Val>) -> Val {
+        let mut best: Option<Val> = None;
+        for v in vals {
+            let Some(b) = best else {
+                best = Some(v);
+                continue;
+            };
+            let ord = if v.tag == 0x06 && b.tag == 0x06 {
+                self.string_of(v.data).cmp(&self.string_of(b.data))
+            } else {
+                v.as_f32().partial_cmp(&b.as_f32()).unwrap_or(std::cmp::Ordering::Equal)
+            };
+            if ord == if min { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater } {
+                best = Some(v);
+            }
         }
-        var
+        best.unwrap_or_else(Val::null)
+    }
+
+    /// Resolve `a.b.c` to the field written and set the cache to its owner. A receiver
+    /// that isn't an object is dd.exe's `Cannot modify null.c.`; writing anyway would
+    /// land on src, which is where a field with no object receiver resolves.
+    fn assignment_target(&self, f: &Frame, mut var: Var) -> Result<Var, String> {
+        while let Var::SetCache(receiver, field) = var {
+            let owner = self.read_var(f, &receiver)?;
+            f.cache.set(owner);
+            var = *field;
+            if let Var::Field(id) = var
+                && matches!(owner.tag, 0x00 | 0x06 | 0x2A)
+            {
+                return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
+            }
+        }
+        Ok(var)
     }
 
     fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
-        let var = self.assignment_target(f, var);
+        let var = self.assignment_target(f, var)?;
         if f.cache.get() == WORLD && matches!(var, Var::Field(id) if id == f.world.maxz_id) {
             return self.resize_z(f, value, depth);
         }
@@ -3409,7 +3450,7 @@ impl<'a> Vm<'a> {
         Ok(Val { tag: 0x06, data: self.alloc_string(character.to_string()) })
     }
 
-    fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+    pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x06 {
             return self.text_index(f.cache.get(), f.cache_key.get());
         }
@@ -3681,6 +3722,42 @@ fn civil_from_days(days_since_1970: i64) -> (i64, u32, u32) {
     (y + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
+/// 2000-01-01 00:00:00 UTC as a Unix timestamp.
+const BYOND_EPOCH_UNIX_SECS: f64 = 946_684_800.0;
+
+/// The machine's current UTC offset, in hours.
+#[cfg(windows)]
+fn local_utc_offset_hours() -> f64 {
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: [u16; 8],
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: [u16; 8],
+        daylight_bias: i32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
+    }
+    // SAFETY: an all-zero TIME_ZONE_INFORMATION is valid, and the call only writes it.
+    let mut info: TimeZoneInformation = unsafe { std::mem::zeroed() };
+    let id = unsafe { GetTimeZoneInformation(&mut info) };
+    let extra = match id {
+        1 => info.standard_bias,
+        2 => info.daylight_bias,
+        _ => 0,
+    };
+    if id == u32::MAX { 0.0 } else { -f64::from(info.bias + extra) / 60.0 }
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_hours() -> f64 {
+    0.0
+}
+
 fn format_time_text(fmt: Option<&str>, t: Val, tz: Option<f32>) -> String {
     const MONTHS: [&str; 12] = [
         "January", "February", "March", "April", "May", "June",
@@ -3691,7 +3768,8 @@ fn format_time_text(fmt: Option<&str>, t: Val, tz: Option<f32>) -> String {
         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let tz_hours = tz.unwrap_or(0.0) as f64;
+    // dd.exe shows local time unless a timezone is given.
+    let tz_hours = tz.map_or_else(local_utc_offset_hours, f64::from);
     let stamp = t.as_f32() as f64;
     let (days, sod) = if t.tag != 0x2a || stamp == 0.0 || !stamp.is_finite() {
         let now = std::time::SystemTime::now()
@@ -3702,7 +3780,8 @@ fn format_time_text(fmt: Option<&str>, t: Val, tz: Option<f32>) -> String {
         let days = (adjusted / 86400.0).floor();
         (days as i64, adjusted - days * 86400.0)
     } else {
-        let adjusted = stamp / 10.0 + tz_hours * 3600.0;
+        // BYOND timestamps count deciseconds from 2000-01-01 00:00 UTC.
+        let adjusted = stamp / 10.0 + BYOND_EPOCH_UNIX_SECS + tz_hours * 3600.0;
         let days = (adjusted / 86400.0).floor();
         (days as i64, adjusted - days * 86400.0)
     };

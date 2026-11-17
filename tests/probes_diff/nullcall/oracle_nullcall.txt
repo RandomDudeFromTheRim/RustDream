@@ -1,0 +1,47 @@
+nullcall_null_dot=err:Cannot execute null.hello().
+nullcall_num_dot=err:Cannot execute 5.hello().
+nullcall_text_dot=err:Cannot execute "str".hello().
+nullcall_null_list=err:Cannot execute null.Add().
+nullcall_implicit_null_src=err:Cannot execute null.hello().
+nullcall_by_name=ok:7
+nullcall_verb_by_name=ok:5
+nullcall_unknown_datum=err:undefined proc or verb /datum/nullcall_probe/nosuch().
+
+nullcall_unknown_obj=err:undefined proc or verb /obj/nosuch().
+
+nullcall_unknown_list=err:undefined proc or verb /list/nosuch().
+
+nullcall_unknown_world=err:undefined proc or verb /nosuch().
+
+nullcall_null_by_name=err:Cannot execute null.hello().
+
+nullcall_null_dot=err:Cannot execute null.hello().
+nullcall_num_dot=err:Cannot execute 5.hello().
+nullcall_text_dot=err:Cannot execute "str".hello().
+nullcall_null_list=err:Cannot execute null.Add().
+nullcall_implicit_null_src=err:Cannot execute null.hello().
+nullcall_by_name=ok:7
+nullcall_verb_by_name=ok:5
+nullcall_unknown_datum=err:undefined proc or verb /datum/nullcall_probe/nosuch().
+
+nullcall_unknown_obj=err:undefined proc or verb /obj/nosuch().
+
+nullcall_unknown_list=err:undefined proc or verb /list/nosuch().
+
+nullcall_unknown_world=err:undefined proc or verb /nosuch().
+
+nullcall_null_by_name=err:Cannot execute null.hello().
+
+nullcall_null_dot=err:Cannot execute null.hello().
+nullcall_num_dot=err:Cannot execute 5.hello().
+nullcall_text_dot=err:Cannot execute "str".hello().
+nullcall_null_list=err:Cannot execute null.Add().
+nullcall_implicit_null_src=err:Cannot execute null.hello().
+nullcall_by_name=ok:7
+nullcall_verb_by_name=ok:5
+nullcall_unknown_datum=err:undefined proc or verb /datum/nullcall_probe/nosuch().\n
+nullcall_unknown_obj=err:undefined proc or verb /obj/nosuch().\n
+nullcall_unknown_list=err:undefined proc or verb /list/nosuch().\n
+nullcall_unknown_world=err:undefined proc or verb /nosuch().\n
+nullcall_null_by_name=err:Cannot execute null.hello().
+

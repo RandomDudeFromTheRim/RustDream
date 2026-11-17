@@ -1,0 +1,59 @@
+﻿# ours runtime run log for probe 'fallbacks'
+# generated 2026-11-18 01:46:15Z
+[exec] fallbacks_json_bad: PASS ours=err:json_decode error: string
+[exec] fallbacks_json_empty: PASS ours=err:json_decode error: string
+[exec] fallbacks_upper_num: PASS ours=ok:5 L=a,b,c string
+[exec] fallbacks_upper_null: PASS ours=ok: L=a,b,c string
+[exec] fallbacks_lower_list: PASS ours=ok:list(a,b,c) L=a,b,c string
+[exec] fallbacks_length_num: PASS ours=ok:0 L=a,b,c string
+[exec] fallbacks_findtext_num: PASS ours=ok:0 L=a,b,c string
+[exec] fallbacks_copytext_num: PASS ours=ok: L=a,b,c string
+[exec] fallbacks_new_null: PASS ours=err:Cannot create objects of type null. string
+[exec] fallbacks_t2t_format: PASS ours=ok:2000-01-11 00:00:00 L=a,b,c string
+[exec] fallbacks_t2t_default: PASS ours=ok:Tue Jan 11 00:00:00 2000 L=a,b,c string
+[exec] fallbacks_call_nosuch: PASS ours=err:bad proc string
+[exec] fallbacks_idx_null_vars: PASS ours=err:Cannot read null.vars string
+[exec] fallbacks_listidx_text: PASS ours=ok: L=a,b,c string
+[exec] fallbacks_listidx_0: PASS ours=err:list index out of bounds string
+[exec] fallbacks_listidx_neg: PASS ours=err:list index out of bounds string
+[exec] fallbacks_textidx_0: PASS ours=err:list index out of bounds string
+[exec] fallbacks_numidx: PASS ours=err:cannot read from list string
+[exec] fallbacks_nullidx: PASS ours=err:cannot read from list string
+[exec] fallbacks_sqrt_neg: PASS ours=err:illegal: sqrt(-1.000000) string
+[exec] fallbacks_div0: PASS ours=err:Division by zero string
+[exec] fallbacks_mod0: PASS ours=err:Division by zero string
+[exec] fallbacks_jointext_null: PASS ours=err:bad text or out of bounds string
+[exec] fallbacks_replacetext_num: PASS ours=ok: L=a,b,c string
+[exec] fallbacks_pick_empty: PASS ours=err:pick() from empty list string
+[exec] fallbacks_max_empty: PASS ours=ok: L=a,b,c string
+[exec] fallbacks_max_list: PASS ours=ok:c L=a,b,c string
+[exec] fallbacks_max_text: PASS ours=ok:c L=a,b,c string
+[exec] fallbacks_min_args: PASS ours=ok: L=a,b,c string
+[exec] fallbacks_nullset: PASS ours=err:Cannot modify null.x. string
+[exec] fallbacks_copy_0: PASS ours=ok:list(a,b,c) L=a,b,c string
+[exec] fallbacks_copy_2_4: PASS ours=ok:list(b,c) L=a,b,c string
+[exec] fallbacks_copy_2_5: PASS ours=err:list index out of bounds string
+[exec] fallbacks_copy_4: PASS ours=ok:list() L=a,b,c string
+[exec] fallbacks_copy_5: PASS ours=err:list index out of bounds string
+[exec] fallbacks_copy_m1: PASS ours=err:list index out of bounds string
+[exec] fallbacks_copy_1_m1: PASS ours=err:list index out of bounds string
+[exec] fallbacks_copy_3_2: PASS ours=ok:list() L=a,b,c string
+[exec] fallbacks_cut_0: PASS ours=ok: L= string
+[exec] fallbacks_cut_2_4: PASS ours=ok: L=a string
+[exec] fallbacks_cut_2_5: PASS ours=err:list index out of bounds string
+[exec] fallbacks_cut_4: PASS ours=ok: L=a,b,c string
+[exec] fallbacks_cut_5: PASS ours=err:list index out of bounds string
+[exec] fallbacks_cut_m1: PASS ours=err:list index out of bounds string
+[exec] fallbacks_cut_1_m1: PASS ours=err:list index out of bounds string
+[exec] fallbacks_cut_3_2: PASS ours=ok: L=a,b,c string
+[exec] fallbacks_insert_0_9: PASS ours=ok:5 L=a,b,c,9 string
+[exec] fallbacks_insert_1_9: PASS ours=ok:2 L=9,a,b,c string
+[exec] fallbacks_insert_4_9: PASS ours=ok:5 L=a,b,c,9 string
+[exec] fallbacks_insert_5_9: PASS ours=err:list index out of bounds string
+[exec] fallbacks_insert_m1_9: PASS ours=ok:5 L=a,b,c,9 string
+[exec] fallbacks_swap_1_3: PASS ours=ok: L=c,b,a string
+[exec] fallbacks_swap_0_1: PASS ours=err:list index out of bounds string
+[exec] fallbacks_swap_1_4: PASS ours=err:list index out of bounds string
+[exec] fallbacks_splice_2_4_7: PASS ours=ok: L=a,7 string
+[exec] fallbacks_splice_5: PASS ours=err:list index out of bounds string
+[exec] fallbacks_splice_m1: PASS ours=err:list index out of bounds string
