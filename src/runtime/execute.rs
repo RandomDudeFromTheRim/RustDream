@@ -783,7 +783,11 @@ impl<'a> Vm<'a> {
                         stack.push(self.dm_sub_inplace(f, Val { tag: 0x28, data: id }, b));
                         continue;
                     }
-                    let list_op = (op == 0x3e || op == 0x3f) && (a.tag == 0x28 || b.tag == 0x28);
+                    if op == 0x3e {
+                        stack.push(self.dm_add(f, a, b));
+                        continue;
+                    }
+                    let list_op = op == 0x3f && (a.tag == 0x28 || b.tag == 0x28);
                     let r = if list_op {
                         let a_items = if a.tag == 0x28 {
                             f.dmlists.borrow().get(a.data as usize).cloned().unwrap_or_default()

@@ -101,6 +101,7 @@ impl<'a> Vm<'a> {
             0x0c => self.icon_store.resource_name(v.data)
                 .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
+            0x28 => "/list".to_string(),
             0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
             0x2b => {
                 let vecs = self.vectors.borrow();
@@ -418,12 +419,26 @@ impl<'a> Vm<'a> {
                     .cloned()
                     .unwrap_or_default();
                 items.extend(more);
-            } else if b.tag != 0x00 {
+            } else {
                 items.push(b);
             }
             let id = f.push_list(items);
-            Val { tag: 0x28, data: id }
-        } else if a.tag == 0x06 || b.tag == 0x06 || a.tag == 0x00 || b.tag == 0x00 {
+            return Val { tag: 0x28, data: id };
+        }
+        if b.tag == 0x28 {
+            if a.tag == 0x00 {
+                let items = f
+                    .dmlists
+                    .borrow()
+                    .get(b.data as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let id = f.push_list(items);
+                return Val { tag: 0x28, data: id };
+            }
+            return Val::null();
+        }
+        if a.tag == 0x06 || b.tag == 0x06 {
             let sa = if a.tag == 0x06 {
                 self.string_of(a.data)
             } else if a.tag == 0x00 {
@@ -439,10 +454,21 @@ impl<'a> Vm<'a> {
                 self.render_val(&b)
             };
             let id = self.alloc_string(format!("{sa}{sb}"));
-            Val { tag: 0x06, data: id }
-        } else {
-            Val::num(a.as_f32() + b.as_f32())
+            return Val { tag: 0x06, data: id };
         }
+        if a.tag == 0x00 && b.tag == 0x00 {
+            return Val::null();
+        }
+        if a.tag == 0x00 {
+            return b;
+        }
+        if b.tag == 0x00 {
+            return a;
+        }
+        if a.tag == 0x2a && b.tag == 0x2a {
+            return Val::num(a.as_f32() + b.as_f32());
+        }
+        Val::null()
     }
 
     pub(crate) fn builtin_call(
