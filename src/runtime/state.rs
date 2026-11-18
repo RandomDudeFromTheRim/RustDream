@@ -1104,9 +1104,10 @@ pub(crate) enum Outbound {
     BrowseRsc { clients: Vec<u32>, data: Vec<u8>, name: String },
     /// `winset(player, control, params)` (0x10c).
     WinSet { clients: Vec<u32>, control: String, params: String },
-    /// `winget(player, control, params)` (0x10d): query only. The client's reply
-    /// resumes the parked proc through `Vm::resolve_winget`.
-    WinGet { client: u32, control: String, prop: String, req: u32 },
+    /// `winget(player, control, params)` (0x10d) / `winexists` (0x118): query
+    /// only. The client's reply resumes the parked proc through `Vm::resolve_winget`.
+    /// `flag` is 0 for winget, 1 for winexists.
+    WinGet { client: u32, control: String, prop: String, req: u32, flag: u8 },
 }
 
 pub(crate) enum Outcome {

@@ -873,6 +873,13 @@ impl<'a> Vm<'a> {
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v;
                             f.flag = false;
+                        } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
+                            out = result?;
+                            if self.suspended.get() {
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                                return Ok(Outcome::Yielded);
+                            }
+                            f.flag = self.truthy(&out);
                         } else if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
                             if self.suspended.get() {
@@ -1862,7 +1869,7 @@ impl<'a> Vm<'a> {
                         // form istype(L) on a `var/list/L`. Only list values match, as in
                         // islist() and IsList; dd.exe 516.1667 gives 0 for text and null.
                         v.tag == 0x28
-                    } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x3F) {
+                    } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x3b | 0x3F) {
                         self.is_object_type(f, v, ty)
                     } else {
                         v.tag != 0
@@ -2342,7 +2349,8 @@ impl<'a> Vm<'a> {
                 }
                 0xf5 => {
                     let thing = stack.pop().unwrap_or(Val::null());
-                    let ok = matches!(thing.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x26);
+                    let ok = matches!(thing.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x26 | 0x3b)
+                        && (thing.tag != 0x3b || thing.data == 0);
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
                 0xf7 => {
@@ -2834,21 +2842,27 @@ impl<'a> Vm<'a> {
                 0xf6 => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
-                    let type_tags = [0x20u8, 0x08, 0x09, 0x0A, 0x0B];
+                    let target = self.type_class_id(b).or_else(|| {
+                        if b.tag == 0x29 {
+                            f.objects.borrow().get(b.data as usize).map(|o| o.class_id as usize)
+                        } else {
+                            None
+                        }
+                    });
+                    let mut ci = self.type_class_id(a);
                     let mut ok = false;
-                    if type_tags.contains(&b.tag) && type_tags.contains(&a.tag) {
-                        let target = b.data as usize;
-                        let mut ci = a.data as usize;
+                    if target.is_some() {
                         for _ in 0..64 {
-                            if ci == target {
+                            let Some(current) = ci else { break };
+                            if Some(current) == target {
                                 ok = true;
                                 break;
                             }
-                            let p = *self.class_parents.get(ci).unwrap_or(&0xFFFF);
+                            let p = *self.class_parents.get(current).unwrap_or(&0xFFFF);
                             if p == 0xFFFF || p as usize >= self.class_paths.len() {
                                 break;
                             }
-                            ci = p as usize;
+                            ci = Some(p as usize);
                         }
                     }
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
@@ -3074,6 +3088,45 @@ impl<'a> Vm<'a> {
                                 control: self.wire_text(control),
                                 prop: self.wire_text(params),
                                 req,
+                                flag: 0,
+                            });
+                            self.pending.borrow_mut().push(TaskState {
+                                frames: vec![Cont {
+                                    words: words.to_vec(),
+                                    pc,
+                                    stack: stack.clone(),
+                                    f: f.clone(),
+                                    proc: self.cur_proc.get(),
+                                    action: ResumeAction::None,
+                                }],
+                                wake: u64::MAX,
+                                winget: Some(req),
+                            });
+                            return Ok(Outcome::Yielded);
+                        }
+                        None => stack.push(Val { tag: 0x06, data: self.alloc_string(String::new()) }),
+                    }
+                }
+                // winexists(player, control); stack is player, control. Rides the
+                // same 0x00a9 query as winget with an empty prop and flag 1;
+                // the reply is the control's type string and parks the proc.
+                0x118 => {
+                    let control = stack.pop().unwrap_or(Val::null());
+                    let player = stack.pop().unwrap_or(Val::null());
+                    let client = match self.wire_targets(&player) {
+                        Some(clients) if clients.len() == 1 => Some(clients[0]),
+                        _ => None,
+                    };
+                    match client {
+                        Some(client) => {
+                            let req = self.winget_next.get() + 1;
+                            self.winget_next.set(req);
+                            self.outbound.borrow_mut().push(Outbound::WinGet {
+                                client,
+                                control: self.wire_text(control),
+                                prop: String::new(),
+                                req,
+                                flag: 1,
                             });
                             self.pending.borrow_mut().push(TaskState {
                                 frames: vec![Cont {
@@ -3105,12 +3158,27 @@ impl<'a> Vm<'a> {
         Ok(Outcome::Done(f.dot))
     }
 
+    /// Resolve a type-path value to its class id. Tag 0x3B with data 0 is the
+    /// built-in `/client` path and has no encoded class id.
+    fn type_class_id(&self, value: Val) -> Option<usize> {
+        match value.tag {
+            0x3b if value.data == 0 => self.class_paths.iter().position(|p| p == "/client"),
+            0x08..=0x0b | 0x20 | 0x3f => Some(value.data as usize),
+            _ => None,
+        }
+    }
+
     fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
-        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x3F) {
+        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x3b | 0x3F) {
             return false;
         }
         let objects = f.objects.borrow();
         let Some(object) = objects.get(value.data as usize) else { return false };
+        // Tag 0x3B with data 0 is the built-in `/client` type path. It carries no
+        // class id, unlike 0x08..=0x0B/0x20/0x3F type paths.
+        if expected.tag == 0x3b && expected.data == 0 {
+            return self.class_is_client(object.class_id);
+        }
         let mut class = object.class_id;
         for _ in 0..64 {
             if class == expected.data {
@@ -3123,7 +3191,7 @@ impl<'a> Vm<'a> {
     }
 
     /// True when the class is `/client` or derives from it.
-    fn class_is_client(&self, class: u32) -> bool {
+    pub(crate) fn class_is_client(&self, class: u32) -> bool {
         let mut class = class;
         for _ in 0..64 {
             if self.class_paths.get(class as usize).is_some_and(|p| p == "/client") {

@@ -13,6 +13,41 @@ after `0f8edf2`). Distinct sites went up on purpose: gaps that used to return nu
 The differential suite is at 336/341 (two known `textmath` HTML-entity failures, three N/A).
 The OpenDream corpus is at 303/467.
 
+### Live client login (uncommitted, 2026-11-18)
+
+Stock DreamSeeker now gets a real per-connection `/client` object from the unmodified
+tgstation DMB. The runtime seeds only BYOND-supplied connection metadata (`key`, `ckey`,
+`connection`, `address`, `computer_id`, `byond_version`, `byond_build`) and the built-in
+empty `verbs`/`screen` lists, then runs the DMB's `/client/New`. TG's own procs create GLOB,
+preferences, tgui and persistent-client state; no objects or fields are faked for them.
+
+- `world.mob` is read from the DMB's mobtype index at `map_add_end` (`848` in this DMB),
+  which maps to `/mob/dead/new_player`. `mobtypes[0]` is not the default login mob.
+- Built-in `/client/New`/`/client/Login` behind `..()` create the mob, bind
+  `client.mob`/`mob.client`, call `/mob/Login`, and are driven by the same suspension and
+  `ResumeAction::PushSetFlag` machinery as DM procs.
+- Opcode `0x118` (`winexists`) shares the `0x00a9` query path with `winget` (`0x10d`) and
+  routes through the bound VM `/client` object, so pauses resume and answers are not
+  broadcast to other connections.
+- Live check: `/client/New` starts, the built-in creates `/mob/dead/new_player` (class
+  `48710`) and calls its `Login`, `init_verbs()` no longer fails with `Cannot execute
+  null.Copy()`, and the captured TG login fixtures still populate the lobby/chat UI.
+  DreamSeeker keeps sending topic/input traffic after the winget/winexist pause.
+- Live check: clicking **Fix chat** reaches the DMB's `/client/verb/fix_tgui_panel`, and
+  `tg_alert` now opens the modal. The remaining `Cannot read null.client` in
+  `/datum/browser/open` was caused by `IS_CLIENT_OR_MOCK(user)`: the compiler emits
+  `IsType(user, val(tag=0x3B,data=0))`, the built-in `/client` type path, which the VM
+  treated as a generic non-null check. `IsType`, `IsPath`, `IsSubPath`, built-in
+  `istype`/`ispath` and value rendering now recognize tag `0x3B` and resolve it through
+  the object's real class ancestry, so `/datum/browser/New` converts the client to its
+  bound mob as in BYOND.
+  The modal's browse/winget traffic is targeted at the owning client only.
+
+Still pending: real c2s `/client/Topic` dispatch (the `ready` topic is still replayed from
+a capture), preference default writes, `getviewsize`, `/sound` construction, asset cache
+and `0x7` in `/client/verb/wiki`. Movement remains deferred because TG uses a custom
+input system.
+
 Top error sites now (from `--error-sites`):
 
 | Count | Site | Notes |
@@ -112,9 +147,10 @@ Found but not fixed:
 - **Obj refs print `[0x29…`**; dd.exe prints `[0x20…`.
 - **`world.movement_mode`** reads null instead of 0. **`world.icon_size`** isn't read for
   slide results (32 is hard-coded).
-- **Client/world built-ins behind `..()`** (`/client/New` → `mob.Login`, `/client/Topic`,
-  `/client/Move`, `/world/Reboot`, ...) return null. `src/main.rs` fakes `/client/New` for
-  tg's snapshot path; replace that with real connection handling later.
+- **Client/world built-ins behind `..()`**: `/client/New`/`/client/Login` → `mob.Login`
+  are implemented and used by the live login path. `/client/Topic`, `/client/Move`,
+  `/world/Reboot`, ... still return null. The login wire fixtures are retained until real
+  `/client/Topic` dispatch replaces them.
 - **`/exception`** has `name`, `file`, `line` and `desc`, but `caller`/`callee` aren't
   implemented.
 - **`--disasm`** stops decoding a proc at its first `switch`, `for-in` or `in` operand.

@@ -102,6 +102,7 @@ impl<'a> Vm<'a> {
                 .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
             0x28 => "/list".to_string(),
+            0x3b if v.data == 0 => "/client".to_string(),
             0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
             0x2b => {
                 let vecs = self.vectors.borrow();
@@ -605,9 +606,9 @@ impl<'a> Vm<'a> {
             || cname == "isturf" || cname == "isarea" || cname == "isdatum"
         {
             let v = argv.first().copied().unwrap_or(Val::null());
-            let type_tags = [0x20u8, 0x08, 0x09, 0x0A, 0x0B];
+            let type_tags = [0x20u8, 0x08, 0x09, 0x0A, 0x0B, 0x3b];
             let truth = match cname {
-                "ispath" => type_tags.contains(&v.tag) || (v.tag == 0x00 && false),
+                "ispath" => type_tags.contains(&v.tag) && (v.tag != 0x3b || v.data == 0),
                 "islist" => v.tag == 0x28,
                 "isnum" => v.tag == 0x2A,
                 "istext" => v.tag == 0x06,
@@ -621,7 +622,15 @@ impl<'a> Vm<'a> {
                     // istype(value, type)
                     let ty = argv.get(1).copied().unwrap_or(Val::null());
                     let mut ok = false;
-                    if type_tags.contains(&ty.tag) || ty.tag == 0x29 {
+                    if ty.tag == 0x3b {
+                        // The built-in /client type path has no class id.
+                        ok = ty.data == 0 && if v.tag == 0x29 {
+                            f.objects.borrow().get(v.data as usize)
+                                .is_some_and(|o| self.class_is_client(o.class_id))
+                        } else {
+                            v.tag == 0x3b && v.data == 0
+                        };
+                    } else if type_tags.contains(&ty.tag) || ty.tag == 0x29 {
                         let target = ty.data as usize;
                         let subj = if v.tag == 0x29 {
                             f.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize)

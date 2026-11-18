@@ -109,7 +109,10 @@ impl<'a> Vm<'a> {
     }
 
     /// A call that found no DM proc and no rustyond built-in.
-    fn unresolved_call(&self, f: &Frame, target: Val, name: &str) -> Result<Val, String> {
+    fn unresolved_call(&self, f: &Frame, target: Val, name: &str, argv: &[Val], depth: usize) -> Result<Val, String> {
+        if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
+            return result;
+        }
         let Some((path, roots)) = self.call_type_paths(target) else {
             self.diagnose(f, format!("call to {name}() on unsupported value {}", self.describe_arg(f, target)));
             return Ok(Val::null());
@@ -330,7 +333,7 @@ impl<'a> Vm<'a> {
                     return res;
                 }
             }
-            return self.unresolved_call(f, target, &method.unwrap_or_default().replace(' ', "_"));
+            return self.unresolved_call(f, target, &method.unwrap_or_default().replace(' ', "_"), &argv, depth);
         }
         Ok(r)
     }

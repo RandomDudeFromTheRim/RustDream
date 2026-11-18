@@ -42,6 +42,14 @@ fn topic_param<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     part_iter.next().map(|part| &part[key.len() + 1..])
 }
 
+/// The 0x001a body starts with the client's cstring key. Treat an empty or
+/// undecodable key as the guest identity used by the test harness.
+fn login_ckey(body: &[u8]) -> String {
+    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+    let key = String::from_utf8_lossy(&body[..end]).trim().to_string();
+    if key.is_empty() { "guest".to_owned() } else { key }
+}
+
 #[derive(Clone, Debug)]
 pub struct ResourceFile {
     pub id: u32,
@@ -60,11 +68,25 @@ impl ResourceFile {
 #[derive(Clone, Debug)]
 pub struct VerbIvocation {
     pub client: usize,
+    /// Stable connection id, so a VM client can be found even if the connection
+    /// vector has shifted since the click was decoded.
+    pub connection: u64,
     pub id: u16,
     pub src_kind: u8,
     pub src_ref: u32,
     pub self_ref: u32,
     pub args: Vec<VerbArg>,
+}
+
+/// A completed 0x001a login, ready for the VM to create and start a real
+/// `/client` object. The connection id stays valid if the client vector shifts.
+#[derive(Clone, Debug)]
+pub struct ClientLogin {
+    pub connection: u64,
+    pub index: usize,
+    pub ckey: String,
+    pub addr: SocketAddr,
+    pub build: u32,
 }
 
 #[derive(Clone)]
@@ -112,6 +134,7 @@ struct Transfer {
 }
 
 struct Client {
+    conn_id: u64,
     stream: TcpStream,
     addr: SocketAddr,
     reader: C2sFrameReader,
@@ -133,11 +156,15 @@ struct Client {
     player_y: u16,
     player_dir: u8,
     self_ref: u32,
+    ckey: String,
+    build: u32,
+    vm_client: Option<u32>,
 }
 
 impl Client {
-    fn new(stream: TcpStream, addr: SocketAddr) -> Self {
+    fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
         Self {
+            conn_id,
             stream,
             addr,
             reader: C2sFrameReader::new(),
@@ -159,6 +186,9 @@ impl Client {
             player_y: world::START_Y,
             player_dir: world::DIR_SOUTH,
             self_ref: 0,
+            ckey: String::new(),
+            build: 0,
+            vm_client: None,
         }
     }
 
@@ -217,9 +247,9 @@ pub struct Server {
     hook: Option<Box<FrameHook>>,
     world: Option<Arc<WireWorld>>,
     verbs: Vec<VerbIvocation>,
-    /// VM object id of the listen mode's synthetic `/client`, for routing
-    /// VM-queued client messages to the connection.
-    vm_client: u32,
+    /// Completed logins waiting for the VM to start their `/client/New`.
+    logins: Vec<ClientLogin>,
+    next_conn_id: u64,
     /// c2s 0x00a9 winget answers: (req id, decoded value), oldest first.
     winget_replies: Vec<(u32, String)>,
     /// Resources stamped after boot (browse_rsc of files outside the .rsc).
@@ -233,7 +263,8 @@ impl Server {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), hook: None, world: None,
-            verbs: Vec::new(), vm_client: 0, winget_replies: Vec::new(), dynamic_resources: Vec::new(),
+            verbs: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            winget_replies: Vec::new(), dynamic_resources: Vec::new(),
         })
     }
 
@@ -272,10 +303,23 @@ impl Server {
         std::mem::take(&mut self.winget_replies)
     }
 
-    /// Remember the VM object id of the synthetic `/client` the listen loop
-    /// dispatches through, so VM-queued messages reach this connection.
-    pub fn set_vm_client(&mut self, object: u32) {
-        self.vm_client = object;
+    /// Completed logins since the previous poll, for the VM to start.
+    pub fn take_logins(&mut self) -> Vec<ClientLogin> {
+        std::mem::take(&mut self.logins)
+    }
+
+    /// Bind a freshly created VM `/client` to one live connection.
+    pub fn bind_vm_client(&mut self, connection: u64, object: u32) -> bool {
+        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+            return false;
+        };
+        client.vm_client = Some(object);
+        true
+    }
+
+    /// The VM `/client` object owned by a connection, for verb routing.
+    pub fn vm_client_for(&self, connection: u64) -> Option<u32> {
+        self.clients.iter().find(|c| c.conn_id == connection)?.vm_client
     }
 
     /// Send a frame to the clients a VM outbound action targets: the ids name
@@ -285,7 +329,7 @@ impl Server {
             if c.phase != Phase::Active {
                 continue;
             }
-            if targets.is_empty() || targets.contains(&self.vm_client) {
+            if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 c.send(typ, body);
             }
         }
@@ -320,11 +364,13 @@ impl Server {
         }
     }
 
-    /// s2c 0x00a9 winget query; the client's answer resumes the parked VM task.
-    pub fn send_winget_query(&mut self, control: &str, prop: &str, req: u32) {
-        let body = winget_query(control, prop, req, 0);
+    /// s2c 0x00a9 winget/winexists query; the client's answer resumes the parked
+    /// VM task. `flag` is 0 for winget and 1 for winexists. Only the connection
+    /// that owns the querying `/client` gets the question.
+    pub fn send_winget_query(&mut self, client: u32, control: &str, prop: &str, req: u32, flag: u8) {
+        let body = winget_query(control, prop, req, flag);
         for c in &mut self.clients {
-            if c.phase == Phase::Active {
+            if c.phase == Phase::Active && c.vm_client == Some(client) {
                 c.send(S2C_WINGET, &body);
             }
         }
@@ -346,8 +392,10 @@ impl Server {
                 Ok((s, addr)) => {
                     s.set_nonblocking(true)?;
                     let _ = s.set_nodelay(true);
-                    let c = Client::new(s, addr);
-                    eprintln!("[net] connect {}", c.addr);
+                    let conn_id = self.next_conn_id;
+                    self.next_conn_id = self.next_conn_id.wrapping_add(1);
+                    let c = Client::new(s, addr, conn_id);
+                    eprintln!("[net] connect {} id={conn_id}", c.addr);
                     self.clients.push(c);
                     had_work = true;
                 }
@@ -514,6 +562,7 @@ impl Server {
     /// Send the encrypted 0x0001 reply and install K_login for both directions.
     fn establish_key(&mut self, idx: usize, hs: &Handshake, seq: u16) {
         let base = session_key(hs);
+        self.clients[idx].build = hs.build();
         // Pick a K_login we control and encode the nonce so Fugue derives exactly it.
         let key = base.wrapping_add(0x1357_9bdf);
         let nonce = nonce_for_key(base, key);
@@ -551,8 +600,17 @@ impl Server {
         {
             let c = &mut self.clients[idx];
             c.phase = Phase::Active;
-            c.log(format!("login 0x1a ({} bytes)", body.len()));
+            c.ckey = login_ckey(body);
+            c.log(format!("login 0x1a ckey={:?} ({} bytes)", c.ckey, body.len()));
         }
+        let c = &self.clients[idx];
+        self.logins.push(ClientLogin {
+            connection: c.conn_id,
+            index: idx,
+            ckey: c.ckey.clone(),
+            addr: c.addr,
+            build: c.build,
+        });
         self.send_init_burst(idx);
     }
 
@@ -835,6 +893,7 @@ impl Server {
                             ));
                             self.verbs.push(VerbIvocation {
                                 client: idx,
+                                connection: self.clients[idx].conn_id,
                                 id,
                                 src_kind,
                                 src_ref,

@@ -193,6 +193,8 @@ pub(crate) struct Layout {
     pub(crate) instances_end: usize,
     pub(crate) map_add: Vec<(u16, u32)>,
     pub(crate) map_add_end: usize,
+    /// Index into `mob_classes` holding the DMB's `world.mob` default.
+    pub(crate) world_mob: u32,
     pub(crate) view_size: (i32, i32),
     pub(crate) world_name: u32,
     pub(crate) world_turf: u32,
@@ -597,7 +599,8 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     // 516 stores world.view as unsigned height and width, including the center.
     // The standard-object header before them contains nine ids and 17 bytes.
     let id_bytes = if h.large { 4 } else { 2 };
-    let mut world = Reader::new(data, map_add_end + id_bytes);
+    let mut world = Reader::new(data, map_add_end);
+    let world_mob = world.id(h.large);
     let world_turf = world.id(h.large);
     let world_area = world.id(h.large);
     world.id(h.large); // world proc list
@@ -632,6 +635,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         instances_end: ir.p,
         map_add,
         map_add_end,
+        world_mob,
         view_size,
         world_name,
         world_turf,
@@ -763,7 +767,8 @@ pub(crate) fn compute_layout_from_offsets(
     }
 
     let id_bytes = if h.large { 4 } else { 2 };
-    let mut world = Reader::new(data, map_add_end + id_bytes);
+    let mut world = Reader::new(data, map_add_end);
+    let world_mob = world.id(h.large);
     let world_turf = world.id(h.large);
     let world_area = world.id(h.large);
     world.id(h.large);
@@ -800,6 +805,7 @@ pub(crate) fn compute_layout_from_offsets(
         instances_end: ir.p,
         map_add,
         map_add_end,
+        world_mob,
         view_size,
         world_name,
         world_turf,

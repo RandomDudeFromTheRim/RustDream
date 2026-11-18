@@ -17,3 +17,6 @@ __pycache__/
 
 # OpenDream corpus harness scratch worlds
 /tests/opendream/work/
+
+# IDE project files
+/.idea/

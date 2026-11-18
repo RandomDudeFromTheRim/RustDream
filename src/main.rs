@@ -240,10 +240,10 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     Some(id)
 }
 
-/// Creates one object from its DMB class defaults without calling New. This is
-/// used for synthetic client-side objects (client/preferences) that stock DS
-/// already created in its own process but which are absent from the VM's map.
-fn object_from_defaults(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
+/// Create an object from its DMB class defaults and run its field initializers,
+/// without calling New. The engine uses this for the `/client` instance before
+/// invoking the DMB's real `/client/New`.
+fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
     let mut fields: HashMap<u32, Val> = vm.class_defaults
         .get(class_id as usize)?
         .iter()
@@ -257,233 +257,46 @@ fn object_from_defaults(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
         objects.push(ObjSlot { class_id, fields });
         id
     };
+    if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
+        let path = vm.class_paths.get(class_id as usize).map_or("?", String::as_str);
+        eprintln!("[net] initializer error for {path}: {error}");
+    }
     Some(id)
 }
 
-fn append_list(vm: &Vm<'_>, items: Vec<Val>) -> Val {
-    let id = {
-        let mut lists = vm.dmlists.borrow_mut();
-        lists.push(items);
-        (lists.len() - 1) as u32
-    };
-    let mut assoc = vm.assoc.borrow_mut();
-    if assoc.len() <= id as usize {
-        assoc.resize(id as usize + 1, Vec::new());
+/// Start a real per-connection client. Only the fields BYOND itself supplies
+/// are written here; every TG datum and piece of GLOB bookkeeping is created by
+/// the unmodified `/client/New` in the DMB.
+fn start_client(vm: &Vm<'_>, login: &net::server::ClientLogin) -> Option<u32> {
+    let client_class = vm.class_paths.iter().position(|p| p == "/client")? as u32;
+    let client_id = make_object(vm, client_class)?;
+    let client = Val::object(client_id);
+    vm.init_client_builtin_fields(client);
+    let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
+    for (name, value) in [
+        ("ckey", text(&login.ckey)),
+        ("key", text(&login.ckey)),
+        ("connection", text("seeker")),
+        ("address", text(&login.addr.ip().to_string())),
+        ("computer_id", text("3600859478")),
+        ("byond_version", Val::num(516.0)),
+        ("byond_build", Val::num(login.build as f32)),
+    ] {
+        vm.set_field_by_name(client, name, value);
     }
-    Val { tag: 0x28, data: id }
+    let new_proc = vm.proc_index.get("/client/New")
+        .or_else(|| vm.proc_index.get("/client/proc/New"))
+        .copied()
+        .or_else(|| vm.find_new_proc(client_class))?;
+    match vm.call_as(new_proc, vec![Val::null()], 0, client, client) {
+        Ok(_) => eprintln!(
+            "[net] /client/New started connection={} object={client_id}",
+            login.connection
+        ),
+        Err(error) => eprintln!("[net] /client/New error: {error}"),
+    }
+    Some(client_id)
 }
-
-/// Appends one item to an existing runtime list Val, in place. Static DMB
-/// list-table indices are left alone: they are shared defaults.
-fn push_into_list(vm: &Vm<'_>, list: Val, item: Val) {
-    if list.tag == 0x28 {
-        if let Some(entries) = vm.dmlists.borrow_mut().get_mut(list.data as usize) {
-            entries.push(item);
-        }
-    }
-}
-
-/// Adds a `list[key] = value` entry to an existing runtime list Val.
-fn assoc_insert(vm: &Vm<'_>, list: Val, key: Val, value: Val) {
-    if list.tag != 0x28 {
-        return;
-    }
-    let mut assoc = vm.assoc.borrow_mut();
-    if assoc.len() <= list.data as usize {
-        assoc.resize(list.data as usize + 1, Vec::new());
-    }
-    assoc_setv(&mut assoc[list.data as usize], (key.tag, key.data), value);
-}
-
-/// Binds a defaults-only `/client` and `/datum/preferences` to the listen
-/// player so stock client verbs can read `usr.client`, `client.eye`, and
-/// `client.prefs.key_bindings_by_key`. No DMB data or opcode is changed.
-fn bind_listen_client(vm: &Vm<'_>, player_id: u32) -> Option<u32> {
-    let field_id = |name: &str| {
-        vm.strings.iter().position(|s| s == name).map(|i| i as u32)
-    };
-    let class_id = |path: &str| {
-        vm.class_paths.iter().position(|p| p == path).map(|i| i as u32)
-    };
-    let client_class = class_id("/client")?;
-    let prefs_class = class_id("/datum/preferences")?;
-
-    let client_object = object_from_defaults(vm, client_class)?;
-    let prefs_object = object_from_defaults(vm, prefs_class)?;
-    // Stock DS created the tgui objects on login. The VM snapshot only has the
-    // DMB defaults, so supply defaults-only instances too; otherwise to_chat
-    // calls send_message on a null window and reports "Cannot read null.client".
-    let panel_object = class_id("/datum/tgui_panel")
-        .and_then(|id| object_from_defaults(vm, id));
-    let window_object = class_id("/datum/tgui_window")
-        .and_then(|id| object_from_defaults(vm, id));
-    let client = Val::object(client_object);
-    let prefs = Val::object(prefs_object);
-    let player = Val::object(player_id);
-    let ckey = Val { tag: 0x06, data: vm.alloc_string("guest".to_string()) };
-
-    let client_field = field_id("client");
-    let mob_field = field_id("mob");
-    let eye_field = field_id("eye");
-    let prefs_field = field_id("prefs");
-    let ckey_field = field_id("ckey");
-    let key_field = field_id("key");
-    let fully_created_field = field_id("fully_created");
-    let canon_client_field = field_id("canon_client");
-    let bindings_field = field_id("key_bindings_by_key");
-    let tgui_panel_field = field_id("tgui_panel");
-    let tgui_windows_field = field_id("tgui_windows");
-    let window_field = field_id("window");
-    let key_bindings = bindings_field
-        .and_then(|id| vm.class_defaults.get(prefs_class as usize).and_then(|defaults| {
-            defaults.iter().find(|(key, _)| *key == id).map(|(_, value)| *value)
-        }))
-        .filter(|value| value.tag == 0x28)
-        .unwrap_or_else(|| append_list(vm, Vec::new()));
-
-    {
-        let mut objects = vm.objects.borrow_mut();
-        if let Some(slot) = objects.get_mut(prefs_object as usize) {
-            if let Some(id) = bindings_field {
-                slot.fields.insert(id, key_bindings);
-            }
-        }
-        if let Some(slot) = objects.get_mut(client_object as usize) {
-            if let Some(id) = client_field {
-                slot.fields.insert(id, client);
-            }
-            if let Some(id) = mob_field {
-                slot.fields.insert(id, player);
-            }
-            if let Some(id) = eye_field {
-                slot.fields.insert(id, player);
-            }
-            if let Some(id) = prefs_field {
-                slot.fields.insert(id, prefs);
-            }
-            if let Some(id) = ckey_field {
-                slot.fields.insert(id, ckey);
-            }
-            if let Some(id) = key_field {
-                slot.fields.insert(id, ckey);
-            }
-            // Stock /client/New ends by setting this; OOC and other verbs
-            // reject the client while it is false.
-            if let Some(id) = fully_created_field {
-                slot.fields.insert(id, Val::num(1.0));
-            }
-            if let Some(id) = tgui_panel_field {
-                if let Some(panel) = panel_object {
-                    slot.fields.insert(id, Val::object(panel));
-                }
-            }
-            if let Some(id) = tgui_windows_field {
-                slot.fields.insert(id, append_list(vm, Vec::new()));
-            }
-        }
-        if let (Some(panel), Some(window)) = (panel_object, window_object) {
-            if let Some(slot) = objects.get_mut(panel as usize) {
-                if let Some(id) = client_field {
-                    slot.fields.insert(id, client);
-                }
-                if let Some(id) = window_field {
-                    slot.fields.insert(id, Val::object(window));
-                }
-            }
-            if let Some(slot) = objects.get_mut(window as usize) {
-                if let Some(id) = client_field {
-                    slot.fields.insert(id, client);
-                }
-            }
-        }
-        if let Some(slot) = objects.get_mut(player_id as usize) {
-            if let Some(id) = client_field {
-                slot.fields.insert(id, client);
-            }
-            if let Some(id) = canon_client_field {
-                slot.fields.insert(id, client);
-            }
-            if let Some(id) = prefs_field {
-                slot.fields.insert(id, prefs);
-            }
-        }
-    }
-
-    // Stock /client/New registers the connection with GLOB: the client in
-    // `clients`, `directory[ckey]`, and the mob in `player_list`. The snapshot
-    // path skips /client/New, so mirror its final bookkeeping here.
-    let glob_object = vm
-        .strings
-        .iter()
-        .position(|s| s == "GLOB")
-        .map(|i| i as u32)
-        .and_then(|string_id| vm.var_names.iter().position(|&n| n == string_id))
-        .and_then(|n| vm.globals.borrow().get(n).copied())
-        .filter(|v| v.tag == 0x29)
-        .map(|v| v.data);
-    let glob_field = |name: &str| -> Option<Val> {
-        let glob_object = glob_object?;
-        let id = field_id(name)?;
-        vm.objects
-            .borrow()
-            .get(glob_object as usize)?
-            .fields
-            .get(&id)
-            .copied()
-    };
-    if let Some(glob_object) = glob_object {
-        if let Some(clients) = glob_field("clients") {
-            push_into_list(vm, clients, client);
-        }
-        if let Some(directory) = glob_field("directory") {
-            push_into_list(vm, directory, ckey);
-            assoc_insert(vm, directory, ckey, client);
-        }
-        if let Some(player_list) = glob_field("player_list") {
-            push_into_list(vm, player_list, player);
-        }
-    } else {
-        eprintln!("[net] GLOB object not found; client not registered");
-    }
-
-    // Stock /client/New binds a /datum/persistent_client and points both the
-    // client and the mob at it; the say path logs through its `logging` list.
-    if let Some(pc_object) = class_id("/datum/persistent_client").and_then(|id| object_from_defaults(vm, id)) {
-        let pc = Val::object(pc_object);
-        {
-            let mut objects = vm.objects.borrow_mut();
-            if let Some(slot) = objects.get_mut(pc_object as usize) {
-                for (name, value) in [
-                    ("client", client),
-                    ("mob", player),
-                    ("logging", append_list(vm, Vec::new())),
-                    ("player_actions", append_list(vm, Vec::new())),
-                    ("played_names", append_list(vm, Vec::new())),
-                ] {
-                    if let Some(id) = field_id(name) {
-                        slot.fields.insert(id, value);
-                    }
-                }
-            }
-            if let Some(id) = field_id("persistent_client") {
-                for object in [client_object, player_id] {
-                    if let Some(slot) = objects.get_mut(object as usize) {
-                        slot.fields.insert(id, pc);
-                    }
-                }
-            }
-        }
-        if let Some(by_ckey) = glob_field("persistent_clients_by_ckey") {
-            push_into_list(vm, by_ckey, ckey);
-            assoc_insert(vm, by_ckey, ckey, pc);
-        }
-        if let Some(all) = glob_field("persistent_clients") {
-            push_into_list(vm, all, pc);
-        }
-    }
-    Some(client_object)
-}
-
 fn verb_ref_val(
     vm: &Vm<'_>,
     kind: u8,
@@ -495,7 +308,7 @@ fn verb_ref_val(
     if kind == 0x08 || kind == 0x00 || (kind == 0x02 && ref_id == self_ref) {
         return client;
     }
-    if kind == 0x02 && ref_id == player.data {
+    if kind == 0x02 && player.tag == 0x29 && ref_id == player.data {
         return player;
     }
     let object = ref_id as usize;
@@ -511,16 +324,17 @@ fn verb_ref_val(
 fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbIvocation>,
-    player_id: u32,
-    client_id: Option<u32>,
+    server: &net::server::Server,
     verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
-    let player = Val::object(player_id);
-    // Before the synthetic client existed, client verbs had to run with the
-    // player mob as `src`. Now that the VM has the real `/client` object, keep
-    // `usr` as the player mob but give verbs their stock client as `src`.
-    let client = client_id.map(Val::object).unwrap_or(player);
     for verb in verbs {
+        let Some(client_id) = server.vm_client_for(verb.connection) else {
+            eprintln!("[verb] connection={} has no VM client", verb.connection);
+            continue;
+        };
+        let client = Val::object(client_id);
+        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+            .unwrap_or(Val::null());
         let Some(path) = vm.proc_paths.get(verb.id as usize).cloned() else {
             eprintln!("[verb] id={} outside DMB proc table", verb.id);
             continue;
@@ -537,10 +351,12 @@ fn dispatch_verbs(
                 verb_ref_val(vm, *kind, *ref_id, verb.self_ref, client, player)
             }
         }).collect();
-        eprintln!(
-            "[verb] client={} id={} src_kind={} src_ref={:#x} -> {path}",
-            verb.client, verb.id, verb.src_kind, verb.src_ref
-        );
+        if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+            eprintln!(
+                "[verb] client={} id={} src_kind={} src_ref={:#x} -> {path}",
+                verb.client, verb.id, verb.src_kind, verb.src_ref
+            );
+        }
         match vm.call_as(verb.id as usize, args, 0, src, player) {
             Ok(_) => {}
             Err(error) => eprintln!("[verb] {path} error: {error}"),
@@ -578,8 +394,8 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 Outbound::WinSet { clients, control, params } => {
                     eprintln!("[out] winset ctl={control:?} targets={clients:?} params={}", preview(params));
                 }
-                Outbound::WinGet { client, control, prop, req } => {
-                    eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} target={client}");
+                Outbound::WinGet { client, control, prop, req, flag } => {
+                    eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
                 }
             }
         }
@@ -609,8 +425,8 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 let body = net::messages::winset(&control, &params);
                 server.send_to_clients(&clients, net::messages::S2C_WINSET, &body);
             }
-            Outbound::WinGet { client: _, control, prop, req } => {
-                server.send_winget_query(&control, &prop, req);
+            Outbound::WinGet { client, control, prop, req, flag } => {
+                server.send_winget_query(client, &control, &prop, req, flag);
             }
         }
     }
@@ -1639,6 +1455,19 @@ fn run() {
         assoc_h.borrow_mut().resize(lists.len(), Vec::new());
         Val { tag: 0x28, data: (lists.len() - 1) as u32 }
     };
+    // The DMB stores `world.mob` as an index into its mobtype table immediately
+    // before the world header. TG's DMB leaves no populated world field for it,
+    // so read the real value here instead of guessing from mobtypes[0].
+    let world_mob_class = layout.as_ref()
+        .and_then(|l| l.mob_classes.get(l.world_mob as usize).copied())
+        .filter(|&class| (class as usize) < class_paths.len())
+        .or_else(|| class_paths.iter().position(|p| p == "/mob/dead/new_player").map(|i| i as u32))
+        .unwrap_or(0xffff);
+    if std::env::var("DM_DEBUG_LAYOUT").is_ok() {
+        let path = class_paths.get(world_mob_class as usize).map_or("?", String::as_str);
+        eprintln!("[layout] world.mob index={} class={world_mob_class} path={path:?}",
+            layout.as_ref().map_or(0xffff, |l| l.world_mob));
+    }
     let world = Rc::new(WorldState {
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
         time: Cell::new(0.0),
@@ -1650,6 +1479,7 @@ fn run() {
             (id_of("maxy"), Val::num(world_dims.1 as f32)),
             (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
             (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
+            (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
             (id_of("port"), Val::num(0.0)),
             (id_of("host"), Val { tag: 0x06, data: id_of("") }),
             (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
@@ -1860,24 +1690,18 @@ fn run() {
                 vm.typekey_sets.get()
             );
             if let Some(listen) = listen.as_deref() {
-                let listen_player = ensure_listen_player(&vm);
-                let mut listen_client = None;
-                if let Some(player_id) = listen_player {
-                    if let Some(client_id) = bind_listen_client(&vm, player_id) {
-                        eprintln!("[net] VM client object={client_id} bound to player={player_id}");
-                        listen_client = Some(client_id);
-                    } else {
-                        eprintln!("[net] no /client or /datum/preferences class for VM client");
-                    }
+                // The wire snapshot still needs one representative mob, but
+                // login now creates a separate real client and mob in the VM.
+                if let Some(player_id) = ensure_listen_player(&vm) {
                     vm.drain();
                     let class_path = vm.objects.borrow()
                         .get(player_id as usize)
                         .and_then(|slot| vm.class_paths.get(slot.class_id as usize))
                         .cloned()
                         .unwrap_or_else(|| "?".to_string());
-                    eprintln!("[net] VM player object={player_id} class={class_path}");
+                    eprintln!("[net] VM snapshot mob object={player_id} class={class_path}");
                 } else {
-                    eprintln!("[net] no /mob class found for VM player");
+                    eprintln!("[net] no /mob class found for VM snapshot");
                 }
                 let Some(config) = build_server_config(path, &args, listen) else { return };
                 let addr = config.listen;
@@ -1896,9 +1720,9 @@ fn run() {
                     }
                 };
                 server.set_world(snapshot);
-                if let Some(client_id) = listen_client {
-                    server.set_vm_client(client_id);
-                }
+                // A client proc error is reported like a normal runtime error,
+                // not used to tear down the server.
+                vm.serve = true;
                 eprintln!("[net] listening on {addr}");
                 // A full DM tick on tgstation is far slower than a network poll
                 // and would starve the handshake/world burst. The desktop wire
@@ -1911,6 +1735,20 @@ fn run() {
                         eprintln!("[net] server error: {e}");
                         break;
                     }
+                    // Each login gets its own `/client` and its own mob. Bind the
+                    // object before running New so winset/winget output reaches
+                    // the connection that asked for it.
+                    for login in server.take_logins() {
+                        if let Some(client_id) = start_client(&vm, &login) {
+                            if !server.bind_vm_client(login.connection, client_id) {
+                                eprintln!("[net] connection={} gone before client bind", login.connection);
+                            }
+                        } else {
+                            eprintln!("[net] no /client class for connection={}", login.connection);
+                        }
+                        vm.drain();
+                        flush_outbound(&mut server, &vm);
+                    }
                     // A winget answer resumes the parked proc, which may queue
                     // more outbound messages before the flush below.
                     let replies = server.take_winget_replies();
@@ -1922,12 +1760,8 @@ fn run() {
                     }
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
-                        if let Some(player_id) = listen_player {
-                            dispatch_verbs(&vm, verbs, player_id, listen_client, &verb_proc_ids);
-                            flush_outbound(&mut server, &vm);
-                        } else {
-                            eprintln!("[verb] dropped {} click(s): no VM player", verbs.len());
-                        }
+                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
+                        flush_outbound(&mut server, &vm);
                     }
                     if drive_vm_ticks && last_tick.elapsed() >= std::time::Duration::from_millis(100) {
                         vm.drain();

@@ -3,6 +3,7 @@
 mod appearance;
 mod arith;
 mod builtins;
+mod client;
 mod colors;
 mod dispatch;
 mod errors;
