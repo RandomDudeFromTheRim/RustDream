@@ -1234,13 +1234,24 @@ pub(crate) fn val_eq(a: &Val, b: &Val) -> bool {
     a.tag == b.tag && a.data == b.data
 }
 
+/// Flush a run of literal pattern bytes as text. DMB patterns are UTF-8, so
+/// decoding byte-by-byte would turn `•` (e2 80 a2) into `â\u{80}¢`.
+fn flush_literal(literal: &mut Vec<u8>, out: &mut String) {
+    if !literal.is_empty() {
+        out.push_str(&String::from_utf8_lossy(literal));
+        literal.clear();
+    }
+}
+
 pub(crate) fn dm_format(pat: &[u8], args: &[Val], strings: &[String]) -> String {
     let mut out = String::new();
+    let mut literal = Vec::new();
     let mut ai = 0usize;
     let mut i = 0usize;
     while i < pat.len() {
         let b = pat[i];
         if b == 0xFF {
+            flush_literal(&mut literal, &mut out);
             i += 1;
             if i >= pat.len() {
                 break;
@@ -1254,7 +1265,7 @@ pub(crate) fn dm_format(pat: &[u8], args: &[Val], strings: &[String]) -> String 
                         out.push_str(&format_val(v, strings));
                     }
                 }
-                5 => out.push_str("\t"),
+                5 => out.push('\t'),
                 _ => {}
             }
             continue;
@@ -1263,20 +1274,23 @@ pub(crate) fn dm_format(pat: &[u8], args: &[Val], strings: &[String]) -> String 
             i += 1;
             continue;
         }
-        out.push(b as char);
+        literal.push(b);
         i += 1;
     }
+    flush_literal(&mut literal, &mut out);
     out
 }
 
 pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u8) -> String) -> String {
     let mut out = String::new();
+    let mut literal = Vec::new();
     let mut ai = 0usize;
     let mut i = 0usize;
     let mut article = 0;
     while i < pat.len() {
         let b = pat[i];
         if b == 0xFF {
+            flush_literal(&mut literal, &mut out);
             i += 1;
             if i >= pat.len() {
                 break;
@@ -1291,7 +1305,7 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
                         article = 0;
                     }
                 }
-                5 => out.push_str("\t"),
+                5 => out.push('\t'),
                 6..=9 => article = code,
                 _ => {}
             }
@@ -1301,9 +1315,10 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
             i += 1;
             continue;
         }
-        out.push(b as char);
+        literal.push(b);
         i += 1;
     }
+    flush_literal(&mut literal, &mut out);
     out
 }
 
