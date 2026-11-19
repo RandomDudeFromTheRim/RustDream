@@ -118,6 +118,29 @@ pub struct WireWorld {
     pub player_apps: HashMap<u8, u32>,
     pub client_appid: u32,
     pub appearances: Vec<(u32, Vec<u8>)>,
+    /// View mode byte in the eye block. Stock sends 3 for TG and 48 for the
+    /// minimal probe world, so it is world data rather than a constant.
+    pub view_mode: u8,
+    /// The eye's `glide_size` (TG: 8.0, minimal world: 0.0).
+    pub glide_size: f32,
+    /// `client.sight`, as `0x0007` reports it. This is a real DM var: the
+    /// minimal-world probe world never sets it (the capture carries 0), while
+    /// stock TG sends 0x3c. Reading it from the mob keeps both correct instead
+    /// of hardcoding either byte.
+    pub sight: u8,
+    /// The player's `appearance_flags` for the initial frame (the base record).
+    ///
+    /// The stock TG capture sends `0x60304880` here and the same word as the
+    /// player's `0x0026` `appearance_flags`, while the minimal world sends
+    /// `0x86` for both — the eye block reports the eye atom's appearance flags,
+    /// so it is one value, not a separate constant.
+    pub eye_flags: u32,
+    /// The same word for movement frames: the atom's flags plus the
+    /// directional `0x200` bit (minimal world: 0x286, TG: 0x60304a80).
+    pub moving_flags: u32,
+    /// The mob's `see_in_dark`, which is the vision block's first payload byte
+    /// (minimal world: the DM default 2; stock TG: 0x40).
+    pub see_in_dark: u8,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -128,6 +151,11 @@ struct Fields {
     dir: Option<u32>,
     layer: Option<u32>,
     verbs: Option<u32>,
+    /// The atom's own `appearance_flags`. Stock DD sends this verbatim in
+    /// `0x0026`, so an atom whose DM code sets it (TG's player mob carries
+    /// `PIXEL_SCALE|LONG_GLIDE|...` = 0x60304880) must not get a per-kind
+    /// default instead.
+    appearance_flags: Option<u32>,
 }
 
 struct Builder<'a, 'b> {
@@ -168,11 +196,22 @@ fn text_of(vm: &Vm<'_>, value: Option<Val>) -> String {
     }
 }
 
-fn num_of(value: Option<Val>, default: f32) -> f32 {
-    value
+fn num_of(value: Option<Val>, default: f32) -> f32 {    value
         .filter(|v| v.tag == 0x2a)
         .map(|v| v.as_f32())
         .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+/// Read a numeric `world` var, falling back to `default` when the DMB does not
+/// define it or holds a non-finite value.
+fn world_num(vm: &Vm<'_>, name: &str, default: f32) -> f32 {
+    field_id(vm, name)
+        .map(|id| vm.world.get(id))
+        .and_then(|value| {
+            let n = num_of(Some(value), default);
+            n.is_finite().then_some(n)
+        })
         .unwrap_or(default)
 }
 
@@ -365,9 +404,16 @@ impl<'a, 'b> Builder<'a, 'b> {
         let dir = num_of(field_of(self.vm, id, self.fields.dir), 2.0) as u8;
         let layer = num_of(field_of(self.vm, id, self.fields.layer), default_layer(kind));
         let verbs = verb_ids(self.vm, field_of(self.vm, id, self.fields.verbs));
+        // A DM-set `appearance_flags` wins over the per-kind default; an atom
+        // that never sets it keeps the kind's stock value.
+        let atom_flags = field_of(self.vm, id, self.fields.appearance_flags)
+            .filter(|v| v.tag == 0x2a)
+            .map(|v| v.as_f32())
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .map(|v| v as u32);
         drop(objects);
         let role = role_for(kind, dir);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, role, &verbs, None);
+        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, role, &verbs, atom_flags);
         self.by_object.insert(id, appid);
         appid
     }
@@ -390,6 +436,12 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 }
 
+/// The type path a `0x24` built-in type id names.
+///
+/// `dm.exe` emits these as a small integer instead of a string: a savefile is
+/// id 0 (verified by disassembling `new /savefile()`). The others are compiled
+/// as real DMB classes, so only ids seen in practice are mapped; an unknown id
+/// reports as `builtin#<id>` rather than guessing a path.
 fn grid_index(x: usize, y: usize, z: usize, width: usize, height: usize) -> usize {
     (z * height + y) * width + x
 }
@@ -403,6 +455,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         dir: field_id(vm, "dir"),
         layer: field_id(vm, "layer"),
         verbs: field_id(vm, "verbs"),
+        appearance_flags: field_id(vm, "appearance_flags"),
     };
     let mut builder = Builder {
         vm,
@@ -586,6 +639,21 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     } else {
         Vec::new()
     };
+    // A DM-set `appearance_flags` (TG's player mob: PIXEL_SCALE|LONG_GLIDE|...)
+    // replaces the per-kind default for every directional record too.
+    let player_atom_flags = if player.object_id != 0 {
+        field_of(vm, player.object_id, fields_copy.appearance_flags)
+            .filter(|v| v.tag == 0x2a)
+            .map(|v| v.as_f32())
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .map(|v| v as u32)
+    } else {
+        None
+    };
+    // Movement frames carry the directional `0x200` bit on top of the atom's
+    // own flags; the initial base record does not.
+    let moving_flags = player_atom_flags.map_or(MOB_MOVING_FLAGS, |f| f | 0x200);
+    let base_flags = player_atom_flags.unwrap_or(MOB_DEFAULTS.flags);
     let mut player_apps = HashMap::new();
     for dir in [DIR_NORTH, DIR_SOUTH, DIR_EAST, DIR_WEST] {
         let appid = builder.register_visual(
@@ -597,7 +665,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
             player_layer,
             VisualRole::Player(dir),
             &player_verbs,
-            Some(MOB_MOVING_FLAGS),
+            Some(moving_flags),
         );
         player_apps.insert(dir, appid);
     }
@@ -613,7 +681,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         player_layer,
         VisualRole::Player(player.dir),
         &player_verbs,
-        Some(MOB_DEFAULTS.flags),
+        Some(base_flags),
     );
     player.appid = *player_apps.get(&player.dir).unwrap_or(&player.appid);
 
@@ -633,6 +701,31 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     let mut appearances = builder.appearances;
     appearances.sort_by_key(|(id, _)| *id);
 
+    // The eye block's world-dependent bytes. `view_mode` is `world.map_format`
+    // and `sight`/`glide_size` are mob vars, so both captures come out right
+    // instead of pinning one world's constants.
+    let view_mode = world_num(vm, "map_format", 0x30f32 as f32) as u8;
+    let sight = if player.object_id != 0 {
+        num_of(field_of(vm, player.object_id, field_id(vm, "sight")), 0.0) as u8
+    } else {
+        0
+    };
+    let glide_size = if player.object_id != 0 {
+        num_of(field_of(vm, player.object_id, field_id(vm, "glide_size")), 0.0)
+    } else {
+        0.0
+    };
+    // The eye block repeats the player's appearance flags. Stock TG sends the
+    // same word its player `0x0026` carries (0x60304880); the minimal world
+    // sends the mob default (0x86).
+    let eye_flags = base_flags;
+    let moving_flags = moving_flags;
+    let see_in_dark = if player.object_id != 0 {
+        num_of(field_of(vm, player.object_id, field_id(vm, "see_in_dark")), 2.0) as u8
+    } else {
+        2
+    };
+
     WireWorld {
         width,
         height,
@@ -651,6 +744,12 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         player_apps,
         client_appid,
         appearances,
+        view_mode,
+        glide_size,
+        sight,
+        eye_flags,
+        moving_flags,
+        see_in_dark,
     }
 }
 
@@ -761,6 +860,9 @@ impl WireWorld {
     /// Live objects in the same z plane and visible window, without the old
     /// hard 64-object ceiling. `0x0008` encodes at most 255 records per section,
     /// so `inview_body` chunks this list rather than discarding the rest.
+    ///
+    /// The footprint is the full map-cache span (`win` tiles), the same grid
+    /// `0x0061` refreshes: anything inside it is what the client can draw.
     fn visible_objects(&self, x: u16, y: u16, z: u16) -> Vec<&WireObject> {
         let (ox, oy) = self.origin(x, y);
         self.objects.iter()
@@ -770,6 +872,36 @@ impl WireWorld {
                 dx >= 0 && dy >= 0 && dx < self.win_w as i32 && dy < self.win_h as i32 && o.z == z
             })
             .collect()
+    }
+
+    /// The record id of every object the client would hold at `(x, y, z)`.
+    pub fn visible_ids(&self, x: u16, y: u16, z: u16) -> Vec<u32> {
+        self.visible_objects(x, y, z)
+            .iter()
+            .map(|o| self.record_id(o))
+            .collect()
+    }
+
+    /// The `0x0008` queued to take an object out of the client's view.
+    ///
+    /// There is no separate "remove" opcode for this. A `pos` record whose
+    /// coordinates are the `(0xffff, 0xffff)` OffView sentinel retracts the
+    /// atom's position, which is exactly what stock DD sends when an atom
+    /// leaves the view; the record (and its appearance) survives, so a later
+    /// in-view `pos` is a plain move rather than a re-create. `0x000a` is the
+    /// unrelated `usr.contents` delta, and `0x006e`/`0x006f` answer a resync
+    /// poll, so neither is the right message for scrolling the viewport.
+    ///
+    /// The record is sent with `key` 1, matching everything else this encoder
+    /// emits; `new` stays empty for the same reason as `inview_frames`.
+    pub fn offview_body(&self, id: u32) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(1); // flags
+        w.u8(0); // new
+        w.u8(1);
+        w.u32le(id).u16le(1).u16le(0xffff).u16le(0xffff).u16le(0);
+        w.u8(0).u8(0).u8(0).u8(0).u8(0);
+        w.into_vec()
     }
 
     /// 0x0061: y-outer/x-inner RLE of turf appearance ids for the player's z.
@@ -888,6 +1020,7 @@ impl WireWorld {
         (eye_x, eye_y)
     }
 
+
     /// 0x0007 world state. Written from typed fields (Fugue's grammar) rather
     /// than patched into a captured buffer.
     ///
@@ -922,8 +1055,16 @@ impl WireWorld {
         let mut w = Writer::with_capacity(if initial { 128 } else { 77 });
         // Flag bits: 0x02 X axis, 0x04 Y axis, 0x06 eye block, 0x20 sight,
         // 0x40 DM value, 0x80 vision sub-block. The initial frame also carries
-        // the 0x01/0x20/0x40/0x80 optional blocks the stock capture shows.
-        let flags: u8 = if initial { 0xe7 } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 { 0x05 } else { 0x03 };
+        // the 0x01/0x20/0x40/0x80 optional blocks the stock capture shows, plus
+        // 0x08/0x10 (the view's origin tile) when the map can scroll.
+        let scrolls = self.width >= self.view_w && self.height >= self.view_h;
+        let flags: u8 = if initial {
+            if scrolls { 0xff } else { 0xe7 }
+        } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 {
+            0x05
+        } else {
+            0x03
+        };
         w.u8(flags);
         if flags & 0x02 != 0 {
             w.u16le(x).u16le(eye.0);
@@ -935,21 +1076,28 @@ impl WireWorld {
             // Eye descriptor: kind 1 = the player's own mob; no type/value pair.
             w.u8(1);
             // viewMode, two format words, glide size, icon size, view origin.
-            w.u8(if initial { 48 } else { 48 });
-            w.u32le(if initial { 0x86 } else { 0x286 }).u32le(0);
-            w.f32le(0.0).f32le(32.0);
+            w.u8(self.view_mode);
+            let flags32 = if initial { self.eye_flags } else { self.moving_flags };
+            w.u32le(flags32).u32le(0);
+            w.f32le(self.glide_size).f32le(32.0);
             // The eye descriptor's trailing pair is the player's current tile
             // (viewX/viewY), not the screen-space eye position above.
             w.u16le(x).u16le(y);
         }
         if flags & 0x08 != 0 {
-            w.u16le(0);
+            // The view's top-left tile on x. The view is `view_w + 2` tiles wide
+            // (the 19 in the expanded `0x003e`), so the origin is the eye minus
+            // its half-extent: TG's capture has the eye at 238 and sends 229,
+            // and 238 - (19 - 1) / 2 == 229.
+            let width = self.view_w.saturating_add(2);
+            w.u16le(x.saturating_sub((width.saturating_sub(1)) / 2));
         }
         if flags & 0x10 != 0 {
-            w.u16le(0);
+            let height = self.view_h.saturating_add(2);
+            w.u16le(y.saturating_sub((height.saturating_sub(1)) / 2));
         }
         if flags & 0x20 != 0 {
-            w.u8(0);
+            w.u8(self.sight);
         }
         if flags & 0x40 != 0 {
             // A DM list value: kind 4, then two refs. The captured order is
@@ -962,10 +1110,18 @@ impl WireWorld {
             // (0x04 sightWide is not set in the capture and must not be
             // written; writing it shifted every following field.)
             w.u8(0x73);
-            w.u8(2).u8(0);
+            w.u8(self.see_in_dark).u8(0);
             w.u16le(0).u16le(0);
             w.u16le(0).u16le(0).u16le(0).u16le(0);
-            w.u16le(0).u16le(0).u16le(0xffff).u16le(0xffff);
+            // The vision bounds: the last tile the camera may reach. `maxx-1`
+            // in a world that can scroll (TG sends 254 for its 255x255 map),
+            // and 0xffff when the whole map already fits the view.
+            let (bx, by) = if self.width >= self.view_w && self.height >= self.view_h {
+                (self.width.saturating_sub(1), self.height.saturating_sub(1))
+            } else {
+                (0xffff, 0xffff)
+            };
+            w.u16le(0).u16le(0).u16le(bx).u16le(by);
         }
         // Object arrays: only the player's record, key 2 in every capture. The
         // initial frame adds a zeroed pixel record; movement frames carry only
@@ -1102,6 +1258,12 @@ mod tests {
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
             appearances: Vec::new(),
+            view_mode: 48,
+            glide_size: 0.0,
+            sight: 0,
+            eye_flags: 0x86,
+            moving_flags: 0x286,
+            see_in_dark: 2,
         };
         assert_eq!(world.origin(4, 5), (0, 0));
         assert_eq!(world.footprint(0, 0).len(), 144);
@@ -1127,6 +1289,12 @@ mod tests {
             player_apps: HashMap::from([(DIR_SOUTH, 8)]),
             client_appid: 4,
             appearances: Vec::new(),
+            view_mode: 48,
+            glide_size: 0.0,
+            sight: 0,
+            eye_flags: 0x86,
+            moving_flags: 0x286,
+            see_in_dark: 2,
         };
         assert_eq!(world.map_span(), 27);
         assert_eq!(world.origin(7, 22), (0, 5));
@@ -1155,9 +1323,31 @@ mod tests {
             player_apps: HashMap::from([(DIR_SOUTH, 8)]),
             client_appid: 4,
             appearances: Vec::new(),
+            view_mode: 48,
+            glide_size: 0.0,
+            sight: 0,
+            eye_flags: 0x86,
+            moving_flags: 0x286,
+            see_in_dark: 2,
         };
         assert_eq!(world.origin(238, 238), (225, 225));
         assert_eq!(world.footprint(225, 225).len(), 729);
+    }
+
+    #[test]
+    fn offview_record_retracts_position() {
+        let world = capture_world();
+        let body = world.offview_body(3);
+        // flags, `new` count, one `pos` record, then five empty optional arrays.
+        assert_eq!(body[0], 1);
+        assert_eq!(body[1], 0);
+        assert_eq!(body[2], 1);
+        assert_eq!(u32::from_le_bytes(body[3..7].try_into().unwrap()), 3);
+        assert_eq!(u16::from_le_bytes(body[7..9].try_into().unwrap()), 1);
+        // The OffView sentinel, not a coordinate.
+        assert_eq!(u16::from_le_bytes(body[9..11].try_into().unwrap()), 0xffff);
+        assert_eq!(u16::from_le_bytes(body[11..13].try_into().unwrap()), 0xffff);
+        assert_eq!(&body[15..], &[0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -1180,9 +1370,49 @@ mod tests {
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
             appearances: Vec::new(),
+            view_mode: 48,
+            glide_size: 0.0,
+            sight: 0,
+            eye_flags: 0x86,
+            moving_flags: 0x286,
+            see_in_dark: 2,
         };
         assert_eq!(world.bounds_body(false), world::INIT_BOUNDS_1);
         assert_eq!(world.bounds_body(true), world::INIT_BOUNDS_2);
+    }
+
+    /// The world-data defaults for `0x0007`'s eye/vision block that this
+    /// encoder does not source from the VM yet: the minimal-world capture's
+    /// values. `NETWORK-TODO.md` records what stock TG sends instead.
+    fn capture_defaults() -> WireWorld {
+        WireWorld {
+            width: 0,
+            height: 0,
+            depth: 0,
+            win_w: 0,
+            win_h: 0,
+            view_w: 0,
+            view_h: 0,
+            turf_ids: Vec::new(),
+            turf_appids: Vec::new(),
+            turf_area_index: Vec::new(),
+            area_appids: Vec::new(),
+            objects: Vec::new(),
+            player: WireObject {
+                object_id: 0, reference: 0, appid: 0,
+                x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
+            },
+            base_appid: 0,
+            player_apps: HashMap::new(),
+            client_appid: 0,
+            appearances: Vec::new(),
+            view_mode: 48,
+            glide_size: 0.0,
+            sight: 0,
+            eye_flags: 0x86,
+            moving_flags: 0x286,
+            see_in_dark: 2,
+        }
     }
 
     fn capture_world() -> WireWorld {
@@ -1219,7 +1449,61 @@ mod tests {
             ]),
             client_appid: 4,
             appearances: Vec::new(),
+            view_mode: 48,
+            glide_size: 0.0,
+            sight: 0,
+            eye_flags: 0x86,
+            moving_flags: 0x286,
+            see_in_dark: 2,
         }
+    }
+
+    #[test]
+    fn worldstate_initial_frame_matches_tg_capture() {
+        // The stock TG login 0x0007 (132 bytes), 255x255 world, view 15, eye at
+        // wire (238, 238). Four fields are world data this encoder does not yet
+        // source from the VM (`viewMode`, the eye flags word, `glide_size`,
+        // `sight`); `NETWORK-TODO.md` records their stock values. Everything
+        // that *is* derived is asserted here, including the view origin.
+        let world = WireWorld {
+            width: 255,
+            height: 255,
+            depth: 1,
+            win_w: 25,
+            win_h: 25,
+            view_w: 17,
+            view_h: 17,
+            turf_ids: vec![0; 255 * 255],
+            turf_appids: vec![0xffff; 255 * 255],
+            turf_area_index: vec![0xffff; 255 * 255],
+            area_appids: vec![1],
+            objects: Vec::new(),
+            player: WireObject { object_id: 0, reference: 0, appid: 17817, x: 238, y: 238, z: 0, dir: 2, kind: 8 },
+            base_appid: 17817,
+            player_apps: HashMap::from([(DIR_SOUTH, 17817)]),
+            client_appid: 4,
+            eye_flags: 0x6030_4880,
+            moving_flags: 0x6030_4a80,
+            see_in_dark: 0x40,
+            ..capture_defaults()
+        };
+        let body = world.worldstate_body(238, 238, 0, DIR_SOUTH, true);
+        assert_eq!(body.len(), 132);
+        // Flags: the full 0xff, because this world can scroll.
+        assert_eq!(body[0], 0xff);
+        // Map and eye axes are all the eye tile in a scrollable world.
+        assert_eq!(&body[1..9], &[238, 0, 238, 0, 238, 0, 238, 0]);
+        // Eye block trailing pair is the player's tile, not the screen position.
+        assert_eq!(&body[27..31], &[238, 0, 238, 0]);
+        // The view's top-left tile: 238 - (19 - 1) / 2 == 229.
+        assert_eq!(&body[31..35], &[229, 0, 229, 0]);
+        // The DM value and vision blocks the capture carries.
+        assert_eq!(body[36], 0x04);
+        assert_eq!(&body[45..47], &[0x73, 0x40]);
+        assert_eq!(&body[64..68], &[0xfe, 0x00, 0xfe, 0x00]);
+        // The single player record: empty `new`, then a one-record `pos`. The id
+        // is a per-session wire id, so only the shape is comparable.
+        assert_eq!(&body[68..70], &[0x00, 0x01]);
     }
 
     #[test]
@@ -1339,3 +1623,4 @@ mod tests {
         assert_eq!(world.inview_body(4, 5, 0), world::INVIEW_OBSTACLE);
     }
 }
+

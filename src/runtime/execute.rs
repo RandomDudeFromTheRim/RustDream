@@ -93,8 +93,38 @@ impl<'a> Vm<'a> {
                 0x00 => return Ok(Outcome::Done(f.dot)),
                 0x01 | 0xcf => {
                     let arglist = (op == 0xcf).then(|| stack.pop().unwrap_or_else(Val::null));
-                    let mut nargs = if let Some(list) = arglist {
-                        f.dmlists.borrow().get(list.data as usize).filter(|_| list.tag == 0x28).cloned().unwrap_or_default()
+                    let mut named: Vec<(String, Val)> = Vec::new();
+                    let mut nargs = if let Some(list) = arglist.filter(|v| v.tag == 0x28) {
+                        // `new T(a = 1)` arrives as an assoc list whose *numeric*
+                        // keys are positional slots (1-based) and whose string
+                        // keys are named parameters. Both halves matter: reading
+                        // only the positional part lost `volume = 40`, and
+                        // reading only the keys turned the parameter *names*
+                        // into argument values.
+                        let mut positional: Vec<(usize, Val)> = Vec::new();
+                        for (key, value) in f.lists().values_of(list.data) {
+                            match key.tag {
+                                0x2a if key.as_f32() >= 1.0 => {
+                                    positional.push((key.as_f32() as usize, value));
+                                }
+                                0x06 => named.push((self.string_of(key.data), value)),
+                                _ => {}
+                            }
+                        }
+                        if positional.is_empty() {
+                            // `new T(arglist(L))` passes a plain list.
+                            f.list_items(list.data)
+                        } else {
+                            positional.sort_by_key(|(slot, _)| *slot);
+                            let mut args = Vec::new();
+                            for (slot, value) in positional {
+                                while args.len() + 1 < slot {
+                                    args.push(Val::null());
+                                }
+                                args.push(value);
+                            }
+                            args
+                        }
                     } else {
                         let argc = *words.get(pc).ok_or("missing constructor argument count")? as usize;
                         pc += 1;
@@ -126,6 +156,51 @@ impl<'a> Vm<'a> {
                             })
                             .unwrap_or(0);
                         stack.push(Val { tag: 0x27, data: path_id });
+                        continue;
+                    }
+                    // `0x24` is a built-in type path (`/sound`, `/savefile`,
+                    // `/generator`, `/regex`, `/matrix`). BYOND compiles these
+                    // as that tag instead of a DMB class, so they are absent
+                    // from the class table; `new` on one builds a built-in
+                    // datum. The same path can also arrive as a plain string,
+                    // so both forms resolve through one path.
+                    if std::env::var("DM_DEBUG_NEW").is_ok() {
+                        let text = if matches!(tp.tag, 0x06 | 0x24) {
+                            self.string_of(tp.data)
+                        } else {
+                            String::new()
+                        };
+                        eprintln!(
+                            "[new] tag=0x{:02x} data={} text={text:?} class_paths_has={} nclasses={}",
+                            tp.tag,
+                            tp.data,
+                            self.class_paths.iter().any(|c| *c == text),
+                            self.class_paths.len()
+                        );
+                    }
+                    // Built-in type paths reach `new` in two forms:
+                    //   * `0x06` a string (`"/sound"`),
+                    //   * `0x24` a built-in type id (`0` is `/savefile`).
+                    // The generator/regex/matrix/database datums are real DMB
+                    // classes (`0x20`), so they already take the class path.
+                    let builtin_path = match tp.tag {
+                        0x24 => builtin_type_path(tp.data).map(str::to_owned),
+                        0x06 => Some(self.string_of(tp.data)),
+                        _ => None,
+                    }
+                    .filter(|p| {
+                        matches!(
+                            p.as_str(),
+                            "/sound" | "/savefile" | "/generator" | "/regex" | "/matrix" | "/database"
+                        )
+                    });
+                    if let Some(path) = builtin_path {
+                        if let Some(builtin) = self.builtin_datum_new_named(&path, &nargs, &named, f) {
+                            stack.push(builtin);
+                        } else {
+                            self.diagnose(f, format!("new on unsupported built-in type {path}"));
+                            stack.push(Val::null());
+                        }
                         continue;
                     }
                     let class_id = if tp.tag == 0x06 && self.string_of(tp.data) == "/icon" {
@@ -1357,6 +1432,16 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
+                // `Index` (0xB0) is the pre-516 way to subscript: `F["key"]` on a
+                // savefile yields that entry, and `L[i]` is a list lookup.
+                // dm.exe 516 still emits it for a savefile subscript, which is
+                // what TG's icon2base64() and get_dummy_savefile() use.
+                0xb0 => {
+                    let index = stack.pop().unwrap_or(Val::null());
+                    let container = stack.pop().unwrap_or(Val::null());
+                    let value = self.index_value(f, container, index);
+                    stack.push(value);
+                }
                 0x1f | 0x20 => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
@@ -1562,6 +1647,15 @@ impl<'a> Vm<'a> {
                             // `[mob_2540]` for objects with DF_USE_TAG. BYOND's
                             // locate() resolves those by matching the datum tag.
                             found = self.locate_by_tag(f, tag);
+                        } else {
+                            // A bare tag string. `get_armor_by_type()` builds one
+                            // with `replacetext("[type]", "/", "-")` and passes it
+                            // to `locate()` unwrapped; dd.exe matches any datum
+                            // whose `tag` var equals it. Without this branch every
+                            // armor lookup returned null, so
+                            // `get_armor().generate_new_with_multipliers(...)`
+                            // ran on null.
+                            found = self.locate_by_tag(f, &text);
                         }
                     } else {
                         found = self.locate_type(f, tp, WORLD);
@@ -1963,7 +2057,7 @@ impl<'a> Vm<'a> {
                         // form istype(L) on a `var/list/L`. Only list values match, as in
                         // islist() and IsList; dd.exe 516.1667 gives 0 for text and null.
                         v.tag == 0x28
-                    } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x3b | 0x3F) {
+                    } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
                         self.is_object_type(f, v, ty)
                     } else {
                         v.tag != 0
@@ -2830,10 +2924,29 @@ impl<'a> Vm<'a> {
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
+                // `f["key"] << value` stores into a savefile rather than
+                // emitting output.
                 0x03 => {
                     let value = stack.pop().unwrap_or(Val::null());
                     let target = stack.pop().unwrap_or(Val::null());
+                    if let Some((savefile, key)) = self.last_savefile_slot.borrow_mut().take() {
+                        self.savefile_write(savefile, &key, value);
+                        continue;
+                    }
+                    let _ = target;
                     self.output(target, &self.render_val(&value))?;
+                }
+                // `value >> f["key"]` reads a savefile entry and pushes it.
+                // `Read` (0xAF) consumes the source the `Index` produced.
+                0xaf => {
+                    let source = stack.pop().unwrap_or(Val::null());
+                    let slot = self.last_savefile_slot.borrow_mut().take();
+                    let value = match slot {
+                        Some((savefile, key)) => self.savefile_read(savefile, &key),
+                        None => Val::null(),
+                    };
+                    let _ = source;
+                    stack.push(value);
                 }
                 0x04 => {
                     let pid = *words.get(pc).unwrap_or(&0);
@@ -3391,9 +3504,94 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
-        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x3b | 0x3F) {
+    /// `savefile.ExportText(key)`: BYOND's serialisation of one entry.
+    ///
+    /// The real format wraps the value in the savefile's own text syntax
+    /// (`{"..."}` for a string, a bare number for a number, and a base64 block
+    /// for an icon). TG's `icon2base64()` splits on `{` and takes the rest, so
+    /// the opening brace and a trailing newline are the parts it depends on.
+    pub(crate) fn export_text(&self, value: &Val) -> String {
+        match value.tag {
+            0x06 => format!("{{\"{}\"}}\n", self.string_of(value.data).replace('"', "\\\"")),
+            0x2a => format!("{}\n", self.render_val(value)),
+            0x0c => format!("{{\"{}\"}}\n", self.icon_store.resource_name(value.data).unwrap_or_default()),
+            0x00 => "null\n".to_string(),
+            _ => format!("{{\"{}\"}}\n", self.render_val(value).replace('"', "\\\"")),
+        }
+    }
+
+    /// Resolve an `f["key"]` reference to `(savefile object, key)`.
+    ///
+    /// A savefile subscript is compiled as `Index` (0xB0), which leaves no marker
+    /// on the stack: `index_value` records the slot and the following `<<`/`>>`
+    /// consumes it.
+    fn savefile_slot(&self, value: &Val) -> Option<(u32, String)> {
+        self.last_savefile_slot.borrow().clone().filter(|_| value.tag != 0x00)
+    }
+
+    /// `container[index]` as `Index` (0xB0) reads it. A savefile answers from its
+    /// key store; a list answers by 1-based position; anything else is null.
+    ///
+    /// A savefile subscript leaves no marker on the stack, so the slot is also
+    /// remembered as the most recent savefile access; the `<<`, `>>` and
+    /// `ExportText` paths consume it immediately afterwards.
+    fn index_value(&self, f: &Frame, container: Val, index: Val) -> Val {
+        if container.tag == 0x29 && self.builtin_types.borrow().contains_key(&container.data) {
+            let key = self.render_val(&index);
+            *self.last_savefile_slot.borrow_mut() = Some((container.data, key.clone()));
+            return self
+                .savefiles
+                .borrow()
+                .get(&container.data)
+                .and_then(|entries| entries.get(&key).copied())
+                .unwrap_or_else(Val::null);
+        }
+        if container.tag == 0x28 {
+            let position = index.as_f32();
+            if position >= 1.0 && position.fract() == 0.0 {
+                let items = f.list_items(container.data);
+                if let Some(value) = items.get(position as usize - 1) {
+                    return *value;
+                }
+            }
+        }
+        Val::null()
+    }
+
+    /// Store one value into a savefile key, as `f["key"] << value` does.
+    pub(crate) fn savefile_write(&self, savefile: u32, key: &str, value: Val) {
+        self.savefiles
+            .borrow_mut()
+            .entry(savefile)
+            .or_default()
+            .insert(key.to_owned(), value);
+    }
+
+    /// Read a savefile key, as `f["key"] >> var` and `ExportText` do.
+    pub(crate) fn savefile_read(&self, savefile: u32, key: &str) -> Val {
+        self.savefiles
+            .borrow()
+            .get(&savefile)
+            .and_then(|entries| entries.get(key).copied())
+            .unwrap_or_else(Val::null)
+    }
+
+    fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             return false;
+        }
+        // A built-in datum (`/sound`, `/savefile`, ...) has no class id; its
+        // identity is the type path recorded at construction.
+        if let Some(builtin) = self.builtin_types.borrow().get(&value.data).cloned() {
+            let wanted = match expected.tag {
+                0x24 => Some(self.string_of(expected.data)),
+                0x06 => Some(self.string_of(expected.data)),
+                _ => self.class_paths.get(expected.data as usize).cloned(),
+            };
+            return wanted.is_some_and(|w| {
+                builtin.path == w
+                    || builtin.path.starts_with(&format!("{w}/"))
+                    || w == "/datum"
+            });
         }
         let objects = f.objects.borrow();
         let Some(object) = objects.get(value.data as usize) else { return false };

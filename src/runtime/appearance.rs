@@ -225,6 +225,114 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// Build one of BYOND's built-in datum types.
+    ///
+    /// `/sound`, `/savefile`, `/generator`, `/regex`, `/matrix` and `/database`
+    /// are compiled by `dm.exe` as a type-path value rather than a DMB class, so
+    /// they are absent from the class table and `new` used to fail on them. They
+    /// are ordinary datums with vars, so this creates a real `ObjSlot` with the
+    /// documented defaults: every existing var read/write, `vars` and `type`
+    /// path works with no special cases elsewhere.
+    ///
+    /// `path` is either the type path (`/sound`, when the compiler pushes a
+    /// string) or the built-in id `0x24` carries (`"0"` for `/savefile`, and so
+    /// on); `builtin_path` normalises both.
+    ///
+    /// Returns `None` for a path this does not model, so the caller can report
+    /// an honest gap instead of inventing an object.
+    pub(crate) fn builtin_datum_new(
+        &self,
+        path: &str,
+        argv: &[Val],
+        f: &Frame,
+    ) -> Option<Val> {
+        self.builtin_datum_new_named(path, argv, &[], f)
+    }
+
+    /// As `builtin_datum_new`, plus named arguments from an assoc arglist
+    /// (`sound(f, volume = 40)`), which bind by parameter name.
+    pub(crate) fn builtin_datum_new_named(
+        &self,
+        path: &str,
+        argv: &[Val],
+        named: &[(String, Val)],
+        f: &Frame,
+    ) -> Option<Val> {
+        // Defaults from the DM reference for each built-in datum. `channel`,
+        // `wait` and `repeat` are null until set, which is what dd.exe reports.
+        let defaults: &[(&str, Val)] = match path {
+            "/sound" => &[
+                ("file", Val::null()),
+                ("repeat", Val::null()),
+                ("wait", Val::null()),
+                ("channel", Val::null()),
+                ("volume", Val::num(100.0)),
+                ("status", Val::num(0.0)),
+                ("pan", Val::num(0.0)),
+                ("priority", Val::num(0.0)),
+                ("x", Val::null()),
+                ("y", Val::null()),
+                ("z", Val::null()),
+                ("falloff", Val::null()),
+                ("environment", Val::null()),
+            ],
+            "/savefile" => &[],
+            "/generator" => &[],
+            "/regex" => &[],
+            "/matrix" => &[],
+            "/database" => &[],
+            _ => return None,
+        };
+        let class_tag = match path {
+            "/sound" => 0x24u8,
+            "/savefile" => 0x24,
+            "/generator" => 0x24,
+            "/regex" => 0x24,
+            "/matrix" => 0x24,
+            "/database" => 0x24,
+            _ => return None,
+        };
+        let mut fields: HashMap<u32, Val> = HashMap::new();
+        for (name, value) in defaults {
+            fields.insert(self.alloc_string((*name).to_owned()), *value);
+        }
+        // `new /sound(path)` and `sound(path)` take the file first; the second
+        // positional argument is `repeat`, matching the DM reference.
+        if let Some(&file) = argv.first().filter(|v| v.tag != 0x00) {
+            fields.insert(self.alloc_string("file".to_owned()), file);
+        }
+        if let Some(&repeat) = argv.get(1).filter(|v| v.tag != 0x00) {
+            fields.insert(self.alloc_string("repeat".to_owned()), repeat);
+        }
+        // `sound(file, repeat, wait, channel, volume)` continues positionally
+        // from the third slot; every later parameter has a name.
+        for (slot, name) in ["wait", "channel", "volume"].iter().enumerate() {
+            if let Some(&value) = argv.get(slot + 2).filter(|v| v.tag != 0x00) {
+                fields.insert(self.alloc_string((*name).to_owned()), value);
+            }
+        }
+        // Named arguments win over position, as in DM.
+        for (name, value) in named {
+            fields.insert(self.alloc_string(name.clone()), *value);
+        }
+        let type_field = self.type_field;
+        let mut objects = f.objects.borrow_mut();
+        let id = objects.len() as u32;
+        objects.push(ObjSlot {
+            // No DMB class: the slot carries the tag on the type field instead.
+            class_id: 0,
+            fields,
+        });
+        drop(objects);
+        // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
+        self.builtin_types.borrow_mut().insert(id, BuiltinType {
+            tag: class_tag,
+            path: path.to_string(),
+        });
+        let _ = type_field;
+        Some(Val::object(id))
+    }
+
     /// Whether `v` is something with an appearance var: an atom or an image-family object.
     pub(crate) fn has_appearance_var(&self, f: &Frame, v: Val) -> bool {
         v.tag == 0x29 && f.objects.borrow().get(v.data as usize).is_some_and(|o| {

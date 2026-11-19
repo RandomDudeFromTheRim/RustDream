@@ -128,6 +128,11 @@ impl<'a> Vm<'a> {
         }
         let objects = self.objects.borrow();
         let Some(object) = objects.get(value.data as usize) else { return String::new() };
+        // A built-in datum (`/sound`, `/savefile`, ...) has no DMB class, so its
+        // type path comes from the built-in registry. dd.exe prints the path.
+        if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
+            return builtin.path.clone();
+        }
         let class = object.class_id as usize;
         let path = self.class_paths.get(class).map_or("", String::as_str);
         // BYOND stringifies a `/client` as its display `key`, not its type path
@@ -655,6 +660,107 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
         }
+        // `sound(file, repeat, wait, channel, volume)` builds a `/sound` datum.
+        // Without this, `sound(...)` returned null and every caller that read a
+        // sound var (TG's achievement sounds) failed.
+        // `/world` configuration store. `GetConfig`/`SetConfig` keep a
+        // per-set map of parameters; TG reads `GetConfig("admin")` and
+        // `GetConfig("ban")` as the list of stored names, and clears entries
+        // with `SetConfig(set, name, null)`. Nothing persists between runs.
+        if matches!(cname, "GetConfig" | "SetConfig") {
+            let set = argv.first().map(|v| self.render_val(v)).unwrap_or_default();
+            match cname {
+                "GetConfig" => {
+                    // No parameter: the list of names in the set.
+                    let param = argv.get(1).map(|v| self.render_val(v));
+                    let empty = match param.as_deref() {
+                        None => true,
+                        Some("") => true,
+                        _ => false,
+                    };
+                    if empty {
+                        let names: Vec<Val> = self
+                            .config_sets
+                            .borrow()
+                            .get(&set)
+                            .map(|entries| {
+                                entries
+                                    .keys()
+                                    .filter_map(|k| {
+                                        let id = self.alloc_string(k.clone());
+                                        Some(Val { tag: 0x06, data: id })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let id = f.push_list(names);
+                        return Some(Ok(Val { tag: 0x28, data: id }));
+                    }
+                    let name = param.unwrap_or_default();
+                    let value = self
+                        .config_sets
+                        .borrow()
+                        .get(&set)
+                        .and_then(|entries| entries.get(&name).cloned())
+                        .unwrap_or_else(Val::null);
+                    return Some(Ok(value));
+                }
+                _ => {
+                    let name = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
+                    let value = argv.get(2).copied().unwrap_or_else(Val::null);
+                    let mut sets = self.config_sets.borrow_mut();
+                    let entries = sets.entry(set).or_default();
+                    if value.tag == 0x00 {
+                        entries.remove(&name);
+                    } else {
+                        entries.insert(name, value);
+                    }
+                    return Some(Ok(Val::null()));
+                }
+            }
+        }
+        // `Profile()` drives the built-in profiler. Profiling is not required to
+        // run a world, and returning null is the documented "no data yet"
+        // answer, so a command that only starts or clears profiling is exact.
+        if cname == "Profile" {
+            return Some(Ok(Val::null()));
+        }
+        if cname == "sound" {
+            if std::env::var("DM_DEBUG_SOUND").is_ok() {
+                let d: Vec<String> = argv
+                    .iter()
+                    .map(|v| format!("tag=0x{:02x},data={}", v.tag, v.data))
+                    .collect();
+                eprintln!("[sound] argc={} {:?}", argv.len(), d);
+            }
+            return Some(Ok(self.builtin_datum_new("/sound", argv, f).unwrap_or_else(Val::null)));
+        }
+        // `/savefile` methods: a savefile has no DMB class, so these are reached
+        // through the built-in path. `ExportText` is BYOND's serialiser and is
+        // what TG's icon2base64() reads its base64 out of.
+        if target.tag == 0x29 && self.builtin_types.borrow().contains_key(&target.data) {
+            let is_savefile = self
+                .builtin_types
+                .borrow()
+                .get(&target.data)
+                .is_some_and(|t| t.path == "/savefile");
+            if is_savefile {
+                match cname {
+                    "ExportText" => {
+                        let key = argv
+                            .first()
+                            .map(|v| self.render_val(v))
+                            .unwrap_or_default();
+                        let value = self.savefile_read(target.data, &key);
+                        let text = self.export_text(&value);
+                        let id = self.alloc_string(text);
+                        return Some(Ok(Val { tag: 0x06, data: id }));
+                    }
+                    "Flush" | "Lock" | "Unlock" => return Some(Ok(Val::null())),
+                    _ => {}
+                }
+            }
+        }
         if cname == "ispath" || cname == "islist" || cname == "istype" || cname == "isnum"
             || cname == "istext" || cname == "isfile" || cname == "ismob" || cname == "isobj"
             || cname == "isturf" || cname == "isarea" || cname == "isdatum"
@@ -676,7 +782,39 @@ impl<'a> Vm<'a> {
                     // istype(value, type)
                     let ty = argv.get(1).copied().unwrap_or(Val::null());
                     let mut ok = false;
-                    if ty.tag == 0x3b {
+                    // A built-in datum (`/sound`, `/savefile`, ...) has no class
+                    // id, so compare the recorded type path directly, including
+                    // its ancestors (`/sound` is a `/datum`).
+                    if let Some(builtin) = (v.tag == 0x29)
+                        .then(|| f.objects.borrow().get(v.data as usize).is_some())
+                        .filter(|&exists| exists)
+                        .and_then(|_| self.builtin_types.borrow().get(&v.data).cloned())
+                    {
+                        let wanted = if ty.tag == 0x24 {
+                            Some(self.string_of(ty.data))
+                        } else if ty.tag == 0x06 {
+                            Some(self.string_of(ty.data))
+                        } else if ty.tag == 0x29 {
+                            None
+                        } else if type_tags.contains(&ty.tag) {
+                            self.class_paths.get(ty.data as usize).cloned()
+                        } else {
+                            None
+                        };
+                        if let Some(wanted) = wanted {
+                            ok = builtin.path == wanted
+                                || builtin.path.starts_with(&format!("{wanted}/"))
+                                || wanted == "/datum";
+                        }
+                        if !ok && type_tags.contains(&ty.tag) {
+                            let target = ty.data as usize;
+                            let is_datum_root = self
+                                .class_paths
+                                .get(target)
+                                .is_some_and(|p| p == "/datum");
+                            ok = is_datum_root;
+                        }
+                    } else if ty.tag == 0x3b {
                         // The built-in /client type path has no class id.
                         ok = ty.data == 0 && if v.tag == 0x29 {
                             f.objects.borrow().get(v.data as usize)

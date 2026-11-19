@@ -214,6 +214,9 @@ struct Client {
     /// view that has not actually been sent is still delivered.
     view_sent: Option<ClientView>,
     view: Option<ClientView>,
+    /// Record ids the client currently holds for this connection's view, so a
+    /// viewport scroll can retract the ones that fell outside it.
+    view_objects: Vec<u32>,
     /// The VM has supplied this connection's login mob position. Production
     /// servers must not send the world burst before this happens; otherwise the
     /// desktop centres the map on the snapshot's pre-login fallback position.
@@ -250,6 +253,7 @@ impl Client {
             player_dir: world::DIR_SOUTH,
             view_sent: None,
             view: None,
+            view_objects: Vec::new(),
             player_ready: false,
             pending_world: false,
             self_ref: 0,
@@ -480,7 +484,29 @@ impl Server {
         if wire_log_enabled() {
             c.log(format!("resync view mob={mob} to ({x},{y},{z})"));
         }
+        Self::retract_offview(c, &snapshot, x, y, z);
         true
+    }
+
+    /// Retract the records this connection holds that are no longer inside its
+    /// view, then remember the new visible set.
+    ///
+    /// `inview_body` only ever *adds* records, so without this an atom that
+    /// leaves the viewport stays drawn where it was. Stock DD retracts it with
+    /// an OffView `pos` (see `WireWorld::offview_body`), keeping the record so
+    /// a later re-entry is a move rather than a new atom.
+    fn retract_offview(c: &mut Client, snapshot: &WireWorld, x: u16, y: u16, z: u16) {
+        let visible = snapshot.visible_ids(x, y, z);
+        let gone: Vec<u32> = c
+            .view_objects
+            .iter()
+            .copied()
+            .filter(|id| !visible.contains(id))
+            .collect();
+        for id in gone {
+            c.send(S2C_INVIEW, &snapshot.offview_body(id));
+        }
+        c.view_objects = visible;
     }
 
     /// Bind a client to the mob its `/client/New` created or reused, so map
@@ -1100,6 +1126,7 @@ impl Server {
             c.send(0x0011, frame);
         }
         c.last_keepalive = Instant::now();
+        c.view_objects = snapshot.visible_ids(x, y, z);
         if wire_log_enabled() {
             c.log(format!(
                 "world burst: {}x{} spawn=({x},{y}) {} appearances, {} verbs",
@@ -1170,6 +1197,7 @@ impl Server {
         c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, z, dir, false));
         c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
         c.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
+        Self::retract_offview(c, &snapshot, x, y, z);
         if wire_log_enabled() {
             c.log(format!("move mob={mob} dir={dir} to ({x},{y},{z})"));
         }

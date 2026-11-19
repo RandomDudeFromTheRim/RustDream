@@ -51,7 +51,7 @@ const NOOP_BUILTINS: &[(&str, &[&str])] = &[
         "MouseMove", "MouseUp", "MouseWheel", "Entered", "Exited", "Crossed", "Uncrossed", "Stat",
     ]),
     ("/atom/movable", &["Bump"]),
-    ("/world", &["Topic", "Tick"]),
+    ("/world", &["Topic", "Tick", "Profile"]),
 ];
 
 fn table_has(table: &[(&str, &[&str])], class_path: &str, name: &str) -> bool {

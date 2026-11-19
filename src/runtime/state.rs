@@ -809,6 +809,26 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     if let Some(v) = slot.fields.get(id) {
                         return *v;
                     }
+                    // Class defaults are consulted on read, so an instance does
+                    // not have to materialise every inherited default. Without
+                    // this, a TG world keeps ~174 field entries per object
+                    // (14.4M across 83k objects); with it, `slot.fields` holds
+                    // only what this instance actually changed.
+                    if let Some((_, v)) = f
+                        .class_defaults
+                        .get(slot.class_id as usize)
+                        .and_then(|defs| defs.iter().find(|(k, _)| k == id))
+                    {
+                        let mut out = *v;
+                        // A class default can hold a raw type tag that the class
+                        // table resolves to the real atom tag.
+                        if out.tag == 0x3E {
+                            if let Some(&tag) = f.class_tags.get(out.data as usize) {
+                                out.tag = tag;
+                            }
+                        }
+                        return out;
+                    }
                 }
             }
             Val::null()
@@ -1063,6 +1083,15 @@ pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 /// ObjSlots hold regular DMB classes; `/sound` is a built-in datum with its own
 /// tag, so give it a class id outside the class table.
 pub(crate) const SOUND_CLASS_TAG: u32 = u32::MAX - 1;
+
+/// The identity of an object that came from a BYOND built-in type rather than a
+/// DMB class. Those types are compiled as a type-path value, so they have no
+/// class id; `tag` is the value tag (`0x24`) and `path` the type path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BuiltinType {
+    pub(crate) tag: u8,
+    pub(crate) path: String,
+}
 
 /// Direct contents of turfs, areas and movable containers in insertion order.
 #[derive(Default)]
@@ -1338,6 +1367,23 @@ pub(crate) struct Vm<'a> {
     pub(crate) master_completed: Cell<Option<u64>>,
     pub(crate) proc_calls: Cell<u32>,
     pub(crate) type_field: u32,
+    /// Objects built from a BYOND built-in type (`/sound`, `/savefile`,
+    /// `/generator`, ...) rather than a DMB class. They have no class id, so the
+    /// tag and type path for `istype`, `"[x]"` and `x.type` live here.
+    pub(crate) builtin_types: RefCell<HashMap<u32, BuiltinType>>,
+    /// Keyed values held by a `/savefile` datum: object id -> key -> value.
+    /// A savefile is BYOND's serialisation store (`f["key"] << v`,
+    /// `v >> f["key"]`, `f.ExportText("key")`), and TG's `icon2base64()` relies
+    /// on the icon-into-savefile round trip.
+    pub(crate) savefiles: RefCell<HashMap<u32, HashMap<String, Val>>>,
+    /// The path each `/savefile` was created with.
+    pub(crate) savefile_paths: RefCell<HashMap<u32, String>>,
+    /// The most recent savefile subscript, as `(object, key)`. `Index` produces
+    /// a plain value, so the following `<<`/`>>`/`ExportText` reads the slot
+    /// from here.
+    pub(crate) last_savefile_slot: RefCell<Option<(u32, String)>>,
+    /// `world.SetConfig` storage: config set -> parameter -> value.
+    pub(crate) config_sets: RefCell<HashMap<String, HashMap<String, Val>>>,
     pub(crate) class_inits: Vec<u32>,
     pub(crate) parents_rc: Rc<Vec<u32>>,
     pub(crate) class_tags_rc: Rc<Vec<u8>>,
@@ -1366,6 +1412,18 @@ pub(crate) struct Vm<'a> {
     pub(crate) missing: RefCell<std::collections::HashSet<u32>>,
 }
 
+/// The type path a `0x24` built-in type id names.
+///
+/// `dm.exe` emits these as a small integer instead of a string; a savefile is
+/// id 0 (verified by disassembling `new /savefile()`). The generator, regex,
+/// matrix and database datums are compiled as real DMB classes, so only ids seen
+/// in practice are mapped. An unknown id stays unmapped rather than guessing.
+pub(crate) fn builtin_type_path(id: u32) -> Option<&'static str> {
+    match id {
+        0 => Some("/savefile"),
+        _ => None,
+    }
+}
 pub(crate) fn class_type_tag(path: &str) -> u8 {
     if path.starts_with("/mob") {
         0x08

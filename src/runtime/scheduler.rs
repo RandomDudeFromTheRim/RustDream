@@ -1,7 +1,7 @@
 //! Suspended call chains and task scheduling.
 
 use super::state::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Default)]
 struct InitCalls {
@@ -470,6 +470,52 @@ impl<'a> Vm<'a> {
             let Some(task) = next else { break };
             self.resume_chain(task.frames);
         }
+    }
+
+    /// One line of live container sizes, for diagnosing memory growth.
+    /// Gated behind `RUSTYOND_MEM_LOG` so it costs nothing in normal runs.
+    pub(crate) fn log_memory(&self, label: &str) {
+        if std::env::var_os("RUSTYOND_MEM_LOG").is_none() {
+            return;
+        }
+        let objects = self.objects.borrow().len();
+        let fields: usize = self.objects.borrow().iter().map(|o| o.fields.len()).sum();
+        let lists = self.dmlists.borrow().len();
+        let list_items: usize = self.dmlists.borrow().iter().map(Vec::len).sum();
+        let assoc = self.assoc.borrow().len();
+        let dyn_strings = self.dyn_strings.borrow().len();
+        let (pending, pending_frames, pending_stack) = {
+            let p = self.pending.borrow();
+            (
+                p.len(),
+                p.iter().map(|t| t.frames.len()).sum::<usize>(),
+                p.iter().flat_map(|t| t.frames.iter()).map(|c| c.stack.len()).sum::<usize>(),
+            )
+        };
+        let errors = self.err_log.borrow().len();
+        // Which classes dominate, so a runaway allocation names itself instead
+        // of showing up only as a field count.
+        let mut by_class: HashMap<usize, usize> = HashMap::new();
+        for slot in self.objects.borrow().iter() {
+            *by_class.entry(slot.class_id as usize).or_insert(0) += 1;
+        }
+        let mut top: Vec<(usize, usize)> = by_class.into_iter().collect();
+        top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let top_text: String = top
+            .iter()
+            .take(5)
+            .map(|(class, count)| {
+                format!(
+                    "{}={count}",
+                    self.class_paths.get(*class).map_or("?", String::as_str)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[mem] {label} tick={} objects={objects} fields={fields} lists={lists} items={list_items} assoc={assoc} dynstrings={dyn_strings} pending={pending} frames={pending_frames} stackvals={pending_stack} errlog={errors} | {top_text}",
+            self.now.get()
+        );
     }
 
     /// Remove and return every queued client message (net loop side).

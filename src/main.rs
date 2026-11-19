@@ -2062,6 +2062,11 @@ fn run() {
             master_completed: Cell::new(None),
             proc_calls: Cell::new(0),
             type_field,
+            builtin_types: RefCell::new(HashMap::new()),
+            savefiles: RefCell::new(HashMap::new()),
+            savefile_paths: RefCell::new(HashMap::new()),
+            last_savefile_slot: RefCell::new(None),
+            config_sets: RefCell::new(HashMap::new()),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
@@ -2259,6 +2264,7 @@ fn run() {
                         vm.drain();
                         vm.advance_tick();
                         vm.drain();
+                        vm.log_memory("serve-tick");
                         sync_client_views(&vm, &mut server);
                         if !world_refreshed && vm.master_completed.get().is_some() {
                             let fresh = net::wire::from_vm(&vm, &wire_resources);
@@ -2284,6 +2290,7 @@ fn run() {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
                         vm.drain();
                         vm.advance_tick();
+                        vm.log_memory("boot-tick");
                     }
                     if let Some(tick) = vm.master_completed.get() {
                         vm.boot_progress("master_ready", true, None);
@@ -2478,6 +2485,11 @@ fn run() {
             master_completed: Cell::new(None),
             proc_calls: Cell::new(0),
             type_field,
+            builtin_types: RefCell::new(HashMap::new()),
+            savefiles: RefCell::new(HashMap::new()),
+            savefile_paths: RefCell::new(HashMap::new()),
+            last_savefile_slot: RefCell::new(None),
+            config_sets: RefCell::new(HashMap::new()),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
