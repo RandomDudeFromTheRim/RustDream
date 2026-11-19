@@ -183,6 +183,11 @@ pub(crate) struct Frame {
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
     pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
+    pub(crate) strings: Rc<Vec<String>>,
+    pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
+    pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
+    pub(crate) key_ids: Rc<Vec<u32>>,
+    pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) iters: Vec<IterState>,
     pub(crate) saved_iters: Vec<IterState>,
     /// Interned string id of `len`, the only built-in var a list carries.
@@ -864,6 +869,107 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
     }
 }
 
+fn intern_text(f: &Frame, text: String) -> u32 {
+    let mut map = f.intern.borrow_mut();
+    if map.is_empty() {
+        for (i, known) in f.strings.iter().enumerate() {
+            map.entry(known.clone()).or_insert(i as u32);
+        }
+    }
+    if let Some(&id) = map.get(&text) {
+        return id;
+    }
+    let base = f.strings.len() as u32;
+    let mut dynamic = f.dyn_strings.borrow_mut();
+    dynamic.push(text.clone());
+    let id = base + dynamic.len() as u32 - 1;
+    drop(dynamic);
+    map.insert(text, id);
+    id
+}
+
+/// The two values stored by BYOND's linked `mob.key`/`mob.ckey` vars. Both
+/// assignments take the same path: the original text becomes `key`, its
+/// canonical `ckey()` form becomes `ckey`. Non-text and empty values clear both.
+pub(crate) fn identity_values(f: &Frame, val: Val) -> (Val, Val) {
+    if val.tag != 0x06 {
+        return (Val::null(), Val::null());
+    }
+    let text = if let Some(text) = f.strings.get(val.data as usize) {
+        text.clone()
+    } else {
+        val.data
+            .checked_sub(f.strings.len() as u32)
+            .and_then(|i| f.dyn_strings.borrow().get(i as usize).cloned())
+            .unwrap_or_default()
+    };
+    if text.is_empty() {
+        return (Val::null(), Val::null());
+    }
+    let ckey = intern_text(f, super::text::ckey(&text));
+    (val, Val { tag: 0x06, data: ckey })
+}
+
+fn is_mob_object(f: &Frame, oid: usize) -> bool {
+    f.objects.borrow().get(oid).is_some_and(|slot| {
+        matches!(f.class_tags.get(slot.class_id as usize), Some(&0x08))
+    })
+}
+
+/// Apply a key/ckey write to one mob, including BYOND's uniqueness rule:
+/// another mob holding the same canonical key loses it.
+pub(crate) fn set_mob_identity(
+    objects: &RefCell<Vec<ObjSlot>>,
+    class_tags: &[u8],
+    key_ids: &[u32],
+    ckey_ids: &[u32],
+    mob_id: u32,
+    key: Val,
+    ckey: Val,
+) {
+    let duplicates: Vec<u32> = if ckey.tag == 0x06 {
+        let objs = objects.borrow();
+        objs.iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let i = i as u32;
+                if i == mob_id || class_tags.get(slot.class_id as usize) != Some(&0x08) {
+                    return None;
+                }
+                ckey_ids
+                    .iter()
+                    .any(|id| {
+                        slot.fields
+                            .get(id)
+                            .is_some_and(|v| v.tag == 0x06 && v.data == ckey.data)
+                    })
+                    .then_some(i)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut objs = objects.borrow_mut();
+    for duplicate in duplicates {
+        if let Some(slot) = objs.get_mut(duplicate as usize) {
+            for id in key_ids {
+                slot.fields.insert(*id, Val::null());
+            }
+            for id in ckey_ids {
+                slot.fields.insert(*id, Val::null());
+            }
+        }
+    }
+    if let Some(slot) = objs.get_mut(mob_id as usize) {
+        for id in key_ids {
+            slot.fields.insert(*id, key);
+        }
+        for id in ckey_ids {
+            slot.fields.insert(*id, ckey);
+        }
+    }
+}
+
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
     match v {
         Var::SetCache(lhs, rhs) => {
@@ -962,6 +1068,19 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             if let Some(o) = field_target(f) {
                 if id == f.loc_id_spatial && matches!(object_tag(f, o as u32), 0x08 | 0x09) {
                     set_loc(f, o as u32, val);
+                    return;
+                }
+                if (f.key_ids.contains(&id) || f.ckey_ids.contains(&id)) && is_mob_object(f, o) {
+                    let (key, ckey) = identity_values(f, val);
+                    set_mob_identity(
+                        f.objects.as_ref(),
+                        f.class_tags.as_slice(),
+                        f.key_ids.as_slice(),
+                        f.ckey_ids.as_slice(),
+                        o as u32,
+                        key,
+                        ckey,
+                    );
                     return;
                 }
                 let mut objs = f.objects.borrow_mut();
@@ -1126,6 +1245,9 @@ pub(crate) enum Outbound {
     /// only. The client's reply resumes the parked proc through `Vm::resolve_winget`.
     /// `flag` is 0 for winget, 1 for winexists.
     WinGet { client: u32, control: String, prop: String, req: u32, flag: u8 },
+    /// A DM `/client` object was destroyed (setting the attached mob's key
+    /// empty); the net loop closes the matching connection.
+    Disconnect { client: u32 },
 }
 
 pub(crate) enum Outcome {
@@ -1152,6 +1274,9 @@ pub(crate) struct Vm<'a> {
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
     pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
     pub(crate) strings: &'a [String],
+    pub(crate) strings_rc: Rc<Vec<String>>,
+    pub(crate) key_ids: Rc<Vec<u32>>,
+    pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) string_raw: &'a [Vec<u8>],
     pub(crate) class_paths: &'a [String],
     pub(crate) class_parents: &'a [u32],
@@ -1169,10 +1294,14 @@ pub(crate) struct Vm<'a> {
     pub(crate) winget_next: Cell<u32>,
     /// Interned string id of the `client` field, for mob → client routing.
     pub(crate) client_field: u32,
+    /// Interned string ids of the `mob` field, for client → mob assignment.
+    pub(crate) mob_ids: Rc<Vec<u32>>,
+    /// VM ids of live `/client` objects, newest last.
+    pub(crate) vm_clients: RefCell<Vec<u32>>,
     pub(crate) now: Cell<u64>,
     pub(crate) rng: Cell<u64>,
-    pub(crate) dyn_strings: RefCell<Vec<String>>,
-    pub(crate) intern: RefCell<HashMap<String, u32>>,
+    pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
+    pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
     pub(crate) base_dir: String,
     pub(crate) cur_proc: Cell<usize>,
     pub(crate) call_stack: RefCell<Vec<usize>>,

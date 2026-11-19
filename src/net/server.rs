@@ -291,6 +291,9 @@ pub struct Server {
     /// Resources stamped after boot (browse_rsc of files outside the .rsc).
     /// Their ordinals continue after `config.resources`.
     dynamic_resources: Vec<ResourceFile>,
+    /// VM `/client` ids whose wire connection closed, waiting for the VM to run
+    /// their `/client/Del` and destroy the object.
+    closed_clients: Vec<u32>,
 }
 
 impl Server {
@@ -301,6 +304,7 @@ impl Server {
             listener, config: Arc::new(config), clients: Vec::new(), hook: None, world: None,
             verbs: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), dynamic_resources: Vec::new(),
+            closed_clients: Vec::new(),
         })
     }
 
@@ -361,6 +365,24 @@ impl Server {
     /// The VM `/client` object owned by a connection, for verb routing.
     pub fn vm_client_for(&self, connection: u64) -> Option<u32> {
         self.clients.iter().find(|c| c.conn_id == connection)?.vm_client
+    }
+
+    /// VM clients whose connection closed since the previous call.
+    pub fn take_closed_clients(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.closed_clients)
+    }
+
+    /// Close the connection owned by one VM `/client` (a DM-side kick such as
+    /// setting the attached mob's key empty).
+    pub fn disconnect_vm_client(&mut self, object: u32) -> bool {
+        let Some(i) = self.clients.iter().position(|c| c.vm_client == Some(object)) else {
+            return false;
+        };
+        let mut client = self.clients.remove(i);
+        client.send(S2C_DISCONNECT, &[]);
+        let _ = client.flush();
+        eprintln!("[net] kicked {} ({:?})", client.addr, client.connected.elapsed());
+        true
     }
 
     /// Send a frame to the clients a VM outbound action targets: the ids name
@@ -596,6 +618,9 @@ impl Server {
 
         for i in closed.into_iter().rev() {
             let c = self.clients.remove(i);
+            if let Some(object) = c.vm_client {
+                self.closed_clients.push(object);
+            }
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
         }
 

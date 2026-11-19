@@ -287,11 +287,15 @@ fn start_client(vm: &Vm<'_>, login: &net::server::ClientLogin) -> Option<u32> {
     ] {
         vm.set_field_by_name(client, name, value);
     }
+    vm.vm_clients.borrow_mut().push(client_id);
+    // BYOND hands `/client/New` the existing world mob with this key as `usr`,
+    // so a reconnect can tell it is reusing an old mob.
+    let usr = vm.login_mob_hint(client);
     let new_proc = vm.proc_index.get("/client/New")
         .or_else(|| vm.proc_index.get("/client/proc/New"))
         .copied()
         .or_else(|| vm.find_new_proc(client_class))?;
-    match vm.call_as(new_proc, vec![Val::null()], 0, client, client) {
+    match vm.call_as(new_proc, vec![Val::null()], 0, client, usr) {
         Ok(_) => eprintln!(
             "[net] /client/New started connection={} object={client_id}",
             login.connection
@@ -524,6 +528,9 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 Outbound::WinGet { client, control, prop, req, flag } => {
                     eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
                 }
+                Outbound::Disconnect { client } => {
+                    eprintln!("[out] disconnect target={client}");
+                }
             }
         }
         match action {
@@ -561,6 +568,9 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
             }
             Outbound::WinGet { client, control, prop, req, flag } => {
                 server.send_winget_query(client, &control, &prop, req, flag);
+            }
+            Outbound::Disconnect { client } => {
+                server.disconnect_vm_client(client);
             }
         }
     }
@@ -1169,6 +1179,9 @@ fn run() {
         strings.push(system_type_text.to_string());
         string_raw.push(system_type_text.as_bytes().to_vec());
     }
+    // Frames share the immutable string table and the dynamic-string interner, so
+    // field-level built-ins (mob key/ckey) can canonicalize text without a Vm.
+    let strings = Rc::new(strings);
 
     let mut defaults: Vec<Vec<(u32, Val)>> = Vec::new();
     let id_of = |name: &str| {
@@ -1591,6 +1604,19 @@ fn run() {
         .iter()
         .position(|s| s == "vars")
         .map_or(0xFFFF, |i| i as u32);
+    let string_ids = |name: &str| -> Rc<Vec<u32>> {
+        Rc::new(
+            strings
+                .iter()
+                .enumerate()
+                .filter(|(_, text)| text.as_str() == name)
+                .map(|(i, _)| i as u32)
+                .collect(),
+        )
+    };
+    let key_ids = string_ids("key");
+    let ckey_ids = string_ids("ckey");
+    let mob_ids = string_ids("mob");
     let mut builtin_var_ids: HashMap<u8, Vec<u32>> = HashMap::new();
     {
         let resolve = |names: &[&str]| -> Vec<u32> {
@@ -1900,7 +1926,7 @@ fn run() {
             }
         }
         let mut vm = Vm {
-            regex_store: RegexStore::new(&strings),
+            regex_store: RegexStore::new(strings.as_slice()),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
                 dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), icons: Default::default(),
@@ -1944,7 +1970,10 @@ fn run() {
             objects: objects.clone(),
             dmlists: lists_h.clone(),
             assoc: assoc_h.clone(),
-            strings: &strings,
+            strings: strings.as_slice(),
+            strings_rc: strings.clone(),
+            key_ids: key_ids.clone(),
+            ckey_ids: ckey_ids.clone(),
             string_raw: &string_raw,
             class_paths: &class_paths,
             class_parents: &class_parents,
@@ -1959,10 +1988,12 @@ fn run() {
             outbound: RefCell::new(Vec::new()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
+            mob_ids: mob_ids.clone(),
+            vm_clients: RefCell::new(Vec::new()),
             now: Cell::new(0),
             rng: Cell::new(0x2545F4914F6CDD1D),
-            dyn_strings: RefCell::new(Vec::new()),
-            intern: RefCell::new(HashMap::new()),
+            dyn_strings: Rc::new(RefCell::new(Vec::new())),
+            intern: Rc::new(RefCell::new(HashMap::new())),
             base_dir: base_dir.clone(),
             cur_proc: Cell::new(usize::MAX),
             call_stack: RefCell::new(Vec::new()),
@@ -2059,7 +2090,7 @@ fn run() {
                 if config.own_login {
                     config.verb_frames = build_verb_frames(
                         &proc_infos,
-                        &strings,
+                        strings.as_slice(),
                         &lists,
                         &verb_proc_ids,
                         &captured_tails_by_proc,
@@ -2100,6 +2131,17 @@ fn run() {
                     if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
                         eprintln!("[net] server error: {e}");
                         break;
+                    }
+                    // A dropped connection runs the DMB's `/client/Del` and the
+                    // built-in detach, which calls `mob.Logout()` and leaves the
+                    // mob's key in place for a later reconnect.
+                    let gone = server.take_closed_clients();
+                    if !gone.is_empty() {
+                        for client in gone {
+                            vm.client_gone(client);
+                        }
+                        vm.drain();
+                        flush_outbound(&mut server, &vm);
                     }
                     // Each login gets its own `/client` and its own mob. Bind the
                     // object before running New so winset/winget output reaches
@@ -2250,7 +2292,7 @@ fn run() {
 
     if !exec_seq.is_empty() {
         let vm = Vm {
-            regex_store: RegexStore::new(&strings),
+            regex_store: RegexStore::new(strings.as_slice()),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
                 dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), icons: Default::default(),
@@ -2294,7 +2336,10 @@ fn run() {
             objects: objects.clone(),
             dmlists: lists_h.clone(),
             assoc: assoc_h.clone(),
-            strings: &strings,
+            strings: strings.as_slice(),
+            strings_rc: strings.clone(),
+            key_ids: key_ids.clone(),
+            ckey_ids: ckey_ids.clone(),
             string_raw: &string_raw,
             class_paths: &class_paths,
             class_parents: &class_parents,
@@ -2309,10 +2354,12 @@ fn run() {
             outbound: RefCell::new(Vec::new()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
+            mob_ids: mob_ids.clone(),
+            vm_clients: RefCell::new(Vec::new()),
             now: Cell::new(0),
             rng: Cell::new(0x2545F4914F6CDD1D),
-            dyn_strings: RefCell::new(Vec::new()),
-            intern: RefCell::new(HashMap::new()),
+            dyn_strings: Rc::new(RefCell::new(Vec::new())),
+            intern: Rc::new(RefCell::new(HashMap::new())),
             base_dir: base_dir.clone(),
             cur_proc: Cell::new(usize::MAX),
             call_stack: RefCell::new(Vec::new()),

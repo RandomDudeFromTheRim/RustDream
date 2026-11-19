@@ -55,6 +55,14 @@ coordinate reproduced. This is the gate to a real headless round.
 
 ## P4 — Runtime correctness/performance cleanup
 
+- [ ] Mob binding transfer: setting `mob.client` or `mob.key`/`mob.ckey` currently only writes
+      that field; it does not move an attached client (`client.mob`, `Logout()` on the old mob,
+      `Login()` on the new one). The identity vars and login seeding are probed in
+      `tests/probes_diff/keyckey`; TG's `PossessByPlayer` and `new_mob.key = key` need the
+      transfer half.
+- [ ] `GLOB.vars` aliasing: dd.exe makes `.vars` on a global datum read/write the live global
+      slot; this runtime builds a detached copy, so `GLOB.vars["admin_datums"]` is empty.
+      Normal field access is unaffected.
 - [ ] Associate-list model remaining edges: typed iteration/aliasing, `Cut`/`Copy` on mixed
       positional/assoc lists, `+=` aliasing; extend `probe/assocdiag` into the differential suite.
 - [ ] Icon/image system gaps: icon animation delays, image appearance coverage, GAGS; compare with

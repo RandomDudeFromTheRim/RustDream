@@ -1,6 +1,6 @@
-# RUNTIME STATUS — 2026-11-18
+# RUNTIME STATUS — 2026-11-19
 
-## START HERE (current state, 2026-11-18)
+## START HERE (current state, 2026-11-19)
 
 **Goal:** /tg/station running on this runtime, with stock DreamSeeker connecting. The
 runtime must be **64-bit**; 32-bit builds are ruled out.
@@ -10,7 +10,8 @@ runtime must be **64-bit**; 32-bit builds are ruled out.
 A clean 300 s /tg/station boot initializes the whole map and logs **`MC initialized at tick
 127` (195 s)**, with **16,956 runtime errors at 1,015 distinct sites** (silent-fallback sweep,
 after `0f8edf2`). Distinct sites went up on purpose: gaps that used to return null now report.
-The differential suite is at 336/341 (two known `textmath` HTML-entity failures, three N/A).
+The differential suite is at 346/349 (three N/A: two `controlflow` DRIVER rows and `strings`
+T17, where dd.exe itself errors).
 The OpenDream corpus is at 303/467.
 
 ### Live client login (uncommitted, 2026-11-18)
@@ -83,12 +84,23 @@ preferences, tgui and persistent-client state; no objects or fields are faked fo
   `tag = "mob_[next_mob_id++]"` with `DF_USE_TAG`. This fixed weakref resolution:
   `verb_callback/InvokeAsync` now reaches `on_act_message` → `SSvote.ui_act` →
   `initiate_vote` → `can_vote_start` instead of returning on a null weakref.
-- Vote Restart still aborts at `vote.dm:211`: `ALLOW_VOTE_RESTART` is commented out in
-  `config.txt` (flag defaults `FALSE`) and `forced = !!GLOB.admin_datums[voter.ckey]`
-  is false. The admin datum is created (`"guest's admin datum (!localhost!)"`) and
-  localhost admin is expected, but `field_by_name(GLOB, "admin_datums")` returns null —
-  the remaining bug is in how GLOB global vars are exposed/indexed, not in ckey or verb
-  dispatch. This is the current blocker.
+- Vote Restart's admin check was blocked by the missing built-in `mob.key`/`mob.ckey`
+  semantics. `vote.dm:430` tests `forced = !!GLOB.admin_datums[voter.ckey]`; `voter` is
+  the player's mob, and the runtime seeded `client.key`/`client.ckey` at connection but
+  never copied them to the mob, so `voter.ckey` was null while the admin datum was
+  correctly keyed by `guest`. `src/runtime/state.rs` now implements BYOND's linked
+  identity vars: writing either var sets both (`ckey` is canonicalized with `ckey()`),
+  non-text and empty values clear both, comparison is canonical, and a duplicate key
+  clears the other mob's identity. The built-in login (`src/runtime/client.rs`) binds
+  the mob's identity from the client. Oracle coverage: `tests/probes_diff/keyckey`
+  (8/8 against dd.exe).
+- Known gap in the same area: setting `mob.client` or `mob.key`/`mob.ckey` only writes that
+  field; BYOND moves the player (updates `client.mob`, clears the old mob, calls
+  `Logout()`/`Login()`). TG's `PossessByPlayer` / `new_mob.key = key` paths need it.
+- `GLOB.vars` still diverges from dd.exe: `GLOB.vars["admin_datums"]` reads back empty
+  and writes do not reach the live global, while dd.exe aliases `.vars` to the live
+  storage. Normal `GLOB.admin_datums` field access is correct and is what the admin and
+  vote code uses; this is tracked as a separate fidelity bug.
 
 Still pending: preference default writes, `getviewsize`, `/sound` construction, asset
 cache and `0x7` in `/client/verb/wiki`. Movement remains deferred because TG uses a

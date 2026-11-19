@@ -102,7 +102,21 @@ impl<'a> Vm<'a> {
                         Ok(mob) => mob,
                         Err(error) => return Some(Err(error)),
                     };
-                    return Some(self.call_mob_login(src, mob, depth));
+                    let login = self.call_mob_login(src, mob, depth, f);
+                    if name == "Login" {
+                        return Some(login);
+                    }
+                    // dd.exe's built-in `/client/New` returns the chosen mob
+                    // (or null to reject the connection); TG does `. = ..()`
+                    // and reads the result.
+                    return Some(login.map(|_| mob));
+                }
+                "Del" => {
+                    // BYOND's built-in `/client/Del` disconnects the client from
+                    // its mob, calling `mob.Logout()` while the mob keeps its key
+                    // (that is what a later reconnect matches on).
+                    self.detach_client(src, depth);
+                    return Some(Ok(Val::null()));
                 }
                 "Topic" => {
                     // BYOND's built-in `/client/Topic(href, href_list, hsrc, ...)`
@@ -135,12 +149,10 @@ impl<'a> Vm<'a> {
             if wire_log() {
                 eprintln!("[client] built-in mob Login object={}", src.data);
             }
-            // `/mob/Login`'s built-in parent only needs to expose the client on
-            // the mob; TG's override does the rest.
-            let usr = f.usr;
-            if self.class_is_client_of(usr) {
-                self.set_field_by_name(src, "client", usr);
-            }
+            // `/mob/Login`'s built-in parent points the stat panel at this mob
+            // and puts a locationless mob near (1,1,1).
+            let client = self.field_by_name(src, "client").unwrap_or(Val::null());
+            self.builtin_login_basics(client, src, f);
             return Some(Ok(Val::null()));
         }
         if name == "Logout" && self.class_is_mob(class) {
@@ -152,12 +164,36 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// BYOND's default `client/New` body: reuse `client.mob`, else the existing
+    /// world mob with the player's ckey, else a prototype mob of a type whose
+    /// `key` default matches, else a fresh `world.mob`.
     fn client_mob(&self, client: Val, depth: usize) -> Option<Result<Val, String>> {
         if let Some(mob) = self.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
             if wire_log() {
                 eprintln!("[client] built-in New reusing client.mob object={}", mob.data);
             }
             return Some(Ok(mob));
+        }
+        if let Some(ckey) = self.client_ckey(client) {
+            if let Some(mob) = self.find_mob_by_ckey(&ckey) {
+                if wire_log() {
+                    eprintln!("[client] built-in New reusing world mob object={}", mob.data);
+                }
+                self.bind_client_mob(client, mob);
+                return Some(Ok(mob));
+            }
+            if let Some(class) = self.prototype_mob_class(&ckey) {
+                if wire_log() {
+                    eprintln!("[client] built-in New creating prototype mob class={class}");
+                }
+                let mob = match self.new_mob(class, depth) {
+                    Some(Ok(mob)) => mob,
+                    Some(Err(error)) => return Some(Err(error)),
+                    None => return None,
+                };
+                self.bind_client_mob(client, mob);
+                return Some(Ok(mob));
+            }
         }
         let class = self.world_mob_class()?;
         if wire_log() {
@@ -168,23 +204,460 @@ impl<'a> Vm<'a> {
             Some(Err(error)) => return Some(Err(error)),
             None => return None,
         };
-        self.set_field_by_name(client, "mob", mob);
-        if self.field_by_name(client, "eye").is_none_or(|v| v.tag == 0x00) {
-            self.set_field_by_name(client, "eye", mob);
-        }
+        self.bind_client_mob(client, mob);
         Some(Ok(mob))
     }
 
-    fn call_mob_login(&self, client: Val, mob: Val, depth: usize) -> Result<Val, String> {
+    fn bind_client_mob(&self, client: Val, mob: Val) {
+        // `statobj` and `eye` default to the mob as well; `call_mob_login` sets
+        // them just before running the DMB's `Login()`.
+        self.set_field_by_name(client, "mob", mob);
+    }
+
+    /// The mob `client/New` should receive as `usr`: the existing world mob with
+    /// this player's key, if one exists.
+    pub(crate) fn login_mob_hint(&self, client: Val) -> Val {
+        self.client_ckey(client)
+            .and_then(|ckey| self.find_mob_by_ckey(&ckey))
+            .unwrap_or_else(Val::null)
+    }
+
+    fn client_ckey(&self, client: Val) -> Option<String> {
+        let ckey = self.field_by_name(client, "ckey")?;
+        (ckey.tag == 0x06).then(|| self.string_of(ckey.data))
+    }
+
+    fn find_mob_by_ckey(&self, ckey: &str) -> Option<Val> {
+        let objects = self.objects.borrow();
+        for (i, slot) in objects.iter().enumerate() {
+            if self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08) {
+                continue;
+            }
+            // Compare canonically: a mob may carry only a `key` (class default
+            // or a savefile-created NPC waiting for its player).
+            let matches = self.ckey_ids.iter().any(|id| {
+                slot.fields
+                    .get(id)
+                    .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == ckey)
+            }) || self.key_ids.iter().any(|id| {
+                slot.fields
+                    .get(id)
+                    .is_some_and(|v| v.tag == 0x06 && super::text::ckey(&self.string_of(v.data)) == ckey)
+            });
+            if matches {
+                return Some(Val::object(i as u32));
+            }
+        }
+        None
+    }
+
+    /// A mob type whose `key`/`ckey` class default carries this player's key.
+    /// BYOND treats that as a prototype the player should log into.
+    fn prototype_mob_class(&self, ckey: &str) -> Option<u32> {
+        for (class, defaults) in self.class_defaults.iter().enumerate() {
+            if !self.class_is_mob(class as u32) {
+                continue;
+            }
+            let matches = defaults.iter().any(|(id, v)| {
+                v.tag == 0x06
+                    && ((self.ckey_ids.contains(id) && self.string_of(v.data) == ckey)
+                        || (self.key_ids.contains(id)
+                            && super::text::ckey(&self.string_of(v.data)) == ckey))
+            });
+            if matches {
+                return Some(class as u32);
+            }
+        }
+        None
+    }
+
+    fn call_mob_login(&self, client: Val, mob: Val, depth: usize, f: &Frame) -> Result<Val, String> {
         self.set_field_by_name(mob, "client", client);
+        self.seed_mob_identity(mob, client);
+        // dd.exe points the stat panel and the map at the new mob before
+        // Login() runs, and does not wait for a sleeping Login(): the code that
+        // triggered the login (client/New, a transfer) keeps running.
+        self.set_field_by_name(client, "statobj", mob);
+        self.set_field_by_name(client, "eye", mob);
+        let suspended = self.suspended.replace(false);
+        let result = self.finish_mob_login(client, mob, depth, f);
+        self.suspended.set(suspended);
+        result
+    }
+
+    /// The body of BYOND's built-in `/mob/Login`: `client.statobj = src`, and a
+    /// locationless mob is placed near (1,1,1).
+    fn builtin_login_basics(&self, client: Val, mob: Val, f: &Frame) {
+        if client.tag == 0x29 {
+            self.set_field_by_name(client, "statobj", mob);
+        }
+        if self.field_by_name(mob, "loc").is_none_or(|v| v.tag == 0x00)
+            && let Some(turf) = self.turf_at(1, 1, 1)
+        {
+            set_loc(f, mob.data, Val::object(turf));
+        }
+    }
+
+    fn finish_mob_login(&self, client: Val, mob: Val, depth: usize, f: &Frame) -> Result<Val, String> {
         let class = self.objects.borrow().get(mob.data as usize).map(|slot| slot.class_id as usize);
         let Some(proc) = class.and_then(|class| self.class_method(class, "Login")) else {
+            self.builtin_login_basics(client, mob, f);
             return Ok(Val::null());
         };
         if wire_log() {
-            eprintln!("[client] built-in New calling mob Login proc={proc} mob={} client={}", mob.data, client.data);
+            eprintln!("[client] calling mob Login proc={proc} mob={} client={}", mob.data, client.data);
         }
-        self.call_as(proc, Vec::new(), depth + 1, mob, client)
+        self.call_as(proc, Vec::new(), depth + 1, mob, mob)
+    }
+
+    /// Apply BYOND's player linkage for a write to `mob.key`, `mob.ckey` or
+    /// `mob.client`. Returns false when the field is none of those; the caller
+    /// then stores it normally.
+    pub(crate) fn assign_player_field(
+        &self,
+        f: &mut Frame,
+        owner: u32,
+        field: u32,
+        value: Val,
+        depth: usize,
+    ) -> Result<bool, String> {
+        let Some(class) = self.objects.borrow().get(owner as usize).map(|slot| slot.class_id) else {
+            return Ok(false);
+        };
+        if self.class_is_client(class) {
+            if self.mob_ids.contains(&field) {
+                self.assign_client_mob(f, owner, value, depth)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if !self.class_is_mob(class) {
+            return Ok(false);
+        }
+        let mob = Val::object(owner);
+        if field == self.client_field {
+            self.assign_mob_client(f, mob, value, depth)?;
+            return Ok(true);
+        }
+        if self.key_ids.contains(&field) || self.ckey_ids.contains(&field) {
+            self.assign_mob_key(f, mob, value, depth)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// `mob.key = value` / `mob.ckey = value`: store the linked pair, then move
+    /// the matching player's client onto this mob. An empty value kicks a
+    /// client already attached here (dd.exe: the client reference goes null on
+    /// the next statement and `Logout()` is not called).
+    fn assign_mob_key(&self, f: &mut Frame, mob: Val, value: Val, depth: usize) -> Result<(), String> {
+        let (key, ckey) = identity_values(f, value);
+        let attached = self.mob_client(mob);
+        if let Some(client) = attached
+            && ckey.tag != 0x06
+        {
+            self.kick_client(mob, client);
+            return Ok(());
+        }
+        self.store_mob_identity(mob, key, ckey);
+        if attached.is_none()
+            && ckey.tag == 0x06
+            && let Some(client) = self.client_by_ckey(ckey)
+        {
+            self.transfer_client(f, client, mob, key, ckey, depth)?;
+        }
+        Ok(())
+    }
+
+    /// `mob.client = value`: connect that client to this mob. dd.exe ignores a
+    /// null assignment on an already attached mob, so null is a no-op.
+    fn assign_mob_client(&self, f: &mut Frame, mob: Val, value: Val, depth: usize) -> Result<(), String> {
+        if value.tag != 0x29 {
+            return Ok(());
+        }
+        let is_client = self
+            .objects
+            .borrow()
+            .get(value.data as usize)
+            .is_some_and(|slot| self.class_is_client(slot.class_id));
+        if !is_client || self.mob_client(mob) == Some(value) {
+            return Ok(());
+        }
+        let key = self.field_by_name(value, "key").unwrap_or(Val::null());
+        let ckey = self.field_by_name(value, "ckey").unwrap_or(Val::null());
+        self.transfer_client(f, value, mob, key, ckey, depth)
+    }
+
+    /// `client.mob = value`: connect the client to a mob through the same
+    /// detach/attach sequence as `mob.client`. dd.exe clears the current mob
+    /// and calls its `Logout()` for a null (or non-mob) write, but leaves
+    /// `client.mob`, `statobj` and `eye` pointing at it.
+    fn assign_client_mob(&self, f: &mut Frame, client: u32, value: Val, depth: usize) -> Result<(), String> {
+        let client = Val::object(client);
+        let current = self.field_by_name(client, "mob").filter(|v| v.tag == 0x29);
+        let is_mob = value.tag == 0x29
+            && self
+                .objects
+                .borrow()
+                .get(value.data as usize)
+                .is_some_and(|slot| self.class_is_mob(slot.class_id));
+        if is_mob {
+            if current == Some(value) {
+                return Ok(());
+            }
+            let key = self.field_by_name(client, "key").unwrap_or(Val::null());
+            let ckey = self.field_by_name(client, "ckey").unwrap_or(Val::null());
+            return self.transfer_client(f, client, value, key, ckey, depth);
+        }
+        let Some(old) = current else {
+            return Ok(());
+        };
+        if wire_log() {
+            eprintln!("[client] client.mob=null Logout old={} client={}", old.data, client.data);
+        }
+        self.store_mob_identity(old, Val::null(), Val::null());
+        self.set_field_by_name(old, "client", Val::null());
+        self.call_mob_logout(old, depth);
+        Ok(())
+    }
+
+    /// Move one client between mobs in dd.exe's order: the old mob is cleared
+    /// before `Logout()`, the new mob owns its identity before `Login()`.
+    fn transfer_client(
+        &self,
+        f: &mut Frame,
+        client: Val,
+        new_mob: Val,
+        key: Val,
+        ckey: Val,
+        depth: usize,
+    ) -> Result<(), String> {
+        if let Some(old) = self.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
+            if old == new_mob {
+                self.store_mob_identity(new_mob, key, ckey);
+                // A write to the already-bound mob is inert, but after
+                // `client.mob = null` the dangling pointer stays set while the
+                // mob is detached; assigning it again re-runs `Login()`.
+                if self.mob_client(new_mob) == Some(client) {
+                    return Ok(());
+                }
+            } else {
+                set_mob_identity(
+                    self.objects.as_ref(),
+                    self.class_tags_rc.as_slice(),
+                    self.key_ids.as_slice(),
+                    self.ckey_ids.as_slice(),
+                    old.data,
+                    Val::null(),
+                    Val::null(),
+                );
+                self.set_field_by_name(old, "client", Val::null());
+                if wire_log() {
+                    eprintln!("[client] transfer Logout old={} client={}", old.data, client.data);
+                }
+                self.call_mob_logout(old, depth);
+            }
+        }
+        if wire_log() {
+            eprintln!("[client] transfer Login mob={} client={}", new_mob.data, client.data);
+        }
+        self.store_mob_identity(new_mob, key, ckey);
+        self.set_field_by_name(client, "mob", new_mob);
+        self.call_mob_login(client, new_mob, depth, f).map(|_| ())
+    }
+
+    /// Setting a connected mob's `key`/`ckey` empty detaches the client and
+    /// destroys it. dd.exe's order (round-3 oracle): clear `client.mob`, run
+    /// `/client/Del` with `usr == null` and `statobj` still set, clear the mob's
+    /// key/ckey/client, run `mob.Logout()`, then destroy the client. The wire
+    /// connection is closed at the next outbound flush.
+    fn kick_client(&self, mob: Val, client: Val) {
+        if wire_log() {
+            eprintln!("[client] kick mob={} client={}", mob.data, client.data);
+        }
+        self.set_field_by_name(client, "mob", Val::null());
+        let class = self.objects.borrow().get(client.data as usize).map(|slot| slot.class_id);
+        if let Some(proc) = class.and_then(|class| self.class_method(class as usize, "Del")) {
+            let suspended = self.suspended.replace(false);
+            let _ = self.call_as(proc, Vec::new(), 0, client, Val::null());
+            self.suspended.set(suspended);
+        }
+        set_mob_identity(
+            self.objects.as_ref(),
+            self.class_tags_rc.as_slice(),
+            self.key_ids.as_slice(),
+            self.ckey_ids.as_slice(),
+            mob.data,
+            Val::null(),
+            Val::null(),
+        );
+        self.set_field_by_name(mob, "client", Val::null());
+        self.call_mob_logout(mob, 0);
+        self.set_field_by_name(client, "statobj", Val::null());
+        self.set_field_by_name(client, "eye", Val::null());
+        self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
+        if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
+            slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
+        }
+        self.vm_clients.borrow_mut().retain(|&id| id != client.data);
+    }
+
+    /// Disconnect a client from its mob, calling the mob's `Logout()` while the
+    /// mob keeps its key (a later reconnect matches on that key). dd.exe leaves
+    /// `client.mob` pointing at the mob; only `statobj`, `eye` and the mob's
+    /// `client` are cleared.
+    pub(crate) fn detach_client(&self, client: Val, depth: usize) {
+        let Some(mob) = self.field_by_name(client, "mob").filter(|v| v.tag == 0x29) else {
+            return;
+        };
+        self.set_field_by_name(client, "statobj", Val::null());
+        self.set_field_by_name(client, "eye", Val::null());
+        if self.field_by_name(mob, "client") == Some(client) {
+            self.set_field_by_name(mob, "client", Val::null());
+            self.call_mob_logout(mob, depth);
+        }
+    }
+
+    /// A wire connection went away: run the DMB's `/client/Del` (TG's cleanup),
+    /// then the built-in detach, then destroy the VM client object.
+    pub(crate) fn client_gone(&self, client: u32) {
+        let object = Val::object(client);
+        let class = self.objects.borrow().get(client as usize).map(|slot| slot.class_id);
+        if class.is_none_or(|class| class == DELETED_CLASS) {
+            return;
+        }
+        if let Some(proc) = class.and_then(|class| self.class_method(class as usize, "Del")) {
+            let _ = self.call_as(proc, Vec::new(), 0, object, object);
+        }
+        self.detach_client(object, 0);
+        if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
+            slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
+        }
+        self.vm_clients.borrow_mut().retain(|&id| id != client);
+    }
+
+    fn call_mob_logout(&self, mob: Val, depth: usize) {
+        let class = self.objects.borrow().get(mob.data as usize).map(|slot| slot.class_id as usize);
+        if let Some(proc) = class.and_then(|class| self.class_method(class, "Logout")) {
+            // The engine does not wait for `Logout()`: a sleeping callback is
+            // resumed later while the transfer/logout sequence moves on.
+            let suspended = self.suspended.replace(false);
+            let _ = self.call_as(proc, Vec::new(), depth + 1, mob, mob);
+            self.suspended.set(suspended);
+        }
+    }
+
+    fn store_mob_identity(&self, mob: Val, key: Val, ckey: Val) {
+        set_mob_identity(
+            self.objects.as_ref(),
+            self.class_tags_rc.as_slice(),
+            self.key_ids.as_slice(),
+            self.ckey_ids.as_slice(),
+            mob.data,
+            key,
+            ckey,
+        );
+    }
+
+    fn mob_client(&self, mob: Val) -> Option<Val> {
+        let client = self.field_by_name(mob, "client")?;
+        if client.tag != 0x29 {
+            return None;
+        }
+        let is_client = self
+            .objects
+            .borrow()
+            .get(client.data as usize)
+            .is_some_and(|slot| self.class_is_client(slot.class_id));
+        is_client.then_some(client)
+    }
+
+    fn client_by_ckey(&self, ckey: Val) -> Option<Val> {
+        if ckey.tag != 0x06 {
+            return None;
+        }
+        let wanted = self.string_of(ckey.data);
+        let clients = self.vm_clients.borrow().clone();
+        let objects = self.objects.borrow();
+        for client in clients.into_iter().rev() {
+            let Some(slot) = objects.get(client as usize) else { continue };
+            if slot.class_id == DELETED_CLASS {
+                continue;
+            }
+            let matches = self.ckey_ids.iter().any(|id| {
+                slot.fields
+                    .get(id)
+                    .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == wanted)
+            });
+            if matches {
+                return Some(Val::object(client));
+            }
+        }
+        None
+    }
+
+    /// BYOND binds a mob's `key`/`ckey` to the client as part of the built-in
+    /// login. TG reads `voter.ckey` (a mob var) for admin checks, so leaving the
+    /// mob copy null makes `GLOB.admin_datums[voter.ckey]` miss.
+    fn seed_mob_identity(&self, mob: Val, client: Val) {
+        if mob.tag != 0x29 || client.tag != 0x29 {
+            return;
+        }
+        // A reconnect reuses a mob that already owns its key text; BYOND only
+        // seeds a fresh mob from the client's copy. A key set by a class
+        // default still needs its canonical `ckey` companion.
+        let existing_key = self.field_by_name(mob, "key").unwrap_or(Val::null());
+        if existing_key.tag == 0x06 && !self.string_of(existing_key.data).is_empty() {
+            let ckey = self.field_by_name(mob, "ckey").unwrap_or(Val::null());
+            if ckey.tag == 0x06 && !self.string_of(ckey.data).is_empty() {
+                return;
+            }
+            let ckey = Val {
+                tag: 0x06,
+                data: self.alloc_string(super::text::ckey(&self.string_of(existing_key.data))),
+            };
+            self.store_mob_identity(mob, existing_key, ckey);
+            return;
+        }
+        let key = self.field_by_name(client, "key").unwrap_or(Val::null());
+        let (key, ckey) = if key.tag == 0x06 {
+            let text = self.string_of(key.data);
+            if text.is_empty() {
+                (Val::null(), Val::null())
+            } else {
+                let ckey = self
+                    .field_by_name(client, "ckey")
+                    .filter(|v| v.tag == 0x06)
+                    .unwrap_or_else(|| Val {
+                        tag: 0x06,
+                        data: self.alloc_string(super::text::ckey(&text)),
+                    });
+                (key, ckey)
+            }
+        } else {
+            (Val::null(), Val::null())
+        };
+        if wire_log() {
+            let text = |v: Val| if v.tag == 0x06 { self.string_of(v.data) } else { String::new() };
+            eprintln!(
+                "[client] mob identity mob={} client={} key={:?} ckey={:?}",
+                mob.data,
+                client.data,
+                text(key),
+                text(ckey)
+            );
+        }
+        set_mob_identity(
+            self.objects.as_ref(),
+            self.class_tags_rc.as_slice(),
+            self.key_ids.as_slice(),
+            self.ckey_ids.as_slice(),
+            mob.data,
+            key,
+            ckey,
+        );
     }
 
     fn world_mob_class(&self) -> Option<u32> {
@@ -265,15 +738,6 @@ impl<'a> Vm<'a> {
             .filter(|(_, text)| text.as_str() == name)
             .map(|(i, _)| base + i as u32));
         out
-    }
-
-    fn class_is_client_of(&self, value: Val) -> bool {
-        if value.tag != 0x29 {
-            return false;
-        }
-        self.objects.borrow().get(value.data as usize)
-            .map(|slot| self.class_is_client(slot.class_id))
-            .unwrap_or(false)
     }
 
     fn class_is_mob(&self, mut class: u32) -> bool {
