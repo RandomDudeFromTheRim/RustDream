@@ -1,0 +1,470 @@
+// valuesops differential probe, generated from a case list.
+// Each c<n> runs standalone under --exec; /world/New writes oracle_valuesops.txt.
+
+/datum/thing
+/proc/nan()
+	var/x = 1e38
+	x *= 1e10
+	return x - x
+/proc/show(n, list/L)
+	var/list/parts = list()
+	for(var/k in L)
+		parts += "[k]=[L[k]]"
+	return "[n]|[jointext(parts, ",")]"
+
+/proc/c1()
+	var/list/A = list("a"=1,"b"=2,"c"=3)
+	var/list/B = list("b"=4,"c"=5,"d"=6)
+	. = values_dot(A, B)
+	return "dot list('a'=1,'b'=2,'c'=3).list('b'=4,'c'=5,'d'=6)=[.]"
+
+/proc/c2()
+	var/list/A = list("a"="x","b"=2)
+	var/list/B = list("a"=3,"b"=2)
+	. = values_dot(A, B)
+	return "dot list('a'='x','b'=2).list('a'=3,'b'=2)=[.]"
+
+/proc/c3()
+	var/list/A = list(1,2,3)
+	var/list/B = list(1,2,3)
+	. = values_dot(A, B)
+	return "dot list(1,2,3).list(1,2,3)=[.]"
+
+/proc/c4()
+	var/list/A = list("a"=1,"b")
+	var/list/B = list("a"=2,"b"=5)
+	. = values_dot(A, B)
+	return "dot list('a'=1,'b').list('a'=2,'b'=5)=[.]"
+
+/proc/c5()
+	var/list/A = list("a"=1.5)
+	var/list/B = list("a"=-2)
+	. = values_dot(A, B)
+	return "dot list('a'=1.5).list('a'=-2)=[.]"
+
+/proc/c6()
+	var/list/A = list()
+	var/list/B = list()
+	. = values_dot(A, B)
+	return "dot list().list()=[.]"
+
+/proc/c7()
+	var/list/A = alist("a"=1,"b"=2)
+	var/list/B = list("a"=3,"b"=4)
+	. = values_dot(A, B)
+	return "dot alist('a'=1,'b'=2).list('a'=3,'b'=4)=[.]"
+
+/proc/c8()
+	var/list/A = alist("a"=1,"b"=2)
+	var/list/B = alist("b"=10)
+	. = values_dot(A, B)
+	return "dot alist('a'=1,'b'=2).alist('b'=10)=[.]"
+
+/proc/c9()
+	var/list/A = list("a"=nan())
+	var/list/B = list("a"=1)
+	. = values_dot(A, B)
+	return "dot list('a'=nan()).list('a'=1)=[.]"
+
+/proc/c10()
+	var/list/A = list("a"=null,"b"=2)
+	var/list/B = list("a"=4,"b"=null)
+	. = values_dot(A, B)
+	return "dot list('a'=null,'b'=2).list('a'=4,'b'=null)=[.]"
+
+/proc/c11()
+	var/list/A = list("a"="2")
+	var/list/B = list("a"=3)
+	. = values_dot(A, B)
+	return "dot list('a'='2').list('a'=3)=[.]"
+
+/proc/c12()
+	var/list/A = list("a"=1)
+	var/B = null
+	. = values_dot(A, B)
+	return "dot null=[.]"
+
+/proc/c13()
+	var/A = 5
+	var/B = 6
+	. = values_dot(A, B)
+	return "dot num=[.]"
+
+/proc/c14()
+	var/datum/thing/t = new
+	var/list/A = list()
+	A[t] = 3
+	var/list/B = list()
+	B[t] = 4
+	. = values_dot(A, B)
+	return "dot datum keys=[.]"
+
+/proc/c15()
+	var/list/A = list("a"=3,"b"=4)
+	. = values_dot(A, A)
+	return "dot self=[.]"
+
+/proc/c16()
+	var/list/L = list("a"=1,"b"=2,"c"=-4)
+	var/n = values_cut_under(L, 0)
+	. = show(n, L)
+	return "values_cut_under list('a'=1,'b'=2,'c'=-4) 0 None=[.]"
+
+/proc/c17()
+	var/list/L = list("a"=1,"b"=2,"c"=-4)
+	var/n = values_cut_under(L, 1, TRUE)
+	. = show(n, L)
+	return "values_cut_under list('a'=1,'b'=2,'c'=-4) 1 TRUE=[.]"
+
+/proc/c18()
+	var/list/L = list("a"=1,"b"=2,"c"=-4)
+	var/n = values_cut_under(L, 1, FALSE)
+	. = show(n, L)
+	return "values_cut_under list('a'=1,'b'=2,'c'=-4) 1 FALSE=[.]"
+
+/proc/c19()
+	var/list/L = list("a"="x","b"=5)
+	var/n = values_cut_under(L, 0)
+	. = show(n, L)
+	return "values_cut_under list('a'='x','b'=5) 0 None=[.]"
+
+/proc/c20()
+	var/list/L = list("a"=1,"b")
+	var/n = values_cut_under(L, 0)
+	. = show(n, L)
+	return "values_cut_under list('a'=1,'b') 0 None=[.]"
+
+/proc/c21()
+	var/list/L = list(1,2,3)
+	var/n = values_cut_under(L, 0)
+	. = show(n, L)
+	return "values_cut_under list(1,2,3) 0 None=[.]"
+
+/proc/c22()
+	var/list/L = list("x","y"=5)
+	var/n = values_cut_under(L, 0)
+	. = show(n, L)
+	return "values_cut_under list('x','y'=5) 0 None=[.]"
+
+/proc/c23()
+	var/list/L = list("a"=nan(),"b"=1)
+	var/n = values_cut_under(L, 0)
+	. = show(n, L)
+	return "values_cut_under list('a'=nan(),'b'=1) 0 None=[.]"
+
+/proc/c24()
+	var/list/L = alist("a"=1,"b"=-1)
+	var/n = values_cut_under(L, 0)
+	. = show(n, L)
+	return "values_cut_under alist('a'=1,'b'=-1) 0 None=[.]"
+
+/proc/c25()
+	var/list/L = list("a"=1,"b"=2)
+	var/n = values_cut_under(L, null)
+	. = show(n, L)
+	return "values_cut_under list('a'=1,'b'=2) null None=[.]"
+
+/proc/c26()
+	var/list/L = list("a"=-1,"b"=2)
+	var/n = values_cut_under(L, "5")
+	. = show(n, L)
+	return "values_cut_under list('a'=-1,'b'=2) '5' None=[.]"
+
+/proc/c27()
+	var/list/L = list("a"=0.5,"b"=0.4)
+	var/n = values_cut_under(L, 0.5, 1)
+	. = show(n, L)
+	return "values_cut_under list('a'=0.5,'b'=0.4) 0.5 1=[.]"
+
+/proc/c28()
+	var/list/L = list()
+	var/n = values_cut_under(L, 0)
+	. = show(n, L)
+	return "values_cut_under list() 0 None=[.]"
+
+/proc/c29()
+	var/list/L = list("a"=3,"b"=1,"c"=2,"d"=0)
+	var/n = values_cut_under(L, 2)
+	. = show(n, L)
+	return "values_cut_under list('a'=3,'b'=1,'c'=2,'d'=0) 2 None=[.]"
+
+/proc/c30()
+	var/list/L = list("a"=1,"b"=2)
+	var/n = values_cut_under(L, 10, "yes")
+	. = show(n, L)
+	return "values_cut_under list('a'=1,'b'=2) 10 'yes'=[.]"
+
+/proc/c31()
+	var/list/L = list("a"=1,"b"=2,"c"=-4)
+	var/n = values_cut_over(L, 0)
+	. = show(n, L)
+	return "values_cut_over list('a'=1,'b'=2,'c'=-4) 0 None=[.]"
+
+/proc/c32()
+	var/list/L = list("a"=1,"b"=2,"c"=-4)
+	var/n = values_cut_over(L, 1, TRUE)
+	. = show(n, L)
+	return "values_cut_over list('a'=1,'b'=2,'c'=-4) 1 TRUE=[.]"
+
+/proc/c33()
+	var/list/L = list("a"=1,"b"=2,"c"=-4)
+	var/n = values_cut_over(L, 1, FALSE)
+	. = show(n, L)
+	return "values_cut_over list('a'=1,'b'=2,'c'=-4) 1 FALSE=[.]"
+
+/proc/c34()
+	var/list/L = list("a"="x","b"=5)
+	var/n = values_cut_over(L, 0)
+	. = show(n, L)
+	return "values_cut_over list('a'='x','b'=5) 0 None=[.]"
+
+/proc/c35()
+	var/list/L = list("a"=1,"b")
+	var/n = values_cut_over(L, 0)
+	. = show(n, L)
+	return "values_cut_over list('a'=1,'b') 0 None=[.]"
+
+/proc/c36()
+	var/list/L = list(1,2,3)
+	var/n = values_cut_over(L, 0)
+	. = show(n, L)
+	return "values_cut_over list(1,2,3) 0 None=[.]"
+
+/proc/c37()
+	var/list/L = list("x","y"=5)
+	var/n = values_cut_over(L, 0)
+	. = show(n, L)
+	return "values_cut_over list('x','y'=5) 0 None=[.]"
+
+/proc/c38()
+	var/list/L = list("a"=nan(),"b"=1)
+	var/n = values_cut_over(L, 0)
+	. = show(n, L)
+	return "values_cut_over list('a'=nan(),'b'=1) 0 None=[.]"
+
+/proc/c39()
+	var/list/L = alist("a"=1,"b"=-1)
+	var/n = values_cut_over(L, 0)
+	. = show(n, L)
+	return "values_cut_over alist('a'=1,'b'=-1) 0 None=[.]"
+
+/proc/c40()
+	var/list/L = list("a"=1,"b"=2)
+	var/n = values_cut_over(L, null)
+	. = show(n, L)
+	return "values_cut_over list('a'=1,'b'=2) null None=[.]"
+
+/proc/c41()
+	var/list/L = list("a"=-1,"b"=2)
+	var/n = values_cut_over(L, "5")
+	. = show(n, L)
+	return "values_cut_over list('a'=-1,'b'=2) '5' None=[.]"
+
+/proc/c42()
+	var/list/L = list("a"=0.5,"b"=0.4)
+	var/n = values_cut_over(L, 0.5, 1)
+	. = show(n, L)
+	return "values_cut_over list('a'=0.5,'b'=0.4) 0.5 1=[.]"
+
+/proc/c43()
+	var/list/L = list()
+	var/n = values_cut_over(L, 0)
+	. = show(n, L)
+	return "values_cut_over list() 0 None=[.]"
+
+/proc/c44()
+	var/list/L = list("a"=3,"b"=1,"c"=2,"d"=0)
+	var/n = values_cut_over(L, 2)
+	. = show(n, L)
+	return "values_cut_over list('a'=3,'b'=1,'c'=2,'d'=0) 2 None=[.]"
+
+/proc/c45()
+	var/list/L = list("a"=1,"b"=2)
+	var/n = values_cut_over(L, 10, "yes")
+	. = show(n, L)
+	return "values_cut_over list('a'=1,'b'=2) 10 'yes'=[.]"
+
+/proc/c46()
+	var/L = 5
+	. = values_cut_under(L, 0)
+	return "cut non-list=[.]"
+
+/proc/c47()
+	var/L = null
+	. = values_cut_under(L, 0)
+	return "cut null=[.]"
+
+/proc/c48()
+	var/list/L = list("a","a","b")
+	L["b"] = -1
+	var/n = values_cut_under(L, 0)
+	. = "[show(n, L)]|len=[L.len]"
+	return "cut dup plain=[.]"
+
+/proc/c49()
+	var/list/L = list("a"=1,"b"=-2,"c"=3)
+	values_cut_under(L, 0)
+	. = "[L.len]|[L[1]]|[L[2]]"
+	return "cut len=[.]"
+
+/proc/c50()
+	var/list/L = list("a"=1,"b"=2,"c"=3)
+	. = values_product(L)
+	return "product list('a'=1,'b'=2,'c'=3)=[.]"
+
+/proc/c51()
+	var/list/L = list("a"=1,"b"=2,"c"=3)
+	. = values_sum(L)
+	return "sum list('a'=1,'b'=2,'c'=3)=[.]"
+
+/proc/c52()
+	var/list/L = list("a"=1.5,"b"="x")
+	. = values_product(L)
+	return "product list('a'=1.5,'b'='x')=[.]"
+
+/proc/c53()
+	var/list/L = list("a"=1.5,"b"="x")
+	. = values_sum(L)
+	return "sum list('a'=1.5,'b'='x')=[.]"
+
+/proc/c54()
+	var/list/L = list(1,2)
+	. = values_product(L)
+	return "product list(1,2)=[.]"
+
+/proc/c55()
+	var/list/L = list(1,2)
+	. = values_sum(L)
+	return "sum list(1,2)=[.]"
+
+/proc/c56()
+	var/list/L = list()
+	. = values_product(L)
+	return "product list()=[.]"
+
+/proc/c57()
+	var/list/L = list()
+	. = values_sum(L)
+	return "sum list()=[.]"
+
+/proc/c58()
+	var/list/L = alist("a"=2,"b"=5)
+	. = values_product(L)
+	return "product alist('a'=2,'b'=5)=[.]"
+
+/proc/c59()
+	var/list/L = alist("a"=2,"b"=5)
+	. = values_sum(L)
+	return "sum alist('a'=2,'b'=5)=[.]"
+
+/proc/c60()
+	var/list/L = list("a"=-2,"b"=0.5)
+	. = values_product(L)
+	return "product list('a'=-2,'b'=0.5)=[.]"
+
+/proc/c61()
+	var/list/L = list("a"=-2,"b"=0.5)
+	. = values_sum(L)
+	return "sum list('a'=-2,'b'=0.5)=[.]"
+
+/proc/c62()
+	var/list/L = list("a"=1,"b"=2)
+	var/n = values_cut_under(L, 1, 0.5)
+	. = show(n, L)
+	return "n2 cut inclusive half=[.]"
+
+/proc/c63()
+	var/list/L = list("a"=1,"b"=2)
+	var/n = values_cut_under(L, 1, "yes")
+	. = show(n, L)
+	return "n2 cut inclusive text=[.]"
+
+/proc/c64()
+	var/list/A = list("a"="x","b"=2)
+	var/list/B = list("a"=3,"b"="y")
+	. = values_dot(A, B)
+	return "n2 dot nonnum zero=[.]"
+
+/proc/c65()
+	var/list/A = list("a","a")
+	A["a"] = 2
+	var/list/B = list("a"=3)
+	. = values_dot(A, B)
+	return "n2 dot dup=[.]"
+
+/proc/c66()
+	var/list/A = list("a"=1)
+	A["a"] = null
+	var/list/B = list("a"=3)
+	. = values_dot(A, B)
+	return "n2 dot explicit null=[.]"
+
+/world/New()
+	var/f = "oracle_valuesops.txt"
+	text2file("C1=[c1()]\n", f)
+	text2file("C2=[c2()]\n", f)
+	text2file("C3=[c3()]\n", f)
+	text2file("C4=[c4()]\n", f)
+	text2file("C5=[c5()]\n", f)
+	text2file("C6=[c6()]\n", f)
+	text2file("C7=[c7()]\n", f)
+	text2file("C8=[c8()]\n", f)
+	text2file("C9=[c9()]\n", f)
+	text2file("C10=[c10()]\n", f)
+	text2file("C11=[c11()]\n", f)
+	text2file("C12=[c12()]\n", f)
+	text2file("C13=[c13()]\n", f)
+	text2file("C14=[c14()]\n", f)
+	text2file("C15=[c15()]\n", f)
+	text2file("C16=[c16()]\n", f)
+	text2file("C17=[c17()]\n", f)
+	text2file("C18=[c18()]\n", f)
+	text2file("C19=[c19()]\n", f)
+	text2file("C20=[c20()]\n", f)
+	text2file("C21=[c21()]\n", f)
+	text2file("C22=[c22()]\n", f)
+	text2file("C23=[c23()]\n", f)
+	text2file("C24=[c24()]\n", f)
+	text2file("C25=[c25()]\n", f)
+	text2file("C26=[c26()]\n", f)
+	text2file("C27=[c27()]\n", f)
+	text2file("C28=[c28()]\n", f)
+	text2file("C29=[c29()]\n", f)
+	text2file("C30=[c30()]\n", f)
+	text2file("C31=[c31()]\n", f)
+	text2file("C32=[c32()]\n", f)
+	text2file("C33=[c33()]\n", f)
+	text2file("C34=[c34()]\n", f)
+	text2file("C35=[c35()]\n", f)
+	text2file("C36=[c36()]\n", f)
+	text2file("C37=[c37()]\n", f)
+	text2file("C38=[c38()]\n", f)
+	text2file("C39=[c39()]\n", f)
+	text2file("C40=[c40()]\n", f)
+	text2file("C41=[c41()]\n", f)
+	text2file("C42=[c42()]\n", f)
+	text2file("C43=[c43()]\n", f)
+	text2file("C44=[c44()]\n", f)
+	text2file("C45=[c45()]\n", f)
+	text2file("C46=[c46()]\n", f)
+	text2file("C47=[c47()]\n", f)
+	text2file("C48=[c48()]\n", f)
+	text2file("C49=[c49()]\n", f)
+	text2file("C50=[c50()]\n", f)
+	text2file("C51=[c51()]\n", f)
+	text2file("C52=[c52()]\n", f)
+	text2file("C53=[c53()]\n", f)
+	text2file("C54=[c54()]\n", f)
+	text2file("C55=[c55()]\n", f)
+	text2file("C56=[c56()]\n", f)
+	text2file("C57=[c57()]\n", f)
+	text2file("C58=[c58()]\n", f)
+	text2file("C59=[c59()]\n", f)
+	text2file("C60=[c60()]\n", f)
+	text2file("C61=[c61()]\n", f)
+	text2file("C62=[c62()]\n", f)
+	text2file("C63=[c63()]\n", f)
+	text2file("C64=[c64()]\n", f)
+	text2file("C65=[c65()]\n", f)
+	text2file("C66=[c66()]\n", f)
+	world.log << "VALUESOPS_DONE"
