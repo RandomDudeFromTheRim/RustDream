@@ -224,7 +224,7 @@ impl<'a> Vm<'a> {
                         if depth > 200 {
                             return Err("new depth exceeded".into());
                         }
-                        self.call(proc, nargs, depth + 1, obj)?;
+                        self.call_frame(proc, nargs, depth + 1, obj, f)?;
                     } else {
                         self.image_builtin_new(obj, &nargs, f);
                     }
@@ -811,7 +811,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                     let r = match found {
-                        Some(i) => self.call(i, argv, depth + 1, Val::null())?,
+                        Some(i) => self.call_frame(i, argv, depth + 1, Val::null(), f)?,
                         None => return Err("bad proc".into()),
                     };
                     if self.suspended.get() {
@@ -833,30 +833,40 @@ impl<'a> Vm<'a> {
                         f.forwarded_args()
                     };
                     let cur = self.cur_proc.get();
+                    let name = self.proc_paths.get(cur).and_then(|p| p.rsplit('/').next()).unwrap_or("");
+                    // A proc defined on /client overrides BYOND's built-in of
+                    // the same name, so its `..()` parent is that built-in even
+                    // when a DM /datum proc shares the name (TG's Topic does).
+                    let client_builtin_parent = self.proc_class.get(cur).copied()
+                        .is_some_and(|cid| self.class_is_client(cid) && self.is_client_builtin(name));
                     let mut out = Val::null();
-                    let parent_proc = self.previous_proc.get(cur).copied().flatten().or_else(|| {
-                        let cid = *self.proc_class.get(cur).unwrap_or(&0xFFFF);
-                        let suffix = self.proc_suffix.get(cur).map(String::as_str).unwrap_or("");
-                        let seg = suffix.trim_start_matches('/');
-                        let mut parent = *self.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
-                        while parent != 0xFFFF {
-                            let Some(ppath) = self.class_paths.get(parent as usize) else { break };
-                            let want = format!("{}{}", ppath, suffix);
-                            let want_proc = format!("{}/proc/{}", ppath, seg);
-                            let found = self
-                                .proc_index
-                                .get(&want)
-                                .or_else(|| self.proc_index.get(&want_proc));
-                            if let Some(&pidx) = found {
-                                return Some(pidx);
-                            }
-                            parent = *self.class_parents.get(parent as usize).unwrap_or(&0xFFFF);
-                        }
+                    let parent_proc = if client_builtin_parent {
                         None
-                    });
+                    } else {
+                        self.previous_proc.get(cur).copied().flatten().or_else(|| {
+                            let cid = *self.proc_class.get(cur).unwrap_or(&0xFFFF);
+                            let suffix = self.proc_suffix.get(cur).map(String::as_str).unwrap_or("");
+                            let seg = suffix.trim_start_matches('/');
+                            let mut parent = *self.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
+                            while parent != 0xFFFF {
+                                let Some(ppath) = self.class_paths.get(parent as usize) else { break };
+                                let want = format!("{}{}", ppath, suffix);
+                                let want_proc = format!("{}/proc/{}", ppath, seg);
+                                let found = self
+                                    .proc_index
+                                    .get(&want)
+                                    .or_else(|| self.proc_index.get(&want_proc));
+                                if let Some(&pidx) = found {
+                                    return Some(pidx);
+                                }
+                                parent = *self.class_parents.get(parent as usize).unwrap_or(&0xFFFF);
+                            }
+                            None
+                        })
+                    };
                     if let Some(pidx) = parent_proc {
                         let argv = arglist.map_or(argv, |list| self.bind_arglist(pidx, list, f));
-                        out = self.call(pidx, argv, depth + 1, f.src)?;
+                        out = self.call_frame(pidx, argv, depth + 1, f.src, f)?;
                         if self.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                             return Ok(Outcome::Yielded);
@@ -864,7 +874,6 @@ impl<'a> Vm<'a> {
                         f.flag = self.truthy(&out);
                     } else {
                         // No DM parent: `..()` runs BYOND's built-in proc of the same name.
-                        let name = self.proc_paths.get(cur).and_then(|p| p.rsplit('/').next()).unwrap_or("");
                         let argv = match arglist {
                             Some(list) => f.dmlists.borrow().get(list.data as usize)
                                 .filter(|_| list.tag == 0x28).cloned().unwrap_or_default(),
@@ -907,7 +916,7 @@ impl<'a> Vm<'a> {
                         argv.push(stack.pop().unwrap_or(Val::null()));
                     }
                     argv.reverse();
-                    let r = self.call(pid, argv, depth + 1, Val::null())?;
+                    let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -1119,10 +1128,7 @@ impl<'a> Vm<'a> {
                 0xa8 => {
                     let value = stack.pop().unwrap_or_else(Val::null);
                     if value.tag == 0x06 {
-                        let key: String = self.string_of(value.data).bytes()
-                            .filter(u8::is_ascii_alphanumeric)
-                            .map(|byte| char::from(byte.to_ascii_lowercase()))
-                            .collect();
+                        let key = super::text::ckey(&self.string_of(value.data));
                         stack.push(Val { tag: 0x06, data: self.alloc_string(key) });
                     } else {
                         stack.push(Val::null());
@@ -1478,6 +1484,20 @@ impl<'a> Vm<'a> {
                             if object_tag(f, id) != 0 {
                                 found = Val::object(id);
                             }
+                        } else if let Some(tag) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                            // TG's REF() returns a tag-backed ref such as
+                            // `[mob_2540]` for objects with DF_USE_TAG. BYOND's
+                            // locate() resolves those by matching the datum tag.
+                            let count = f.objects.borrow().len();
+                            found = (0..count)
+                                .map(|id| Val::object(id as u32))
+                                .find(|value| {
+                                    object_tag(f, value.data) != 0
+                                        && self.field_by_name(*value, "tag")
+                                            .filter(|tag_value| tag_value.tag == 0x06)
+                                            .is_some_and(|tag_value| self.string_of(tag_value.data) == tag)
+                                })
+                                .unwrap_or_else(Val::null);
                         }
                     } else {
                         found = self.locate_type(f, tp, WORLD);
@@ -2032,19 +2052,6 @@ impl<'a> Vm<'a> {
                         argsv.push(stack.pop().unwrap_or(Val::null()));
                     }
                     argsv.reverse();
-                    if let Some(first) = argsv.first() {
-                        if let Some(root) = self.class_paths.get(first.data as usize) {
-                            if root == "/datum/controller/subsystem" {
-                                let prefix = format!("{root}/");
-                                let n = self
-                                    .class_paths
-                                    .iter()
-                                    .filter(|p| *p == root || p.starts_with(&prefix))
-                                    .count();
-                                eprintln!("[act] typesof(/datum/controller/subsystem) -> {} classes", n);
-                            }
-                        }
-                    }
                     let tag = argsv.first().map(|v| v.tag).unwrap_or(0x09);
                     let mut items: Vec<Val> = Vec::new();
                     for a in &argsv {
@@ -2183,7 +2190,7 @@ impl<'a> Vm<'a> {
                         found = Some(name.data as usize);
                     }
                     if let Some(i) = found {
-                        out = self.call(i, argv, depth + 1, recv)?;
+                        out = self.call_frame(i, argv, depth + 1, recv, f)?;
                         if self.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
@@ -2270,7 +2277,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                     let r = match found {
-                        Some(i) => self.call(i, argv, depth + 1, Val::null())?,
+                        Some(i) => self.call_frame(i, argv, depth + 1, Val::null(), f)?,
                         None => return Err("bad proc".into()),
                     };
                     if self.suspended.get() {
@@ -2286,7 +2293,7 @@ impl<'a> Vm<'a> {
                     let result = match proc.tag {
                         0x26 => {
                             let pid = proc.data as usize;
-                            self.call(pid, self.bind_arglist(pid, list, f), depth + 1, receiver)?
+                            self.call_frame(pid, self.bind_arglist(pid, list, f), depth + 1, receiver, f)?
                         }
                         0x06 => {
                             let args = if list.tag == 0x28 {
@@ -2629,24 +2636,69 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let lst = stack.pop().unwrap_or(Val::null());
                     let argv = self.bind_arglist(pid, lst, f);
-                    let r = self.call(pid, argv, depth + 1, Val::null())?;
+                    let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
                 }
-                0x6f | 0x70 | 0x132 | 0x133 | 0x14f | 0x150 => {
+                0x6f | 0x70 | 0x132 | 0x133 | 0x14f | 0x150 | 0x153 | 0x154 => {
                     let end_v = stack.pop().unwrap_or(Val::null());
                     let start_v = stack.pop().unwrap_or(Val::null());
                     let needle_v = stack.pop().unwrap_or(Val::null());
                     let hay_v = stack.pop().unwrap_or(Val::null());
-                    if matches!(op, 0x6f | 0x70 | 0x14f | 0x150) && self.regex_store.contains(needle_v) {
-                        stack.push(self.regex_find(f, needle_v, hay_v, start_v, end_v, op >= 0x14f)?);
+                    // findtext_char variants are substring searches measured
+                    // in characters (not bytes). 0x14f/0x153 fold case,
+                    // 0x150/0x154 are case-sensitive; the lasttext variants
+                    // also use the same `end=1` no-limit default.
+                    if matches!(op, 0x14f | 0x150 | 0x153 | 0x154) {
+                        let hay = self.string_of(hay_v.data);
+                        let needle = self.string_of(needle_v.data);
+                        let fold = matches!(op, 0x14f | 0x153);
+                        let chars: Vec<char> = if fold {
+                            hay.chars().map(|c| c.to_ascii_lowercase()).collect()
+                        } else {
+                            hay.chars().collect()
+                        };
+                        let wanted: Vec<char> = if fold {
+                            needle.chars().map(|c| c.to_ascii_lowercase()).collect()
+                        } else {
+                            needle.chars().collect()
+                        };
+                        let s0 = if start_v.tag == 0x00 || start_v.as_f32() <= 1.0 {
+                            0usize
+                        } else {
+                            (start_v.as_f32() as i64 - 1).max(0) as usize
+                        };
+                        let last_op = matches!(op, 0x153 | 0x154);
+                        let e0 = if end_v.tag == 0x00
+                            || end_v.as_f32() <= 0.0
+                            || (last_op && end_v.as_f32() <= 1.0)
+                        {
+                            chars.len()
+                        } else {
+                            ((end_v.as_f32() as i64 - 1).max(0) as usize).min(chars.len())
+                        };
+                        let s0 = s0.min(chars.len());
+                        let region_end = e0.max(s0).min(chars.len());
+                        let found = if !wanted.is_empty() && wanted.len() <= region_end - s0 {
+                            let region = &chars[s0..region_end];
+                            let hit = if last_op {
+                                region.windows(wanted.len()).rposition(|w| w == wanted.as_slice())
+                            } else {
+                                region.windows(wanted.len()).position(|w| w == wanted.as_slice())
+                            };
+                            hit.map(|p| s0 + p)
+                        } else {
+                            None
+                        };
+                        stack.push(Val::num(found.map_or(0.0, |p| (p + 1) as f32)));
                         continue;
                     }
-                    if op >= 0x14f {
-                        return Err(format!("unimplemented opcode 0x{op:x} at word {here}"));
+                    if matches!(op, 0x6f | 0x70) && self.regex_store.contains(needle_v) {
+                        stack.push(self.regex_find(f, needle_v, hay_v, start_v, end_v, false)?);
+                        continue;
                     }
                     let hay = self.string_of(hay_v.data);
                     let needle = self.string_of(needle_v.data);
@@ -2984,7 +3036,7 @@ impl<'a> Vm<'a> {
                 }
                 0x2e => {
                     let pid = self.cur_proc.get();
-                    let r = self.call(pid, Vec::new(), depth + 1, f.src)?;
+                    let r = self.call_frame(pid, Vec::new(), depth + 1, f.src, f)?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -3003,7 +3055,7 @@ impl<'a> Vm<'a> {
                         args
                     };
                     let pid = self.cur_proc.get();
-                    let r = self.call(pid, argv, depth + 1, f.src)?;
+                    let r = self.call_frame(pid, argv, depth + 1, f.src, f)?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -3150,7 +3202,7 @@ impl<'a> Vm<'a> {
                 0xb8 => {
                     let text = stack.pop().unwrap_or(Val::null());
                     let s = if text.tag == 0x06 { self.string_of(text.data) } else { String::new() };
-                    stack.push(self.params2list(f, &s));
+                    stack.push(self.params2list(&s));
                 }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }
@@ -3313,7 +3365,8 @@ impl<'a> Vm<'a> {
 
     /// `params2list` (0xb8): splits params text on `&` and `;`, skips a leading
     /// `?`, keys become list items and `key=value` pairs become assoc entries.
-    fn params2list(&self, f: &Frame, text: &str) -> Val {
+    /// Also used to build `href_list` for c2s topics, so it does not need a frame.
+    pub(crate) fn params2list(&self, text: &str) -> Val {
         let mut items: Vec<Val> = Vec::new();
         let mut entries: Assoc = Vec::new();
         let body = text.strip_prefix('?').unwrap_or(text);
@@ -3332,9 +3385,17 @@ impl<'a> Vm<'a> {
                 entries.push(((key.tag, key.data), value));
             }
         }
-        let id = f.push_list(items);
+        let id = {
+            let mut lists = self.dmlists.borrow_mut();
+            lists.push(items);
+            (lists.len() - 1) as u32
+        };
+        let mut assoc = self.assoc.borrow_mut();
+        if assoc.len() <= id as usize {
+            assoc.resize(id as usize + 1, Vec::new());
+        }
         if !entries.is_empty() {
-            f.assoc.borrow_mut()[id as usize] = entries;
+            assoc[id as usize] = entries;
         }
         Val { tag: 0x28, data: id }
     }
@@ -3546,6 +3607,17 @@ impl<'a> Vm<'a> {
         self.ensure_overlay_list(f, var);
         if let Var::Field(id) = *var {
             let cache = f.cache.get();
+            // A procpath value (tag 0x26) resolves `name`, `desc` and `category`
+            // from the proc metadata in the DMB, not from an object instance.
+            if cache.tag == 0x26 && let Some(info) = self.procs.get(cache.data as usize) {
+                match self.string_of(id).as_str() {
+                    "name" => return Ok(Val { tag: 0x06, data: info.name }),
+                    "desc" => return Ok(Val { tag: 0x06, data: info.desc }),
+                    "category" => return Ok(Val { tag: 0x06, data: info.verb_cat }),
+                    "hidden" => return Ok(Val::null()),
+                    _ => {}
+                }
+            }
             if cache.tag == super::appearance::APPEARANCE {
                 return Ok(self.appearance_field(cache, id));
             }
@@ -3703,7 +3775,7 @@ fn hexv(c: u8) -> i32 {
 
 /// Percent-decode with `+` as space, as BYOND reads params text. An invalid
 /// `%` escape passes through literally, like the stock client's reader.
-fn params_decode(raw: &str) -> String {
+pub(crate) fn params_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

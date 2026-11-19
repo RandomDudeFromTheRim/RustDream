@@ -33,6 +33,21 @@ preferences, tgui and persistent-client state; no objects or fields are faked fo
   `48710`) and calls its `Login`, `init_verbs()` no longer fails with `Cannot execute
   null.Copy()`, and the captured TG login fixtures still populate the lobby/chat UI.
   DreamSeeker keeps sending topic/input traffic after the winget/winexist pause.
+- The full TG boot completes and `SSstatpanels.fire()` populates `global_data`. Captured
+  client traffic now reaches the DMB's `/client/Topic` on the wire path: `statbrowser`
+  and `browseroutput` messages arrive as real c2s `0x0081` topics, and the stock tgui
+  procs emit `statbrowser:update` with `init_verbs`, `add_verb_list` and `update_stat`
+  payloads. The old `ready`-topic output fixture is now opt-in via
+  `RUSTYOND_TOPIC_FIXTURE` and is off by default.
+- Faster verification DMB: `C:\SS13Dev\tgstation\tgstation.dmb`, rebuilt with the DM
+  `ABSOLUTE_MINIMUM`/`LOWMEMORYMODE` build defines, boots straight to the network listener.
+  Replaying the captured DreamSeeker login against it reached `/client/Topic` eight times
+  (including `statbrowser`, `browseroutput`, `tgui_say` and a `src=[0x...]` topic) with no
+  retries, and the stock tgui emitted `init_verbs`, `add_verb_list` and `update_stat` with
+  `global_data` from the minimal runtime station.
+- Network poll fix: frames buffered before a peer's EOF are now parsed and answered before
+  the connection is removed, and queued replies are flushed on that final poll. Previously
+  a client that timed out while the VM was busy had its handshake silently discarded.
 - Live check: clicking **Fix chat** reaches the DMB's `/client/verb/fix_tgui_panel`, and
   `tg_alert` now opens the modal. The remaining `Cannot read null.client` in
   `/datum/browser/open` was caused by `IS_CLIENT_OR_MOCK(user)`: the compiler emits
@@ -42,11 +57,42 @@ preferences, tgui and persistent-client state; no objects or fields are faked fo
   the object's real class ancestry, so `/datum/browser/New` converts the client to its
   bound mob as in BYOND.
   The modal's browse/winget traffic is targeted at the owning client only.
+- Generated own-login (`RUSTYOND_OWN_LOGIN=1`) now produces working stat-panel verbs. The
+  `0x0011` frames are built from this DMB's verb metadata, with the captured stock argument
+  descriptors keyed by the remapped proc id, and the generated `0x0026` appearance records
+  include those verb ids. `/client/verb/who` and `/client/verb/ooc` both dispatch from the
+  stat panel with the bound `/client` as `src` and the spawned mob as `usr`.
+- Generated clients use display key `Guest` and lowercase ckey `guest`; the lowercase ckey
+  is required by TG's `is_banned_from()`/`warn_execute()` path. Without it, OOC opened an SQL
+  error popup instead of posting chat.
+- `world.timeofday` now returns real deciseconds since midnight. TG's `REALTIMEOFDAY` macro
+  depends on it, so a constant zero left `retrieve_ban_cache()` spinning forever in its
+  `stoplag(2)` wait loop; OOC reached line 30 and never produced output. With this fixed,
+  `/client/verb/ooc` runs to line 99 and emits `chat/message` containing the typed text.
+- `file2list` is deliberately **not** a runtime builtin: it is DMB proc 28
+  (`/world/proc/file2list`), which uses `File2Text` plus `splittext`. TG's config loading was
+  verified to populate `/datum/config_entry/flag/emojis` (`config_entry_value=1`) through
+  that DMB proc.
+- Dynamic `browse_rsc` now sends an incremental `0x000e` declaration before `0x00fe`
+  (`src/net/server.rs`). Without it the Vote panel was a white rectangle; with it the
+  Vote menu opens. Resource bundle offers match stock: name `"resources"`, params
+  `"##action=load_rsc"`, kind `10`, trailing `[01 u8][compressed_size u32]`, with
+  `RES_CHUNK = 512 * 1024`.
+- `locate()` (opcode `0x5b`) now resolves tag-backed refs such as `[mob_2540]`, not just
+  `[0x...]`. TG's `REF()` emits those tags because mobs set
+  `tag = "mob_[next_mob_id++]"` with `DF_USE_TAG`. This fixed weakref resolution:
+  `verb_callback/InvokeAsync` now reaches `on_act_message` → `SSvote.ui_act` →
+  `initiate_vote` → `can_vote_start` instead of returning on a null weakref.
+- Vote Restart still aborts at `vote.dm:211`: `ALLOW_VOTE_RESTART` is commented out in
+  `config.txt` (flag defaults `FALSE`) and `forced = !!GLOB.admin_datums[voter.ckey]`
+  is false. The admin datum is created (`"guest's admin datum (!localhost!)"`) and
+  localhost admin is expected, but `field_by_name(GLOB, "admin_datums")` returns null —
+  the remaining bug is in how GLOB global vars are exposed/indexed, not in ckey or verb
+  dispatch. This is the current blocker.
 
-Still pending: real c2s `/client/Topic` dispatch (the `ready` topic is still replayed from
-a capture), preference default writes, `getviewsize`, `/sound` construction, asset cache
-and `0x7` in `/client/verb/wiki`. Movement remains deferred because TG uses a custom
-input system.
+Still pending: preference default writes, `getviewsize`, `/sound` construction, asset
+cache and `0x7` in `/client/verb/wiki`. Movement remains deferred because TG uses a
+custom input system.
 
 Top error sites now (from `--error-sites`):
 
@@ -58,7 +104,7 @@ Top error sites now (from `--error-sites`):
 | 617 | `unimplemented opcode 0x186` Sign | `maths.dm:59` `get_line`, `cmp.dm:127` |
 | 473 | `list index out of bounds`, `_movespeed_modifier.dm:89` | compare with dd.exe |
 | 471 | `Incorrect target type provided to /datum/point_of_interest/New` | |
-| 406 | `[rustyond] unimplemented built-in proc /list/RemoveAll()` | |
+| 406 | `[rustyond] unimplemented built-in proc /list/RemoveAll()` | Fixed; 0 after implementing DM `RemoveAll` semantics |
 | 204 | `Cannot execute null.Translate()`, `light_overlay.dm:69` | `atom.transform` is null: no matrix support |
 | 140+126 | `[rustyond] new on unsupported type value` `/savefile`, `/sound` | |
 
@@ -96,14 +142,15 @@ arith,fallbacks,assocpos}`.
   `ascii2text` (0xDC) is implemented.
 - **Shadowed opcode arms.** The live `time2text` (0xC0) ignored its format; the
   format-aware arm was dead code. It now uses the 2000-01-01 epoch and local time, as
-  dd.exe does. Dead duplicates of 0x35, 0x131 and 0xF8�0xFB were removed.
+  dd.exe does. Dead duplicates of 0x35, 0x131 and 0xF8�0xFB were removed.
 
 Found but not fixed:
 
 - `/matrix` is a stub: `MatrixNew` ignores its arguments, `transform` is null and the
   matrix procs are missing (step 5).
-- `/list/RemoveAll`, vector procs, `generator()`, `/savefile`, `/sound` and
-  `world.GetConfig` are unimplemented. The diagnostics name each one.
+- Vector procs, `generator()`, `/savefile`, `/sound` and `world.GetConfig` are
+  unimplemented. The diagnostics name each one. `/list/RemoveAll` is now implemented
+  with DM's flattening and removed-item count semantics.
 - `world.realtime` isn't implemented (`time2text(0)` means "now", which hides it).
 - dd.exe's `text2file` writes CRLF and appends a trailing newline; rustyond writes LF.
 - `tests/check_byond_data.ps1` (needed by `run_diff.ps1` without `-ReuseOracle`) isn't in

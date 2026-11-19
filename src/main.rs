@@ -274,7 +274,10 @@ fn start_client(vm: &Vm<'_>, login: &net::server::ClientLogin) -> Option<u32> {
     vm.init_client_builtin_fields(client);
     let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
     for (name, value) in [
-        ("ckey", text(&login.ckey)),
+        // BYOND normalizes ckey to lowercase alphanumerics. TG indexes
+        // GLOB.directory by ckey(), so leaving the guest ckey as "Guest" made
+        // is_banned_from() miss the connected client and hit the SQL fallback.
+        ("ckey", text(&runtime::ckey(&login.ckey))),
         ("key", text(&login.ckey)),
         ("connection", text("seeker")),
         ("address", text(&login.addr.ip().to_string())),
@@ -321,11 +324,126 @@ fn verb_ref_val(
     }
 }
 
+/// Read a string value from a `params2list` result by its key.
+fn topic_list_value(vm: &Vm<'_>, list: Val, key: &str) -> Option<String> {
+    if list.tag != 0x28 {
+        return None;
+    }
+    let key = Val { tag: 0x06, data: vm.alloc_string(key.to_string()) };
+    let assoc = vm.assoc.borrow();
+    let entries = assoc.get(list.data as usize)?;
+    assoc_find(entries, (key.tag, key.data))
+        .filter(|value| value.tag == 0x06)
+        .map(|value| vm.string_of(value.data))
+}
+
+/// BYOND textual refs are `[0x29xxxxxx]`; anything after `]` is hsrc_command.
+fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
+    let rest = text.strip_prefix("[0x").or_else(|| text.strip_prefix("[0X"))?;
+    let end = rest.find(']')?;
+    let packed = u32::from_str_radix(&rest[..end], 16).ok()?;
+    if packed >> 24 != 0x29 {
+        return None;
+    }
+    let id = packed & 0x00ff_ffff;
+    if vm.objects.borrow().get(id as usize).is_none() {
+        return None;
+    }
+    Some((Val::object(id), rest[end + 1..].to_string()))
+}
+
+/// Build the undocumented `hsrc` and `hsrc_command` arguments. A leading
+/// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. TG's
+/// `_src_` aliases (`usr`, `holder`) then replace hsrc as in client_procs.dm.
+fn topic_source_args(
+    vm: &Vm<'_>,
+    href: &str,
+    href_list: Val,
+    client: Val,
+    player: Val,
+) -> (Val, Val) {
+    let mut hsrc = Val::null();
+    let mut command = String::new();
+    let leading = href.strip_prefix('?').unwrap_or(href);
+    if let Some((target, rest)) = topic_ref_value(vm, &params_decode(leading)) {
+        hsrc = target;
+        command = rest;
+    } else if let Some(src) = topic_list_value(vm, href_list, "src")
+        && let Some((target, rest)) = topic_ref_value(vm, &src)
+    {
+        hsrc = target;
+        command = rest;
+    }
+    if let Some(alias) = topic_list_value(vm, href_list, "_src_") {
+        match alias.as_str() {
+            "holder" => {
+                if let Some(holder) = vm.field_by_name(client, "holder").filter(|v| v.tag == 0x29) {
+                    hsrc = holder;
+                }
+            }
+            "usr" if player.tag == 0x29 => hsrc = player,
+            _ => {}
+        }
+    }
+    (hsrc, Val { tag: 0x06, data: vm.alloc_string(command) })
+}
+
+/// Deliver c2s `0x0081` topics to the real DMB `/client/Topic`. `src` is the
+/// bound client and `usr` its mob, which is the guard TG uses at entry.
+fn dispatch_topics(
+    vm: &Vm<'_>,
+    topics: Vec<net::server::TopicInvocation>,
+    server: &net::server::Server,
+) {
+    for topic in topics {
+        let Some(client_id) = server.vm_client_for(topic.connection) else {
+            eprintln!("[topic] connection={} has no VM client", topic.connection);
+            continue;
+        };
+        let client = Val::object(client_id);
+        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+            .unwrap_or(Val::null());
+        if player.tag != 0x29 {
+            eprintln!("[topic] connection={} client={client_id} has no mob", topic.connection);
+            continue;
+        }
+        let class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+        let Some(proc) = class.and_then(|class| vm.class_method(class, "Topic")) else {
+            eprintln!("[topic] client={client_id} has no Topic proc");
+            continue;
+        };
+        let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
+        let href_list = vm.params2list(&topic.href);
+        let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list, client, player);
+        if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+            eprintln!(
+                "[topic] client={} proc={} href={:?} hsrc={} cmd={:?}",
+                client_id,
+                vm.proc_paths.get(proc).map_or("<unknown>", String::as_str),
+                topic.href,
+                if hsrc.tag == 0x29 { hsrc.data as i64 } else { -1 },
+                vm.string_of(hsrc_command.data),
+            );
+        }
+        match vm.call_as(
+            proc,
+            vec![href, href_list, hsrc, hsrc_command],
+            0,
+            client,
+            player,
+        ) {
+            Ok(_) => {}
+            Err(error) => eprintln!("[topic] /client/Topic error: {error}"),
+        }
+    }
+}
+
 fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbIvocation>,
     server: &net::server::Server,
     verb_proc_ids: &std::collections::HashSet<usize>,
+    verb_id_remap: &std::collections::HashMap<u16, usize>,
 ) {
     for verb in verbs {
         let Some(client_id) = server.vm_client_for(verb.connection) else {
@@ -335,11 +453,17 @@ fn dispatch_verbs(
         let client = Val::object(client_id);
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
-        let Some(path) = vm.proc_paths.get(verb.id as usize).cloned() else {
+        // The client gets its verb list from the captured stock login burst, so
+        // the id it sends names a proc in that capture's DMB. Translate by
+        // verb name/category to this DMB's proc index before dispatch. A remap
+        // may legally point at a proc path registered through add_verb().
+        let mapped = verb_id_remap.get(&verb.id).copied();
+        let proc_id = mapped.unwrap_or(verb.id as usize);
+        let Some(path) = vm.proc_paths.get(proc_id).cloned() else {
             eprintln!("[verb] id={} outside DMB proc table", verb.id);
             continue;
         };
-        if !verb_proc_ids.contains(&(verb.id as usize)) {
+        if mapped.is_none() && !verb_proc_ids.contains(&proc_id) {
             eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
             continue;
         }
@@ -352,12 +476,15 @@ fn dispatch_verbs(
             }
         }).collect();
         if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+            let ready = vm.field_by_name(client, "fully_created")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
             eprintln!(
-                "[verb] client={} id={} src_kind={} src_ref={:#x} -> {path}",
-                verb.client, verb.id, verb.src_kind, verb.src_ref
+                "[verb] client={} id={} src_kind={} src_ref={:#x} fully_created={ready} mob_tag={:#x} -> {proc_id}:{path}",
+                verb.client, verb.id, verb.src_kind, verb.src_ref, player.tag
             );
         }
-        match vm.call_as(verb.id as usize, args, 0, src, player) {
+        match vm.call_as(proc_id, args, 0, src, player) {
             Ok(_) => {}
             Err(error) => eprintln!("[verb] {path} error: {error}"),
         }
@@ -416,10 +543,17 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 let file = net::server::ResourceFile::new(&name, data);
                 let ordinal = match server.resource_ordinal(file.id) {
                     Some(ordinal) => ordinal,
-                    None => server.add_dynamic_resource(file),
+                    None => {
+                        let ordinal = server.add_dynamic_resource(&file);
+                        // Stock DD appends the new resource to the client's list
+                        // immediately before naming it in browse_rsc. Without
+                        // this 0x000e the client has no ordinal to declare and
+                        // never pulls the file, leaving tgui's bundle missing.
+                        server.send_resource_declaration(&clients, file.id, file.kind);
+                        ordinal
+                    }
                 };
-                let frame = net::messages::browse_rsc(&[(ordinal, name.as_str())]);
-                server.send_to_clients(&clients, net::messages::S2C_BROWSE_RSC, &frame);
+                server.send_browse_rsc(&clients, ordinal, &name);
             }
             Outbound::WinSet { clients, control, params } => {
                 let body = net::messages::winset(&control, &params);
@@ -457,10 +591,120 @@ fn build_server_config(path: &str, args: &[String], listen: &str) -> Option<net:
     }
     config.skin = load_server_skin(dmb_path, args);
     let (resources, stock_manifest) = load_server_resources(dmb_path, args);
+    if config.skin.is_empty() {
+        if let Some(skin) = resources.iter().find(|r| r.name.ends_with("skin.dmf")) {
+            config.skin = String::from_utf8_lossy(&skin.data).into_owned();
+        }
+    }
     config.resources = resources;
     config.stock_manifest = stock_manifest;
     config.motd = option_values(args, "--motd").into_iter().map(str::to_string).collect();
     Some(config)
+}
+
+fn cstr_append(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(value.as_bytes());
+    out.push(0);
+}
+
+/// Build stock `0x0011` verb frames from this DMB's `/verb/` proc metadata.
+/// Unlike the captured login fixture, the proc id in each frame is already the
+/// index the VM dispatches, so no name/category remap is needed at click time.
+/// Stock argument descriptors are copied from the captured frame that mapped to
+/// the same proc; DreamSeeker uses them to build the verb prompt and to include
+/// the typed arguments in the `0x0002` invocation.
+fn build_verb_frames(
+    proc_infos: &[runtime::ProcInfo],
+    strings: &[String],
+    lists: &[Vec<u32>],
+    verb_proc_ids: &std::collections::HashSet<usize>,
+    captured_tails: &HashMap<usize, Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    for (index, info) in proc_infos.iter().enumerate() {
+        if !verb_proc_ids.contains(&index) {
+            continue;
+        }
+        let Ok(id) = u16::try_from(index) else { continue };
+        let name = strings.get(info.name as usize).map_or("", String::as_str);
+        if name.is_empty() {
+            continue;
+        }
+        let desc = strings.get(info.desc as usize).map_or("", String::as_str);
+        let category = strings.get(info.verb_cat as usize).map_or("", String::as_str);
+        let mut body = Vec::with_capacity(name.len() + desc.len() + category.len() + 12);
+        body.extend_from_slice(&id.to_le_bytes());
+        body.extend_from_slice(&[0, 0]);
+        cstr_append(&mut body, name);
+        cstr_append(&mut body, desc);
+        cstr_append(&mut body, category);
+        if let Some(tail) = captured_tails.get(&index) {
+            body.extend_from_slice(tail);
+        } else {
+            // `ProcInfo.args` is a list index, not a count. The argument
+            // descriptor list stores four words per parameter.
+            let argc = lists.get(info.args)
+                .map_or(0, |v| v.len() / 4)
+                .min(usize::from(u8::MAX));
+            body.extend_from_slice(&[0xff, 0x00, 0x04]);
+            body.push(argc as u8);
+            for _ in 0..argc {
+                // Stock text argument: typemask=4, filter=0x7d, kind=1.
+                body.extend_from_slice(&[0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
+            }
+        }
+        frames.push(body);
+    }
+    frames
+}
+
+#[cfg(test)]
+mod verb_frame_tests {
+    use super::build_verb_frames;
+    use crate::runtime::ProcInfo;
+    use std::collections::{HashMap, HashSet};
+
+    fn proc_info() -> ProcInfo {
+        ProcInfo {
+            code: 0,
+            locals: 0,
+            // List index, not an argument count. Four words == one argument.
+            args: 2,
+            waitfor: false,
+            name: 1,
+            desc: 3,
+            verb_cat: 3,
+        }
+    }
+
+    #[test]
+    fn generated_tail_uses_argument_list_length() {
+        let strings = vec![String::new(), "OOC".into(), String::new()];
+        let lists = vec![Vec::new(), Vec::new(), vec![0, 0, 0, 0]];
+        let ids: HashSet<usize> = [0].into_iter().collect();
+        let frames = build_verb_frames(&[proc_info()], &strings, &lists, &ids, &HashMap::new());
+        assert_eq!(frames.len(), 1);
+        let body = &frames[0];
+        // [id u16][unknown u16] then name, desc and category cstrings.
+        let tail_at = body.iter().enumerate().skip(4)
+            .filter(|(_, b)| **b == 0)
+            .nth(2)
+            .map(|(i, _)| i + 1)
+            .expect("three cstrings");
+        assert_eq!(&body[tail_at..], &[0xff, 0x00, 0x04, 0x01, 0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
+    }
+
+    #[test]
+    fn captured_tail_wins_for_mapped_proc() {
+        let strings = vec![String::new(), "OOC".into(), String::new()];
+        let lists = vec![Vec::new(), Vec::new(), vec![0, 0, 0, 0]];
+        let ids: HashSet<usize> = [0].into_iter().collect();
+        let captured = vec![0xff, 0x00, 0x04, 0x01, 0x04, 0x00, 0x00, 0x00, 0x7d, 0x01];
+        let mut tails = HashMap::new();
+        tails.insert(0, captured.clone());
+        let frames = build_verb_frames(&[proc_info()], &strings, &lists, &ids, &tails);
+        assert!(frames[0].ends_with(&captured));
+    }
 }
 
 fn main() {
@@ -848,9 +1092,11 @@ fn run() {
         let rn = strings.get(name as usize).cloned().unwrap_or_default();
         if !quiet {
             println!(
-                "proc[{i}] path={} name={:?} code={code} locals={locals} args={args_} len={}",
+                "proc[{i}] path={} name={:?} desc={:?} cat={:?} code={code} locals={locals} args={args_} len={}",
                 if rp.is_empty() { format!("#{path_id}") } else { rp },
                 if rn.is_empty() { format!("#{name}") } else { rn },
+                strings.get(desc as usize).map_or("", String::as_str),
+                strings.get(verb_cat as usize).map_or("", String::as_str),
                 words.len()
             );
         }
@@ -865,6 +1111,9 @@ fn run() {
             locals: locals as usize,
             args: args_ as usize,
             waitfor: (flags & 0x04) != 0,
+            name,
+            desc,
+            verb_cat,
         });
     }
     let procs_end = pr.p;
@@ -935,6 +1184,19 @@ fn run() {
     let icon_state_id = id_of("icon_state");
     let layer_id = id_of("layer");
     let type_field = id_of("type");
+    let verbs_id = id_of("verbs");
+    // BYOND seeds each object's `verbs` list from the verb procs declared on its
+    // type and ancestors. The DMB stores those on the class's verb table, which
+    // the class layout does not expose, so rebuild the inherited lists from the
+    // proc paths. A proc path `/mob/verb/foo` belongs to the `/mob` class.
+    let mut verb_groups: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (i, path) in proc_paths.iter().enumerate() {
+        if let Some((owner, _)) = path.rsplit_once("/verb/") {
+            if !owner.is_empty() {
+                verb_groups.entry(owner).or_default().push(i as u32);
+            }
+        }
+    }
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
             let mut chain: Vec<usize> = Vec::new();
@@ -950,7 +1212,7 @@ fn run() {
             }
             chain.reverse();
             let mut map: HashMap<u32, Val> = HashMap::new();
-            for ci in chain {
+            for &ci in &chain {
                 let c = &l.class_list[ci];
                 if c.var_list != 0xFFFF {
                     if let Some(pairs) = lists.get(c.var_list as usize) {
@@ -1019,10 +1281,28 @@ fn run() {
                     map.insert(dir_id, Val::num(f32::from(dir)));
                 }
             }
+            if verbs_id != 0xFFFF && !map.contains_key(&verbs_id) {
+                let mut procs: Vec<Val> = Vec::new();
+                for &ci in &chain {
+                    let owner = class_paths.get(ci).map_or("", String::as_str);
+                    if let Some(group) = verb_groups.get(owner) {
+                        procs.extend(group.iter().map(|&id| Val { tag: 0x26, data: id }));
+                    }
+                }
+                if !procs.is_empty() {
+                    let list_id = {
+                        let mut lists = lists_h.borrow_mut();
+                        let id = lists.len() as u32;
+                        lists.push(procs);
+                        assoc_h.borrow_mut().resize(lists.len(), Vec::new());
+                        id
+                    };
+                    map.insert(verbs_id, Val { tag: 0x28, data: list_id });
+                }
+            }
             defaults.push(map.into_iter().collect());
         }
     }
-    println!("DEFAULTS per class: {:?}", defaults.iter().take(6).map(|d| d.len()).collect::<Vec<_>>());
     for row in defaults.iter_mut() {
         for (_, v) in row.iter_mut() {
             if matches!(v.tag, 0x3E | 0x08 | 0x09 | 0x0A | 0x0B) {
@@ -1290,6 +1570,19 @@ fn run() {
         proc_class.push(cid);
         proc_suffix.push(suffix);
     }
+    if std::env::var_os("DM_DEBUG_TOPIC").is_some() {
+        for (i, path) in proc_paths.iter().enumerate() {
+            if path.contains("Topic") {
+                let cid = proc_class[i];
+                let parent = class_parents.get(cid as usize).copied();
+                eprintln!(
+                    "[topic-proc] {i} {path} class={cid} ({:?}) suffix={:?} parent={parent:?} ({:?})",
+                    class_paths.get(cid as usize), proc_suffix[i],
+                    parent.and_then(|p| class_paths.get(p as usize)),
+                );
+            }
+        }
+    }
     let view_size = layout.as_ref().map_or((15, 15), |l| l.view_size);
     if std::env::var("DM_DEBUG_LAYOUT").is_ok() {
         eprintln!("[layout] view_size={view_size:?}");
@@ -1486,6 +1779,7 @@ fn run() {
             (id_of("params"), world_params),
         ]),
         time_id: id_of("time"),
+        timeofday_id: id_of("timeofday"),
         tick_lag_id: id_of("tick_lag"),
         fps_id: id_of("fps"),
         log_id: id_of("log"),
@@ -1498,12 +1792,76 @@ fn run() {
         &objects.borrow(),
         loc_id_spatial,
     )));
-    let verb_proc_ids: std::collections::HashSet<usize> = proc_paths
+    // TG declares many verbs as ordinary procs with `set category = "..."`, so
+    // path matching alone misses them. DMB proc metadata carries the category
+    // for every verb; use both sources to build the client's verb table.
+    let verb_proc_ids: std::collections::HashSet<usize> = proc_infos
         .iter()
         .enumerate()
-        .filter(|(_, path)| path.contains("/verb/"))
+        .filter(|(i, info)| {
+            proc_paths.get(*i).is_some_and(|p| p.contains("/verb/"))
+                || strings.get(info.verb_cat as usize).is_some_and(|s| !s.is_empty())
+        })
         .map(|(i, _)| i)
         .collect();
+    // TG registers both `/.../verb/foo` paths and ordinary proc paths through
+    // add_verb(), so match the captured UI's name/category against DMB proc
+    // metadata instead of trusting the capture's proc indices. Prefer a real
+    // /verb/ path when two procs advertise the same name (for example "Point To").
+    let mut verb_by_key: HashMap<(String, String), usize> = HashMap::new();
+    let mut verb_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, info) in proc_infos.iter().enumerate() {
+        let name = strings.get(info.name as usize).cloned().unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let category = strings.get(info.verb_cat as usize).cloned().unwrap_or_default();
+        let is_verb_path = verb_proc_ids.contains(&i);
+        let key = (name.clone(), category);
+        match verb_by_key.get(&key).copied() {
+            Some(old) if !is_verb_path || verb_proc_ids.contains(&old) => {}
+            _ => {
+                verb_by_key.insert(key, i);
+            }
+        }
+        let candidates = verb_by_name.entry(name).or_default();
+        if is_verb_path && candidates.iter().all(|&old| !verb_proc_ids.contains(&old)) {
+            candidates.clear();
+            candidates.push(i);
+        } else if !candidates.contains(&i) {
+            candidates.push(i);
+        }
+    }
+    let mut verb_id_remap: HashMap<u16, usize> = HashMap::new();
+    let mut captured_tails_by_proc: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut captured_verbs = 0usize;
+    let mut missing_verbs: Vec<String> = Vec::new();
+    net::tg_login::for_each_verb_frame(|id, name, category, tail| {
+        captured_verbs += 1;
+        let key = (name.to_string(), category.to_string());
+        let mapped = verb_by_key.get(&key).copied().or_else(|| {
+            let candidates = verb_by_name.get(name)?;
+            (candidates.len() == 1).then_some(candidates[0])
+        });
+        match mapped {
+            Some(proc) => {
+                verb_id_remap.insert(id, proc);
+                captured_tails_by_proc.entry(proc).or_insert_with(|| tail.to_vec());
+            }
+            None if missing_verbs.len() < 16 => {
+                missing_verbs.push(format!("{name} [{category}]"));
+            }
+            None => {}
+        }
+    });
+    if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+        eprintln!(
+            "[verb-map] captured={captured_verbs} mapped={} unmapped={} missing={:?}",
+            verb_id_remap.len(),
+            captured_verbs.saturating_sub(verb_id_remap.len()),
+            missing_verbs
+        );
+    }
     let mut proc_index = HashMap::new();
     let previous_proc: Vec<_> = proc_paths.iter().enumerate().map(|(i, path)| {
         let previous = proc_index.insert(path.clone(), i);
@@ -1561,7 +1919,6 @@ fn run() {
                 .position(|s| s == "len")
                 .map(|i| i as u32)
                 .unwrap_or(57),
-            t2t_seen: Cell::new(0),
             contents_id: id_of("contents"),
             x_id,
             y_id,
@@ -1614,8 +1971,6 @@ fn run() {
             gv_newop_seen: Cell::new(0),
             suspended: Cell::new(false),
             sleep_seen: Cell::new(0),
-            master_new_seen: Cell::new(0),
-            gv_new_seen: Cell::new(0),
             crash_seen: Cell::new(0),
             open_tries: Cell::new(0),
             pending_throw: Cell::new(None),
@@ -1629,11 +1984,7 @@ fn run() {
             overlay_vars: Cell::new(None),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
-            master_init: Cell::new(0),
             master_completed: Cell::new(None),
-            sub_any: Cell::new(0),
-            sub_init: Cell::new(0),
-            sub_fire: Cell::new(0),
             proc_calls: Cell::new(0),
             type_field,
             class_inits: class_inits.clone(),
@@ -1703,7 +2054,22 @@ fn run() {
                 } else {
                     eprintln!("[net] no /mob class found for VM snapshot");
                 }
-                let Some(config) = build_server_config(path, &args, listen) else { return };
+                let Some(mut config) = build_server_config(path, &args, listen) else { return };
+                config.own_login = std::env::var_os("RUSTYOND_OWN_LOGIN").is_some();
+                if config.own_login {
+                    config.verb_frames = build_verb_frames(
+                        &proc_infos,
+                        &strings,
+                        &lists,
+                        &verb_proc_ids,
+                        &captured_tails_by_proc,
+                    );
+                    eprintln!(
+                        "[net] own login: skin={} bytes, verb frames={}",
+                        config.skin.len(),
+                        config.verb_frames.len()
+                    );
+                }
                 let addr = config.listen;
                 let snapshot = net::wire::from_vm(&vm, &config.resources);
                 eprintln!(
@@ -1760,7 +2126,13 @@ fn run() {
                     }
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
-                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
+                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids, &verb_id_remap);
+                        flush_outbound(&mut server, &vm);
+                    }
+                    let topics = server.take_topics();
+                    if !topics.is_empty() {
+                        dispatch_topics(&vm, topics, &server);
+                        vm.drain();
                         flush_outbound(&mut server, &vm);
                     }
                     if drive_vm_ticks && last_tick.elapsed() >= std::time::Duration::from_millis(100) {
@@ -1800,20 +2172,7 @@ fn run() {
                     }
                     vm.headless_round(timeout, round_sim.unwrap_or(0))
                 });
-                println!(
-                    "ACTIVITY: proc_calls={} master_Init={} sub_any={} subsystem_Init={} subsystem_fire={} now={} pending={}",
-                    vm.proc_calls.get(),
-                    vm.master_init.get(),
-                    vm.sub_any.get(),
-                    vm.sub_init.get(),
-                    vm.sub_fire.get(),
-                    vm.now.get(),
-                    vm.pending.borrow().len()
-                );
-                println!("ACTIVITY stack_depth={} copy_seen={}", vm.call_stack.borrow().len(), vm.copy_seen.get());
                 vm.print_error_sites();
-                println!("CLOCK world_time={} tick_lag={} next_wake={:?}",
-                    vm.world.time.get(), vm.world.tick_lag.get(), vm.pending.borrow().iter().map(|t| t.wake).min());
                 if std::env::var("DM_DEBUG_SUB").is_ok() {
                     let dep_id = vm.strings.iter().position(|s| s == "dependencies").map(|i| i as u32);
                     let dependents_id = vm.strings.iter().position(|s| s == "dependents").map(|i| i as u32);
@@ -1910,7 +2269,6 @@ fn run() {
                 .position(|s| s == "len")
                 .map(|i| i as u32)
                 .unwrap_or(57),
-            t2t_seen: Cell::new(0),
             contents_id: id_of("contents"),
             x_id,
             y_id,
@@ -1963,8 +2321,6 @@ fn run() {
             gv_newop_seen: Cell::new(0),
             suspended: Cell::new(false),
             sleep_seen: Cell::new(0),
-            master_new_seen: Cell::new(0),
-            gv_new_seen: Cell::new(0),
             crash_seen: Cell::new(0),
             open_tries: Cell::new(0),
             pending_throw: Cell::new(None),
@@ -1978,11 +2334,7 @@ fn run() {
             overlay_vars: Cell::new(None),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
-            master_init: Cell::new(0),
             master_completed: Cell::new(None),
-            sub_any: Cell::new(0),
-            sub_init: Cell::new(0),
-            sub_fire: Cell::new(0),
             proc_calls: Cell::new(0),
             type_field,
             class_inits: class_inits.clone(),

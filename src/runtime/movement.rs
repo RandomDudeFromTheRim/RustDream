@@ -36,7 +36,7 @@ impl<'a> Vm<'a> {
     /// definition if there is one, else the built-in proc, else null.
     pub(crate) fn call_hook(&self, target: Val, name: &str, args: Vec<Val>, f: &Frame, depth: usize) -> Result<Val, String> {
         if let Some(proc) = self.dm_method(target, name) {
-            return self.call(proc, args, depth + 1, target);
+            return self.call_frame(proc, args, depth + 1, target, f);
         }
         self.atom_builtin(name, target, &args, f, depth).unwrap_or(Ok(Val::null()))
     }

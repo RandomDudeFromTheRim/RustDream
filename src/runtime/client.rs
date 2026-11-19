@@ -48,6 +48,21 @@ impl<'a> Vm<'a> {
     /// when the DMB has no class default for them. TG reads both during login,
     /// so seed them before running the DMB's `/client/New`.
     pub(crate) fn init_client_builtin_fields(&self, client: Val) {
+        // Class defaults hold one shared `verbs` list. Give each client its own
+        // copy so TG's per-client `add_verb` calls cannot leak across connections.
+        if let Some(verbs) = self.field_by_name(client, "verbs")
+            && verbs.tag == 0x28
+        {
+            let items = self.dmlists.borrow().get(verbs.data as usize).cloned().unwrap_or_default();
+            let id = {
+                let mut lists = self.dmlists.borrow_mut();
+                let id = lists.len() as u32;
+                lists.push(items);
+                self.assoc.borrow_mut().resize(lists.len(), Vec::new());
+                id
+            };
+            self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
+        }
         for name in ["verbs", "screen"] {
             if self.field_by_name(client, name).is_some_and(|v| v.tag != 0x00) {
                 continue;
@@ -88,6 +103,29 @@ impl<'a> Vm<'a> {
                         Err(error) => return Some(Err(error)),
                     };
                     return Some(self.call_mob_login(src, mob, depth));
+                }
+                "Topic" => {
+                    // BYOND's built-in `/client/Topic(href, href_list, hsrc, ...)`
+                    // redirects the href to `hsrc.Topic(href, href_list)`. TG's
+                    // override calls `..()` for exactly this behavior.
+                    let href = argv.first().copied().unwrap_or(Val::null());
+                    let href_list = argv.get(1).copied().unwrap_or(Val::null());
+                    let hsrc = argv.get(2).copied().unwrap_or(Val::null());
+                    if hsrc.tag != 0x29 || hsrc == src {
+                        return Some(Ok(Val::null()));
+                    }
+                    let class = self.objects.borrow().get(hsrc.data as usize)
+                        .map(|slot| slot.class_id as usize);
+                    let Some(proc) = class.and_then(|class| self.class_method(class, "Topic")) else {
+                        return Some(Ok(Val::null()));
+                    };
+                    if wire_log() {
+                        eprintln!(
+                            "[client] built-in Topic redirect client={} hsrc={} proc={}",
+                            src.data, hsrc.data, proc
+                        );
+                    }
+                    return Some(self.call_as(proc, vec![href, href_list], depth + 1, hsrc, f.usr));
                 }
                 "Logout" => return Some(Ok(Val::null())),
                 _ => return None,

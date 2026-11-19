@@ -26,6 +26,7 @@ pub(crate) struct WorldState {
     pub(crate) log: Cell<Val>,
     pub(crate) fields: HashMap<u32, Val>,
     pub(crate) time_id: u32,
+    pub(crate) timeofday_id: u32,
     pub(crate) tick_lag_id: u32,
     pub(crate) fps_id: u32,
     pub(crate) log_id: u32,
@@ -41,9 +42,22 @@ pub(crate) struct MapGrid {
 }
 
 impl WorldState {
+    /// BYOND's `world.timeofday`: deciseconds since midnight. TG uses it for
+    /// `REALTIMEOFDAY` (ban caches, cooldowns), so a constant zero makes those
+    /// wait loops never expire.
+    fn realtimeofday() -> f32 {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            % 86_400;
+        (secs * 10) as f32
+    }
+
     fn get(&self, id: u32) -> Val {
         match id {
             id if id == self.time_id => Val::num(self.time.get() as f32),
+            id if id == self.timeofday_id => Val::num(Self::realtimeofday()),
             id if id == self.tick_lag_id => Val::num(self.tick_lag.get()),
             id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
             id if id == self.log_id => self.log.get(),
@@ -1047,6 +1061,10 @@ pub(crate) struct ProcInfo {
     pub(crate) locals: usize,
     pub(crate) args: usize,
     pub(crate) waitfor: bool,
+    /// DMB proc metadata used by `/procpath` field reads (`name`, `desc`, `category`).
+    pub(crate) name: u32,
+    pub(crate) desc: u32,
+    pub(crate) verb_cat: u32,
 }
 
 /// Post-call behaviour of a suspended frame when the callee's value is delivered.
@@ -1165,9 +1183,6 @@ pub(crate) struct Vm<'a> {
     /// store its continuation and unwind instead of continuing with a null result.
     pub(crate) suspended: Cell<bool>,
     pub(crate) sleep_seen: Cell<u32>,
-    pub(crate) t2t_seen: Cell<u32>,
-    pub(crate) master_new_seen: Cell<u32>,
-    pub(crate) gv_new_seen: Cell<u32>,
     pub(crate) crash_seen: Cell<u32>,
     /// Open `try` blocks across every frame on the native call stack, plus the suspended
     /// outer frames of a resumed chain. While non-zero, a runtime error unwinds to the
@@ -1194,11 +1209,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) overlay_vars: Cell<Option<(u32, u32, u32)>>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
-    pub(crate) master_init: Cell<u32>,
     pub(crate) master_completed: Cell<Option<u64>>,
-    pub(crate) sub_any: Cell<u32>,
-    pub(crate) sub_init: Cell<u32>,
-    pub(crate) sub_fire: Cell<u32>,
     pub(crate) proc_calls: Cell<u32>,
     pub(crate) type_field: u32,
     pub(crate) class_inits: Vec<u32>,
@@ -1358,6 +1369,18 @@ impl Frame {
             a.resize(id as usize + 1, Vec::new());
         }
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_timeofday_is_deciseconds_since_midnight() {
+        let value = WorldState::realtimeofday();
+        assert!((0.0..864_000.0).contains(&value), "timeofday={value}");
+        assert_eq!(value.fract(), 0.0);
     }
 }
 

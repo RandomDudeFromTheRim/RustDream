@@ -54,6 +54,39 @@ pub fn for_each_manifest_entry(mut f: impl FnMut(u32, u8)) {
 pub const LOBBY_X: u16 = 238;
 pub const LOBBY_Y: u16 = 238;
 
+fn read_cstr<'a>(data: &'a [u8], at: &mut usize) -> &'a [u8] {
+    let end = data.get(*at..)
+        .and_then(|rest| rest.iter().position(|&b| b == 0))
+        .map(|n| *at + n)
+        .unwrap_or(data.len());
+    let value = data.get(*at..end).unwrap_or(&[]);
+    *at = (end + 1).min(data.len());
+    value
+}
+
+/// Visit each captured `0x0011` verb frame: `(proc id, name, category, tail)`.
+/// `tail` is the stock argument descriptor after the three cstrings. The id is
+/// from the capture's DMB, so a different DMB must remap it before dispatching
+/// a client's verb invocation.
+pub fn for_each_verb_frame(mut f: impl FnMut(u16, &str, &str, &[u8])) {
+    for_each_frame(LOGIN_A, |typ, body| {
+        if typ != 0x0011 || body.len() < 4 {
+            return;
+        }
+        let id = u16::from_le_bytes([body[0], body[1]]);
+        let mut at = 4;
+        let name = read_cstr(body, &mut at);
+        let _desc = read_cstr(body, &mut at);
+        let category = read_cstr(body, &mut at);
+        f(
+            id,
+            std::str::from_utf8(name).unwrap_or(""),
+            std::str::from_utf8(category).unwrap_or(""),
+            body.get(at..).unwrap_or(&[]),
+        );
+    });
+}
+
 /// Each record is `[type u16 LE][body length u16 LE][body]`.
 pub fn for_each_frame(mut blob: &[u8], mut f: impl FnMut(u16, &[u8])) {
     while blob.len() >= 4 {
@@ -65,5 +98,22 @@ pub fn for_each_frame(mut blob: &[u8], mut f: impl FnMut(u16, &[u8])) {
         }
         f(typ, &blob[..len]);
         blob = &blob[len..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::for_each_verb_frame;
+
+    #[test]
+    fn captured_ooc_verb_has_text_argument() {
+        let mut found = false;
+        for_each_verb_frame(|_id, name, category, tail| {
+            if name == "OOC" && category == "OOC" {
+                assert_eq!(tail, &[0xff, 0x00, 0x04, 0x01, 0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
+                found = true;
+            }
+        });
+        assert!(found, "LOGIN_A should contain the OOC verb frame");
     }
 }

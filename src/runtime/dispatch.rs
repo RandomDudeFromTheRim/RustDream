@@ -144,9 +144,15 @@ impl<'a> Vm<'a> {
             .or_else(|| self.proc_index.get(&format!("/world/{name}"))).copied()
     }
 
+    /// A user override of a built-in `/client` proc uses the built-in as its
+    /// `..()` parent, even when `/datum` defines the same proc name.
+    pub(crate) fn is_client_builtin(&self, name: &str) -> bool {
+        table_has(BUILTIN_PROCS, "/client", name)
+    }
+
     pub(crate) fn has_call(&self, target: Val, name: &str) -> bool {
         if target.tag == 0x28 {
-            return matches!(name, "Join" | "Add" | "Remove" | "Find" | "Copy" | "Cut" | "Insert" | "Swap" | "Splice");
+            return matches!(name, "Join" | "Add" | "Remove" | "RemoveAll" | "Find" | "Copy" | "Cut" | "Insert" | "Swap" | "Splice");
         }
         if target == WORLD {
             return self.world_proc(&name.replace(' ', "_")).is_some();
@@ -258,7 +264,7 @@ impl<'a> Vm<'a> {
                     }
                 }
                 let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(resolved, list, f));
-                r = self.call(resolved, args, depth + 1, target)?;
+                r = self.call_frame(resolved, args, depth + 1, target, f)?;
                 if self.suspended.get() {
                     return Ok(Val::null());
                 }
@@ -276,7 +282,7 @@ impl<'a> Vm<'a> {
                 if cname.starts_with('/') {
                     if let Some(i) = self.proc_index.get(&cname) {
                         let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(*i, list, f));
-                        r = self.call(*i, args, depth + 1, target)?;
+                        r = self.call_frame(*i, args, depth + 1, target, f)?;
                         if self.suspended.get() {
                             return Ok(Val::null());
                         }
@@ -304,21 +310,8 @@ impl<'a> Vm<'a> {
                     }
                 }
                 if let Some(i) = found.filter(|_| !dispatched) {
-                    if let Some(p) = self.proc_paths.get(i) {
-                        if p.ends_with("/proc/Log") && p.contains("log_holder") {
-                            let nullmsg = argv.get(1).map(|v| v.tag == 0x00).unwrap_or(true);
-                            if nullmsg {
-                                eprintln!("[diag] Log with NULL message, stack:");
-                                let cs = self.call_stack.borrow();
-                                for (n, pidx) in cs.iter().rev().take(6).enumerate() {
-                                    let pp = self.proc_paths.get(*pidx).cloned().unwrap_or_default();
-                                    eprintln!("  > #{} {}", n, pp);
-                                }
-                            }
-                        }
-                    }
                     let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(i, list, f));
-                    r = self.call(i, args, depth + 1, target)?;
+                    r = self.call_frame(i, args, depth + 1, target, f)?;
                     if self.suspended.get() {
                         return Ok(Val::null());
                     }
@@ -429,32 +422,20 @@ impl<'a> Vm<'a> {
         self.call_as(idx, args, depth, src, Val::null())
     }
 
+    /// A proc call made from inside `f`. DM's `usr` is the user who started the
+    /// current call chain and stays set through nested calls.
+    pub(crate) fn call_frame(
+        &self,
+        idx: usize,
+        args: Vec<Val>,
+        depth: usize,
+        src: Val,
+        f: &Frame,
+    ) -> Result<Val, String> {
+        self.call_as(idx, args, depth, src, f.usr)
+    }
+
     pub(crate) fn call_as(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val) -> Result<Val, String> {
-        let args_dbg = args.first().copied();
-        if std::env::var("DM_DEBUG_MI").is_ok() && self.gv_newop_seen.get() < 400 {
-            if let Some(cp) = self.proc_paths.get(self.cur_proc.get()) {
-                if cp.ends_with("/datum/controller/master/Initialize") {
-                    self.gv_newop_seen.set(self.gv_newop_seen.get() + 1);
-                    eprintln!(
-                        "[micall] #{} -> {} @now={}",
-                        self.gv_newop_seen.get(),
-                        self.proc_paths.get(idx).cloned().unwrap_or_default(),
-                        self.now.get()
-                    );
-                }
-            }
-        }
-        if std::env::var("DM_DEBUG_MI").is_ok() {
-            if let Some(pp) = self.proc_paths.get(idx) {
-                if pp.ends_with("/datum/controller/master/Initialize") {
-                    let vals: Vec<String> = args
-                        .iter()
-                        .map(|v| format!("tag=0x{:x} as_f32={} render={:?}", v.tag, v.as_f32(), self.render_val(v)))
-                        .collect();
-                    eprintln!("[minit-args] n={} {:?}", args.len(), vals);
-                }
-            }
-        }
         if depth > 64 {
             return Err("call depth exceeded".into());
         }
@@ -469,82 +450,9 @@ impl<'a> Vm<'a> {
                 self.boot_progress("proc", false, None);
             }
         }
-        if let Some(pp0) = self.proc_paths.get(idx) {
-            if pp0.ends_with("/datum/controller/master/New") {
-                self.master_new_seen.set(self.master_new_seen.get() + 1);
-                let parent = self
-                    .call_stack
-                    .borrow()
-                    .last()
-                    .and_then(|i| self.proc_paths.get(*i))
-                    .cloned()
-                    .unwrap_or_default();
-                eprintln!(
-                    "[mnew] #{} parent={} depth={}",
-                    self.master_new_seen.get(),
-                    parent,
-                    self.call_stack.borrow().len()
-                );
-            }
-            if pp0.ends_with("/datum/controller/global_vars/New") {
-                self.gv_new_seen.set(self.gv_new_seen.get() + 1);
-                let parent = self
-                    .call_stack
-                    .borrow()
-                    .last()
-                    .and_then(|i| self.proc_paths.get(*i))
-                    .cloned()
-                    .unwrap_or_default();
-                eprintln!(
-                    "[gvnew] #{ } parent={} stack_depth={}",
-                    self.gv_new_seen.get(),
-                    parent,
-                    self.call_stack.borrow().len()
-                );
-            }
-        }
         if let Some(pp) = self.proc_paths.get(idx) {
             self.audit_call(pp, src, &args);
             self.audit_subsystem_init(idx, src, &args, None);
-            if pp.ends_with("/datum/controller/master/Initialize") {
-                self.master_init.set(self.master_init.get() + 1);
-                eprintln!("[act] Master.Initialize called");
-            }
-            if pp.contains("/subsystem/") {
-                self.sub_any.set(self.sub_any.get() + 1);
-                if pp.ends_with("/Initialize") || pp.ends_with("/proc/Initialize") {
-                    self.sub_init.set(self.sub_init.get() + 1);
-                } else if pp.ends_with("/fire") || pp.ends_with("/proc/fire") {
-                    self.sub_fire.set(self.sub_fire.get() + 1);
-                }
-            }
-        }
-        if let Some(pp) = self.proc_paths.get(idx) {
-            if pp.ends_with("/proc/typecacheof") {
-                if let Some(a0) = args.first() {
-                    eprintln!(
-                        "[tc] arg tag=0x{:x} data={} render={:?}",
-                        a0.tag,
-                        a0.data,
-                        self.render_val(a0)
-                    );
-                    if !matches!(a0.tag, 0x00 | 0x2A | 0x06 | 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x28 | 0x29) {
-                        let cs = self.call_stack.borrow();
-                        let tail: Vec<String> = cs
-                            .iter()
-                            .rev()
-                            .take(10)
-                            .map(|i| {
-                                self.proc_paths
-                                    .get(*i)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("proc[{i}]"))
-                            })
-                            .collect();
-                        eprintln!("[tc] BAD tag={:#x} caller chain: {}", a0.tag, tail.join(" <- "));
-                    }
-                }
-            }
         }
         let prev_proc = self.cur_proc.get();
         self.cur_proc.set(idx);
@@ -600,11 +508,6 @@ impl<'a> Vm<'a> {
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
         };
-        if let Some(pp) = self.proc_paths.get(idx) {
-            if pp.contains("/datum/controller/global_vars/") {
-                eprintln!("[diag] call {pp}");
-            }
-        }
         self.call_stack.borrow_mut().push(idx);
         self.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
         if self.boot_progress.is_some() && self.proc_paths.get(idx).is_some_and(|path| {
@@ -646,51 +549,6 @@ impl<'a> Vm<'a> {
                 }
             }
         };
-        if std::env::var("DM_DEBUG_MI").is_ok() {
-            if let Some(pp) = self.proc_paths.get(idx) {
-                if pp.ends_with("/proc/ValidateAndSet") && self.t2t_seen.get() < 30 {
-                    self.t2t_seen.set(self.t2t_seen.get() + 1);
-                    let parent = self
-                        .call_stack
-                        .borrow()
-                        .iter()
-                        .rev()
-                        .nth(1)
-                        .and_then(|i| self.proc_paths.get(*i))
-                        .cloned()
-                        .unwrap_or_default();
-                    eprintln!("[vascall] idx={} path={} parent={}", idx, pp, parent);
-                    let cls = if src.tag == 0x29 {
-                        let objs = self.objects.borrow();
-                        objs.get(src.data as usize)
-                            .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    eprintln!("[vas] src={} args={}", cls, args_dbg.map(|v| self.render_val(&v)).unwrap_or_default());
-                }
-                if pp.ends_with("/proc/type2top") && self.t2t_seen.get() < 12 {
-                    self.t2t_seen.set(self.t2t_seen.get() + 1);
-                    let a0 = args_dbg.unwrap_or(Val::null());
-                    let ap = self.class_paths.get(a0.data as usize).cloned().unwrap_or_default();
-                    let r = match &result { Ok(v) => *v, Err(_) => Val::null() };
-                    eprintln!("[t2t] arg=0x{:x}/{} -> {:?} tag=0x{:x}", a0.data, ap, self.render_val(&r), r.tag);
-                }
-            }
-        }
-        if std::env::var("DM_DEBUG_MI").is_ok() {
-            if let Some(pp) = self.proc_paths.get(idx) {
-                if pp.ends_with("/datum/controller/master/Initialize") {
-                    eprintln!(
-                        "[minit-done] now={} result_tag=0x{:x} err={}",
-                        self.now.get(),
-                        result.as_ref().map(|v| v.tag).unwrap_or(0xEE),
-                        result.is_err()
-                    );
-                }
-            }
-        }
         result
     }
 

@@ -135,10 +135,41 @@ pub fn make_data(rid: u32, pkt: u32, total: u32, offset: u32, payload: &[u8]) ->
     w.finish()
 }
 
-/// c2s pull for the next packet.
+/// c2s pull for the next packet of a `load_rsc` bundle.
 pub fn make_pull(rid: u32, next_pkt: u32) -> Vec<u8> {
     let mut w = Writer::with_capacity(13);
     w.u32le(rid).u32le(0xffff_ffff).u8(0).u32le(next_pkt);
+    w.finish()
+}
+
+/// Uncompressed size of a `build_bundle` payload, used by the stock bundle
+/// offer's size field.
+pub fn bundle_plain_size(files: &[BundleFile]) -> usize {
+    // Each record is [rl u32][flag u8] + [1][id u32][8 pad][size u32][name\0][data],
+    // i.e. 23 + name + data bytes. The old 22-byte count omitted the leading
+    // record-type byte and made the client keep pulling past the final packet.
+    files.iter().map(|f| 23 + f.name.len() + f.data.len()).sum()
+}
+
+/// Stock `load_rsc` offer. Unlike a single-file offer it has name
+/// `resources`, `##action=load_rsc` params, kind 10, and a trailing
+/// `[01 u8][compressed_size u32]` after the params.
+pub fn make_bundle_offer(
+    rid: u32,
+    total: u32,
+    plain_size: u32,
+    compressed_size: u32,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(48);
+    w.u32le(rid)
+        .u32le(0xffff_ffff)
+        .u32le(0)
+        .u32le(total)
+        .u8(1)
+        .u32le(plain_size)
+        .u8(10);
+    w.cstr("resources").cstr("##action=load_rsc");
+    w.u8(1).u32le(compressed_size);
     w.finish()
 }
 
@@ -294,11 +325,13 @@ mod tests {
     #[test]
     fn gzip_bundle_records() {
         let record = bundle_record(0x1234, "icon.dmi", b"PNGDATA");
-        let bundle = build_bundle(&[BundleFile {
+        let files = [BundleFile {
             id: 0x1234,
             name: "icon.dmi".into(),
             data: b"PNGDATA".to_vec(),
-        }]);
+        }];
+        let bundle = build_bundle(&files);
+        assert_eq!(bundle_plain_size(&files), record.len());
         assert_eq!(&bundle[0..3], &[0x1f, 0x8b, 0x08]);
         let n = bundle.len();
         assert_eq!(u32::from_le_bytes(bundle[n - 8..n - 4].try_into().unwrap()), gzip_crc32(&record));

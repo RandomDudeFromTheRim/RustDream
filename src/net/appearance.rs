@@ -20,6 +20,8 @@ pub struct AppearanceParams<'a> {
     pub short: &'a str,
     pub dir: u8,
     pub layer: Option<f32>,
+    /// Verb proc ids advertised in the appearance's narrow verb list.
+    pub verbs: &'a [u16],
 }
 
 fn head_and_tail(template: &[u8]) -> Option<(&[u8], u8)> {
@@ -53,9 +55,26 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
         tail[layer_at..layer_at + 4].copy_from_slice(&layer.to_le_bytes());
     }
 
-    let mut w = Writer::with_capacity(p.name.len() + p.icon_state.len() + p.short.len() + tail.len() + 16);
+    // In every captured 0x0026 template the verb count sits at tail offset 21,
+    // immediately after the three atom slots and icon reference. The count is
+    // u16, but each following verb id occupies a full u32 (the high half is
+    // zero in every stock capture). Stock DD fills this list with the proc ids
+    // available on that atom; an empty list makes DreamSeeker ignore
+    // Byond.command("Who") from the stat panel.
+    if tail.len() < 23 || p.verbs.len() > usize::from(u16::MAX) {
+        return None;
+    }
+    let mut w = Writer::with_capacity(
+        p.name.len() + p.icon_state.len() + p.short.len() + tail.len() + p.verbs.len() * 4 + 2,
+    );
     w.u32le(p.id).cstr(p.name).u8(mouse).u32le(p.icon)
-        .cstr(p.icon_state).cstr(p.short).raw(&tail);
+        .cstr(p.icon_state).cstr(p.short)
+        .raw(&tail[..21])
+        .u16le(p.verbs.len() as u16);
+    for &verb in p.verbs {
+        w.u32le(u32::from(verb));
+    }
+    w.raw(&tail[23..]);
     Some(w.into_vec())
 }
 
@@ -73,7 +92,7 @@ mod tests {
 
     fn check(template: &[u8], id: u32, name: &str, icon: u32, state: &str, short: &str, dir: u8, layer: f32) {
         let got = appearance(&AppearanceParams {
-            template, id, name, icon, icon_state: state, short, dir, layer: Some(layer),
+            template, id, name, icon, icon_state: state, short, dir, layer: Some(layer), verbs: &[],
         }).unwrap();
         assert_eq!(got.as_slice(), template, "id {id} name {name:?}");
     }
@@ -99,5 +118,26 @@ mod tests {
     fn short_label_matches_stock() {
         assert_eq!(short_label("player", "Astelyth"), "p");
         assert_eq!(short_label("", "client"), "c");
+    }
+
+    #[test]
+    fn verb_ids_are_stock_sized() {
+        let got = appearance(&AppearanceParams {
+            template: world::APP_CLIENT,
+            id: 4,
+            name: "client",
+            icon: 0xffff,
+            icon_state: "",
+            short: "c",
+            dir: 2,
+            layer: Some(0.0),
+            verbs: &[0x1234, 0x5678],
+        }).unwrap();
+        // The tail starts at byte 19 in APP_CLIENT, so the verb count is at 40.
+        assert_eq!(&got[40..42], &2u16.to_le_bytes());
+        assert_eq!(&got[42..50], &[
+            0x34, 0x12, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
+        ]);
+        assert_eq!(got.len(), world::APP_CLIENT.len() + 8);
     }
 }

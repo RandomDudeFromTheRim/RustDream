@@ -191,17 +191,29 @@ pub struct ResourcePull {
     pub next_pkt: u32,
 }
 
-/// c2s 0x009f: [rid u32][ffffffff u32][0 u8][next_pkt u32].
+/// c2s 0x009f pull. Two forms occur in stock captures:
+///
+/// * `load_rsc` bundles: `[rid u32][ffffffff u32][00 u8][next_pkt u32]`
+/// * single-file pushes: `[rid u32][ffffffff u32][next_pkt u8]`
+///
+/// Accept both; the offer's `##action=load_rsc` params decide which one the
+/// desktop client sends, but the parser should not have to guess.
 pub fn parse_resource_pull(body: &[u8]) -> Option<ResourcePull> {
-    if body.len() < 13 {
+    if body.len() < 9 {
         return None;
     }
     let mut r = Reader::new(body);
     let rid = r.u32le()?;
-    if r.u32le()? != 0xffff_ffff || r.u8()? != 0 {
+    if r.u32le()? != 0xffff_ffff {
         return None;
     }
-    Some(ResourcePull { rid, next_pkt: r.u32le()? })
+    if body.len() >= 13 && body[8] == 0 {
+        let _marker = r.u8()?;
+        let next_pkt = r.u32le()?;
+        Some(ResourcePull { rid, next_pkt })
+    } else {
+        Some(ResourcePull { rid, next_pkt: r.u8()? as u32 })
+    }
 }
 
 #[derive(Clone, Debug)]

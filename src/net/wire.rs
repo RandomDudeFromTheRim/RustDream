@@ -104,6 +104,7 @@ struct Fields {
     icon_state: Option<u32>,
     dir: Option<u32>,
     layer: Option<u32>,
+    verbs: Option<u32>,
 }
 
 struct Builder<'a, 'b> {
@@ -150,6 +151,44 @@ fn num_of(value: Option<Val>, default: f32) -> f32 {
         .map(|v| v.as_f32())
         .filter(|v| v.is_finite())
         .unwrap_or(default)
+}
+
+/// Collect the procpath values in a DM `verbs` list. Stock DD puts these ids in
+/// the 0x0026 appearance record so DreamSeeker can resolve verb commands.
+fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u16> {
+    let Some(value) = value else { return Vec::new() };
+    if value.tag != 0x28 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in vm.dmlists.borrow().get(value.data as usize).into_iter().flatten() {
+        if item.tag == 0x26 && let Ok(id) = u16::try_from(item.data) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn verbs_for_class(vm: &Vm<'_>, path: &str) -> Vec<u16> {
+    let Some(class_id) = vm.class_paths.iter().position(|p| p == path) else {
+        return Vec::new();
+    };
+    let field = field_id(vm, "verbs");
+    let value = vm.class_defaults.get(class_id).and_then(|defaults| {
+        defaults.iter().find(|(key, _)| Some(*key) == field).map(|(_, value)| *value)
+    });
+    verb_ids(vm, value)
+}
+
+fn all_metadata_verbs(vm: &Vm<'_>) -> Vec<u16> {
+    vm.procs.iter().enumerate().filter_map(|(i, info)| {
+        let category = vm.strings.get(info.verb_cat as usize).map_or("", String::as_str);
+        if vm.proc_paths.get(i).is_some_and(|p| p.contains("/verb/")) || !category.is_empty() {
+            u16::try_from(i).ok()
+        } else {
+            None
+        }
+    }).collect()
 }
 
 fn default_layer(kind: u8) -> f32 {
@@ -242,6 +281,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         dir: u8,
         layer: f32,
         role: VisualRole,
+        verbs: &[u16],
     ) -> u32 {
         let short = short_label(&icon_state, &name);
         let key = VisualKey {
@@ -271,6 +311,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             short: &short,
             dir,
             layer: Some(layer),
+            verbs,
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
         self.appearances.push((appid, body));
         self.by_key.insert(key, appid);
@@ -296,9 +337,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         let icon_state = text_of(self.vm, field_of(self.vm, id, self.fields.icon_state));
         let dir = num_of(field_of(self.vm, id, self.fields.dir), 2.0) as u8;
         let layer = num_of(field_of(self.vm, id, self.fields.layer), default_layer(kind));
+        let verbs = verb_ids(self.vm, field_of(self.vm, id, self.fields.verbs));
         drop(objects);
         let role = role_for(kind, dir);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, role);
+        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, role, &verbs);
         self.by_object.insert(id, appid);
         appid
     }
@@ -333,6 +375,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         icon_state: field_id(vm, "icon_state"),
         dir: field_id(vm, "dir"),
         layer: field_id(vm, "layer"),
+        verbs: field_id(vm, "verbs"),
     };
     let mut builder = Builder {
         vm,
@@ -463,6 +506,11 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     } else {
         4.0
     };
+    let player_verbs = if player.object_id != 0 {
+        verb_ids(vm, field_of(vm, player.object_id, fields_copy.verbs))
+    } else {
+        Vec::new()
+    };
     let mut player_apps = HashMap::new();
     for dir in [DIR_NORTH, DIR_SOUTH, DIR_EAST, DIR_WEST] {
         let appid = builder.register_visual(
@@ -473,11 +521,16 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
             dir,
             player_layer,
             VisualRole::Player(dir),
+            &player_verbs,
         );
         player_apps.insert(dir, appid);
     }
     player.appid = *player_apps.get(&player.dir).unwrap_or(&player.appid);
 
+    let client_verbs = {
+        let verbs = verbs_for_class(vm, "/client");
+        if verbs.is_empty() { all_metadata_verbs(vm) } else { verbs }
+    };
     let client_appid = builder.register_visual(
         0x20,
         "client".to_string(),
@@ -486,6 +539,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         DIR_SOUTH,
         0.0,
         VisualRole::Client,
+        &client_verbs,
     );
 
     let mut appearances = builder.appearances;

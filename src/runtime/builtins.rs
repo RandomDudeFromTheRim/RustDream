@@ -675,7 +675,8 @@ impl<'a> Vm<'a> {
         if target.tag == 0x28 {
             let known = matches!(
                 cname,
-                "Join" | "Add" | "Remove" | "Find" | "Copy" | "Cut" | "Insert" | "Swap" | "Splice"
+                "Join" | "Add" | "Remove" | "RemoveAll" | "Find" | "Copy" | "Cut" | "Insert"
+                    | "Swap" | "Splice"
             );
             if known {
                 return Some(self.list_method(cname, target.data, argv, f));
@@ -689,7 +690,7 @@ impl<'a> Vm<'a> {
             match name {
                 "Join" | "Find" | "Copy" => {}
                 "Add" | "Insert" => return Err("cannot append to list".into()),
-                "Cut" | "Remove" => return Err("special list may not be cut".into()),
+                "Cut" | "Remove" | "RemoveAll" => return Err("special list may not be cut".into()),
                 _ => return Err(format!("{name} cannot modify world.contents")),
             }
         }
@@ -767,6 +768,58 @@ impl<'a> Vm<'a> {
                     }
                 }
                 Ok(Val::null())
+            }
+            "RemoveAll" => {
+                // DM reference: list args contribute their items, and the result is the
+                // number of items removed. Associative keys are items too; their stored
+                // values must go with them, but must not be counted twice.
+                let mut targets = Vec::new();
+                for arg in argv {
+                    if arg.tag == 0x28 {
+                        targets.extend(f.list_keys(arg.data));
+                    } else {
+                        targets.push(*arg);
+                    }
+                }
+                if targets.is_empty() {
+                    return Ok(Val::num(0.0));
+                }
+                let matches = |v: &Val| targets.iter().any(|target| val_eq(v, target));
+                let mut removed = 0usize;
+                let mut removed_items = Vec::new();
+                {
+                    let mut lists = f.dmlists.borrow_mut();
+                    if let Some(list) = lists.get_mut(id as usize) {
+                        let mut i = 0;
+                        while i < list.len() {
+                            if matches(&list[i]) {
+                                removed_items.push(list[i]);
+                                list.remove(i);
+                                removed += 1;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut assocs = f.assoc.borrow_mut();
+                    if let Some(entries) = assocs.get_mut(id as usize) {
+                        let mut i = 0;
+                        while i < entries.len() {
+                            let key = Val { tag: entries[i].0.0, data: entries[i].0.1 };
+                            if matches(&key) {
+                                if !removed_items.iter().any(|item| val_eq(item, &key)) {
+                                    removed += 1;
+                                }
+                                entries.remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(Val::num(removed as f32))
             }
             "Find" => {
                 let mut out = Val::num(0.0);

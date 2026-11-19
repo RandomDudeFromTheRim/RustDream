@@ -93,7 +93,7 @@ impl Vm<'_> {
             let obj = Val::object(id);
             self.run_initializers(class, obj, depth)?;
             if let Some(proc) = self.find_new_proc(class) {
-                self.call(proc, Vec::new(), depth + 1, obj)?;
+                self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
                 self.suspended.set(false);
             }
             Ok(())

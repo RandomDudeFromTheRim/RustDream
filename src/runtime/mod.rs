@@ -20,5 +20,7 @@ mod state;
 mod text;
 
 pub(crate) use state::*;
+pub(crate) use execute::params_decode;
+pub(crate) use text::ckey;
 pub(crate) use icons::IconStore;
 pub(crate) use regex::RegexStore;

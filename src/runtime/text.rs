@@ -1,3 +1,12 @@
+/// BYOND's `ckey()` normalization: lowercase ASCII alphanumerics only.
+pub(crate) fn ckey(input: &str) -> String {
+    input
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| char::from(byte.to_ascii_lowercase()))
+        .collect()
+}
+
 pub(crate) fn html_decode(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut remaining = input;
@@ -152,4 +161,19 @@ fn ansi_character(byte: u8) -> char {
 #[cfg(not(windows))]
 fn ansi_character(byte: u8) -> char {
     char::from(byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ckey;
+
+    #[test]
+    fn guest_ckey_is_lowercase() {
+        assert_eq!(ckey("Guest"), "guest");
+    }
+
+    #[test]
+    fn ckey_filters_nonalphanumeric() {
+        assert_eq!(ckey("A_B-1"), "ab1");
+    }
 }

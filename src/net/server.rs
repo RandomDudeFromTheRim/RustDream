@@ -13,12 +13,18 @@ use super::cipher::{decrypt_body, encrypt_body};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
-use super::resource::{make_data, make_offer, build_bundle, BundleFile};
+use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
 use super::tg_login;
 use super::wire::WireWorld;
 use super::world;
 
-const RES_CHUNK: usize = 1400;
+/// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
+/// the wire but need tens of thousands of client pulls for TG's RSC.
+const RES_CHUNK: usize = 512 * 1024;
+/// Stock DreamSeeker holds a skin-dependent winget for up to three seconds and
+/// then refuses it with an empty answer. Mirror that deadline so a proc parked
+/// on a query the desktop client never answers cannot stall the UI forever.
+const WINGET_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn wire_log_enabled() -> bool {
     std::env::var_os("RUSTYOND_WIRE_LOG").is_some()
@@ -32,7 +38,15 @@ fn hex_dump(b: &[u8]) -> String {
     s
 }
 
-/// Read one percent-encoded query value from a `0x0081` topic href.
+/// The `0x0081` body is a NUL-terminated href. Keep it as text; the VM's
+/// `params2list` performs BYOND's percent/plus decoding when it builds href_list.
+fn topic_href(body: &[u8]) -> String {
+    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+    String::from_utf8_lossy(&body[..end]).into_owned()
+}
+
+/// Read one query value from a `0x0081` topic href. Only used by the optional
+/// captured-fixture fallback; real topic dispatch decodes in the VM.
 fn topic_param<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
     let href = body[..end].strip_prefix(b"?").unwrap_or(&body[..end]);
@@ -42,12 +56,13 @@ fn topic_param<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     part_iter.next().map(|part| &part[key.len() + 1..])
 }
 
-/// The 0x001a body starts with the client's cstring key. Treat an empty or
-/// undecodable key as the guest identity used by the test harness.
+/// The 0x001a body starts with the client's cstring key. An unauthenticated
+/// DreamSeeker sends `/`; use a readable guest identity in that case so `who`
+/// and the client prefs have something stable to key on.
 fn login_ckey(body: &[u8]) -> String {
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
     let key = String::from_utf8_lossy(&body[..end]).trim().to_string();
-    if key.is_empty() { "guest".to_owned() } else { key }
+    if key.is_empty() || key == "/" { "Guest".to_owned() } else { key }
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +93,15 @@ pub struct VerbIvocation {
     pub args: Vec<VerbArg>,
 }
 
+/// A decoded c2s `0x0081` topic href waiting for `/client/Topic` dispatch.
+#[derive(Clone, Debug)]
+pub struct TopicInvocation {
+    pub client: usize,
+    /// Stable connection id, for the same reason as `VerbIvocation`.
+    pub connection: u64,
+    pub href: String,
+}
+
 /// A completed 0x001a login, ready for the VM to create and start a real
 /// `/client` object. The connection id stays valid if the client vector shifts.
 #[derive(Clone, Debug)]
@@ -102,6 +126,11 @@ pub struct ServerConfig {
     pub resources: Vec<ResourceFile>,
     /// True when `resources` follows the captured stock TG `0x000e` order.
     pub stock_manifest: bool,
+    /// When true, the login/world burst is synthesized instead of replaying the
+    /// captured TG session. Verb frames are supplied by the VM boot code.
+    pub own_login: bool,
+    /// Synthesized `0x0011` frames built from this DMB's verb proc metadata.
+    pub verb_frames: Vec<Vec<u8>>,
     /// Lines sent as 0x00a7 output to the default control after login.
     pub motd: Vec<String>,
 }
@@ -116,6 +145,8 @@ impl Default for ServerConfig {
             hub: String::new(),
             resources: Vec::new(),
             stock_manifest: false,
+            own_login: false,
+            verb_frames: Vec::new(),
             motd: Vec::new(),
         }
     }
@@ -247,11 +278,16 @@ pub struct Server {
     hook: Option<Box<FrameHook>>,
     world: Option<Arc<WireWorld>>,
     verbs: Vec<VerbIvocation>,
+    /// Decoded topic hrefs waiting for the VM's `/client/Topic`.
+    topics: Vec<TopicInvocation>,
     /// Completed logins waiting for the VM to start their `/client/New`.
     logins: Vec<ClientLogin>,
     next_conn_id: u64,
     /// c2s 0x00a9 winget answers: (req id, decoded value), oldest first.
     winget_replies: Vec<(u32, String)>,
+    /// Outstanding s2c winget queries and when each was sent, for the refusal
+    /// deadline in `poll`.
+    winget_sent: Vec<(u32, Instant)>,
     /// Resources stamped after boot (browse_rsc of files outside the .rsc).
     /// Their ordinals continue after `config.resources`.
     dynamic_resources: Vec<ResourceFile>,
@@ -263,8 +299,8 @@ impl Server {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), hook: None, world: None,
-            verbs: Vec::new(), logins: Vec::new(), next_conn_id: 1,
-            winget_replies: Vec::new(), dynamic_resources: Vec::new(),
+            verbs: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            winget_replies: Vec::new(), winget_sent: Vec::new(), dynamic_resources: Vec::new(),
         })
     }
 
@@ -296,6 +332,11 @@ impl Server {
     /// Verbs decoded since the previous poll, for the main thread to dispatch.
     pub fn take_verbs(&mut self) -> Vec<VerbIvocation> {
         std::mem::take(&mut self.verbs)
+    }
+
+    /// Topic hrefs decoded since the previous poll, for `/client/Topic`.
+    pub fn take_topics(&mut self) -> Vec<TopicInvocation> {
+        std::mem::take(&mut self.topics)
     }
 
     /// Winget answers decoded since the previous poll: (req id, value).
@@ -337,10 +378,26 @@ impl Server {
 
     /// Stamp a runtime file (browse_rsc) into the resource manifest after boot.
     /// Returns its absolute ordinal; declaration answers serve it from here.
-    pub fn add_dynamic_resource(&mut self, file: ResourceFile) -> u32 {
+    pub fn add_dynamic_resource(&mut self, file: &ResourceFile) -> u32 {
         let ordinal = (self.config.resources.len() + self.dynamic_resources.len()) as u32;
-        self.dynamic_resources.push(file);
+        self.dynamic_resources.push(file.clone());
         ordinal
+    }
+
+    /// Announce a new dynamic resource with an incremental `0x000e`. Stock DD
+    /// does this immediately before each `0x00fe` browse_rsc record; without it
+    /// DreamSeeker never allocates the ordinal that the client declares back in
+    /// `0x003c`, so the referenced file is never pulled.
+    pub fn send_resource_declaration(&mut self, targets: &[u32], id: u32, kind: u8) {
+        let body = res_list(&[(id, kind)]);
+        for c in &mut self.clients {
+            if c.phase != Phase::Active {
+                continue;
+            }
+            if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
+                c.send(S2C_RESLIST, &body);
+            }
+        }
     }
 
     /// The absolute ordinal of a resource by content id, across the static and
@@ -354,11 +411,15 @@ impl Server {
     }
 
     /// 0x00fe browse_rsc record: [ordinal u32][cache name cstring]. The client
-    /// caches the file under `name` and pulls the bytes by ordinal.
-    pub fn send_browse_rsc(&mut self, ordinal: u32, name: &str) {
+    /// caches the file under `name` and pulls the bytes by ordinal. `targets`
+    /// names the VM `/client` objects; empty means every active connection.
+    pub fn send_browse_rsc(&mut self, targets: &[u32], ordinal: u32, name: &str) {
         let body = browse_rsc(&[(ordinal, name)]);
         for c in &mut self.clients {
-            if c.phase == Phase::Active {
+            if c.phase != Phase::Active {
+                continue;
+            }
+            if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
                 c.send(S2C_BROWSE_RSC, &body);
             }
         }
@@ -369,10 +430,16 @@ impl Server {
     /// that owns the querying `/client` gets the question.
     pub fn send_winget_query(&mut self, client: u32, control: &str, prop: &str, req: u32, flag: u8) {
         let body = winget_query(control, prop, req, flag);
+        let mut delivered = false;
         for c in &mut self.clients {
             if c.phase == Phase::Active && c.vm_client == Some(client) {
                 c.send(S2C_WINGET, &body);
+                delivered = true;
             }
+        }
+        if delivered {
+            self.winget_sent.retain(|&(id, _)| id != req);
+            self.winget_sent.push((req, Instant::now()));
         }
     }
 
@@ -406,14 +473,18 @@ impl Server {
         }
 
         let mut closed = Vec::new();
+        let mut drop_frames = Vec::new();
 
-        // 1. Read bytes into each client's frame reader.
+        // 1. Read bytes into each client's frame reader. EOF only means no more
+        //    bytes will arrive; frames already buffered must still be handled.
         for (i, client) in self.clients.iter_mut().enumerate() {
             let mut buf = [0u8; 65536];
             loop {
                 match client.stream.read(&mut buf) {
                     Ok(0) => {
-                        closed.push(i);
+                        if !closed.contains(&i) {
+                            closed.push(i);
+                        }
                         break;
                     }
                     Ok(n) => {
@@ -430,7 +501,9 @@ impl Server {
                             eprintln!("[net] !! {} read error: {e}", client.addr);
                         }
                         client.log(format!("read error: {e}"));
-                        closed.push(i);
+                        if !closed.contains(&i) {
+                            closed.push(i);
+                        }
                         break;
                     }
                 }
@@ -450,14 +523,17 @@ impl Server {
                             eprintln!("[net] !! {} framing error: {e}", client.addr);
                         }
                         client.log(format!("framing error: {e}"));
-                        closed.push(i);
+                        drop_frames.push(i);
+                        if !closed.contains(&i) {
+                            closed.push(i);
+                        }
                         break;
                     }
                 }
             }
         }
         for (i, fs) in frames.into_iter().enumerate() {
-            if closed.contains(&i) {
+            if drop_frames.contains(&i) {
                 continue;
             }
             for (seq, f) in fs {
@@ -467,18 +543,42 @@ impl Server {
                         eprintln!("[net] !! {} handle error: {e}", self.clients[i].addr);
                     }
                     self.clients[i].log(e);
-                    closed.push(i);
+                    if !closed.contains(&i) {
+                        closed.push(i);
+                    }
                     break;
                 }
             }
         }
 
-        // 3. Keepalives and writes.
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            if closed.contains(&i) {
-                continue;
+        // 2b. Stock DS holds a skin-dependent winget for three seconds and then
+        //     answers it with an empty string. Do the same for queries it never
+        //     answers so a DM proc parked on winget/winexists cannot stall the
+        //     login UI indefinitely.
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        self.winget_sent.retain(|&(req, sent)| {
+            if now.duration_since(sent) >= WINGET_TIMEOUT {
+                expired.push(req);
+                false
+            } else {
+                true
             }
-            if client.phase == Phase::Active && client.last_keepalive.elapsed() >= Duration::from_secs(2) {
+        });
+        for req in expired {
+            if wire_log_enabled() {
+                eprintln!("[net] winget timeout req={req}");
+            }
+            self.winget_replies.push((req, String::new()));
+        }
+
+        // 3. Keepalives and writes. A client that reached EOF may still have
+        //    queued replies (for example the handshake answer); flush those too.
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            if !closed.contains(&i)
+                && client.phase == Phase::Active
+                && client.last_keepalive.elapsed() >= Duration::from_secs(2)
+            {
                 client.last_keepalive = Instant::now();
                 client.keepalive = client.keepalive.wrapping_add(1);
                 client.send(S2C_WORLDSTATE, &[0u8; 12]);
@@ -488,7 +588,9 @@ impl Server {
                     eprintln!("[net] !! {} write error: {e}", client.addr);
                 }
                 client.log(format!("write error: {e}"));
-                closed.push(i);
+                if !closed.contains(&i) {
+                    closed.push(i);
+                }
             }
         }
 
@@ -590,6 +692,7 @@ impl Server {
         self.establish_key(idx, &hs, seq);
         self.clients[idx].sent_refresh = false;
         self.clients[idx].sent_login_tail = false;
+        self.clients[idx].topic_init_sent = false;
         self.clients[idx].vm_bound = false;
         self.clients[idx].transfers.clear();
         self.clients[idx].log("re-handshake (reboot)");
@@ -620,7 +723,10 @@ impl Server {
     fn send_init_burst(&mut self, idx: usize) {
         {
             let c = &mut self.clients[idx];
-            if self.config.stock_manifest {
+            if self.config.own_login || self.config.stock_manifest {
+                // The skin resource id is handshake metadata, not session
+                // replay: the desktop client needs it before it will declare
+                // resources and send 0x00b7.
                 c.send(S2C_CONFIG, tg_login::INIT_CONFIG);
                 c.send(S2C_SKIN_RES, tg_login::INIT_SKIN_RES);
             } else {
@@ -714,11 +820,63 @@ impl Server {
         };
 
         // Stock DD keeps the new-player client's eye over the lobby spawn while
-        // the splash screen is up. Both captured empty viewport grids are
-        // centred on this tile; the VM's own spawn may still be at (0, 0).
-        let (x, y, dir) = (tg_login::LOBBY_X, tg_login::LOBBY_Y, snapshot.player.dir);
+        // the splash screen is up. The captured lobby coordinate belongs to a
+        // full-size TG map; generated login uses this DMB's real grid, so clamp
+        // it before deriving the viewport origin and refresh bodies.
+        let (x, y, dir) = if self.config.own_login {
+            (
+                tg_login::LOBBY_X.min(snapshot.width).max(1),
+                tg_login::LOBBY_Y.min(snapshot.height).max(1),
+                snapshot.player.dir,
+            )
+        } else {
+            (tg_login::LOBBY_X, tg_login::LOBBY_Y, snapshot.player.dir)
+        };
         let mut appearances: Vec<(u32, Vec<u8>)> = snapshot.appearances.clone();
         appearances.sort_by_key(|(id, _)| *id);
+
+        if self.config.own_login {
+            let skin = self.config.skin.clone();
+            let hub = self.config.hub.clone();
+            let verb_frames = self.config.verb_frames.clone();
+            let c = &mut self.clients[idx];
+            c.sent_refresh = true;
+            c.vm_bound = true;
+            c.player_x = x;
+            c.player_y = y;
+            c.player_dir = dir;
+            c.self_ref = 0;
+            c.send(0x003e, &snapshot.bounds_body(false));
+            c.send(0x008d, world::INIT_EMPTY_8D);
+            if !skin.is_empty() {
+                c.send(S2C_SKIN_TEXT, &skin_text(&skin, &hub, None));
+            }
+            c.send(0x0072, world::INIT_WORLD_INFO);
+            c.send(S2C_SELFREF, &snapshot.self_ref_body());
+            for (_, body) in &appearances {
+                c.send(S2C_APPEARANCE, body);
+            }
+            c.send(S2C_REFBIND, &snapshot.refbind_body());
+            c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
+            c.send(0x003e, &snapshot.bounds_body(true));
+            c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y));
+            c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y));
+            c.send(S2C_INVIEW, &snapshot.inview_body(x, y));
+            c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, true));
+            c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
+            for frame in &verb_frames {
+                c.send(0x0011, frame);
+            }
+            c.last_keepalive = Instant::now();
+            if wire_log_enabled() {
+                c.log(format!(
+                    "own login: {} appearances, {} verbs",
+                    appearances.len(),
+                    verb_frames.len()
+                ));
+            }
+            return;
+        }
 
         {
             let c = &mut self.clients[idx];
@@ -825,26 +983,32 @@ impl Server {
                 let already_sent = self.clients[idx].sent_login_tail;
                 if has_world && !already_sent {
                     self.clients[idx].sent_login_tail = true;
-                    self.clients[idx].vm_bound = false;
-                    let c = &mut self.clients[idx];
-                    tg_login::for_each_frame(tg_login::LOGIN_B, |typ, body| c.send(typ, body));
-                    c.player_x = tg_login::LOBBY_X;
-                    c.player_y = tg_login::LOBBY_Y;
-                    c.last_keepalive = Instant::now();
+                    if !self.config.own_login {
+                        self.clients[idx].vm_bound = false;
+                        let c = &mut self.clients[idx];
+                        tg_login::for_each_frame(tg_login::LOGIN_B, |typ, body| c.send(typ, body));
+                        c.player_x = tg_login::LOBBY_X;
+                        c.player_y = tg_login::LOBBY_Y;
+                        c.last_keepalive = Instant::now();
+                    }
                 }
             }
-            0x0081 => {
-                let href = String::from_utf8_lossy(body).into_owned();
+            C2S_TOPIC => {
+                let href = topic_href(body);
+                let connection = self.clients[idx].conn_id;
+                self.topics.push(TopicInvocation { client: idx, connection, href: href.clone() });
                 let c = &mut self.clients[idx];
                 c.log(format!("topic {href:?}"));
-                // TG's tgui browsers ask for their initial state with `ready`.
-                // Stock DD answers with one large output burst; replaying it
-                // here is what populates chat and the status/verb panel.
-                if topic_param(body, b"type") == Some(&b"ready"[..]) && !c.topic_init_sent {
+                // Captured tgui output is opt-in now. Real `/client/Topic`
+                // dispatch generates this traffic from the unmodified DMB.
+                if std::env::var_os("RUSTYOND_TOPIC_FIXTURE").is_some()
+                    && topic_param(body, b"type") == Some(&b"ready"[..])
+                    && !c.topic_init_sent
+                {
                     c.topic_init_sent = true;
                     tg_login::for_each_frame(tg_login::TOPIC_INIT, |typ, frame| c.send(typ, frame));
                     c.log(format!(
-                        "sent {} bytes of tgui topic init",
+                        "sent {} bytes of tgui topic init (fixture)",
                         tg_login::TOPIC_INIT.len()
                     ));
                 }
@@ -860,6 +1024,7 @@ impl Server {
                         .and_then(le32);
                     if let Some(req_id) = req_id {
                         self.clients[idx].log(format!("winget answer {value:?} reqid={req_id}"));
+                        self.winget_sent.retain(|&(id, _)| id != req_id);
                         self.winget_replies.push((req_id, value));
                     }
                 }
@@ -932,7 +1097,12 @@ impl Server {
         let c = &mut self.clients[idx];
         c.send(
             S2C_RESOURCE,
-            &make_offer(rid, total, payload.len() as u32, 0, "resources.bundle", "load_rsc"),
+            &make_bundle_offer(
+                rid,
+                total,
+                bundle_plain_size(&files) as u32,
+                payload.len() as u32,
+            ),
         );
         c.transfers.insert(rid, Transfer { total, payload });
     }
@@ -1148,7 +1318,8 @@ mod tests {
         assert_eq!(le32(&offer_body[8..12]), Some(0)); // packet 0 = offer
         let total = le32(&offer_body[12..16]).unwrap();
         assert!(total > 1);
-        assert_eq!(&offer_body[22..22 + "resources.bundle".len()], b"resources.bundle");
+        assert_eq!(&offer_body[22..22 + "resources".len()], b"resources");
+        assert_eq!(&offer_body[32..32 + "##action=load_rsc".len()], b"##action=load_rsc");
 
         let expected = build_bundle(&[BundleFile {
             id: res.id,
@@ -1170,5 +1341,59 @@ mod tests {
             reassembled.extend_from_slice(&body[20..]);
         }
         assert_eq!(reassembled, expected);
+
+        // A runtime browse_rsc must announce its new resource with 0x000e
+        // before the 0x00fe record, or the client never declares the ordinal.
+        let dynamic_data = vec![0xa5; 256];
+        let file = ResourceFile::new("tgui.bundle.js", dynamic_data.clone());
+        let ordinal = server.add_dynamic_resource(&file);
+        server.send_resource_declaration(&[], file.id, file.kind);
+        server.send_browse_rsc(&[], ordinal, &file.name);
+        server.poll(Duration::ZERO).unwrap();
+
+        let declaration = recv_frame(&mut stream, &mut reader);
+        assert_eq!(declaration.typ, S2C_RESLIST);
+        assert_eq!(
+            decrypt_body(&declaration.payload, key).unwrap(),
+            res_list(&[(file.id, file.kind)])
+        );
+        let named = recv_frame(&mut stream, &mut reader);
+        assert_eq!(named.typ, S2C_BROWSE_RSC);
+        let named_body = decrypt_body(&named.payload, key).unwrap();
+        assert_eq!(le32(&named_body[..4]), Some(ordinal));
+        assert_eq!(&named_body[4..], b"tgui.bundle.js\0");
+
+        let mut seq = 8 + total as u16;
+        stream
+            .write_all(&encode_c2s(seq, C2S_RESDECLARE, &ordinal.to_le_bytes(), key).unwrap())
+            .unwrap();
+        seq += 1;
+        server.poll(Duration::ZERO).unwrap();
+
+        let offer = recv_frame(&mut stream, &mut reader);
+        assert_eq!(offer.typ, S2C_RESOURCE);
+        let offer_body = decrypt_body(&offer.payload, key).unwrap();
+        let rid = le32(&offer_body[..4]).unwrap();
+        assert_eq!(rid, file.id);
+        let dynamic_total = le32(&offer_body[12..16]).unwrap();
+        let mut reassembled = Vec::new();
+        for pkt in 1..dynamic_total {
+            stream
+                .write_all(&encode_c2s(seq, C2S_RESOURCE, &make_pull(rid, pkt), key).unwrap())
+                .unwrap();
+            seq += 1;
+            server.poll(Duration::ZERO).unwrap();
+            let f = recv_frame(&mut stream, &mut reader);
+            let body = decrypt_body(&f.payload, key).unwrap();
+            reassembled.extend_from_slice(&body[20..]);
+        }
+        assert_eq!(
+            reassembled,
+            build_bundle(&[BundleFile {
+                id: file.id,
+                name: file.name.clone(),
+                data: dynamic_data,
+            }])
+        );
     }
 }
