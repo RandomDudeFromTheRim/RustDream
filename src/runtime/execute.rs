@@ -2100,6 +2100,15 @@ impl<'a> Vm<'a> {
                                 };
                             }
                         }
+                    } else if self.builtin_types.borrow().get(&lst.data)
+                        .is_some_and(|t| t.path == "/savefile")
+                    {
+                        // `F["key"]` compiles to ListGet on modern dm.exe, not to
+                        // Index (0xB0), so the savefile case belongs here. Reading
+                        // also records the slot for a following `>>` / ExportText.
+                        let key = self.render_val(&idx);
+                        *self.last_savefile_slot.borrow_mut() = Some((lst.data, key.clone()));
+                        out = self.savefile_read(lst.data, &key);
                     }
                     stack.push(out);
                 }
@@ -2131,6 +2140,13 @@ impl<'a> Vm<'a> {
                         } else {
                             f.lists().index_set(lst.data, idx, value);
                         }
+                    } else if self.builtin_types.borrow().get(&lst.data)
+                        .is_some_and(|t| t.path == "/savefile")
+                    {
+                        // `F["key"] = v` compiles to ListSet, so the savefile write
+                        // belongs here alongside ListGet's read.
+                        let key = self.render_val(&idx);
+                        self.savefile_write(lst.data, &key, value);
                     }
                 }
                 // rgb(r, g, b, a) the compiler couldn't fold.

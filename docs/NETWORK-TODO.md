@@ -37,11 +37,14 @@ Fix shape: a live scene extractor (`MapGrid` + `ContentsIndex` + atom fields)
 that produces the per-client visible set, plus a delta builder that compares
 against `view_sent`. `ClientView` is the right home for this.
 
-### P0 — no removal path
+### P0 — nothing is retracted when it leaves the view
 
-Nothing sends `0x000a` (in-view add/remove) or `0x006e`/`0x006f` (gone answers).
-An object that leaves the view stays on the client until reconnect. Applies to
-mobs too.
+There is no separate removal opcode. `0x000a` is the `usr.contents` delta, not
+a view removal; the removal path is an `0x0008` `pos` record at the
+`(0xffff, 0xffff)` OffView sentinel, which `offview_body` builds. What is
+missing is the live view comparison that would call it for objects that moved
+out of range, so an object that leaves the view stays on the client until
+reconnect. `0x006e`/`0x006f` (gone answers) are also unimplemented.
 
 ### P1 — `0x0008` uses ids that only this server understands
 
