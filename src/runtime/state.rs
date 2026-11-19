@@ -24,11 +24,14 @@ pub(crate) struct WorldState {
     pub(crate) tick_lag: Cell<f32>,
     pub(crate) log: Cell<Val>,
     pub(crate) fields: HashMap<u32, Val>,
+    pub(crate) dynamic_fields: RefCell<HashMap<u32, Val>>,
     pub(crate) time_id: u32,
     pub(crate) timeofday_id: u32,
     pub(crate) tick_lag_id: u32,
     pub(crate) fps_id: u32,
     pub(crate) log_id: u32,
+    pub(crate) maxx_id: u32,
+    pub(crate) maxy_id: u32,
     pub(crate) maxz_id: u32,
     pub(crate) default_turf: u32,
     pub(crate) default_area: u32,
@@ -53,7 +56,7 @@ impl WorldState {
         (secs * 10) as f32
     }
 
-    fn get(&self, id: u32) -> Val {
+    pub(crate) fn get(&self, id: u32) -> Val {
         match id {
             id if id == self.time_id => Val::num(self.time.get() as f32),
             id if id == self.timeofday_id => Val::num(Self::realtimeofday()),
@@ -61,11 +64,17 @@ impl WorldState {
             id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
             id if id == self.log_id => self.log.get(),
             id if id == self.maxz_id => Val::num(self.grid.borrow().dimensions.2 as f32),
-            _ => self.fields.get(&id).copied().unwrap_or_else(Val::null),
+            _ => self
+                .dynamic_fields
+                .borrow()
+                .get(&id)
+                .copied()
+                .or_else(|| self.fields.get(&id).copied())
+                .unwrap_or_else(Val::null),
         }
     }
 
-    fn set(&self, id: u32, val: Val) {
+    pub(crate) fn set(&self, id: u32, val: Val) {
         if id == self.log_id {
             self.log.set(if val.tag == 0x27 { val } else { CONSOLE_LOG });
         } else if val.as_f32().is_finite() && val.as_f32() > 0.0 {
@@ -75,6 +84,11 @@ impl WorldState {
                 self.tick_lag.set(10.0 / val.as_f32());
             }
         }
+        // Most world vars are ordinary fields. Keeping writes here makes
+        // runtime expansion of `world.maxx/maxy` visible to snapshots and to
+        // DM reads through `world`, `.vars`, etc. Special vars above override
+        // their stored value in `get`.
+        self.dynamic_fields.borrow_mut().insert(id, val);
     }
 }
 

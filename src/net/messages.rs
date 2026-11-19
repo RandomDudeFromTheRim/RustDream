@@ -73,18 +73,30 @@ pub fn self_ref(value: u32) -> Vec<u8> {
     value.to_le_bytes().to_vec()
 }
 
-/// 0x003b: global config. The 42-byte body below is the one a stock 516.1667
-/// DreamDaemon emits for a minimal world; Fugue reads FormatFlags at [12:16].
-pub fn world_config(flags: u32) -> Vec<u8> {
+/// BYOND build number carried by the 0x003b body (516.1667).
+pub const BYOND_BUILD: u32 = 1667;
+
+/// 0x003b: global config.
+///
+/// Layout: `[0:8]` per-flag bytes, `[8:12]` resource count, `[12:16]`
+/// FormatFlags (the DMB header flags), `[16:20]` the config word (`0x01ea`),
+/// `[20:23]` view flags, `[23:32]` the default verb category, `[32]` the
+/// protocol marker, `[33:37]` the BYOND build and `[37:41]` the client word.
+/// Fugue only decodes FormatFlags at `[12:16]`; the rest is stock framing.
+pub fn world_config(flags: u32, resource_count: u32, build: u32) -> Vec<u8> {
     let mut body = vec![
-        0x00, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
-        0x00, 0x21, 0x00, 0x00,
-        0x04, 0x02, 0xea, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x04, 0x02, 0xea, 0x01, 0x01, 0x01, 0x00,
         b'C', b'o', b'm', b'm', b'a', b'n', b'd', b's', 0,
-        0xff, 0x83, 0x06, 0x00, 0x00,
+        0xff,
+        0x00, 0x00, 0x00, 0x00,
         0x04, 0x02, 0x00, 0x00,
     ];
+    body[8..12].copy_from_slice(&resource_count.to_le_bytes());
     body[12..16].copy_from_slice(&flags.to_le_bytes());
+    body[33..37].copy_from_slice(&build.to_le_bytes());
     body
 }
 
@@ -464,6 +476,21 @@ mod tests {
     fn output_layout() {
         let b = output("hello", "mapwindow.map");
         assert_eq!(b, b"hello\n\0mapwindow.map\0");
+    }
+
+    #[test]
+    fn world_config_layout() {
+        let b = world_config(0x61e6_050d, 5203, BYOND_BUILD);
+        assert_eq!(b.len(), 41);
+        assert_eq!(&b[0..8], &[1, 1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 5203);
+        assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 0x61e6_050d);
+        assert_eq!(&b[16..20], &[0x04, 0x02, 0xea, 0x01]);
+        assert_eq!(&b[20..23], &[0x01, 0x01, 0x00]);
+        assert_eq!(&b[23..32], b"Commands\0");
+        assert_eq!(b[32], 0xff);
+        assert_eq!(u32::from_le_bytes(b[33..37].try_into().unwrap()), 1667);
+        assert_eq!(&b[37..41], &[0x04, 0x02, 0x00, 0x00]);
     }
 
     #[test]

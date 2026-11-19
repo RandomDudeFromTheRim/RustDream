@@ -60,7 +60,7 @@ fn load_server_skin(path: &std::path::Path, args: &[String]) -> String {
     fs::read_to_string(dmf).unwrap_or_default()
 }
 
-fn load_server_resources(path: &std::path::Path, args: &[String]) -> (Vec<net::server::ResourceFile>, bool) {
+fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::server::ResourceFile> {
     use net::resource::{kind_for_name, parse_rsc, RscResource};
     use std::collections::{HashMap, HashSet};
 
@@ -144,41 +144,7 @@ fn load_server_resources(path: &std::path::Path, args: &[String]) -> (Vec<net::s
         }
     }
 
-    // DreamSeeker numbers appearance icon fields by the server's 0x000e
-    // manifest ordinal, not by DMB cache order. If this world contains every
-    // resource in the stock TG capture, rebuild the table in that exact order
-    // and let the login fixture append the later declarations. Worlds without
-    // a complete match keep the generic cache-ordered table.
-    let mut by_out_key: HashMap<(u32, u8), &net::server::ResourceFile> = HashMap::new();
-    for r in &out {
-        by_out_key.entry((r.id, r.kind)).or_insert(r);
-    }
-    let mut ordered: Vec<net::server::ResourceFile> = Vec::with_capacity(out.len());
-    let mut ordered_ids: HashSet<u32> = HashSet::new();
-    let mut stock_order = true;
-    net::tg_login::for_each_manifest_entry(|id, kind| {
-        if !stock_order {
-            return;
-        }
-        match by_out_key.get(&(id, kind)) {
-            Some(r) => {
-                if ordered_ids.insert(r.id) {
-                    ordered.push((*r).clone());
-                }
-            }
-            None => stock_order = false,
-        }
-    });
-    if stock_order {
-        for r in &out {
-            if !ordered_ids.contains(&r.id) {
-                ordered.push(r.clone());
-            }
-        }
-        out = ordered;
-    }
-
-    (out, stock_order)
+    out
 }
 
 fn parse_u32_arg(s: &str) -> Option<u32> {
@@ -445,7 +411,6 @@ fn dispatch_verbs(
     verbs: Vec<net::server::VerbIvocation>,
     server: &net::server::Server,
     verb_proc_ids: &std::collections::HashSet<usize>,
-    verb_id_remap: &std::collections::HashMap<u16, usize>,
 ) {
     for verb in verbs {
         let Some(client_id) = server.vm_client_for(verb.connection) else {
@@ -455,17 +420,14 @@ fn dispatch_verbs(
         let client = Val::object(client_id);
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
-        // The client gets its verb list from the captured stock login burst, so
-        // the id it sends names a proc in that capture's DMB. Translate by
-        // verb name/category to this DMB's proc index before dispatch. A remap
-        // may legally point at a proc path registered through add_verb().
-        let mapped = verb_id_remap.get(&verb.id).copied();
-        let proc_id = mapped.unwrap_or(verb.id as usize);
+        // The client's verb list is generated from this DMB, so the id it sends
+        // is already the VM proc index.
+        let proc_id = verb.id as usize;
         let Some(path) = vm.proc_paths.get(proc_id).cloned() else {
             eprintln!("[verb] id={} outside DMB proc table", verb.id);
             continue;
         };
-        if mapped.is_none() && !verb_proc_ids.contains(&proc_id) {
+        if !verb_proc_ids.contains(&proc_id) {
             eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
             continue;
         }
@@ -680,14 +642,31 @@ fn build_server_config(path: &str, args: &[String], listen: &str) -> Option<net:
         config.hub = h.to_string();
     }
     config.skin = load_server_skin(dmb_path, args);
-    let (resources, stock_manifest) = load_server_resources(dmb_path, args);
+    let resources = load_server_resources(dmb_path, args);
     if config.skin.is_empty() {
-        if let Some(skin) = resources.iter().find(|r| r.name.ends_with("skin.dmf")) {
+        if let Some(skin) = resources.iter().find(|r| r.name.ends_with(".dmf")) {
             config.skin = String::from_utf8_lossy(&skin.data).into_owned();
         }
     }
+    // The client resolves the skin resource by this id, so take it from the
+    // DMB's kind-0 `.dmf` cache entry rather than guessing from the archive.
+    config.skin_id = resources
+        .iter()
+        .find(|r| r.kind == 0 && r.name.ends_with(".dmf"))
+        .map_or(0xffff_ffff, |r| r.id);
+    // Default the protocol flags to the DMB header, which is what stock DD
+    // reports. `--world-flags` overrides it for probes.
+    if option_value(args, "--world-flags").is_none() {
+        if let Ok(dmb) = fs::read(dmb_path) {
+            config.world_flags = binary::parse_header(&dmb).flags;
+        }
+    }
+    config.config_body = net::messages::world_config(
+        config.world_flags,
+        resources.len() as u32,
+        net::messages::BYOND_BUILD,
+    );
     config.resources = resources;
-    config.stock_manifest = stock_manifest;
     config.motd = option_values(args, "--motd").into_iter().map(str::to_string).collect();
     Some(config)
 }
@@ -698,17 +677,15 @@ fn cstr_append(out: &mut Vec<u8>, value: &str) {
 }
 
 /// Build stock `0x0011` verb frames from this DMB's `/verb/` proc metadata.
-/// Unlike the captured login fixture, the proc id in each frame is already the
-/// index the VM dispatches, so no name/category remap is needed at click time.
-/// Stock argument descriptors are copied from the captured frame that mapped to
-/// the same proc; DreamSeeker uses them to build the verb prompt and to include
-/// the typed arguments in the `0x0002` invocation.
+/// The proc id in each frame is the index the VM dispatches, so no name or
+/// category remap is needed at click time. DreamSeeker uses the argument
+/// descriptors to build the verb prompt and to include typed arguments in the
+/// `0x0002` invocation.
 fn build_verb_frames(
     proc_infos: &[runtime::ProcInfo],
     strings: &[String],
     lists: &[Vec<u32>],
     verb_proc_ids: &std::collections::HashSet<usize>,
-    captured_tails: &HashMap<usize, Vec<u8>>,
 ) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     for (index, info) in proc_infos.iter().enumerate() {
@@ -728,20 +705,16 @@ fn build_verb_frames(
         cstr_append(&mut body, name);
         cstr_append(&mut body, desc);
         cstr_append(&mut body, category);
-        if let Some(tail) = captured_tails.get(&index) {
-            body.extend_from_slice(tail);
-        } else {
-            // `ProcInfo.args` is a list index, not a count. The argument
-            // descriptor list stores four words per parameter.
-            let argc = lists.get(info.args)
-                .map_or(0, |v| v.len() / 4)
-                .min(usize::from(u8::MAX));
-            body.extend_from_slice(&[0xff, 0x00, 0x04]);
-            body.push(argc as u8);
-            for _ in 0..argc {
-                // Stock text argument: typemask=4, filter=0x7d, kind=1.
-                body.extend_from_slice(&[0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
-            }
+        // `ProcInfo.args` is a list index, not a count. The argument
+        // descriptor list stores four words per parameter.
+        let argc = lists.get(info.args)
+            .map_or(0, |v| v.len() / 4)
+            .min(usize::from(u8::MAX));
+        body.extend_from_slice(&[0xff, 0x00, 0x04]);
+        body.push(argc as u8);
+        for _ in 0..argc {
+            // Stock text argument: typemask=4, filter=0x7d, kind=1.
+            body.extend_from_slice(&[0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
         }
         frames.push(body);
     }
@@ -752,7 +725,7 @@ fn build_verb_frames(
 mod verb_frame_tests {
     use super::build_verb_frames;
     use crate::runtime::ProcInfo;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     fn proc_info() -> ProcInfo {
         ProcInfo {
@@ -772,7 +745,7 @@ mod verb_frame_tests {
         let strings = vec![String::new(), "OOC".into(), String::new()];
         let lists = vec![Vec::new(), Vec::new(), vec![0, 0, 0, 0]];
         let ids: HashSet<usize> = [0].into_iter().collect();
-        let frames = build_verb_frames(&[proc_info()], &strings, &lists, &ids, &HashMap::new());
+        let frames = build_verb_frames(&[proc_info()], &strings, &lists, &ids);
         assert_eq!(frames.len(), 1);
         let body = &frames[0];
         // [id u16][unknown u16] then name, desc and category cstrings.
@@ -782,18 +755,6 @@ mod verb_frame_tests {
             .map(|(i, _)| i + 1)
             .expect("three cstrings");
         assert_eq!(&body[tail_at..], &[0xff, 0x00, 0x04, 0x01, 0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
-    }
-
-    #[test]
-    fn captured_tail_wins_for_mapped_proc() {
-        let strings = vec![String::new(), "OOC".into(), String::new()];
-        let lists = vec![Vec::new(), Vec::new(), vec![0, 0, 0, 0]];
-        let ids: HashSet<usize> = [0].into_iter().collect();
-        let captured = vec![0xff, 0x00, 0x04, 0x01, 0x04, 0x00, 0x00, 0x00, 0x7d, 0x01];
-        let mut tails = HashMap::new();
-        tails.insert(0, captured.clone());
-        let frames = build_verb_frames(&[proc_info()], &strings, &lists, &ids, &tails);
-        assert!(frames[0].ends_with(&captured));
     }
 }
 
@@ -1883,6 +1844,7 @@ fn run() {
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
         log: Cell::new(CONSOLE_LOG),
+        dynamic_fields: RefCell::new(HashMap::new()),
         fields: HashMap::from([
             (id_of("name"), Val { tag: 0x06, data: world_name }),
             (id_of("maxx"), Val::num(world_dims.0 as f32)),
@@ -1900,6 +1862,8 @@ fn run() {
         tick_lag_id: id_of("tick_lag"),
         fps_id: id_of("fps"),
         log_id: id_of("log"),
+        maxx_id: id_of("maxx"),
+        maxy_id: id_of("maxy"),
         maxz_id: id_of("maxz"),
         default_turf: layout.as_ref().map_or(0xffff, |l| l.world_turf),
         default_area: layout.as_ref().map_or(0xffff, |l| l.world_area),
@@ -1921,64 +1885,6 @@ fn run() {
         })
         .map(|(i, _)| i)
         .collect();
-    // TG registers both `/.../verb/foo` paths and ordinary proc paths through
-    // add_verb(), so match the captured UI's name/category against DMB proc
-    // metadata instead of trusting the capture's proc indices. Prefer a real
-    // /verb/ path when two procs advertise the same name (for example "Point To").
-    let mut verb_by_key: HashMap<(String, String), usize> = HashMap::new();
-    let mut verb_by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, info) in proc_infos.iter().enumerate() {
-        let name = strings.get(info.name as usize).cloned().unwrap_or_default();
-        if name.is_empty() {
-            continue;
-        }
-        let category = strings.get(info.verb_cat as usize).cloned().unwrap_or_default();
-        let is_verb_path = verb_proc_ids.contains(&i);
-        let key = (name.clone(), category);
-        match verb_by_key.get(&key).copied() {
-            Some(old) if !is_verb_path || verb_proc_ids.contains(&old) => {}
-            _ => {
-                verb_by_key.insert(key, i);
-            }
-        }
-        let candidates = verb_by_name.entry(name).or_default();
-        if is_verb_path && candidates.iter().all(|&old| !verb_proc_ids.contains(&old)) {
-            candidates.clear();
-            candidates.push(i);
-        } else if !candidates.contains(&i) {
-            candidates.push(i);
-        }
-    }
-    let mut verb_id_remap: HashMap<u16, usize> = HashMap::new();
-    let mut captured_tails_by_proc: HashMap<usize, Vec<u8>> = HashMap::new();
-    let mut captured_verbs = 0usize;
-    let mut missing_verbs: Vec<String> = Vec::new();
-    net::tg_login::for_each_verb_frame(|id, name, category, tail| {
-        captured_verbs += 1;
-        let key = (name.to_string(), category.to_string());
-        let mapped = verb_by_key.get(&key).copied().or_else(|| {
-            let candidates = verb_by_name.get(name)?;
-            (candidates.len() == 1).then_some(candidates[0])
-        });
-        match mapped {
-            Some(proc) => {
-                verb_id_remap.insert(id, proc);
-                captured_tails_by_proc.entry(proc).or_insert_with(|| tail.to_vec());
-            }
-            None if missing_verbs.len() < 16 => {
-                missing_verbs.push(format!("{name} [{category}]"));
-            }
-            None => {}
-        }
-    });
-    if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
-        eprintln!(
-            "[verb-map] captured={captured_verbs} mapped={} unmapped={} missing={:?}",
-            verb_id_remap.len(),
-            captured_verbs.saturating_sub(verb_id_remap.len()),
-            missing_verbs
-        );
-    }
     let mut proc_index = HashMap::new();
     let previous_proc: Vec<_> = proc_paths.iter().enumerate().map(|(i, path)| {
         let previous = proc_index.insert(path.clone(), i);
@@ -2179,22 +2085,33 @@ fn run() {
                     eprintln!("[net] no /mob class found for VM snapshot");
                 }
                 let Some(mut config) = build_server_config(path, &args, listen) else { return };
-                config.own_login = std::env::var_os("RUSTYOND_OWN_LOGIN").is_some();
-                if config.own_login {
-                    config.verb_frames = build_verb_frames(
-                        &proc_infos,
-                        strings.as_slice(),
-                        &lists,
-                        &verb_proc_ids,
-                        &captured_tails_by_proc,
-                    );
-                    eprintln!(
-                        "[net] own login: skin={} bytes, verb frames={}",
-                        config.skin.len(),
-                        config.verb_frames.len()
-                    );
+                config.verb_frames = build_verb_frames(
+                    &proc_infos,
+                    strings.as_slice(),
+                    &lists,
+                    &verb_proc_ids,
+                );
+                // The world-defaults tail holds the string id of the compiled
+                // `/client/script`; the text itself lives in the DMB string
+                // table. Stock DD sends it with a cstring + `\0\n\0` tail.
+                let script_id = layout.as_ref().and_then(|l| l.client_script);
+                let mut script = script_id
+                    .and_then(|id| string_raw.get(id as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                if !script.is_empty() {
+                    script.extend_from_slice(b"\0\n\0");
                 }
+                config.client_script = script;
+                eprintln!(
+                    "[net] generated login: skin={} bytes, script id={:?}, script={} bytes, verb frames={}",
+                    config.skin.len(),
+                    script_id,
+                    config.client_script.len(),
+                    config.verb_frames.len()
+                );
                 let addr = config.listen;
+                let wire_resources = config.resources.clone();
                 let snapshot = net::wire::from_vm(&vm, &config.resources);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
@@ -2215,10 +2132,13 @@ fn run() {
                 vm.serve = true;
                 eprintln!("[net] listening on {addr}");
                 // A full DM tick on tgstation is far slower than a network poll
-                // and would starve the handshake/world burst. The desktop wire
-                // snapshot is static after boot; ticks are opt-in for worlds
-                // that explicitly need them.
+                // and would starve the handshake/world burst, so ticks are
+                // opt-in. The first snapshot is taken before MC initialization,
+                // when TG has only its static 17x30 DMB grid; once MC completes
+                // it expands world.maxx/maxy, so refresh the wire snapshot for
+                // clients that log in after that point.
                 let drive_vm_ticks = args.iter().any(|a| a == "--ticks");
+                let mut world_refreshed = false;
                 let mut last_tick = std::time::Instant::now();
                 loop {
                     if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
@@ -2241,6 +2161,21 @@ fn run() {
                     // the connection that asked for it.
                     for login in server.take_logins() {
                         if let Some(client_id) = start_client(&vm, &login) {
+                            // Stock DD centres the viewport on the client's own
+                            // mob, not on the snapshot's pre-login placeholder.
+                            if let Some(mob) = vm.field_by_name(Val::object(client_id), "mob").filter(|v| v.tag == 0x29) {
+                                let (mx, my, _) = vm.object_coords(mob.data).unwrap_or((1, 1, 1));
+                                let dir = vm.field_by_name(mob, "dir")
+                                    .filter(|v| v.tag == 0x2a)
+                                    .map(|v| v.as_f32() as u8)
+                                    .unwrap_or(2);
+                                server.set_vm_player(
+                                    login.connection,
+                                    mx.saturating_sub(1) as u16,
+                                    my.saturating_sub(1) as u16,
+                                    dir,
+                                );
+                            }
                             if !server.bind_vm_client(login.connection, client_id) {
                                 eprintln!("[net] connection={} gone before client bind", login.connection);
                             }
@@ -2262,7 +2197,7 @@ fn run() {
                     }
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
-                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids, &verb_id_remap);
+                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -2277,6 +2212,17 @@ fn run() {
                         vm.drain();
                         vm.advance_tick();
                         vm.drain();
+                        if !world_refreshed && vm.master_completed.get().is_some() {
+                            let fresh = net::wire::from_vm(&vm, &wire_resources);
+                            eprintln!(
+                                "[net] VM snapshot refreshed after MC: {}x{}x{} with {} appearances, {} movables; player ({},{},{}) appid={}",
+                                fresh.width, fresh.height, fresh.depth,
+                                fresh.appearances.len(), fresh.objects.len(),
+                                fresh.player.x, fresh.player.y, fresh.player.z, fresh.player.appid
+                            );
+                            server.set_world(fresh);
+                            world_refreshed = true;
+                        }
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                         last_tick = std::time::Instant::now();

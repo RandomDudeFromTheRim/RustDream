@@ -20,6 +20,5 @@ pub mod handshake;
 pub mod messages;
 pub mod resource;
 pub mod server;
-pub mod tg_login;
 pub mod wire;
 pub mod world;

@@ -8,9 +8,9 @@ replacement, with real DreamDaemon as the reference for behaviour.
 "rustyond" is a private development name only; a public release needs a name with no BYOND
 branding.
 
-> **Private repository.** `src/net/tg_*.bin` and `src/net/world.rs` embed recorded
-> DreamDaemon output (and /tg/station UI data), so the repository must stay private until
-> those fixtures are replaced by generated messages. Push only to the private `origin`.
+> **Private repository.** `src/net/world.rs` embeds recorded DreamDaemon output (and
+> /tg/station UI data) used by the no-VM protocol tests, so the repository must stay
+> private. Push only to the private `origin`.
 
 ## Layout
 

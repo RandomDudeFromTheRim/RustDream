@@ -14,13 +14,18 @@ use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
-use super::tg_login;
 use super::wire::WireWorld;
 use super::world;
 
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
 /// the wire but need tens of thousands of client pulls for TG's RSC.
 const RES_CHUNK: usize = 512 * 1024;
+/// Pre-map timing frames: `[tick ms][client frame ms]`. Without the second
+/// frame DreamSeeker has no repaint interval and leaves the map control black.
+const INIT_TIMING_50_50: &[u8] = &[0x32, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00];
+const INIT_TIMING_50_10: &[u8] = &[0x32, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00];
+/// 32x32 tiles with the tile-size word stock DD sends for a full world.
+const INIT_TILE_SIZE_TG: &[u8] = &[0x20, 0x00, 0x20, 0x00, 0x02, 0x00];
 /// Stock DreamSeeker holds a skin-dependent winget for up to three seconds and
 /// then refuses it with an empty answer. Mirror that deadline so a proc parked
 /// on a query the desktop client never answers cannot stall the UI forever.
@@ -131,11 +136,13 @@ pub struct ServerConfig {
     pub hub: String,
     /// The world's resource availability list. Ordinals are indices in this vec.
     pub resources: Vec<ResourceFile>,
-    /// True when `resources` follows the captured stock TG `0x000e` order.
-    pub stock_manifest: bool,
-    /// When true, the login/world burst is synthesized instead of replaying the
-    /// captured TG session. Verb frames are supplied by the VM boot code.
-    pub own_login: bool,
+    /// Full `0x003b` body for this world. `broadcast_config` patches its
+    /// FormatFlags word when the world changes its mouse subscriptions.
+    pub config_body: Vec<u8>,
+    /// Resource id of the world's `.dmf` skin, or `0xffff_ffff` when it has none.
+    pub skin_id: u32,
+    /// `client.script` body (`0x008d`) read from the `/client` class defaults.
+    pub client_script: Vec<u8>,
     /// Synthesized `0x0011` frames built from this DMB's verb proc metadata.
     pub verb_frames: Vec<Vec<u8>>,
     /// Lines sent as 0x00a7 output to the default control after login.
@@ -151,8 +158,9 @@ impl Default for ServerConfig {
             skin: String::new(),
             hub: String::new(),
             resources: Vec::new(),
-            stock_manifest: false,
-            own_login: false,
+            config_body: world_config(0x2100, 0, super::messages::BYOND_BUILD),
+            skin_id: 0xffff_ffff,
+            client_script: Vec::new(),
             verb_frames: Vec::new(),
             motd: Vec::new(),
         }
@@ -183,8 +191,6 @@ struct Client {
     res_ordinals: Vec<u32>,
     transfers: HashMap<u32, Transfer>,
     sent_refresh: bool,
-    sent_login_tail: bool,
-    topic_init_sent: bool,
     vm_bound: bool,
     keepalive: u16,
     last_keepalive: Instant,
@@ -193,6 +199,11 @@ struct Client {
     player_x: u16,
     player_y: u16,
     player_dir: u8,
+    /// The VM has supplied this connection's login mob position. Production
+    /// servers must not send the world burst before this happens; otherwise the
+    /// desktop centres the map on the snapshot's pre-login fallback position.
+    player_ready: bool,
+    pending_world: bool,
     self_ref: u32,
     ckey: String,
     build: u32,
@@ -213,8 +224,6 @@ impl Client {
             res_ordinals: Vec::new(),
             transfers: HashMap::new(),
             sent_refresh: false,
-            sent_login_tail: false,
-            topic_init_sent: false,
             vm_bound: false,
             keepalive: 0,
             last_keepalive: Instant::now(),
@@ -223,6 +232,8 @@ impl Client {
             player_x: world::START_X,
             player_y: world::START_Y,
             player_dir: world::DIR_SOUTH,
+            player_ready: false,
+            pending_world: false,
             self_ref: 0,
             ckey: String::new(),
             build: 0,
@@ -380,6 +391,25 @@ impl Server {
             return false;
         };
         client.vm_client = Some(object);
+        true
+    }
+
+    /// Record the live login mob's zero-based wire position for one connection.
+    /// The world burst is deferred until this is known, then released here.
+    pub fn set_vm_player(&mut self, connection: u64, x: u16, y: u16, dir: u8) -> bool {
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+            return false;
+        };
+        {
+            let c = &mut self.clients[idx];
+            c.player_x = x;
+            c.player_y = y;
+            c.player_dir = dir;
+            c.player_ready = true;
+        }
+        if self.clients[idx].pending_world {
+            self.send_world_burst(idx);
+        }
         true
     }
 
@@ -674,6 +704,7 @@ impl Server {
 
         // 3. Keepalives and writes. A client that reached EOF may still have
         //    queued replies (for example the handshake answer); flush those too.
+        let keepalive_snapshot = self.world.clone();
         for (i, client) in self.clients.iter_mut().enumerate() {
             if !closed.contains(&i)
                 && client.phase == Phase::Active
@@ -681,7 +712,13 @@ impl Server {
             {
                 client.last_keepalive = Instant::now();
                 client.keepalive = client.keepalive.wrapping_add(1);
-                client.send(S2C_WORLDSTATE, &[0u8; 12]);
+                // Re-send the current eye position: a zeroed 0x0007 moves the
+                // viewport to (0,0) and scrolls the map out of view.
+                let body = keepalive_snapshot
+                    .as_ref()
+                    .map(|w| w.worldstate_body(client.player_x, client.player_y, client.player_dir, true))
+                    .unwrap_or_else(|| vec![0u8; 12]);
+                client.send(S2C_WORLDSTATE, &body);
             }
             if let Err(e) = client.flush() {
                 if wire_log_enabled() {
@@ -794,8 +831,6 @@ impl Server {
         let seq = self.clients[idx].seq;
         self.establish_key(idx, &hs, seq);
         self.clients[idx].sent_refresh = false;
-        self.clients[idx].sent_login_tail = false;
-        self.clients[idx].topic_init_sent = false;
         self.clients[idx].vm_bound = false;
         self.clients[idx].transfers.clear();
         self.clients[idx].log("re-handshake (reboot)");
@@ -826,47 +861,18 @@ impl Server {
     fn send_init_burst(&mut self, idx: usize) {
         {
             let c = &mut self.clients[idx];
-            if self.config.own_login || self.config.stock_manifest {
-                // The skin resource id is handshake metadata, not session
-                // replay: the desktop client needs it before it will declare
-                // resources and send 0x00b7.
-                c.send(S2C_CONFIG, tg_login::INIT_CONFIG);
-                c.send(S2C_SKIN_RES, tg_login::INIT_SKIN_RES);
-            } else {
-                c.send(S2C_CONFIG, &world_config(self.config.world_flags));
-                c.send(S2C_SKIN_RES, &skin_resource(0xffff_ffff, &self.config.hub, 0));
-            }
+            // The skin resource id is handshake metadata: the desktop client
+            // needs it before it will declare resources and send 0x00b7.
+            c.send(S2C_CONFIG, &self.config.config_body);
+            c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, 1));
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().map(|r| (r.id, r.kind)).collect();
         if !res_entries.is_empty() {
-            let initial = if self.config.stock_manifest {
-                tg_login::RES_INITIAL.min(res_entries.len())
-            } else {
-                res_entries.len()
-            };
             let c = &mut self.clients[idx];
             c.res_ordinals = res_entries.iter().map(|&(id, _)| id).collect();
-            if self.config.stock_manifest {
-                // Stock DD declares only its first 7,324 resources before
-                // 0x00cd; the login fixture appends the rest as the lobby loads.
-                let mut at = 0;
-                for &count in tg_login::RES_INITIAL_CHUNKS {
-                    let end = (at + count).min(initial);
-                    if at < end {
-                        c.send(S2C_RESLIST, &res_list(&res_entries[at..end]));
-                    }
-                    at = end;
-                }
-                if at < initial {
-                    for chunk in res_entries[at..initial].chunks(1000) {
-                        c.send(S2C_RESLIST, &res_list(chunk));
-                    }
-                }
-            } else {
-                // Split large lists so each frame stays well below the extended-escape threshold.
-                for chunk in res_entries.chunks(1000) {
-                    c.send(S2C_RESLIST, &res_list(chunk));
-                }
+            // Split large lists so each frame stays well below the extended-escape threshold.
+            for chunk in res_entries.chunks(1000) {
+                c.send(S2C_RESLIST, &res_list(chunk));
             }
         }
         {
@@ -883,11 +889,18 @@ impl Server {
     }
 
     /// Second half of world init, sent after the client has declared/preloaded
-    /// resources (its 0x00b7). The bodies are a capture of stock 516.1667 DD
-    /// running the minimal 12x12 test world, so the client gets a real floor
-    /// grid, the player mob and the second player-shaped obstacle.
+    /// resources (its 0x00b7). Every body is derived from the VM snapshot and
+    /// the DMB/RSC data: viewport grids, appearances, the player binding and
+    /// the full world state.
     fn send_world_burst(&mut self, idx: usize) {
         if self.clients[idx].sent_refresh {
+            return;
+        }
+        // A production snapshot is centred on each client's own login mob. If
+        // the VM has not created that mob yet, wait instead of sending a burst
+        // that would park the viewport at the snapshot's fallback position.
+        if self.world.is_some() && !self.clients[idx].player_ready {
+            self.clients[idx].pending_world = true;
             return;
         }
         let Some(snapshot) = self.world.clone() else {
@@ -898,6 +911,8 @@ impl Server {
             c.player_x = world::START_X;
             c.player_y = world::START_Y;
             c.player_dir = world::DIR_SOUTH;
+            c.player_ready = true;
+            c.pending_world = false;
             c.send(0x0037, world::INIT_CONFIG_EXT);
             c.send(0x00c8, world::INIT_TILE_SIZE);
             c.send(0x003e, world::INIT_BOUNDS_1);
@@ -922,87 +937,64 @@ impl Server {
             return;
         };
 
-        // Stock DD keeps the new-player client's eye over the lobby spawn while
-        // the splash screen is up. The captured lobby coordinate belongs to a
-        // full-size TG map; generated login uses this DMB's real grid, so clamp
-        // it before deriving the viewport origin and refresh bodies.
-        let (x, y, dir) = if self.config.own_login {
-            (
-                tg_login::LOBBY_X.min(snapshot.width).max(1),
-                tg_login::LOBBY_Y.min(snapshot.height).max(1),
-                snapshot.player.dir,
-            )
-        } else {
-            (tg_login::LOBBY_X, tg_login::LOBBY_Y, snapshot.player.dir)
+        let (x, y, dir) = {
+            let c = &self.clients[idx];
+            (c.player_x, c.player_y, c.player_dir)
         };
         let mut appearances: Vec<(u32, Vec<u8>)> = snapshot.appearances.clone();
         appearances.sort_by_key(|(id, _)| *id);
 
-        if self.config.own_login {
-            let skin = self.config.skin.clone();
-            let hub = self.config.hub.clone();
-            let verb_frames = self.config.verb_frames.clone();
-            let c = &mut self.clients[idx];
-            c.sent_refresh = true;
-            c.vm_bound = true;
-            c.player_x = x;
-            c.player_y = y;
-            c.player_dir = dir;
-            c.self_ref = 0;
-            c.send(0x003e, &snapshot.bounds_body(false));
+        let skin = self.config.skin.clone();
+        let hub = self.config.hub.clone();
+        let script = self.config.client_script.clone();
+        let verb_frames = self.config.verb_frames.clone();
+        let c = &mut self.clients[idx];
+        c.sent_refresh = true;
+        c.pending_world = false;
+        c.vm_bound = true;
+        c.player_x = x;
+        c.player_y = y;
+        c.player_dir = dir;
+        c.self_ref = 0;
+        // Timing and tile size must precede the viewport grids or DreamSeeker
+        // never starts its repaint timer.
+        c.send(0x0037, INIT_TIMING_50_50);
+        c.send(0x00c8, INIT_TILE_SIZE_TG);
+        c.send(0x003e, &snapshot.bounds_body(false));
+        if script.is_empty() {
             c.send(0x008d, world::INIT_EMPTY_8D);
-            if !skin.is_empty() {
-                c.send(S2C_SKIN_TEXT, &skin_text(&skin, &hub, None));
-            }
-            c.send(0x0072, world::INIT_WORLD_INFO);
-            c.send(S2C_SELFREF, &snapshot.self_ref_body());
-            for (_, body) in &appearances {
-                c.send(S2C_APPEARANCE, body);
-            }
-            c.send(S2C_REFBIND, &snapshot.refbind_body());
-            c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
-            c.send(0x003e, &snapshot.bounds_body(true));
-            c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y));
-            c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y));
-            c.send(S2C_INVIEW, &snapshot.inview_body(x, y));
-            c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, true));
-            c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
-            for frame in &verb_frames {
-                c.send(0x0011, frame);
-            }
-            c.last_keepalive = Instant::now();
-            if wire_log_enabled() {
-                c.log(format!(
-                    "own login: {} appearances, {} verbs",
-                    appearances.len(),
-                    verb_frames.len()
-                ));
-            }
-            return;
+        } else {
+            c.send(0x008d, &script);
         }
-
-        {
-            let c = &mut self.clients[idx];
-            c.sent_refresh = true;
-            c.player_x = x;
-            c.player_y = y;
-            c.player_dir = dir;
-            // The stock login capture supplies every skin, browse, verb and
-            // client-bound UI appearance the lobby needs. VM-derived atoms use
-            // low ids (1..617), so they can be sent alongside it; the earlier
-            // crash was the handshake flag, not these appearances.
-            tg_login::for_each_frame(tg_login::LOGIN_A, |typ, body| {
-                if typ == S2C_SELFREF {
-                    if let Some(r) = le32(body) {
-                        c.self_ref = r;
-                    }
-                }
-                c.send(typ, body);
-            });
-            for (_, body) in &appearances {
-                c.send(S2C_APPEARANCE, body);
-            }
-            c.last_keepalive = Instant::now();
+        if !skin.is_empty() {
+            c.send(S2C_SKIN_TEXT, &skin_text(&skin, &hub, None));
+        }
+        c.send(0x0072, world::INIT_WORLD_INFO);
+        c.send(0x0037, INIT_TIMING_50_10);
+        c.send(S2C_SELFREF, &snapshot.self_ref_body());
+        for (_, body) in &appearances {
+            c.send(S2C_APPEARANCE, body);
+        }
+        c.send(S2C_REFBIND, &snapshot.refbind_body());
+        c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
+        c.send(0x003e, &snapshot.bounds_body(true));
+        c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y));
+        c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y));
+        c.send(S2C_INVIEW, &snapshot.inview_body(x, y));
+        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, true));
+        c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
+        for frame in &verb_frames {
+            c.send(0x0011, frame);
+        }
+        c.last_keepalive = Instant::now();
+        if wire_log_enabled() {
+            c.log(format!(
+                "world burst: {}x{} spawn=({x},{y}) {} appearances, {} verbs",
+                snapshot.width,
+                snapshot.height,
+                appearances.len(),
+                verb_frames.len()
+            ));
         }
     }
 
@@ -1072,49 +1064,19 @@ impl Server {
                 self.send_world_burst(idx);
             }
             0x000d => {
-                // In the VM-backed path the stock login fixture sends the
-                // matching refbind and 0x0018 after 0x0019. The fallback path
-                // used by protocol tests still needs them here.
+                // The fallback path used by protocol tests (no VM) needs the
+                // matching refbind and 0x0018 here.
                 if self.world.is_none() {
                     let c = &mut self.clients[idx];
                     c.send(S2C_REFBIND, world::BIND_MOB);
                     c.send(0x0018, &[]);
                 }
             }
-            0x0019 => {
-                let has_world = self.world.is_some();
-                let already_sent = self.clients[idx].sent_login_tail;
-                if has_world && !already_sent {
-                    self.clients[idx].sent_login_tail = true;
-                    if !self.config.own_login {
-                        self.clients[idx].vm_bound = false;
-                        let c = &mut self.clients[idx];
-                        tg_login::for_each_frame(tg_login::LOGIN_B, |typ, body| c.send(typ, body));
-                        c.player_x = tg_login::LOBBY_X;
-                        c.player_y = tg_login::LOBBY_Y;
-                        c.last_keepalive = Instant::now();
-                    }
-                }
-            }
             C2S_TOPIC => {
                 let href = topic_href(body);
                 let connection = self.clients[idx].conn_id;
                 self.topics.push(TopicInvocation { client: idx, connection, href: href.clone() });
-                let c = &mut self.clients[idx];
-                c.log(format!("topic {href:?}"));
-                // Captured tgui output is opt-in now. Real `/client/Topic`
-                // dispatch generates this traffic from the unmodified DMB.
-                if std::env::var_os("RUSTYOND_TOPIC_FIXTURE").is_some()
-                    && topic_param(body, b"type") == Some(&b"ready"[..])
-                    && !c.topic_init_sent
-                {
-                    c.topic_init_sent = true;
-                    tg_login::for_each_frame(tg_login::TOPIC_INIT, |typ, frame| c.send(typ, frame));
-                    c.log(format!(
-                        "sent {} bytes of tgui topic init (fixture)",
-                        tg_login::TOPIC_INIT.len()
-                    ));
-                }
+                self.clients[idx].log(format!("topic {href:?}"));
             }
             0x00a9 => {
                 // Reply to our winget query: [value\0][reqid u32], backslashes
@@ -1314,7 +1276,12 @@ impl Server {
     }
 
     pub fn broadcast_config(&mut self, flags: u32) {
-        let body = world_config(flags);
+        // Reuse the world's own 0x003b body so every field except FormatFlags
+        // stays in sync with init.
+        let mut body = self.config.config_body.clone();
+        if body.len() >= 16 {
+            body[12..16].copy_from_slice(&flags.to_le_bytes());
+        }
         for c in &mut self.clients {
             if c.phase == Phase::Active {
                 c.send(S2C_CONFIG, &body);

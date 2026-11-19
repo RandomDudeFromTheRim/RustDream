@@ -201,6 +201,27 @@ pub(crate) struct Layout {
     pub(crate) world_area: u32,
     pub(crate) global_initializer: u32,
     pub(crate) tick_millis: u32,
+    /// String id of the `/client/script` text stored in the world-defaults tail.
+    pub(crate) client_script: Option<u32>,
+}
+
+/// The world-defaults tail keeps `client.script` as a string id after the
+/// world header: seven ids, `tick_millis`, four ids, one byte. `0xffff` (or
+/// `0xffffffff` in wide files) means no script was compiled in.
+fn world_script_id(data: &[u8], h: &Header, map_add_end: usize) -> Option<u32> {
+    let id_bytes = if h.large { 4 } else { 2 };
+    let mut p = map_add_end + 7 * id_bytes;
+    if h.vgen < 368 {
+        p += id_bytes;
+    }
+    p += 4 + 4 * id_bytes + 1;
+    let bytes = data.get(p..p + 4)?;
+    let id = u32::from_le_bytes(bytes.try_into().ok()?);
+    if id == 0xffff || id == u32::MAX {
+        None
+    } else {
+        Some(id)
+    }
 }
 
 pub(crate) fn skip_string_entry(data: &[u8], base: usize, p: &mut usize) -> Option<()> {
@@ -642,6 +663,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         world_area,
         global_initializer,
         tick_millis,
+        client_script: world_script_id(data, h, map_add_end),
     })
 }
 
@@ -812,6 +834,28 @@ pub(crate) fn compute_layout_from_offsets(
         world_area,
         global_initializer,
         tick_millis,
+        client_script: world_script_id(data, h, map_add_end),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::world_script_id;
+    use crate::binary::Header;
+
+    #[test]
+    fn world_script_id_matches_header_width() {
+        let wide = Header { vgen: 516, large: true, ..Header::default() };
+        let mut data = vec![0u8; 53];
+        data[49..53].copy_from_slice(&85804u32.to_le_bytes());
+        assert_eq!(world_script_id(&data, &wide, 0), Some(85804));
+
+        let narrow = Header { vgen: 516, large: false, ..Header::default() };
+        let mut data = vec![0u8; 31];
+        data[27..31].copy_from_slice(&437u32.to_le_bytes());
+        assert_eq!(world_script_id(&data, &narrow, 0), Some(437));
+        data[27..31].copy_from_slice(&0xffffu32.to_le_bytes());
+        assert_eq!(world_script_id(&data, &narrow, 0), None);
+    }
 }
 
