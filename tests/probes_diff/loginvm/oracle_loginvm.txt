@@ -1,0 +1,4 @@
+regex_char=2|5|2|5|2|2|0|5|5|0
+verbs_per_instance=1|1|2|1|1|2|0|1
+locate_tag_ref=1|1|1|1
+

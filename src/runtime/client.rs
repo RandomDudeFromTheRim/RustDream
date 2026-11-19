@@ -26,6 +26,25 @@ impl<'a> Vm<'a> {
         ids.into_iter().find_map(|id| slot.fields.get(&id).copied())
     }
 
+    /// The live object whose `tag` var is `tag`, or null. The name is resolved to
+    /// its field ids once, so the scan costs one field lookup per object; resolving
+    /// it per object made each call scan the whole string table that many times.
+    pub(crate) fn locate_by_tag(&self, f: &Frame, tag: &str) -> Val {
+        let ids = self.string_ids("tag");
+        let objects = f.objects.borrow();
+        for (id, slot) in objects.iter().enumerate() {
+            if f.class_tags.get(slot.class_id as usize).is_none_or(|&class_tag| class_tag == 0) {
+                continue;
+            }
+            // As `field_by_name`: the first populated binding is the object's tag.
+            let value = ids.iter().find_map(|field| slot.fields.get(field));
+            if value.is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag) {
+                return Val::object(id as u32);
+            }
+        }
+        Val::null()
+    }
+
     /// Write a field by DM name under every interned id. Some large DMBs carry
     /// duplicate string entries, and bytecode can use any of them.
     pub(crate) fn set_field_by_name(&self, object: Val, name: &str, value: Val) {

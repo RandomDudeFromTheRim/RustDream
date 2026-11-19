@@ -10,7 +10,7 @@ runtime must be **64-bit**; 32-bit builds are ruled out.
 A clean 300 s /tg/station boot initializes the whole map and logs **`MC initialized at tick
 127` (195 s)**, with **16,956 runtime errors at 1,015 distinct sites** (silent-fallback sweep,
 after `0f8edf2`). Distinct sites went up on purpose: gaps that used to return null now report.
-The differential suite is at 346/349 (three N/A: two `controlflow` DRIVER rows and `strings`
+The differential suite is at 349/352 (three N/A: two `controlflow` DRIVER rows and `strings`
 T17, where dd.exe itself errors).
 The OpenDream corpus is at 303/467.
 
@@ -101,6 +101,22 @@ preferences, tgui and persistent-client state; no objects or fields are faked fo
   and writes do not reach the live global, while dd.exe aliases `.vars` to the live
   storage. Normal `GLOB.admin_datums` field access is correct and is what the admin and
   vote code uses; this is tracked as a separate fidelity bug.
+
+Review fixes after `254d193`, each checked against dd.exe in `tests/probes_diff/loginvm`:
+
+- `findtext_char`/`findtextEx_char` honour a `/regex` needle again. The plain-text `_char`
+  branch added with the login work ran first and returned 0 for every regex.
+- `verbs` is per instance. The class default is one shared list, so `A.verbs += X` used to
+  change every instance of the type; an atom now gets its own copy the first time its
+  `verbs` is read (`ensure_overlay_list`).
+- `locate("[tag]")` resolves the `tag` field ids once per call instead of once per object.
+  With 20k objects and 300k strings one call took about 2.6 s; it is now a plain scan of
+  the object table. It is still linear in objects, so a tag index is the next step if
+  weakref resolution shows up in profiles.
+
+Known and not fixed: negative `Start`/`End` and the `findlasttext` range rules are wrong in
+both the byte and `_char` forms, `locate("tag")` without brackets returns null, and
+`world.timeofday` only advances in whole seconds (dd.exe is finer than a decisecond).
 
 Still pending: preference default writes, `getviewsize`, `/sound` construction, asset
 cache and `0x7` in `/client/verb/wiki`. Movement remains deferred because TG uses a
