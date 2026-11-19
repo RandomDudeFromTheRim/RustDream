@@ -173,7 +173,7 @@ Top error sites now (from `--error-sites`):
 | Count | Site | Notes |
 |---:|---|---|
 | 3,397 | `Cannot read null.name`, `cmp.dm:34` `cmp_name_asc` | sort comparator gets a null; find who builds the list |
-| 2,810 | `unimplemented opcode 0x15F` SpliceText | `_design.dm:93`, `research_designs.dm:67`, `paintable_decals.dm:150`; the 1,251 `Invalid sprite_name ""` and 418 `paintable_decals.dm:67` `cannot read from list` are downstream |
+| 2,810 | `unimplemented opcode 0x15F` SpliceText | Fixed 2026-11-19 (0x15F and 0x160 `splicetext_char`, probe `splicetext`). The boot after it: 0 SpliceText, 0 `Invalid sprite_name ""`, `paintable_decals.dm:67` down from 418 to 126; 6,262 errors at 250 sites, from 11,828 at 271 |
 | 1,626 | `unimplemented opcode 0x5C` Flick | `vent_pump.dm:213/222` |
 | 617 | `unimplemented opcode 0x186` Sign | `maths.dm:59` `get_line`, `cmp.dm:127` |
 | 473 | `list index out of bounds`, `_movespeed_modifier.dm:89` | compare with dd.exe |
@@ -237,7 +237,7 @@ Found but not fixed:
    only rustyond hits is a rustyond bug by definition. Measure progress with MC init tick,
    subsystems initialized and fired, and distinct sites, not the raw error count, which
    rises whenever more code runs.
-2. **Batch the missing opcodes** that the boot hits: SpliceText 0x15F, Flick 0x5C, Sign
+2. **Batch the missing opcodes** that the boot hits: Flick 0x5C, Sign
    0x186, Text2NumRadix 0x158, Index 0xB0, Gradient 0x164, 0x18A/0x18B (`gas_mixture.dm`),
    RefCount 0x178, Shell 0x98. `docs/audit/REFRESH-2026-11-17.md` lists every
    unimplemented opcode with tg usage counts. Then the `[rustyond]` diagnostics, most

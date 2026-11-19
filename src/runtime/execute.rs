@@ -1597,6 +1597,34 @@ impl<'a> Vm<'a> {
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
+                // splicetext(Text, Start, End, Insert) / splicetext_char(...).
+                0x15f | 0x160 => {
+                    let insert_v = stack.pop().unwrap_or(Val::null());
+                    let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
+                    let start = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
+                    let text_v = stack.pop().unwrap_or(Val::null());
+                    // dd.exe: a non-text Text or Insert counts as "".
+                    let text = if text_v.tag == 0x06 { self.string_of(text_v.data) } else { String::new() };
+                    let insert = if insert_v.tag == 0x06 { self.string_of(insert_v.data) } else { String::new() };
+                    let out = if op == 0x15f {
+                        let bytes = text.as_bytes();
+                        let (s, e) = splice_bounds(bytes.len(), start, end, false)?;
+                        let mut out = bytes[..s].to_vec();
+                        out.extend_from_slice(insert.as_bytes());
+                        out.extend_from_slice(&bytes[e..]);
+                        // A cut through a UTF-8 sequence leaves U+FFFD, as in dd.exe.
+                        String::from_utf8_lossy(&out).into_owned()
+                    } else {
+                        let chars: Vec<char> = text.chars().collect();
+                        let (s, e) = splice_bounds(chars.len(), start, end, !text.is_ascii())?;
+                        let mut out: String = chars[..s].iter().collect();
+                        out.push_str(&insert);
+                        out.extend(&chars[e..]);
+                        out
+                    };
+                    let id = self.alloc_string(out);
+                    stack.push(Val { tag: 0x06, data: id });
+                }
                 0x74 => {
                     let v = stack.pop().unwrap_or(Val::null());
                     if v.tag != 0x06 {
@@ -3702,6 +3730,29 @@ impl<'a> Vm<'a> {
 /// for reads and writes alike (dd.exe raises "list index out of bounds"; a write never
 /// grows the list). alists, `vars` proxies, world and area contents views, and numbers
 /// stored as associative keys are resolved by the callers' own paths and pass here.
+/// Resolves splicetext() Start/End (1-based, already truncated) into a 0-based cut range
+/// `[s, e)` over `len` units, following dd.exe (tests/probes_diff/splicetext):
+/// negative counts back from the end, 0 means past the end, and everything clamps to
+/// `1..=len+1`. Unlike the DM reference says, End before Start is a runtime error, not a
+/// swap. splicetext_char() on non-ASCII text is the exception: there a reversed End cuts
+/// to the end of the text instead.
+fn splice_bounds(len: usize, start: i64, end: i64, reversed_cuts_to_end: bool) -> Result<(usize, usize), String> {
+    let past_end = len as i64 + 1;
+    let resolve = |p: i64| {
+        let p = if p < 0 { past_end + p } else if p == 0 { past_end } else { p };
+        p.clamp(1, past_end)
+    };
+    let s = resolve(start);
+    let mut e = resolve(end);
+    if e < s {
+        if !reversed_cuts_to_end {
+            return Err("bad text or out of bounds".into());
+        }
+        e = past_end;
+    }
+    Ok((s as usize - 1, e as usize - 1))
+}
+
 fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     if lst.tag != 0x28 || idx.tag != 0x2a || lst == WORLD_CONTENTS {
         return Ok(());
