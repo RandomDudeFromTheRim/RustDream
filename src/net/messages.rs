@@ -495,13 +495,100 @@ pub enum VerbArg {
 /// c2s 0x0002 unified input. The verb shape sent by stock DreamSeeker 516 is
 /// `[02 00][id u16][reserved u16][src kind u8][src ref u32][argc u8][args...]`;
 /// `id` is the DMB proc index advertised by the `0x0011` verb frames.
+/// One value in a c2s mouse command. Stock DreamSeeker encodes `location` as
+/// either an atom reference (tag 0) or a text string (tag 2, for secondary map
+/// controls and `screen_loc` names).
+#[derive(Clone, Debug)]
+pub enum MouseValue {
+    Atom { kind: u8, ref_id: u32, x: u16, y: u16 },
+    Number(f32),
+    Text(String),
+}
+
+/// A decoded c2s `0x0002` mouse command. Fugue's `proto/enc_c2s_0002_input.cpp`
+/// documents the core shape: `[sub][00 ff ff][over ref][argc][location][control]
+/// [params]`. DreamSeeker 516.1667 inserts two extra `00` bytes after the
+/// `ff ff` prefix (516.1684 captures do not); the padding variants are all
+/// accepted and must consume the whole body. Subtypes 3/4/5/6 are
+/// Click/DblClick/MouseUp/MouseDown and 8 is hover; subtype 7
+/// (drag/drop/wheel) has a different tail.
+#[derive(Clone, Debug)]
+pub struct MouseCommand {
+    pub sub: u8,
+    pub over: MouseValue,
+    pub location: MouseValue,
+    pub control: String,
+    pub params: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum InputCommand {
     Move { dir: u8 },
     Verb { id: u16, src_kind: u8, src_ref: u32, args: Vec<VerbArg> },
-    Mouse { sub: u8 },
+    Mouse(MouseCommand),
     Topic { href: String },
     Other { sub: u8 },
+}
+
+fn read_atom_ref(r: &mut Reader<'_>) -> Option<MouseValue> {
+    let kind = r.u8()?;
+    if kind == 3 {
+        Some(MouseValue::Atom { kind, ref_id: 0, x: r.u16le()?, y: r.u16le()? })
+    } else {
+        Some(MouseValue::Atom { kind, ref_id: r.u32le()?, x: 0, y: 0 })
+    }
+}
+
+fn read_mouse_value(r: &mut Reader<'_>) -> Option<MouseValue> {
+    match r.u8()? {
+        0 => read_atom_ref(r),
+        1 => Some(MouseValue::Number(f32::from_bits(r.u32le()?))),
+        2 => Some(MouseValue::Text(r.cstr_lossy()?)),
+        _ => None,
+    }
+}
+
+fn mouse_text(value: MouseValue) -> Option<String> {
+    match value {
+        MouseValue::Text(text) => Some(text),
+        // A null atom is how stock encodes an absent control/location.
+        MouseValue::Atom { kind: 0, .. } => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn parse_mouse_at(body: &[u8], sub: u8, padding: usize) -> Option<MouseCommand> {
+    let mut r = Reader::new(body);
+    if r.u8()? != sub || r.take(3)? != [0x00, 0xff, 0xff] {
+        return None;
+    }
+    // 516.1667 pads the prefix with two zero bytes before the `over` atom ref;
+    // 516.1684 (Fugue's captures) goes straight from `ff ff` to the ref.
+    for _ in 0..padding {
+        if r.u8()? != 0x00 {
+            return None;
+        }
+    }
+    let over = read_atom_ref(&mut r)?;
+    if r.u8()? != 3 {
+        return None;
+    }
+    let location = read_mouse_value(&mut r)?;
+    let control = mouse_text(read_mouse_value(&mut r)?)?;
+    let params = mouse_text(read_mouse_value(&mut r)?)?;
+    if !r.is_empty() {
+        return None;
+    }
+    Some(MouseCommand { sub, over, location, control, params })
+}
+
+fn parse_mouse(body: &[u8], sub: u8) -> Option<MouseCommand> {
+    for padding in [2, 1, 0] {
+        if let Some(command) = parse_mouse_at(body, sub, padding) {
+            return Some(command);
+        }
+    }
+    None
 }
 
 pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
@@ -530,7 +617,7 @@ pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
             }
             Some(InputCommand::Verb { id, src_kind, src_ref, args })
         }
-        3..=8 => Some(InputCommand::Mouse { sub }),
+        3..=6 | 8 => parse_mouse(body, sub).map(InputCommand::Mouse),
         _ => Some(InputCommand::Other { sub }),
     }
 }
@@ -628,6 +715,56 @@ mod tests {
                 }
             }
             other => panic!("expected verb, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mouse_input_layout() {
+        // Stock 516 click on turf (14,25) from Fugue's secmapmouse capture.
+        let mut body = vec![0x03, 0x00, 0xff, 0xff, 0x03, 0x0d, 0x00, 0x18, 0x00, 0x03];
+        body.extend_from_slice(&[0x00, 0x03, 0x0d, 0x00, 0x18, 0x00]);
+        body.extend_from_slice(b"\x02main.map\0");
+        body.extend_from_slice(b"\x02icon-x=16;icon-y=16;left=1;button=left;screen-loc=9:16,7:16\0");
+        match parse_input(&body).unwrap() {
+            InputCommand::Mouse(mouse) => {
+                assert_eq!(mouse.sub, 3);
+                assert!(matches!(mouse.over, MouseValue::Atom { kind: 3, x: 13, y: 24, .. }));
+                assert!(matches!(mouse.location, MouseValue::Atom { kind: 3, x: 13, y: 24, .. }));
+                assert_eq!(mouse.control, "main.map");
+                assert_eq!(mouse.params, "icon-x=16;icon-y=16;left=1;button=left;screen-loc=9:16,7:16");
+            }
+            other => panic!("expected mouse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mouse_input_layout_516_1667() {
+        // Real stock TG click on HUD object 10709 ("View Changelog"), captured
+        // from DreamSeeker 516.1667. Its mouse bodies have two extra 00 bytes
+        // after the `00 ff ff` prefix compared with Fugue's 516.1684 captures.
+        let mut body = vec![
+            0x03, 0x00, 0xff, 0xff, 0x00, 0x00, 0x01, 0xd5, 0x29, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
+        ];
+        body.extend_from_slice(b"\x02mapwindow.map\0");
+        body.extend_from_slice(
+            b"\x02icon-x=16;icon-y=14;left=1;button=left;screen-loc=10:9,11:28\0",
+        );
+        match parse_input(&body).unwrap() {
+            InputCommand::Mouse(mouse) => {
+                assert_eq!(mouse.sub, 3);
+                assert!(matches!(
+                    mouse.over,
+                    MouseValue::Atom { kind: 1, ref_id: 0x29d5, .. }
+                ));
+                assert!(matches!(mouse.location, MouseValue::Atom { kind: 0, .. }));
+                assert_eq!(mouse.control, "mapwindow.map");
+                assert_eq!(
+                    mouse.params,
+                    "icon-x=16;icon-y=14;left=1;button=left;screen-loc=10:9,11:28"
+                );
+            }
+            other => panic!("expected mouse, got {other:?}"),
         }
     }
 

@@ -167,6 +167,19 @@ impl<'a> Vm<'a> {
                     }
                     return Some(self.call_as(proc, vec![href, href_list], depth + 1, hsrc, f.usr));
                 }
+                "Click" | "DblClick" | "MouseDown" | "MouseUp" => {
+                    // BYOND's default client mouse procs forward to the clicked
+                    // atom: client.Click(O,L,C,P) -> O.Click(L,C,P).
+                    let object = argv.first().copied().unwrap_or(Val::null());
+                    if object.tag != 0x29 {
+                        return Some(Ok(Val::null()));
+                    }
+                    let class = self.objects.borrow().get(object.data as usize).map(|slot| slot.class_id as usize);
+                    let Some(proc) = class.and_then(|class| self.class_method(class, name)) else {
+                        return Some(Ok(Val::null()));
+                    };
+                    return Some(self.call_as(proc, argv[1..].to_vec(), depth + 1, object, f.usr));
+                }
                 "Logout" => return Some(Ok(Val::null())),
                 _ => return None,
             }

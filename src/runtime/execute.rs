@@ -1677,6 +1677,35 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(found);
                 }
+                0x5c => {
+                    // flick(icon, object): a purely visual one-shot animation.
+                    // It does not change the atom's vars and returns null, so the
+                    // proc must continue — before this arm existed the opcode
+                    // aborted the whole proc, which is why clicking tg's lobby
+                    // buttons did nothing.
+                    //
+                    // Pops object first, then icon (2 -> 0). The animation itself
+                    // needs 0x00c7/0x006c on the wire, which this encoder does not
+                    // have yet; until then the visual effect is dropped but the
+                    // call succeeds, which is the behaviour that matters for
+                    // control flow.
+                    stack.pop();
+                    stack.pop();
+                }
+                0x6c => {
+                    // addtext(a, b, ...): concatenate every argument as text.
+                    // n -> 1, so this is also what a variadic `+` chain compiles
+                    // to; tg builds its HTML with it.
+                    let argc = *words.get(pc).ok_or("missing addtext argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing addtext arguments")?;
+                    let args: Vec<Val> = stack.split_off(start);
+                    let mut out = String::new();
+                    for a in &args {
+                        out.push_str(&self.render_val(a));
+                    }
+                    stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
+                }
                 0x60 => {
                     let mut v = decode_value_val(words, &mut pc);
                     if v.tag == 0x08 {
