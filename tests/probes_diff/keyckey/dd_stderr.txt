@@ -1,6 +1,0 @@
-Logging in...Thu Nov 19 13:56:38 2026
-World opened on network port 56284.
-Welcome BYOND! (5.0 Public Version 516.1667)
-KEYCKEY_DONE
-connected
-Logged in as RandomDudeFromTheRim.
