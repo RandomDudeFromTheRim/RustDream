@@ -1121,6 +1121,7 @@ fn run() {
 
 
     if let Some((vend, vn)) = parse_vars(&data, h.vgen, h.lhs, h.large, procs_end) {
+        let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
         let mut vr = Reader::new(&data, pr.p);
         let _ = vr.id(h.large);
         let _ = &h;
@@ -1129,7 +1130,7 @@ fn run() {
             let ty = vr.u8();
             let val = vr.u32();
             let nm = vr.id(h.large);
-            globals.borrow_mut().push(Val { tag: ty, data: val });
+            globals.borrow_mut().push(remap_mob_type(Val { tag: ty, data: val }, mob_classes));
             var_names.push(nm);
             if k < 12 {
                 let resolved = strings.get(nm as usize).cloned().unwrap_or_default();
@@ -1234,7 +1235,7 @@ fn run() {
                         while k < ov.len() {
                             let vid = ov[k] as usize;
                             k += 1;
-                            let val = decode_value_val(ov, &mut k);
+                            let val = remap_mob_type(decode_value_val(ov, &mut k), &l.mob_classes);
                             if vid < var_names.len() {
                                 map.insert(var_names[vid], val);
                             }
@@ -1760,6 +1761,16 @@ fn run() {
         let path = class_paths.get(world_mob_class as usize).map_or("?", String::as_str);
         eprintln!("[layout] world.mob index={} class={world_mob_class} path={path:?}",
             layout.as_ref().map_or(0xffff, |l| l.world_mob));
+        // Every mob-type table entry must name a /mob class, or tag 0x08 values decode wrong.
+        let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
+        let bad: Vec<String> = mob_classes.iter().enumerate()
+            .filter_map(|(i, &c)| {
+                let p = class_paths.get(c as usize).map_or("?", String::as_str);
+                (p != "/mob" && !p.starts_with("/mob/")).then(|| format!("{i}->{c}:{p}"))
+            })
+            .collect();
+        eprintln!("[layout] mobtypes={} non-mob entries={} {:?}", mob_classes.len(), bad.len(),
+            &bad[..bad.len().min(8)]);
     }
     let world = Rc::new(WorldState {
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),

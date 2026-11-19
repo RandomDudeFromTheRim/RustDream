@@ -1,0 +1,5 @@
+DM compiler version 516.1667
+loading mobtype.dme
+saving mobtype.dmb
+mobtype.dmb - 0 errors, 0 warnings (11/19/26 2:05 pm)
+Total time: 0:00
