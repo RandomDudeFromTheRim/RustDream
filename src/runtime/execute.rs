@@ -3738,8 +3738,15 @@ impl<'a> Vm<'a> {
 
     fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
-        if f.cache.get() == WORLD && matches!(var, Var::Field(id) if id == f.world.maxz_id) {
-            return self.resize_z(f, value, depth);
+        if f.cache.get() == WORLD {
+            if matches!(var, Var::Field(id) if id == f.world.maxz_id) {
+                return self.resize_z(f, value, depth);
+            }
+            if let Var::Field(id) = &var
+                && (*id == f.world.maxx_id || *id == f.world.maxy_id)
+            {
+                return self.resize_world_dim(f, *id, value, depth);
+            }
         }
         if f.cache.get() == WORLD_CONTENTS {
             match var {

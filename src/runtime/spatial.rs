@@ -107,6 +107,137 @@ impl Vm<'_> {
         Ok(())
     }
 
+    /// BYOND creates the new turfs as soon as `world.maxx`/`world.maxy` grows.
+    /// TG's map loader relies on that: `increase_max_x/y` immediately calls
+    /// `block()` over the expanded strip before it writes any map atoms into it.
+    pub(crate) fn resize_world_dim(
+        &self,
+        f: &Frame,
+        id: u32,
+        value: Val,
+        depth: usize,
+    ) -> Result<(), String> {
+        let n = value.as_f32();
+        if !n.is_finite() || n < 1.0 || n.fract() != 0.0 || n >= i32::MAX as f32 {
+            return Err(format!("invalid world dimension field {id}"));
+        }
+        let requested = n as i32;
+        let (old_w, old_h, old_d) = self.world.grid.borrow().dimensions;
+        let is_x = id == f.world.maxx_id;
+        let (new_w, new_h) = if is_x {
+            (requested, old_h)
+        } else {
+            (old_w, requested)
+        };
+        if new_w == old_w && new_h == old_h {
+            self.world.set(id, value);
+            return Ok(());
+        }
+        let new_size = (new_w as usize)
+            .checked_mul(new_h as usize)
+            .and_then(|plane| plane.checked_mul(old_d as usize))
+            .ok_or("map size overflow")?;
+
+        let turf_class = self.world.default_turf;
+        let area_class = self.world.default_area;
+        if f.class_tags.get(turf_class as usize) != Some(&0x0a)
+            || f.class_tags.get(area_class as usize) != Some(&0x0b)
+        {
+            return Err("world defaults do not identify a turf and area class".into());
+        }
+        let create = |class_id, tag| {
+            let mut fields: HashMap<_, _> = self.class_defaults[class_id as usize]
+                .iter()
+                .copied()
+                .collect();
+            fields.insert(self.type_field, Val { tag, data: class_id });
+            let mut objects = f.objects.borrow_mut();
+            let id = objects.len() as u32;
+            objects.push(ObjSlot { class_id, fields });
+            id
+        };
+        let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
+        let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
+
+        let old_turfs = self.world.grid.borrow().turfs.clone();
+        let mut new_turfs = vec![u32::MAX; new_size];
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        for z in 0..old_d as usize {
+            for y in 0..old_h as usize {
+                for x in 0..old_w as usize {
+                    let old = old_turfs[(z * old_h as usize + y) * old_w as usize + x];
+                    if x < new_w as usize && y < new_h as usize {
+                        new_turfs[(z * new_h as usize + y) * new_w as usize + x] = old;
+                    } else if old != u32::MAX {
+                        removed.push(old);
+                    }
+                }
+            }
+        }
+        for z in 0..old_d as usize {
+            for y in 0..new_h as usize {
+                for x in 0..new_w as usize {
+                    if x < old_w as usize && y < old_h as usize {
+                        continue;
+                    }
+                    let turf = create(turf_class, 0x0a);
+                    new_turfs[(z * new_h as usize + y) * new_w as usize + x] = turf;
+                    added.push((turf, x as i32 + 1, y as i32 + 1, z as i32 + 1));
+                }
+            }
+        }
+        {
+            let mut grid = self.world.grid.borrow_mut();
+            grid.turfs = new_turfs;
+            grid.dimensions = (new_w, new_h, old_d);
+            for turf in removed {
+                grid.positions.remove(&turf);
+            }
+            for (turf, x, y, z) in &added {
+                grid.positions.insert(*turf, (*x, *y, *z));
+            }
+            if existing_area.is_none() {
+                grid.positions.entry(area).or_insert((1, 1, 1));
+            }
+        }
+        for (turf, _, _, _) in &added {
+            set_loc(f, *turf, Val::object(area));
+        }
+        self.world.set(id, value);
+        let initialize = |class, id| -> Result<(), String> {
+            let obj = Val::object(id);
+            self.run_initializers(class, obj, depth)?;
+            if let Some(proc) = self.find_new_proc(class) {
+                self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
+                self.suspended.set(false);
+            }
+            Ok(())
+        };
+        if existing_area.is_none() {
+            initialize(area_class, area)?;
+        }
+        for (turf, _, _, _) in added {
+            initialize(turf_class, turf)?;
+        }
+        Ok(())
+    }
+
+    /// One-based map coordinates of a movable's location, matching `atom.x/y/z`.
+    pub(crate) fn object_coords(&self, id: u32) -> Option<Coords> {
+        let loc = self
+            .objects
+            .borrow()
+            .get(id as usize)?
+            .fields
+            .get(&self.loc_id_spatial)
+            .copied()?;
+        if loc.tag != 0x29 {
+            return None;
+        }
+        self.world.grid.borrow().positions.get(&loc.data).copied()
+    }
+
     pub(crate) fn block_coords(&self, a: Coords, b: Coords) -> Vec<Val> {
         let (w, h, d) = self.world.grid.borrow().dimensions;
         let mut out = Vec::new();

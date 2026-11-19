@@ -417,12 +417,23 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         by_area: HashMap::new(),
     };
 
-    let (width, height, depth) = vm.world.grid.borrow().dimensions;
-    let (width, height, depth) = (
-        width.max(1) as u16,
-        height.max(1) as u16,
-        depth.max(1) as u16,
-    );
+    let (grid_w, grid_h, depth) = vm.world.grid.borrow().dimensions;
+    // TG expands `world.maxx/maxy` at boot when map templates are loaded. The
+    // static DMB grid is only the initial 17x30 lobby; stock DD sends the
+    // expanded 25x32 world, so the wire snapshot must follow the live fields.
+    let runtime_dim = |name: &str, fallback: i32| -> i32 {
+        field_id(vm, name)
+            .map(|id| vm.world.get(id))
+            .and_then(|value| {
+                let n = num_of(Some(value), fallback as f32);
+                (n.is_finite() && n >= 1.0).then_some(n as i32)
+            })
+            .unwrap_or(fallback)
+            .max(1)
+    };
+    let width = runtime_dim("maxx", grid_w).max(1).min(u16::MAX as i32) as u16;
+    let height = runtime_dim("maxy", grid_h).max(1).min(u16::MAX as i32) as u16;
+    let depth = depth.max(1).min(u16::MAX as i32) as u16;
     // The DMB stores the client's odd view diameter (world.view * 2 + 1).
     // Stock DD's bounds frame adds two tiles for the inner view and ten for
     // the initial window, then expands both by two after resource refresh.
@@ -432,8 +443,11 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     let win_w = client_view.saturating_add(10);
     let win_h = client_view.saturating_add(10);
     let grid = vm.world.grid.borrow();
-    let turfs = grid.turfs.clone();
+    let mut turfs = grid.turfs.clone();
     drop(grid);
+    if turfs.len() < width as usize * height as usize {
+        turfs.resize(width as usize * height as usize, vm.world.default_turf);
+    }
 
     let mut turf_appids = Vec::with_capacity(turfs.len());
     let mut turf_area_index = Vec::with_capacity(turfs.len());
@@ -690,10 +704,19 @@ impl WireWorld {
         w.into_vec()
     }
 
+    /// Side of the square map cache Stock DD sends in `0x0061`/`0x0020`.
+    /// The first `0x003e` advertises `view + 8`; the expanded one after the
+    /// resource refresh adds two more tiles. The cache always uses the
+    /// expanded size, even though both bounds frames are sent to the client.
+    fn map_span(&self) -> u16 {
+        self.view_w.saturating_add(10)
+    }
+
     fn footprint(&self, origin_x: u16, origin_y: u16) -> Vec<(u16, u16)> {
-        let mut cells = Vec::with_capacity(self.win_w as usize * self.win_h as usize);
-        for y in 0..self.win_h {
-            for x in 0..self.win_w {
+        let span = self.map_span();
+        let mut cells = Vec::with_capacity(span as usize * span as usize);
+        for y in 0..span {
+            for x in 0..span {
                 let wx = origin_x as i32 + x as i32;
                 let wy = origin_y as i32 + y as i32;
                 if wx >= 0 && wy >= 0 && wx < self.width as i32 && wy < self.height as i32 {
@@ -704,12 +727,20 @@ impl WireWorld {
         cells
     }
 
+    /// Top-left of the square map cache: the cache is centred on the eye, so
+    /// the eye sits at `(span - 1) / 2` inside it, then the whole cache is
+    /// clamped to the world edges.
+    ///
+    /// The stock TG login capture pins this down: a 255x255 lobby with the eye
+    /// at wire x 238 sends origin 225, and `238 - (27 - 1) / 2 == 225`.
     fn origin(&self, x: u16, y: u16) -> (u16, u16) {
-        let half_x = self.win_w / 2;
-        let half_y = self.win_h / 2;
+        let span = self.map_span();
+        let half = (span - 1) / 2;
+        let max_x = self.width.saturating_sub(span);
+        let max_y = self.height.saturating_sub(span);
         (
-            x.saturating_sub(half_x.min(x)).max(1).saturating_sub(1),
-            y.saturating_sub(half_y.min(y)).max(1).saturating_sub(1),
+            x.saturating_sub(half).min(max_x),
+            y.saturating_sub(half).min(max_y),
         )
     }
 
@@ -830,13 +861,40 @@ impl WireWorld {
         self.player_apps.get(&dir).copied().unwrap_or(self.player.appid)
     }
 
+    /// Half-extent of the client view after it has been clamped to a map that
+    /// is smaller than the view. These are the values stock DD puts in the
+    /// first eight bytes of the initial `0x0007` frame.
+    fn half_view(&self) -> (u16, u16) {
+        let half = self.view_w.saturating_sub(2) / 2;
+        (half.min(self.width / 2), half.min(self.height / 2))
+    }
+
+    /// The eye's position as `0x0007` reports it.
+    ///
+    /// The two captures pin this down and disagree, in exactly one situation:
+    ///
+    /// * a map at least as large as the client view (TG's 255x255 lobby, eye at
+    ///   tile 238) reports the eye at the *tile*: `(238, 238)`;
+    /// * a map smaller than the view (the 12x12 minimal world, eye at tile 4)
+    ///   cannot scroll, so the eye sits at the centre of the view: `(6, 6)`.
+    ///
+    /// So: centre when the world is too small to move the camera, the tile
+    /// otherwise. One capture of a large world near its edge would confirm the
+    /// clamped case; until then this is the rule that reproduces both.
+    fn eye_position(&self, x: u16, y: u16) -> (u16, u16) {
+        let (half_x, half_y) = self.half_view();
+        let eye_x = if self.width < self.view_w { half_x } else { x };
+        let eye_y = if self.height < self.view_h { half_y } else { y };
+        (eye_x, eye_y)
+    }
+
     /// 0x0007 world state. Written from typed fields (Fugue's grammar) rather
     /// than patched into a captured buffer.
     ///
     /// The initial frame carries the full eye/vision block; a movement frame
     /// carries only the changed axis plus the player's object record.
     pub fn worldstate_body(&self, x: u16, y: u16, z: u16, dir: u8, initial: bool) -> Vec<u8> {
-        self.worldstate_body_at(x, y, z, dir, initial, self.eye_on_screen(x, y))
+        self.worldstate_body_at(x, y, z, dir, initial, self.eye_position(x, y))
     }
 
     /// The eye's tile inside the client view. Stock DD reports the centre of the
@@ -1047,6 +1105,59 @@ mod tests {
         };
         assert_eq!(world.origin(4, 5), (0, 0));
         assert_eq!(world.footprint(0, 0).len(), 144);
+    }
+
+    #[test]
+    fn tg_map_cache_origin_and_span_match_stock() {
+        let world = WireWorld {
+            width: 25,
+            height: 32,
+            depth: 3,
+            win_w: 25,
+            win_h: 25,
+            view_w: 17,
+            view_h: 17,
+            turf_ids: vec![0; 25 * 32],
+            turf_appids: vec![0xffff; 25 * 32],
+            turf_area_index: vec![0xffff; 25 * 32],
+            area_appids: vec![1],
+            objects: Vec::new(),
+            player: WireObject { object_id: 0, reference: 0, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
+            base_appid: 7,
+            player_apps: HashMap::from([(DIR_SOUTH, 8)]),
+            client_appid: 4,
+            appearances: Vec::new(),
+        };
+        assert_eq!(world.map_span(), 27);
+        assert_eq!(world.origin(7, 22), (0, 5));
+        assert_eq!(world.footprint(0, 5).len(), 25 * 27);
+    }
+
+    #[test]
+    fn tg_capture_cache_origin_matches_stock() {
+        // Stock TG login: 255x255 world, view 15 (so cache span 27), eye at wire
+        // (238, 238), and the server sends origin 225 with 729 cells.
+        let world = WireWorld {
+            width: 255,
+            height: 255,
+            depth: 1,
+            win_w: 25,
+            win_h: 25,
+            view_w: 17,
+            view_h: 17,
+            turf_ids: vec![0; 255 * 255],
+            turf_appids: vec![0xffff; 255 * 255],
+            turf_area_index: vec![0xffff; 255 * 255],
+            area_appids: vec![1],
+            objects: Vec::new(),
+            player: WireObject { object_id: 0, reference: 0, appid: 8, x: 238, y: 238, z: 0, dir: 2, kind: 8 },
+            base_appid: 7,
+            player_apps: HashMap::from([(DIR_SOUTH, 8)]),
+            client_appid: 4,
+            appearances: Vec::new(),
+        };
+        assert_eq!(world.origin(238, 238), (225, 225));
+        assert_eq!(world.footprint(225, 225).len(), 729);
     }
 
     #[test]

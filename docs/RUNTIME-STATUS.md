@@ -76,11 +76,12 @@ preferences, tgui and persistent-client state; no objects or fields are faked fo
   the object's real class ancestry, so `/datum/browser/New` converts the client to its
   bound mob as in BYOND.
   The modal's browse/winget traffic is targeted at the owning client only.
-- Generated own-login (`RUSTYOND_OWN_LOGIN=1`) now produces working stat-panel verbs. The
-  `0x0011` frames are built from this DMB's verb metadata, with the captured stock argument
-  descriptors keyed by the remapped proc id, and the generated `0x0026` appearance records
-  include those verb ids. `/client/verb/who` and `/client/verb/ooc` both dispatch from the
-  stat panel with the bound `/client` as `src` and the spawned mob as `usr`.
+- Login is generated from the DMB, RSC, skin and VM state; there is no captured-session
+  replay. The `0x003b` config body, `0x00ef` skin id, `0x008d` `client.script` and the
+  map/appearance/verb bursts are all derived at boot. `0x0011` frames are built from this
+  DMB's verb metadata and dispatch by proc id, and the generated `0x0026` appearance
+  records include those verb ids. `/client/verb/who` and `/client/verb/ooc` both dispatch
+  from the stat panel with the bound `/client` as `src` and the spawned mob as `usr`.
 - Generated clients use display key `Guest` and lowercase ckey `guest`; the lowercase ckey
   is required by TG's `is_banned_from()`/`warn_execute()` path. Without it, OOC opened an SQL
   error popup instead of posting chat.

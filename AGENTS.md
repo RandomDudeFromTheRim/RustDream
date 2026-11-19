@@ -90,7 +90,7 @@ before the LF change (`335f604`) with `git merge -X renormalize <branch>`, then 
 
 ## Repository notes
 
-- This repository is private: `src/net/tg_*.bin` and `src/net/world.rs` embed recorded
-  DreamDaemon output and /tg/station UI data. Don't push it to any other remote.
+- This repository is private: `src/net/world.rs` embeds recorded DreamDaemon output and
+  /tg/station UI data for the no-VM protocol tests. Don't push it to any other remote.
 - `src/runtime/lists.rs` owns `/list` and `/alist` storage (BYOND's vector plus ordered
   tree). Go through it rather than touching `dmlists`/`assoc` directly.
