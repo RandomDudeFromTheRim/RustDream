@@ -35,3 +35,5 @@ __pycache__/
 /tests/opendream/results.tsv
 /tests/probes_icon/oracle_icon.txt
 /tests/probes_icon/resources/oracle_resource.txt
+
+tests/probes_diff/*/tmp_probe_save.sav
