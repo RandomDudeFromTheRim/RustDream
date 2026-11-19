@@ -1,9 +1,0 @@
-image_positional=1|1|sprite|5|1|7|-2
-image_without_loc=1|1|sprite|5|1|7|-2
-image_named=1|1|sprite|-1|1|7|-2
-image_named_list=1|1|sprite|5|2|7|0
-image_bad_name=caller:
-image_defaults=1|1||-1|2|0|0
-image_clone=1|1|sprite|5|1|7|-2
-image_atom=1|1|appearance|9|8|-7|2
-image_null_loc=1|1|sprite|5|1|7|-2

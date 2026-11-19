@@ -1,3 +1,0 @@
-﻿# ours runtime run log for probe 'typeorder'
-# generated 2026-11-17 10:35:57Z
-[exec] sign_type_order: PASS ours=/obj/sign_probe/z_parent|/obj/sign_probe/z_parent/directional|/obj/sign_probe/z_parent/directional/north|/obj/sign_probe/z_parent/directional/east|/obj/sign_probe/a_other string

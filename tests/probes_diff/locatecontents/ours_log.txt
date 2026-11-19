@@ -1,4 +1,0 @@
-﻿# ours runtime run log for probe 'locatecontents'
-# generated 2026-11-17 10:35:43Z
-[exec] locate_contents: PASS ours=1|1|1|1|1|1|1 string
-[exec] locate_world: PASS ours=0|1|1|0|1|1|0 string

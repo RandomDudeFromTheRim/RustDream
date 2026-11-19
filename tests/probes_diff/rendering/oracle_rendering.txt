@@ -1,6 +1,0 @@
-T1=/datum/render_probe|named datum|
-
-T2=The named object||the nulled|the obj|the renamed
-
-T3=a the named object, Proper Name, the Capital Name, Capital Name, the named object, a named object. The named object||
-

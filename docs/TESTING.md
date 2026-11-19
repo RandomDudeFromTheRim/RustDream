@@ -107,17 +107,20 @@ difference because DD's `text2file` adds a newline on top of the written text; i
 ## 3. Differential suite
 
 ```powershell
-cd ...\byond500\audit\probes_diff
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run_diff.ps1 -ReuseOracle
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1
 ```
 
 - `powershell.exe` 5.1 is used because `pwsh` 7 is not installed on this box; the bypass flag is
   needed for the unsigned script.
-- `-ReuseOracle` uses cached real-BYOND outputs; omit it to regenerate oracles.
-- Read `results.tsv`; last line of the console prints `SUMMARY: checks=232 PASS=229 FAIL=0 N-A=3`.
+- Oracles are generated, not committed (see `AGENTS.md`). A plain run takes fresh oracles from
+  dd.exe; `-ReuseOracle` reuses this machine's last ones, and still runs dd.exe for a probe that
+  has none.
+- The console's last line is `SUMMARY: checks=… PASS=… FAIL=… N-A=…`; the per-check table is in
+  the generated `results.tsv`.
 - A regression means a `FAIL` row; columns are `pack / case / status / oracle / ours`.
-- Adding a probe: copy the pattern of an existing pack (`.dme`, `.dm`, oracle text, expected
-  checks in `run_diff.ps1`) and verify the pack alone first.
+- Adding a probe: create `tests/probes_diff/<name>/<name>.dme` whose `/world/New()` writes
+  `label=value` lines to `oracle_<name>.txt` and whose `/proc/<name>_<label>()` procs return each
+  value, then run `run_diff.ps1 -Probe <name>`. Commit only the sources.
 
 ## 4. Production Voidcrew regression
 

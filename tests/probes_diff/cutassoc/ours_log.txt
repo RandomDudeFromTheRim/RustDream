@@ -1,4 +1,0 @@
-﻿# ours runtime run log for probe 'cutassoc'
-# generated 2026-11-17 10:35:35Z
-[exec] assoc_queue_drain: PASS ours=37|0 string
-[exec] assoc_cut_slice: PASS ours=2|lead|last|55|1 string

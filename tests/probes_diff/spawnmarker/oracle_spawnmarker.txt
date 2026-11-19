@@ -1,3 +1,0 @@
-inline_spawn=child-parent|0
-zero_spawn=parent
-delayed_spawn=parent

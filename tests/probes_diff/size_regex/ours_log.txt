@@ -1,3 +1,0 @@
-﻿# ours runtime run log for probe 'size_regex'
-# generated 2026-11-17 10:35:52Z
-[exec] size_regex: PASS ours=1|aa|1|2|2 string

@@ -8,10 +8,9 @@ replacement, with real DreamDaemon as the reference for behaviour.
 "rustyond" is a private development name only; a public release needs a name with no BYOND
 branding.
 
-> **Private repository.** `.git/hooks/pre-push` refuses all pushes because
-> `src/net/tg_*.bin` and `src/net/world.rs` embed recorded DreamDaemon output (and
-> /tg/station UI data). Remove the hook only after those fixtures have been replaced by
-> generated messages.
+> **Private repository.** `src/net/tg_*.bin` and `src/net/world.rs` embed recorded
+> DreamDaemon output (and /tg/station UI data), so the repository must stay private until
+> those fixtures are replaced by generated messages. Push only to the private `origin`.
 
 ## Layout
 
@@ -32,10 +31,12 @@ branding.
 ```
 cargo build --release
 cargo test --release
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1 -ReuseOracle
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1
 ```
 
-The differential suite needs BYOND installed at `C:\Program Files (x86)\BYOND`.
+The differential suite needs BYOND 516.1667 installed at `C:\Program Files (x86)\BYOND` (or
+`BYOND_BIN` set). It regenerates its dd.exe oracles locally; test output is never committed.
+See `AGENTS.md` for the conventions, including what to do after pulling that change.
 
 ## Provenance
 

@@ -14,8 +14,11 @@ dd.exe is. Tests whose first line says COMPILE ERROR, IGNORE or NOBYOND are skip
 as are tests that dm.exe refuses to compile.
 
 The test sources are read from the OpenDream checkout; nothing is copied into this repo.
-Per-test worlds go to tests/opendream/work/ (gitignored). The oracle's observations are
-cached in oracle.tsv (committed) so later runs only need rustyond:
+Per-test worlds go to tests/opendream/work/. The oracle's observations are cached in
+oracle.tsv and each run's verdicts go to results.tsv. All three are generated output on
+each developer's machine and are not committed (.gitignore): everyone has BYOND, and a
+test with no cached oracle row runs dd.exe automatically, so a fresh clone just works
+(the first run takes a few minutes longer).
 
     python tests/opendream/run_od.py               # compile + oracle (cached) + ours
     python tests/opendream/run_od.py --refresh     # re-run dd.exe for every test
@@ -35,7 +38,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 OD_TESTS = REPO.parent / "OpenDream" / "Content.Tests" / "DMProject" / "Tests"
-BYOND_BIN = Path(r"C:\Program Files (x86)\BYOND\bin")
+BYOND_BIN = Path(os.environ.get("BYOND_BIN", r"C:\Program Files (x86)\BYOND\bin"))
 DM_EXE = BYOND_BIN / "dm.exe"
 DD_EXE = BYOND_BIN / "dd.exe"
 OURS_EXE = REPO / "target" / "release" / "byond-dmb.exe"

@@ -1,4 +1,0 @@
-﻿# ours runtime run log for probe 'worldcontents'
-# generated 2026-11-17 10:35:58Z
-[exec] world_contents_counts: PASS ours=1|1|-1|1 string
-[exec] world_contents_view: PASS ours=2|1|1|1|0|1|1|1|1|1 string
