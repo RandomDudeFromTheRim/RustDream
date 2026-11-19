@@ -1673,7 +1673,7 @@ impl<'a> Vm<'a> {
                     k += 1;
                     let mut pairs: Vec<(Val, usize)> = Vec::with_capacity(count.min(4096));
                     for _ in 0..count {
-                        let v = decode_value_val(words, &mut k);
+                        let v = remap_mob_type(decode_value_val(words, &mut k), self.mob_classes);
                         let label = *words.get(k).unwrap_or(&0) as usize;
                         k += 1;
                         pairs.push((v, label));
@@ -2848,7 +2848,7 @@ impl<'a> Vm<'a> {
                     k += 1;
                     let mut exact: Vec<(Val, usize)> = Vec::with_capacity(n_exact.min(2048));
                     for _ in 0..n_exact {
-                        let v = decode_value_val(words, &mut k);
+                        let v = remap_mob_type(decode_value_val(words, &mut k), self.mob_classes);
                         let label = *words.get(k).unwrap_or(&0) as usize;
                         k += 1;
                         exact.push((v, label));

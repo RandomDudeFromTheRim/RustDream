@@ -1,0 +1,50 @@
+// Mob type paths (tag 0x08) stored outside bytecode: class var defaults, subtype
+// overrides, initial(), globals and switch constants. The DMB encodes them as an
+// index into its mob-type table, not a class id.
+
+/datum/mt_pad1
+/datum/mt_pad2
+/datum/mt_pad3
+/mob/living
+/mob/living/carbon
+
+/datum/mt_base
+	var/def = /mob/living
+	var/over = /atom
+	var/list/inlist = list(/mob/living/carbon)
+
+/datum/mt_base/sub
+	over = /mob
+
+/datum/mt_base/sub/leaf
+
+var/global/mt_glob = /mob/living/carbon
+
+/proc/mt_switch(t)
+	switch(t)
+		if(/mob)
+			return "mob"
+		if(/mob/living)
+			return "living"
+		if(/mob/living/carbon)
+			return "carbon"
+	return "none"
+
+/proc/mobtype_defaults()
+	var/datum/mt_base/sub/leaf/x = new
+	return "def=[x.def] over=[x.over] init=[initial(x.over)] list=[x.inlist[1]] glob=[mt_glob]"
+
+/proc/mobtype_switch()
+	var/datum/mt_base/sub/x = new
+	return "[mt_switch(x.def)] [mt_switch(x.over)] [mt_switch(mt_glob)] [mt_switch(/mob/living)]"
+
+/proc/mobtype_newfrom()
+	var/datum/mt_base/sub/x = new
+	var/mob/m = new x.def
+	var/t = x.over
+	return "[m.type] [ispath(t, /mob)] [ispath(x.def, /mob/living)] [ispath(mt_glob, /mob/living)]"
+
+/world/New()
+	text2file("mobtype_defaults=[mobtype_defaults()]" + ascii2text(10), "oracle_mobtype.txt")
+	text2file("mobtype_switch=[mobtype_switch()]" + ascii2text(10), "oracle_mobtype.txt")
+	text2file("mobtype_newfrom=[mobtype_newfrom()]" + ascii2text(10), "oracle_mobtype.txt")

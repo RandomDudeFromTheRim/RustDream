@@ -980,6 +980,17 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
     }
 }
 
+/// A static DMB value with tag 0x08 (mob type) holds an index into the mob-type
+/// table, not a class id. Everything at runtime expects the class id, so values read
+/// from the var table, class overrides and switch constants go through this, as
+/// bytecode pushes (0x60) and map instances already do.
+pub(crate) fn remap_mob_type(v: Val, mob_classes: &[u32]) -> Val {
+    match (v.tag, mob_classes.get(v.data as usize)) {
+        (0x08, Some(&class)) => Val { tag: 0x08, data: class },
+        _ => v,
+    }
+}
+
 pub(crate) fn decode_value_val(words: &[u32], i: &mut usize) -> Val {
     let tag_word = *words.get(*i).unwrap_or(&0);
     let data_word = *words.get(*i + 1).unwrap_or(&0);
