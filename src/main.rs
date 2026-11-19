@@ -455,6 +455,106 @@ fn dispatch_verbs(
     }
 }
 
+fn mouse_value_val(
+    vm: &Vm<'_>,
+    value: net::messages::MouseValue,
+    self_ref: u32,
+    client: Val,
+    player: Val,
+) -> Val {
+    match value {
+        net::messages::MouseValue::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text) },
+        net::messages::MouseValue::Number(number) => Val::num(number),
+        net::messages::MouseValue::Atom { kind, ref_id, x, y } => {
+            if kind == 0 {
+                return Val::null();
+            }
+            if kind == 3 {
+                let z = vm.field_by_name(player, "z")
+                    .filter(|v| v.tag == 0x2a)
+                    .map(|v| v.as_f32().round() as i32)
+                    .filter(|&z| z >= 1)
+                    .unwrap_or(1);
+                return vm.turf_at(x as i32 + 1, y as i32 + 1, z)
+                    .map(Val::object)
+                    .unwrap_or(Val::null());
+            }
+            verb_ref_val(vm, kind, ref_id, self_ref, client, player)
+        }
+    }
+}
+
+fn atom_mouse_proc(
+    vm: &Vm<'_>,
+    name: &str,
+    object: Val,
+    args: Vec<Val>,
+    usr: Val,
+) -> Result<Val, String> {
+    if object.tag != 0x29 {
+        return Ok(Val::null());
+    }
+    let class = vm.objects.borrow().get(object.data as usize).map(|slot| slot.class_id as usize);
+    let Some(proc) = class.and_then(|class| vm.class_method(class, name)) else {
+        return Ok(Val::null());
+    };
+    vm.call_as(proc, args, 0, object, usr)
+}
+
+fn dispatch_mouse(
+    vm: &Vm<'_>,
+    mouse: Vec<net::server::MouseInvocation>,
+    server: &net::server::Server,
+) {
+    for invocation in mouse {
+        let Some(client_id) = server.vm_client_for(invocation.connection) else {
+            eprintln!("[mouse] connection={} has no VM client", invocation.connection);
+            continue;
+        };
+        let name = match invocation.command.sub {
+            3 => "Click",
+            4 => "DblClick",
+            5 => "MouseUp",
+            6 => "MouseDown",
+            other => {
+                if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+                    eprintln!("[mouse] unhandled subtype {other:#x}");
+                }
+                continue;
+            }
+        };
+        let client = Val::object(client_id);
+        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+            .unwrap_or(Val::null());
+        let command = invocation.command;
+        let over = mouse_value_val(vm, command.over, invocation.self_ref, client, player);
+        let location = mouse_value_val(vm, command.location, invocation.self_ref, client, player);
+        let args = vec![
+            over.clone(),
+            location,
+            Val { tag: 0x06, data: vm.alloc_string(command.control) },
+            Val { tag: 0x06, data: vm.alloc_string(command.params) },
+        ];
+        let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+        let result = if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
+            vm.call_as(proc, args, 0, client, player)
+        } else {
+            atom_mouse_proc(vm, name, over, args[1..].to_vec(), player)
+        };
+        if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+            let ready = vm.field_by_name(client, "fully_created")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            eprintln!(
+                "[mouse] client={client_id} {name} fully_created={ready} result={result:?}"
+            );
+        }
+        if let Err(error) = result {
+            eprintln!("[mouse] {name} error: {error}");
+        }
+    }
+}
+
 /// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
@@ -2283,6 +2383,13 @@ fn run() {
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
                         dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
+                    }
+                    let mouse = server.take_mouse();
+                    if !mouse.is_empty() {
+                        dispatch_mouse(&vm, mouse, &server);
+                        vm.drain();
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }

@@ -98,6 +98,16 @@ pub struct VerbIvocation {
     pub args: Vec<VerbArg>,
 }
 
+/// A decoded c2s mouse command waiting for the VM's `/client` mouse proc.
+#[derive(Clone, Debug)]
+pub struct MouseInvocation {
+    pub client: usize,
+    /// Stable connection id, for the same reason as `VerbIvocation`.
+    pub connection: u64,
+    pub self_ref: u32,
+    pub command: MouseCommand,
+}
+
 /// A decoded c2s `0x0081` topic href waiting for `/client/Topic` dispatch.
 #[derive(Clone, Debug)]
 pub struct TopicInvocation {
@@ -302,6 +312,8 @@ pub struct Server {
     hook: Option<Box<FrameHook>>,
     world: Option<Arc<WireWorld>>,
     verbs: Vec<VerbIvocation>,
+    /// Decoded mouse commands waiting for the VM's `/client` mouse procs.
+    mouse: Vec<MouseInvocation>,
     /// Decoded topic hrefs waiting for the VM's `/client/Topic`.
     topics: Vec<TopicInvocation>,
     /// Completed logins waiting for the VM to start their `/client/New`.
@@ -330,7 +342,7 @@ impl Server {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), hook: None, world: None,
-            verbs: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            verbs: Vec::new(), mouse: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             closed_clients: Vec::new(),
@@ -369,6 +381,11 @@ impl Server {
     /// Verbs decoded since the previous poll, for the main thread to dispatch.
     pub fn take_verbs(&mut self) -> Vec<VerbIvocation> {
         std::mem::take(&mut self.verbs)
+    }
+
+    /// Mouse commands decoded since the previous poll, for the main thread.
+    pub fn take_mouse(&mut self) -> Vec<MouseInvocation> {
+        std::mem::take(&mut self.mouse)
     }
 
     /// Topic hrefs decoded since the previous poll, for `/client/Topic`.
@@ -1223,6 +1240,14 @@ impl Server {
                     self.clients[idx].log(format!("input {cmd:?}"));
                     match cmd {
                         InputCommand::Move { dir } => self.move_player(idx, dir),
+                        InputCommand::Mouse(command) => {
+                            self.mouse.push(MouseInvocation {
+                                client: idx,
+                                connection: self.clients[idx].conn_id,
+                                self_ref: self.clients[idx].self_ref,
+                                command,
+                            });
+                        }
                         InputCommand::Verb { id, src_kind, src_ref, args } => {
                             let self_ref = self.clients[idx].self_ref;
                             self.clients[idx].log(format!(
