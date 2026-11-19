@@ -728,6 +728,7 @@ impl<'a> Vm<'a> {
                         }],
                         wake,
                         winget: None,
+                        prompt: None,
                     });
                     return Ok(Outcome::Yielded);
                 }
@@ -761,6 +762,7 @@ impl<'a> Vm<'a> {
                             }],
                             wake: self.now.get().saturating_add(ticks),
                             winget: None,
+                            prompt: None,
                         });
                     }
                     pc = parent;
@@ -3041,6 +3043,7 @@ impl<'a> Vm<'a> {
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
+                                prompt: None,
                             });
                             return Ok(Outcome::Yielded);
                         }
@@ -3079,10 +3082,124 @@ impl<'a> Vm<'a> {
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
+                                prompt: None,
                             });
                             return Ok(Outcome::Yielded);
                         }
                         None => stack.push(Val { tag: 0x06, data: self.alloc_string(String::new()) }),
+                    }
+                }
+                // alert(recipient, message, title, button1, button2, button3).
+                // Stack bottom→top: recipient, message, title, button1..3. Parks
+                // until the client answers 0x0092 with the chosen button.
+                0x018 => {
+                    let b3 = stack.pop().unwrap_or_else(Val::null);
+                    let b2 = stack.pop().unwrap_or_else(Val::null);
+                    let b1 = stack.pop().unwrap_or_else(Val::null);
+                    let title = stack.pop().unwrap_or_else(Val::null);
+                    let message = stack.pop().unwrap_or_else(Val::null);
+                    let recipient = stack.pop().unwrap_or_else(Val::null);
+                    let buttons: Vec<String> = [b1, b2, b3]
+                        .iter().map(|v| self.wire_text(*v))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    match self.prompt_client(&recipient, f) {
+                        Some(client) => {
+                            let id = self.winget_next.get() + 1;
+                            self.winget_next.set(id);
+                            self.outbound.borrow_mut().push(Outbound::AlertRequest {
+                                client, id,
+                                message: self.wire_text(message),
+                                title: self.wire_text(title),
+                                buttons,
+                            });
+                            self.pending.borrow_mut().push(TaskState {
+                                frames: vec![Cont {
+                                    words: words.to_vec(), pc,
+                                    stack: stack.clone(), f: f.clone(),
+                                    proc: self.cur_proc.get(), action: ResumeAction::None,
+                                }],
+                                wake: u64::MAX, winget: None,
+                                prompt: Some(PromptWait {
+                                    id, choices: Vec::new(),
+                                }),
+                            });
+                            return Ok(Outcome::Yielded);
+                        }
+                        None => {
+                            // No client to ask: answer with the first button.
+                            let answer = buttons.first().cloned().unwrap_or_default();
+                            stack.push(Val { tag: 0x06, data: self.alloc_string(answer) });
+                        }
+                    }
+                }
+                // input() / inputColor(). Operands: mask, filter, filter_kind.
+                // Stack bottom→top: [in_list,] recipient, message, title, default.
+                // The `in` value is present when filter_kind is 0x40. Parks until
+                // the client answers 0x0062; the net loop handles 0x0064/0x0063
+                // for in-list choice expansion and resolution.
+                0x0c1 | 0x0c6 => {
+                    let mut mask = *words.get(pc).unwrap_or(&0);
+                    let filter = *words.get(pc + 1).unwrap_or(&0) as u8;
+                    let filter_kind = *words.get(pc + 2).unwrap_or(&0) as u8;
+                    pc += 3;
+                    if op == 0x0c6 { mask |= 0x020000; } // kInputColor
+
+                    let default = stack.pop().unwrap_or_else(Val::null);
+                    let title = stack.pop().unwrap_or_else(Val::null);
+                    let message = stack.pop().unwrap_or_else(Val::null);
+                    let recipient = stack.pop().unwrap_or_else(Val::null);
+                    let in_list = if filter_kind == 0x40 {
+                        Some(stack.pop().unwrap_or_else(Val::null))
+                    } else { None };
+
+                    let list_items = in_list.map(|v| {
+                        if v.tag == 0x28 { f.list_items(v.data) } else { vec![v] }
+                    }).unwrap_or_default();
+                    // DD returns a tag-0x22 sentinel for an empty prompt list;
+                    // PromptCheck turns it into the `empty prompt list` error.
+                    if in_list.is_some() && list_items.is_empty() && (mask & 0x04) == 0 {
+                        stack.push(Val { tag: 0x22, data: 0 });
+                    } else {
+                        let choices: Vec<(String, u8, u32, Val)> = list_items.iter().map(|v| {
+                            let (kind, value) = self.input_choice_wire(v);
+                            (self.prompt_choice_text(v), kind, value, *v)
+                        }).collect();
+                        match self.prompt_client(&recipient, f) {
+                            Some(client) => {
+                                let id = self.winget_next.get() + 1;
+                                self.winget_next.set(id);
+                                self.outbound.borrow_mut().push(Outbound::InputPrompt {
+                                    client, id,
+                                    title: self.wire_text(title),
+                                    default: self.wire_text(default),
+                                    message: self.wire_text(message),
+                                    mask, filter, filter_kind,
+                                    choices: choices.clone(),
+                                });
+                                self.pending.borrow_mut().push(TaskState {
+                                    frames: vec![Cont {
+                                        words: words.to_vec(), pc,
+                                        stack: stack.clone(), f: f.clone(),
+                                        proc: self.cur_proc.get(), action: ResumeAction::None,
+                                    }],
+                                    wake: u64::MAX, winget: None,
+                                    prompt: Some(PromptWait {
+                                        id,
+                                        choices: choices.into_iter().map(|(_, _, _, v)| v).collect(),
+                                    }),
+                                });
+                                return Ok(Outcome::Yielded);
+                            }
+                            None => stack.push(default),
+                        }
+                    }
+                }
+                // PromptCheck: `empty prompt list` when an empty in-list sentinel
+                // is on top. Otherwise the input answer stays on the stack.
+                0x0ba => {
+                    if stack.last().is_some_and(|v| v.tag == 0x22) {
+                        return Err("empty prompt list".into());
                     }
                 }
                 // params2list(text); stack is text. Parses `?a=1&b=2;c` style
@@ -3193,6 +3310,50 @@ impl<'a> Vm<'a> {
         } else {
             Some(out)
         }
+    }
+
+    /// Resolve the `/client` a prompt must be shown on. `input()`/`alert()`
+    /// normally name the acting mob, which routes through its `client` field;
+    /// fall back through `usr` and `src` for calls that omit the recipient.
+    fn prompt_client(&self, target: &Val, f: &Frame) -> Option<u32> {
+        for candidate in [*target, f.usr, f.src] {
+            if let Some(ids) = self.wire_targets(&candidate) {
+                if let Some(id) = ids.into_iter().next() {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// A list member as a c2s DMValue `(kind, value)` payload. The pair only
+    /// has to round-trip through s2c `0x0039` and back for indexed answers;
+    /// the original Val is kept by the parked task and restored by index.
+    fn input_choice_wire(&self, v: &Val) -> (u8, u32) {
+        match v.tag {
+            0x00 => (0x00, 0x0000_ffff),
+            0x06 => (0x06, v.data),
+            0x2a => (0x01, v.data),
+            0x29 => {
+                let class = self.objects.borrow().get(v.data as usize).map(|slot| slot.class_id);
+                let path = class.and_then(|c| self.class_paths.get(c as usize)).map_or("", String::as_str);
+                match class_type_tag(path) {
+                    0x08 => (0x02, v.data), // mob
+                    0x09 => (0x01, v.data), // obj/datum
+                    0x0a => (0x07, v.data), // turf by id
+                    0x0b => (0x04, v.data), // area
+                    _ => (0x01, v.data),
+                }
+            }
+            _ => (0x01, v.data),
+        }
+    }
+
+    /// The choice text stock DreamSeeker lists in `0x003f` and echoes, escaped,
+    /// in `0x0063`. For Reboot World these are plain strings such as
+    /// `Regular Restart`.
+    fn prompt_choice_text(&self, v: &Val) -> String {
+        self.wire_text(*v)
     }
 
     /// Render a value as a wire text argument (control id, prop list, cache name):

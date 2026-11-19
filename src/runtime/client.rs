@@ -95,6 +95,13 @@ impl<'a> Vm<'a> {
             };
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
         }
+        // Track this client's private verbs list so list mutations can refresh
+        // the 0x0026 appearance after TG's runtime add_verb/remove_verb calls.
+        if let Some(verbs) = self.field_by_name(client, "verbs")
+            && verbs.tag == 0x28
+        {
+            self.verb_list_owners.borrow_mut().insert(verbs.data, client.data);
+        }
     }
 
     /// The built-in form of a client or mob lifecycle proc, reached through
@@ -196,6 +203,12 @@ impl<'a> Vm<'a> {
 
     fn call_mob_login(&self, client: Val, mob: Val, depth: usize) -> Result<Val, String> {
         self.set_field_by_name(mob, "client", client);
+        // BYOND copies the client's key/ckey onto the mob when it logs in. TG
+        // reads `mob.ckey` in places such as Vote's `ui_act`, where `usr` is
+        // the mob, so leaving it null makes admin lookups fail there.
+        if let Some(ckey) = self.field_by_name(client, "ckey") {
+            self.set_field_by_name(mob, "ckey", ckey);
+        }
         let class = self.objects.borrow().get(mob.data as usize).map(|slot| slot.class_id as usize);
         let Some(proc) = class.and_then(|class| self.class_method(class, "Login")) else {
             return Ok(Val::null());

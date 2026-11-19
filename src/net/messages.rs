@@ -17,6 +17,8 @@ pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
 pub const S2C_DISCONNECT: u16 = 0x001e;
 pub const S2C_HUB_CHALLENGE: u16 = 0x001c;
+pub const S2C_INPUT_RESOLVED: u16 = 0x0039;
+pub const S2C_INPUT_CHOICES: u16 = 0x003f;
 pub const S2C_INPUT_PROMPT: u16 = 0x0062;
 pub const S2C_STAT_PANEL: u16 = 0x006a;
 pub const S2C_SELFREF: u16 = 0x0071;
@@ -38,6 +40,8 @@ pub const C2S_INPUT: u16 = 0x0002;
 pub const C2S_KEEPALIVE: u16 = 0x0016;
 pub const C2S_LOGIN: u16 = 0x001a;
 pub const C2S_CERT_ANSWER: u16 = 0x0036;
+pub const C2S_INPUT_RESOLVE: u16 = 0x0063;
+pub const C2S_INPUT_EXPAND: u16 = 0x0064;
 pub const C2S_RESDECLARE: u16 = 0x003c;
 pub const C2S_RESOURCE: u16 = 0x009f;
 pub const C2S_TOPIC: u16 = 0x0081;
@@ -133,11 +137,29 @@ pub fn browse_rsc(records: &[(u32, &str)]) -> Vec<u8> {
     w.finish()
 }
 
-/// 0x0062: [title\0][default\0][message\0][mask u32][filter u8][kind u8][id u32].
+/// 0x0062: [title\0][default\0][message\0][mask u32][filter u8][filterKind u8][id u32].
 pub fn input_prompt(title: &str, default: &str, message: &str, mask: u32, filter: u8, kind: u8, id: u32) -> Vec<u8> {
     let mut w = Writer::new();
     w.cstr(title).cstr(default).cstr(message);
     w.u32le(mask).u8(filter).u8(kind).u32le(id);
+    w.finish()
+}
+
+/// 0x003f answer to a c2s 0x0064: [count u16][choice\0]*.
+pub fn input_choices(choices: &[String]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u16le(choices.len().min(u16::MAX as usize) as u16);
+    for choice in choices.iter().take(u16::MAX as usize) {
+        w.cstr(choice);
+    }
+    w.finish()
+}
+
+/// 0x0039 answer to a c2s 0x0063: [kind u8][value u32][u32 0].
+/// `kind = 0, value = 0xffff` is the null value for a name that is not in the list.
+pub fn input_resolved(kind: u8, value: u32) -> Vec<u8> {
+    let mut w = Writer::with_capacity(9);
+    w.u8(kind).u32le(value).u32le(0);
     w.finish()
 }
 
@@ -162,11 +184,40 @@ pub fn winget_reply(value: &str, reqid: u32) -> Vec<u8> {
     w.finish()
 }
 
-/// Minimal 0x0092 alert request: [id u32][title\0][message\0].
-pub fn alert_request(id: u32, title: &str, message: &str) -> Vec<u8> {
+/// 0x0092: [id u32][message\0][title\0][count u16][button\0]*count.
+/// DreamDaemon always writes three slots, padding unused buttons with empty strings.
+pub fn alert_request(id: u32, message: &str, title: &str, buttons: &[String]) -> Vec<u8> {
     let mut w = Writer::new();
-    w.u32le(id).cstr(title).cstr(message);
+    w.u32le(id).cstr(message).cstr(title);
+    let mut slots: Vec<&str> = buttons.iter().map(String::as_str).collect();
+    slots.truncate(3);
+    while slots.len() < 3 {
+        slots.push("");
+    }
+    w.u16le(3);
+    for button in slots {
+        w.cstr(button);
+    }
     w.finish()
+}
+
+/// A choice as stock DreamSeeker names it to the server in c2s 0x0063:
+/// DM-escape the text, write spaces as `-`, and append one trailing space.
+pub fn input_choice_text(choice: &str) -> String {
+    let escaped: String = choice.chars().filter(|&c| c != '\r').flat_map(|c| {
+        if c == '\t' {
+            "\\t".chars().collect::<Vec<_>>()
+        } else if c == '\n' {
+            "\\n".chars().collect::<Vec<_>>()
+        } else if c == '\\' || c == '"' || c == '\'' {
+            vec!['\\', c]
+        } else {
+            vec![c]
+        }
+    }).collect();
+    let mut named = escaped.replace(' ', "-");
+    named.push(' ');
+    named
 }
 
 /// Reply to a c2s measure-text request: [w u16][h u16][id u32].
@@ -248,6 +299,109 @@ pub fn parse_winget(body: &[u8]) -> Option<WingetRequest> {
     let req_id = r.u32le()?;
     let flag = r.u8().unwrap_or(0);
     Some(WingetRequest { control, prop, req_id, flag })
+}
+
+/// A decoded `input()`/`alert()` answer. `Choice` is the `(kind, value)` pair
+/// the server handed back in `0x0039` for an `in <list>` pick.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PromptAnswer {
+    Text(String),
+    Num(f32),
+    Null,
+    /// An in-list choice resolved to the index the VM registered in wire order.
+    Index(usize),
+    /// Raw server value, kept for parsers/tests; the net loop maps it to `Index`.
+    Choice { kind: u8, value: u32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct PromptReply {
+    pub id: u32,
+    pub answer: PromptAnswer,
+}
+
+/// c2s 0x0092: [id u32][answer\0].
+pub fn parse_alert_reply(body: &[u8]) -> Option<PromptReply> {
+    let mut r = Reader::new(body);
+    let id = r.u32le()?;
+    let answer = r.cstr_lossy()?;
+    Some(PromptReply { id, answer: PromptAnswer::Text(answer) })
+}
+
+/// c2s 0x0062: [kind u8][value][id u32]. Text (kind 2) is DM-escaped, num
+/// (kind 1) is an f32, and kind 0 carries either the null ref or a server
+/// value from an in-list resolution.
+pub fn parse_input_reply(body: &[u8]) -> Option<PromptReply> {
+    let mut r = Reader::new(body);
+    let kind = r.u8()?;
+    let answer = match kind {
+        0x02 => {
+            let raw = r.cstr_lossy()?;
+            PromptAnswer::Text(unescape_input_text(&raw))
+        }
+        0x01 => PromptAnswer::Num(f32::from_bits(r.u32le()?)),
+        0x00 => {
+            let value_kind = r.u8()?;
+            let value = r.u32le()?;
+            if value_kind == 0 && value == 0x0000_ffff {
+                PromptAnswer::Null
+            } else {
+                PromptAnswer::Choice { kind: value_kind, value }
+            }
+        }
+        _ => return None,
+    };
+    let id = r.u32le()?;
+    Some(PromptReply { id, answer })
+}
+
+/// c2s 0x0064: [00][id u32][u32 0], asking for an in-list prompt's choices.
+pub fn parse_input_expand(body: &[u8]) -> Option<u32> {
+    if body.first() != Some(&0) {
+        return None;
+    }
+    if body.get(5..9).is_some_and(|tail| tail != [0, 0, 0, 0]) {
+        return None;
+    }
+    le32(body.get(1..5)?)
+}
+
+#[derive(Clone, Debug)]
+pub struct InputResolveRequest {
+    pub choice: String,
+    pub id: u32,
+}
+
+/// c2s 0x0063: [choice\0][id u32][u32 0].
+pub fn parse_input_resolve(body: &[u8]) -> Option<InputResolveRequest> {
+    let mut r = Reader::new(body);
+    let choice = r.cstr_lossy()?;
+    let id = r.u32le()?;
+    if r.u32le()? != 0 {
+        return None;
+    }
+    Some(InputResolveRequest { choice, id })
+}
+
+/// Reverse of `encodeInputText`: stock DreamSeeker escapes backslash, quotes,
+/// tab and newline; any other backslash pair drops the backslash.
+fn unescape_input_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => {}
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
 }
 
 /// One argument of a c2s `0x0002` verb frame. The tags match stock
@@ -361,5 +515,104 @@ mod tests {
             }
             other => panic!("expected verb, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn alert_request_layout() {
+        let buttons = vec!["Yes".to_owned(), "No".to_owned()];
+        let b = alert_request(7, "msg", "title", &buttons);
+        let mut expected = vec![7, 0, 0, 0];
+        expected.extend_from_slice(b"msg\0title\0");
+        expected.extend_from_slice(&[3, 0]);
+        expected.extend_from_slice(b"Yes\0No\0\0");
+        assert_eq!(b, expected);
+    }
+
+    #[test]
+    fn input_frame_layouts() {
+        let prompt = input_prompt("T", "D", "M", 0x1080, 0, 0x40, 9);
+        let mut expected = b"T\0D\0M\0".to_vec();
+        expected.extend_from_slice(&[0x80, 0x10, 0, 0, 0, 0x40, 9, 0, 0, 0]);
+        assert_eq!(prompt, expected);
+
+        let choices = input_choices(&["Plain Room".to_owned(), "Twin".to_owned()]);
+        let mut expected = vec![2, 0];
+        expected.extend_from_slice(b"Plain Room\0Twin\0");
+        assert_eq!(choices, expected);
+
+        assert_eq!(input_resolved(0x04, 1), [4, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(input_resolved(0, 0xffff), [0, 0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn input_choice_text_matches_stock() {
+        assert_eq!(input_choice_text("Plain Room"), "Plain-Room ");
+        assert_eq!(input_choice_text("Captain's Office"), "Captain\\'s-Office ");
+        assert_eq!(input_choice_text("Odd [x] a\\b"), "Odd-[x]-a\\\\b ");
+    }
+
+    #[test]
+    fn resolve_matches_already_escaped_choice() {
+        // DreamSeeker sends listPickText(shown); the server must compare it
+        // directly with input_choice_text(shown), not escape the request twice.
+        let shown = "Regular Restart";
+        let sent = input_choice_text(shown);
+        let mut resolve = sent.clone().into_bytes();
+        resolve.push(0);
+        resolve.extend_from_slice(&41u32.to_le_bytes());
+        resolve.extend_from_slice(&[0, 0, 0, 0]);
+        let req = parse_input_resolve(&resolve).unwrap();
+        assert_eq!(req.choice, "Regular-Restart ");
+        assert_eq!(req.choice, input_choice_text(shown));
+        assert_ne!(input_choice_text(&req.choice), req.choice);
+    }
+
+    #[test]
+    fn prompt_reply_parsing() {
+        let mut text = vec![2];
+        text.extend_from_slice(b"a\\nb\\tc\\\\d\0");
+        text.extend_from_slice(&9u32.to_le_bytes());
+        let reply = parse_input_reply(&text).unwrap();
+        assert_eq!(reply.id, 9);
+        assert_eq!(reply.answer, PromptAnswer::Text("a\nb\tc\\d".into()));
+
+        let mut num = vec![1];
+        num.extend_from_slice(&42.5f32.to_bits().to_le_bytes());
+        num.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(parse_input_reply(&num).unwrap().answer, PromptAnswer::Num(42.5));
+
+        let mut null = vec![0, 0];
+        null.extend_from_slice(&0x0000_ffffu32.to_le_bytes());
+        null.extend_from_slice(&3u32.to_le_bytes());
+        assert_eq!(parse_input_reply(&null).unwrap().answer, PromptAnswer::Null);
+
+        let mut value = vec![0, 0x06];
+        value.extend_from_slice(&0x1b7u32.to_le_bytes());
+        value.extend_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            parse_input_reply(&value).unwrap().answer,
+            PromptAnswer::Choice { kind: 0x06, value: 0x1b7 }
+        );
+
+        let mut alert = 4u32.to_le_bytes().to_vec();
+        alert.extend_from_slice(b"Yes\0");
+        let reply = parse_alert_reply(&alert).unwrap();
+        assert_eq!(reply.id, 4);
+        assert_eq!(reply.answer, PromptAnswer::Text("Yes".into()));
+    }
+
+    #[test]
+    fn prompt_request_parsing() {
+        let mut expand = vec![0];
+        expand.extend_from_slice(&11u32.to_le_bytes());
+        expand.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(parse_input_expand(&expand), Some(11));
+
+        let mut resolve = b"Plain-Room \0".to_vec();
+        resolve.extend_from_slice(&11u32.to_le_bytes());
+        resolve.extend_from_slice(&[0, 0, 0, 0]);
+        let req = parse_input_resolve(&resolve).unwrap();
+        assert_eq!(req.id, 11);
+        assert_eq!(req.choice, "Plain-Room ");
     }
 }

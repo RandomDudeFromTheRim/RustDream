@@ -285,11 +285,21 @@ impl<'a> Vm<'a> {
         ((x >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
+    /// Flag the owner of a tracked `verbs` list after an actual mutation. TG's
+    /// `add_verb` is a DMB proc that uses `verbs +=`, so this is what drives the
+    /// runtime `0x0026` appearance refresh for admin verbs.
+    fn mark_verbs_list_dirty(&self, id: u32) {
+        if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
+            self.mark_verbs_dirty(owner);
+        }
+    }
+
     /// `list += value` mutates the list in place in BYOND (aliases see the change). A list
     /// operand appends all of its items and carries their values over (dd.exe).
     pub(crate) fn dm_add_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
             let lists = f.lists();
+            let before = lists.len(a.data);
             if b.tag == 0x28 {
                 let (items, values) = (lists.items(b.data), lists.values_of(b.data));
                 if lists.is_alist(a.data) {
@@ -302,6 +312,9 @@ impl<'a> Vm<'a> {
             } else if b.tag != 0x00 && !lists.is_alist(a.data) {
                 lists.append(a.data, &[b], &[]);
             }
+            if lists.len(a.data) != before {
+                self.mark_verbs_list_dirty(a.data);
+            }
             return a;
         }
         self.dm_add(f, a, b)
@@ -310,24 +323,28 @@ impl<'a> Vm<'a> {
     /// `list -= value` removes the last copy of each item in place, with its value.
     pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
+            let lists = f.lists();
+            let before = lists.len(a.data);
             let rm = if b.tag == 0x28 {
                 f.list_keys(b.data)
             } else {
                 vec![b]
             };
-            let lists = f.lists();
             if lists.is_alist(a.data) {
                 for r in &rm {
                     lists.remove_key(a.data, *r);
                 }
-                return a;
-            }
-            for r in &rm {
-                let position = f.dmlists.borrow().get(a.data as usize)
-                    .and_then(|l| l.iter().rposition(|x| val_eq(x, r)));
-                if let Some(position) = position {
-                    lists.cut(a.data, position..position + 1);
+            } else {
+                for r in &rm {
+                    let position = f.dmlists.borrow().get(a.data as usize)
+                        .and_then(|l| l.iter().rposition(|x| val_eq(x, r)));
+                    if let Some(position) = position {
+                        lists.cut(a.data, position..position + 1);
+                    }
                 }
+            }
+            if lists.len(a.data) != before {
+                self.mark_verbs_list_dirty(a.data);
             }
             return a;
         }
@@ -623,6 +640,11 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
+        if matches!(name, "Add" | "Remove" | "RemoveAll" | "Cut" | "Insert" | "Swap" | "Splice") {
+            if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
+                self.mark_verbs_dirty(owner);
+            }
+        }
         if id == WORLD_CONTENTS.data {
             match name {
                 "Join" | "Find" | "Copy" => {}

@@ -447,6 +447,19 @@ impl<'a> Vm<'a> {
         std::mem::take(&mut *self.outbound.borrow_mut())
     }
 
+    /// Queue an appearance refresh after a DM `verbs` list mutation.
+    pub(crate) fn mark_verbs_dirty(&self, object: u32) {
+        let mut updates = self.verb_updates.borrow_mut();
+        if !updates.contains(&object) {
+            updates.push(object);
+        }
+    }
+
+    /// Remove and return the objects whose verbs changed since the last call.
+    pub(crate) fn take_verb_updates(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.verb_updates.borrow_mut())
+    }
+
     /// Deliver a client's `winget` answer: pushes the reply string onto the parked
     /// frame's stack and resumes the whole suspended call chain.
     pub(crate) fn resolve_winget(&self, req: u32, value: &str) {
@@ -456,6 +469,28 @@ impl<'a> Vm<'a> {
         let mut frames = task.frames;
         if let Some(inner) = frames.first_mut() {
             inner.stack.push(Val { tag: 0x06, data: self.alloc_string(value.to_string()) });
+        }
+        self.resume_chain(frames);
+    }
+
+    /// Deliver an `input()`/`alert()` answer: converts the wire value to a DM
+    /// value, pushes it onto the parked frame's stack, and resumes the chain.
+    pub(crate) fn resolve_prompt(&self, req: u32, answer: PromptValue) {
+        let pos = self.pending.borrow().iter().position(|t| {
+            t.prompt.as_ref().is_some_and(|p| p.id == req)
+        });
+        let Some(pos) = pos else { return };
+        let task = self.pending.borrow_mut().remove(pos);
+        let mut frames = task.frames;
+        let choices = task.prompt.map(|p| p.choices).unwrap_or_default();
+        let val = match answer {
+            PromptValue::Text(s) => Val { tag: 0x06, data: self.alloc_string(s) },
+            PromptValue::Num(n) => Val::num(n),
+            PromptValue::Null => Val::null(),
+            PromptValue::ListIndex(i) => choices.get(i).copied().unwrap_or_else(Val::null),
+        };
+        if let Some(inner) = frames.first_mut() {
+            inner.stack.push(val);
         }
         self.resume_chain(frames);
     }

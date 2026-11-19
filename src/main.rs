@@ -489,6 +489,32 @@ fn dispatch_verbs(
     }
 }
 
+/// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
+/// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
+fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
+    let updates = vm.take_verb_updates();
+    if updates.is_empty() {
+        return;
+    }
+    let mut appid = server.world().map_or(5, |w| w.next_appid());
+    let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
+    let mut prepared = Vec::new();
+    for object in updates {
+        let client = Val { tag: 0x29, data: object };
+        let verbs = net::wire::live_verb_ids(vm, client);
+        let Some(body) = server.world().and_then(|w| w.client_appearance_with_verbs(&verbs, appid)) else {
+            continue;
+        };
+        prepared.push((object, appid, body, verbs.len()));
+        appid += 1;
+    }
+    for (object, appid, body, count) in prepared {
+        if server.send_client_appearance(object, appid, &body) && trace {
+            eprintln!("[verb] refreshed client={object} appid={appid} verbs={count}");
+        }
+    }
+}
+
 /// Deliver the VM's queued client messages (browse, winset, output, ...) to the
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
@@ -522,48 +548,104 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 Outbound::WinGet { client, control, prop, req, flag } => {
                     eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
                 }
+                Outbound::InputPrompt { client, id, title, default, message, mask, filter, filter_kind, choices } => {
+                    eprintln!(
+                        "[out] input id={id} title={} default={} message={} mask={:#x} filter={filter} kind={filter_kind} choices={} target={client}",
+                        preview(title), preview(default), preview(message), mask, choices.len()
+                    );
+                }
+                Outbound::AlertRequest { client, id, message, title, buttons } => {
+                    eprintln!(
+                        "[out] alert id={id} title={} message={} buttons={:?} target={client}",
+                        preview(title), preview(message), buttons
+                    );
+                }
             }
         }
-        match action {
-            Outbound::Output { clients, text, control } => {
-                let body = net::messages::output(&text, control.as_deref().unwrap_or(""));
-                server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
-            }
-            Outbound::WinOutput { clients, text, control } => {
-                let body = net::messages::output(&text, &control);
-                server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
-            }
-            Outbound::Browse { clients, body, options, close } => {
-                let frame = net::messages::browse(&body, &options, close);
-                server.send_to_clients(&clients, net::messages::S2C_BROWSE, &frame);
-            }
-            Outbound::BrowseRsc { clients, data, name } => {
-                let file = net::server::ResourceFile::new(&name, data);
-                let ordinal = match server.resource_ordinal(file.id) {
-                    Some(ordinal) => ordinal,
-                    None => {
-                        let ordinal = server.add_dynamic_resource(&file);
-                        // Stock DD appends the new resource to the client's list
-                        // immediately before naming it in browse_rsc. Without
-                        // this 0x000e the client has no ordinal to declare and
-                        // never pulls the file, leaving tgui's bundle missing.
-                        server.send_resource_declaration(&clients, file.id, file.kind);
-                        ordinal
-                    }
-                };
-                server.send_browse_rsc(&clients, ordinal, &name);
-            }
-            Outbound::WinSet { clients, control, params } => {
-                let body = net::messages::winset(&control, &params);
-                server.send_to_clients(&clients, net::messages::S2C_WINSET, &body);
-            }
-            Outbound::WinGet { client, control, prop, req, flag } => {
-                server.send_winget_query(client, &control, &prop, req, flag);
+        deliver_outbound(server, action);
+    }
+    // A prompt answer can resume a proc that immediately queues more output or
+    // another prompt, so drain/send until both queues are quiet.
+    loop {
+        let winget = server.take_winget_replies();
+        let prompts = server.take_prompt_replies();
+        if winget.is_empty() && prompts.is_empty() {
+            break;
+        }
+        for (req, value) in winget {
+            vm.resolve_winget(req, &value);
+        }
+        for reply in prompts {
+            vm.resolve_prompt(reply.id, prompt_value(reply.answer));
+        }
+        for action in vm.take_outbound() {
+            // Recursive delivery: the common case is a resumed proc with no new
+            // frames; calling once more keeps this function the single send path.
+            deliver_outbound(server, action);
+            if trace {
+                // Already traced when queued; no duplicate line here.
             }
         }
     }
-    for (req, value) in server.take_winget_replies() {
-        vm.resolve_winget(req, &value);
+}
+
+/// Translate a decoded wire answer into the VM's prompt result type.
+fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
+    match answer {
+        net::messages::PromptAnswer::Text(text) => PromptValue::Text(text),
+        net::messages::PromptAnswer::Num(number) => PromptValue::Num(number),
+        net::messages::PromptAnswer::Null => PromptValue::Null,
+        net::messages::PromptAnswer::Index(index) => PromptValue::ListIndex(index),
+        net::messages::PromptAnswer::Choice { .. } => PromptValue::Null,
+    }
+}
+
+/// Put one queued VM action on the wire. Kept separate so resumed prompt procs
+/// can reuse the same path without duplicating the resource bookkeeping.
+fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
+    match action {
+        Outbound::Output { clients, text, control } => {
+            let body = net::messages::output(&text, control.as_deref().unwrap_or(""));
+            server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
+        }
+        Outbound::WinOutput { clients, text, control } => {
+            let body = net::messages::output(&text, &control);
+            server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
+        }
+        Outbound::Browse { clients, body, options, close } => {
+            let frame = net::messages::browse(&body, &options, close);
+            server.send_to_clients(&clients, net::messages::S2C_BROWSE, &frame);
+        }
+        Outbound::BrowseRsc { clients, data, name } => {
+            let file = net::server::ResourceFile::new(&name, data);
+            let ordinal = match server.resource_ordinal(file.id) {
+                Some(ordinal) => ordinal,
+                None => {
+                    let ordinal = server.add_dynamic_resource(&file);
+                    // Stock DD appends the new resource to the client's list
+                    // immediately before naming it in browse_rsc. Without this
+                    // 0x000e the client has no ordinal to declare and never
+                    // pulls the file, leaving tgui's bundle missing.
+                    server.send_resource_declaration(&clients, file.id, file.kind);
+                    ordinal
+                }
+            };
+            server.send_browse_rsc(&clients, ordinal, &name);
+        }
+        Outbound::WinSet { clients, control, params } => {
+            let body = net::messages::winset(&control, &params);
+            server.send_to_clients(&clients, net::messages::S2C_WINSET, &body);
+        }
+        Outbound::WinGet { client, control, prop, req, flag } => {
+            server.send_winget_query(client, &control, &prop, req, flag);
+        }
+        Outbound::InputPrompt { client, id, title, default, message, mask, filter, filter_kind, choices } => {
+            let wire = choices.into_iter().map(|(text, kind, value, _)| (text, kind, value)).collect::<Vec<_>>();
+            server.send_input_prompt(client, id, &title, &default, &message, mask, filter, filter_kind, &wire);
+        }
+        Outbound::AlertRequest { client, id, message, title, buttons } => {
+            server.send_alert_request(client, id, &message, &title, &buttons);
+        }
     }
 }
 
@@ -1966,6 +2048,8 @@ fn run() {
             class_defaults: defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
             outbound: RefCell::new(Vec::new()),
+            verb_updates: RefCell::new(Vec::new()),
+            verb_list_owners: RefCell::new(HashMap::new()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
             now: Cell::new(0),
@@ -2123,6 +2207,7 @@ fn run() {
                         }
                         vm.drain();
                         flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
                     }
                     // A winget answer resumes the parked proc, which may queue
                     // more outbound messages before the flush below.
@@ -2137,18 +2222,21 @@ fn run() {
                     if !verbs.is_empty() {
                         dispatch_verbs(&vm, verbs, &server, &verb_proc_ids, &verb_id_remap);
                         flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
                     }
                     let topics = server.take_topics();
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
                         flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
                     }
                     if drive_vm_ticks && last_tick.elapsed() >= std::time::Duration::from_millis(100) {
                         vm.drain();
                         vm.advance_tick();
                         vm.drain();
                         flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
                         last_tick = std::time::Instant::now();
                     }
                 }
@@ -2316,6 +2404,8 @@ fn run() {
             class_defaults: defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
             outbound: RefCell::new(Vec::new()),
+            verb_updates: RefCell::new(Vec::new()),
+            verb_list_owners: RefCell::new(HashMap::new()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
             now: Cell::new(0),

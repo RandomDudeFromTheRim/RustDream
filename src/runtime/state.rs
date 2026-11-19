@@ -1020,6 +1020,25 @@ pub(crate) struct Cont {
     pub(crate) action: ResumeAction,
 }
 
+/// The DM value an `input()`/`alert()` answer resolves to. Wire kinds 2/1/0
+/// map to Text/Num/Null; an in-list choice echoes a server-registered
+/// `(kind, value)` pair, which the net loop resolves to its list index.
+#[derive(Clone, Debug)]
+pub(crate) enum PromptValue {
+    Text(String),
+    Num(f32),
+    Null,
+    ListIndex(usize),
+}
+
+/// Parked prompt state. `choices` is the `in <list>` snapshot in wire order so
+/// a resolved `(kind, value)` can be turned back into the original DM value.
+#[derive(Clone)]
+pub(crate) struct PromptWait {
+    pub(crate) id: u32,
+    pub(crate) choices: Vec<Val>,
+}
+
 #[derive(Clone)]
 pub(crate) struct TaskState {
     pub(crate) frames: Vec<Cont>,
@@ -1027,6 +1046,9 @@ pub(crate) struct TaskState {
     /// Set while the task is parked on a `winget` reply (0x10d): the request id
     /// whose answer resumes it. `wake` is u64::MAX so the tick drain skips it.
     pub(crate) winget: Option<u32>,
+    /// Set while the task is parked on an `input()`/`alert()` reply: `wake` is
+    /// u64::MAX so the tick drain skips it.
+    pub(crate) prompt: Option<PromptWait>,
 }
 
 /// One VM-issued client message, queued for the net loop to deliver. Clients are
@@ -1050,6 +1072,23 @@ pub(crate) enum Outbound {
     /// only. The client's reply resumes the parked proc through `Vm::resolve_winget`.
     /// `flag` is 0 for winget, 1 for winexists.
     WinGet { client: u32, control: String, prop: String, req: u32, flag: u8 },
+    /// `input(...)` (0x0c1/0x0c6): the client's answer resumes the parked proc
+    /// through `Vm::resolve_prompt`. `choices` carries `(display, kind, value,
+    /// DM value)` for `in <list>` prompts; the net loop answers 0x0064/0x0063
+    /// from it and maps the echoed `(kind, value)` back to the DM value.
+    InputPrompt {
+        client: u32,
+        id: u32,
+        title: String,
+        default: String,
+        message: String,
+        mask: u32,
+        filter: u8,
+        filter_kind: u8,
+        choices: Vec<(String, u8, u32, Val)>,
+    },
+    /// `alert(...)` (0x018): the client's button answer resumes the parked proc.
+    AlertRequest { client: u32, id: u32, message: String, title: String, buttons: Vec<String> },
 }
 
 pub(crate) enum Outcome {
@@ -1089,6 +1128,12 @@ pub(crate) struct Vm<'a> {
     pub(crate) pending: RefCell<Vec<TaskState>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
+    /// Object ids whose `verbs` list was mutated and whose appearance therefore
+    /// needs to be refreshed on the wire.
+    pub(crate) verb_updates: RefCell<Vec<u32>>,
+    /// Map from a DM list id to the object whose `verbs` field holds it. Populated
+    /// when clients are created so `list.Add`/`Remove` can flag appearance changes.
+    pub(crate) verb_list_owners: RefCell<HashMap<u32, u32>>,
     /// Last winget request id handed out (monotonic, never 0).
     pub(crate) winget_next: Cell<u32>,
     /// Interned string id of the `client` field, for mob → client routing.
