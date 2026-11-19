@@ -184,6 +184,11 @@ pub(crate) struct Frame {
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
     pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
+    /// Compile-time defaults read structurally from each class's DMB
+    /// `initialized_vars` list. Unlike `class_defaults`, this is not applied to
+    /// runtime objects; the net layer uses it when a HUD object leaves a var at
+    /// its class default (for example `screen_loc` and `appearance_flags`).
+    pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) strings: Rc<Vec<String>>,
     pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
     pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
@@ -1305,6 +1310,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) type_order: &'a [usize],
     pub(crate) proc_paths: &'a [String],
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
+    pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<Vec<TaskState>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
@@ -1386,6 +1392,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) config_sets: RefCell<HashMap<String, HashMap<String, Val>>>,
     pub(crate) class_inits: Vec<u32>,
     pub(crate) parents_rc: Rc<Vec<u32>>,
+    /// Compiled appearance words from the DMB class table, for wire generation.
+    pub(crate) class_flags_rc: Rc<Vec<u32>>,
     pub(crate) class_tags_rc: Rc<Vec<u8>>,
     pub(crate) parent_type_id: u32,
     pub(crate) contents_id: u32,

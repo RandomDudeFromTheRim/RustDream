@@ -485,6 +485,7 @@ impl<'a> Vm<'a> {
             dmlists: self.dmlists.clone(),
             assoc: self.assoc.clone(),
             class_defaults: self.class_defaults.clone(),
+            dmb_defaults: self.dmb_defaults.clone(),
             strings: self.strings_rc.clone(),
             dyn_strings: self.dyn_strings.clone(),
             intern: self.intern.clone(),

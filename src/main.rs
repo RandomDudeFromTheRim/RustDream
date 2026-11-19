@@ -1159,7 +1159,6 @@ fn run() {
         lists.push(v);
     }
     println!("lists={} lists_end=0x{:x}", list_count, lr.p);
-
     if procs_off == 0 {
         return;
     }
@@ -1454,6 +1453,15 @@ fn run() {
         }
     }
     let parents_rc: Rc<Vec<u32>> = Rc::new(class_parents.clone());
+    // DMB-compiled appearance words, used only by the desktop wire layer. The
+    // VM must not apply these as runtime defaults: TG's initializer chain can
+    // overwrite them, and doing that here broke world boot.
+    let class_flags_rc: Rc<Vec<u32>> = Rc::new(
+        layout
+            .as_ref()
+            .map(|l| l.class_list.iter().map(|c| c.flags).collect())
+            .unwrap_or_default(),
+    );
     let class_tags_rc: Rc<Vec<u8>> = Rc::new(
         class_paths
             .iter()
@@ -1483,6 +1491,75 @@ fn run() {
         .map(|l| l.class_list.iter().map(|c| c.initializer).collect())
         .unwrap_or_default();
     let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
+    // Structural DMB class defaults, kept separate from the runtime defaults
+    // above because changing those also changes map/object initialization. The
+    // net layer consults these when a HUD atom leaves a var at its class value.
+    let dmb_defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(if let Some(l) = &layout {
+        // `initialized_vars` and `overrides` index the global var table. The
+        // class-local `var_table` instead stores string ids directly; TG keeps
+        // screen vars such as plane, glide_size and screen_loc there even when
+        // the other two tables are empty.
+        let var_name_id = |vi: usize| -> Option<u32> {
+            var_names.get(vi).copied()
+                .filter(|&sid| (sid as usize) < strings.len())
+                .or_else(|| strings.get(vi).map(|_| vi as u32))
+        };
+        let parse_table = |list_id: u32, direct_names: bool, map: &mut HashMap<u32, Val>| {
+            if list_id == 0xFFFF || list_id == u32::MAX {
+                return;
+            }
+            let Some(vals) = lists.get(list_id as usize) else { return };
+            let mut k = 0usize;
+            while k + 1 < vals.len() {
+                let vi = vals[k] as usize;
+                k += 1;
+                let val = remap_mob_type(decode_value_val(vals, &mut k), &l.mob_classes);
+                let name = if direct_names {
+                    strings.get(vi).map(|_| vi as u32)
+                } else {
+                    var_name_id(vi)
+                };
+                if let Some(name) = name {
+                    map.insert(name, val);
+                }
+            }
+        };
+        (0..l.class_list.len())
+            .map(|i| {
+                let mut chain: Vec<usize> = Vec::new();
+                let mut ci = i;
+                for _ in 0..64 {
+                    chain.push(ci);
+                    let p = l.class_list[ci].parent;
+                    if p != 0xFFFF && (p as usize) < l.class_list.len() {
+                        ci = p as usize;
+                    } else {
+                        break;
+                    }
+                }
+                chain.reverse();
+                let mut map: HashMap<u32, Val> = HashMap::new();
+                for ci in chain {
+                    let c = &l.class_list[ci];
+                    parse_table(c.initialized_vars, false, &mut map);
+                    parse_table(c.var_table, true, &mut map);
+                    parse_table(c.overrides, false, &mut map);
+                    if c.icon != 0xFFFF {
+                        map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
+                    }
+                    if c.icon_state != 0xFFFF {
+                        map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                    }
+                    if c.layer.is_finite() {
+                        map.insert(layer_id, Val::num(c.layer));
+                    }
+                }
+                map.into_iter().collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    });
     if let Some(p) = &progress { p.report("map_load", true, || serde_json::Value::Null); }
     let mut grid_turfs: Vec<u32> = Vec::new();
     let mut mapped_areas = Vec::new();
@@ -2005,6 +2082,7 @@ fn run() {
             opacity_id,
             view_size,
             parents_rc: parents_rc.clone(),
+            class_flags_rc: class_flags_rc.clone(),
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
             globals: globals.clone(),
@@ -2025,6 +2103,7 @@ fn run() {
             type_order: &type_order,
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
+            dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
             outbound: RefCell::new(Vec::new()),
             verb_updates: RefCell::new(Vec::new()),
@@ -2189,6 +2268,7 @@ fn run() {
                 // clients that log in after that point.
                 let drive_vm_ticks = args.iter().any(|a| a == "--ticks");
                 let mut world_refreshed = false;
+                let mut client_connections: HashMap<u32, u64> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
                 loop {
                     if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
@@ -2211,6 +2291,11 @@ fn run() {
                     // the connection that asked for it.
                     for login in server.take_logins() {
                         if let Some(client_id) = start_client(&vm, &login) {
+                            client_connections.insert(client_id, login.connection);
+                            // Generate the HUD before releasing the world burst:
+                            // `set_vm_player` can send it immediately.
+                            let hud = net::wire::hud_from_vm(&vm, &wire_resources, client_id);
+                            server.set_client_hud(login.connection, hud);
                             // Stock DD centres the viewport on the client's own
                             // mob, not on the snapshot's pre-login placeholder.
                             // `bind_vm_mob` (below) records that position and
@@ -2276,6 +2361,13 @@ fn run() {
                             );
                             server.set_world(fresh);
                             world_refreshed = true;
+                            for (&client_id, &connection) in &client_connections {
+                                if server.vm_client_for(connection) != Some(client_id) {
+                                    continue;
+                                }
+                                let hud = net::wire::hud_from_vm(&vm, &wire_resources, client_id);
+                                server.update_client_hud(connection, hud);
+                            }
                         }
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -2428,6 +2520,7 @@ fn run() {
             opacity_id,
             view_size,
             parents_rc: parents_rc.clone(),
+            class_flags_rc: class_flags_rc.clone(),
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
             globals: globals.clone(),
@@ -2448,6 +2541,7 @@ fn run() {
             type_order: &type_order,
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
+            dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
             outbound: RefCell::new(Vec::new()),
             verb_updates: RefCell::new(Vec::new()),

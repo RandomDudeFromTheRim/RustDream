@@ -15,7 +15,7 @@ use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
 use super::view::ClientView;
-use super::wire::WireWorld;
+use super::wire::{WireHud, WireWorld};
 use super::world;
 
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
@@ -202,6 +202,10 @@ struct Client {
     transfers: HashMap<u32, Transfer>,
     sent_refresh: bool,
     vm_bound: bool,
+    /// The generated `client.screen` HUD for this connection, if any.
+    hud: Option<WireHud>,
+    /// Whether the first HUD batch (op 2) has been sent; later ones use op 3.
+    hud_sent: bool,
     keepalive: u16,
     last_keepalive: Instant,
     connected: Instant,
@@ -243,6 +247,8 @@ impl Client {
             transfers: HashMap::new(),
             sent_refresh: false,
             vm_bound: false,
+            hud: None,
+            hud_sent: false,
             keepalive: 0,
             last_keepalive: Instant::now(),
             connected: Instant::now(),
@@ -436,6 +442,40 @@ impl Server {
             return false;
         };
         client.vm_client = Some(object);
+        true
+    }
+
+    /// Install a fresh generated `client.screen` snapshot for one connection.
+    /// Call this before releasing the world burst.
+    pub fn set_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
+        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+            return false;
+        };
+        client.hud = Some(hud);
+        true
+    }
+
+    /// Send a refreshed HUD as appearance updates followed by `0x0076` op 3.
+    pub fn update_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+            return false;
+        };
+        if hud.placements.is_empty() {
+            return true;
+        }
+        // The first populated batch belongs in the world burst, which sends it
+        // as op 2 exactly once.
+        if !self.clients[idx].sent_refresh {
+            self.clients[idx].hud = Some(hud);
+            return true;
+        }
+        let op = if self.clients[idx].hud_sent { 3 } else { 2 };
+        for (_, body) in &hud.appearances {
+            self.clients[idx].send(S2C_APPEARANCE, body);
+        }
+        self.clients[idx].send(S2C_HUD, &hud.placement_body(op));
+        self.clients[idx].hud = Some(hud);
+        self.clients[idx].hud_sent = true;
         true
     }
 
@@ -1081,6 +1121,15 @@ impl Server {
         };
         let mut appearances: Vec<(u32, Vec<u8>)> = snapshot.appearances.clone();
         appearances.sort_by_key(|(id, _)| *id);
+        // HUD appearances ride with the map ones so the client has every appid
+        // before the `0x0076` placement that names them.
+        if let Some(hud) = &self.clients[idx].hud {
+            for (appid, body) in &hud.appearances {
+                if !appearances.iter().any(|(id, _)| id == appid) {
+                    appearances.push((*appid, body.clone()));
+                }
+            }
+        }
 
         let skin = self.config.skin.clone();
         let hub = self.config.hub.clone();
@@ -1121,6 +1170,13 @@ impl Server {
         c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, z));
         c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
         c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, z, dir, true));
+        let hud_batch = self.clients[idx].hud.as_ref().map(|hud| hud.placement_body(2));
+        if let Some(body) = hud_batch {
+            let c = &mut self.clients[idx];
+            c.send(S2C_HUD, &body);
+            c.hud_sent = true;
+        }
+        let c = &mut self.clients[idx];
         c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
         for frame in &verb_frames {
             c.send(0x0011, frame);
