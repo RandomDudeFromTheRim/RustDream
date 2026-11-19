@@ -102,6 +102,13 @@ pub struct TopicInvocation {
     pub href: String,
 }
 
+/// A prompt the VM parked on, as seen by the wire layer. Choices are kept in
+/// wire order with the `(kind, value)` pair later echoed by a `0x0039`.
+struct PromptRegistration {
+    client: u32,
+    choices: Vec<(String, u8, u32)>,
+}
+
 /// A completed 0x001a login, ready for the VM to create and start a real
 /// `/client` object. The connection id stays valid if the client vector shifts.
 #[derive(Clone, Debug)]
@@ -288,6 +295,10 @@ pub struct Server {
     /// Outstanding s2c winget queries and when each was sent, for the refusal
     /// deadline in `poll`.
     winget_sent: Vec<(u32, Instant)>,
+    /// Decoded `input()`/`alert()` answers waiting for the VM.
+    prompt_replies: Vec<PromptReply>,
+    /// Parked prompts by id, with the choices the client may ask for.
+    prompts: HashMap<u32, PromptRegistration>,
     /// Resources stamped after boot (browse_rsc of files outside the .rsc).
     /// Their ordinals continue after `config.resources`.
     dynamic_resources: Vec<ResourceFile>,
@@ -303,7 +314,8 @@ impl Server {
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), hook: None, world: None,
             verbs: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
-            winget_replies: Vec::new(), winget_sent: Vec::new(), dynamic_resources: Vec::new(),
+            winget_replies: Vec::new(), winget_sent: Vec::new(),
+            prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             closed_clients: Vec::new(),
         })
     }
@@ -322,6 +334,10 @@ impl Server {
 
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    pub fn world(&self) -> Option<&WireWorld> {
+        self.world.as_deref()
     }
 
     /// Bound address, useful when `config.listen` uses port 0.
@@ -346,6 +362,11 @@ impl Server {
     /// Winget answers decoded since the previous poll: (req id, value).
     pub fn take_winget_replies(&mut self) -> Vec<(u32, String)> {
         std::mem::take(&mut self.winget_replies)
+    }
+
+    /// `input()`/`alert()` answers decoded since the previous poll.
+    pub fn take_prompt_replies(&mut self) -> Vec<PromptReply> {
+        std::mem::take(&mut self.prompt_replies)
     }
 
     /// Completed logins since the previous poll, for the VM to start.
@@ -396,6 +417,21 @@ impl Server {
                 c.send(typ, body);
             }
         }
+    }
+
+    /// Send a refreshed client appearance plus the `0x0038` clientbind that
+    /// rebinds the desktop to it. `object` names the VM `/client` whose `verbs`
+    /// list changed; stock DD emits this pair for every runtime verb assignment.
+    pub fn send_client_appearance(&mut self, object: u32, appid: u32, body: &[u8]) -> bool {
+        let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object) && c.phase == Phase::Active) else {
+            return false;
+        };
+        client.send(S2C_APPEARANCE, body);
+        let mut rebind = Vec::with_capacity(12);
+        rebind.extend_from_slice(&appid.to_le_bytes());
+        rebind.extend_from_slice(&[0u8; 8]);
+        client.send(S2C_CLIENTBIND, &rebind);
+        true
     }
 
     /// Stamp a runtime file (browse_rsc) into the resource manifest after boot.
@@ -462,6 +498,48 @@ impl Server {
         if delivered {
             self.winget_sent.retain(|&(id, _)| id != req);
             self.winget_sent.push((req, Instant::now()));
+        }
+    }
+
+    /// s2c 0x0062 `input()` prompt. Only the connection that owns the parked
+    /// `/client` sees the dialog; its `in <list>` choices are registered so
+    /// 0x0064 and 0x0063 can be answered without going back into the VM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_input_prompt(
+        &mut self,
+        client: u32,
+        id: u32,
+        title: &str,
+        default: &str,
+        message: &str,
+        mask: u32,
+        filter: u8,
+        filter_kind: u8,
+        choices: &[(String, u8, u32)],
+    ) {
+        let body = input_prompt(title, default, message, mask, filter, filter_kind, id);
+        self.prompts.insert(id, PromptRegistration {
+            client,
+            choices: choices.to_vec(),
+        });
+        for c in &mut self.clients {
+            if c.phase == Phase::Active && c.vm_client == Some(client) {
+                c.send(S2C_INPUT_PROMPT, &body);
+            }
+        }
+    }
+
+    /// s2c 0x0092 `alert()` request, with stock's three button slots.
+    pub fn send_alert_request(&mut self, client: u32, id: u32, message: &str, title: &str, buttons: &[String]) {
+        let body = alert_request(id, message, title, buttons);
+        self.prompts.insert(id, PromptRegistration {
+            client,
+            choices: Vec::new(),
+        });
+        for c in &mut self.clients {
+            if c.phase == Phase::Active && c.vm_client == Some(client) {
+                c.send(S2C_ALERT, &body);
+            }
         }
     }
 
@@ -1054,15 +1132,68 @@ impl Server {
                     }
                 }
             }
-            0x0092 => {
-                // Alert answer: [id u32][\0].
-                if body.len() >= 4 {
-                    self.clients[idx].log(format!("alert answer id={}", u32::from_le_bytes(body[..4].try_into().unwrap())));
+            C2S_INPUT_EXPAND => {
+                // [00][id u32][u32 0]: stock asks an in-list prompt for its choices.
+                if let Some(id) = parse_input_expand(body) {
+                    let owner = self.clients[idx].vm_client;
+                    let body = self.prompts.get(&id)
+                        .filter(|p| owner.is_some_and(|client| client == p.client))
+                        .map(|p| input_choices(&p.choices.iter().map(|c| c.0.clone()).collect::<Vec<_>>()))
+                        .unwrap_or_else(|| input_choices(&[]));
+                    self.clients[idx].log(format!("prompt choices id={id}"));
+                    self.clients[idx].send(S2C_INPUT_CHOICES, &body);
                 }
             }
-            0x0062 => {
-                // Input answer: [value\0][id u32] or the cancel bytes.
-                self.clients[idx].log(format!("input answer ({} bytes)", body.len()));
+            C2S_INPUT_RESOLVE => {
+                // [choice\0][id u32][u32 0]: answer with the registered DMValue.
+                if let Some(req) = parse_input_resolve(body) {
+                    // DreamSeeker sends the choice already escaped by listPickText:
+                    // DM-escaped, spaces as '-', one trailing space. Compare that
+                    // directly with the same transformation of each shown choice.
+                    let wanted = req.choice.as_str();
+                    let owner = self.clients[idx].vm_client;
+                    let body = self.prompts.get(&req.id)
+                        .filter(|p| owner.is_some_and(|client| client == p.client))
+                        .and_then(|p| p.choices.iter().find(|(shown, _, _)| input_choice_text(shown) == wanted))
+                        .map(|(_, kind, value)| input_resolved(*kind, *value))
+                        .unwrap_or_else(|| input_resolved(0, 0x0000_ffff));
+                    self.clients[idx].log(format!("prompt resolve id={} choice={:?}", req.id, req.choice));
+                    self.clients[idx].send(S2C_INPUT_RESOLVED, &body);
+                }
+            }
+            0x0092 => {
+                // Alert answer: [id u32][answer\0].
+                if let Some(reply) = parse_alert_reply(body) {
+                    let owner = self.clients[idx].vm_client;
+                    if self.prompts.get(&reply.id)
+                        .is_some_and(|p| owner.is_some_and(|client| client == p.client))
+                    {
+                        self.clients[idx].log(format!("alert answer id={} {:?}", reply.id, reply.answer));
+                        self.prompts.remove(&reply.id);
+                        self.prompt_replies.push(reply);
+                    }
+                }
+            }
+            S2C_INPUT_PROMPT => {
+                // Input answer: [kind u8][value][id u32]. Map an in-list value
+                // back to its registered index before handing it to the VM.
+                if let Some(mut reply) = parse_input_reply(body) {
+                    let owner = self.clients[idx].vm_client;
+                    if self.prompts.get(&reply.id)
+                        .is_some_and(|p| owner.is_some_and(|client| client == p.client))
+                    {
+                        if let PromptAnswer::Choice { kind, value } = &reply.answer {
+                            let (kind, value) = (*kind, *value);
+                            let index = self.prompts.get(&reply.id).and_then(|p| {
+                                p.choices.iter().position(|(_, k, v)| *k == kind && *v == value)
+                            });
+                            reply.answer = index.map(PromptAnswer::Index).unwrap_or(PromptAnswer::Null);
+                        }
+                        self.clients[idx].log(format!("input answer id={} {:?}", reply.id, reply.answer));
+                        self.prompts.remove(&reply.id);
+                        self.prompt_replies.push(reply);
+                    }
+                }
             }
             0x00fc => {
                 if let Some(req) = parse_measure_text(body) {

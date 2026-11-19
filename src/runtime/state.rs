@@ -12,8 +12,7 @@ pub(crate) struct Val {
     pub(crate) data: u32,
 }
 
-/// Insertion-ordered associative list contents: (key, value) pairs.
-pub(crate) type Assoc = Vec<((u8, u32), Val)>;
+pub(crate) use super::lists::Assoc;
 
 pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
 pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
@@ -76,18 +75,6 @@ impl WorldState {
                 self.tick_lag.set(10.0 / val.as_f32());
             }
         }
-    }
-}
-
-pub(crate) fn assoc_find(a: &Assoc, key: (u8, u32)) -> Option<&Val> {
-    a.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
-}
-
-pub(crate) fn assoc_setv(a: &mut Assoc, key: (u8, u32), val: Val) {
-    if let Some(slot) = a.iter_mut().find(|(k, _)| *k == key) {
-        slot.1 = val;
-    } else {
-        a.push((key, val));
     }
 }
 
@@ -395,7 +382,7 @@ pub(crate) fn make_vars_list(f: &Frame) -> Val {
     {
         let mut assoc = f.assoc.borrow_mut();
         while assoc.len() <= id as usize {
-            assoc.push(Vec::new());
+            assoc.push(Assoc::default());
         }
     }
     f.vars_proxies.borrow_mut().insert(id, proxy);
@@ -571,28 +558,13 @@ impl Frame {
         self.dmlists.borrow().get(id as usize).cloned().unwrap_or_default()
     }
 
-    /// The list's item sequence: its items, then keys that only the assoc table holds.
+    /// What `for (x in L)` visits: the vector of a `/list` (every key is in it), an
+    /// alist's keys in tree order, or a world/area contents view.
     pub(crate) fn list_keys(&self, id: u32) -> Vec<Val> {
-        let mut items = self.list_items(id);
-        if let Some(entries) = self.assoc.borrow().get(id as usize) {
-            if entries.is_empty() {
-                return items;
-            }
-            // As `val_eq`: numbers by value (0 is -0), any null equal, else tag and data.
-            let identity = |v: &Val| match v.tag {
-                0x00 => (0, 0),
-                0x2A => (0x2A, (v.as_f32() + 0.0).to_bits()),
-                _ => (v.tag, v.data),
-            };
-            let mut seen: std::collections::HashSet<(u8, u32)> = items.iter().map(identity).collect();
-            for &((tag, data), _) in entries {
-                let key = Val { tag, data };
-                if seen.insert(identity(&key)) {
-                    items.push(key);
-                }
-            }
+        if self.alist_ids.borrow().contains(&id) {
+            return self.lists().items(id);
         }
-        items
+        self.list_items(id)
     }
 
     pub(crate) fn contained_atoms(&self, id: u32) -> Vec<Val> {
@@ -658,32 +630,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     }
                     return Val::null();
                 }
-                if key.tag == 0x2a {
-                    if let Some(a) = f.assoc.borrow().get(lst.data as usize) {
-                        for (k, val) in a {
-                            if k.0 == 0x2a && k.1 == key.data {
-                                return *val;
-                            }
-                        }
-                    }
-                    let idx = key.as_f32() as i64;
-                    if idx >= 1 {
-                        return f
-                            .dmlists
-                            .borrow()
-                            .get(lst.data as usize)
-                            .and_then(|l| l.get((idx - 1) as usize))
-                            .copied()
-                            .unwrap_or(Val::null());
-                    }
-                }
-                if let Some(a) = f.assoc.borrow().get(lst.data as usize) {
-                    for (k, val) in a {
-                        if k.0 == key.tag && k.1 == key.data {
-                            return *val;
-                        }
-                    }
-                }
+                return f.lists().index_get(lst.data, key);
             }
             Val::null()
         }
@@ -839,14 +786,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     if let Some(count) = f.area_contents_len(lst.data) {
                         return Val::num(count as f32);
                     }
-                    let lists = f.dmlists.borrow();
-                    let assocs = f.assoc.borrow();
-                    let items = lists.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
-                    let assoc = assocs.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
-                    let n = items.len() + assoc.iter().filter(|&&(key, _)| {
-                        !items.iter().any(|item| (item.tag, item.data) == key)
-                    }).count();
-                    return Val::num(n as f32);
+                    return Val::num(f.lists().len(lst.data) as f32);
                 }
             }
             if let Some(o) = field_target(f) {
@@ -1012,30 +952,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 }
                 return;
             }
-            if key.tag == 0x2a {
-                let idx = key.as_f32() as i64;
-                if idx >= 1 {
-                    let mut ls = f.dmlists.borrow_mut();
-                    if let Some(l) = ls.get_mut(lst.data as usize) {
-                        let i = (idx - 1) as usize;
-                        if i >= l.len() {
-                            l.resize(i + 1, Val::null());
-                        }
-                        l[i] = val;
-                    }
-                    return;
-                }
-            }
-            let mut as_ = f.assoc.borrow_mut();
-            while as_.len() <= lst.data as usize {
-                as_.push(Vec::new());
-            }
-            let entry = &mut as_[lst.data as usize];
-            if let Some(slot) = entry.iter_mut().find(|(k, _)| k.0 == key.tag && k.1 == key.data) {
-                slot.1 = val;
-            } else {
-                entry.push(((key.tag, key.data), val));
-            }
+            f.lists().index_set(lst.data, key, val);
         }
         Var::Field(id) => {
             let receiver = f.cache.get();
@@ -1057,12 +974,8 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 return;
             }
             if id == f.len_id && f.cache.get().tag == 0x28 {
-                let lid = f.cache.get().data as usize;
-                let mut ls = f.dmlists.borrow_mut();
-                if let Some(list) = ls.get_mut(lid) {
-                    let n = val.as_f32().max(0.0) as usize;
-                    list.resize(n, Val::null());
-                }
+                let lid = f.cache.get().data;
+                f.lists().resize(lid, val.as_f32().max(0.0) as usize);
                 return;
             }
             if let Some(o) = field_target(f) {
@@ -1096,6 +1009,17 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             }
         }
         _ => {}
+    }
+}
+
+/// A static DMB value with tag 0x08 (mob type) holds an index into the mob-type
+/// table, not a class id. Everything at runtime expects the class id, so values read
+/// from the var table, class overrides and switch constants go through this, as
+/// bytecode pushes (0x60) and map instances already do.
+pub(crate) fn remap_mob_type(v: Val, mob_classes: &[u32]) -> Val {
+    match (v.tag, mob_classes.get(v.data as usize)) {
+        (0x08, Some(&class)) => Val { tag: 0x08, data: class },
+        _ => v,
     }
 }
 
@@ -1215,6 +1139,25 @@ pub(crate) struct Cont {
     pub(crate) action: ResumeAction,
 }
 
+/// The DM value an `input()`/`alert()` answer resolves to. Wire kinds 2/1/0
+/// map to Text/Num/Null; an in-list choice echoes a server-registered
+/// `(kind, value)` pair, which the net loop resolves to its list index.
+#[derive(Clone, Debug)]
+pub(crate) enum PromptValue {
+    Text(String),
+    Num(f32),
+    Null,
+    ListIndex(usize),
+}
+
+/// Parked prompt state. `choices` is the `in <list>` snapshot in wire order so
+/// a resolved `(kind, value)` can be turned back into the original DM value.
+#[derive(Clone)]
+pub(crate) struct PromptWait {
+    pub(crate) id: u32,
+    pub(crate) choices: Vec<Val>,
+}
+
 #[derive(Clone)]
 pub(crate) struct TaskState {
     pub(crate) frames: Vec<Cont>,
@@ -1222,6 +1165,9 @@ pub(crate) struct TaskState {
     /// Set while the task is parked on a `winget` reply (0x10d): the request id
     /// whose answer resumes it. `wake` is u64::MAX so the tick drain skips it.
     pub(crate) winget: Option<u32>,
+    /// Set while the task is parked on an `input()`/`alert()` reply: `wake` is
+    /// u64::MAX so the tick drain skips it.
+    pub(crate) prompt: Option<PromptWait>,
 }
 
 /// One VM-issued client message, queued for the net loop to deliver. Clients are
@@ -1248,6 +1194,23 @@ pub(crate) enum Outbound {
     /// A DM `/client` object was destroyed (setting the attached mob's key
     /// empty); the net loop closes the matching connection.
     Disconnect { client: u32 },
+    /// `input(...)` (0x0c1/0x0c6): the client's answer resumes the parked proc
+    /// through `Vm::resolve_prompt`. `choices` carries `(display, kind, value,
+    /// DM value)` for `in <list>` prompts; the net loop answers 0x0064/0x0063
+    /// from it and maps the echoed `(kind, value)` back to the DM value.
+    InputPrompt {
+        client: u32,
+        id: u32,
+        title: String,
+        default: String,
+        message: String,
+        mask: u32,
+        filter: u8,
+        filter_kind: u8,
+        choices: Vec<(String, u8, u32, Val)>,
+    },
+    /// `alert(...)` (0x018): the client's button answer resumes the parked proc.
+    AlertRequest { client: u32, id: u32, message: String, title: String, buttons: Vec<String> },
 }
 
 pub(crate) enum Outcome {
@@ -1290,6 +1253,12 @@ pub(crate) struct Vm<'a> {
     pub(crate) pending: RefCell<Vec<TaskState>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
+    /// Object ids whose `verbs` list was mutated and whose appearance therefore
+    /// needs to be refreshed on the wire.
+    pub(crate) verb_updates: RefCell<Vec<u32>>,
+    /// Map from a DM list id to the object whose `verbs` field holds it. Populated
+    /// when clients are created so `list.Add`/`Remove` can flag appearance changes.
+    pub(crate) verb_list_owners: RefCell<HashMap<u32, u32>>,
     /// Last winget request id handed out (monotonic, never 0).
     pub(crate) winget_next: Cell<u32>,
     /// Interned string id of the `client` field, for mob → client routing.
@@ -1495,7 +1464,7 @@ impl Frame {
         };
         let mut a = self.assoc.borrow_mut();
         if a.len() <= id as usize {
-            a.resize(id as usize + 1, Vec::new());
+            a.resize(id as usize + 1, Assoc::default());
         }
         id
     }

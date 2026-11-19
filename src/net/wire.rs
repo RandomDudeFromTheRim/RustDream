@@ -169,6 +169,16 @@ fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u16> {
     out
 }
 
+/// Extract the proc ids from an object's live `verbs` field, for dynamic updates.
+/// TG's `add_verb` can add the same proc more than once across a round; stock DD
+/// advertises each id once per appearance.
+pub fn live_verb_ids(vm: &Vm<'_>, object: Val) -> Vec<u16> {
+    let mut ids = verb_ids(vm, vm.field_by_name(object, "verbs"));
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    ids
+}
+
 fn verbs_for_class(vm: &Vm<'_>, path: &str) -> Vec<u16> {
     let Some(class_id) = vm.class_paths.iter().position(|p| p == path) else {
         return Vec::new();
@@ -178,17 +188,6 @@ fn verbs_for_class(vm: &Vm<'_>, path: &str) -> Vec<u16> {
         defaults.iter().find(|(key, _)| Some(*key) == field).map(|(_, value)| *value)
     });
     verb_ids(vm, value)
-}
-
-fn all_metadata_verbs(vm: &Vm<'_>) -> Vec<u16> {
-    vm.procs.iter().enumerate().filter_map(|(i, info)| {
-        let category = vm.strings.get(info.verb_cat as usize).map_or("", String::as_str);
-        if vm.proc_paths.get(i).is_some_and(|p| p.contains("/verb/")) || !category.is_empty() {
-            u16::try_from(i).ok()
-        } else {
-            None
-        }
-    }).collect()
 }
 
 fn default_layer(kind: u8) -> f32 {
@@ -527,10 +526,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     }
     player.appid = *player_apps.get(&player.dir).unwrap_or(&player.appid);
 
-    let client_verbs = {
-        let verbs = verbs_for_class(vm, "/client");
-        if verbs.is_empty() { all_metadata_verbs(vm) } else { verbs }
-    };
+    let client_verbs = verbs_for_class(vm, "/client");
     let client_appid = builder.register_visual(
         0x20,
         "client".to_string(),
@@ -690,6 +686,27 @@ impl WireWorld {
 
     pub fn appearance_body(&self, appid: u32) -> Option<&[u8]> {
         self.appearances.iter().find(|(id, _)| *id == appid).map(|(_, b)| b.as_slice())
+    }
+
+    /// Build a client appearance `0x0026` body from a live DM `verbs` list. Stock
+    /// DD sends one of these whenever `add_verb`/`remove_verb` changes the list.
+    pub fn client_appearance_with_verbs(&self, verbs: &[u16], appid: u32) -> Option<Vec<u8>> {
+        appearance(&AppearanceParams {
+            template: world::APP_CLIENT,
+            id: appid,
+            name: "client",
+            icon: 0xffff,
+            icon_state: "",
+            short: "c",
+            dir: DIR_SOUTH,
+            layer: Some(0.0),
+            verbs,
+        })
+    }
+
+    /// Highest appearance id currently in use, for allocating dynamic updates.
+    pub fn next_appid(&self) -> u32 {
+        self.appearances.iter().map(|(id, _)| *id).max().unwrap_or(4) + 1
     }
 
     pub fn player_appid(&self, dir: u8) -> u32 {

@@ -77,7 +77,7 @@ impl<'a> Vm<'a> {
                 let mut lists = self.dmlists.borrow_mut();
                 let id = lists.len() as u32;
                 lists.push(items);
-                self.assoc.borrow_mut().resize(lists.len(), Vec::new());
+                self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
@@ -90,10 +90,17 @@ impl<'a> Vm<'a> {
                 let mut lists = self.dmlists.borrow_mut();
                 let id = lists.len() as u32;
                 lists.push(Vec::new());
-                self.assoc.borrow_mut().resize(lists.len(), Vec::new());
+                self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
+        }
+        // Track this client's private verbs list so list mutations can refresh
+        // the 0x0026 appearance after TG's runtime add_verb/remove_verb calls.
+        if let Some(verbs) = self.field_by_name(client, "verbs")
+            && verbs.tag == 0x28
+        {
+            self.verb_list_owners.borrow_mut().insert(verbs.data, client.data);
         }
     }
 

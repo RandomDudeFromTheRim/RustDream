@@ -47,11 +47,12 @@ impl<'a> Vm<'a> {
         if value.tag != 0x28 {
             return Err("list2params requires a list".into());
         }
-        let lists = f.dmlists.borrow();
-        let assocs = f.assoc.borrow();
-        let items = lists.get(value.data as usize).ok_or("invalid list2params list")?;
-        let assoc = assocs.get(value.data as usize).ok_or("invalid list2params list")?;
-        let mut encoded = Vec::with_capacity(items.len() + assoc.len());
+        if f.dmlists.borrow().get(value.data as usize).is_none() {
+            return Err("invalid list2params list".into());
+        }
+        let lists = f.lists();
+        let items = lists.items(value.data);
+        let mut encoded = Vec::with_capacity(items.len());
         let encode = |value: &Val| {
             let mut out = String::new();
             for byte in self.render_val(value).bytes() {
@@ -71,17 +72,8 @@ impl<'a> Vm<'a> {
             }
             field
         };
-        for &item in items {
-            encoded.push(encode_entry(item, assoc_find(assoc, (item.tag, item.data))));
-        }
-        for &((tag, data), value) in assoc {
-            if tag == 0x2a {
-                encoded.push(encode_entry(value, assoc_find(assoc, (value.tag, value.data)).filter(|_| value.tag != 0x2a)));
-            } else if !items.iter().any(|item| item.tag == tag && item.data == data)
-                && !assoc.iter().any(|((key_tag, _), item)| *key_tag == 0x2a && item.tag == tag && item.data == data)
-            {
-                encoded.push(encode_entry(Val { tag, data }, Some(&value)));
-            }
+        for item in items {
+            encoded.push(encode_entry(item, lists.get(value.data, item).as_ref()));
         }
         Ok(Val { tag: 0x06, data: self.alloc_string(encoded.join("&")) })
     }
@@ -293,153 +285,123 @@ impl<'a> Vm<'a> {
         ((x >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    /// `list += value` mutates the list in place in BYOND (aliases see the change).
+    /// Flag the owner of a tracked `verbs` list after an actual mutation. TG's
+    /// `add_verb` is a DMB proc that uses `verbs +=`, so this is what drives the
+    /// runtime `0x0026` appearance refresh for admin verbs.
+    fn mark_verbs_list_dirty(&self, id: u32) {
+        if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
+            self.mark_verbs_dirty(owner);
+        }
+    }
+
+    /// `list += value` mutates the list in place in BYOND (aliases see the change). A list
+    /// operand appends all of its items and carries their values over (dd.exe).
     pub(crate) fn dm_add_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
+            let lists = f.lists();
+            let before = lists.len(a.data);
             if b.tag == 0x28 {
-                let more = f
-                    .dmlists
-                    .borrow()
-                    .get(b.data as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut dl = f.dmlists.borrow_mut();
-                if let Some(l) = dl.get_mut(a.data as usize) {
-                    l.extend(more);
+                let (items, values) = (lists.items(b.data), lists.values_of(b.data));
+                if lists.is_alist(a.data) {
+                    for (key, value) in values {
+                        lists.set(a.data, key, value);
+                    }
+                } else {
+                    lists.append(a.data, &items, &values);
                 }
-            } else if b.tag != 0x00 {
-                let mut dl = f.dmlists.borrow_mut();
-                if let Some(l) = dl.get_mut(a.data as usize) {
-                    l.push(b);
-                }
+            } else if b.tag != 0x00 && !lists.is_alist(a.data) {
+                lists.append(a.data, &[b], &[]);
+            }
+            if lists.len(a.data) != before {
+                self.mark_verbs_list_dirty(a.data);
             }
             return a;
         }
         self.dm_add(f, a, b)
     }
 
-    /// `list -= value` removes matching elements in place.
+    /// `list -= value` removes the last copy of each item in place, with its value.
     pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
+            let lists = f.lists();
+            let before = lists.len(a.data);
             let rm = if b.tag == 0x28 {
                 f.list_keys(b.data)
             } else {
                 vec![b]
             };
-            let mut dl = f.dmlists.borrow_mut();
-            let mut lists = f.assoc.borrow_mut();
-            if let Some(l) = dl.get_mut(a.data as usize) {
+            if lists.is_alist(a.data) {
                 for r in &rm {
-                    if let Some(pos) = l.iter().rposition(|x| val_eq(x, r)) {
-                        l.remove(pos);
-                    }
-                    if let Some(entries) = lists.get_mut(a.data as usize)
-                        && let Some(position) = entries.iter().rposition(|&((tag, data), value)| {
-                            if tag == 0x2a { val_eq(&value, r) } else { val_eq(&Val { tag, data }, r) }
-                        })
-                    {
-                        entries.remove(position);
+                    lists.remove_key(a.data, *r);
+                }
+            } else {
+                for r in &rm {
+                    let position = f.dmlists.borrow().get(a.data as usize)
+                        .and_then(|l| l.iter().rposition(|x| val_eq(x, r)));
+                    if let Some(position) = position {
+                        lists.cut(a.data, position..position + 1);
                     }
                 }
+            }
+            if lists.len(a.data) != before {
+                self.mark_verbs_list_dirty(a.data);
             }
             return a;
         }
         Val::num(a.as_f32() - b.as_f32())
     }
 
-    /// `L &= M` keeps only the items that are present in M (list intersection, in place).
+    /// `L &= M` keeps only the items that are present in M (list intersection, in place),
+    /// with the values they had in L.
     pub(crate) fn dm_band(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
-            let keep: Vec<Val> = if b.tag == 0x28 {
-                f.dmlists
-                    .borrow()
-                    .get(b.data as usize)
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                vec![b]
-            };
-            let mut dl = f.dmlists.borrow_mut();
-            if let Some(l) = dl.get_mut(a.data as usize) {
-                l.retain(|x| keep.iter().any(|k| val_eq(x, k)));
-            }
+            let keep: Vec<Val> = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
+            let items: Vec<Val> = f.list_items(a.data).into_iter()
+                .filter(|x| keep.iter().any(|k| val_eq(x, k))).collect();
+            f.lists().replace_items(a.data, items);
             return a;
         }
         Val::num(((a.as_f32() as i64) & (b.as_f32() as i64)) as f32)
     }
 
-    /// `L |= x` on a list is BYOND's union: append if not already present.
+    /// `L |= x` on a list is BYOND's union: append the items not already present, with
+    /// their values.
     pub(crate) fn dm_bor(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 || a.tag == 0x00 {
-            let mut items = if a.tag == 0x28 {
-                f.dmlists
-                    .borrow()
-                    .get(a.data as usize)
-                    .cloned()
-                    .unwrap_or_default()
+            let lists = f.lists();
+            let target = if a.tag == 0x28 { a.data } else { lists.create(Vec::new(), false) };
+            let (more, values) = if b.tag == 0x28 {
+                (lists.items(b.data), lists.values_of(b.data))
+            } else if b.tag != 0x00 {
+                (vec![b], Vec::new())
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            if b.tag == 0x28 {
-                let more = f
-                    .dmlists
-                    .borrow()
-                    .get(b.data as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                for m in more {
-                    if !items.iter().any(|x| val_eq(x, &m)) {
-                        items.push(m);
-                    }
+            let mut added: Vec<Val> = Vec::new();
+            for m in more {
+                if !lists.contains(target, m) && !added.iter().any(|x| val_eq(x, &m)) {
+                    added.push(m);
                 }
-            } else if b.tag != 0x00 && !items.iter().any(|x| val_eq(x, &b)) {
-                items.push(b);
             }
-            if a.tag == 0x28 {
-                let mut dl = f.dmlists.borrow_mut();
-                if let Some(l) = dl.get_mut(a.data as usize) {
-                    *l = items;
-                }
-                return a;
-            }
-            let id = f.push_list(items);
-            return Val { tag: 0x28, data: id };
+            lists.append(target, &added, &values);
+            return Val { tag: 0x28, data: target };
         }
         Val::num(((a.as_f32() as i64) | (b.as_f32() as i64)) as f32)
     }
 
+    /// `L + x`: a new list with L's items, then x's (a list's items and values).
     pub(crate) fn dm_add(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
-            let mut items = f
-                .dmlists
-                .borrow()
-                .get(a.data as usize)
-                .cloned()
-                .unwrap_or_default();
-            if b.tag == 0x28 {
-                let more = f
-                    .dmlists
-                    .borrow()
-                    .get(b.data as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                items.extend(more);
-            } else {
-                items.push(b);
+            let id = f.lists().copy(a.data, None);
+            self.dm_add_inplace(f, Val { tag: 0x28, data: id }, b);
+            if b.tag == 0x00 && !f.lists().is_alist(id) {
+                f.lists().append(id, &[b], &[]);
             }
-            let id = f.push_list(items);
             return Val { tag: 0x28, data: id };
         }
         if b.tag == 0x28 {
             if a.tag == 0x00 {
-                let items = f
-                    .dmlists
-                    .borrow()
-                    .get(b.data as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                let id = f.push_list(items);
-                return Val { tag: 0x28, data: id };
+                return Val { tag: 0x28, data: f.lists().copy(b.data, None) };
             }
             return Val::null();
         }
@@ -512,18 +474,10 @@ impl<'a> Vm<'a> {
                     return Some(Ok(out));
                 }
                 "length" => {
-                    let n = if a0.tag == 0x28 {
-                        let lists = f.dmlists.borrow();
-                        let items = lists.get(a0.data as usize).map_or(&[][..], Vec::as_slice);
-                        let assocs = f.assoc.borrow();
-                        let assoc = assocs.get(a0.data as usize).map_or(&[][..], Vec::as_slice);
-                        items.len()
-                            + assoc
-                                .iter()
-                                .filter(|&&(key, _)| {
-                                    !items.iter().any(|item| (item.tag, item.data) == key)
-                                })
-                                .count()
+                    let n = if a0 == WORLD_CONTENTS {
+                        f.world_contents_len()
+                    } else if a0.tag == 0x28 {
+                        f.area_contents_len(a0.data).unwrap_or_else(|| f.lists().len(a0.data))
                     } else if a0.tag == 0x06 {
                         self.string_of(a0.data).len()
                     } else {
@@ -686,6 +640,11 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
+        if matches!(name, "Add" | "Remove" | "RemoveAll" | "Cut" | "Insert" | "Swap" | "Splice") {
+            if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
+                self.mark_verbs_dirty(owner);
+            }
+        }
         if id == WORLD_CONTENTS.data {
             match name {
                 "Join" | "Find" | "Copy" => {}
@@ -712,16 +671,13 @@ impl<'a> Vm<'a> {
                 _ => return Err(format!("unsupported area.contents method {name}")),
             }
         }
-        if matches!(name, "Insert" | "Swap" | "Splice") && !f.alist_ids.borrow().contains(&id) {
-            // Keys first set by `L[k] = v` live only in the assoc table; positional
-            // edits need them in the item sequence, where `len` and `for` see them.
-            let missing: Vec<Val> = f.list_keys(id).into_iter().skip(f.list_items(id).len())
-                .filter(|key| key.tag != 0x2a).collect();
-            if !missing.is_empty() {
-                f.dmlists.borrow_mut()[id as usize].extend(missing);
-            }
-        }
-        let items = f.list_items(id);
+        let lists = f.lists();
+        let alist = lists.is_alist(id);
+        let items = f.list_keys(id);
+        // List arguments contribute their items (an alist its keys).
+        let spread = |args: &[Val]| -> Vec<Val> {
+            args.iter().flat_map(|a| if a.tag == 0x28 { f.list_keys(a.data) } else { vec![*a] }).collect()
+        };
         match name {
             "Join" => {
                 let sep = argv.first().copied().unwrap_or(Val::null());
@@ -740,86 +696,58 @@ impl<'a> Vm<'a> {
                 Ok(Val { tag: 0x06, data: sid })
             }
             "Add" => {
-                let mut ls = f.dmlists.borrow_mut();
-                let list = &mut ls[id as usize];
-                for v in argv.iter() {
-                    list.push(*v);
+                // dd.exe: a list argument adds its items and carries their values.
+                for v in argv {
+                    if v.tag == 0x28 {
+                        let (more, values) = (lists.items(v.data), lists.values_of(v.data));
+                        if alist {
+                            for (key, value) in values {
+                                lists.set(id, key, value);
+                            }
+                        } else {
+                            lists.append(id, &more, &values);
+                        }
+                    } else if !alist {
+                        lists.append(id, &[*v], &[]);
+                    }
                 }
                 Ok(Val::null())
             }
             "Remove" => {
-                for v in argv.iter() {
-                    let mut ls = f.dmlists.borrow_mut();
-                    if let Some(pos) = ls[id as usize].iter().rposition(|x| val_eq(x, v)) {
-                        ls[id as usize].remove(pos);
+                // The last copy of each item goes, with its value.
+                let mut removed = false;
+                for v in spread(argv) {
+                    if alist {
+                        removed |= lists.remove_key(id, v);
                         continue;
                     }
-                    drop(ls);
-                    let mut a = f.assoc.borrow_mut();
-                    if let Some(m) = a.get_mut(id as usize) {
-                        if let Some(pos) = m
-                            .iter()
-                            .rposition(|(k, val)| {
-                                val_eq(val, v) || val_eq(&Val { tag: k.0, data: k.1 }, v)
-                            })
-                        {
-                            m.remove(pos);
-                        }
+                    let position = f.dmlists.borrow().get(id as usize)
+                        .and_then(|l| l.iter().rposition(|x| val_eq(x, &v)));
+                    if let Some(position) = position {
+                        lists.cut(id, position..position + 1);
+                        removed = true;
                     }
                 }
-                Ok(Val::null())
+                Ok(Val::num(f32::from(u8::from(removed))))
             }
             "RemoveAll" => {
                 // DM reference: list args contribute their items, and the result is the
-                // number of items removed. Associative keys are items too; their stored
-                // values must go with them, but must not be counted twice.
-                let mut targets = Vec::new();
-                for arg in argv {
-                    if arg.tag == 0x28 {
-                        targets.extend(f.list_keys(arg.data));
-                    } else {
-                        targets.push(*arg);
-                    }
-                }
+                // number of items removed.
+                let targets = spread(argv);
                 if targets.is_empty() {
                     return Ok(Val::num(0.0));
                 }
                 let matches = |v: &Val| targets.iter().any(|target| val_eq(v, target));
-                let mut removed = 0usize;
-                let mut removed_items = Vec::new();
-                {
-                    let mut lists = f.dmlists.borrow_mut();
-                    if let Some(list) = lists.get_mut(id as usize) {
-                        let mut i = 0;
-                        while i < list.len() {
-                            if matches(&list[i]) {
-                                removed_items.push(list[i]);
-                                list.remove(i);
-                                removed += 1;
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    }
+                if alist {
+                    let removed = items.iter().filter(|key| matches(key) && lists.remove_key(id, **key)).count();
+                    return Ok(Val::num(removed as f32));
                 }
-                {
-                    let mut assocs = f.assoc.borrow_mut();
-                    if let Some(entries) = assocs.get_mut(id as usize) {
-                        let mut i = 0;
-                        while i < entries.len() {
-                            let key = Val { tag: entries[i].0.0, data: entries[i].0.1 };
-                            if matches(&key) {
-                                if !removed_items.iter().any(|item| val_eq(item, &key)) {
-                                    removed += 1;
-                                }
-                                entries.remove(i);
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    }
+                let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
+                if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
+                    *list = kept;
                 }
-                Ok(Val::num(removed as f32))
+                lists.forget(id, &removed);
+                Ok(Val::num(removed.len() as f32))
             }
             "Find" => {
                 let mut out = Val::num(0.0);
@@ -841,59 +769,40 @@ impl<'a> Vm<'a> {
             "Copy" | "Cut" => {
                 let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
-                let assocs = f.assoc.borrow();
-                let assoc = assocs.get(id as usize).map_or(&[][..], Vec::as_slice);
-                let mut tail = items.len();
-                let positions: Vec<_> = assoc.iter().map(|&(key, val)| {
-                    let position = items.iter().position(|item| (item.tag, item.data) == key)
-                        .unwrap_or_else(|| {
-                            let position = tail;
-                            tail += 1;
-                            position
-                        });
-                    (position, key, val)
-                }).collect();
-                let len = tail;
-                let (s0, e0) = list_range(start, end, len)?;
-                let copy = name == "Copy";
-                let positional_range = s0.min(items.len())..e0.min(items.len());
-                let assoc: Vec<_> = positions.into_iter().filter_map(|(position, key, value)| {
-                    if (s0..e0).contains(&position) != copy { return None; }
-                    let key = if key.0 == 0x2a && position >= items.len() {
-                        let index = if copy { position - s0 } else if position >= e0 {
-                            position - (e0 - s0)
-                        } else { position };
-                        (key.0, ((index + 1) as f32).to_bits())
-                    } else {
-                        key
-                    };
-                    Some((key, value))
-                }).collect();
-                drop(assocs);
-                if copy {
-                    let nid = f.push_list(items[positional_range].to_vec());
-                    f.assoc.borrow_mut()[nid as usize] = assoc;
-                    Ok(Val { tag: 0x28, data: nid })
+                let (s0, e0) = list_range(start, end, items.len())?;
+                if alist {
+                    if name == "Copy" {
+                        return Ok(Val { tag: 0x28, data: lists.copy(id, None) });
+                    }
+                    for key in &items[s0..e0] {
+                        lists.remove_key(id, *key);
+                    }
+                    return Ok(Val::null());
+                }
+                if name == "Copy" && (id == WORLD_CONTENTS.data || f.area_contents_len(id).is_some()) {
+                    // A contents view has no storage of its own: copy what it shows.
+                    Ok(Val { tag: 0x28, data: f.push_list(items[s0..e0].to_vec()) })
+                } else if name == "Copy" {
+                    Ok(Val { tag: 0x28, data: lists.copy(id, Some(s0..e0)) })
                 } else {
-                    f.dmlists.borrow_mut()[id as usize].drain(positional_range);
-                    f.assoc.borrow_mut()[id as usize] = assoc;
+                    lists.cut(id, s0..e0);
                     Ok(Val::null())
                 }
             }
             "Insert" => {
-                // dd.exe: an index of 0 or below appends; past len+1 is out of bounds.
-                // Returns the index just after the inserted items.
+                // dd.exe: an index of 0 or below appends; past len+1 is out of bounds. List
+                // arguments insert their items, without values. Returns the index just after
+                // the inserted items.
                 let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0) as i64;
-                let mut ls = f.dmlists.borrow_mut();
-                let list = &mut ls[id as usize];
-                if idx > list.len() as i64 + 1 {
+                if idx > items.len() as i64 + 1 {
                     return Err("list index out of bounds".into());
                 }
-                let mut n = if idx < 1 { list.len() } else { idx as usize - 1 };
-                for v in argv.iter().skip(1) {
-                    list.insert(n, *v);
-                    n += 1;
+                let mut n = if idx < 1 { items.len() } else { idx as usize - 1 };
+                let inserted = spread(argv.get(1..).unwrap_or(&[]));
+                if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
+                    list.splice(n..n, inserted.iter().copied());
                 }
+                n += inserted.len();
                 Ok(Val::num((n + 1) as f32))
             }
             "Swap" => {
@@ -908,84 +817,72 @@ impl<'a> Vm<'a> {
                 Ok(Val::null())
             }
             "Splice" => {
+                // Splice(Start, End, Item1, Item2, ...): the range is replaced by the items
+                // (list arguments spliced in, without values); the removed items' values go.
                 let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
-                let repl: Vec<Val> = if argv.len() > 2 {
-                    if argv[2].tag == 0x28 {
-                        f.dmlists
-                            .borrow()
-                            .get(argv[2].data as usize)
-                            .cloned()
-                            .unwrap_or_default()
-                    } else {
-                        vec![argv[2]]
-                    }
-                } else {
-                    Vec::new()
-                };
-                let mut ls = f.dmlists.borrow_mut();
-                let list = &mut ls[id as usize];
-                let (s0, e0) = list_range(start, end, list.len())?;
-                list.splice(s0..e0, repl.into_iter());
+                let (s0, e0) = list_range(start, end, items.len())?;
+                let repl = spread(argv.get(2..).unwrap_or(&[]));
+                lists.cut(id, s0..e0);
+                if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
+                    list.splice(s0..s0, repl);
+                }
                 Ok(Val::null())
             }
             _ => Ok(Val::null()),
         }
     }
 
+    /// `json_encode(v)`, compact.
     pub(crate) fn json_encode_val(&self, f: &Frame, v: &Val) -> String {
+        self.json_node(f, v, 0).compact()
+    }
+
+    /// `json_encode(v, JSON_PRETTY_PRINT)`.
+    pub(crate) fn json_encode_pretty(&self, f: &Frame, v: &Val) -> String {
+        self.json_node(f, v, 0).pretty(0)
+    }
+
+    /// A value as BYOND's JSON. A list with associated values (and every alist) is an
+    /// object with one entry per item, so duplicate keys repeat; other lists are arrays.
+    /// Keys are text except numbers, which dd.exe writes bare (`{5:null}`). Values that
+    /// aren't numbers, text or lists are written as their text (`"/obj/item"`, `"the
+    /// chair"`).
+    fn json_node(&self, f: &Frame, v: &Val, depth: usize) -> JsonNode {
+        let text = |s: String| JsonNode::Raw(serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".into()));
         match v.tag {
-            0x00 => "null".to_string(),
+            0x00 => JsonNode::Raw("null".into()),
             0x2A => {
                 let x = v.as_f32();
-                if x.is_nan() {
+                JsonNode::Raw(if x.is_nan() {
                     "null".to_string()
                 } else if x.fract() == 0.0 && x.abs() < 1e15 {
                     format!("{}", x as i64)
                 } else {
                     format!("{}", x)
-                }
+                })
             }
-            0x06 => serde_json::to_string(&self.string_of(v.data)).unwrap_or_else(|_| "null".into()),
-            0x2b => serde_json::to_string(&self.render_val(v)).unwrap_or_else(|_| "\"vector(0,0)\"".into()),
-            0x28 => {
-                let assoc = f
-                    .assoc
-                    .borrow()
-                    .get(v.data as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                if !assoc.is_empty() {
-                    let mut map = serde_json::Map::new();
-                    for ((tag, data), val) in assoc.iter() {
-                        let key = if *tag == 0x06 {
-                            self.string_of(*data)
-                        } else {
-                            format!("{}", Val { tag: *tag, data: *data }.as_f32())
-                        };
-                        let jv = serde_json::from_str(&self.json_encode_val(f, val))
-                            .unwrap_or(serde_json::Value::Null);
-                        map.insert(key, jv);
-                    }
-                    serde_json::Value::Object(map).to_string()
-                } else {
-                    let items = f
-                        .dmlists
-                        .borrow()
-                        .get(v.data as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    let arr: Vec<serde_json::Value> = items
-                        .iter()
-                        .map(|x| {
-                            serde_json::from_str(&self.json_encode_val(f, x))
-                                .unwrap_or(serde_json::Value::Null)
-                        })
-                        .collect();
-                    serde_json::Value::Array(arr).to_string()
+            0x06 => text(self.string_of(v.data)),
+            0x28 if depth < 64 => {
+                let lists = f.lists();
+                let items = f.list_keys(v.data);
+                let has_values = lists.is_alist(v.data)
+                    || f.assoc.borrow().get(v.data as usize).is_some_and(|a| !a.is_empty());
+                if !has_values {
+                    return JsonNode::Array(items.iter().map(|x| self.json_node(f, x, depth + 1)).collect());
                 }
+                JsonNode::Object(items.iter().map(|key| {
+                    let name = match key.tag {
+                        0x2A => self.json_node(f, key, depth + 1).compact(),
+                        0x06 => serde_json::to_string(&self.string_of(key.data)).unwrap_or_default(),
+                        _ => serde_json::to_string(&self.render_interpolation(*key, 1, 0)).unwrap_or_default(),
+                    };
+                    let value = lists.get(v.data, *key).unwrap_or_else(Val::null);
+                    (name, self.json_node(f, &value, depth + 1))
+                }).collect())
             }
-            _ => "null".to_string(),
+            0x28 => JsonNode::Raw("null".into()),
+            _ => text(self.render_interpolation(*v, 1, 0)),
         }
     }
 
@@ -1004,11 +901,12 @@ impl<'a> Vm<'a> {
                 Val { tag: 0x28, data: id }
             }
             serde_json::Value::Object(o) => {
+                // Keys become items in the object's order, each with its value.
                 let id = f.push_list(Vec::new());
                 for (k, v) in o.iter() {
-                    let kid = self.alloc_string(k.clone());
+                    let key = Val { tag: 0x06, data: self.alloc_string(k.clone()) };
                     let val = self.json_to_val(f, v);
-                    assoc_setv(&mut f.assoc.borrow_mut()[id as usize], (0x06, kid), val);
+                    f.lists().set(id, key, val);
                 }
                 Val { tag: 0x28, data: id }
             }
@@ -1029,4 +927,59 @@ fn list_range(start: f32, end: f32, len: usize) -> Result<(usize, usize), String
     let s0 = start.max(1) as usize - 1;
     let e0 = if end == 0 { len } else { end as usize - 1 };
     Ok((s0, e0.max(s0)))
+}
+
+/// BYOND's JSON output, which isn't always valid JSON (repeated keys, bare number keys),
+/// so it is built as its own tree rather than a `serde_json::Value`.
+pub(crate) enum JsonNode {
+    /// An encoded scalar: `null`, a number or a quoted string.
+    Raw(String),
+    Array(Vec<JsonNode>),
+    /// Entries in item order; each key is already encoded.
+    Object(Vec<(String, JsonNode)>),
+}
+
+impl JsonNode {
+    pub(crate) fn compact(&self) -> String {
+        match self {
+            JsonNode::Raw(text) => text.clone(),
+            JsonNode::Array(items) => {
+                format!("[{}]", items.iter().map(JsonNode::compact).collect::<Vec<_>>().join(","))
+            }
+            JsonNode::Object(entries) => {
+                let parts: Vec<String> = entries.iter().map(|(k, v)| format!("{k}:{}", v.compact())).collect();
+                format!("{{{}}}", parts.join(","))
+            }
+        }
+    }
+
+    /// dd.exe's `JSON_PRETTY_PRINT` layout: tabs, `": "`, and `", "` before each newline.
+    pub(crate) fn pretty(&self, indent: usize) -> String {
+        let tabs = "\t".repeat(indent);
+        let inner = "\t".repeat(indent + 1);
+        let block = |open: char, close: char, parts: Vec<String>| {
+            if parts.is_empty() {
+                return format!("{open}{close}");
+            }
+            let mut out = format!("{open}\n");
+            let len = parts.len();
+            for (i, part) in parts.into_iter().enumerate() {
+                out.push_str(&inner);
+                out.push_str(&part);
+                if i + 1 < len {
+                    out.push_str(", ");
+                }
+                out.push('\n');
+            }
+            out.push_str(&tabs);
+            out.push(close);
+            out
+        };
+        match self {
+            JsonNode::Raw(text) => text.clone(),
+            JsonNode::Array(items) => block('[', ']', items.iter().map(|v| v.pretty(indent + 1)).collect()),
+            JsonNode::Object(entries) => block('{', '}', entries.iter()
+                .map(|(k, v)| format!("{k}: {}", v.pretty(indent + 1))).collect()),
+        }
+    }
 }

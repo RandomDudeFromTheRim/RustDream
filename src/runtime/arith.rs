@@ -173,10 +173,11 @@ impl<'a> Vm<'a> {
     }
 
     /// `L & x`, `L | x` and `L ^ x`, where a non-list `x` (null too) is a one-item list. The
-    /// result is a new list in `L`'s order, then `x`'s.
+    /// result is a new list in `L`'s order, then `x`'s, and each item keeps the value it
+    /// had in the list it came from (dd.exe).
     pub(crate) fn list_bitwise(&self, f: &Frame, op: &str, a: Val, b: Val) -> Val {
-        let left = f.list_items(a.data);
-        let right = if b.tag == 0x28 { f.list_items(b.data) } else { vec![b] };
+        let left = f.list_keys(a.data);
+        let right = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
         let has = |items: &[Val], v: &Val| items.iter().any(|x| val_eq(x, v));
         let out: Vec<Val> = match op {
             "&" => left.into_iter().filter(|x| has(&right, x)).collect(),
@@ -195,7 +196,13 @@ impl<'a> Vm<'a> {
                 out
             }
         };
-        Val { tag: 0x28, data: f.push_list(out) }
+        let lists = f.lists();
+        let mut values = if b.tag == 0x28 { lists.values_of(b.data) } else { Vec::new() };
+        // L's own values win over x's for items in both.
+        values.extend(lists.values_of(a.data));
+        let id = lists.create(Vec::new(), false);
+        lists.append(id, &out, &values);
+        Val { tag: 0x28, data: id }
     }
 }
 

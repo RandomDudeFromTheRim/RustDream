@@ -84,23 +84,74 @@ preferences, tgui and persistent-client state; no objects or fields are faked fo
   `tag = "mob_[next_mob_id++]"` with `DF_USE_TAG`. This fixed weakref resolution:
   `verb_callback/InvokeAsync` now reaches `on_act_message` → `SSvote.ui_act` →
   `initiate_vote` → `can_vote_start` instead of returning on a null weakref.
-- Vote Restart's admin check was blocked by the missing built-in `mob.key`/`mob.ckey`
-  semantics. `vote.dm:430` tests `forced = !!GLOB.admin_datums[voter.ckey]`; `voter` is
-  the player's mob, and the runtime seeded `client.key`/`client.ckey` at connection but
-  never copied them to the mob, so `voter.ckey` was null while the admin datum was
-  correctly keyed by `guest`. `src/runtime/state.rs` now implements BYOND's linked
-  identity vars: writing either var sets both (`ckey` is canonicalized with `ckey()`),
-  non-text and empty values clear both, comparison is canonical, and a duplicate key
-  clears the other mob's identity. The built-in login (`src/runtime/client.rs`) binds
-  the mob's identity from the client. Oracle coverage: `tests/probes_diff/keyckey`
-  (8/8 against dd.exe).
-- Known gap in the same area: setting `mob.client` or `mob.key`/`mob.ckey` only writes that
-  field; BYOND moves the player (updates `client.mob`, clears the old mob, calls
-  `Logout()`/`Login()`). TG's `PossessByPlayer` / `new_mob.key = key` paths need it.
+- Vote Restart's admin check now works. `vote.dm:430` tests
+  `forced = !!GLOB.admin_datums[voter.ckey]`; `voter` is the player's mob. The runtime
+  used to seed only `client.key`/`client.ckey` at connection, leaving `mob.ckey` null
+  while the admin datum was correctly keyed by `guest`. `src/runtime/state.rs` now
+  implements BYOND's linked identity vars: writing either `mob.key` or `mob.ckey`
+  sets both (`ckey` is canonicalized with `ckey()`), non-text and empty values clear
+  both, comparison is canonical, and a duplicate key clears the other mob's identity.
+  The built-in login (`src/runtime/client.rs`) seeds the pair from the client, so
+  `forced` is `1` and `initiate_vote` starts the Restart vote. Verified live: stat
+  panel, `who`, OOC and Vote Restart all work. Oracle coverage:
+  `tests/probes_diff/keyckey` (8/8 against dd.exe).
+- The same linkage is now used for player transfers: writing `mob.client`,
+  `client.mob`, or either identity var detaches and reattaches the whole link
+  (clearing the old mob, running `Logout()`/`Login()`, reconnect lookup and the kick
+  path). The earlier gap where only the written field changed is fixed, covering
+  TG's `PossessByPlayer` / `new_mob.key = key` paths.
 - `GLOB.vars` still diverges from dd.exe: `GLOB.vars["admin_datums"]` reads back empty
   and writes do not reach the live global, while dd.exe aliases `.vars` to the live
   storage. Normal `GLOB.admin_datums` field access is correct and is what the admin and
   vote code uses; this is tracked as a separate fidelity bug.
+- Remaining Vote/round-end gap: after a successful Restart vote, TG sets
+  `SSticker.force_ending` and eventually calls `/world/Reboot()`, which is still a
+  stub, so the round-end/reboot path can leave the world in an ending state. Full DM
+  ticks every 100 ms on this large DMB can also make verb responses take seconds.
+- Interactive `input()`/`alert()` now park the calling proc instead of returning a
+  default. VM opcode `0x018` handles `alert()`, `0x0c1`/`0x0c6` handle `input()`/
+  `inputColor()`, and `0x0ba` raises DD's `empty prompt list` error for an empty
+  `in` list sentinel (tag `0x22`). `PromptWait` stores the prompt id and the original
+  DM list values; `PromptValue::{Text,Num,Null,ListIndex}` resumes the call chain.
+  Layouts were derived from local Fugue (`model/prompt.{h,cpp}`, `net/input.cpp`)
+  and this DMB's disassembly; no captured stock prompt frames were available.
+- The wire layer sends s2c `0x0092` alerts (`[id u32][message\0][title\0][count u16]
+  [button\0]*3`) and s2c `0x0062` inputs (`[title\0][default\0][message\0][mask u32]
+  [filter u8][filterKind u8][id u32]`). It parses c2s `0x0092`/`0x0062` answers, plus
+  the in-list expansion/resolution exchange `0x0064` → `0x003f` → `0x0063` →
+  `0x0039` → `0x0062`. Stock choice text (`escapeChoiceText`, spaces to `-`, trailing
+  space) is used to map the client's echoed choice back to the registered DM value;
+  a resolved `(kind, value)` becomes `PromptValue::ListIndex`. The `0x0063` resolver
+  must not re-escape the client's already-transformed `listPickText` (that returned
+  a null value); it now compares the request directly against `input_choice_text`
+  of each shown choice. Prompts are targeted at the owning `/client` connection and
+  cleaned up when answered. Six prompt regression tests cover frame layouts,
+  escaping, reply parsing and the already-escaped resolve invariant
+  (`cargo test --release`: 41 passed).
+- Verified live with a scripted stock-protocol client through the wire relay:
+  "Set Admin Notice" (`0x0062` text answer) appended the notice in the admin log
+  and showed `prompt-probe-notice` in chat; "Reboot World" completed the full
+  `0x0064 → 0x003f → 0x0063 → 0x0039 → 0x0062` list exchange, resolved
+  "Regular Restart" to DM kind `0x6` / value `0x352a`, and printed
+  `Rebooting World in 1 second. Initiated by Guest.`
+- Stock-DD packet comparison exposed why stock DreamSeeker never invoked these
+  verbs: their `0x0011` definitions were byte-identical to stock, but the client
+  appearance `0x0026` record only carried the 53 verbs from the DMB's static
+  `/client` default list, missing proc ids `28744` (`Reboot World`) and `28756`
+  (`Set Admin Notice`). The snapshot is built once at startup, so TG's runtime
+  `add_verb(client, ...)` calls never reached it.
+- Faithful dynamic verb support: TG's `add_verb`/`remove_verb` are DMB procs
+  (`code/__HELPERS/verbs.dm`) that mutate `client.verbs` with `+=`/`-=`. The VM
+  tracks each client's private `verbs` list id at creation
+  (`init_client_builtin_fields`) and flags it dirty from `dm_add_inplace` /
+  `dm_sub_inplace` (and `list.Add`/`Remove`). After login, verb/Topic dispatch and
+  each tick, `flush_verb_updates` rebuilds the client appearance from the live
+  `verbs` list, sends a fresh `0x0026` with a new appid and a `0x0038` clientbind
+  to rebind the desktop — the same pair stock DD emits per verb mutation. Verb
+  ids are deduplicated because TG re-adds verbs on reboot. The temporary 452-verb
+  union fallback was removed: the initial appearance carries the 53 static verbs,
+  then the runtime update raises it to 308 (309 after reboot), matching stock's
+  permission-filtered behavior. Scripted prompt probe still passes end-to-end.
 
 Review fixes after `254d193`, each checked against dd.exe in `tests/probes_diff/loginvm`:
 
@@ -272,6 +323,10 @@ python tests/opendream/run_od.py -j 8
 ### Workflow that works
 
 1. Pick a site from `--error-sites` and read its call chain and source line.
+   Then read the DM reference entry for every built-in involved
+   (`python tools/scripts/dmref.py /list/proc/Insert`). It documents most quirks, and it
+   would have caught the `Insert` and `alist`-order bugs on sight. Other local sources
+   (OpenDream, crate sources) are listed in `docs/MATERIALS.md`.
 2. Reduce it to a probe and run it under both engines: `dd.exe <probe>.dmb -trusted`,
    grepping `world.log` lines, against `byond-dmb.exe <probe>.dmb --auto --boot --quiet`.
 3. If the probe agrees but tg still fails, add temporary `world.log` lines to tg tagged

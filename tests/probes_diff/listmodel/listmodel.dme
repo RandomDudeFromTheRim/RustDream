@@ -1,0 +1,158 @@
+// BYOND's list model: a /list is a vector of items plus an ordered tree of values.
+// Every key is an item, duplicate keys share one value, and removing or overwriting any
+// copy drops it. An /alist is the tree alone and iterates in tree order: by type tag
+// (null < obj refs < text < type paths < lists < datum refs < numbers), then by id
+// (strings by string-table id), numbers by value.
+
+/obj/lm_o
+/datum/lm_d
+
+/proc/lm_show(list/L)
+	var/list/p = list()
+	for(var/k in L)
+		p += "[k]=[L[k]]"
+	return "len=[length(L)]/[L.len] " + jointext(p, ",")
+
+/proc/lm_keys(list/L)
+	var/list/p = list()
+	for(var/k in L)
+		p += "[k]"
+	return jointext(p, ",")
+
+/proc/lm_args(a, b, c)
+	return "a=[a] b=[b] c=[c]"
+
+/proc/listmodel_alist_order()
+	var/obj/lm_o/A = new
+	A.name = "zzz"
+	var/list/mixed = alist()
+	mixed["str"] = 1
+	mixed[5] = 2
+	mixed[A] = 3
+	mixed[/obj/lm_o] = 4
+	mixed[null] = 5
+	mixed[list()] = 6
+	return "[lm_keys(alist(2=1, -1=1, 0.5=1, 10=1, -3.5=1, 0=1))] | [lm_keys(mixed)] | [lm_keys(alist(/obj/lm_o=1, /datum/lm_d=2, /obj=3, /datum=4))] | [lm_keys(alist("b"=1, "a"=2).Copy())]"
+
+/proc/listmodel_dup_keys()
+	var/list/out = list()
+	var/list/D = list("a", "b", "a")
+	D["a"] = 5
+	out += "set [lm_show(D)] D3=[D[3]]"
+	D.Cut(1, 2)
+	out += "cut1 [lm_show(D)]"
+	var/list/W = list("a", "a")
+	W["a"] = 7
+	W.Cut(2, 3)
+	out += "cut2 [lm_show(W)]"
+	var/list/V = list("a"=1, "a"=2)
+	out += "literal [lm_show(V)]"
+	var/list/X = list("a"=1, "b"=2)
+	X[2] = "a"
+	out += "posdup [lm_show(X)] b=[X["b"]]"
+	var/list/Y = list("a"=1)
+	Y["a"] = null
+	out += "setnull [lm_show(Y)] in=["a" in Y]"
+	var/list/T = list()
+	T[null] = 4
+	out += "nullkey [lm_show(T)] [T[null]]"
+	var/list/L = list("a")
+	L["b"] = 2
+	L[1] = "c"
+	out += "posover [lm_show(L)] a=[L["a"]]"
+	return jointext(out, " | ")
+
+/proc/listmodel_insert()
+	var/list/out = list()
+	var/list/B = list(list(1, "a"))
+	B.Insert(1, list(list(0, "z")))
+	out += "nested len=[B.len] flat=[!islist(B[1][1])]"
+	var/list/E = list("x"=1)
+	E.Insert(1, list("p"=7, "q"=8))
+	out += "assoc [lm_show(E)]"
+	var/list/F = list("x")
+	out += "ret [F.Insert(2, list("m", "n", "o"))] [lm_show(F)]"
+	var/list/G = list("c"=3, "b"=2)
+	G.Insert(1, "c")
+	out += "dup [lm_show(G)]"
+	var/list/S = list()
+	for(var/i in 1 to 3)
+		var/k = "v[i]"
+		S.Insert(length(S), k)
+		S[k] = i * 10
+	out += "insset [lm_show(S)]"
+	return jointext(out, " | ")
+
+/proc/listmodel_ops()
+	var/list/out = list()
+	out += "plus [lm_show(list("x") + list("y"=9))]"
+	var/list/Q = list("x")
+	Q += list("y"=9)
+	out += "pluseq [lm_show(Q)]"
+	var/list/R = list("x")
+	R.Add(list("y"=9))
+	out += "add [lm_show(R)]"
+	var/list/P = list("a"=1)
+	P += list("a"=7)
+	out += "plusover [lm_show(P)]"
+	var/list/O1 = list("a"=1, "b")
+	O1 |= list("b"=5, "c"=6)
+	out += "oreq [lm_show(O1)]"
+	var/list/O2 = list("a"=1, "b"=2, "c")
+	O2 &= list("b", "c"=9)
+	out += "andeq [lm_show(O2)]"
+	out += "or [lm_show(list("a"=1) | list("b"=2))]"
+	out += "xor [lm_show(list("a"=1, "b"=2) ^ list("b", "c"=3))]"
+	var/list/U = list("a"=1, "b"=2)
+	U -= "a"
+	out += "minus [lm_show(U)] a=[U["a"]]"
+	return jointext(out, " | ")
+
+/proc/listmodel_methods()
+	var/list/out = list()
+	var/list/S = list("a"=1, "b"=2, "c"=3)
+	S.len = 1
+	S.len = 3
+	out += "shrink [lm_show(S)] b=[S["b"]]"
+	var/list/K = list("a"=1, "b"=2, "c"=3)
+	K.Swap(1, 3)
+	out += "swap [lm_show(K)]"
+	out += "copy [lm_show(K.Copy(2))]"
+	var/list/Sp = list("a"=1, "b"=2, "c"=3)
+	Sp.Splice(2, 3, "x", list("y"=8, "z"))
+	out += "splice [lm_show(Sp)]"
+	var/list/RA = list("a"=1, "a", "b"=2, "a")
+	out += "removeall [RA.RemoveAll("a")] [lm_show(RA)]"
+	var/list/F = list("q"=1)
+	out += "find [F.Find("q")] [F.Find(1)]"
+	var/list/M = list("x", "a"=1, "y", "b"=2)
+	out += "mixed [lm_show(M)]"
+	var/list/p = list()
+	for(var/k, v in list("x", "a"=1))
+		p += "[k]:[v]"
+	for(var/k, v in alist("b"=1, "a"=2))
+		p += "[k]:[v]"
+	out += "forkv [jointext(p, ",")]"
+	out += "arglist [call(/proc/lm_args)(arglist(list(1, "c"=3)))]"
+	return jointext(out, " | ")
+
+/proc/listmodel_json()
+	var/obj/lm_o/A = new
+	A.name = "A"
+	var/list/J = list()
+	J[A] = 1
+	J["s"] = 2
+	J["t"] = A
+	J += 5
+	var/list/D = json_decode("{\"b\":1,\"a\":2}")
+	return "[json_encode(J)] [json_encode(alist(2="x", "k"=list(1,2)))] [json_encode(list("a", "b"="x", "a"))] [json_encode(list(/obj/lm_o, /datum/lm_d=1))] [lm_show(D)] [D[1]]"
+
+/world/New()
+	var/list/lines = list()
+	lines += "listmodel_alist_order=[listmodel_alist_order()]"
+	lines += "listmodel_dup_keys=[listmodel_dup_keys()]"
+	lines += "listmodel_insert=[listmodel_insert()]"
+	lines += "listmodel_ops=[listmodel_ops()]"
+	lines += "listmodel_methods=[listmodel_methods()]"
+	lines += "listmodel_json=[listmodel_json()]"
+	text2file(jointext(lines, "\n") + "\n", "oracle_listmodel.txt")
