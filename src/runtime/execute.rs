@@ -3190,11 +3190,16 @@ impl<'a> Vm<'a> {
                 }
                 0x71 | 0x72 | 0x73 => {
                     if op == 0x71 {
+                        // CmpText is `2 -> 1, flag`: it sets the test flag and
+                        // LEAVES the lower operand on the stack. The compiler
+                        // chains `a, b, CmpText, Jz end, c, CmpText, Pop, GetFlag`,
+                        // so popping both and pushing a number corrupted that
+                        // chain and made cmptext() report every pair unequal.
                         let b = stack.pop().unwrap_or(Val::null());
-                        let a = stack.pop().unwrap_or(Val::null());
+                        let a = stack.last().copied().unwrap_or(Val::null());
                         let eq = self.string_of(a.data).to_lowercase()
                             == self.string_of(b.data).to_lowercase();
-                        stack.push(Val::num(if eq { 1.0 } else { 0.0 }));
+                        f.flag = eq;
                     } else {
                         let argc = *words.get(pc).unwrap_or(&0) as usize;
                         pc += 1;
