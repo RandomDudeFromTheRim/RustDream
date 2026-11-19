@@ -1,6 +1,6 @@
-# RUNTIME STATUS — 2026-11-18
+# RUNTIME STATUS — 2026-11-19
 
-## START HERE (current state, 2026-11-18)
+## START HERE (current state, 2026-11-19)
 
 **Goal:** /tg/station running on this runtime, with stock DreamSeeker connecting. The
 runtime must be **64-bit**; 32-bit builds are ruled out.
@@ -10,7 +10,8 @@ runtime must be **64-bit**; 32-bit builds are ruled out.
 A clean 300 s /tg/station boot initializes the whole map and logs **`MC initialized at tick
 127` (195 s)**, with **16,956 runtime errors at 1,015 distinct sites** (silent-fallback sweep,
 after `0f8edf2`). Distinct sites went up on purpose: gaps that used to return null now report.
-The differential suite is at 339/344 (two known `textmath` HTML-entity failures, three N/A).
+The differential suite is at 349/352 (three N/A: two `controlflow` DRIVER rows and `strings`
+T17, where dd.exe itself errors).
 The OpenDream corpus is at 303/467.
 
 **Update 2026-11-19 (after the mob-type and list-storage merges):** MC at tick 132 (182 s),
@@ -91,14 +92,26 @@ preferences, tgui and persistent-client state; no objects or fields are faked fo
   `tag = "mob_[next_mob_id++]"` with `DF_USE_TAG`. This fixed weakref resolution:
   `verb_callback/InvokeAsync` now reaches `on_act_message` → `SSvote.ui_act` →
   `initiate_vote` → `can_vote_start` instead of returning on a null weakref.
-- Vote Restart now works. `GLOB.admin_datums` is global var `852` (confirmed by
-  disassembling `InitGlobaladmin_datums`), not a field on the GLOB datum; the earlier
-  null `field_by_name` result was a diagnostic looking in the wrong place. The real
-  cause was that the built-in client login never copied the client's `ckey` onto the
-  new mob. BYOND does this, and TG's `SSvote.ui_act` reads `voter.ckey` where `usr`
-  is the mob. `call_mob_login()` now sets `mob.ckey` from `client.ckey`, so
-  `forced = !!GLOB.admin_datums[voter.ckey]` is `1` and `initiate_vote` starts the
-  Restart vote. Verified live: stat panel, `who`, OOC and Vote Restart all work.
+- Vote Restart's admin check now works. `vote.dm:430` tests
+  `forced = !!GLOB.admin_datums[voter.ckey]`; `voter` is the player's mob. The runtime
+  used to seed only `client.key`/`client.ckey` at connection, leaving `mob.ckey` null
+  while the admin datum was correctly keyed by `guest`. `src/runtime/state.rs` now
+  implements BYOND's linked identity vars: writing either `mob.key` or `mob.ckey`
+  sets both (`ckey` is canonicalized with `ckey()`), non-text and empty values clear
+  both, comparison is canonical, and a duplicate key clears the other mob's identity.
+  The built-in login (`src/runtime/client.rs`) seeds the pair from the client, so
+  `forced` is `1` and `initiate_vote` starts the Restart vote. Verified live: stat
+  panel, `who`, OOC and Vote Restart all work. Oracle coverage:
+  `tests/probes_diff/keyckey` (8/8 against dd.exe).
+- The same linkage is now used for player transfers: writing `mob.client`,
+  `client.mob`, or either identity var detaches and reattaches the whole link
+  (clearing the old mob, running `Logout()`/`Login()`, reconnect lookup and the kick
+  path). The earlier gap where only the written field changed is fixed, covering
+  TG's `PossessByPlayer` / `new_mob.key = key` paths.
+- `GLOB.vars` still diverges from dd.exe: `GLOB.vars["admin_datums"]` reads back empty
+  and writes do not reach the live global, while dd.exe aliases `.vars` to the live
+  storage. Normal `GLOB.admin_datums` field access is correct and is what the admin and
+  vote code uses; this is tracked as a separate fidelity bug.
 - Remaining Vote/round-end gap: after a successful Restart vote, TG sets
   `SSticker.force_ending` and eventually calls `/world/Reboot()`, which is still a
   stub, so the round-end/reboot path can leave the world in an ending state. Full DM

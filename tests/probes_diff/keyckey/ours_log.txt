@@ -1,0 +1,10 @@
+﻿# ours runtime run log for probe 'keyckey'
+# generated 2026-11-19 14:55:38Z
+[exec] T1: PASS ours=key=Guest|ckey=guest|knull=0|cnull=0 string
+[exec] T2: PASS ours=key=MiXeD_Key!|ckey=mixedkey string
+[exec] T3: PASS ours=null=//1/1|empty=//1/1|num=//1/1 string
+[exec] T4: PASS ours=klen=3|clen=0|cnull=0 string
+[exec] T5: PASS ours=key=VarsKey|ckey=varskey|ckeywrite=VarsCkey/varsckey string
+[exec] T6: PASS ours=a=//1|b=Dup/dup string
+[exec] T7: PASS ours=key=A_B-1|ckey=ab1 string
+[exec] T8: PASS ours=aklen=0|aknull=1|acklen=0|acknull=1|bklen=3|bknull=0|bcklen=0|bcknull=0 string

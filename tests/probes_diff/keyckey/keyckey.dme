@@ -1,0 +1,70 @@
+// mob key/ckey linkage differential probe (dd.exe 516.1667).
+// key and ckey are one identity: either assignment updates both, non-text and
+// empty clear both, and a duplicate key clears the mob that held it.
+
+/mob/m
+
+/proc/t1()
+	var/mob/m/M = new
+	M.key = "Guest"
+	return "key=[M.key]|ckey=[M.ckey]|knull=[isnull(M.key)]|cnull=[isnull(M.ckey)]"
+
+/proc/t2()
+	var/mob/m/M = new
+	M.ckey = "MiXeD_Key!"
+	return "key=[M.key]|ckey=[M.ckey]"
+
+/proc/t3()
+	var/mob/m/M = new
+	M.key = "Guest"
+	M.key = null
+	var/a = "null=[M.key]/[M.ckey]/[isnull(M.key)]/[isnull(M.ckey)]"
+	M.key = "Guest"
+	M.key = 123
+	var/b = "num=[M.key]/[M.ckey]/[isnull(M.key)]/[isnull(M.ckey)]"
+	M.ckey = "Guest"
+	M.ckey = ""
+	return "[a]|empty=[M.key]/[M.ckey]/[isnull(M.key)]/[isnull(M.ckey)]|[b]"
+
+/proc/t4()
+	var/mob/m/M = new
+	M.key = "   "
+	return "klen=[length(M.key)]|clen=[length(M.ckey)]|cnull=[isnull(M.ckey)]"
+
+/proc/t5()
+	var/mob/m/M = new
+	M.vars["key"] = "VarsKey"
+	var/a = "key=[M.key]|ckey=[M.ckey]"
+	M.vars["ckey"] = "VarsCkey"
+	return "[a]|ckeywrite=[M.key]/[M.ckey]"
+
+/proc/t6()
+	var/mob/m/A = new
+	var/mob/m/B = new
+	A.key = "Dup"
+	B.key = "Dup"
+	return "a=[A.key]/[A.ckey]/[isnull(A.key)]|b=[B.key]/[B.ckey]"
+
+/proc/t7()
+	var/mob/m/M = new
+	M.key = "A_B-1"
+	return "key=[M.key]|ckey=[M.ckey]"
+
+/proc/t8()
+	var/mob/m/A = new
+	var/mob/m/B = new
+	A.key = "   "
+	B.key = "   "
+	return "aklen=[length(A.key)]|aknull=[isnull(A.key)]|acklen=[length(A.ckey)]|acknull=[isnull(A.ckey)]|bklen=[length(B.key)]|bknull=[isnull(B.key)]|bcklen=[length(B.ckey)]|bcknull=[isnull(B.ckey)]"
+
+/world/New()
+	var/f = "oracle_keyckey.txt"
+	text2file("T1=[t1()]\n", f)
+	text2file("T2=[t2()]\n", f)
+	text2file("T3=[t3()]\n", f)
+	text2file("T4=[t4()]\n", f)
+	text2file("T5=[t5()]\n", f)
+	text2file("T6=[t6()]\n", f)
+	text2file("T7=[t7()]\n", f)
+	text2file("T8=[t8()]\n", f)
+	world.log << "KEYCKEY_DONE"

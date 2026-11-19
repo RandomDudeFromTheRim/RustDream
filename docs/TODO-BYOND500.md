@@ -55,6 +55,14 @@ coordinate reproduced. This is the gate to a real headless round.
 
 ## P4 — Runtime correctness/performance cleanup
 
+- [x] Mob binding transfer: `mob.key`/`mob.ckey` are canonicalized as one identity pair;
+      writes to `mob.client`, `mob.key`/`mob.ckey` and `client.mob` now share one detach/attach
+      path (old `Logout()`, new `client.mob`/`statobj`/`eye`, then `Login()`). The live round-3
+      oracle also fixed the kick path (`/client/Del` before `Logout()`) and reattaching after
+      `client.mob = null`. Covered by `tests/probes_diff/keyckey` and live DreamSeeker probes.
+- [ ] `GLOB.vars` aliasing: dd.exe makes `.vars` on a global datum read/write the live global
+      slot; this runtime builds a detached copy, so `GLOB.vars["admin_datums"]` is empty.
+      Normal field access is unaffected.
 - [ ] Associate-list model remaining edges: typed iteration/aliasing, `Cut`/`Copy` on mixed
       positional/assoc lists, `+=` aliasing; extend `probe/assocdiag` into the differential suite.
 - [ ] Icon/image system gaps: icon animation delays, image appearance coverage, GAGS; compare with

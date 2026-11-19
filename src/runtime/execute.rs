@@ -1747,7 +1747,14 @@ impl<'a> Vm<'a> {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
-                                vars_set(f, proxy, idx.data, value);
+                                let handled = match proxy {
+                                    VarProxy::Obj(owner) => self
+                                        .assign_player_field(f, owner, idx.data, value, depth)?,
+                                    VarProxy::World => false,
+                                };
+                                if !handled {
+                                    vars_set(f, proxy, idx.data, value);
+                                }
                             }
                         } else {
                             f.lists().index_set(lst.data, idx, value);
@@ -3620,6 +3627,26 @@ impl<'a> Vm<'a> {
         {
             self.write_appearance(f, owner as u32, value);
             return Ok(());
+        }
+        if let Var::Field(id) = var
+            && let Some(owner) = field_target(f)
+            && self.assign_player_field(f, owner as u32, id, value, depth)?
+        {
+            return Ok(());
+        }
+        // `M.vars["key"] = value` reaches `set_var` through the vars proxy; run
+        // the same player-linkage path so `.vars` writes behave like `M.key`.
+        if matches!(var, Var::CacheIndex) {
+            let list = f.cache.get();
+            let proxy = f.vars_proxies.borrow().get(&list.data).copied();
+            if list.tag == 0x28
+                && let Some(VarProxy::Obj(owner)) = proxy
+            {
+                let key = f.cache_key.get();
+                if key.tag == 0x06 && self.assign_player_field(f, owner, key.data, value, depth)? {
+                    return Ok(());
+                }
+            }
         }
         set_var(f, var, value);
         Ok(())
