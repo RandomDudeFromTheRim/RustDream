@@ -260,6 +260,10 @@ python tests/opendream/run_od.py -j 8
 ### Workflow that works
 
 1. Pick a site from `--error-sites` and read its call chain and source line.
+   Then read the DM reference entry for every built-in involved
+   (`python tools/scripts/dmref.py /list/proc/Insert`). It documents most quirks, and it
+   would have caught the `Insert` and `alist`-order bugs on sight. Other local sources
+   (OpenDream, crate sources) are listed in `docs/MATERIALS.md`.
 2. Reduce it to a probe and run it under both engines: `dd.exe <probe>.dmb -trusted`,
    grepping `world.log` lines, against `byond-dmb.exe <probe>.dmb --auto --boot --quiet`.
 3. If the probe agrees but tg still fails, add temporary `world.log` lines to tg tagged
