@@ -12,6 +12,7 @@ mod icons;
 mod lists;
 mod movement;
 mod native;
+mod pure;
 pub(crate) mod progress;
 mod regex;
 mod round;

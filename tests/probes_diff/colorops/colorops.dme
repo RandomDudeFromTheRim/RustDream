@@ -1,0 +1,1822 @@
+// colorops differential probe, generated from a case list.
+// Each c<n> runs standalone under --exec; /world/New writes oracle_colorops.txt.
+
+/proc/nan()
+	var/x = 1e38
+	x *= 1e10
+	return x - x
+
+/proc/c1()
+	return "hsv(0,100,100)=[rgb(0,100,100, space=COLORSPACE_HSV)]"
+
+/proc/c2()
+	return "hsv(120,100,100)=[rgb(120,100,100, space=COLORSPACE_HSV)]"
+
+/proc/c3()
+	return "hsv(240,100,50)=[rgb(240,100,50, space=COLORSPACE_HSV)]"
+
+/proc/c4()
+	return "hsv(60,50,100)=[rgb(60,50,100, space=COLORSPACE_HSV)]"
+
+/proc/c5()
+	return "hsv(360,100,100)=[rgb(360,100,100, space=COLORSPACE_HSV)]"
+
+/proc/c6()
+	return "hsv(400,100,100)=[rgb(400,100,100, space=COLORSPACE_HSV)]"
+
+/proc/c7()
+	return "hsv(-60,100,100)=[rgb(-60,100,100, space=COLORSPACE_HSV)]"
+
+/proc/c8()
+	return "hsv(30,150,100)=[rgb(30,150,100, space=COLORSPACE_HSV)]"
+
+/proc/c9()
+	return "hsv(30,-10,100)=[rgb(30,-10,100, space=COLORSPACE_HSV)]"
+
+/proc/c10()
+	return "hsv(30,100,150)=[rgb(30,100,150, space=COLORSPACE_HSV)]"
+
+/proc/c11()
+	return "hsv(33.3,77.7,55.5)=[rgb(33.3,77.7,55.5, space=COLORSPACE_HSV)]"
+
+/proc/c12()
+	return "hsv(200,0,40)=[rgb(200,0,40, space=COLORSPACE_HSV)]"
+
+/proc/c13()
+	return "hsv(0,0,0)=[rgb(0,0,0, space=COLORSPACE_HSV)]"
+
+/proc/c14()
+	return "hsv(300,100,0.5)=[rgb(300,100,0.5, space=COLORSPACE_HSV)]"
+
+/proc/c15()
+	return "hsv(359.9,100,100)=[rgb(359.9,100,100, space=COLORSPACE_HSV)]"
+
+/proc/c16()
+	return "hsv(12.5,50.5,99.9)=[rgb(12.5,50.5,99.9, space=COLORSPACE_HSV)]"
+
+/proc/c17()
+	return "hsl(0,100,50)=[rgb(0,100,50, space=COLORSPACE_HSL)]"
+
+/proc/c18()
+	return "hsl(120,100,25)=[rgb(120,100,25, space=COLORSPACE_HSL)]"
+
+/proc/c19()
+	return "hsl(210,50,75)=[rgb(210,50,75, space=COLORSPACE_HSL)]"
+
+/proc/c20()
+	return "hsl(0,0,100)=[rgb(0,0,100, space=COLORSPACE_HSL)]"
+
+/proc/c21()
+	return "hsl(45.5,66.6,33.3)=[rgb(45.5,66.6,33.3, space=COLORSPACE_HSL)]"
+
+/proc/c22()
+	return "hsl(300,100,100)=[rgb(300,100,100, space=COLORSPACE_HSL)]"
+
+/proc/c23()
+	return "hsl(15,100,0)=[rgb(15,100,0, space=COLORSPACE_HSL)]"
+
+/proc/c24()
+	return "hsl(400,50,50)=[rgb(400,50,50, space=COLORSPACE_HSL)]"
+
+/proc/c25()
+	return "hsl(30,120,50)=[rgb(30,120,50, space=COLORSPACE_HSL)]"
+
+/proc/c26()
+	return "hsl(30,50,-5)=[rgb(30,50,-5, space=COLORSPACE_HSL)]"
+
+/proc/c27()
+	return "hcy(0,100,50)=[rgb(0,100,50, space=COLORSPACE_HCY)]"
+
+/proc/c28()
+	return "hcy(120,100,50)=[rgb(120,100,50, space=COLORSPACE_HCY)]"
+
+/proc/c29()
+	return "hcy(240,50,50)=[rgb(240,50,50, space=COLORSPACE_HCY)]"
+
+/proc/c30()
+	return "hcy(60,100,100)=[rgb(60,100,100, space=COLORSPACE_HCY)]"
+
+/proc/c31()
+	return "hcy(300,30,20)=[rgb(300,30,20, space=COLORSPACE_HCY)]"
+
+/proc/c32()
+	return "hcy(15.5,80,60)=[rgb(15.5,80,60, space=COLORSPACE_HCY)]"
+
+/proc/c33()
+	return "hcy(0,0,50)=[rgb(0,0,50, space=COLORSPACE_HCY)]"
+
+/proc/c34()
+	return "hcy(180,100,10)=[rgb(180,100,10, space=COLORSPACE_HCY)]"
+
+/proc/c35()
+	return "hcy(90,100,90)=[rgb(90,100,90, space=COLORSPACE_HCY)]"
+
+/proc/c36()
+	return "hcy(420,100,50)=[rgb(420,100,50, space=COLORSPACE_HCY)]"
+
+/proc/c37()
+	return "hcy(30,150,50)=[rgb(30,150,50, space=COLORSPACE_HCY)]"
+
+/proc/c38()
+	return "hsva(0,100,100,128)=[rgb(0,100,100,128, COLORSPACE_HSV)]"
+
+/proc/c39()
+	return "hsva(0,100,100,300)=[rgb(0,100,100,300, COLORSPACE_HSV)]"
+
+/proc/c40()
+	return "hsva(0,100,100,-5)=[rgb(0,100,100,-5, COLORSPACE_HSV)]"
+
+/proc/c41()
+	return "hsva(0,100,100,127.6)=[rgb(0,100,100,127.6, COLORSPACE_HSV)]"
+
+/proc/c42()
+	return "hsva(0,100,100,255)=[rgb(0,100,100,255, COLORSPACE_HSV)]"
+
+/proc/c43()
+	return "hsva(0,100,100,0)=[rgb(0,100,100,0, COLORSPACE_HSV)]"
+
+/proc/c44()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(0,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(0,100,100)=[.]"
+
+/proc/c45()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(120,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(120,100,100)=[.]"
+
+/proc/c46()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(240,100,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(240,100,50)=[.]"
+
+/proc/c47()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(60,50,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(60,50,100)=[.]"
+
+/proc/c48()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(360,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(360,100,100)=[.]"
+
+/proc/c49()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(400,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(400,100,100)=[.]"
+
+/proc/c50()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(-60,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(-60,100,100)=[.]"
+
+/proc/c51()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(30,150,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(30,150,100)=[.]"
+
+/proc/c52()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(30,-10,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(30,-10,100)=[.]"
+
+/proc/c53()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(30,100,150)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(30,100,150)=[.]"
+
+/proc/c54()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(33.3,77.7,55.5)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(33.3,77.7,55.5)=[.]"
+
+/proc/c55()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(200,0,40)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(200,0,40)=[.]"
+
+/proc/c56()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(0,0,0)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(0,0,0)=[.]"
+
+/proc/c57()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(300,100,0.5)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(300,100,0.5)=[.]"
+
+/proc/c58()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(359.9,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(359.9,100,100)=[.]"
+
+/proc/c59()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(12.5,50.5,99.9)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(12.5,50.5,99.9)=[.]"
+
+/proc/c60()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(-400,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(-400,100,100)=[.]"
+
+/proc/c61()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(720,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(720,100,100)=[.]"
+
+/proc/c62()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(1e6,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(1e6,100,100)=[.]"
+
+/proc/c63()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(180,50,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsv(180,50,50)=[.]"
+
+/proc/c64()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(0,100,100,128)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt hsv(0,100,100,128)=[.]"
+
+/proc/c65()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(0,100,100,300)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt hsv(0,100,100,300)=[.]"
+
+/proc/c66()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(0,100,100,-5)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt hsv(0,100,100,-5)=[.]"
+
+/proc/c67()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(0,100,100,127.6)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt hsv(0,100,100,127.6)=[.]"
+
+/proc/c68()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(0,100,100,0.5)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt hsv(0,100,100,0.5)=[.]"
+
+/proc/c69()
+	var/s = COLORSPACE_HSV
+	var/list/v = list(0,100,100,null)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt hsv(0,100,100,null)=[.]"
+
+/proc/c70()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(0,100,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(0,100,50)=[.]"
+
+/proc/c71()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(120,100,25)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(120,100,25)=[.]"
+
+/proc/c72()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(210,50,75)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(210,50,75)=[.]"
+
+/proc/c73()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(0,0,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(0,0,100)=[.]"
+
+/proc/c74()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(45.5,66.6,33.3)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(45.5,66.6,33.3)=[.]"
+
+/proc/c75()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(300,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(300,100,100)=[.]"
+
+/proc/c76()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(15,100,0)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(15,100,0)=[.]"
+
+/proc/c77()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(400,50,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(400,50,50)=[.]"
+
+/proc/c78()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(30,120,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(30,120,50)=[.]"
+
+/proc/c79()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(30,50,-5)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(30,50,-5)=[.]"
+
+/proc/c80()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(270,40,60)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(270,40,60)=[.]"
+
+/proc/c81()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(100,100,49.9)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hsl(100,100,49.9)=[.]"
+
+/proc/c82()
+	var/s = COLORSPACE_HSL
+	var/list/v = list(330,10,90,77.7)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt hsl(330,10,90,77.7)=[.]"
+
+/proc/c83()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(0,100,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(0,100,50)=[.]"
+
+/proc/c84()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(120,100,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(120,100,50)=[.]"
+
+/proc/c85()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(240,50,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(240,50,50)=[.]"
+
+/proc/c86()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(60,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(60,100,100)=[.]"
+
+/proc/c87()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(300,30,20)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(300,30,20)=[.]"
+
+/proc/c88()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(15.5,80,60)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(15.5,80,60)=[.]"
+
+/proc/c89()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(0,0,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(0,0,50)=[.]"
+
+/proc/c90()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(180,100,10)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(180,100,10)=[.]"
+
+/proc/c91()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(90,100,90)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(90,100,90)=[.]"
+
+/proc/c92()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(420,100,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(420,100,50)=[.]"
+
+/proc/c93()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(30,150,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(30,150,50)=[.]"
+
+/proc/c94()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(200,70,40)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(200,70,40)=[.]"
+
+/proc/c95()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(330,100,30)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(330,100,30)=[.]"
+
+/proc/c96()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(45,100,80)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(45,100,80)=[.]"
+
+/proc/c97()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(150,60,70)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(150,60,70)=[.]"
+
+/proc/c98()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(0,100,100)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(0,100,100)=[.]"
+
+/proc/c99()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(120,100,0)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(120,100,0)=[.]"
+
+/proc/c100()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(60,100,50)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(60,100,50)=[.]"
+
+/proc/c101()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(240,100,11.4)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(240,100,11.4)=[.]"
+
+/proc/c102()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(240,100,12)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt hcy(240,100,12)=[.]"
+
+/proc/c103()
+	var/s = COLORSPACE_HCY
+	var/list/v = list(270,55,25,200)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt hcy(270,55,25,200)=[.]"
+
+/proc/c104()
+	var/s = COLORSPACE_RGB
+	var/list/v = list(255,0,128)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt rgb(255,0,128)=[.]"
+
+/proc/c105()
+	var/s = COLORSPACE_RGB
+	var/list/v = list(300,-5,127.6)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt rgb(300,-5,127.6)=[.]"
+
+/proc/c106()
+	var/s = COLORSPACE_RGB
+	var/list/v = list(10.9,20.5,30.4)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt rgb(10.9,20.5,30.4)=[.]"
+
+/proc/c107()
+	var/s = COLORSPACE_RGB
+	var/list/v = list(10,20,30,null)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt rgb(10,20,30,null)=[.]"
+
+/proc/c108()
+	var/s = COLORSPACE_RGB
+	var/list/v = list(10,20,30,40.9)
+	. = rgb(v[1], v[2], v[3], v[4], space=s)
+	return "rt rgb(10,20,30,40.9)=[.]"
+
+/proc/c109()
+	var/s = COLORSPACE_RGB
+	var/list/v = list(-1,256,0.999)
+	. = rgb(v[1], v[2], v[3], space=s)
+	return "rt rgb(-1,256,0.999)=[.]"
+
+/proc/c110()
+	var/s = COLORSPACE_HSL
+	var/h = 0
+	. = rgb(h,100,50,null,s)
+	return "rt 5arg=[.]"
+
+/proc/c111()
+	var/s = COLORSPACE_HSL
+	var/h = 0
+	. = rgb(h,100,50,64,s)
+	return "rt 5arg alpha=[.]"
+
+/proc/c112()
+	var/h = 120
+	. = rgb(h=h, s=100, v=100)
+	return "rt named hsv=[.]"
+
+/proc/c113()
+	var/h = 120
+	. = rgb(h=h, c=100, y=50)
+	return "rt named hcy=[.]"
+
+/proc/c114()
+	var/r = 10
+	. = rgb(red=r, green=20, blue=30, alpha=40)
+	return "rt named rgba=[.]"
+
+/proc/c115()
+	var/s = COLORSPACE_RGB
+	. = rgb(255,0,128, space=s)
+	return "rgbex(255,0,128)=[.]"
+
+/proc/c116()
+	var/s = COLORSPACE_RGB
+	. = rgb(300,-5,127.6, space=s)
+	return "rgbex(300,-5,127.6)=[.]"
+
+/proc/c117()
+	var/s = COLORSPACE_RGB
+	. = rgb(10.9,20.5,30.4, space=s)
+	return "rgbex(10.9,20.5,30.4)=[.]"
+
+/proc/c118()
+	var/s = COLORSPACE_RGB
+	. = rgb(10,20,30,null, space=s)
+	return "rgbex(10,20,30,null)=[.]"
+
+/proc/c119()
+	return "rgb5 null alpha=[rgb(0,100,50,null,COLORSPACE_HSL)]"
+
+/proc/c120()
+	var/s = COLORSPACE_HSV
+	. = rgb(0,100,100, space=s)
+	return "rgb var space hsv=[.]"
+
+/proc/c121()
+	var/x = null
+	. = rgb(x,100,100, space=COLORSPACE_HSV)
+	return "rgb null comp=[.]"
+
+/proc/c122()
+	var/x = "120"
+	. = rgb(x,100,100, space=COLORSPACE_HSV)
+	return "rgb text comp=[.]"
+
+/proc/c123()
+	var/s = 7
+	. = rgb(0,100,100, space=s)
+	return "rgb bad space=[.]"
+
+/proc/c124()
+	var/s = -1
+	. = rgb(10,20,30, space=s)
+	return "rgb neg space=[.]"
+
+/proc/c125()
+	return "rgb plain round=[rgb(10.9,20.5,30.4)]"
+
+/proc/c126()
+	return "rgb named hsv=[rgb(h=120, s=100, v=100)]"
+
+/proc/c127()
+	return "rgb named hsl=[rgb(h=120, s=100, l=50)]"
+
+/proc/c128()
+	return "rgb named rgb=[rgb(red=10, green=20, blue=30, alpha=40)]"
+
+/proc/c129()
+	return "rgb named y=[rgb(h=120, c=100, y=50)]"
+
+/proc/c130()
+	return "rgb2num hsv roundtrip=[jointext(rgb2num(rgb(33.3,77.7,55.5, space=COLORSPACE_HSV), COLORSPACE_HSV), ",")]"
+
+/proc/c131()
+	var/a = null
+	. = rgb(red=10, green=20, blue=30, alpha=a)
+	return "rt rgba alpha null=[.]"
+
+/proc/c132()
+	var/a = 300.7
+	. = rgb(red=-4, green=255.9, blue=30, alpha=a)
+	return "rt rgba clamp=[.]"
+
+/proc/c133()
+	return "gradient('red','black',0.2)=[gradient("red","black",0.2)]"
+
+/proc/c134()
+	return "gradient('red','black',0)=[gradient("red","black",0)]"
+
+/proc/c135()
+	return "gradient('red','black',1)=[gradient("red","black",1)]"
+
+/proc/c136()
+	return "gradient('red','black',0.5)=[gradient("red","black",0.5)]"
+
+/proc/c137()
+	return "gradient('red','black',-0.5)=[gradient("red","black",-0.5)]"
+
+/proc/c138()
+	return "gradient('red','black',1.5)=[gradient("red","black",1.5)]"
+
+/proc/c139()
+	return "gradient('#ff000080','#0000ff',0.5)=[gradient("#ff000080","#0000ff",0.5)]"
+
+/proc/c140()
+	return "gradient(0,'red',1,'blue',0.25)=[gradient(0,"red",1,"blue",0.25)]"
+
+/proc/c141()
+	return "gradient(0,'red',0.5,'lime',1,'blue',0.75)=[gradient(0,"red",0.5,"lime",1,"blue",0.75)]"
+
+/proc/c142()
+	return "gradient('red','lime','blue',0.75)=[gradient("red","lime","blue",0.75)]"
+
+/proc/c143()
+	return "gradient('red','lime','blue',0.25)=[gradient("red","lime","blue",0.25)]"
+
+/proc/c144()
+	return "gradient(0,'red',1,'blue','loop',1.25)=[gradient(0,"red",1,"blue","loop",1.25)]"
+
+/proc/c145()
+	return "gradient(0,'red',1,'blue','loop',-0.25)=[gradient(0,"red",1,"blue","loop",-0.25)]"
+
+/proc/c146()
+	return "gradient(0,'red',1,'blue',space=COLORSPACE_HSV,index=0.5)=[gradient(0,"red",1,"blue",space=COLORSPACE_HSV,index=0.5)]"
+
+/proc/c147()
+	return "gradient(0,'red',1,'blue',space=COLORSPACE_HSL,index=0.5)=[gradient(0,"red",1,"blue",space=COLORSPACE_HSL,index=0.5)]"
+
+/proc/c148()
+	return "gradient(0,'red',1,'blue',space=COLORSPACE_HCY,index=0.5)=[gradient(0,"red",1,"blue",space=COLORSPACE_HCY,index=0.5)]"
+
+/proc/c149()
+	return "gradient(0,'#f00',3,'#0ff',6,'#f00','loop',space=COLORSPACE_HSL,index=10)=[gradient(0,"#f00",3,"#0ff",6,"#f00","loop",space=COLORSPACE_HSL,index=10)]"
+
+/proc/c150()
+	return "gradient(0.5,'red',0.5,'white','loop',0.25)=[gradient(0.5,"red",0.5,"white","loop",0.25)]"
+
+/proc/c151()
+	return "gradient(0.5,'red',0.5,'white','loop',0.75)=[gradient(0.5,"red",0.5,"white","loop",0.75)]"
+
+/proc/c152()
+	return "gradient(0.5,'red',0.5,'white',0.5)=[gradient(0.5,"red",0.5,"white",0.5)]"
+
+/proc/c153()
+	return "gradient(0.1,'#f00',0.3,'#ff0',0.4,0.6,'#008000',0.7,0.9,'#00f',0.5)=[gradient(0.1,"#f00",0.3,"#ff0",0.4,0.6,"#008000",0.7,0.9,"#00f",0.5)]"
+
+/proc/c154()
+	return "gradient(0.1,'#f00',0.3,'#ff0',0.4,0.6,'#008000',0.7,0.9,'#00f',0.05)=[gradient(0.1,"#f00",0.3,"#ff0",0.4,0.6,"#008000",0.7,0.9,"#00f",0.05)]"
+
+/proc/c155()
+	return "gradient(0.1,'#f00',0.3,'#ff0',0.4,0.6,'#008000',0.7,0.9,'#00f',0.8)=[gradient(0.1,"#f00",0.3,"#ff0",0.4,0.6,"#008000",0.7,0.9,"#00f",0.8)]"
+
+/proc/c156()
+	return "gradient('red',0.5)=[gradient("red",0.5)]"
+
+/proc/c157()
+	return "gradient(0, 'red', 2, 'blue', 1)=[gradient(0, "red", 2, "blue", 1)]"
+
+/proc/c158()
+	return "gradient('#102030','#405060',0.333)=[gradient("#102030","#405060",0.333)]"
+
+/proc/c159()
+	return "gradient('#000','#fff',0.5)=[gradient("#000","#fff",0.5)]"
+
+/proc/c160()
+	return "gradient('#00000000','#ffffffff',0.5)=[gradient("#00000000","#ffffffff",0.5)]"
+
+/proc/c161()
+	return "gradient('red','#0000ff80',0.5)=[gradient("red","#0000ff80",0.5)]"
+
+/proc/c162()
+	return "gradient(1,'red',0,'blue',0.5)=[gradient(1,"red",0,"blue",0.5)]"
+
+/proc/c163()
+	return "gradient('red','blue',index=0.3)=[gradient("red","blue",index=0.3)]"
+
+/proc/c164()
+	return "gradient(0,'red',1,'blue','space'=COLORSPACE_HSV,index=0.5)=[gradient(0,"red",1,"blue","space"=COLORSPACE_HSV,index=0.5)]"
+
+/proc/c165()
+	return "gradient('red','blue',null)=[gradient("red","blue",null)]"
+
+/proc/c166()
+	return "gradient('red','blue','0.5')=[gradient("red","blue","0.5")]"
+
+/proc/c167()
+	return "gradient(0,'#ff0000',1,'#00ffff',space=COLORSPACE_HSV,index=0.5)=[gradient(0,"#ff0000",1,"#00ffff",space=COLORSPACE_HSV,index=0.5)]"
+
+/proc/c168()
+	return "gradient(0,'#ff0000',1,'#ff00ff',space=COLORSPACE_HSV,index=0.5)=[gradient(0,"#ff0000",1,"#ff00ff",space=COLORSPACE_HSV,index=0.5)]"
+
+/proc/c169()
+	. = gradient("notacolor","blue",0.5)
+	return "gradient bad color=[.]"
+
+/proc/c170()
+	. = gradient(0.2, 0.5)
+	return "gradient two nums=[.]"
+
+/proc/c171()
+	var/list/G = list(0,"red",1,"blue")
+	var/i = 0.3
+	. = gradient(G, i)
+	return "glist list(0,'red',1,'blue') @0.3=[.]"
+
+/proc/c172()
+	var/list/G = list("red","blue")
+	var/i = 0.75
+	. = gradient(G, i)
+	return "glist list('red','blue') @0.75=[.]"
+
+/proc/c173()
+	var/list/G = list(0,"red",1,"blue","loop")
+	var/i = 1.3
+	. = gradient(G, i)
+	return "glist list(0,'red',1,'blue','loop') @1.3=[.]"
+
+/proc/c174()
+	var/list/G = list(0,"red",1,"blue","space"=COLORSPACE_HSV)
+	var/i = 0.5
+	. = gradient(G, i)
+	return "glist list(0,'red',1,'blue','space'=COLORSPACE_HSV) @0.5=[.]"
+
+/proc/c175()
+	var/list/G = list(0.5,"red",0.5,"white","loop")
+	var/i = 0.6
+	. = gradient(G, i)
+	return "glist list(0.5,'red',0.5,'white','loop') @0.6=[.]"
+
+/proc/c176()
+	var/list/G = list()
+	var/i = 0.5
+	. = gradient(G, i)
+	return "glist list() @0.5=[.]"
+
+/proc/c177()
+	var/list/G = list("red")
+	var/i = 0.5
+	. = gradient(G, i)
+	return "glist list('red') @0.5=[.]"
+
+/proc/c178()
+	var/list/G = list(0, "red", 1, "#00ff0080")
+	var/i = 0.5
+	. = gradient(G, i)
+	return "glist list(0, 'red', 1, '#00ff0080') @0.5=[.]"
+
+/proc/c179()
+	var/list/G = list("loop","red","blue")
+	var/i = 1.5
+	. = gradient(G, i)
+	return "glist list('loop','red','blue') @1.5=[.]"
+
+/proc/c180()
+	var/list/G = list(0,"red",1,"blue")
+	var/i = null
+	. = gradient(G, i)
+	return "glist list(0,'red',1,'blue') @null=[.]"
+
+/proc/c181()
+	var/G = "red"
+	. = gradient(G, 0.5)
+	return "glist not list=[.]"
+
+/proc/c182()
+	var/list/A = list(0,"red",1,"blue",0.5)
+	. = gradient(arglist(A))
+	return "gradient arglist=[.]"
+
+/proc/c183()
+	var/rgb1 = "#FF6464"
+	var/rgb2 = "#E0E0E0"
+	var/amount = 0.6
+	. = gradient(0, rgb1, 1, rgb2, "loop", amount)
+	return "tg rgb_gradient=[.]"
+
+/proc/c184()
+	var/i = 0.25
+	. = gradient(1,"red",0,"blue", i)
+	return "grt (1,'red',0,'blue') @0.25=[.]"
+
+/proc/c185()
+	var/list/G = list(1,"red",0,"blue")
+	. = gradient(G, 0.25)
+	return "glrt (1,'red',0,'blue') @0.25=[.]"
+
+/proc/c186()
+	var/i = 0.75
+	. = gradient(0,"red",0.5,1,"blue", i)
+	return "grt (0,'red',0.5,1,'blue') @0.75=[.]"
+
+/proc/c187()
+	var/list/G = list(0,"red",0.5,1,"blue")
+	. = gradient(G, 0.75)
+	return "glrt (0,'red',0.5,1,'blue') @0.75=[.]"
+
+/proc/c188()
+	var/i = 0.25
+	. = gradient(0,"red",0.5,1,"blue", i)
+	return "grt (0,'red',0.5,1,'blue') @0.25=[.]"
+
+/proc/c189()
+	var/list/G = list(0,"red",0.5,1,"blue")
+	. = gradient(G, 0.25)
+	return "glrt (0,'red',0.5,1,'blue') @0.25=[.]"
+
+/proc/c190()
+	var/i = 0.25
+	. = gradient("red",0.5,"blue", i)
+	return "grt ('red',0.5,'blue') @0.25=[.]"
+
+/proc/c191()
+	var/list/G = list("red",0.5,"blue")
+	. = gradient(G, 0.25)
+	return "glrt ('red',0.5,'blue') @0.25=[.]"
+
+/proc/c192()
+	var/i = 0.75
+	. = gradient("red",0.5,"blue", i)
+	return "grt ('red',0.5,'blue') @0.75=[.]"
+
+/proc/c193()
+	var/list/G = list("red",0.5,"blue")
+	. = gradient(G, 0.75)
+	return "glrt ('red',0.5,'blue') @0.75=[.]"
+
+/proc/c194()
+	var/i = 0.5
+	. = gradient(0,"red","blue",1,"lime", i)
+	return "grt (0,'red','blue',1,'lime') @0.5=[.]"
+
+/proc/c195()
+	var/list/G = list(0,"red","blue",1,"lime")
+	. = gradient(G, 0.5)
+	return "glrt (0,'red','blue',1,'lime') @0.5=[.]"
+
+/proc/c196()
+	var/i = 0.25
+	. = gradient(0,"red","blue",1,"lime", i)
+	return "grt (0,'red','blue',1,'lime') @0.25=[.]"
+
+/proc/c197()
+	var/list/G = list(0,"red","blue",1,"lime")
+	. = gradient(G, 0.25)
+	return "glrt (0,'red','blue',1,'lime') @0.25=[.]"
+
+/proc/c198()
+	var/i = 0.25
+	. = gradient(0.5,"red",1,"blue", i)
+	return "grt (0.5,'red',1,'blue') @0.25=[.]"
+
+/proc/c199()
+	var/list/G = list(0.5,"red",1,"blue")
+	. = gradient(G, 0.25)
+	return "glrt (0.5,'red',1,'blue') @0.25=[.]"
+
+/proc/c200()
+	var/i = 0.75
+	. = gradient(0,"red",0.5,"blue", i)
+	return "grt (0,'red',0.5,'blue') @0.75=[.]"
+
+/proc/c201()
+	var/list/G = list(0,"red",0.5,"blue")
+	. = gradient(G, 0.75)
+	return "glrt (0,'red',0.5,'blue') @0.75=[.]"
+
+/proc/c202()
+	var/i = 3
+	. = gradient(0,"red",2,"blue","loop", i)
+	return "grt (0,'red',2,'blue','loop') @3=[.]"
+
+/proc/c203()
+	var/list/G = list(0,"red",2,"blue","loop")
+	. = gradient(G, 3)
+	return "glrt (0,'red',2,'blue','loop') @3=[.]"
+
+/proc/c204()
+	var/i = -0.5
+	. = gradient(0,"red",2,"blue","loop", i)
+	return "grt (0,'red',2,'blue','loop') @-0.5=[.]"
+
+/proc/c205()
+	var/list/G = list(0,"red",2,"blue","loop")
+	. = gradient(G, -0.5)
+	return "glrt (0,'red',2,'blue','loop') @-0.5=[.]"
+
+/proc/c206()
+	var/i = -2.5
+	. = gradient(0,"red",2,"blue","loop", i)
+	return "grt (0,'red',2,'blue','loop') @-2.5=[.]"
+
+/proc/c207()
+	var/list/G = list(0,"red",2,"blue","loop")
+	. = gradient(G, -2.5)
+	return "glrt (0,'red',2,'blue','loop') @-2.5=[.]"
+
+/proc/c208()
+	var/i = 1.0
+	. = gradient(0.25,"red",0.75,"blue","loop", i)
+	return "grt (0.25,'red',0.75,'blue','loop') @1.0=[.]"
+
+/proc/c209()
+	var/list/G = list(0.25,"red",0.75,"blue","loop")
+	. = gradient(G, 1.0)
+	return "glrt (0.25,'red',0.75,'blue','loop') @1.0=[.]"
+
+/proc/c210()
+	var/i = 0.1
+	. = gradient(0.25,"red",0.75,"blue","loop", i)
+	return "grt (0.25,'red',0.75,'blue','loop') @0.1=[.]"
+
+/proc/c211()
+	var/list/G = list(0.25,"red",0.75,"blue","loop")
+	. = gradient(G, 0.1)
+	return "glrt (0.25,'red',0.75,'blue','loop') @0.1=[.]"
+
+/proc/c212()
+	var/i = 0.5
+	. = gradient("#ff0000ff","#0000ffff", i)
+	return "grt ('#ff0000ff','#0000ffff') @0.5=[.]"
+
+/proc/c213()
+	var/list/G = list("#ff0000ff","#0000ffff")
+	. = gradient(G, 0.5)
+	return "glrt ('#ff0000ff','#0000ffff') @0.5=[.]"
+
+/proc/c214()
+	var/i = 0.5
+	. = gradient("gray","silver", i)
+	return "grt ('gray','silver') @0.5=[.]"
+
+/proc/c215()
+	var/list/G = list("gray","silver")
+	. = gradient(G, 0.5)
+	return "glrt ('gray','silver') @0.5=[.]"
+
+/proc/c216()
+	var/i = 0.7
+	. = gradient("#123","#abc", i)
+	return "grt ('#123','#abc') @0.7=[.]"
+
+/proc/c217()
+	var/list/G = list("#123","#abc")
+	. = gradient(G, 0.7)
+	return "glrt ('#123','#abc') @0.7=[.]"
+
+/proc/c218()
+	var/i = 0.5
+	. = gradient(0,"red",0.5,"red",0.5,"blue",1,"blue", i)
+	return "grt (0,'red',0.5,'red',0.5,'blue',1,'blue') @0.5=[.]"
+
+/proc/c219()
+	var/list/G = list(0,"red",0.5,"red",0.5,"blue",1,"blue")
+	. = gradient(G, 0.5)
+	return "glrt (0,'red',0.5,'red',0.5,'blue',1,'blue') @0.5=[.]"
+
+/proc/c220()
+	var/i = 0.5
+	. = gradient(0,"red",0.5,"lime",0.5,"blue",1,"white", i)
+	return "grt (0,'red',0.5,'lime',0.5,'blue',1,'white') @0.5=[.]"
+
+/proc/c221()
+	var/list/G = list(0,"red",0.5,"lime",0.5,"blue",1,"white")
+	. = gradient(G, 0.5)
+	return "glrt (0,'red',0.5,'lime',0.5,'blue',1,'white') @0.5=[.]"
+
+/proc/c222()
+	var/i = 0.5
+	. = gradient(0,"red",1,"blue",2, i)
+	return "grt (0,'red',1,'blue',2) @0.5=[.]"
+
+/proc/c223()
+	var/list/G = list(0,"red",1,"blue",2)
+	. = gradient(G, 0.5)
+	return "glrt (0,'red',1,'blue',2) @0.5=[.]"
+
+/proc/c224()
+	var/i = 0.5
+	. = gradient("red","lime","blue","white", i)
+	return "grt ('red','lime','blue','white') @0.5=[.]"
+
+/proc/c225()
+	var/list/G = list("red","lime","blue","white")
+	. = gradient(G, 0.5)
+	return "glrt ('red','lime','blue','white') @0.5=[.]"
+
+/proc/c226()
+	var/i = 0.3
+	. = gradient(0.2,0.4,"red",1,"blue", i)
+	return "grt (0.2,0.4,'red',1,'blue') @0.3=[.]"
+
+/proc/c227()
+	var/list/G = list(0.2,0.4,"red",1,"blue")
+	. = gradient(G, 0.3)
+	return "glrt (0.2,0.4,'red',1,'blue') @0.3=[.]"
+
+/proc/c228()
+	var/i = 0.5
+	. = gradient("red",1,"blue",0, i)
+	return "grt ('red',1,'blue',0) @0.5=[.]"
+
+/proc/c229()
+	var/list/G = list("red",1,"blue",0)
+	. = gradient(G, 0.5)
+	return "glrt ('red',1,'blue',0) @0.5=[.]"
+
+/proc/c230()
+	var/i = 0.75
+	. = gradient(0,"red",1,"blue",0.5,"lime", i)
+	return "grt (0,'red',1,'blue',0.5,'lime') @0.75=[.]"
+
+/proc/c231()
+	var/list/G = list(0,"red",1,"blue",0.5,"lime")
+	. = gradient(G, 0.75)
+	return "glrt (0,'red',1,'blue',0.5,'lime') @0.75=[.]"
+
+/proc/c232()
+	var/i = 0.4
+	. = gradient(0,"red",1,"blue",0.5,"lime", i)
+	return "grt (0,'red',1,'blue',0.5,'lime') @0.4=[.]"
+
+/proc/c233()
+	var/list/G = list(0,"red",1,"blue",0.5,"lime")
+	. = gradient(G, 0.4)
+	return "glrt (0,'red',1,'blue',0.5,'lime') @0.4=[.]"
+
+/proc/c234()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0, "#ff0000", 1, "#00ffff", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSV '#ff0000' '#00ffff' 0.5=[.]"
+
+/proc/c235()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0, "#00ffff", 1, "#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSV '#00ffff' '#ff0000' 0.5=[.]"
+
+/proc/c236()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0, "#ff8000", 1, "#0080ff", "space"=s)
+	. = gradient(G, 0.3)
+	return "gsp HSV '#ff8000' '#0080ff' 0.3=[.]"
+
+/proc/c237()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0, "#204060", 1, "#c0a080", "space"=s)
+	. = gradient(G, 0.6)
+	return "gsp HSV '#204060' '#c0a080' 0.6=[.]"
+
+/proc/c238()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0, "#808080", 1, "#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSV '#808080' '#ff0000' 0.5=[.]"
+
+/proc/c239()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0, "#ff000080", 1, "#00ff00", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSV '#ff000080' '#00ff00' 0.5=[.]"
+
+/proc/c240()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0, "#00ff00", 1, "#0000ff", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSV '#00ff00' '#0000ff' 0.5=[.]"
+
+/proc/c241()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0, "#ffff00", 1, "#ff00ff", "space"=s)
+	. = gradient(G, 0.25)
+	return "gsp HSV '#ffff00' '#ff00ff' 0.25=[.]"
+
+/proc/c242()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0, "#ff0000", 1, "#00ffff", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSL '#ff0000' '#00ffff' 0.5=[.]"
+
+/proc/c243()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0, "#00ffff", 1, "#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSL '#00ffff' '#ff0000' 0.5=[.]"
+
+/proc/c244()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0, "#ff8000", 1, "#0080ff", "space"=s)
+	. = gradient(G, 0.3)
+	return "gsp HSL '#ff8000' '#0080ff' 0.3=[.]"
+
+/proc/c245()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0, "#204060", 1, "#c0a080", "space"=s)
+	. = gradient(G, 0.6)
+	return "gsp HSL '#204060' '#c0a080' 0.6=[.]"
+
+/proc/c246()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0, "#808080", 1, "#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSL '#808080' '#ff0000' 0.5=[.]"
+
+/proc/c247()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0, "#ff000080", 1, "#00ff00", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSL '#ff000080' '#00ff00' 0.5=[.]"
+
+/proc/c248()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0, "#00ff00", 1, "#0000ff", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HSL '#00ff00' '#0000ff' 0.5=[.]"
+
+/proc/c249()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0, "#ffff00", 1, "#ff00ff", "space"=s)
+	. = gradient(G, 0.25)
+	return "gsp HSL '#ffff00' '#ff00ff' 0.25=[.]"
+
+/proc/c250()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0, "#ff0000", 1, "#00ffff", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HCY '#ff0000' '#00ffff' 0.5=[.]"
+
+/proc/c251()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0, "#00ffff", 1, "#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HCY '#00ffff' '#ff0000' 0.5=[.]"
+
+/proc/c252()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0, "#ff8000", 1, "#0080ff", "space"=s)
+	. = gradient(G, 0.3)
+	return "gsp HCY '#ff8000' '#0080ff' 0.3=[.]"
+
+/proc/c253()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0, "#204060", 1, "#c0a080", "space"=s)
+	. = gradient(G, 0.6)
+	return "gsp HCY '#204060' '#c0a080' 0.6=[.]"
+
+/proc/c254()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0, "#808080", 1, "#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HCY '#808080' '#ff0000' 0.5=[.]"
+
+/proc/c255()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0, "#ff000080", 1, "#00ff00", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HCY '#ff000080' '#00ff00' 0.5=[.]"
+
+/proc/c256()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0, "#00ff00", 1, "#0000ff", "space"=s)
+	. = gradient(G, 0.5)
+	return "gsp HCY '#00ff00' '#0000ff' 0.5=[.]"
+
+/proc/c257()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0, "#ffff00", 1, "#ff00ff", "space"=s)
+	. = gradient(G, 0.25)
+	return "gsp HCY '#ffff00' '#ff00ff' 0.25=[.]"
+
+/proc/c258()
+	var/s = COLORSPACE_RGB
+	var/list/G = list("red",-1,"blue", "space"=s)
+	. = gradient(G, -0.5)
+	return "n2 g RGB ('red',-1,'blue') @-0.5=[.]"
+
+/proc/c259()
+	var/s = COLORSPACE_HSV
+	var/list/G = list("red",-1,"blue", "space"=s)
+	. = gradient(G, -0.5)
+	return "n2 g HSV ('red',-1,'blue') @-0.5=[.]"
+
+/proc/c260()
+	var/s = COLORSPACE_HSL
+	var/list/G = list("red",-1,"blue", "space"=s)
+	. = gradient(G, -0.5)
+	return "n2 g HSL ('red',-1,'blue') @-0.5=[.]"
+
+/proc/c261()
+	var/s = COLORSPACE_HCY
+	var/list/G = list("red",-1,"blue", "space"=s)
+	. = gradient(G, -0.5)
+	return "n2 g HCY ('red',-1,'blue') @-0.5=[.]"
+
+/proc/c262()
+	var/s = COLORSPACE_RGB
+	var/list/G = list("red",2,"blue","lime", "space"=s)
+	. = gradient(G, 1.5)
+	return "n2 g RGB ('red',2,'blue','lime') @1.5=[.]"
+
+/proc/c263()
+	var/s = COLORSPACE_HSV
+	var/list/G = list("red",2,"blue","lime", "space"=s)
+	. = gradient(G, 1.5)
+	return "n2 g HSV ('red',2,'blue','lime') @1.5=[.]"
+
+/proc/c264()
+	var/s = COLORSPACE_HSL
+	var/list/G = list("red",2,"blue","lime", "space"=s)
+	. = gradient(G, 1.5)
+	return "n2 g HSL ('red',2,'blue','lime') @1.5=[.]"
+
+/proc/c265()
+	var/s = COLORSPACE_HCY
+	var/list/G = list("red",2,"blue","lime", "space"=s)
+	. = gradient(G, 1.5)
+	return "n2 g HCY ('red',2,'blue','lime') @1.5=[.]"
+
+/proc/c266()
+	var/s = COLORSPACE_RGB
+	var/list/G = list("red",2,"blue","lime", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g RGB ('red',2,'blue','lime') @0.5=[.]"
+
+/proc/c267()
+	var/s = COLORSPACE_HSV
+	var/list/G = list("red",2,"blue","lime", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HSV ('red',2,'blue','lime') @0.5=[.]"
+
+/proc/c268()
+	var/s = COLORSPACE_HSL
+	var/list/G = list("red",2,"blue","lime", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HSL ('red',2,'blue','lime') @0.5=[.]"
+
+/proc/c269()
+	var/s = COLORSPACE_HCY
+	var/list/G = list("red",2,"blue","lime", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HCY ('red',2,'blue','lime') @0.5=[.]"
+
+/proc/c270()
+	var/s = COLORSPACE_RGB
+	var/list/G = list(-1,"red","blue", "space"=s)
+	. = gradient(G, 0)
+	return "n2 g RGB (-1,'red','blue') @0=[.]"
+
+/proc/c271()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(-1,"red","blue", "space"=s)
+	. = gradient(G, 0)
+	return "n2 g HSV (-1,'red','blue') @0=[.]"
+
+/proc/c272()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(-1,"red","blue", "space"=s)
+	. = gradient(G, 0)
+	return "n2 g HSL (-1,'red','blue') @0=[.]"
+
+/proc/c273()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(-1,"red","blue", "space"=s)
+	. = gradient(G, 0)
+	return "n2 g HCY (-1,'red','blue') @0=[.]"
+
+/proc/c274()
+	var/s = COLORSPACE_RGB
+	var/list/G = list(0,"red",1,"blue","loop", "space"=s)
+	. = gradient(G, 1)
+	return "n2 g RGB (0,'red',1,'blue','loop') @1=[.]"
+
+/proc/c275()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0,"red",1,"blue","loop", "space"=s)
+	. = gradient(G, 1)
+	return "n2 g HSV (0,'red',1,'blue','loop') @1=[.]"
+
+/proc/c276()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0,"red",1,"blue","loop", "space"=s)
+	. = gradient(G, 1)
+	return "n2 g HSL (0,'red',1,'blue','loop') @1=[.]"
+
+/proc/c277()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0,"red",1,"blue","loop", "space"=s)
+	. = gradient(G, 1)
+	return "n2 g HCY (0,'red',1,'blue','loop') @1=[.]"
+
+/proc/c278()
+	var/s = COLORSPACE_RGB
+	var/list/G = list(0,"red",1,"blue", "space"=s)
+	. = gradient(G, nan())
+	return "n2 g RGB (0,'red',1,'blue') @nan()=[.]"
+
+/proc/c279()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0,"red",1,"blue", "space"=s)
+	. = gradient(G, nan())
+	return "n2 g HSV (0,'red',1,'blue') @nan()=[.]"
+
+/proc/c280()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0,"red",1,"blue", "space"=s)
+	. = gradient(G, nan())
+	return "n2 g HSL (0,'red',1,'blue') @nan()=[.]"
+
+/proc/c281()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0,"red",1,"blue", "space"=s)
+	. = gradient(G, nan())
+	return "n2 g HCY (0,'red',1,'blue') @nan()=[.]"
+
+/proc/c282()
+	var/s = COLORSPACE_RGB
+	var/list/G = list(0,"#000000",1,"#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g RGB (0,'#000000',1,'#ff0000') @0.5=[.]"
+
+/proc/c283()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0,"#000000",1,"#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HSV (0,'#000000',1,'#ff0000') @0.5=[.]"
+
+/proc/c284()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0,"#000000",1,"#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HSL (0,'#000000',1,'#ff0000') @0.5=[.]"
+
+/proc/c285()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0,"#000000",1,"#ff0000", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HCY (0,'#000000',1,'#ff0000') @0.5=[.]"
+
+/proc/c286()
+	var/s = COLORSPACE_RGB
+	var/list/G = list(0,"#ff0000",1,"#000000", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g RGB (0,'#ff0000',1,'#000000') @0.5=[.]"
+
+/proc/c287()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0,"#ff0000",1,"#000000", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HSV (0,'#ff0000',1,'#000000') @0.5=[.]"
+
+/proc/c288()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0,"#ff0000",1,"#000000", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HSL (0,'#ff0000',1,'#000000') @0.5=[.]"
+
+/proc/c289()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0,"#ff0000",1,"#000000", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HCY (0,'#ff0000',1,'#000000') @0.5=[.]"
+
+/proc/c290()
+	var/s = COLORSPACE_RGB
+	var/list/G = list(0,"#808080",1,"#00ff00", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g RGB (0,'#808080',1,'#00ff00') @0.5=[.]"
+
+/proc/c291()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0,"#808080",1,"#00ff00", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HSV (0,'#808080',1,'#00ff00') @0.5=[.]"
+
+/proc/c292()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0,"#808080",1,"#00ff00", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HSL (0,'#808080',1,'#00ff00') @0.5=[.]"
+
+/proc/c293()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0,"#808080",1,"#00ff00", "space"=s)
+	. = gradient(G, 0.5)
+	return "n2 g HCY (0,'#808080',1,'#00ff00') @0.5=[.]"
+
+/proc/c294()
+	var/s = COLORSPACE_RGB
+	var/list/G = list(0,"#000000",1,"#00ff00", "space"=s)
+	. = gradient(G, 0.3)
+	return "n2 g RGB (0,'#000000',1,'#00ff00') @0.3=[.]"
+
+/proc/c295()
+	var/s = COLORSPACE_HSV
+	var/list/G = list(0,"#000000",1,"#00ff00", "space"=s)
+	. = gradient(G, 0.3)
+	return "n2 g HSV (0,'#000000',1,'#00ff00') @0.3=[.]"
+
+/proc/c296()
+	var/s = COLORSPACE_HSL
+	var/list/G = list(0,"#000000",1,"#00ff00", "space"=s)
+	. = gradient(G, 0.3)
+	return "n2 g HSL (0,'#000000',1,'#00ff00') @0.3=[.]"
+
+/proc/c297()
+	var/s = COLORSPACE_HCY
+	var/list/G = list(0,"#000000",1,"#00ff00", "space"=s)
+	. = gradient(G, 0.3)
+	return "n2 g HCY (0,'#000000',1,'#00ff00') @0.3=[.]"
+
+/proc/c298()
+	var/x = "a"
+	. = gradient(list(0,"red",1,"blue"), x)
+	return "n2 gidx nonnum=[.]"
+
+/proc/c299()
+	return "n2 gidx index word=[gradient(list(0,"red","index",1,"blue"), 0.5)]"
+
+/proc/c300()
+	var/list/G = list(0,"red",1,"blue")
+	. = gradient(G, "lime", 0.5)
+	return "n2 g first list=[.]"
+
+/proc/c301()
+	var/s = 1.9
+	. = gradient(0,"red",1,"blue", space=s, index=0.5)
+	return "n2 g space 1.9=[.]"
+
+/proc/c302()
+	return "n2 g space word=[gradient(list(0,"red","space",1,"blue"), 0.5)]"
+
+/proc/c303()
+	var/a = "x"
+	var/s = COLORSPACE_HSV
+	. = rgb(0,100,100,a,s)
+	return "n2 rgbex text alpha=[.]"
+
+/proc/c304()
+	var/a = 255
+	var/s = COLORSPACE_HSV
+	. = rgb(0,100,100,a,s)
+	return "n2 rgbex alpha 255=[.]"
+
+/proc/c305()
+	var/s = 1.9
+	. = rgb(0,100,100, space=s)
+	return "n2 rgbex space 1.9=[.]"
+
+/proc/c306()
+	var/s = 257
+	. = rgb(0,100,100, space=s)
+	return "n2 rgbex space 256=[.]"
+
+/proc/c307()
+	var/s = COLORSPACE_HCY
+	var/c = -50
+	. = rgb(30,c,50, space=s)
+	return "n2 rgbex hcy neg c=[.]"
+
+/world/New()
+	var/f = "oracle_colorops.txt"
+	text2file("C1=[c1()]\n", f)
+	text2file("C2=[c2()]\n", f)
+	text2file("C3=[c3()]\n", f)
+	text2file("C4=[c4()]\n", f)
+	text2file("C5=[c5()]\n", f)
+	text2file("C6=[c6()]\n", f)
+	text2file("C7=[c7()]\n", f)
+	text2file("C8=[c8()]\n", f)
+	text2file("C9=[c9()]\n", f)
+	text2file("C10=[c10()]\n", f)
+	text2file("C11=[c11()]\n", f)
+	text2file("C12=[c12()]\n", f)
+	text2file("C13=[c13()]\n", f)
+	text2file("C14=[c14()]\n", f)
+	text2file("C15=[c15()]\n", f)
+	text2file("C16=[c16()]\n", f)
+	text2file("C17=[c17()]\n", f)
+	text2file("C18=[c18()]\n", f)
+	text2file("C19=[c19()]\n", f)
+	text2file("C20=[c20()]\n", f)
+	text2file("C21=[c21()]\n", f)
+	text2file("C22=[c22()]\n", f)
+	text2file("C23=[c23()]\n", f)
+	text2file("C24=[c24()]\n", f)
+	text2file("C25=[c25()]\n", f)
+	text2file("C26=[c26()]\n", f)
+	text2file("C27=[c27()]\n", f)
+	text2file("C28=[c28()]\n", f)
+	text2file("C29=[c29()]\n", f)
+	text2file("C30=[c30()]\n", f)
+	text2file("C31=[c31()]\n", f)
+	text2file("C32=[c32()]\n", f)
+	text2file("C33=[c33()]\n", f)
+	text2file("C34=[c34()]\n", f)
+	text2file("C35=[c35()]\n", f)
+	text2file("C36=[c36()]\n", f)
+	text2file("C37=[c37()]\n", f)
+	text2file("C38=[c38()]\n", f)
+	text2file("C39=[c39()]\n", f)
+	text2file("C40=[c40()]\n", f)
+	text2file("C41=[c41()]\n", f)
+	text2file("C42=[c42()]\n", f)
+	text2file("C43=[c43()]\n", f)
+	text2file("C44=[c44()]\n", f)
+	text2file("C45=[c45()]\n", f)
+	text2file("C46=[c46()]\n", f)
+	text2file("C47=[c47()]\n", f)
+	text2file("C48=[c48()]\n", f)
+	text2file("C49=[c49()]\n", f)
+	text2file("C50=[c50()]\n", f)
+	text2file("C51=[c51()]\n", f)
+	text2file("C52=[c52()]\n", f)
+	text2file("C53=[c53()]\n", f)
+	text2file("C54=[c54()]\n", f)
+	text2file("C55=[c55()]\n", f)
+	text2file("C56=[c56()]\n", f)
+	text2file("C57=[c57()]\n", f)
+	text2file("C58=[c58()]\n", f)
+	text2file("C59=[c59()]\n", f)
+	text2file("C60=[c60()]\n", f)
+	text2file("C61=[c61()]\n", f)
+	text2file("C62=[c62()]\n", f)
+	text2file("C63=[c63()]\n", f)
+	text2file("C64=[c64()]\n", f)
+	text2file("C65=[c65()]\n", f)
+	text2file("C66=[c66()]\n", f)
+	text2file("C67=[c67()]\n", f)
+	text2file("C68=[c68()]\n", f)
+	text2file("C69=[c69()]\n", f)
+	text2file("C70=[c70()]\n", f)
+	text2file("C71=[c71()]\n", f)
+	text2file("C72=[c72()]\n", f)
+	text2file("C73=[c73()]\n", f)
+	text2file("C74=[c74()]\n", f)
+	text2file("C75=[c75()]\n", f)
+	text2file("C76=[c76()]\n", f)
+	text2file("C77=[c77()]\n", f)
+	text2file("C78=[c78()]\n", f)
+	text2file("C79=[c79()]\n", f)
+	text2file("C80=[c80()]\n", f)
+	text2file("C81=[c81()]\n", f)
+	text2file("C82=[c82()]\n", f)
+	text2file("C83=[c83()]\n", f)
+	text2file("C84=[c84()]\n", f)
+	text2file("C85=[c85()]\n", f)
+	text2file("C86=[c86()]\n", f)
+	text2file("C87=[c87()]\n", f)
+	text2file("C88=[c88()]\n", f)
+	text2file("C89=[c89()]\n", f)
+	text2file("C90=[c90()]\n", f)
+	text2file("C91=[c91()]\n", f)
+	text2file("C92=[c92()]\n", f)
+	text2file("C93=[c93()]\n", f)
+	text2file("C94=[c94()]\n", f)
+	text2file("C95=[c95()]\n", f)
+	text2file("C96=[c96()]\n", f)
+	text2file("C97=[c97()]\n", f)
+	text2file("C98=[c98()]\n", f)
+	text2file("C99=[c99()]\n", f)
+	text2file("C100=[c100()]\n", f)
+	text2file("C101=[c101()]\n", f)
+	text2file("C102=[c102()]\n", f)
+	text2file("C103=[c103()]\n", f)
+	text2file("C104=[c104()]\n", f)
+	text2file("C105=[c105()]\n", f)
+	text2file("C106=[c106()]\n", f)
+	text2file("C107=[c107()]\n", f)
+	text2file("C108=[c108()]\n", f)
+	text2file("C109=[c109()]\n", f)
+	text2file("C110=[c110()]\n", f)
+	text2file("C111=[c111()]\n", f)
+	text2file("C112=[c112()]\n", f)
+	text2file("C113=[c113()]\n", f)
+	text2file("C114=[c114()]\n", f)
+	text2file("C115=[c115()]\n", f)
+	text2file("C116=[c116()]\n", f)
+	text2file("C117=[c117()]\n", f)
+	text2file("C118=[c118()]\n", f)
+	text2file("C119=[c119()]\n", f)
+	text2file("C120=[c120()]\n", f)
+	text2file("C121=[c121()]\n", f)
+	text2file("C122=[c122()]\n", f)
+	text2file("C123=[c123()]\n", f)
+	text2file("C124=[c124()]\n", f)
+	text2file("C125=[c125()]\n", f)
+	text2file("C126=[c126()]\n", f)
+	text2file("C127=[c127()]\n", f)
+	text2file("C128=[c128()]\n", f)
+	text2file("C129=[c129()]\n", f)
+	text2file("C130=[c130()]\n", f)
+	text2file("C131=[c131()]\n", f)
+	text2file("C132=[c132()]\n", f)
+	text2file("C133=[c133()]\n", f)
+	text2file("C134=[c134()]\n", f)
+	text2file("C135=[c135()]\n", f)
+	text2file("C136=[c136()]\n", f)
+	text2file("C137=[c137()]\n", f)
+	text2file("C138=[c138()]\n", f)
+	text2file("C139=[c139()]\n", f)
+	text2file("C140=[c140()]\n", f)
+	text2file("C141=[c141()]\n", f)
+	text2file("C142=[c142()]\n", f)
+	text2file("C143=[c143()]\n", f)
+	text2file("C144=[c144()]\n", f)
+	text2file("C145=[c145()]\n", f)
+	text2file("C146=[c146()]\n", f)
+	text2file("C147=[c147()]\n", f)
+	text2file("C148=[c148()]\n", f)
+	text2file("C149=[c149()]\n", f)
+	text2file("C150=[c150()]\n", f)
+	text2file("C151=[c151()]\n", f)
+	text2file("C152=[c152()]\n", f)
+	text2file("C153=[c153()]\n", f)
+	text2file("C154=[c154()]\n", f)
+	text2file("C155=[c155()]\n", f)
+	text2file("C156=[c156()]\n", f)
+	text2file("C157=[c157()]\n", f)
+	text2file("C158=[c158()]\n", f)
+	text2file("C159=[c159()]\n", f)
+	text2file("C160=[c160()]\n", f)
+	text2file("C161=[c161()]\n", f)
+	text2file("C162=[c162()]\n", f)
+	text2file("C163=[c163()]\n", f)
+	text2file("C164=[c164()]\n", f)
+	text2file("C165=[c165()]\n", f)
+	text2file("C166=[c166()]\n", f)
+	text2file("C167=[c167()]\n", f)
+	text2file("C168=[c168()]\n", f)
+	text2file("C169=[c169()]\n", f)
+	text2file("C170=[c170()]\n", f)
+	text2file("C171=[c171()]\n", f)
+	text2file("C172=[c172()]\n", f)
+	text2file("C173=[c173()]\n", f)
+	text2file("C174=[c174()]\n", f)
+	text2file("C175=[c175()]\n", f)
+	text2file("C176=[c176()]\n", f)
+	text2file("C177=[c177()]\n", f)
+	text2file("C178=[c178()]\n", f)
+	text2file("C179=[c179()]\n", f)
+	text2file("C180=[c180()]\n", f)
+	text2file("C181=[c181()]\n", f)
+	text2file("C182=[c182()]\n", f)
+	text2file("C183=[c183()]\n", f)
+	text2file("C184=[c184()]\n", f)
+	text2file("C185=[c185()]\n", f)
+	text2file("C186=[c186()]\n", f)
+	text2file("C187=[c187()]\n", f)
+	text2file("C188=[c188()]\n", f)
+	text2file("C189=[c189()]\n", f)
+	text2file("C190=[c190()]\n", f)
+	text2file("C191=[c191()]\n", f)
+	text2file("C192=[c192()]\n", f)
+	text2file("C193=[c193()]\n", f)
+	text2file("C194=[c194()]\n", f)
+	text2file("C195=[c195()]\n", f)
+	text2file("C196=[c196()]\n", f)
+	text2file("C197=[c197()]\n", f)
+	text2file("C198=[c198()]\n", f)
+	text2file("C199=[c199()]\n", f)
+	text2file("C200=[c200()]\n", f)
+	text2file("C201=[c201()]\n", f)
+	text2file("C202=[c202()]\n", f)
+	text2file("C203=[c203()]\n", f)
+	text2file("C204=[c204()]\n", f)
+	text2file("C205=[c205()]\n", f)
+	text2file("C206=[c206()]\n", f)
+	text2file("C207=[c207()]\n", f)
+	text2file("C208=[c208()]\n", f)
+	text2file("C209=[c209()]\n", f)
+	text2file("C210=[c210()]\n", f)
+	text2file("C211=[c211()]\n", f)
+	text2file("C212=[c212()]\n", f)
+	text2file("C213=[c213()]\n", f)
+	text2file("C214=[c214()]\n", f)
+	text2file("C215=[c215()]\n", f)
+	text2file("C216=[c216()]\n", f)
+	text2file("C217=[c217()]\n", f)
+	text2file("C218=[c218()]\n", f)
+	text2file("C219=[c219()]\n", f)
+	text2file("C220=[c220()]\n", f)
+	text2file("C221=[c221()]\n", f)
+	text2file("C222=[c222()]\n", f)
+	text2file("C223=[c223()]\n", f)
+	text2file("C224=[c224()]\n", f)
+	text2file("C225=[c225()]\n", f)
+	text2file("C226=[c226()]\n", f)
+	text2file("C227=[c227()]\n", f)
+	text2file("C228=[c228()]\n", f)
+	text2file("C229=[c229()]\n", f)
+	text2file("C230=[c230()]\n", f)
+	text2file("C231=[c231()]\n", f)
+	text2file("C232=[c232()]\n", f)
+	text2file("C233=[c233()]\n", f)
+	text2file("C234=[c234()]\n", f)
+	text2file("C235=[c235()]\n", f)
+	text2file("C236=[c236()]\n", f)
+	text2file("C237=[c237()]\n", f)
+	text2file("C238=[c238()]\n", f)
+	text2file("C239=[c239()]\n", f)
+	text2file("C240=[c240()]\n", f)
+	text2file("C241=[c241()]\n", f)
+	text2file("C242=[c242()]\n", f)
+	text2file("C243=[c243()]\n", f)
+	text2file("C244=[c244()]\n", f)
+	text2file("C245=[c245()]\n", f)
+	text2file("C246=[c246()]\n", f)
+	text2file("C247=[c247()]\n", f)
+	text2file("C248=[c248()]\n", f)
+	text2file("C249=[c249()]\n", f)
+	text2file("C250=[c250()]\n", f)
+	text2file("C251=[c251()]\n", f)
+	text2file("C252=[c252()]\n", f)
+	text2file("C253=[c253()]\n", f)
+	text2file("C254=[c254()]\n", f)
+	text2file("C255=[c255()]\n", f)
+	text2file("C256=[c256()]\n", f)
+	text2file("C257=[c257()]\n", f)
+	text2file("C258=[c258()]\n", f)
+	text2file("C259=[c259()]\n", f)
+	text2file("C260=[c260()]\n", f)
+	text2file("C261=[c261()]\n", f)
+	text2file("C262=[c262()]\n", f)
+	text2file("C263=[c263()]\n", f)
+	text2file("C264=[c264()]\n", f)
+	text2file("C265=[c265()]\n", f)
+	text2file("C266=[c266()]\n", f)
+	text2file("C267=[c267()]\n", f)
+	text2file("C268=[c268()]\n", f)
+	text2file("C269=[c269()]\n", f)
+	text2file("C270=[c270()]\n", f)
+	text2file("C271=[c271()]\n", f)
+	text2file("C272=[c272()]\n", f)
+	text2file("C273=[c273()]\n", f)
+	text2file("C274=[c274()]\n", f)
+	text2file("C275=[c275()]\n", f)
+	text2file("C276=[c276()]\n", f)
+	text2file("C277=[c277()]\n", f)
+	text2file("C278=[c278()]\n", f)
+	text2file("C279=[c279()]\n", f)
+	text2file("C280=[c280()]\n", f)
+	text2file("C281=[c281()]\n", f)
+	text2file("C282=[c282()]\n", f)
+	text2file("C283=[c283()]\n", f)
+	text2file("C284=[c284()]\n", f)
+	text2file("C285=[c285()]\n", f)
+	text2file("C286=[c286()]\n", f)
+	text2file("C287=[c287()]\n", f)
+	text2file("C288=[c288()]\n", f)
+	text2file("C289=[c289()]\n", f)
+	text2file("C290=[c290()]\n", f)
+	text2file("C291=[c291()]\n", f)
+	text2file("C292=[c292()]\n", f)
+	text2file("C293=[c293()]\n", f)
+	text2file("C294=[c294()]\n", f)
+	text2file("C295=[c295()]\n", f)
+	text2file("C296=[c296()]\n", f)
+	text2file("C297=[c297()]\n", f)
+	text2file("C298=[c298()]\n", f)
+	text2file("C299=[c299()]\n", f)
+	text2file("C300=[c300()]\n", f)
+	text2file("C301=[c301()]\n", f)
+	text2file("C302=[c302()]\n", f)
+	text2file("C303=[c303()]\n", f)
+	text2file("C304=[c304()]\n", f)
+	text2file("C305=[c305()]\n", f)
+	text2file("C306=[c306()]\n", f)
+	text2file("C307=[c307()]\n", f)
+	world.log << "COLOROPS_DONE"
