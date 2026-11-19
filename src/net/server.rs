@@ -1325,6 +1325,13 @@ impl Server {
             0x00a9 => {
                 // Reply to our winget query: [value\0][reqid u32], backslashes
                 // doubled. The stock client must answer or the DM proc parks.
+                if wire_log_enabled() {
+                    eprintln!(
+                        "[net] winget answer body len={} {}",
+                        body.len(),
+                        hex_dump(body)
+                    );
+                }
                 if let Some(value_end) = body.iter().position(|&b| b == 0) {
                     let raw = String::from_utf8_lossy(&body[..value_end]);
                     let value = raw.replace("\\\\", "\\");
@@ -1332,9 +1339,15 @@ impl Server {
                         .get(value_end + 1..value_end + 5)
                         .and_then(le32);
                     if let Some(req_id) = req_id {
-                        self.clients[idx].log(format!("winget answer {value:?} reqid={req_id}"));
+                        if wire_log_enabled() {
+                            eprintln!(
+                                "[net] winget answer req={req_id} value={value:?}"
+                            );
+                        }
                         self.winget_sent.retain(|&(id, _)| id != req_id);
                         self.winget_replies.push((req_id, value));
+                    } else if wire_log_enabled() {
+                        eprintln!("[net] winget answer with unreadable req id");
                     }
                 }
             }

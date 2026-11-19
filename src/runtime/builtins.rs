@@ -118,6 +118,11 @@ impl<'a> Vm<'a> {
                 .get(v.data as usize)
                 .cloned()
                 .unwrap_or_else(|| format!("type{}", v.tag)),
+            // An object renders as its `name` (or its `/client` key), not as its
+            // type path. Without this arm every object fell through to
+            // format_val and printed `type41` (tag 0x29 as decimal), which is
+            // what tgui showed in the info/doc panes.
+            0x29 => self.render_interpolation(*v, 1, 0),
             _ => format_val(v, self.strings),
         }
     }

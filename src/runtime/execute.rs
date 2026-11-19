@@ -3001,7 +3001,19 @@ impl<'a> Vm<'a> {
                         self.savefile_write(savefile, &key, value);
                         continue;
                     }
-                    let _ = target;
+                    // `target << sound(...)` plays a sound; it is not text.
+                    // Rendering the value here produced the literal "/sound" in
+                    // chat, because the built-in datum stringifies to its path.
+                    if self.is_sound_datum(value) {
+                        if let Some(fields) = self.sound_fields(value) {
+                            if let Some(clients) = self.wire_targets(&target) {
+                                self.outbound
+                                    .borrow_mut()
+                                    .push(Outbound::Sound { clients, sound: fields });
+                            }
+                        }
+                        continue;
+                    }
                     self.output(target, &self.render_val(&value))?;
                 }
                 // `value >> f["key"]` reads a savefile entry and pushes it.
@@ -3810,8 +3822,60 @@ impl<'a> Vm<'a> {
 
     /// `winset` params: a string passes through; a list encodes as `key=value;...`
     /// with valueless keys kept bare, as stock winset(list) does.
-    fn winset_params(&self, v: Val) -> String {
-        match v.tag {
+    /// True when this value is a built-in `/sound` datum.
+    fn is_sound_datum(&self, v: Val) -> bool {
+        if v.tag != 0x29 {
+            return false;
+        }
+        self.builtin_types
+            .borrow()
+            .get(&v.data)
+            .is_some_and(|t| t.path == "/sound")
+    }
+
+    /// Read a `/sound` datum's vars into the `0x006d` payload. Absent vars fall
+    /// back to the DM reference default (`volume` 100, everything else 0).
+    fn sound_fields(&self, v: Val) -> Option<super::super::net::messages::SoundFields> {
+        use super::super::net::messages::SoundFields;
+        let num = |name: &str| -> f32 {
+            self.field_by_name(v, name)
+                .filter(|x| x.tag == 0x2a)
+                .map(|x| x.as_f32())
+                .unwrap_or(0.0)
+        };
+        // A `/sound.file` is a resource value (`0x27`) whose data word already
+        // holds the manifest id; `0x0c` is the same id in icon form.
+        let resource_id = match self.field_by_name(v, "file") {
+            Some(val) if val.tag == 0x27 || val.tag == 0x0c => val.data,
+            _ => 0,
+        };
+        let channel = num("channel");
+        let volume = {
+            let vol = if self.field_by_name(v, "volume").is_some() { num("volume") } else { 100.0 };
+            vol.clamp(0.0, 1024.0) as u16
+        };
+        Some(SoundFields {
+            resource_id,
+            repeat: if num("repeat") != 0.0 { 1 } else { 0 },
+            wait: if num("wait") != 0.0 { 1 } else { 0 },
+            channel: channel.clamp(0.0, 255.0) as u8,
+            channel_wide: (channel > 255.0).then(|| channel.clamp(0.0, 1024.0) as u16),
+            volume,
+            pan: num("pan").clamp(-100.0, 100.0) as i16,
+            frequency: {
+                let fq = if self.field_by_name(v, "frequency").is_some() { num("frequency") } else { 1.0 };
+                if fq == 0.0 { 1.0 } else { fq }
+            },
+            priority: num("priority").clamp(0.0, 255.0) as u8,
+            status: num("status").clamp(0.0, 255.0) as u8,
+            x: num("x"),
+            y: num("y"),
+            z: num("z"),
+            falloff: num("falloff"),
+        })
+    }
+
+    fn winset_params(&self, v: Val) -> String {        match v.tag {
             0x00 => String::new(),
             0x28 => {
                 let lists = self.lists();
