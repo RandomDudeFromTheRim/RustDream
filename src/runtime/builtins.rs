@@ -130,7 +130,17 @@ impl<'a> Vm<'a> {
         let Some(object) = objects.get(value.data as usize) else { return String::new() };
         let class = object.class_id as usize;
         let path = self.class_paths.get(class).map_or("", String::as_str);
-        let Some(name) = object.fields.get(&self.name_id) else { return path.to_owned() };
+        // BYOND stringifies a `/client` as its display `key`, not its type path
+        // or `name`. TG's adminwho interpolates the client object directly, so
+        // without this it renders `/client` instead of e.g. `Guest`.
+        let client_key = self.class_is_client(object.class_id)
+            .then(|| self.field_by_name(value, "key"))
+            .flatten()
+            .filter(|key| key.tag != 0x00);
+        let name = client_key
+            .as_ref()
+            .or_else(|| object.fields.get(&self.name_id));
+        let Some(name) = name else { return path.to_owned() };
         let text = self.render_val(name);
         let atom = matches!(self.class_tags_rc.get(class), Some(0x08..=0x0B));
         if !atom || text.is_empty() {
