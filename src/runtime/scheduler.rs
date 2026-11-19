@@ -63,7 +63,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn report_frame_error(&self, proc: usize, frame: &Frame, error: &str) {
-        self.pending_throw.set(None);
+        let thrown = self.pending_throw.take();
         self.audit_initializer_outcome(proc, "failed");
         if !frame.detached_spawn {
             self.audit_subsystem_init(proc, frame.src, &frame.args, Some(false));
@@ -77,7 +77,37 @@ impl Vm<'_> {
         }
         let origin = self.take_error_origin(frame, error);
         let _ = proc;
-        self.print_runtime_error(&origin);
+        self.handle_runtime_error(frame, origin, thrown);
+    }
+
+    /// Deliver an uncaught error to a DM `/world/Error` handler when the world defines
+    /// one, as dd.exe does. The handler gets the `/exception` datum (or the thrown value
+    /// for `throw`) and a null `e_src`; its own failures are reported normally instead of
+    /// recursing. Without a handler the report still goes to stderr.
+    pub(crate) fn handle_runtime_error(
+        &self,
+        frame: &Frame,
+        origin: super::errors::ErrorOrigin,
+        thrown: Option<Val>,
+    ) {
+        if self.in_error_handler.get() {
+            self.print_runtime_error(&origin);
+            return;
+        }
+        let Some(proc) = self.world_proc("Error") else {
+            self.print_runtime_error(&origin);
+            return;
+        };
+        let value = thrown.unwrap_or_else(|| self.new_exception(frame, &origin));
+        self.in_error_handler.set(true);
+        let result = self.call_as(proc, vec![value, Val::null()], 0, WORLD, Val::null());
+        self.in_error_handler.set(false);
+        if let Err(e) = result {
+            // dd.exe prints the original report when the handler itself fails; the
+            // handler's own error is then reported through the normal path.
+            self.print_runtime_error(&origin);
+            self.err_log.borrow_mut().push(e);
+        }
     }
 
     pub(crate) fn audit_error(&self, proc: usize, frame: &Frame, error: &str) {

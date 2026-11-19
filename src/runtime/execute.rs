@@ -41,7 +41,7 @@ impl<'a> Vm<'a> {
         t.catch_pc
     }
 
-    fn new_exception(&self, f: &Frame, origin: &super::errors::ErrorOrigin) -> Val {
+    pub(crate) fn new_exception(&self, f: &Frame, origin: &super::errors::ErrorOrigin) -> Val {
         let name = self.alloc_string(origin.message.clone());
         let Some(cls) = self.class_paths.iter().position(|p| p == "/exception") else {
             return Val { tag: 0x06, data: name };

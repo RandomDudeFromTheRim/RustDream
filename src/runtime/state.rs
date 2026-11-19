@@ -1288,6 +1288,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) open_tries: Cell<usize>,
     /// The value of the `throw` that produced the current error, if any.
     pub(crate) pending_throw: Cell<Option<Val>>,
+    /// Guards against a failing `/world/Error` recursively invoking itself.
+    pub(crate) in_error_handler: Cell<bool>,
     /// The atom whose `Cross` failed inside the most recent built-in `Enter`; the
     /// built-in `Move` bumps it.
     pub(crate) move_obstacle: Cell<Option<Val>>,
