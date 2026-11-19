@@ -1046,6 +1046,10 @@ pub(crate) struct ObjSlot {
 
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 
+/// ObjSlots hold regular DMB classes; `/sound` is a built-in datum with its own
+/// tag, so give it a class id outside the class table.
+pub(crate) const SOUND_CLASS_TAG: u32 = u32::MAX - 1;
+
 /// Direct contents of turfs, areas and movable containers in insertion order.
 #[derive(Default)]
 pub(crate) struct ContentsIndex {
@@ -1211,7 +1215,15 @@ pub(crate) enum Outbound {
     },
     /// `alert(...)` (0x018): the client's button answer resumes the parked proc.
     AlertRequest { client: u32, id: u32, message: String, title: String, buttons: Vec<String> },
+    /// `target << sound(...)`: the client plays (or updates) a sound channel.
+    /// `resource_id` is the CRC of the sound file in the resource manifest.
+    Sound { clients: Vec<u32>, sound: SoundPlay },
 }
+
+/// The fields `0x006d` carries. Mirrors Fugue's decoder:
+/// `[resID u32][repeat u8][wait u8][channel u8][volume u16]` then an optional
+/// marker block.
+pub(crate) use super::super::net::messages::SoundFields as SoundPlay;
 
 pub(crate) enum Outcome {
     Done(Val),

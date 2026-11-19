@@ -204,6 +204,9 @@ struct Client {
     player_y: u16,
     player_z: u16,
     player_dir: u8,
+    /// The view the server last serialized to this connection, so a desired
+    /// view that has not actually been sent is still delivered.
+    view_sent: Option<ClientView>,
     view: Option<ClientView>,
     self_ref: u32,
     ckey: String,
@@ -236,6 +239,7 @@ impl Client {
             player_y: world::START_Y,
             player_z: 0,
             player_dir: world::DIR_SOUTH,
+            view_sent: None,
             view: None,
             self_ref: 0,
             ckey: String::new(),
@@ -439,8 +443,6 @@ impl Server {
         let Some(c) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
-        let old = c.view.clone();
-        let changed = old.as_ref().is_none_or(|v| v.mob != mob || v.x != x || v.y != y || v.z != z);
         c.player_x = x;
         c.player_y = y;
         c.player_z = z;
@@ -449,15 +451,21 @@ impl Server {
         view.focus_mob(mob);
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
         view.dir = dir;
-        if !changed || !c.sent_refresh {
+        // Compare against what was *sent*, not against an older desired state:
+        // binding a real mob over the lobby snapshot changes the target without
+        // the previous comparison noticing.
+        if c.view_sent.as_ref() == Some(view) || !c.sent_refresh {
             return true;
         }
+        let sent = view.clone();
         // The client is already in the world; send the new viewport rather than
-        // waiting for it to move again.
+        // waiting for it to move again. A direction-only change still needs the
+        // world state so the sprite turns.
         c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, z));
         c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, z));
         c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
-        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, false));
+        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, z, dir, false));
+        c.view_sent = Some(sent);
         if wire_log_enabled() {
             c.log(format!("resync view mob={mob} to ({x},{y},{z})"));
         }
@@ -487,6 +495,10 @@ impl Server {
         view.focus_mob(mob);
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
         view.dir = dir;
+        // Binding usually follows the lobby snapshot, which was sent for a
+        // different position. Invalidate the "what the client received" record
+        // so the next sync actually refreshes the map.
+        client.view_sent = None;
         true
     }
 
@@ -1075,7 +1087,7 @@ impl Server {
             c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, 0));
             c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, 0));
             c.send(S2C_INVIEW, &snapshot.inview_body(x, y, 0));
-            c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, true));
+            c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, 0, dir, true));
             c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
             for frame in &verb_frames {
                 c.send(0x0011, frame);
@@ -1159,6 +1171,9 @@ impl Server {
             c.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
             return true;
         };
+        // The no-snapshot fixture path above is the only caller without a z, and
+        // it returns before this point.
+        let z = c.player_z;
         // The lobby fixture binds the client to the captured player. Rebind to
         // the real VM mob the first time the desktop player moves.
         if !c.vm_bound {
@@ -1169,7 +1184,7 @@ impl Server {
         if let Some(body) = snapshot.appearance_body(appid) {
             c.send(S2C_APPEARANCE, body);
         }
-        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, false));
+        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, z, dir, false));
         c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
         c.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
         if wire_log_enabled() {

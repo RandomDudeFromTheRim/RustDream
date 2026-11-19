@@ -1,0 +1,114 @@
+# Network layer: what works, what is unverified
+
+Status after the `0x0007`/`0x0008`/`0x0026` rework. Companion to
+`NETWORK-PROTOCOL.md` (wire grammar) and `RUNTIME-STATUS.md` (runtime state).
+
+## Verified against the oracle
+
+| Area | Evidence |
+|---|---|
+| `/world/Error` for uncaught errors and `throw` | `tests/probes_diff/worlderror` 4/4 vs dd.exe |
+| Movement through `Move()`/`step()` | `tests/probes_diff/moveprobe` 7/7 vs dd.exe |
+| `0x0026` appearance layout | 9 captured records rebuilt byte-for-byte (`src/net/appearance.rs` tests) |
+| `0x0007` initial frame | byte-for-byte vs `WORLDSTATE_INIT` |
+| `0x0007` movement frames (4 dirs) | byte-for-byte vs the four captures |
+| `0x0061` / `0x0020` framing | byte-for-byte vs captures; `0x0020` cells are area **indices** |
+| `0x0008` 1/2/255/256 objects | `inview_keeps_one_record_per_object` |
+| Full differential suite | 943 checks, 918 pass, 0 fail, 25 N/A |
+
+`moveprobe` is only meaningful because it now **includes its `.dmm`**. The
+earlier version had no map, so every `locate()` was null and `null == null` made
+it "pass" 6/6. Any movement probe must assert on `istype`/`locate`, never on
+`m.loc == expected` alone.
+
+## Known gaps, in priority order
+
+### P0 — the map is still a boot snapshot
+
+`WireWorld` is built once at startup. Consequences:
+
+- A turf whose type/icon changes after boot keeps its old appearance id.
+- Objects created or deleted after boot never appear/disappear.
+- `turf_index_of` searches the boot `turf_ids` vector, not live occupancy.
+- `apply_moved_mob` sends `0x0007`/`0x0008` but no `0x0061`/`0x0020` when
+  scrolling exposes cells that were never sent.
+
+Fix shape: a live scene extractor (`MapGrid` + `ContentsIndex` + atom fields)
+that produces the per-client visible set, plus a delta builder that compares
+against `view_sent`. `ClientView` is the right home for this.
+
+### P0 — no removal path
+
+Nothing sends `0x000a` (in-view add/remove) or `0x006e`/`0x006f` (gone answers).
+An object that leaves the view stays on the client until reconnect. Applies to
+mobs too.
+
+### P1 — `0x0008` uses ids that only this server understands
+
+Record ids are allocated at snapshot time from a contiguous run per table. They
+are stable for a session and correct in shape, but they are **not** VM object
+ids and are not reused the way DreamDaemon reuses slots. Two consequences:
+
+- A new object created after boot has no id until the map is re-extracted.
+- Ids can only be checked against dd.exe with a multi-object capture, which we
+  do not have yet.
+
+Do not "fix" this by substituting VM object ids without a capture: the wire id
+space is per table and per client.
+
+### P1 — viewport eye position is guessed for large worlds
+
+`worldstate_body` reports the eye at `(view - 1) / 2`. That reproduces the 12x12
+capture (eye 6 on a 13-tile view), but no capture exists of a world larger than
+the window, so the clamped-camera case is unverified.
+
+### P1 — `0x000a`/`0x00c7`/`0x006d` are unimplemented or untested
+
+- `0x006d` sound has an encoder (`net::messages::sound_play`) and an
+  `Outbound::Sound` path, but **nothing emits it**: `/sound` is not a VM type.
+  Implementing `/sound` means a built-in datum with `file`, `volume`, `channel`,
+  `repeat`, `status`, `pan`, `x/y/z`, `falloff`, plus the `sound()` proc and
+  `target << sound`. That is a self-contained piece of work, but it is not
+  small: `new /sound(...)` arrives as a type-path value and has no DMB class.
+- `0x00c7` (flick prelude) and `0x006c` (flick payload) are not sent.
+
+### P2 — captured login fixtures remain
+
+`net/tg_login*.bin` still supply lobby UI, skin, verb frames and browser
+windows. They are the reason login works at all. Replacing them means
+generating that traffic from the DMB; not started.
+
+## Things that are correct but look wrong
+
+- `0x0008`'s `new` array is empty by design. `pos` creates the record
+  (`fresh=true` in Fugue's model). Sending both retracts the position.
+- Mobs and objs are numbered independently; both may be id 0. The client sets
+  `0x8000_0000` for mobs itself.
+- The initial `0x0007` names the player's **base** appearance (flags `0x86`);
+  all four movement frames name directional records (flags `0x286`).
+- The tool sees two different `0x0037` meanings: our capture uses it for tick
+  timing (`[tick ms][frame ms]`), while an older code path used it for extended
+  configuration. Verify before changing either.
+
+## Verification commands
+
+```
+cargo test --release
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1 -Probe moveprobe
+```
+
+`run_diff.ps1 -Probe a -Probe b` is accepted; `-Probe a,b` is **not** (the
+parameter is `[string[]]`, so a comma list is bound as one name and matches
+nothing).
+
+The release binary is what the harness runs, and `cargo test` does not rebuild
+it. Run `cargo build --release` after changing `src/` or the suite silently
+tests the previous build.
+
+## Reference
+
+`toomykins/fugue` (Unlicense) is the authority used here. Read
+`proto/g3_inview.cpp` for the object arrays, `proto/g2_mapview.cpp` for the
+refresh machine, and `model/world.cpp` for what a record does to the client's
+model. Behaviour only; do not copy code into this repo.

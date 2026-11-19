@@ -9,7 +9,10 @@
 use super::wire::WireWorld;
 
 /// What one connection currently believes about its place in the map.
-#[derive(Clone, Debug)]
+///
+/// `Clone` equality compares the fields a client can see, so the server can
+/// keep the last *transmitted* view separately from the desired one.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientView {
     /// VM object id of `client.mob`, or 0 before the VM binds one.
     pub mob: u32,

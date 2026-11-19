@@ -36,8 +36,26 @@ Ten counted arrays, in this order; every record starts `[id u32][key u16]`:
 Arrays 6–10 are present only while bytes remain; a body may stop after array 5.
 `0x0007` prefixes this with `[flags u8]` and optional eye/vision fields.
 
+Each array is **independently** u8-counted. Above 255 objects the update must be
+split into several complete frames; chunking each array separately corrupts the
+stream.
+
 `id` is a record identity that later arrays reuse; `key` is the generation.
 Using `0` for every object makes DreamSeeker treat them as one atom.
+
+Record ids are **per table**: `0x0008` addresses the obj table and
+`0x0007`/`0x0009` the mob table, and the client ORs `0x8000_0000` for mobs
+itself. So a mob and an obj may both be id 0, and the single-object capture's
+obj is id 0.
+
+`new` is *not* required to introduce a record: `pos` creates one
+(`record(..., fresh=true)` in Fugue's model). `new` is for a bare record with no
+position, and sending an object in both `new` and `pos` retracts the position
+that follows.
+
+The stock capture's shape, per object: `new`, `pos`, `bind`, `dir`,
+`appearance`, a zeroed `pixel` record, then `bounds`/`step`/`visContents`/
+`particles` as zero counts, then one tail byte.
 
 ## 0x003e bounds
 
@@ -45,7 +63,6 @@ Twelve u16: `maxX, maxY, winW, winH, ?, ?, viewW, viewH, …`. `winW/winH` are t
 map window in tiles and drive the refresh footprint; do not substitute the view.
 
 ## 0x0061 / 0x0020 refresh pair
-
 - `0x0061`: `[originX u16][originY u16][z u16]` then wide RLE cells of turf
   appearance ids. Full refresh every time.
 - `0x0020`: wide RLE of **area indices** (not appearance ids) for the footprint
@@ -70,3 +87,16 @@ three `[tag u8 (+ id u32 iff tag==2)]`, `[icon_ref u32]`,
 
 The captured `world.rs` templates are a subset of this; they remain the
 byte-exact fixtures for the minimal world.
+
+`src/net/appearance.rs` writes this layout field by field. All five stock
+records (mob, client, floor, area, obstacle) plus the four directional mob
+frames rebuild byte-for-byte from `KindDefaults` + VM fields; the capture is the
+test, not the template.
+
+## 0x006d sound
+
+`[resID u32][repeat u8][wait u8][channel u8][volume u16]`, then a marker byte:
+`0x01` → pan u16, frequency f32, priority u8, status u8, environment i8;
+`0x02` → x/y/z/falloff f32; `0x10` → wide channel u16. Markers combine. A sound
+with no marker is 10 bytes.
+

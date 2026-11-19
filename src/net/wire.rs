@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 
-use super::appearance::{appearance, short_label, AppearanceParams};
+use super::appearance::{
+    appearance, short_label, AppearanceParams, KindDefaults, AREA_DEFAULTS, CLIENT_DEFAULTS,
+    FLOOR_DEFAULTS, MOB_DEFAULTS, MOB_MOVING_FLAGS, OBSTACLE_DEFAULTS,
+};
 use super::bytes::Writer;
 use super::resource::res_id;
 use super::server::ResourceFile;
@@ -18,6 +21,9 @@ pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
 pub const DIR_EAST: u8 = 4;
 pub const DIR_WEST: u8 = 8;
+
+/// Mob records in `0x0007`/`0x0009`/`0x000a` carry this bit; objs do not.
+pub const MOB_REGISTRY: u32 = 0x8000_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct VisualKey {
@@ -30,6 +36,9 @@ struct VisualKey {
     /// Verb proc ids are part of the 0x0026 body, so they must distinguish
     /// otherwise-identical appearances.
     verbs: Vec<u16>,
+    /// The base player record and its directional frames differ only in this
+    /// flag word, so it must be part of the identity too.
+    flags: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +112,8 @@ pub struct WireWorld {
     pub area_appids: Vec<u32>,
     pub objects: Vec<WireObject>,
     pub player: WireObject,
+    /// The player's base appearance, used by the initial `0x0007`.
+    pub base_appid: u32,
     /// Player appearance id for each of the four BYOND directions.
     pub player_apps: HashMap<u8, u32>,
     pub client_appid: u32,
@@ -222,19 +233,22 @@ fn visual_kind(vm: &Vm<'_>, class_id: u32, fallback: u8) -> u8 {
     }
 }
 
-fn template(kind: u8, dir: u8) -> &'static [u8] {
+/// The per-kind appearance defaults stock DD uses. A mob frame other than the
+/// initial south-facing record carries the extra `0x200` flag.
+fn kind_defaults(kind: u8, dir: u8) -> KindDefaults {
     match kind {
-        0x0b => world::APP_AREA,
-        0x0a => world::APP_FLOOR,
-        0x09 => world::APP_OBSTACLE,
-        0x08 => match dir {
-            DIR_NORTH => world::APP_DIR_NORTH,
-            DIR_EAST => world::APP_DIR_EAST,
-            DIR_WEST => world::APP_DIR_WEST,
-            _ => world::APP_DIR_SOUTH,
-        },
-        0x20 => world::APP_CLIENT,
-        _ => world::APP_OBSTACLE,
+        0x0b => AREA_DEFAULTS,
+        0x0a => FLOOR_DEFAULTS,
+        0x09 => OBSTACLE_DEFAULTS,
+        0x08 => {
+            let mut defaults = MOB_DEFAULTS;
+            if dir != DIR_SOUTH {
+                defaults.flags = MOB_MOVING_FLAGS;
+            }
+            defaults
+        }
+        0x20 => CLIENT_DEFAULTS,
+        _ => OBSTACLE_DEFAULTS,
     }
 }
 
@@ -293,8 +307,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         layer: f32,
         role: VisualRole,
         verbs: &[u16],
+        flags: Option<u32>,
     ) -> u32 {
         let short = short_label(&icon_state, &name);
+        let defaults = kind_defaults(kind, dir);
+        let flags = flags.unwrap_or(defaults.flags);
         let key = VisualKey {
             kind,
             name: name.clone(),
@@ -303,6 +320,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             dir,
             layer_bits: layer.to_bits(),
             verbs: verbs.to_vec(),
+            flags,
         };
         if let Some(&appid) = self.by_key.get(&key) {
             return appid;
@@ -314,17 +332,14 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             _ => self.alloc_appid(),
         };
-        let body = appearance(&AppearanceParams {
-            template: template(kind, dir),
-            id: appid,
-            name: &name,
-            icon,
-            icon_state: &icon_state,
-            short: &short,
-            dir,
-            layer: Some(layer),
-            verbs,
-        }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
+        let mut params = AppearanceParams::new(appid, &name, &icon_state, dir, layer);
+        params.icon = icon;
+        params.short = &short;
+        params.verbs = verbs;
+        params.flags = flags;
+        params.vars_mask = defaults.vars_mask;
+        params.vars = defaults.vars;
+        let body = appearance(&params);
         self.appearances.push((appid, body));
         self.by_key.insert(key, appid);
         appid
@@ -352,7 +367,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let verbs = verb_ids(self.vm, field_of(self.vm, id, self.fields.verbs));
         drop(objects);
         let role = role_for(kind, dir);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, role, &verbs);
+        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, role, &verbs, None);
         self.by_object.insert(id, appid);
         appid
     }
@@ -510,13 +525,20 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         dir: DIR_SOUTH,
         kind: 0x08,
     });
-    // The only stock 0x0008 capture we have uses reference 0 for its single
-    // obstacle, and the regression test pins those bytes. Keep the stable
-    // `reference` field (a per-client registry can fill it once a multi-object
-    // dd.exe capture verifies the format) but do not invent ids yet.
+    // Allocate stable per-table record ids. The single-object stock capture has
+    // its only obj at id 0, and ids are per table (mobs and objs are numbered
+    // independently), so a contiguous run from 0 reproduces it exactly.
     player.reference = 0;
+    let mut next_obj = 0u32;
+    let mut next_mob = 0u32;
     for object in &mut objects {
-        object.reference = 0;
+        if object.kind == 0x08 {
+            object.reference = next_mob;
+            next_mob = next_mob.saturating_add(1);
+        } else {
+            object.reference = next_obj;
+            next_obj = next_obj.saturating_add(1);
+        }
     }
 
     // Stock DS re-sends the player's appearance whenever it turns, so prepare
@@ -561,9 +583,24 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
             player_layer,
             VisualRole::Player(dir),
             &player_verbs,
+            Some(MOB_MOVING_FLAGS),
         );
         player_apps.insert(dir, appid);
     }
+    // The initial world state names a separate base record (flags 0x86) rather
+    // than a directional one; stock DD sends the directional frames from the
+    // first movement onward.
+    let base_visual = builder.register_visual(
+        0x08,
+        player_name.clone(),
+        player_icon,
+        player_state.clone(),
+        player.dir,
+        player_layer,
+        VisualRole::Player(player.dir),
+        &player_verbs,
+        Some(MOB_DEFAULTS.flags),
+    );
     player.appid = *player_apps.get(&player.dir).unwrap_or(&player.appid);
 
     let client_verbs = verbs_for_class(vm, "/client");
@@ -576,6 +613,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         0.0,
         VisualRole::Client,
         &client_verbs,
+        None,
     );
 
     let mut appearances = builder.appearances;
@@ -595,6 +633,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         area_appids: builder.area_appids,
         objects,
         player,
+        base_appid: base_visual,
         player_apps,
         client_appid,
         appearances,
@@ -775,17 +814,11 @@ impl WireWorld {
     /// Build a client appearance `0x0026` body from a live DM `verbs` list. Stock
     /// DD sends one of these whenever `add_verb`/`remove_verb` changes the list.
     pub fn client_appearance_with_verbs(&self, verbs: &[u16], appid: u32) -> Option<Vec<u8>> {
-        appearance(&AppearanceParams {
-            template: world::APP_CLIENT,
-            id: appid,
-            name: "client",
-            icon: 0xffff,
-            icon_state: "",
-            short: "c",
-            dir: DIR_SOUTH,
-            layer: Some(0.0),
-            verbs,
-        })
+        let mut params = AppearanceParams::new(appid, "client", "", DIR_SOUTH, 0.0);
+        params.short = "c";
+        params.verbs = verbs;
+        params.flags = CLIENT_DEFAULTS.flags;
+        Some(appearance(&params))
     }
 
     /// Highest appearance id currently in use, for allocating dynamic updates.
@@ -797,121 +830,179 @@ impl WireWorld {
         self.player_apps.get(&dir).copied().unwrap_or(self.player.appid)
     }
 
-    /// 0x0007: full world state for initial login, or the compact stock shape
-    /// for a movement update.
-    pub fn worldstate_body(&self, x: u16, y: u16, dir: u8, initial: bool) -> Vec<u8> {
-        let template = if initial {
-            world::WORLDSTATE_INIT
-        } else {
-            match dir {
-                DIR_NORTH => world::WORLDSTATE_NORTH,
-                DIR_EAST => world::WORLDSTATE_EAST,
-                DIR_WEST => world::WORLDSTATE_WEST,
-                _ => world::WORLDSTATE_SOUTH,
-            }
-        };
-        let mut body = template.to_vec();
-        let appid = self.player_appid(dir);
-        let flags32 = 0x86u32 | ((dir as u32) << 8);
-        let put_u16 = |body: &mut Vec<u8>, at: usize, value: u16| {
-            if body.len() >= at + 2 {
-                body[at..at + 2].copy_from_slice(&value.to_le_bytes());
-            }
-        };
-        let put_u32 = |body: &mut Vec<u8>, at: usize, value: u32| {
-            if body.len() >= at + 4 {
-                body[at..at + 4].copy_from_slice(&value.to_le_bytes());
-            }
-        };
-        if initial {
-            put_u16(&mut body, 1, x);
-            put_u16(&mut body, 3, 6);
-            put_u16(&mut body, 5, y);
-            put_u16(&mut body, 7, 6);
-            put_u16(&mut body, 27, x);
-            put_u16(&mut body, 29, y);
-            put_u16(&mut body, 72, x);
-            put_u16(&mut body, 74, y);
-            put_u16(&mut body, 76, 0);
-            put_u32(&mut body, 11, flags32);
-            if body.len() > 96 {
-                body[96] = dir;
-            }
-            put_u32(&mut body, 104, appid);
-        } else {
-            if let Some(b) = body.get_mut(1) {
-                *b = x as u8;
-            }
-            put_u16(&mut body, 23, x);
-            put_u16(&mut body, 25, y);
-            put_u32(&mut body, 7, flags32);
-            put_u16(&mut body, 35, x);
-            put_u16(&mut body, 37, y);
-            if let Some(b) = body.get_mut(59) {
-                *b = dir;
-            }
-            put_u32(&mut body, 64, appid);
-        }
-        body
+    /// 0x0007 world state. Written from typed fields (Fugue's grammar) rather
+    /// than patched into a captured buffer.
+    ///
+    /// The initial frame carries the full eye/vision block; a movement frame
+    /// carries only the changed axis plus the player's object record.
+    pub fn worldstate_body(&self, x: u16, y: u16, z: u16, dir: u8, initial: bool) -> Vec<u8> {
+        self.worldstate_body_at(x, y, z, dir, initial, self.eye_on_screen(x, y))
     }
 
-    /// 0x0008: nearby movable object update. Record ids stay zero, as in the
-    /// stock capture; key 1 selects the position/appearance update slot.
+    /// The eye's tile inside the client view. Stock DD reports the centre of the
+    /// 13-tile visible view as 6 on both axes, i.e. `(view - 1) / 2`; the window
+    /// is two tiles larger than the view.
+    fn eye_on_screen(&self, _x: u16, _y: u16) -> (u16, u16) {
+        let view_x = self.view_w.saturating_sub(2);
+        let view_y = self.view_h.saturating_sub(2);
+        (view_x.saturating_sub(1) / 2, view_y.saturating_sub(1) / 2)
+    }
+
+    /// As `worldstate_body`, with an explicit eye position in window tiles.
+    pub fn worldstate_body_at(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        dir: u8,
+        initial: bool,
+        eye: (u16, u16),
+    ) -> Vec<u8> {
+        // The initial frame carries the player's base appearance (7), while a
+        // movement frame carries the directional one (6/8/9/10).
+        let appid = if initial { self.base_appid } else { self.player_appid(dir) };
+        let mut w = Writer::with_capacity(if initial { 128 } else { 77 });
+        // Flag bits: 0x02 X axis, 0x04 Y axis, 0x06 eye block, 0x20 sight,
+        // 0x40 DM value, 0x80 vision sub-block. The initial frame also carries
+        // the 0x01/0x20/0x40/0x80 optional blocks the stock capture shows.
+        let flags: u8 = if initial { 0xe7 } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 { 0x05 } else { 0x03 };
+        w.u8(flags);
+        if flags & 0x02 != 0 {
+            w.u16le(x).u16le(eye.0);
+        }
+        if flags & 0x04 != 0 {
+            w.u16le(y).u16le(eye.1);
+        }
+        if flags & 0x06 != 0 {
+            // Eye descriptor: kind 1 = the player's own mob; no type/value pair.
+            w.u8(1);
+            // viewMode, two format words, glide size, icon size, view origin.
+            w.u8(if initial { 48 } else { 48 });
+            w.u32le(if initial { 0x86 } else { 0x286 }).u32le(0);
+            w.f32le(0.0).f32le(32.0);
+            // The eye descriptor's trailing pair is the player's current tile
+            // (viewX/viewY), not the screen-space eye position above.
+            w.u16le(x).u16le(y);
+        }
+        if flags & 0x08 != 0 {
+            w.u16le(0);
+        }
+        if flags & 0x10 != 0 {
+            w.u16le(0);
+        }
+        if flags & 0x20 != 0 {
+            w.u8(0);
+        }
+        if flags & 0x40 != 0 {
+            // A DM list value: kind 4, then two refs. The captured order is
+            // (0, 1); an earlier version had these swapped.
+            w.u8(4).u32le(0).u32le(1);
+        }
+        if flags & 0x80 != 0 {
+            // Vision sub-block. Sub-bits here are 0x01 seeInDark, 0x02
+            // seeInvisible, 0x10 view origin, 0x20 screen offset, 0x40 bounds.
+            // (0x04 sightWide is not set in the capture and must not be
+            // written; writing it shifted every following field.)
+            w.u8(0x73);
+            w.u8(2).u8(0);
+            w.u16le(0).u16le(0);
+            w.u16le(0).u16le(0).u16le(0).u16le(0);
+            w.u16le(0).u16le(0).u16le(0xffff).u16le(0xffff);
+        }
+        // Object arrays: only the player's record, key 2 in every capture. The
+        // initial frame adds a zeroed pixel record; movement frames carry only
+        // the five remaining arrays.
+        let key: u16 = 2;
+        w.u8(0); // new
+        for array in 0..4 {
+            w.u8(1);
+            w.u32le(0).u16le(key);
+            match array {
+                0 => { w.u16le(x).u16le(y).u16le(z); }
+                1 => { w.u32le(0xffff); }
+                2 => { w.u8(dir); }
+                _ => { w.u32le(appid); }
+            }
+        }
+        if initial {
+            w.u8(1);
+            w.u32le(0).u16le(key).u16le(0).u16le(0).u16le(0).u16le(0);
+            w.u8(0).u8(0).u8(0).u8(0).u8(0);
+        } else {
+            w.u8(0).u8(0).u8(0).u8(0).u8(0).u8(0);
+        }
+        w.into_vec()
+    }
+
+    /// The stable wire record id for an object.
+    ///
+    /// Record ids are allocated once, when the snapshot is built, so an atom
+    /// keeps its id as the viewport scrolls. They are per table: `0x0008`
+    /// addresses the obj table and `0x0007`/`0x0009` the mob table (the client
+    /// sets the registry bit itself), so a mob and an obj may both be id 0.
+    fn record_id(&self, o: &WireObject) -> u32 {
+        o.reference
+    }
+
+    /// One `0x0008` frame for at most 255 records.
+    ///
+    /// Each of the ten arrays is independently u8-counted, so a full station
+    /// view is split into several complete frames; the old code chunked each
+    /// array separately, which corrupts the stream above 255 objects.
+    ///
+    /// `new` stays empty: the stock capture introduces the player through
+    /// `pos`, and Fugue's model treats `pos` as record-creating. Sending `new`
+    /// as well would retract the position that follows it.
     pub fn inview_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
         let items = self.visible_objects(x, y, z);
-        if items.is_empty() {
-            // Keep a syntactically valid empty update instead of sending nothing.
-            let mut w = Writer::new();
-            w.u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0);
-            return w.into_vec();
-        }
-        // InViewRec = [id u32][key u16][payload]. The id is a record slot in
-        // this update's object table, not the VM object id. All-zero ids make
-        // the client collapse every atom into one record, which is why the old
-        // version only ever rendered a single obstacle. Enumerating keeps the
-        // stock single-object capture (id 0) byte-exact while giving a full
-        // view distinct records.
-        let records: Vec<(u32, &WireObject)> =
-            items.iter().enumerate().map(|(i, o)| (i as u32, *o)).collect();
+        self.inview_frames(&items).into_iter().next().unwrap_or_default()
+    }
 
-        let mut w = Writer::new();
-        w.u8(1); // flags
-        w.u8(0); // new
-        // One update can name at most 255 records, so a full station view is
-        // split across consecutive `0x0008` frames instead of truncated at 64.
-        let chunk_size = 255usize;
-        for chunk in records.chunks(chunk_size) {
-            w.u8(chunk.len() as u8);
-            for (id, o) in chunk {
-                w.u32le(*id).u16le(1).u16le(o.x).u16le(o.y).u16le(o.z);
-            }
+    /// Every `0x0008` frame needed for the given objects.
+    pub fn inview_frames(&self, items: &[&WireObject]) -> Vec<Vec<u8>> {
+        if items.is_empty() {
+            // A syntactically valid empty update (ten zero counts).
+            let mut w = Writer::new();
+            w.u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0);
+            return vec![w.into_vec()];
         }
-        for chunk in records.chunks(chunk_size) {
-            w.u8(chunk.len() as u8);
-            for (id, _) in chunk {
-                w.u32le(*id).u16le(1).u32le(0xffff);
-            }
-        }
-        for chunk in records.chunks(chunk_size) {
-            w.u8(chunk.len() as u8);
-            for (id, o) in chunk {
-                w.u32le(*id).u16le(1).u8(o.dir);
-            }
-        }
-        for chunk in records.chunks(chunk_size) {
-            w.u8(chunk.len() as u8);
-            for (id, o) in chunk {
-                w.u32le(*id).u16le(1).u32le(o.appid);
-            }
-        }
-        for chunk in records.chunks(chunk_size) {
-            w.u8(chunk.len() as u8);
-            for (id, _) in chunk {
-                w.u32le(*id).u16le(1).u16le(0).u16le(0).u16le(0).u16le(0);
-            }
-        }
-        w.u8(0).u8(0).u8(0).u8(0).u8(0);
-        w.into_vec()
+        const MAX_RECORDS: usize = 255;
+        items
+            .chunks(MAX_RECORDS)
+            .map(|chunk| {
+                let records: Vec<(u32, &WireObject)> =
+                    chunk.iter().map(|o| (self.record_id(o), *o)).collect();
+                let mut w = Writer::new();
+                w.u8(1); // flags
+                w.u8(0); // new: `pos` creates the record
+                w.u8(records.len() as u8);
+                for (id, o) in &records {
+                    w.u32le(*id).u16le(1).u16le(o.x).u16le(o.y).u16le(o.z);
+                }
+                w.u8(records.len() as u8);
+                for (id, _) in &records {
+                    w.u32le(*id).u16le(1).u32le(0xffff);
+                }
+                w.u8(records.len() as u8);
+                for (id, o) in &records {
+                    w.u32le(*id).u16le(1).u8(o.dir);
+                }
+                w.u8(records.len() as u8);
+                for (id, o) in &records {
+                    w.u32le(*id).u16le(1).u32le(o.appid);
+                }
+                // The stock capture always carries a zeroed pixel-offset record
+                // per object, then bounds/step/visContents/particles as zero
+                // counts, then the parser's tail byte.
+                w.u8(records.len() as u8);
+                for (id, _) in &records {
+                    w.u32le(*id).u16le(1);
+                    w.u16le(0).u16le(0).u16le(0).u16le(0);
+                }
+                w.u8(0).u8(0).u8(0).u8(0).u8(0);
+                w.into_vec()
+            })
+            .collect()
     }
 }
 
@@ -949,6 +1040,7 @@ mod tests {
             area_appids: vec![1],
             objects: Vec::new(),
             player: WireObject { object_id: 0, reference: 0, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
             appearances: Vec::new(),
@@ -973,6 +1065,7 @@ mod tests {
             area_appids: vec![1],
             objects: Vec::new(),
             player: WireObject { object_id: 0, reference: 0, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
             appearances: Vec::new(),
@@ -1006,9 +1099,124 @@ mod tests {
                 kind: 0x09,
             }],
             player: WireObject { object_id: 0, reference: 0, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
-            player_apps: HashMap::from([(DIR_SOUTH, 8)]),
+            base_appid: 7,
+            player_apps: HashMap::from([
+                (DIR_NORTH, 10),
+                (DIR_SOUTH, 8),
+                (DIR_EAST, 6),
+                (DIR_WEST, 9),
+            ]),
             client_appid: 4,
             appearances: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn worldstate_initial_frame_matches_stock_capture() {
+        // The initial frame is the full eye/vision shape at the player's start
+        // tile. The captured player is the obstacle record at (8,5) with appid 7.
+        let world = capture_world();
+        assert_eq!(
+            world.worldstate_body(4, 5, 0, DIR_SOUTH, true),
+            world::WORLDSTATE_INIT,
+        );
+    }
+
+    #[test]
+    fn worldstate_move_frames_match_stock_capture() {
+        // The captured move frames were taken at (5,4), (5,5), (4,5), (4,4)
+        // with the player's south/east/north/west appearances.
+        let world = capture_world();
+        for (dir, x, y, template) in [
+            (DIR_SOUTH, 5u16, 4u16, world::WORLDSTATE_SOUTH),
+            (DIR_EAST, 5, 5, world::WORLDSTATE_EAST),
+            (DIR_NORTH, 4, 5, world::WORLDSTATE_NORTH),
+            (DIR_WEST, 4, 4, world::WORLDSTATE_WEST),
+        ] {
+            assert_eq!(
+                world.worldstate_body(x, y, 0, dir, false),
+                template,
+                "dir {dir} at ({x},{y})"
+            );
+        }
+    }
+
+    fn parse_inview(body: &[u8]) -> Vec<(u32, u16, (u16, u16, u16), u32)> {
+        let mut p = 0usize;
+        let u8at = |p: &mut usize| { let v = body[*p]; *p += 1; v };
+        let u16at = |p: &mut usize| { let v = u16::from_le_bytes([body[*p], body[*p + 1]]); *p += 2; v };
+        let u32at = |p: &mut usize| {
+            let v = u32::from_le_bytes([body[*p], body[*p + 1], body[*p + 2], body[*p + 3]]);
+            *p += 4;
+            v
+        };
+        assert_eq!(u8at(&mut p), 1, "flags");
+        assert_eq!(u8at(&mut p), 0, "new");
+        let n = u8at(&mut p) as usize;
+        let mut ids = Vec::new();
+        for _ in 0..n {
+            let id = u32at(&mut p);
+            let key = u16at(&mut p);
+            let xyz = (u16at(&mut p), u16at(&mut p), u16at(&mut p));
+            ids.push((id, key, xyz, 0));
+        }
+        assert_eq!(u8at(&mut p) as usize, n, "bind count");
+        for _ in 0..n { u32at(&mut p); u16at(&mut p); u32at(&mut p); }
+        assert_eq!(u8at(&mut p) as usize, n, "dir count");
+        for _ in 0..n { u32at(&mut p); u16at(&mut p); u8at(&mut p); }
+        assert_eq!(u8at(&mut p) as usize, n, "appearance count");
+        for _ in 0..n {
+            let id = u32at(&mut p);
+            u16at(&mut p);
+            let appid = u32at(&mut p);
+            if let Some(rec) = ids.iter_mut().find(|r| r.0 == id) {
+                rec.3 = appid;
+            }
+        }
+        assert_eq!(u8at(&mut p) as usize, n, "pixel count");
+        for _ in 0..n { u32at(&mut p); u16at(&mut p); u16at(&mut p); u16at(&mut p); u16at(&mut p); u16at(&mut p); }
+        assert_eq!(&body[p..], &[0, 0, 0, 0, 0], "four empty arrays plus tail");
+        ids
+    }
+
+    fn world_with_objects(n: usize) -> WireWorld {
+        let mut world = capture_world();
+        world.objects = (0..n).map(|i| WireObject {
+            object_id: 100 + i as u32,
+            reference: i as u32,
+            appid: 3,
+            x: (i % 20) as u16,
+            y: (i / 20) as u16,
+            z: 0,
+            dir: DIR_SOUTH,
+            kind: 0x09,
+        }).collect();
+        world
+    }
+
+    #[test]
+    fn inview_keeps_one_record_per_object() {
+        // 1, 2, 255 and 256 objects: the first three fit one frame, 256 splits
+        // into two. Every record must keep its own stable id and position.
+        for n in [1usize, 2, 255, 256] {
+            let world = world_with_objects(n);
+            let items: Vec<&WireObject> = world.objects.iter().collect();
+            let frames = world.inview_frames(&items);
+            assert_eq!(frames.len(), n.div_ceil(255), "{n} objects need ceil(n/255) frames");
+            let mut seen = 0usize;
+            for frame in &frames {
+                let parsed = parse_inview(frame);
+                assert!(parsed.len() <= 255);
+                for (id, key, xyz, appid) in parsed {
+                    let expected = &world.objects[seen];
+                    assert_eq!(id, expected.reference, "record id is stable, not a frame-local index");
+                    assert_eq!(key, 1);
+                    assert_eq!(xyz, (expected.x, expected.y, expected.z));
+                    assert_eq!(appid, 3);
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, n);
         }
     }
 

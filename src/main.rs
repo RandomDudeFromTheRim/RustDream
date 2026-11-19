@@ -601,6 +601,12 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                         preview(title), preview(message), buttons
                     );
                 }
+                Outbound::Sound { clients, sound } => {
+                    eprintln!(
+                        "[out] sound res={:#x} channel={} volume={} targets={clients:?}",
+                        sound.resource_id, sound.channel, sound.volume
+                    );
+                }
             }
         }
         deliver_outbound(server, action);
@@ -686,6 +692,10 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
         }
         Outbound::AlertRequest { client, id, message, title, buttons } => {
             server.send_alert_request(client, id, &message, &title, &buttons);
+        }
+        Outbound::Sound { clients, sound } => {
+            let body = net::messages::sound_play(&sound);
+            server.send_to_clients(&clients, net::messages::S2C_SOUND, &body);
         }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
@@ -2295,18 +2305,21 @@ fn run() {
                         for (req, value) in replies {
                             vm.resolve_winget(req, &value);
                         }
+                        sync_client_views(&vm, &mut server);
                         flush_outbound(&mut server, &vm);
                     }
                     let moves = server.take_moves();
                     if !moves.is_empty() {
                         dispatch_moves(&vm, moves, &mut server);
                         vm.drain();
+                        sync_client_views(&vm, &mut server);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
                         dispatch_verbs(&vm, verbs, &server, &verb_proc_ids, &verb_id_remap);
+                        sync_client_views(&vm, &mut server);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -2314,6 +2327,7 @@ fn run() {
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
+                        sync_client_views(&vm, &mut server);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }

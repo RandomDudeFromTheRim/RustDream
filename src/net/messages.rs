@@ -21,6 +21,8 @@ pub const S2C_INPUT_RESOLVED: u16 = 0x0039;
 pub const S2C_INPUT_CHOICES: u16 = 0x003f;
 pub const S2C_INPUT_PROMPT: u16 = 0x0062;
 pub const S2C_STAT_PANEL: u16 = 0x006a;
+/// `target << sound(...)`: play/update a sound on a client channel.
+pub const S2C_SOUND: u16 = 0x006d;
 pub const S2C_SELFREF: u16 = 0x0071;
 pub const S2C_BROWSE: u16 = 0x0084;
 pub const S2C_IDLE_PROBE: u16 = 0x008f;
@@ -199,6 +201,70 @@ pub fn alert_request(id: u32, message: &str, title: &str, buttons: &[String]) ->
         w.cstr(button);
     }
     w.finish()
+}
+
+/// Sound flags, as `sound.status` uses them.
+pub const SOUND_MUTE: u8 = 1;
+pub const SOUND_PAUSED: u8 = 2;
+pub const SOUND_STREAM: u8 = 4;
+pub const SOUND_UPDATE: u8 = 16;
+
+/// The fields of one sound play, before encoding.
+#[derive(Clone, Copy, Debug)]
+pub struct SoundFields {
+    pub resource_id: u32,
+    pub repeat: u8,
+    pub wait: u8,
+    pub channel: u8,
+    /// `Some` when the caller used a wide (1..1024) channel.
+    pub channel_wide: Option<u16>,
+    pub volume: u16,
+    pub pan: i16,
+    pub frequency: f32,
+    pub priority: u8,
+    pub status: u8,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub falloff: f32,
+}
+
+/// s2c 0x006d. Layout per Fugue's `dec_s2c_006d_sound.cpp`:
+/// `[resID u32][repeat u8][wait u8][channel u8][volume u16]`, then a marker byte:
+/// `0x01` → pan u16, frequency f32, priority u8, status u8, environment i8;
+/// `0x02` → x/y/z/falloff f32; `0x10` → wide channel u16. Markers combine.
+pub fn sound_play(s: &SoundFields) -> Vec<u8> {
+    let mut marker = 0u8;
+    if s.pan != 0 || s.frequency != 1.0 || s.priority != 0 || s.status != 0 {
+        marker |= 0x01;
+    }
+    if s.x != 0.0 || s.y != 0.0 || s.z != 0.0 || s.falloff != 0.0 {
+        marker |= 0x02;
+    }
+    if s.channel_wide.is_some() {
+        marker |= 0x10;
+    }
+    let mut w = Writer::with_capacity(32);
+    w.u32le(s.resource_id)
+        .u8(s.repeat)
+        .u8(s.wait)
+        .u8(s.channel)
+        .u16le(s.volume)
+        .u8(marker);
+    if marker & 0x01 != 0 {
+        w.u16le(s.pan as u16)
+            .f32le(s.frequency)
+            .u8(s.priority)
+            .u8(s.status)
+            .u8(0); // environment: spatial, not reverb-only
+    }
+    if marker & 0x02 != 0 {
+        w.f32le(s.x).f32le(s.y).f32le(s.z).f32le(s.falloff);
+    }
+    if let Some(channel) = s.channel_wide {
+        w.u16le(channel);
+    }
+    w.into_vec()
 }
 
 /// A choice as stock DreamSeeker names it to the server in c2s 0x0063:
