@@ -629,6 +629,12 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                         preview(title), preview(message), buttons
                     );
                 }
+                Outbound::Flick { clients, object, kind, state } => {
+                    eprintln!(
+                        "[out] flick kind={kind} object={object} state={} targets={clients:?}",
+                        preview(state)
+                    );
+                }
             }
         }
         deliver_outbound(server, action);
@@ -717,6 +723,9 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
         }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
+        }
+        Outbound::Flick { clients, object, kind, state } => {
+            server.send_flick(&clients, object, kind, &state);
         }
     }
 }

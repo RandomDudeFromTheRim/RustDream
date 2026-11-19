@@ -43,6 +43,16 @@ fn hex_dump(b: &[u8]) -> String {
     s
 }
 
+/// Read the icon resource ordinal from a generated `0x0026` record:
+/// `[id u32][name\0][mouse u8][icon u32]`. Used as the fallback when a
+/// flick target is a map atom with no `client.screen` placement.
+fn appearance_icon(body: &[u8]) -> u32 {
+    let Some(rest) = body.get(4..) else { return 0xffff };
+    let Some(name_end) = rest.iter().position(|&b| b == 0) else { return 0xffff };
+    let icon_at = 4 + name_end + 2;
+    body.get(icon_at..icon_at + 4).and_then(le32).unwrap_or(0xffff)
+}
+
 /// The `0x0081` body is a NUL-terminated href. Keep it as text; the VM's
 /// `params2list` performs BYOND's percent/plus decoding when it builds href_list.
 fn topic_href(body: &[u8]) -> String {
@@ -504,6 +514,68 @@ impl Server {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 c.send(typ, body);
             }
+        }
+    }
+
+    /// Send the `0x00c7`/`0x006c` frame pair for a VM `flick()`. Screen atoms
+    /// resolve through this client's live HUD snapshot; map atoms fall back to
+    /// the generated world snapshot. Both frames must name the same placement
+    /// key/version and appearance id, or DreamSeeker ignores the flick.
+    pub fn send_flick(&mut self, targets: &[u32], object: u32, kind: u8, state: &str) {
+        let world = self.world.clone();
+        for c in &mut self.clients {
+            if c.phase != Phase::Active {
+                continue;
+            }
+            if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                continue;
+            }
+            let mut target_kind = kind;
+            let mut ref_id = object;
+            let mut aux = 1u16;
+            let mut appid = 0xffffu32;
+            let mut icon = 0xffffu32;
+            let mut found = false;
+            if let Some(hud) = &c.hud {
+                if let Some(p) = hud.placements.iter().find(|p| p.ref_id == object) {
+                    target_kind = p.kind;
+                    ref_id = p.ref_id;
+                    aux = p.ver;
+                    appid = p.appid;
+                    icon = p.icon;
+                    found = true;
+                }
+            }
+            if !found {
+                if let Some(w) = &world {
+                    let is_player = w.player.object_id == object;
+                    let mapped = if is_player {
+                        Some((w.player.object_id, w.player_appid(c.player_dir)))
+                    } else {
+                        w.objects.iter().find(|o| o.object_id == object)
+                            .map(|o| (o.object_id, o.appid))
+                    };
+                    if let Some((_, mapped_appid)) = mapped {
+                        ref_id = object;
+                        aux = 1;
+                        appid = mapped_appid;
+                        icon = w.appearances.iter().find(|(id, _)| *id == appid)
+                            .map(|(_, body)| appearance_icon(body))
+                            .unwrap_or(0xffff);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                continue;
+            }
+            // Stock sends the target bind for objs/mobs; turfs and areas get
+            // only the state frame. Mob state frames use kind 0, not 3.
+            if target_kind == 2 || target_kind == 3 {
+                c.send(S2C_FLICK_TARGET, &flick_target(target_kind, ref_id, aux, appid));
+            }
+            let state_kind = if target_kind == 3 { 0 } else { target_kind };
+            c.send(S2C_FLICK_STATE, &flick_state(state, state_kind, ref_id, icon, aux));
         }
     }
 

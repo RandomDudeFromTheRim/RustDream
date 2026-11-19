@@ -108,6 +108,10 @@ pub struct WireHudPlacement {
     pub ref_id: u32,
     pub ver: u16,
     pub appid: u32,
+    /// Wire atom kind used by `0x00c7`/`0x006c`: 1 turf, 2 obj, 3 mob, 4 area.
+    pub kind: u8,
+    /// Resource ordinal of this placement's current icon, reused by `0x006c`.
+    pub icon: u32,
 }
 
 /// Per-client HUD appearances and the frames that place them in screen order.
@@ -372,6 +376,18 @@ fn visual_kind(vm: &Vm<'_>, class_id: u32, fallback: u8) -> u8 {
     }
 }
 
+/// Map the DMB class tag used by appearances to the atom kind named by the
+/// flick frames. `0x08`/`0x09` are the desktop's obj/screen and mob records.
+fn flick_target_kind(kind: u8) -> u8 {
+    match kind {
+        0x08 => 3,
+        0x09 => 2,
+        0x0A => 1,
+        0x0B => 4,
+        _ => 2,
+    }
+}
+
 fn template(kind: u8, dir: u8) -> &'static [u8] {
     match kind {
         0x0b => world::APP_AREA,
@@ -484,7 +500,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// allocated from a 16-bit range above the map icons and cached per object,
     /// so it is stable across refreshes without overflowing DreamSeeker's
     /// icon table.
-    fn register_hud(&mut self, object_id: u32) -> Option<u32> {
+    fn register_hud(&mut self, object_id: u32) -> Option<(u32, u8, u32)> {
         let class_id = {
             let objects = self.vm.objects.borrow();
             objects.get(object_id as usize)?.class_id
@@ -577,7 +593,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if !self.appearances.iter().any(|(id, _)| *id == appid) {
             self.appearances.push((appid, body));
         }
-        Some(appid)
+        Some((appid, flick_target_kind(kind), icon))
     }
 
     fn appid_for(&mut self, id: u32) -> u32 {
@@ -859,8 +875,8 @@ pub fn hud_from_vm(vm: &Vm<'_>, resources: &[ResourceFile], client_id: u32) -> W
         if item.tag != 0x29 {
             continue;
         }
-        if let Some(appid) = builder.register_hud(item.data) {
-            placements.push(WireHudPlacement { ref_id: item.data, ver: 3, appid });
+        if let Some((appid, kind, icon)) = builder.register_hud(item.data) {
+            placements.push(WireHudPlacement { ref_id: item.data, ver: 3, appid, kind, icon });
         }
     }
     builder.appearances.sort_by_key(|(id, _)| *id);

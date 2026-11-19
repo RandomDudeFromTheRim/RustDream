@@ -3375,6 +3375,22 @@ impl<'a> Vm<'a> {
                     let s = if text.tag == 0x06 { self.string_of(text.data) } else { String::new() };
                     stack.push(self.params2list(&s));
                 }
+                // flick(icon, object). The compiler pushes the icon/state first
+                // and the target second (confirmed by `button/Click`), so the
+                // operand stack is bottom→top [icon, object]. Flick returns no
+                // value; its wire frames are queued for the net loop.
+                0x5c => {
+                    let object = stack.pop().unwrap_or_else(Val::null);
+                    let icon = stack.pop().unwrap_or_else(Val::null);
+                    if let Some((object, kind)) = self.flick_target(object) {
+                        self.outbound.borrow_mut().push(Outbound::Flick {
+                            clients: Vec::new(),
+                            object,
+                            kind,
+                            state: self.wire_text(icon),
+                        });
+                    }
+                }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }
         }
@@ -3425,6 +3441,25 @@ impl<'a> Vm<'a> {
             class = parent;
         }
         false
+    }
+
+    /// Resolve a `flick()` target to its object id and wire atom kind. Stock
+    /// uses kind 2 for objs, 3 for mobs, 1 for turfs and 4 for areas in the
+    /// `0x00c7` target frame.
+    fn flick_target(&self, target: Val) -> Option<(u32, u8)> {
+        if target.tag != 0x29 {
+            return None;
+        }
+        let class = self.objects.borrow().get(target.data as usize)?.class_id;
+        let path = self.class_paths.get(class as usize)?.as_str();
+        let kind = match class_type_tag(path) {
+            0x08 => 3, // mob
+            0x09 => 2, // obj
+            0x0A => 1, // turf
+            0x0B => 4, // area
+            _ => return None,
+        };
+        Some((target.data, kind))
     }
 
     /// Resolve a DM output target to VM object ids of `/client` instances.

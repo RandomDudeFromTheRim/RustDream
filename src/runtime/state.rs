@@ -1230,6 +1230,10 @@ pub(crate) enum Outbound {
     },
     /// `alert(...)` (0x018): the client's button answer resumes the parked proc.
     AlertRequest { client: u32, id: u32, message: String, title: String, buttons: Vec<String> },
+    /// `flick(icon, object)` (0x05c): temporarily play `state` on `object`.
+    /// `kind` is the wire atom kind of `object`; `clients` uses the same
+    /// broadcast/`/client` conventions as the other outbound actions.
+    Flick { clients: Vec<u32>, object: u32, kind: u8, state: String },
 }
 
 pub(crate) enum Outcome {
