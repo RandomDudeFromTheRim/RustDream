@@ -1294,6 +1294,21 @@ impl<'a> Vm<'a> {
                         stack.push(Val::null());
                     }
                 }
+                0xb9 => {
+                    // ckeyEx(): strip punctuation and space but keep case, and
+                    // keep '-' and '_'. Unlike ckey() it does not lowercase.
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    if value.tag == 0x06 {
+                        let raw = self.string_of(value.data);
+                        let key: String = raw
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                            .collect();
+                        stack.push(Val { tag: 0x06, data: self.alloc_string(key) });
+                    } else {
+                        stack.push(Val::null());
+                    }
+                }
                 0xbe => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let t = self.render_val(&v);
@@ -1706,6 +1721,30 @@ impl<'a> Vm<'a> {
                 0x68 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
                     stack.push(Val::num(x.abs()));
+                }
+                0xc2 | 0xc3 => {
+                    let v = stack.pop().unwrap_or(Val::null());
+                    stack.push(Val::num(super::pure::trig_degrees(v, op == 0xc3)));
+                }
+                0xc4 | 0xc5 => {
+                    // arcsin()/arccos() return degrees. Out-of-domain is 0.
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let x = if v.tag == 0x06 { f32::NAN } else { v.as_f32() };
+                    let out = if op == 0xc4 {
+                        if !(-1.0..=1.0).contains(&x) { 0.0 } else { x.asin().to_degrees() }
+                    } else if !(-1.0..=1.0).contains(&x) {
+                        0.0
+                    } else {
+                        x.acos().to_degrees()
+                    };
+                    stack.push(Val::num(out));
+                }
+                0x16a | 0x16b => {
+                    // trunc() drops the fraction toward zero; fract() keeps the
+                    // fractional part, and for negatives keeps the sign.
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let x = if v.tag == 0x06 { 0.0 } else { v.as_f32() };
+                    stack.push(Val::num(if op == 0x16a { x.trunc() } else { x.fract() }));
                 }
                 0x69 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();

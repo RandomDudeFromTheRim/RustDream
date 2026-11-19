@@ -1416,7 +1416,11 @@ impl Server {
                 }
             }
             C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
-            _ => {}
+            _ => {
+                if wire_log_enabled() {
+                    self.clients[idx].log(format!("unhandled c2s type=0x{typ:04x} len={}", body.len()));
+                }
+            }
         }
     }
 

@@ -725,6 +725,12 @@ impl<'a> Vm<'a> {
         if cname == "Profile" {
             return Some(Ok(Val::null()));
         }
+        // `/client` membership query. BYOND returns the days of membership left,
+        // or 0 for a non-member. A guest server has no hub identity, so every
+        // client is a non-member: 0 is the exact answer, not a stub.
+        if cname == "IsByondMember" {
+            return Some(Ok(Val::num(0.0)));
+        }
         if cname == "sound" {
             if std::env::var("DM_DEBUG_SOUND").is_ok() {
                 let d: Vec<String> = argv
