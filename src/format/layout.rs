@@ -31,6 +31,10 @@ pub(crate) struct ClassInfo {
     pub(crate) name: u32,
     pub(crate) parent: u32,
     pub(crate) obj_name: u32,
+    /// The class's compiled appearance word. BYOND stores the high
+    /// `appearance_flags` bits and the low animation/mouse bits together here;
+    /// the net layer needs it for HUD appearances when the runtime never got
+    /// around to materialising those vars on the instance.
     pub(crate) flags: u32,
     /// Low byte of the class's atom flags word: 0x01 opacity, 0x02 density.
     pub(crate) atom_flags: u8,
@@ -312,6 +316,9 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                 }
                 eprintln!("[cand] class_start=0x{:x} sh={} {}", entry_start, sh, vals);
             }
+            // 0x42 is the class override list consumed by runtime object
+            // initialisation. Reading 0x4A here loses most TG class defaults,
+            // including the subsystem names seen at boot.
             let ov_off = entry_start + 0x42 + sh;
             let overrides = if ov_off + 4 <= data.len() {
                 u32::from_le_bytes([data[ov_off], data[ov_off + 1], data[ov_off + 2], data[ov_off + 3]])
@@ -341,7 +348,10 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                 name: cname,
                 parent: cparent,
                 obj_name: cobj,
-                flags: 0,
+                // The compiled appearance word is unaligned at 0x2E in the
+                // large-ID table. Reading the aligned 0x2C word hides the high
+                // `appearance_flags` bits and the low animation/mouse bits.
+                flags: read_u32(entry_start + 0x2E + sh),
                 // The atom flags word sits at 0x2E (0x24 is the bound height). Checked
                 // on /tg/station entries: /obj/structure/window 0x06, /obj 0x04.
                 atom_flags: data[entry_start + 0x2E + sh],
@@ -349,7 +359,11 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                 icon,
                 icon_state,
                 layer,
-                var_table: 0,
+                // The class-local var table (string ids paired with DMB values)
+                // sits after the optional transform/colour blocks. TG keeps
+                // screen_loc/plane/glide_size here even when its initialized-vars
+                // and override tables are empty.
+                var_table: read_u32(entry_start + 0x54 + sh),
                 initialized_vars,
                 initializer,
                 var_list,

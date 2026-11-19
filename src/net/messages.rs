@@ -32,6 +32,7 @@ pub const S2C_WINGET: u16 = 0x00a9;
 pub const S2C_SKIN_TEXT: u16 = 0x00af;
 pub const S2C_SKIN_RES: u16 = 0x00ef;
 pub const S2C_CLIENT_READY: u16 = 0x00cd;
+pub const S2C_HUD: u16 = 0x0076;
 pub const S2C_MEASURE_TEXT: u16 = 0x00fc;
 pub const S2C_BROWSE_RSC: u16 = 0x00fe;
 

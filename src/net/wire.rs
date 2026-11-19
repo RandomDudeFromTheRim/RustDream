@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::appearance::{appearance, short_label, AppearanceParams};
+use super::appearance::{appearance, short_label, AppearanceParams, AppearanceVars};
 use super::bytes::Writer;
 use super::resource::res_id;
 use super::server::ResourceFile;
@@ -66,6 +66,11 @@ fn is_reserved_appid(id: u32) -> bool {
     matches!(id, 1 | 2 | 3 | 4 | 6 | 8 | 9 | 10)
 }
 
+/// Stock DreamSeeker stores appearance ids in a 16-bit icon table. Map ids
+/// never get near this range; screen ids start above both the reserved ids and
+/// the stock TG appearance range (`0x199b`) so they cannot alias a map icon.
+const HUD_APPID_BASE: u32 = 0x2000;
+
 #[derive(Clone, Debug)]
 pub struct WireObject {
     pub object_id: u32,
@@ -97,6 +102,35 @@ pub struct WireWorld {
     pub appearances: Vec<(u32, Vec<u8>)>,
 }
 
+/// One live `/client/screen` entry, ready for an `0x0076` record.
+#[derive(Clone, Debug)]
+pub struct WireHudPlacement {
+    pub ref_id: u32,
+    pub ver: u16,
+    pub appid: u32,
+}
+
+/// Per-client HUD appearances and the frames that place them in screen order.
+#[derive(Clone, Debug, Default)]
+pub struct WireHud {
+    pub appearances: Vec<(u32, Vec<u8>)>,
+    pub placements: Vec<WireHudPlacement>,
+}
+
+impl WireHud {
+    /// `op` is 2 for an initial add and 3 for a later update.
+    pub fn placement_body(&self, op: u8) -> Vec<u8> {
+        let mut w = Writer::with_capacity(self.placements.len() * 14);
+        for p in &self.placements {
+            let start = w.len();
+            w.u8(op).u16le(0).u8(2).u32le(p.ref_id).u16le(p.ver).u32le(p.appid);
+            let end = w.len() as u16;
+            w.buf[start + 1..start + 3].copy_from_slice(&end.to_le_bytes());
+        }
+        w.into_vec()
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Fields {
     name: Option<u32>,
@@ -122,6 +156,101 @@ struct Builder<'a, 'b> {
 
 fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
     vm.strings.iter().position(|s| s == name).map(|i| i as u32)
+}
+
+/// Every interned id for a var name. DMBs can intern built-in names more than
+/// once, so structural reads must consider all of them.
+fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
+    let mut ids: Vec<u32> = vm.strings.iter().enumerate()
+        .filter(|(_, text)| text.as_str() == name)
+        .map(|(i, _)| i as u32)
+        .collect();
+    let base = vm.strings.len() as u32;
+    ids.extend(vm.dyn_strings.borrow().iter().enumerate()
+        .filter(|(_, text)| text.as_str() == name)
+        .map(|(i, _)| base + i as u32));
+    ids
+}
+
+fn non_null(value: Val) -> Option<Val> {
+    (value.tag != 0).then_some(value)
+}
+
+/// Own field or inherited class default, across every interned id for the name.
+/// A null own field is ignored so a failed runtime proc cannot hide a DMB
+/// default from the wire snapshot.
+fn field_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
+    let ids = field_ids(vm, name);
+    let class_id = {
+        let objects = vm.objects.borrow();
+        objects.get(id as usize)?.class_id
+    };
+    if let Some(value) = ids.iter()
+        .find_map(|&field| vm.objects.borrow().get(id as usize)
+            .and_then(|slot| slot.fields.get(&field).copied())
+            .and_then(non_null)) {
+        return Some(value);
+    }
+    let mut class_id = class_id;
+    for _ in 0..64 {
+        if let Some(defaults) = vm.class_defaults.get(class_id as usize) {
+            if let Some(value) = ids.iter().find_map(|&field| {
+                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value).and_then(non_null)
+            }) {
+                return Some(value);
+            }
+        }
+        // Compile-time DMB defaults are a separate map: applying them to the
+        // runtime broke TG initialization, but the wire still needs values such
+        // as `screen_loc` that failed to materialize on the live instance.
+        if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
+            if let Some(value) = ids.iter().find_map(|&field| {
+                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value).and_then(non_null)
+            }) {
+                return Some(value);
+            }
+        }
+        let Some(parent) = vm.class_parents.get(class_id as usize).copied()
+            .filter(|&parent| parent != 0xFFFF) else { break };
+        class_id = parent;
+    }
+    None
+}
+
+/// Structural class defaults only. TG's runtime often leaves HUD vars at a
+/// class value that DD materialises from the DMB, so these win over a live zero
+/// when the live object did not actually initialise the var.
+fn dmb_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
+    let ids = field_ids(vm, name);
+    let mut class_id = {
+        let objects = vm.objects.borrow();
+        objects.get(id as usize)?.class_id
+    };
+    for _ in 0..64 {
+        if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
+            if let Some(value) = ids.iter().find_map(|&field| {
+                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value).and_then(non_null)
+            }) {
+                return Some(value);
+            }
+        }
+        let Some(parent) = vm.class_parents.get(class_id as usize).copied()
+            .filter(|&parent| parent != 0xFFFF) else { break };
+        class_id = parent;
+    }
+    None
+}
+
+/// A live zero can be an unmaterialised var rather than a deliberate wire value.
+/// Prefer an explicit live value, then fall back to a nonzero DMB class default.
+fn hud_number(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
+    let nonzero = |v: f32| v.is_finite() && v != 0.0;
+    number_any(vm, id, name).filter(|&v| nonzero(v)).or_else(|| {
+        dmb_any(vm, id, name)
+            .filter(|v| v.tag == 0x2A)
+            .map(|v| v.as_f32())
+            .filter(|&v| nonzero(v))
+    })
 }
 
 fn field_of(vm: &Vm<'_>, id: u32, field: Option<u32>) -> Option<Val> {
@@ -151,6 +280,39 @@ fn num_of(value: Option<Val>, default: f32) -> f32 {
         .map(|v| v.as_f32())
         .filter(|v| v.is_finite())
         .unwrap_or(default)
+}
+
+fn number_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
+    field_any(vm, id, name)
+        .filter(|v| v.tag == 0x2a)
+        .map(|v| v.as_f32())
+        .filter(|v| v.is_finite())
+}
+
+fn text_any(vm: &Vm<'_>, id: u32, name: &str) -> String {
+    text_of(vm, field_any(vm, id, name))
+}
+
+fn color_any(vm: &Vm<'_>, id: u32) -> Option<[u8; 4]> {
+    let text = text_any(vm, id, "color");
+    let hex = text.strip_prefix('#')?;
+    let byte = |at: usize| -> Option<u8> { u8::from_str_radix(hex.get(at..at + 2)?, 16).ok() };
+    match hex.len() {
+        6 => Some([byte(0)?, byte(2)?, byte(4)?, 255]),
+        8 => Some([byte(0)?, byte(2)?, byte(4)?, byte(6)?]),
+        _ => None,
+    }
+}
+
+/// DM matrices store their six components on the object under single-letter
+/// names. Read whichever spelling the DMB interned.
+fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
+    let candidates = ["a", "b", "c", "d", "e", "f"];
+    let mut out = [0.0; 6];
+    for (slot, name) in candidates.iter().enumerate() {
+        out[slot] = hud_number(vm, id, name)?;
+    }
+    Some(out)
 }
 
 /// Collect the procpath values in a DM `verbs` list. Stock DD puts these ids in
@@ -311,10 +473,111 @@ impl<'a, 'b> Builder<'a, 'b> {
             dir,
             layer: Some(layer),
             verbs,
+            ..Default::default()
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
         self.appearances.push((appid, body));
         self.by_key.insert(key, appid);
         appid
+    }
+
+    /// Build the appearance for one live `/client/screen` object. Its appid is
+    /// allocated from a 16-bit range above the map icons and cached per object,
+    /// so it is stable across refreshes without overflowing DreamSeeker's
+    /// icon table.
+    fn register_hud(&mut self, object_id: u32) -> Option<u32> {
+        let class_id = {
+            let objects = self.vm.objects.borrow();
+            objects.get(object_id as usize)?.class_id
+        };
+        let tag = self.vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+        let kind = visual_kind(self.vm, class_id, tag);
+
+        let appid = if let Some(&appid) = self.by_object.get(&object_id) {
+            appid
+        } else {
+            let appid = self.alloc_appid();
+            if appid > u16::MAX as u32 {
+                return None;
+            }
+            self.by_object.insert(object_id, appid);
+            appid
+        };
+        let mut name = text_any(self.vm, object_id, "name");
+        if name.is_empty() {
+            name = self.vm.class_paths.get(class_id as usize)
+                .and_then(|p| p.rsplit('/').next())
+                .unwrap_or("object")
+                .to_string();
+        }
+        let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
+        let icon_state = text_any(self.vm, object_id, "icon_state");
+        // HUD appearances use the first character of the object name, not the
+        // icon state; the controlled screen probe pins this down.
+        let short = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        let dir = number_any(self.vm, object_id, "dir").unwrap_or(2.0) as u8;
+        let layer = number_any(self.vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
+        // BYOND compiles the appearance word (high `appearance_flags` plus the
+        // low animation/mouse bits) into the class record. The VM may never
+        // materialise these vars on a live screen object, so read the compiled
+        // word instead of the runtime value. `0x200` is the obj/screen base bit
+        // that the class record does not include.
+        let class_flags = self.vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
+        let invisibility = number_any(self.vm, object_id, "invisibility");
+        // A compile-time invisibility clears the visible bit in `class_flags`,
+        // but TG sets it later through `SetInvisibility()`, so clear it again
+        // from the live value.
+        let mut wire_flags = class_flags | 0x200;
+        if invisibility.map(|v| v != 0.0).unwrap_or(false) {
+            wire_flags &= !0x4;
+        }
+        let aflags = Some(wire_flags);
+        // TILE_MOVER is compiled into a separate var bit and travels in the
+        // variable tail rather than the appearance word.
+        let tile_mover = number_any(self.vm, object_id, "appearance_flags")
+            .map(|v| (v as u32) & 0x800 != 0)
+            .unwrap_or(false);
+        let screen_loc = text_any(self.vm, object_id, "screen_loc");
+        let render_source = text_any(self.vm, object_id, "render_source");
+        let render_target = text_any(self.vm, object_id, "render_target");
+        let pixel = [
+            hud_number(self.vm, object_id, "pixel_x").unwrap_or(0.0) as i16,
+            hud_number(self.vm, object_id, "pixel_y").unwrap_or(0.0) as i16,
+            hud_number(self.vm, object_id, "pixel_w").unwrap_or(0.0) as i16,
+            hud_number(self.vm, object_id, "pixel_z").unwrap_or(0.0) as i16,
+        ];
+        let transform = transform_any(self.vm, object_id);
+        let vars = AppearanceVars {
+            alpha: hud_number(self.vm, object_id, "alpha").map(|v| v as u8).filter(|&v| v != 255),
+            invisibility: invisibility.map(|v| v as u8).filter(|&v| v != 0),
+            pixel: (pixel != [0; 4]).then_some(pixel),
+            glide_size: hud_number(self.vm, object_id, "glide_size"),
+            transform: transform.filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            color: color_any(self.vm, object_id).filter(|c| *c != [255, 255, 255, 255]),
+            blend_mode: hud_number(self.vm, object_id, "blend_mode").map(|v| v as u8).filter(|&v| v != 0),
+            plane: hud_number(self.vm, object_id, "plane").map(|v| v as i16).filter(|&v| v != 0),
+            tile_mover,
+            render_source: &render_source,
+            render_target: &render_target,
+        };
+        let verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"));
+        let body = appearance(&AppearanceParams {
+            template: template(kind, dir),
+            id: appid,
+            name: &name,
+            icon,
+            icon_state: &icon_state,
+            short: &short,
+            dir,
+            layer: Some(layer),
+            verbs: &verbs,
+            aflags,
+            screen_loc: Some(&screen_loc),
+            vars: Some(&vars),
+        })?;
+        if !self.appearances.iter().any(|(id, _)| *id == appid) {
+            self.appearances.push((appid, body));
+        }
+        Some(appid)
     }
 
     fn appid_for(&mut self, id: u32) -> u32 {
@@ -573,6 +836,37 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     }
 }
 
+/// Read one client's live `screen` list into generated HUD frames.
+pub fn hud_from_vm(vm: &Vm<'_>, resources: &[ResourceFile], client_id: u32) -> WireHud {
+    let mut builder = Builder {
+        vm,
+        resources,
+        fields: Fields::default(),
+        next_appid: HUD_APPID_BASE,
+        used_reserved: Vec::new(),
+        by_object: HashMap::new(),
+        by_key: HashMap::new(),
+        appearances: Vec::new(),
+        area_appids: Vec::new(),
+        by_area: HashMap::new(),
+    };
+    let Some(screen) = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28) else {
+        return WireHud::default();
+    };
+    let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
+    let mut placements = Vec::with_capacity(items.len());
+    for item in items {
+        if item.tag != 0x29 {
+            continue;
+        }
+        if let Some(appid) = builder.register_hud(item.data) {
+            placements.push(WireHudPlacement { ref_id: item.data, ver: 3, appid });
+        }
+    }
+    builder.appearances.sort_by_key(|(id, _)| *id);
+    WireHud { appearances: builder.appearances, placements }
+}
+
 fn encode_rle(w: &mut Writer, ids: &[u32]) {
     let mut last = 0xffffu32;
     let mut i = 0usize;
@@ -727,6 +1021,7 @@ impl WireWorld {
             dir: DIR_SOUTH,
             layer: Some(0.0),
             verbs,
+            ..Default::default()
         })
     }
 

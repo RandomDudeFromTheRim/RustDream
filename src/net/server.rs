@@ -14,7 +14,7 @@ use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
-use super::wire::WireWorld;
+use super::wire::{WireHud, WireWorld};
 use super::world;
 
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
@@ -208,6 +208,10 @@ struct Client {
     ckey: String,
     build: u32,
     vm_client: Option<u32>,
+    hud: Option<WireHud>,
+    /// Whether a client has received its first HUD batch. Stock DD uses op 2
+    /// for that batch and op 3 for later refreshes.
+    hud_sent: bool,
 }
 
 impl Client {
@@ -238,6 +242,8 @@ impl Client {
             ckey: String::new(),
             build: 0,
             vm_client: None,
+            hud: None,
+            hud_sent: false,
         }
     }
 
@@ -391,6 +397,41 @@ impl Server {
             return false;
         };
         client.vm_client = Some(object);
+        true
+    }
+
+    /// Install a fresh generated `client.screen` snapshot for one connection.
+    /// Call this before releasing the world burst.
+    pub fn set_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
+        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+            return false;
+        };
+        client.hud = Some(hud);
+        true
+    }
+
+    /// Send a refreshed HUD as appearance updates followed by `0x0076` op 3.
+    pub fn update_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+            return false;
+        };
+        if hud.placements.is_empty() {
+            return true;
+        }
+        // The first populated batch belongs in the world burst, which sends it
+        // as op 2 exactly once. A refresh before that burst only replaces the
+        // snapshot so the burst picks up live `screen_loc` values.
+        if !self.clients[idx].sent_refresh {
+            self.clients[idx].hud = Some(hud);
+            return true;
+        }
+        let op = if self.clients[idx].hud_sent { 3 } else { 2 };
+        for (_, body) in &hud.appearances {
+            self.clients[idx].send(S2C_APPEARANCE, body);
+        }
+        self.clients[idx].send(S2C_HUD, &hud.placement_body(op));
+        self.clients[idx].hud = Some(hud);
+        self.clients[idx].hud_sent = true;
         true
     }
 
@@ -942,6 +983,14 @@ impl Server {
             (c.player_x, c.player_y, c.player_dir)
         };
         let mut appearances: Vec<(u32, Vec<u8>)> = snapshot.appearances.clone();
+        let hud = self.clients[idx].hud.clone();
+        if let Some(hud) = &hud {
+            for (appid, body) in &hud.appearances {
+                if !appearances.iter().any(|(id, _)| id == appid) {
+                    appearances.push((*appid, body.clone()));
+                }
+            }
+        }
         appearances.sort_by_key(|(id, _)| *id);
 
         let skin = self.config.skin.clone();
@@ -977,6 +1026,12 @@ impl Server {
         }
         c.send(S2C_REFBIND, &snapshot.refbind_body());
         c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
+        if let Some(hud) = &hud {
+            if !hud.placements.is_empty() {
+                c.send(S2C_HUD, &hud.placement_body(2));
+                c.hud_sent = true;
+            }
+        }
         c.send(0x003e, &snapshot.bounds_body(true));
         c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y));
         c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y));
