@@ -1488,16 +1488,7 @@ impl<'a> Vm<'a> {
                             // TG's REF() returns a tag-backed ref such as
                             // `[mob_2540]` for objects with DF_USE_TAG. BYOND's
                             // locate() resolves those by matching the datum tag.
-                            let count = f.objects.borrow().len();
-                            found = (0..count)
-                                .map(|id| Val::object(id as u32))
-                                .find(|value| {
-                                    object_tag(f, value.data) != 0
-                                        && self.field_by_name(*value, "tag")
-                                            .filter(|tag_value| tag_value.tag == 0x06)
-                                            .is_some_and(|tag_value| self.string_of(tag_value.data) == tag)
-                                })
-                                .unwrap_or_else(Val::null);
+                            found = self.locate_by_tag(f, tag);
                         }
                     } else {
                         found = self.locate_type(f, tp, WORLD);
@@ -2648,6 +2639,13 @@ impl<'a> Vm<'a> {
                     let start_v = stack.pop().unwrap_or(Val::null());
                     let needle_v = stack.pop().unwrap_or(Val::null());
                     let hay_v = stack.pop().unwrap_or(Val::null());
+                    // A /regex needle wins over the plain-text search in both the
+                    // byte and the _char forms (dd.exe: findtext_char("abcabc",
+                    // regex("b"), 3) is 5).
+                    if matches!(op, 0x6f | 0x70 | 0x14f | 0x150) && self.regex_store.contains(needle_v) {
+                        stack.push(self.regex_find(f, needle_v, hay_v, start_v, end_v, op >= 0x14f)?);
+                        continue;
+                    }
                     // findtext_char variants are substring searches measured
                     // in characters (not bytes). 0x14f/0x153 fold case,
                     // 0x150/0x154 are case-sensitive; the lasttext variants
@@ -2694,10 +2692,6 @@ impl<'a> Vm<'a> {
                             None
                         };
                         stack.push(Val::num(found.map_or(0.0, |p| (p + 1) as f32)));
-                        continue;
-                    }
-                    if matches!(op, 0x6f | 0x70) && self.regex_store.contains(needle_v) {
-                        stack.push(self.regex_find(f, needle_v, hay_v, start_v, end_v, false)?);
                         continue;
                     }
                     let hay = self.string_of(hay_v.data);

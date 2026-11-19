@@ -1,0 +1,5 @@
+﻿# ours runtime run log for probe 'loginvm'
+# generated 2026-11-19 13:35:19Z
+[exec] regex_char: PASS ours=2|5|2|5|2|2|0|5|5|0 string
+[exec] verbs_per_instance: PASS ours=1|1|2|1|1|2|0|1 string
+[exec] locate_tag_ref: PASS ours=1|1|1|1 string

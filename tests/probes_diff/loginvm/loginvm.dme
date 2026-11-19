@@ -1,0 +1,55 @@
+// VM semantics the live client login path leans on, checked against dd.exe.
+
+/mob/verbprobe
+/mob/verbprobe/verb/hello()
+	return 1
+/mob/verbprobe/proc/extra()
+	return 2
+
+/datum/tagprobe
+
+// A /regex needle is honoured by the _char forms as well as findtext/findtextEx.
+/proc/regex_char()
+	var/regex/r = regex("b")
+	var/list/L = list()
+	L += findtext_char("abcabc", r)
+	L += findtext_char("abcabc", r, 3)
+	L += findtextEx_char("abcabc", r)
+	L += findtext("abcabc", r, 3)
+	L += findtext_char("abcabc", "b")
+	L += findtext_char("abcabc", "B")
+	L += findtextEx_char("abcabc", "B")
+	L += findtext_char("abcabc", "b", 3)
+	L += findlasttext_char("abcabc", "b")
+	L += findlasttextEx_char("abcabc", "B")
+	return jointext(L, "|")
+
+// `verbs` starts from the type's verb procs but belongs to the instance.
+/proc/verbs_per_instance()
+	var/mob/verbprobe/a = new
+	var/mob/verbprobe/b = new
+	var/list/L = list(length(a.verbs), length(b.verbs))
+	a.verbs += /mob/verbprobe/proc/extra
+	var/mob/verbprobe/c = new
+	L += list(length(a.verbs), length(b.verbs), length(c.verbs))
+	b.verbs -= /mob/verbprobe/verb/hello
+	var/mob/verbprobe/d = new
+	L += list(length(a.verbs), length(b.verbs), length(d.verbs))
+	return jointext(L, "|")
+
+// locate("[tag]") resolves the bracketed tag form that \ref gives a tagged datum.
+/proc/locate_tag_ref()
+	var/list/filler = list()
+	for(var/i in 1 to 50)
+		filler += new /datum/tagprobe
+	var/datum/tagprobe/d = new
+	d.tag = "mob_7"
+	var/hit = "\[mob_7]"
+	var/miss = "\[mob_8]"
+	var/list/L = list(locate(hit) == d, isnull(locate(miss)))
+	d.tag = "mob_8"
+	L += list(isnull(locate(hit)), locate(miss) == d)
+	return jointext(L, "|")
+
+/world/New()
+	text2file("regex_char=[regex_char()]\nverbs_per_instance=[verbs_per_instance()]\nlocate_tag_ref=[locate_tag_ref()]\n","oracle_loginvm.txt")

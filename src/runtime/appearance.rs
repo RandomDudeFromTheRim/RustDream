@@ -191,6 +191,29 @@ impl<'a> Vm<'a> {
             if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
                 slot.fields.insert(id, Val { tag: 0x28, data: list });
             }
+            return;
+        }
+        if id != verbs {
+            return;
+        }
+        // A class with verb procs has one `verbs` list in its defaults, and every
+        // instance starts out pointing at it. dd.exe keeps the list per object
+        // (`A.verbs += X` leaves another instance's verbs alone), so hand out a
+        // private copy the first time an object's still-shared list is read.
+        let shared = f.objects.borrow().get(owner).and_then(|o| {
+            let own = o.fields.get(&id).copied().filter(|v| v.tag == 0x28)?;
+            let default = f.class_defaults.get(o.class_id as usize)?
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, value)| *value)?;
+            (own == default).then_some(own.data)
+        });
+        if let Some(shared) = shared {
+            let items = f.dmlists.borrow().get(shared as usize).cloned().unwrap_or_default();
+            let list = f.push_list(items);
+            if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
+                slot.fields.insert(id, Val { tag: 0x28, data: list });
+            }
         }
     }
 

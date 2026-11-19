@@ -1,0 +1,5 @@
+DM compiler version 516.1667
+loading loginvm.dme
+saving loginvm.dmb
+loginvm.dmb - 0 errors, 0 warnings (11/19/26 1:35 pm)
+Total time: 0:00
