@@ -249,6 +249,96 @@ impl<'a> Vm<'a> {
         Md5::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    /// gradient(item, ..., index), Gradient (0x164): `args` is the argument list. The
+    /// index is a named `index` or else the last item, and must be a number ("missing
+    /// index"). When the first item is a list, as in gradient(G, i) with G a variable,
+    /// that list is the gradient.
+    pub(crate) fn gradient_args(&self, f: &Frame, args: Val) -> Result<String, String> {
+        let lists = f.lists();
+        let mut entries = if args.tag == 0x28 { lists.items(args.data) } else { Vec::new() };
+        let named_index = entries.iter().find_map(|&e| self.gradient_named(f, args, e, "index"));
+        // A list first: gradient(G, index), the index being the second item.
+        if let Some(&first) = entries.first()
+            && first.tag == 0x28
+        {
+            let index = named_index.or_else(|| entries.get(1).copied()).unwrap_or_else(Val::null);
+            if index.tag != 0x2A {
+                return Err("missing index".into());
+            }
+            return self.gradient_list(f, first, index);
+        }
+        let index = match named_index {
+            Some(index) => index,
+            None => match entries.iter().rposition(|&e| !self.gradient_is_named(f, args, e, true)) {
+                Some(at) if entries[at].tag == 0x2A => entries.remove(at),
+                _ => Val::null(),
+            },
+        };
+        if index.tag != 0x2A {
+            return Err("missing index".into());
+        }
+        self.gradient_eval(f, args, &entries, index.as_f32(), true)
+    }
+
+    /// gradient(G, index), GradientIndex (0x163): G must be a list ("bad gradient"); an
+    /// index that isn't a number is 0.
+    pub(crate) fn gradient_list(&self, f: &Frame, list: Val, index: Val) -> Result<String, String> {
+        if list.tag != 0x28 {
+            return Err("bad gradient".into());
+        }
+        let entries = f.lists().items(list.data);
+        let index = if index.tag == 0x2A { index.as_f32() } else { 0.0 };
+        self.gradient_eval(f, list, &entries, index, false)
+    }
+
+    /// The value of a `name = value` entry of `list` (the key text with a value).
+    fn gradient_named(&self, f: &Frame, list: Val, entry: Val, name: &str) -> Option<Val> {
+        (list.tag == 0x28 && entry.tag == 0x06 && self.string_of(entry.data) == name)
+            .then(|| f.lists().get(list.data, entry))
+            .flatten()
+    }
+
+    /// `space = n` is a setting in any gradient; `index = n` only in the argument form.
+    fn gradient_is_named(&self, f: &Frame, list: Val, entry: Val, args_form: bool) -> bool {
+        self.gradient_named(f, list, entry, "space").is_some()
+            || (args_form && self.gradient_named(f, list, entry, "index").is_some())
+    }
+
+    /// Evaluate gradient items (positions, colors, "loop", "space" = n) at `index`.
+    fn gradient_eval(&self, f: &Frame, list: Val, entries: &[Val], index: f32, args_form: bool) -> Result<String, String> {
+        use super::colors::GradientItem;
+        let mut space = 0;
+        let mut items = Vec::with_capacity(entries.len());
+        for &entry in entries {
+            if let Some(v) = self.gradient_named(f, list, entry, "space") {
+                // Truncated to a byte; anything but 1..3 is RGB.
+                space = v.as_f32().clamp(0.0, 255.0) as i32;
+                continue;
+            }
+            if self.gradient_is_named(f, list, entry, args_form) {
+                continue;
+            }
+            match entry.tag {
+                0x2A => items.push(GradientItem::Position(entry.as_f32())),
+                0x06 => {
+                    let text = self.string_of(entry.data);
+                    if text == "loop" {
+                        items.push(GradientItem::Loop);
+                    } else {
+                        items.push(GradientItem::Color(super::colors::parse(&text)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        super::colors::gradient(&items, space, index).ok_or_else(|| "bad gradient".into())
+    }
+
+    pub(crate) fn sha1_text(bytes: &[u8]) -> String {
+        use sha1::{Digest, Sha1};
+        Sha1::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     pub(crate) fn flist(&self, value: Val) -> Result<Vec<Val>, String> {
         // BYOND treats a non-text argument like an omitted path.
         let path = if value.tag == 0x06 {

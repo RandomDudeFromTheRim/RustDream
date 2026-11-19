@@ -16,7 +16,17 @@ The OpenDream corpus is at 303/467.
 **Update 2026-11-19 (after the mob-type and list-storage merges):** MC at tick 132 (182 s),
 **11,828 errors at 271 sites**; every subsystem initializes cleanly. Fresh-oracle suite
 **326/329** (three N/A, no failures), OpenDream corpus 308. The boot catalogue is
-`docs/audit/TG-BOOT-CATALOGUE-2026-11-19.md`. Test oracles are now generated locally,
+`docs/audit/TG-BOOT-CATALOGUE-2026-11-19.md`.
+
+**Update 2026-11-19 (pure-function opcode batch, `fix/pure-opcodes`):** SpliceText, then Sign,
+FloatMod, Sin2/Cos2/Tan2, Text2NumRadix, SpanText/SpanTextChar, Sha1, Rgba, RgbEx,
+Gradient/GradientIndex and ValuesProduct/Dot/CutUnder/CutOver. Boot: MC at tick 132 (180 s),
+**4,099 errors at 234 sites**; the remaining unimplemented opcodes are Flick 0x5C (1,688),
+Index 0xB0 (140), Viewers 0xE5 (25), 0x105 (7), RefCount 0x178 (3), Shell 0x98 (1). Suite
+(reused oracles) 899/924 with 0 failures and 25 N/A (the three known, plus 22 dd.exe runtime-
+error cases that rustyond matches), OpenDream corpus 317 (from 308, no regressions). Two gaps
+found on the way and left open: `text2file` doesn't add dd.exe's trailing CRLF, and
+`json_encode` prints floats at full precision instead of 6 significant figures. Test oracles are now generated locally,
 never committed (`AGENTS.md`). The old 344-check count included 24 duplicated `nullcall`
 lines from a hand-made oracle. The two `textmath` "failures" came from an oracle recorded
 under a Cyrillic Windows code page.
@@ -175,7 +185,7 @@ Top error sites now (from `--error-sites`):
 | 3,397 | `Cannot read null.name`, `cmp.dm:34` `cmp_name_asc` | sort comparator gets a null; find who builds the list |
 | 2,810 | `unimplemented opcode 0x15F` SpliceText | Fixed 2026-11-19 (0x15F and 0x160 `splicetext_char`, probe `splicetext`). The boot after it: 0 SpliceText, 0 `Invalid sprite_name ""`, `paintable_decals.dm:67` down from 418 to 126; 6,262 errors at 250 sites, from 11,828 at 271 |
 | 1,626 | `unimplemented opcode 0x5C` Flick | `vent_pump.dm:213/222` |
-| 617 | `unimplemented opcode 0x186` Sign | `maths.dm:59` `get_line`, `cmp.dm:127` |
+| 617 | `unimplemented opcode 0x186` Sign | Fixed 2026-11-19 (probe `mathops`) |
 | 473 | `list index out of bounds`, `_movespeed_modifier.dm:89` | compare with dd.exe |
 | 471 | `Incorrect target type provided to /datum/point_of_interest/New` | |
 | 406 | `[rustyond] unimplemented built-in proc /list/RemoveAll()` | Fixed; 0 after implementing DM `RemoveAll` semantics |
@@ -237,9 +247,8 @@ Found but not fixed:
    only rustyond hits is a rustyond bug by definition. Measure progress with MC init tick,
    subsystems initialized and fired, and distinct sites, not the raw error count, which
    rises whenever more code runs.
-2. **Batch the missing opcodes** that the boot hits: Flick 0x5C, Sign
-   0x186, Text2NumRadix 0x158, Index 0xB0, Gradient 0x164, 0x18A/0x18B (`gas_mixture.dm`),
-   RefCount 0x178, Shell 0x98. `docs/audit/REFRESH-2026-11-17.md` lists every
+2. **Batch the missing opcodes** that the boot hits: Flick 0x5C, Index 0xB0, Viewers 0xE5,
+   0x105, RefCount 0x178, Shell 0x98. `docs/audit/REFRESH-2026-11-17.md` lists every
    unimplemented opcode with tg usage counts. Then the `[rustyond]` diagnostics, most
    frequent first.
 3. **Matrices**: `transform` defaults, `MatrixNew` arguments, matrix procs and operators.

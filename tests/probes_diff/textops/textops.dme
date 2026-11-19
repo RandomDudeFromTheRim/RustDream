@@ -1,0 +1,721 @@
+// textops differential probe, generated from a case list.
+// Each c<n> runs standalone under --exec; /world/New writes oracle_textops.txt.
+
+
+
+/proc/c1()
+	var/t = "ff"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 'ff',16=[.]"
+
+/proc/c2()
+	var/t = "FF"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 'FF',16=[.]"
+
+/proc/c3()
+	var/t = "0xff"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '0xff',16=[.]"
+
+/proc/c4()
+	var/t = "-ff"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '-ff',16=[.]"
+
+/proc/c5()
+	var/t = "+ff"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '+ff',16=[.]"
+
+/proc/c6()
+	var/t = " ff"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n ' ff',16=[.]"
+
+/proc/c7()
+	var/t = "ff "
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 'ff ',16=[.]"
+
+/proc/c8()
+	var/t = "fg"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 'fg',16=[.]"
+
+/proc/c9()
+	var/t = "g"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 'g',16=[.]"
+
+/proc/c10()
+	var/t = "101"
+	var/r = 2
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '101',2=[.]"
+
+/proc/c11()
+	var/t = "12"
+	var/r = 2
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '12',2=[.]"
+
+/proc/c12()
+	var/t = "z"
+	var/r = 36
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 'z',36=[.]"
+
+/proc/c13()
+	var/t = "Z"
+	var/r = 36
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 'Z',36=[.]"
+
+/proc/c14()
+	var/t = "10"
+	var/r = 37
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '10',37=[.]"
+
+/proc/c15()
+	var/t = "10"
+	var/r = 1
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '10',1=[.]"
+
+/proc/c16()
+	var/t = "10"
+	var/r = 0
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '10',0=[.]"
+
+/proc/c17()
+	var/t = "10"
+	var/r = -5
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '10',-5=[.]"
+
+/proc/c18()
+	var/t = "1.8"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '1.8',16=[.]"
+
+/proc/c19()
+	var/t = "1.1"
+	var/r = 2
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '1.1',2=[.]"
+
+/proc/c20()
+	var/t = "10"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '10',10=[.]"
+
+/proc/c21()
+	var/t = "1e3"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '1e3',10=[.]"
+
+/proc/c22()
+	var/t = "1e3"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '1e3',16=[.]"
+
+/proc/c23()
+	var/t = "ffffffff"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 'ffffffff',16=[.]"
+
+/proc/c24()
+	var/t = "7fffffffffff"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '7fffffffffff',16=[.]"
+
+/proc/c25()
+	var/t = ""
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '',16=[.]"
+
+/proc/c26()
+	var/t = null
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n null,16=[.]"
+
+/proc/c27()
+	var/t = 255
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n 255,16=[.]"
+
+/proc/c28()
+	var/t = "10"
+	var/r = "16"
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '10','16'=[.]"
+
+/proc/c29()
+	var/t = "10"
+	var/r = 16.7
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '10',16.7=[.]"
+
+/proc/c30()
+	var/t = "-0"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '-0',16=[.]"
+
+/proc/c31()
+	var/t = "--1"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '--1',16=[.]"
+
+/proc/c32()
+	var/t = "\n1f"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '/n1f',16=[.]"
+
+/proc/c33()
+	var/t = "1f\n"
+	var/r = 8
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '1f/n',8=[.]"
+
+/proc/c34()
+	var/t = "777"
+	var/r = 8
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '777',8=[.]"
+
+/proc/c35()
+	var/t = ".8"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '.8',16=[.]"
+
+/proc/c36()
+	var/t = "8."
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "t2n '8.',16=[.]"
+
+/proc/c37()
+	. = spantext("aaab", "a")
+	return "spantext('aaab', 'a')=[.]"
+
+/proc/c38()
+	. = spantext_char("aaab", "a")
+	return "spantext_char('aaab', 'a')=[.]"
+
+/proc/c39()
+	. = spantext("aaab", "a", 2)
+	return "spantext('aaab', 'a', 2)=[.]"
+
+/proc/c40()
+	. = spantext_char("aaab", "a", 2)
+	return "spantext_char('aaab', 'a', 2)=[.]"
+
+/proc/c41()
+	. = spantext("aaab", "a", -2)
+	return "spantext('aaab', 'a', -2)=[.]"
+
+/proc/c42()
+	. = spantext_char("aaab", "a", -2)
+	return "spantext_char('aaab', 'a', -2)=[.]"
+
+/proc/c43()
+	. = spantext("aaab", "a", 0)
+	return "spantext('aaab', 'a', 0)=[.]"
+
+/proc/c44()
+	. = spantext_char("aaab", "a", 0)
+	return "spantext_char('aaab', 'a', 0)=[.]"
+
+/proc/c45()
+	. = spantext("aaab", "a", 10)
+	return "spantext('aaab', 'a', 10)=[.]"
+
+/proc/c46()
+	. = spantext_char("aaab", "a", 10)
+	return "spantext_char('aaab', 'a', 10)=[.]"
+
+/proc/c47()
+	. = spantext("aaab", "a", -10)
+	return "spantext('aaab', 'a', -10)=[.]"
+
+/proc/c48()
+	. = spantext_char("aaab", "a", -10)
+	return "spantext_char('aaab', 'a', -10)=[.]"
+
+/proc/c49()
+	. = spantext("abc", "")
+	return "spantext('abc', '')=[.]"
+
+/proc/c50()
+	. = spantext_char("abc", "")
+	return "spantext_char('abc', '')=[.]"
+
+/proc/c51()
+	. = spantext("abc", "xyz")
+	return "spantext('abc', 'xyz')=[.]"
+
+/proc/c52()
+	. = spantext_char("abc", "xyz")
+	return "spantext_char('abc', 'xyz')=[.]"
+
+/proc/c53()
+	. = spantext("abcba", "ab")
+	return "spantext('abcba', 'ab')=[.]"
+
+/proc/c54()
+	. = spantext_char("abcba", "ab")
+	return "spantext_char('abcba', 'ab')=[.]"
+
+/proc/c55()
+	. = spantext("Aa", "a")
+	return "spantext('Aa', 'a')=[.]"
+
+/proc/c56()
+	. = spantext_char("Aa", "a")
+	return "spantext_char('Aa', 'a')=[.]"
+
+/proc/c57()
+	. = spantext(5, "5")
+	return "spantext(5, '5')=[.]"
+
+/proc/c58()
+	. = spantext_char(5, "5")
+	return "spantext_char(5, '5')=[.]"
+
+/proc/c59()
+	. = spantext("aab", null)
+	return "spantext('aab', null)=[.]"
+
+/proc/c60()
+	. = spantext_char("aab", null)
+	return "spantext_char('aab', null)=[.]"
+
+/proc/c61()
+	. = spantext("ñña", "ñ")
+	return "spantext('ñña', 'ñ')=[.]"
+
+/proc/c62()
+	. = spantext_char("ñña", "ñ")
+	return "spantext_char('ñña', 'ñ')=[.]"
+
+/proc/c63()
+	. = spantext("añña", "ñ", 2)
+	return "spantext('añña', 'ñ', 2)=[.]"
+
+/proc/c64()
+	. = spantext_char("añña", "ñ", 2)
+	return "spantext_char('añña', 'ñ', 2)=[.]"
+
+/proc/c65()
+	. = spantext("añña", "ñ", 3)
+	return "spantext('añña', 'ñ', 3)=[.]"
+
+/proc/c66()
+	. = spantext_char("añña", "ñ", 3)
+	return "spantext_char('añña', 'ñ', 3)=[.]"
+
+/proc/c67()
+	. = spantext("ñaña", "aña")
+	return "spantext('ñaña', 'aña')=[.]"
+
+/proc/c68()
+	. = spantext_char("ñaña", "aña")
+	return "spantext_char('ñaña', 'aña')=[.]"
+
+/proc/c69()
+	. = spantext("ñaña", "ñ", -1)
+	return "spantext('ñaña', 'ñ', -1)=[.]"
+
+/proc/c70()
+	. = spantext_char("ñaña", "ñ", -1)
+	return "spantext_char('ñaña', 'ñ', -1)=[.]"
+
+/proc/c71()
+	. = spantext("aaa", "a", 4)
+	return "spantext('aaa', 'a', 4)=[.]"
+
+/proc/c72()
+	. = spantext_char("aaa", "a", 4)
+	return "spantext_char('aaa', 'a', 4)=[.]"
+
+/proc/c73()
+	var/x = "abc"
+	. = sha1(x)
+	. = isnull(.) ? "null" : .
+	return "sha1 'abc'=[.]"
+
+/proc/c74()
+	var/x = ""
+	. = sha1(x)
+	. = isnull(.) ? "null" : .
+	return "sha1 ''=[.]"
+
+/proc/c75()
+	var/x = "ñ"
+	. = sha1(x)
+	. = isnull(.) ? "null" : .
+	return "sha1 'ñ'=[.]"
+
+/proc/c76()
+	var/x = "The quick brown fox jumps over the lazy dog"
+	. = sha1(x)
+	. = isnull(.) ? "null" : .
+	return "sha1 'The quick brown fox jumps over the lazy dog'=[.]"
+
+/proc/c77()
+	var/x = 5
+	. = sha1(x)
+	. = isnull(.) ? "null" : .
+	return "sha1 5=[.]"
+
+/proc/c78()
+	var/x = null
+	. = sha1(x)
+	. = isnull(.) ? "null" : .
+	return "sha1 null=[.]"
+
+/proc/c79()
+	var/x = list("a")
+	. = sha1(x)
+	. = isnull(.) ? "null" : .
+	return "sha1 list=[.]"
+
+/proc/c80()
+	return "sha1 file=[sha1(file("sha1_fixture.txt"))]"
+
+/proc/c81()
+	. = sha1(file("no_such_file_here.txt"))
+	. = isnull(.) ? "null" : .
+	return "sha1 missing file=[.]"
+
+/proc/c82()
+	. = "[md5("abc")]|[sha1("ABC")]"
+	return "md5 vs sha1 case=[.]"
+
+/proc/c83()
+	var/t = " -5"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n ' -5',16=[.]"
+
+/proc/c84()
+	var/t = "1e3"
+	var/r = 2
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '1e3',2=[.]"
+
+/proc/c85()
+	var/t = "1e2"
+	var/r = 8
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '1e2',8=[.]"
+
+/proc/c86()
+	var/t = "1E-1"
+	var/r = 2
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '1E-1',2=[.]"
+
+/proc/c87()
+	var/t = "1e"
+	var/r = 2
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '1e',2=[.]"
+
+/proc/c88()
+	var/t = "12abc"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '12abc',10=[.]"
+
+/proc/c89()
+	var/t = "inf"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n 'inf',10=[.]"
+
+/proc/c90()
+	var/t = "1e39"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '1e39',10=[.]"
+
+/proc/c91()
+	var/t = "0x1A"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '0x1A',10=[.]"
+
+/proc/c92()
+	var/t = " 12 "
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n ' 12 ',10=[.]"
+
+/proc/c93()
+	var/t = "-1.5e2"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '-1.5e2',10=[.]"
+
+/proc/c94()
+	var/t = "1.05"
+	var/r = 8
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '1.05',8=[.]"
+
+/proc/c95()
+	var/t = "1.0001"
+	var/r = 2
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '1.0001',2=[.]"
+
+/proc/c96()
+	var/t = "-0"
+	var/r = 2
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '-0',2=[.]"
+
+/proc/c97()
+	var/t = "ffffffffff.8"
+	var/r = 16
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n 'ffffffffff.8',16=[.]"
+
+/proc/c98()
+	var/t = "1. 5"
+	var/r = 8
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '1. 5',8=[.]"
+
+/proc/c99()
+	var/t = "."
+	var/r = 8
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '.',8=[.]"
+
+/proc/c100()
+	var/t = "abc"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n 'abc',10=[.]"
+
+/proc/c101()
+	var/t = ".5"
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '.5',10=[.]"
+
+/proc/c102()
+	var/t = "5."
+	var/r = 10
+	. = text2num(t, r)
+	. = isnull(.) ? "null" : num2text(., 12)
+	return "n2 t2n '5.',10=[.]"
+
+/proc/c103()
+	var/t = 12
+	var/r = 99
+	. = text2num(t, r)
+	return "n2 num badradix=[.]"
+
+/proc/c104()
+	var/s = null
+	. = spantext("aab", "a", s)
+	return "n2 spantext null start=[.]"
+
+/proc/c105()
+	return "n2 spantext_char eaa=[spantext_char("éaa", "a", 2)]"
+
+/proc/c106()
+	return "n2 spantext_char aee=[spantext_char("aéé", "é", 2)]"
+
+/world/New()
+	var/f = "oracle_textops.txt"
+	text2file("C1=[c1()]\n", f)
+	text2file("C2=[c2()]\n", f)
+	text2file("C3=[c3()]\n", f)
+	text2file("C4=[c4()]\n", f)
+	text2file("C5=[c5()]\n", f)
+	text2file("C6=[c6()]\n", f)
+	text2file("C7=[c7()]\n", f)
+	text2file("C8=[c8()]\n", f)
+	text2file("C9=[c9()]\n", f)
+	text2file("C10=[c10()]\n", f)
+	text2file("C11=[c11()]\n", f)
+	text2file("C12=[c12()]\n", f)
+	text2file("C13=[c13()]\n", f)
+	text2file("C14=[c14()]\n", f)
+	text2file("C15=[c15()]\n", f)
+	text2file("C16=[c16()]\n", f)
+	text2file("C17=[c17()]\n", f)
+	text2file("C18=[c18()]\n", f)
+	text2file("C19=[c19()]\n", f)
+	text2file("C20=[c20()]\n", f)
+	text2file("C21=[c21()]\n", f)
+	text2file("C22=[c22()]\n", f)
+	text2file("C23=[c23()]\n", f)
+	text2file("C24=[c24()]\n", f)
+	text2file("C25=[c25()]\n", f)
+	text2file("C26=[c26()]\n", f)
+	text2file("C27=[c27()]\n", f)
+	text2file("C28=[c28()]\n", f)
+	text2file("C29=[c29()]\n", f)
+	text2file("C30=[c30()]\n", f)
+	text2file("C31=[c31()]\n", f)
+	text2file("C32=[c32()]\n", f)
+	text2file("C33=[c33()]\n", f)
+	text2file("C34=[c34()]\n", f)
+	text2file("C35=[c35()]\n", f)
+	text2file("C36=[c36()]\n", f)
+	text2file("C37=[c37()]\n", f)
+	text2file("C38=[c38()]\n", f)
+	text2file("C39=[c39()]\n", f)
+	text2file("C40=[c40()]\n", f)
+	text2file("C41=[c41()]\n", f)
+	text2file("C42=[c42()]\n", f)
+	text2file("C43=[c43()]\n", f)
+	text2file("C44=[c44()]\n", f)
+	text2file("C45=[c45()]\n", f)
+	text2file("C46=[c46()]\n", f)
+	text2file("C47=[c47()]\n", f)
+	text2file("C48=[c48()]\n", f)
+	text2file("C49=[c49()]\n", f)
+	text2file("C50=[c50()]\n", f)
+	text2file("C51=[c51()]\n", f)
+	text2file("C52=[c52()]\n", f)
+	text2file("C53=[c53()]\n", f)
+	text2file("C54=[c54()]\n", f)
+	text2file("C55=[c55()]\n", f)
+	text2file("C56=[c56()]\n", f)
+	text2file("C57=[c57()]\n", f)
+	text2file("C58=[c58()]\n", f)
+	text2file("C59=[c59()]\n", f)
+	text2file("C60=[c60()]\n", f)
+	text2file("C61=[c61()]\n", f)
+	text2file("C62=[c62()]\n", f)
+	text2file("C63=[c63()]\n", f)
+	text2file("C64=[c64()]\n", f)
+	text2file("C65=[c65()]\n", f)
+	text2file("C66=[c66()]\n", f)
+	text2file("C67=[c67()]\n", f)
+	text2file("C68=[c68()]\n", f)
+	text2file("C69=[c69()]\n", f)
+	text2file("C70=[c70()]\n", f)
+	text2file("C71=[c71()]\n", f)
+	text2file("C72=[c72()]\n", f)
+	text2file("C73=[c73()]\n", f)
+	text2file("C74=[c74()]\n", f)
+	text2file("C75=[c75()]\n", f)
+	text2file("C76=[c76()]\n", f)
+	text2file("C77=[c77()]\n", f)
+	text2file("C78=[c78()]\n", f)
+	text2file("C79=[c79()]\n", f)
+	text2file("C80=[c80()]\n", f)
+	text2file("C81=[c81()]\n", f)
+	text2file("C82=[c82()]\n", f)
+	text2file("C83=[c83()]\n", f)
+	text2file("C84=[c84()]\n", f)
+	text2file("C85=[c85()]\n", f)
+	text2file("C86=[c86()]\n", f)
+	text2file("C87=[c87()]\n", f)
+	text2file("C88=[c88()]\n", f)
+	text2file("C89=[c89()]\n", f)
+	text2file("C90=[c90()]\n", f)
+	text2file("C91=[c91()]\n", f)
+	text2file("C92=[c92()]\n", f)
+	text2file("C93=[c93()]\n", f)
+	text2file("C94=[c94()]\n", f)
+	text2file("C95=[c95()]\n", f)
+	text2file("C96=[c96()]\n", f)
+	text2file("C97=[c97()]\n", f)
+	text2file("C98=[c98()]\n", f)
+	text2file("C99=[c99()]\n", f)
+	text2file("C100=[c100()]\n", f)
+	text2file("C101=[c101()]\n", f)
+	text2file("C102=[c102()]\n", f)
+	text2file("C103=[c103()]\n", f)
+	text2file("C104=[c104()]\n", f)
+	text2file("C105=[c105()]\n", f)
+	text2file("C106=[c106()]\n", f)
+	world.log << "TEXTOPS_DONE"

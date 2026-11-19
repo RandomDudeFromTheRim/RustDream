@@ -1113,14 +1113,102 @@ impl<'a> Vm<'a> {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
                     stack.push(Val::num(x * x));
                 }
-                0x169 | 0x182 => {
+                0x169 => {
                     let value = stack.pop().unwrap_or_else(Val::null).as_f32();
-                    let result = if op == 0x169 {
-                        value.ceil()
-                    } else {
-                        f64::from(value).to_radians().sin() as f32
+                    stack.push(Val::num(value.ceil()));
+                }
+                // Sin2 / Cos2: sin() and cos() as DM 516 compiles them.
+                0x182 | 0x183 => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(Val::num(super::pure::trig_degrees(value, op == 0x183)));
+                }
+                0x184 => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(Val::num(super::pure::tan_degrees(value)));
+                }
+                0x186 => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(Val::num(super::pure::sign(value)));
+                }
+                // a %% b: like %, without truncating the operands (an exact fmod).
+                0x176 => {
+                    let b = stack.pop().unwrap_or_else(Val::null);
+                    let a = stack.pop().unwrap_or_else(Val::null);
+                    if let Some(rule) = self.arith_rule("%%", a, b) {
+                        if let Some(error) = self.arith_error(f, "%%", a, b, &rule) {
+                            return Err(error);
+                        }
+                        if let super::arith::Arith::Value(v) = rule {
+                            stack.push(v);
+                            continue;
+                        }
+                    }
+                    let r = a.as_f32() % b.as_f32();
+                    stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
+                }
+                // text2num(text, radix)
+                0x158 => {
+                    let radix_v = stack.pop().unwrap_or_else(Val::null);
+                    let text_v = stack.pop().unwrap_or_else(Val::null);
+                    // A number comes back as it is, before the radix is looked at.
+                    if text_v.tag == 0x2A {
+                        stack.push(text_v);
+                        continue;
+                    }
+                    let radix = radix_v.as_f32().trunc();
+                    if radix_v.tag != 0x2A || !(2.0..=36.0).contains(&radix) {
+                        return Err("invalid radix".into());
+                    }
+                    let out = match text_v.tag {
+                        0x06 => super::pure::text2num_radix(&self.string_of(text_v.data), radix as u32)
+                            .map_or_else(Val::null, Val::num),
+                        _ => Val::null(),
                     };
-                    stack.push(Val::num(result));
+                    stack.push(out);
+                }
+                // spantext(Haystack, Needles, Start) / spantext_char(...)
+                0x134 | 0x155 => {
+                    let start = stack.pop().unwrap_or_else(Val::null).as_f32() as i64;
+                    let needles = stack.pop().unwrap_or_else(Val::null);
+                    let text = stack.pop().unwrap_or_else(Val::null);
+                    let n = if text.tag == 0x06 && needles.tag == 0x06 {
+                        let (text, needles) = (self.string_of(text.data), self.string_of(needles.data));
+                        if op == 0x134 {
+                            super::pure::spantext(&text, &needles, start)
+                        } else {
+                            super::pure::spantext_char(&text, &needles, start)
+                        }
+                    } else {
+                        0
+                    };
+                    stack.push(Val::num(n as f32));
+                }
+                0x14b => {
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let digest = match v.tag {
+                        0x06 => Some(Self::sha1_text(self.string_of(v.data).as_bytes())),
+                        0x0c | 0x27 => self.file_bytes(v).map(|bytes| Self::sha1_text(&bytes)),
+                        _ => None,
+                    };
+                    stack.push(digest.map_or_else(Val::null, |text| Val { tag: 0x06, data: self.alloc_string(text) }));
+                }
+                0x189 => {
+                    let list = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(Val::num(super::pure::values_fold(&f.lists(), list, true)));
+                }
+                0x18a => {
+                    let b = stack.pop().unwrap_or_else(Val::null);
+                    let a = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(Val::num(super::pure::values_dot(&f.lists(), a, b)));
+                }
+                // values_cut_under / values_cut_over (L, limit, inclusive)
+                0x18b | 0x18c => {
+                    // `inclusive` is truncated to an integer: 0.5 is not inclusive.
+                    let inclusive = stack.pop().unwrap_or_else(Val::null).as_f32().trunc() != 0.0;
+                    let limit = stack.pop().unwrap_or_else(Val::null);
+                    let list = stack.pop().unwrap_or_else(Val::null);
+                    let n = super::pure::values_cut(&f.lists(), list, limit, inclusive, op == 0x18c);
+                    stack.push(Val::num(n as f32));
                 }
                 0xa8 => {
                     let value = stack.pop().unwrap_or_else(Val::null);
@@ -1753,6 +1841,49 @@ impl<'a> Vm<'a> {
                             f.lists().index_set(lst.data, idx, value);
                         }
                     }
+                }
+                // rgb(r, g, b, a) the compiler couldn't fold.
+                0x113 => {
+                    let alpha = stack.pop().unwrap_or_else(Val::null);
+                    let b = f64::from(stack.pop().unwrap_or_else(Val::null).as_f32());
+                    let g = f64::from(stack.pop().unwrap_or_else(Val::null).as_f32());
+                    let r = f64::from(stack.pop().unwrap_or_else(Val::null).as_f32());
+                    // Here the alpha is always written: null is 0 (dd.exe).
+                    let alpha = Some(super::colors::channel_trunc(f64::from(alpha.as_f32())));
+                    let id = self.alloc_string(super::colors::hex([r, g, b].map(super::colors::channel_trunc), alpha));
+                    stack.push(Val { tag: 0x06, data: id });
+                }
+                // rgb(x, y, z, a, space): stack x, y, z, alpha (null when absent), space.
+                0x161 => {
+                    let space = stack.pop().unwrap_or_else(Val::null).as_f32() as i32;
+                    let alpha = stack.pop().unwrap_or_else(Val::null);
+                    let z = f64::from(stack.pop().unwrap_or_else(Val::null).as_f32());
+                    let y = f64::from(stack.pop().unwrap_or_else(Val::null).as_f32());
+                    let x = f64::from(stack.pop().unwrap_or_else(Val::null).as_f32());
+                    // RGB components truncate; ones computed from another space round.
+                    let rgb = if matches!(space, 1..=3) {
+                        super::colors::from_space(space, [x, y, z]).map(super::colors::channel_round)
+                    } else {
+                        [x, y, z].map(super::colors::channel_trunc)
+                    };
+                    // Only a number is an alpha; null (no alpha given) and text leave it out.
+                    let alpha = (alpha.tag == 0x2A).then(|| super::colors::channel_trunc(f64::from(alpha.as_f32())));
+                    let id = self.alloc_string(super::colors::hex(rgb, alpha));
+                    stack.push(Val { tag: 0x06, data: id });
+                }
+                // gradient(item, ..., index) takes one argument list; gradient(G, index)
+                // is GradientIndex.
+                0x163 | 0x164 => {
+                    let out = if op == 0x164 {
+                        let args = stack.pop().unwrap_or_else(Val::null);
+                        self.gradient_args(f, args)?
+                    } else {
+                        let index = stack.pop().unwrap_or_else(Val::null);
+                        let list = stack.pop().unwrap_or_else(Val::null);
+                        self.gradient_list(f, list, index)?
+                    };
+                    let id = self.alloc_string(out);
+                    stack.push(Val { tag: 0x06, data: id });
                 }
                 0x162 => {
                     let space = stack.pop().unwrap_or_else(Val::null).as_f32() as i32;
@@ -3883,7 +4014,9 @@ pub(crate) fn params_decode(raw: &str) -> String {
 pub(crate) fn format_sigfigs(x: f32, digits: f32) -> String {
     let v = f64::from(x);
     if v.is_nan() {
-        return "nan".to_string();
+        // dd.exe prints through the MSVC runtime: the default NaN that x86 arithmetic
+        // produces (sign bit set, as from inf - inf) is "-nan(ind)".
+        return if v.is_sign_negative() { "-nan(ind)" } else { "nan" }.to_string();
     }
     if v.is_infinite() {
         return if v < 0.0 { "-inf".to_string() } else { "inf".to_string() };

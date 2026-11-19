@@ -77,7 +77,7 @@ pub(crate) fn rule(op: &str, a: Val, b: Val) -> Option<Arith> {
             Null => Arith::Value(Val::num(0.0)),
             _ => Arith::Undefined,
         },
-        "%" => match ka {
+        "%" | "%%" => match ka {
             Num | Null if kb != Num || zero => Arith::DivisionByZero,
             Num => Arith::Compute,
             Null => Arith::Value(Val::num(0.0)),

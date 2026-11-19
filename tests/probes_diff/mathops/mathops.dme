@@ -1,0 +1,427 @@
+// mathops differential probe, generated from a case list.
+// Each c<n> runs standalone under --exec; /world/New writes oracle_mathops.txt.
+
+/proc/inf()
+	var/x = 1e38
+	return x * 1e10
+/proc/nan()
+	return inf() - inf()
+/proc/n12(x)
+	return num2text(x, 12)
+
+/proc/c1()
+	var/x = 5
+	. = sign(x)
+	return "sign(5)=[.]"
+
+/proc/c2()
+	var/x = -3
+	. = sign(x)
+	return "sign(-3)=[.]"
+
+/proc/c3()
+	var/x = 0
+	. = sign(x)
+	return "sign(0)=[.]"
+
+/proc/c4()
+	var/x = -0
+	. = sign(x)
+	return "sign(-0)=[.]"
+
+/proc/c5()
+	var/x = 0.0001
+	. = sign(x)
+	return "sign(0.0001)=[.]"
+
+/proc/c6()
+	var/x = -1e-30
+	. = sign(x)
+	return "sign(-1e-30)=[.]"
+
+/proc/c7()
+	var/x = inf()
+	. = sign(x)
+	return "sign(inf())=[.]"
+
+/proc/c8()
+	var/x = -inf()
+	. = sign(x)
+	return "sign(-inf())=[.]"
+
+/proc/c9()
+	var/x = nan()
+	. = sign(x)
+	return "sign(nan())=[.]"
+
+/proc/c10()
+	var/x = null
+	. = sign(x)
+	return "sign(null)=[.]"
+
+/proc/c11()
+	var/x = "7"
+	. = sign(x)
+	return "sign('7')=[.]"
+
+/proc/c12()
+	var/x = list(1)
+	. = sign(x)
+	return "sign(list)=[.]"
+
+/proc/c13()
+	var/a = 7
+	var/b = 3
+	. = n12(a %% b)
+	return "7 mod 3=[.]"
+
+/proc/c14()
+	var/a = -7
+	var/b = 3
+	. = n12(a %% b)
+	return "-7 mod 3=[.]"
+
+/proc/c15()
+	var/a = 7
+	var/b = -3
+	. = n12(a %% b)
+	return "7 mod -3=[.]"
+
+/proc/c16()
+	var/a = -7
+	var/b = -3
+	. = n12(a %% b)
+	return "-7 mod -3=[.]"
+
+/proc/c17()
+	var/a = 7.5
+	var/b = 2
+	. = n12(a %% b)
+	return "7.5 mod 2=[.]"
+
+/proc/c18()
+	var/a = -7.5
+	var/b = 2
+	. = n12(a %% b)
+	return "-7.5 mod 2=[.]"
+
+/proc/c19()
+	var/a = 5
+	var/b = 0
+	. = n12(a %% b)
+	return "5 mod 0=[.]"
+
+/proc/c20()
+	var/a = 0
+	var/b = 5
+	. = n12(a %% b)
+	return "0 mod 5=[.]"
+
+/proc/c21()
+	var/a = 7
+	var/b = 0.5
+	. = n12(a %% b)
+	return "7 mod 0.5=[.]"
+
+/proc/c22()
+	var/a = 1e10
+	var/b = 7
+	. = n12(a %% b)
+	return "1e10 mod 7=[.]"
+
+/proc/c23()
+	var/a = 5.25
+	var/b = 0.1
+	. = n12(a %% b)
+	return "5.25 mod 0.1=[.]"
+
+/proc/c24()
+	var/a = 1
+	var/b = inf()
+	. = n12(a %% b)
+	return "1 mod inf()=[.]"
+
+/proc/c25()
+	var/a = inf()
+	var/b = 3
+	. = n12(a %% b)
+	return "inf() mod 3=[.]"
+
+/proc/c26()
+	var/a = nan()
+	var/b = 3
+	. = n12(a %% b)
+	return "nan() mod 3=[.]"
+
+/proc/c27()
+	var/a = null
+	var/b = 3
+	. = n12(a %% b)
+	return "null mod 3=[.]"
+
+/proc/c28()
+	var/a = 3
+	var/b = null
+	. = n12(a %% b)
+	return "3 mod null=[.]"
+
+/proc/c29()
+	var/a = 360+45
+	var/b = 360
+	. = n12(a %% b)
+	return "360+45 mod 360=[.]"
+
+/proc/c30()
+	var/a = -90
+	var/b = 360
+	. = n12(a %% b)
+	return "-90 mod 360=[.]"
+
+/proc/c31()
+	var/a = "7"
+	var/b = 3
+	. = a %% b
+	return "text mod=[.]"
+
+/proc/c32()
+	var/x = 0
+	. = n12(cos(x))
+	return "cos(0)=[.]"
+
+/proc/c33()
+	var/x = 0
+	. = n12(sin(x))
+	return "sin(0)=[.]"
+
+/proc/c34()
+	var/x = 90
+	. = n12(cos(x))
+	return "cos(90)=[.]"
+
+/proc/c35()
+	var/x = 90
+	. = n12(sin(x))
+	return "sin(90)=[.]"
+
+/proc/c36()
+	var/x = 60
+	. = n12(cos(x))
+	return "cos(60)=[.]"
+
+/proc/c37()
+	var/x = 60
+	. = n12(sin(x))
+	return "sin(60)=[.]"
+
+/proc/c38()
+	var/x = 180
+	. = n12(cos(x))
+	return "cos(180)=[.]"
+
+/proc/c39()
+	var/x = 180
+	. = n12(sin(x))
+	return "sin(180)=[.]"
+
+/proc/c40()
+	var/x = -45
+	. = n12(cos(x))
+	return "cos(-45)=[.]"
+
+/proc/c41()
+	var/x = -45
+	. = n12(sin(x))
+	return "sin(-45)=[.]"
+
+/proc/c42()
+	var/x = 720
+	. = n12(cos(x))
+	return "cos(720)=[.]"
+
+/proc/c43()
+	var/x = 720
+	. = n12(sin(x))
+	return "sin(720)=[.]"
+
+/proc/c44()
+	var/x = 30
+	. = n12(cos(x))
+	return "cos(30)=[.]"
+
+/proc/c45()
+	var/x = 30
+	. = n12(sin(x))
+	return "sin(30)=[.]"
+
+/proc/c46()
+	var/x = 1e7
+	. = n12(cos(x))
+	return "cos(1e7)=[.]"
+
+/proc/c47()
+	var/x = 1e7
+	. = n12(sin(x))
+	return "sin(1e7)=[.]"
+
+/proc/c48()
+	var/x = 33.3
+	. = n12(cos(x))
+	return "cos(33.3)=[.]"
+
+/proc/c49()
+	var/x = 33.3
+	. = n12(sin(x))
+	return "sin(33.3)=[.]"
+
+/proc/c50()
+	var/x = null
+	. = n12(cos(x))
+	return "cos(null)=[.]"
+
+/proc/c51()
+	var/x = null
+	. = n12(sin(x))
+	return "sin(null)=[.]"
+
+/proc/c52()
+	var/x = inf()
+	. = n12(cos(x))
+	return "cos(inf())=[.]"
+
+/proc/c53()
+	var/x = inf()
+	. = n12(sin(x))
+	return "sin(inf())=[.]"
+
+/proc/c54()
+	var/x = "60"
+	. = n12(cos(x))
+	return "cos text=[.]"
+
+/proc/c55()
+	return "cos const=[n12(cos(60))]"
+
+/proc/c56()
+	var/x = 45
+	. = n12(tan(x))
+	return "tan45=[.]"
+
+/proc/c57()
+	var/x = 90
+	. = n12(tan(x))
+	return "tan(90)=[.]"
+
+/proc/c58()
+	var/x = 135
+	. = n12(tan(x))
+	return "tan(135)=[.]"
+
+/proc/c59()
+	var/x = -45
+	. = n12(tan(x))
+	return "tan(-45)=[.]"
+
+/proc/c60()
+	var/x = 180
+	. = n12(tan(x))
+	return "tan(180)=[.]"
+
+/proc/c61()
+	var/x = 270
+	. = n12(tan(x))
+	return "tan(270)=[.]"
+
+/proc/c62()
+	var/x = 30
+	. = n12(tan(x))
+	return "tan(30)=[.]"
+
+/proc/c63()
+	var/x = 1e7
+	. = n12(tan(x))
+	return "tan(1e7)=[.]"
+
+/proc/c64()
+	var/x = null
+	. = n12(tan(x))
+	return "tan(null)=[.]"
+
+/proc/c65()
+	var/x = inf()
+	. = n12(tan(x))
+	return "tan(inf())=[.]"
+
+/proc/c66()
+	var/x = 89.9
+	. = n12(tan(x))
+	return "tan(89.9)=[.]"
+
+/world/New()
+	var/f = "oracle_mathops.txt"
+	text2file("C1=[c1()]\n", f)
+	text2file("C2=[c2()]\n", f)
+	text2file("C3=[c3()]\n", f)
+	text2file("C4=[c4()]\n", f)
+	text2file("C5=[c5()]\n", f)
+	text2file("C6=[c6()]\n", f)
+	text2file("C7=[c7()]\n", f)
+	text2file("C8=[c8()]\n", f)
+	text2file("C9=[c9()]\n", f)
+	text2file("C10=[c10()]\n", f)
+	text2file("C11=[c11()]\n", f)
+	text2file("C12=[c12()]\n", f)
+	text2file("C13=[c13()]\n", f)
+	text2file("C14=[c14()]\n", f)
+	text2file("C15=[c15()]\n", f)
+	text2file("C16=[c16()]\n", f)
+	text2file("C17=[c17()]\n", f)
+	text2file("C18=[c18()]\n", f)
+	text2file("C19=[c19()]\n", f)
+	text2file("C20=[c20()]\n", f)
+	text2file("C21=[c21()]\n", f)
+	text2file("C22=[c22()]\n", f)
+	text2file("C23=[c23()]\n", f)
+	text2file("C24=[c24()]\n", f)
+	text2file("C25=[c25()]\n", f)
+	text2file("C26=[c26()]\n", f)
+	text2file("C27=[c27()]\n", f)
+	text2file("C28=[c28()]\n", f)
+	text2file("C29=[c29()]\n", f)
+	text2file("C30=[c30()]\n", f)
+	text2file("C31=[c31()]\n", f)
+	text2file("C32=[c32()]\n", f)
+	text2file("C33=[c33()]\n", f)
+	text2file("C34=[c34()]\n", f)
+	text2file("C35=[c35()]\n", f)
+	text2file("C36=[c36()]\n", f)
+	text2file("C37=[c37()]\n", f)
+	text2file("C38=[c38()]\n", f)
+	text2file("C39=[c39()]\n", f)
+	text2file("C40=[c40()]\n", f)
+	text2file("C41=[c41()]\n", f)
+	text2file("C42=[c42()]\n", f)
+	text2file("C43=[c43()]\n", f)
+	text2file("C44=[c44()]\n", f)
+	text2file("C45=[c45()]\n", f)
+	text2file("C46=[c46()]\n", f)
+	text2file("C47=[c47()]\n", f)
+	text2file("C48=[c48()]\n", f)
+	text2file("C49=[c49()]\n", f)
+	text2file("C50=[c50()]\n", f)
+	text2file("C51=[c51()]\n", f)
+	text2file("C52=[c52()]\n", f)
+	text2file("C53=[c53()]\n", f)
+	text2file("C54=[c54()]\n", f)
+	text2file("C55=[c55()]\n", f)
+	text2file("C56=[c56()]\n", f)
+	text2file("C57=[c57()]\n", f)
+	text2file("C58=[c58()]\n", f)
+	text2file("C59=[c59()]\n", f)
+	text2file("C60=[c60()]\n", f)
+	text2file("C61=[c61()]\n", f)
+	text2file("C62=[c62()]\n", f)
+	text2file("C63=[c63()]\n", f)
+	text2file("C64=[c64()]\n", f)
+	text2file("C65=[c65()]\n", f)
+	text2file("C66=[c66()]\n", f)
+	world.log << "MATHOPS_DONE"
