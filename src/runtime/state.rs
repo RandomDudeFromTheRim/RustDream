@@ -1266,6 +1266,10 @@ pub(crate) enum Outbound {
     /// `target << sound(...)`: the client plays (or updates) a sound channel.
     /// `resource_id` is the CRC of the sound file in the resource manifest.
     Sound { clients: Vec<u32>, sound: SoundPlay },
+    /// `flick(icon, object)` (0x05c): temporarily play `state` on `object`.
+    /// `kind` is the wire atom kind of `object`; `clients` uses the same
+    /// broadcast/`/client` conventions as the other outbound actions.
+    Flick { clients: Vec<u32>, object: u32, kind: u8, state: String },
 }
 
 /// The fields `0x006d` carries. Mirrors Fugue's decoder:

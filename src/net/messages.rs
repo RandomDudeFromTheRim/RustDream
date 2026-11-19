@@ -15,6 +15,7 @@ pub const S2C_APPEARANCE: u16 = 0x0026;
 pub const S2C_TURFGRID: u16 = 0x0020;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
+pub const S2C_FLICK_STATE: u16 = 0x006c;
 pub const S2C_DISCONNECT: u16 = 0x001e;
 pub const S2C_HUB_CHALLENGE: u16 = 0x001c;
 pub const S2C_INPUT_RESOLVED: u16 = 0x0039;
@@ -34,6 +35,7 @@ pub const S2C_WINGET: u16 = 0x00a9;
 pub const S2C_SKIN_TEXT: u16 = 0x00af;
 pub const S2C_SKIN_RES: u16 = 0x00ef;
 pub const S2C_CLIENT_READY: u16 = 0x00cd;
+pub const S2C_FLICK_TARGET: u16 = 0x00c7;
 pub const S2C_HUD: u16 = 0x0076;
 pub const S2C_MEASURE_TEXT: u16 = 0x00fc;
 pub const S2C_BROWSE_RSC: u16 = 0x00fe;
@@ -74,6 +76,24 @@ pub fn res_list(entries: &[(u32, u8)]) -> Vec<u8> {
 /// 0x0071: bare u32, the client's own mob ref.
 pub fn self_ref(value: u32) -> Vec<u8> {
     value.to_le_bytes().to_vec()
+}
+
+/// 0x00c7: the atom a `flick()` plays on. `aux` is the placement's key/version
+/// and `appid` its current appearance id, matching the atom's live `0x0076` or
+/// `0x0008` record.
+pub fn flick_target(kind: u8, ref_id: u32, aux: u16, appid: u32) -> Vec<u8> {
+    let mut w = Writer::with_capacity(11);
+    w.u8(kind).u32le(ref_id).u16le(aux).u32le(appid);
+    w.finish()
+}
+
+/// 0x006c: the icon state a `flick()` temporarily substitutes. The tail names
+/// the same atom record as the preceding `0x00c7`, plus the icon resource
+/// ordinal already bound to that appearance.
+pub fn flick_state(state: &str, kind: u8, ref_id: u32, icon: u32, aux: u16) -> Vec<u8> {
+    let mut w = Writer::with_capacity(state.len() + 12);
+    w.u8(0).cstr(state).u8(kind).u32le(ref_id).u32le(icon).u16le(aux);
+    w.finish()
 }
 
 /// BYOND build number carried by the 0x003b body (516.1667).
@@ -630,6 +650,32 @@ mod tests {
     fn output_layout() {
         let b = output("hello", "mapwindow.map");
         assert_eq!(b, b"hello\n\0mapwindow.map\0");
+    }
+
+    #[test]
+    fn flick_frames_match_captures() {
+        // Stock TG lobby button (FlickTarget then FlickState).
+        assert_eq!(
+            flick_target(2, 0x0eb3, 0x18c7, 0x1126),
+            vec![0x02, 0xb3, 0x0e, 0x00, 0x00, 0xc7, 0x18, 0x26, 0x11, 0x00, 0x00]
+        );
+        assert_eq!(
+            flick_state("character_setup_enabled", 2, 0x0eb3, 0x0e12, 0x18c7),
+            [
+                0x00, 0x63, 0x68, 0x61, 0x72, 0x61, 0x63, 0x74, 0x65, 0x72, 0x5f, 0x73, 0x65,
+                0x74, 0x75, 0x70, 0x5f, 0x65, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64, 0x00, 0x02,
+                0xb3, 0x0e, 0x00, 0x00, 0x12, 0x0e, 0x00, 0x00, 0xc7, 0x18,
+            ]
+        );
+        // Fugue's flickz-world obj capture (appid 3, aux 1, icon 0).
+        assert_eq!(
+            flick_target(2, 0, 1, 3),
+            vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            flick_state("f_oz1", 2, 0, 0, 1),
+            vec![0x00, 0x66, 0x5f, 0x6f, 0x7a, 0x31, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+        );
     }
 
     #[test]
