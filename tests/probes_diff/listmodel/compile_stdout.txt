@@ -1,0 +1,5 @@
+DM compiler version 516.1667
+loading listmodel.dme
+saving listmodel.dmb
+listmodel.dmb - 0 errors, 0 warnings (11/19/26 2:38 pm)
+Total time: 0:01

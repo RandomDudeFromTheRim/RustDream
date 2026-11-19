@@ -330,9 +330,7 @@ fn topic_list_value(vm: &Vm<'_>, list: Val, key: &str) -> Option<String> {
         return None;
     }
     let key = Val { tag: 0x06, data: vm.alloc_string(key.to_string()) };
-    let assoc = vm.assoc.borrow();
-    let entries = assoc.get(list.data as usize)?;
-    assoc_find(entries, (key.tag, key.data))
+    vm.lists().get(list.data, key)
         .filter(|value| value.tag == 0x06)
         .map(|value| vm.string_of(value.data))
 }
@@ -1294,7 +1292,7 @@ fn run() {
                         let mut lists = lists_h.borrow_mut();
                         let id = lists.len() as u32;
                         lists.push(procs);
-                        assoc_h.borrow_mut().resize(lists.len(), Vec::new());
+                        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
                         id
                     };
                     map.insert(verbs_id, Val { tag: 0x28, data: list_id });
@@ -1745,7 +1743,7 @@ fn run() {
     let world_params = {
         let mut lists = lists_h.borrow_mut();
         lists.push(Vec::new());
-        assoc_h.borrow_mut().resize(lists.len(), Vec::new());
+        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
         Val { tag: 0x28, data: (lists.len() - 1) as u32 }
     };
     // The DMB stores `world.mob` as an index into its mobtype table immediately

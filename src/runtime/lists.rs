@@ -1,0 +1,366 @@
+//! `/list` and `/alist` storage, following BYOND's model.
+//!
+//! A `/list` is a vector of items plus an ordered tree of associated values. Every key is
+//! also an item in the vector (`L[k] = v` appends `k` when it isn't there), the tree holds
+//! only values, and a key that appears several times in the vector shares one value.
+//! Removing or overwriting any copy of a key drops its value. Iteration, `len`, `Find`,
+//! `Join` and `json_encode` all follow the vector.
+//!
+//! An `/alist` is the tree alone: no vector, iterated in key order.
+//!
+//! Tree order (checked against dd.exe in `tests/probes_diff/listmodel`): by BYOND type tag
+//! first (null < turf/obj/mob/area refs < text < type paths < lists < datum refs <
+//! numbers), then by id within a tag (strings by string-table id, refs by ref id), and
+//! numbers by value.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+
+use super::state::*;
+
+/// A value's position in BYOND's tree order. Two keys are the same key exactly when
+/// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub(crate) struct AKey {
+    rank: u8,
+    ord: u64,
+}
+
+/// A list's associated values, in tree order: `AKey -> (key, value)`.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Assoc {
+    map: BTreeMap<AKey, (Val, Val)>,
+}
+
+impl Assoc {
+    pub(crate) fn get(&self, key: AKey) -> Option<Val> {
+        self.map.get(&key).map(|&(_, value)| value)
+    }
+
+    pub(crate) fn contains(&self, key: AKey) -> bool {
+        self.map.contains_key(&key)
+    }
+
+    pub(crate) fn set(&mut self, akey: AKey, key: Val, value: Val) {
+        self.map.insert(akey, (key, value));
+    }
+
+    pub(crate) fn remove(&mut self, key: AKey) -> Option<Val> {
+        self.map.remove(&key).map(|(_, value)| value)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// `(key, value)` pairs in tree order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Val, Val)> + '_ {
+        self.map.values().copied()
+    }
+}
+
+/// A number's total order as an unsigned integer (`-0` is `0`).
+fn number_ord(x: f32) -> u64 {
+    let bits = (if x == 0.0 { 0.0f32 } else { x }).to_bits();
+    u64::from(if bits & 0x8000_0000 != 0 { !bits } else { bits | 0x8000_0000 })
+}
+
+/// The BYOND reference tag a VM object sorts under: turf 0x01, obj 0x02, mob 0x03,
+/// area 0x04, and datum 0x21 for everything else.
+fn object_rank(class_tag: Option<u8>) -> u8 {
+    match class_tag {
+        Some(0x0A) => 0x01,
+        Some(0x09) => 0x02,
+        Some(0x08) => 0x03,
+        Some(0x0B) => 0x04,
+        _ => 0x21,
+    }
+}
+
+/// Borrowed view of the VM's list storage, shared by `Frame` and `Vm`.
+pub(crate) struct Lists<'a> {
+    pub(crate) items: &'a RefCell<Vec<Vec<Val>>>,
+    pub(crate) assoc: &'a RefCell<Vec<Assoc>>,
+    pub(crate) alists: &'a RefCell<HashSet<u32>>,
+    pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
+    pub(crate) class_tags: &'a [u8],
+}
+
+impl Lists<'_> {
+    pub(crate) fn key(&self, v: Val) -> AKey {
+        match v.tag {
+            0x00 => AKey { rank: 0, ord: 0 },
+            0x2A => AKey { rank: 0x2A, ord: number_ord(v.as_f32()) },
+            0x29 => {
+                let tag = self.objects.try_borrow().ok().and_then(|objects| {
+                    let class = objects.get(v.data as usize)?.class_id;
+                    self.class_tags.get(class as usize).copied()
+                });
+                AKey { rank: object_rank(tag), ord: u64::from(v.data) }
+            }
+            0x28 => AKey { rank: 0x0F, ord: u64::from(v.data) },
+            tag => AKey { rank: tag, ord: u64::from(v.data) },
+        }
+    }
+
+    pub(crate) fn is_alist(&self, id: u32) -> bool {
+        self.alists.borrow().contains(&id)
+    }
+
+    fn ensure(&self, id: u32) {
+        let mut assoc = self.assoc.borrow_mut();
+        if assoc.len() <= id as usize {
+            assoc.resize(id as usize + 1, Assoc::default());
+        }
+    }
+
+    /// A new, empty `/list` (or `/alist`) with these items.
+    pub(crate) fn create(&self, items: Vec<Val>, alist: bool) -> u32 {
+        let id = {
+            let mut lists = self.items.borrow_mut();
+            lists.push(items);
+            (lists.len() - 1) as u32
+        };
+        self.ensure(id);
+        if alist {
+            self.alists.borrow_mut().insert(id);
+        }
+        id
+    }
+
+    /// The items `for (x in L)` visits: the vector, or an alist's keys in tree order.
+    pub(crate) fn items(&self, id: u32) -> Vec<Val> {
+        if self.is_alist(id) {
+            return self.assoc.borrow().get(id as usize)
+                .map(|a| a.iter().map(|(key, _)| key).collect())
+                .unwrap_or_default();
+        }
+        self.items.borrow().get(id as usize).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn len(&self, id: u32) -> usize {
+        if self.is_alist(id) {
+            return self.assoc.borrow().get(id as usize).map_or(0, Assoc::len);
+        }
+        self.items.borrow().get(id as usize).map_or(0, Vec::len)
+    }
+
+    /// `L[key]` for a non-positional key.
+    pub(crate) fn get(&self, id: u32, key: Val) -> Option<Val> {
+        let akey = self.key(key);
+        self.assoc.borrow().get(id as usize)?.get(akey)
+    }
+
+    /// `L[key] = value` for a non-positional key. On a `/list` the key joins the vector
+    /// when no copy of it is there.
+    pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
+        self.ensure(id);
+        let akey = self.key(key);
+        if !self.is_alist(id) && !self.assoc.borrow()[id as usize].contains(akey) {
+            let mut lists = self.items.borrow_mut();
+            if let Some(items) = lists.get_mut(id as usize)
+                && !items.iter().any(|item| val_eq(item, &key))
+            {
+                items.push(key);
+            }
+        }
+        self.assoc.borrow_mut()[id as usize].set(akey, key, value);
+    }
+
+    /// `L[key]`: a number indexes a `/list`'s vector (one-based); anything else, and
+    /// every key of an alist, looks up the tree. Bounds are the caller's to check.
+    pub(crate) fn index_get(&self, id: u32, key: Val) -> Val {
+        if key.tag == 0x2A && !self.is_alist(id) {
+            let index = key.as_f32() as i64;
+            return (index >= 1).then(|| self.items.borrow().get(id as usize)?.get(index as usize - 1).copied())
+                .flatten()
+                .unwrap_or_else(Val::null);
+        }
+        self.get(id, key).unwrap_or_else(Val::null)
+    }
+
+    /// `L[key] = value`, the write side of `index_get`. A positional write past the end
+    /// grows the vector (callers that must raise dd.exe's bounds error check first).
+    pub(crate) fn index_set(&self, id: u32, key: Val, value: Val) {
+        if key.tag == 0x2A && !self.is_alist(id) {
+            let index = key.as_f32() as i64;
+            if index < 1 {
+                return;
+            }
+            let i = index as usize - 1;
+            if let Some(items) = self.items.borrow_mut().get_mut(id as usize)
+                && i >= items.len()
+            {
+                items.resize(i + 1, Val::null());
+            }
+            self.set_at(id, i, value);
+            return;
+        }
+        self.set(id, key, value);
+    }
+
+    /// Whether `x in L` holds: a vector item, or an alist key.
+    pub(crate) fn contains(&self, id: u32, x: Val) -> bool {
+        if self.is_alist(id) {
+            let akey = self.key(x);
+            return self.assoc.borrow().get(id as usize).is_some_and(|a| a.contains(akey));
+        }
+        self.items.borrow().get(id as usize).is_some_and(|items| items.iter().any(|item| val_eq(item, &x)))
+    }
+
+    /// Drop the values of items that just left a `/list`'s vector (any copy leaving
+    /// drops the shared value, as in dd.exe).
+    pub(crate) fn forget(&self, id: u32, removed: &[Val]) {
+        if removed.is_empty() {
+            return;
+        }
+        let keys: Vec<AKey> = removed.iter().map(|&v| self.key(v)).collect();
+        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
+            for key in keys {
+                assoc.remove(key);
+            }
+        }
+    }
+
+    /// Remove an alist key with its value.
+    pub(crate) fn remove_key(&self, id: u32, key: Val) -> bool {
+        let akey = self.key(key);
+        self.assoc.borrow_mut().get_mut(id as usize).is_some_and(|a| a.remove(akey).is_some())
+    }
+
+    /// Replace a `/list`'s vector wholesale, dropping the values of items that are no
+    /// longer present at all.
+    pub(crate) fn replace_items(&self, id: u32, items: Vec<Val>) {
+        let gone: Vec<Val> = {
+            let lists = self.items.borrow();
+            lists.get(id as usize).map(|old| {
+                old.iter().filter(|o| !items.iter().any(|n| val_eq(n, o))).copied().collect()
+            }).unwrap_or_default()
+        };
+        if let Some(slot) = self.items.borrow_mut().get_mut(id as usize) {
+            *slot = items;
+        }
+        self.forget(id, &gone);
+    }
+
+    /// `L[i] = value` with a positional `i` (zero-based, in range).
+    pub(crate) fn set_at(&self, id: u32, index: usize, value: Val) {
+        let old = {
+            let mut lists = self.items.borrow_mut();
+            let Some(items) = lists.get_mut(id as usize) else { return };
+            if index >= items.len() {
+                return;
+            }
+            std::mem::replace(&mut items[index], value)
+        };
+        if !val_eq(&old, &value) {
+            self.forget(id, &[old]);
+        }
+    }
+
+    /// Remove the vector items in `range` (zero-based) and their values.
+    pub(crate) fn cut(&self, id: u32, range: std::ops::Range<usize>) {
+        let removed: Vec<Val> = {
+            let mut lists = self.items.borrow_mut();
+            let Some(items) = lists.get_mut(id as usize) else { return };
+            let range = range.start.min(items.len())..range.end.min(items.len());
+            items.drain(range).collect()
+        };
+        self.forget(id, &removed);
+    }
+
+    /// `L.len = n` on a `/list`.
+    pub(crate) fn resize(&self, id: u32, len: usize) {
+        let current = self.items.borrow().get(id as usize).map_or(0, Vec::len);
+        if len < current {
+            self.cut(id, len..current);
+        } else if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
+            items.resize(len, Val::null());
+        }
+    }
+
+    /// The value of each item of `src` that has one, as `(key, value)` pairs.
+    pub(crate) fn values_of(&self, src: u32) -> Vec<(Val, Val)> {
+        self.assoc.borrow().get(src as usize).map(|a| a.iter().collect()).unwrap_or_default()
+    }
+
+    /// Append items to a `/list`, giving each the value it had in `values`.
+    pub(crate) fn append(&self, id: u32, items: &[Val], values: &[(Val, Val)]) {
+        if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
+            list.extend_from_slice(items);
+        }
+        if values.is_empty() {
+            return;
+        }
+        self.ensure(id);
+        let mut assoc = self.assoc.borrow_mut();
+        for &(key, value) in values {
+            if items.iter().any(|item| val_eq(item, &key)) {
+                assoc[id as usize].set(self.key(key), key, value);
+            }
+        }
+    }
+
+    /// A copy of the items in `range` (zero-based) with their values. Copying a whole
+    /// alist keeps it an alist.
+    pub(crate) fn copy(&self, id: u32, range: Option<std::ops::Range<usize>>) -> u32 {
+        let alist = self.is_alist(id);
+        let items: Vec<Val> = {
+            let lists = self.items.borrow();
+            let all = lists.get(id as usize).map_or(&[][..], Vec::as_slice);
+            match &range {
+                Some(r) => all[r.start.min(all.len())..r.end.min(all.len())].to_vec(),
+                None => all.to_vec(),
+            }
+        };
+        let values = self.values_of(id);
+        let nid = self.create(Vec::new(), alist);
+        if alist {
+            let tree = self.assoc.borrow().get(id as usize).cloned().unwrap_or_default();
+            self.assoc.borrow_mut()[nid as usize] = tree;
+        } else {
+            self.append(nid, &items, &values);
+        }
+        nid
+    }
+}
+
+impl Frame {
+    pub(crate) fn lists(&self) -> Lists<'_> {
+        Lists {
+            items: &self.dmlists,
+            assoc: &self.assoc,
+            alists: &self.alist_ids,
+            objects: &self.objects,
+            class_tags: &self.class_tags,
+        }
+    }
+}
+
+impl Vm<'_> {
+    pub(crate) fn lists(&self) -> Lists<'_> {
+        Lists {
+            items: &self.dmlists,
+            assoc: &self.assoc,
+            alists: &self.alist_ids,
+            objects: &self.objects,
+            class_tags: &self.class_tags_rc,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_order_by_value() {
+        let order: Vec<u64> = [-3.5f32, -1.0, -0.0, 0.0, 0.5, 2.0, 10.0].iter().map(|&x| number_ord(x)).collect();
+        assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
+        assert_eq!(number_ord(-0.0), number_ord(0.0));
+    }
+}

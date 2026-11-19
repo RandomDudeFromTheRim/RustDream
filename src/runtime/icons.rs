@@ -319,33 +319,19 @@ impl Vm<'_> {
             "pixel_x",
             "pixel_y",
         ];
-        let lists = f.dmlists.borrow();
-        let argv = if arglist.tag == 0x28 {
-            lists
-                .get(arglist.data as usize)
-                .map_or(&[][..], Vec::as_slice)
+        // An arglist's keyed items are named arguments; the rest are positional.
+        let list_store = f.lists();
+        let named: Vec<(Val, Val)> = if arglist.tag == 0x28 { list_store.values_of(arglist.data) } else { Vec::new() };
+        let argv: Vec<Val> = if arglist.tag == 0x28 {
+            list_store.items(arglist.data).into_iter()
+                .filter(|item| list_store.get(arglist.data, *item).is_none())
+                .collect()
         } else {
-            argv
+            argv.to_vec()
         };
-        let assoc = f.assoc.borrow();
-        let items = (arglist.tag == 0x28)
-            .then(|| assoc.get(arglist.data as usize))
-            .flatten();
         let mut positional = [None; NAMES.len()];
         for (slot, value) in positional.iter_mut().zip(argv.iter().copied()) {
             *slot = Some(value);
-        }
-        if let Some(items) = items {
-            for &((tag, data), value) in items {
-                if tag == 0x2a {
-                    let position = Val { tag, data }.as_f32();
-                    if position >= 1.0 && position.fract() == 0.0 {
-                        if let Some(slot) = positional.get_mut(position as usize - 1) {
-                            *slot = Some(value);
-                        }
-                    }
-                }
-            }
         }
         let mut values = [None; NAMES.len()];
         let omitted_loc = positional[1].is_some_and(|value| value.tag == 0x06);
@@ -355,15 +341,13 @@ impl Vm<'_> {
                 *target = value;
             }
         }
-        if let Some(items) = items {
-            for &((tag, data), value) in items.iter().filter(|((tag, _), _)| *tag != 0x2a) {
-                let name = self.render_val(&Val { tag, data });
-                let slot = NAMES
-                    .iter()
-                    .position(|&param| param == name)
-                    .ok_or_else(|| format!("bad arg name '{name}'"))?;
-                values[slot] = Some(value);
-            }
+        for (key, value) in named {
+            let name = self.render_val(&key);
+            let slot = NAMES
+                .iter()
+                .position(|&param| param == name)
+                .ok_or_else(|| format!("bad arg name '{name}'"))?;
+            values[slot] = Some(value);
         }
         let class_id = self
             .class_paths

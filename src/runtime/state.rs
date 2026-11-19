@@ -12,8 +12,7 @@ pub(crate) struct Val {
     pub(crate) data: u32,
 }
 
-/// Insertion-ordered associative list contents: (key, value) pairs.
-pub(crate) type Assoc = Vec<((u8, u32), Val)>;
+pub(crate) use super::lists::Assoc;
 
 pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
 pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
@@ -76,18 +75,6 @@ impl WorldState {
                 self.tick_lag.set(10.0 / val.as_f32());
             }
         }
-    }
-}
-
-pub(crate) fn assoc_find(a: &Assoc, key: (u8, u32)) -> Option<&Val> {
-    a.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
-}
-
-pub(crate) fn assoc_setv(a: &mut Assoc, key: (u8, u32), val: Val) {
-    if let Some(slot) = a.iter_mut().find(|(k, _)| *k == key) {
-        slot.1 = val;
-    } else {
-        a.push((key, val));
     }
 }
 
@@ -390,7 +377,7 @@ pub(crate) fn make_vars_list(f: &Frame) -> Val {
     {
         let mut assoc = f.assoc.borrow_mut();
         while assoc.len() <= id as usize {
-            assoc.push(Vec::new());
+            assoc.push(Assoc::default());
         }
     }
     f.vars_proxies.borrow_mut().insert(id, proxy);
@@ -566,28 +553,13 @@ impl Frame {
         self.dmlists.borrow().get(id as usize).cloned().unwrap_or_default()
     }
 
-    /// The list's item sequence: its items, then keys that only the assoc table holds.
+    /// What `for (x in L)` visits: the vector of a `/list` (every key is in it), an
+    /// alist's keys in tree order, or a world/area contents view.
     pub(crate) fn list_keys(&self, id: u32) -> Vec<Val> {
-        let mut items = self.list_items(id);
-        if let Some(entries) = self.assoc.borrow().get(id as usize) {
-            if entries.is_empty() {
-                return items;
-            }
-            // As `val_eq`: numbers by value (0 is -0), any null equal, else tag and data.
-            let identity = |v: &Val| match v.tag {
-                0x00 => (0, 0),
-                0x2A => (0x2A, (v.as_f32() + 0.0).to_bits()),
-                _ => (v.tag, v.data),
-            };
-            let mut seen: std::collections::HashSet<(u8, u32)> = items.iter().map(identity).collect();
-            for &((tag, data), _) in entries {
-                let key = Val { tag, data };
-                if seen.insert(identity(&key)) {
-                    items.push(key);
-                }
-            }
+        if self.alist_ids.borrow().contains(&id) {
+            return self.lists().items(id);
         }
-        items
+        self.list_items(id)
     }
 
     pub(crate) fn contained_atoms(&self, id: u32) -> Vec<Val> {
@@ -653,32 +625,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     }
                     return Val::null();
                 }
-                if key.tag == 0x2a {
-                    if let Some(a) = f.assoc.borrow().get(lst.data as usize) {
-                        for (k, val) in a {
-                            if k.0 == 0x2a && k.1 == key.data {
-                                return *val;
-                            }
-                        }
-                    }
-                    let idx = key.as_f32() as i64;
-                    if idx >= 1 {
-                        return f
-                            .dmlists
-                            .borrow()
-                            .get(lst.data as usize)
-                            .and_then(|l| l.get((idx - 1) as usize))
-                            .copied()
-                            .unwrap_or(Val::null());
-                    }
-                }
-                if let Some(a) = f.assoc.borrow().get(lst.data as usize) {
-                    for (k, val) in a {
-                        if k.0 == key.tag && k.1 == key.data {
-                            return *val;
-                        }
-                    }
-                }
+                return f.lists().index_get(lst.data, key);
             }
             Val::null()
         }
@@ -834,14 +781,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     if let Some(count) = f.area_contents_len(lst.data) {
                         return Val::num(count as f32);
                     }
-                    let lists = f.dmlists.borrow();
-                    let assocs = f.assoc.borrow();
-                    let items = lists.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
-                    let assoc = assocs.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
-                    let n = items.len() + assoc.iter().filter(|&&(key, _)| {
-                        !items.iter().any(|item| (item.tag, item.data) == key)
-                    }).count();
-                    return Val::num(n as f32);
+                    return Val::num(f.lists().len(lst.data) as f32);
                 }
             }
             if let Some(o) = field_target(f) {
@@ -906,30 +846,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 }
                 return;
             }
-            if key.tag == 0x2a {
-                let idx = key.as_f32() as i64;
-                if idx >= 1 {
-                    let mut ls = f.dmlists.borrow_mut();
-                    if let Some(l) = ls.get_mut(lst.data as usize) {
-                        let i = (idx - 1) as usize;
-                        if i >= l.len() {
-                            l.resize(i + 1, Val::null());
-                        }
-                        l[i] = val;
-                    }
-                    return;
-                }
-            }
-            let mut as_ = f.assoc.borrow_mut();
-            while as_.len() <= lst.data as usize {
-                as_.push(Vec::new());
-            }
-            let entry = &mut as_[lst.data as usize];
-            if let Some(slot) = entry.iter_mut().find(|(k, _)| k.0 == key.tag && k.1 == key.data) {
-                slot.1 = val;
-            } else {
-                entry.push(((key.tag, key.data), val));
-            }
+            f.lists().index_set(lst.data, key, val);
         }
         Var::Field(id) => {
             let receiver = f.cache.get();
@@ -951,12 +868,8 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 return;
             }
             if id == f.len_id && f.cache.get().tag == 0x28 {
-                let lid = f.cache.get().data as usize;
-                let mut ls = f.dmlists.borrow_mut();
-                if let Some(list) = ls.get_mut(lid) {
-                    let n = val.as_f32().max(0.0) as usize;
-                    list.resize(n, Val::null());
-                }
+                let lid = f.cache.get().data;
+                f.lists().resize(lid, val.as_f32().max(0.0) as usize);
                 return;
             }
             if let Some(o) = field_target(f) {
@@ -1366,7 +1279,7 @@ impl Frame {
         };
         let mut a = self.assoc.borrow_mut();
         if a.len() <= id as usize {
-            a.resize(id as usize + 1, Vec::new());
+            a.resize(id as usize + 1, Assoc::default());
         }
         id
     }
