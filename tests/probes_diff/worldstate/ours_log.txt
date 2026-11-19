@@ -1,5 +1,0 @@
-﻿# ours runtime run log for probe 'worldstate'
-# generated 2026-11-17 10:35:58Z
-[exec] T1: PASS ours=name=World State Probe|lag=1|fps=10|dims=2,3,2|time=1|port=1|host=0|log=1 string
-[seq] sleep_time: PASS ours=3 seq procs=2,3,3,3 last=3
-[exec] T2: PASS ours=5/2/20/0.5 string

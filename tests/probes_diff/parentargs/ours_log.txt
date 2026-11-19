@@ -1,4 +1,0 @@
-﻿# ours runtime run log for probe 'parentargs'
-# generated 2026-11-17 10:35:48Z
-[exec] parent_args_swapped: PASS ours=503 value
-[exec] parent_args_default: PASS ours=520 value

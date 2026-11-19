@@ -1,9 +1,0 @@
-﻿# ours runtime run log for probe 'iconedit'
-# generated 2026-11-17 10:35:37Z
-[exec] insert_state: PASS ours=,extra|#ffff00||#ffff00|#ffff00|| string
-[exec] insert_frame: PASS ours=#b45a2d|#b45a2d|1 string
-[exec] map_colours: PASS ours=#0000ff|#ff0000|#800000|#00ff0080|#000000|#00000080| string
-[exec] insert_all: PASS ours=,walk|||#140a05|#7f7f7f|1x1|,walk|#ffff00|#8c4623|#8c4623|3x2 string
-[exec] map_matrix: PASS ours=#40ff0080|#4000ff40| string
-[exec] insert_resource_frame: PASS ours=#140a05|#28140a string
-[exec] map_colour_offsets: PASS ours=#204060|#20406080|#4080c0|#306090|#306090|#204060|#30609040|#20406040 string

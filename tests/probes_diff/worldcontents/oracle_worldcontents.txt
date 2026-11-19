@@ -1,2 +1,0 @@
-world_contents_counts=1|1|-1|1
-world_contents_view=2|1|1|1|0|1|1|1|1|1

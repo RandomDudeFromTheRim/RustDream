@@ -1,7 +1,0 @@
-Logging in...Mon Nov 16 08:34:09 2026
-World opened on network port 63397.
-Welcome BYOND! (5.0 Public Version 516.1667)
-..
-BYOND pager cannot be contacted on port 59103.
-Logging in...
-BYOND pager is offline. Connecting as Guest.

@@ -20,3 +20,17 @@ __pycache__/
 
 # IDE project files
 /.idea/
+
+# Test-harness output, regenerated on every run (see AGENTS.md, "Tests"). Every developer
+# has BYOND, so dd.exe oracles are generated locally like .dmb files, never committed.
+/tests/probes_diff/*/oracle_*.txt
+/tests/probes_diff/*/dd_stdout.txt
+/tests/probes_diff/*/dd_stderr.txt
+/tests/probes_diff/*/compile_stdout.txt
+/tests/probes_diff/*/compile_stderr.txt
+/tests/probes_diff/*/ours_log.txt
+/tests/probes_diff/results.tsv
+/tests/opendream/oracle.tsv
+/tests/opendream/results.tsv
+/tests/probes_icon/oracle_icon.txt
+/tests/probes_icon/resources/oracle_resource.txt

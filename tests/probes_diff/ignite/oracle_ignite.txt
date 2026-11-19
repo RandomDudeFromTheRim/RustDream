@@ -1,6 +1,0 @@
-ignite_inline=2|1
-
-ignite_detach=4|123
-
-ignite_resumed=12345
-
