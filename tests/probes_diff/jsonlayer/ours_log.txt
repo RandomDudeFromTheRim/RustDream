@@ -1,4 +1,0 @@
-﻿# ours runtime run log for probe 'jsonlayer'
-# generated 2026-11-17 10:35:40Z
-[exec] json_layer_blend: PASS ours=3 value
-[exec] json_layer_remove_type: PASS ours=1|overlay|1|icon_state string

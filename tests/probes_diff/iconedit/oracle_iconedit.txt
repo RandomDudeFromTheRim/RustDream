@@ -1,7 +1,0 @@
-insert_state=,extra|#ffff00||#ffff00|#ffff00||
-insert_frame=#b45a2d|#b45a2d|1
-map_colours=#0000ff|#ff0000|#800000|#00ff0080|#000000|#00000080|
-insert_all=,walk|||#140a05|#7f7f7f|1x1|,walk|#ffff00|#8c4623|#8c4623|3x2
-map_matrix=#40ff0080|#4000ff40|
-insert_resource_frame=#140a05|#28140a
-map_colour_offsets=#204060|#20406080|#4080c0|#306090|#306090|#204060|#30609040|#20406040

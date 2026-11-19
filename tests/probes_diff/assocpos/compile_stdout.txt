@@ -1,5 +1,0 @@
-DM compiler version 516.1667
-loading assocpos.dme
-saving assocpos.dmb
-assocpos.dmb - 0 errors, 0 warnings (11/18/26 1:46 am)
-Total time: 0:00

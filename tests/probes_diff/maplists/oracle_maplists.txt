@@ -1,2 +1,0 @@
-assoc_pick=Cerulean|#0000ff
-assoc_subtract=bottom,space|bottom,space|1|space|20|bottom,space,bottom|3

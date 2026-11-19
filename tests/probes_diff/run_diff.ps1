@@ -10,6 +10,12 @@
        or a --exec-seq chain for labels listed in $seqSpecs (numeric procs only).
     4. compare oracle value with runtime value, print PASS/FAIL table, write results.tsv
 
+  Everything a run writes (oracle_<name>.txt, dd_*.txt, compile_*.txt, ours_log.txt,
+  results.tsv) is generated output and is not committed (.gitignore). Every developer has
+  BYOND, so a run takes fresh oracles from dd.exe. -ReuseOracle reuses this machine's last
+  oracle output to save about a minute, and still runs dd.exe for any probe that has none
+  yet (a fresh clone, a new probe).
+
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -Probe controlflow
@@ -30,7 +36,8 @@ $root = $PSScriptRoot
 if (-not $RuntimePath) {
     $RuntimePath = Join-Path $root '..\..\target\release\byond-dmb.exe'
 }
-$byondBin = 'C:\Program Files (x86)\BYOND\bin'
+. (Join-Path $root '..\byond.ps1')
+$byondBin = Assert-Byond
 $dmExe = Join-Path $byondBin 'dm.exe'
 $ddExe = Join-Path $byondBin 'dd.exe'
 $oursExe = (Resolve-Path -LiteralPath $RuntimePath).Path
@@ -156,10 +163,6 @@ function Invoke-Oracle([string]$dir, [string]$name) {
     }
 }
 
-if (-not $ReuseOracle) {
-    . (Join-Path $root '..\check_byond_data.ps1')
-    Assert-ByondDataFolder
-}
 
 function ConvertFrom-OracleText([string]$txt) {
     $ordered = [System.Collections.Generic.List[object]]::new()
@@ -322,7 +325,7 @@ foreach ($pd in $probeDirs) {
     Write-Host "  compiled ok    $compileTail"
 
     # --- 2. oracle ---
-    if ($ReuseOracle) {
+    if ($ReuseOracle -and (Test-Path -LiteralPath (Join-Path $dir "oracle_$name.txt"))) {
         $oracleFile = Join-Path $dir "oracle_$name.txt"
         $oracle = [pscustomobject]@{
             Ok = (Test-Path -LiteralPath $oracleFile)

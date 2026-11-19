@@ -1,5 +1,0 @@
-Logging in...
-BYOND pager is offline. Connecting as Guest.
-Mon Nov 16 13:53:40 2026
-World opened on network port 56500.
-Welcome BYOND! (5.0 Public Version 516.1667)

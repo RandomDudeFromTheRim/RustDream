@@ -1,6 +1,0 @@
-mobtype_defaults=def=/mob/living over=/mob init=/mob list=/mob/living/carbon glob=/mob/living/carbon
-
-mobtype_switch=living mob carbon living
-
-mobtype_newfrom=/mob/living 1 1 1
-

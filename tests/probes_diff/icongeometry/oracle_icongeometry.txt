@@ -1,6 +1,0 @@
-shift_pixels=3x2:,#ffff00,#00ffff,,#ff0000,#00ff00|3x2:#00ff00,#0000ff,#ff0000,#00ffff,#ff00ff,#ffff00|3x2:,,,#ffff00,#00ffff,#ff00ff
-scale_pixels=2x1:#aaaa2a,#5555d4|4x3:#ffff00,#ffff00,#00ffff,#ff00ff,#ff0000,#ff0000,#00ff00,#0000ff,#ff0000,#ff0000,#00ff00,#0000ff
-crop_pixels=2x2:#00ffff,#ff00ff,#00ff00,#0000ff|3x3:,,,,#ffff00,#00ffff,,#ff0000,#00ff00
-alpha_scale=1x1:#7f7f007f
-size_edges=3x2:#ffff00,#00ffff,#ff00ff,#ff0000,#00ff00,#0000ff|2x2:#00ffff,#ff00ff,#00ff00,#0000ff
-geometry_states=1x3|,walk|1|1

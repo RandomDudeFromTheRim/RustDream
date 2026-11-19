@@ -1,5 +1,0 @@
-﻿# ours runtime run log for probe 'mobtype'
-# generated 2026-11-19 14:05:30Z
-[exec] mobtype_defaults: PASS ours=def=/mob/living over=/mob init=/mob list=/mob/living/carbon glob=/mob/living/carbon string
-[exec] mobtype_switch: PASS ours=living mob carbon living string
-[exec] mobtype_newfrom: PASS ours=/mob/living 1 1 1 string

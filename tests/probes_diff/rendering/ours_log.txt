@@ -1,5 +1,0 @@
-﻿# ours runtime run log for probe 'rendering'
-# generated 2026-11-17 10:35:52Z
-[exec] T1: PASS ours=/datum/render_probe|named datum| string
-[exec] T2: PASS ours=The named object||the nulled|the obj|the renamed string
-[exec] T3: PASS ours=a the named object, Proper Name, the Capital Name, Capital Name, the named object, a named object. The named object|| string

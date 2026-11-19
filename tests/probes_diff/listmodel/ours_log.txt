@@ -1,8 +1,0 @@
-﻿# ours runtime run log for probe 'listmodel'
-# generated 2026-11-19 14:38:36Z
-[exec] listmodel_alist_order: PASS ours=-3.5,-1,0,0.5,2,10 | ,The zzz,str,/obj/lm_o,/list,5 | /obj/lm_o,/obj,/datum/lm_d,/datum | a,b string
-[exec] listmodel_dup_keys: PASS ours=set len=3/3 a=5,b=,a=5 D3=a | cut1 len=2/2 b=,a= | cut2 len=1/1 a= | literal len=1/1 a=2 | posdup len=2/2 a=1,a=1 b= | setnull len=1/1 a= in=1 | nullkey len=1/1 =4 4 | posover len=2/2 c=,b=2 a= string
-[exec] listmodel_insert: PASS ours=nested len=2 flat=1 | assoc len=3/3 p=,q=,x=1 | ret 5 len=4/4 x=,m=,n=,o= | dup len=3/3 c=3,c=3,b=2 | insset len=3/3 v2=20,v3=30,v1=10 string
-[exec] listmodel_ops: PASS ours=plus len=2/2 x=,y=9 | pluseq len=2/2 x=,y=9 | add len=2/2 x=,y=9 | plusover len=2/2 a=7,a=7 | oreq len=3/3 a=1,b=,c=6 | andeq len=2/2 b=2,c= | or len=2/2 a=1,b=2 | xor len=2/2 a=1,c=3 | minus len=1/1 ... string
-[exec] listmodel_methods: PASS ours=shrink len=3/3 a=1,=,= b= | swap len=3/3 c=3,b=2,a=1 | copy len=2/2 b=2,a=1 | splice len=5/5 a=1,x=,y=,z=,c=3 | removeall 3 len=1/1 b=2 | find 1 0 | mixed len=4/4 x=,a=1,y=,b=2 | forkv x:,a:1,a:2,b:1 ... string
-[exec] listmodel_json: PASS ours={"A":1,"s":2,"t":"A",5:null} {"k":[1,2],2:"x"} {"a":null,"b":"x","a":null} {"/obj/lm_o":null,"/datum/lm_d":1} len=2/2 b=1,a=2 b string

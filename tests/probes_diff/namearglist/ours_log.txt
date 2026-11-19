@@ -1,5 +1,0 @@
-﻿# ours runtime run log for probe 'namearglist'
-# generated 2026-11-17 10:35:46Z
-[exec] name_arg_list_named: PASS ours=10307 value
-[exec] name_arg_list_positional: PASS ours=520 value
-[exec] name_arg_list_proc_reference: PASS ours=620 value

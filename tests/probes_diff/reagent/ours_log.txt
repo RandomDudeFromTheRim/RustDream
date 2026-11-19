@@ -1,5 +1,0 @@
-﻿# ours runtime run log for probe 'reagent'
-# generated 2026-11-17 10:35:50Z
-[exec] T1: PASS ours=size=2|key=/datum/reagent/consumable/soymilk|path=1|need=10|type=1|class=/datum/reagent/consumable/soymilk string
-[exec] T2: PASS ours=procs=/datum/registry/proc/InitGlobalchemical_reagents_list,/datum/registry/proc/second|strings=0|verbs=/datum/registry/verb/test_verb|child=/datum/registry/child/proc/child_only|missing=0|dispatch=se... string
-[exec] T3: PASS ours=0/2/0/2 string
