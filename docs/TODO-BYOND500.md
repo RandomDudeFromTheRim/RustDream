@@ -55,11 +55,11 @@ coordinate reproduced. This is the gate to a real headless round.
 
 ## P4 — Runtime correctness/performance cleanup
 
-- [ ] Mob binding transfer: setting `mob.client` or `mob.key`/`mob.ckey` currently only writes
-      that field; it does not move an attached client (`client.mob`, `Logout()` on the old mob,
-      `Login()` on the new one). The identity vars and login seeding are probed in
-      `tests/probes_diff/keyckey`; TG's `PossessByPlayer` and `new_mob.key = key` need the
-      transfer half.
+- [x] Mob binding transfer: `mob.key`/`mob.ckey` are canonicalized as one identity pair;
+      writes to `mob.client`, `mob.key`/`mob.ckey` and `client.mob` now share one detach/attach
+      path (old `Logout()`, new `client.mob`/`statobj`/`eye`, then `Login()`). The live round-3
+      oracle also fixed the kick path (`/client/Del` before `Logout()`) and reattaching after
+      `client.mob = null`. Covered by `tests/probes_diff/keyckey` and live DreamSeeker probes.
 - [ ] `GLOB.vars` aliasing: dd.exe makes `.vars` on a global datum read/write the live global
       slot; this runtime builds a detached copy, so `GLOB.vars["admin_datums"]` is empty.
       Normal field access is unaffected.
