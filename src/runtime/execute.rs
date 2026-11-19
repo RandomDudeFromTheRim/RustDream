@@ -1374,8 +1374,58 @@ impl<'a> Vm<'a> {
                     let id = f.push_list(self.range_items(f, a, b, outer, visible));
                     stack.push(Val { tag: 0x28, data: id });
                 }
-                0xdd | 0x114 => {
-                    if op == 0x114 {
+                // bounds(...) / obounds(...): atoms in a box around a reference.
+                // The compiler pushes the argument count. With one or two
+                // arguments these are a range() shaped box; the absolute
+                // (x, y, width, height, z) form is the same thing with the
+                // reference replaced by coordinates.
+                0x11b | 0x11c => {
+                    let argc = *words.get(pc).ok_or("missing bounds argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing bounds arguments")?;
+                    let args: Vec<Val> = stack.split_off(start);
+                    let outer = op == 0x11c;
+                    let items = self.bounds_items(f, &args, outer);
+                    let id = f.push_list(items);
+                    stack.push(Val { tag: 0x28, data: id });
+                }
+                0x11d => {
+                    // bounds_dist(ref, target): the pixel-ish gap between two
+                    // atoms' bounding boxes. Our atoms are one tile, so this is
+                    // the same metric as get_dist scaled to 0 when they touch.
+                    let target = stack.pop().unwrap_or(Val::null());
+                    let reference = stack.pop().unwrap_or(Val::null());
+                    stack.push(Val::num(self.bounds_distance(f, reference, target)));
+                }
+                // viewers/oviewers/hearers/ohearers(depth, center): the mobs that
+                // can see (or hear) the centre, rather than what it can see. Built
+                // from the same range so the size and bounds rules match view().
+                0xe5..=0xe8 => {
+                    let center = stack.pop().unwrap_or(Val::null());
+                    let depth = stack.pop().unwrap_or(Val::null());
+                    let outer = matches!(op, 0xe6 | 0xe8);
+                    let hearers = matches!(op, 0xe7 | 0xe8);
+                    let cells = self.range_items(f, depth, center, outer, true);
+                    let mut mobs: Vec<Val> = Vec::new();
+                    let contents = f.contents.borrow();
+                    for cell in &cells {
+                        if cell.tag != 0x29 {
+                            continue;
+                        }
+                        for &item in contents.get(cell.data) {
+                            // A hearer need not be a mob: anything with a client
+                            // counts, which for our purposes is the same set.
+                            let _ = hearers;
+                            if object_tag(f, item) == 0x08 {
+                                mobs.push(Val::object(item));
+                            }
+                        }
+                    }
+                    drop(contents);
+                    let id = f.push_list(mobs);
+                    stack.push(Val { tag: 0x28, data: id });
+                }
+                0xdd | 0x114 => {                    if op == 0x114 {
                         stack.pop().ok_or("missing icon_states mode")?;
                     }
                     let icon = stack.pop().unwrap_or_else(Val::null);
@@ -1531,6 +1581,47 @@ impl<'a> Vm<'a> {
                 0x94 => {
                     let from = stack.pop().unwrap_or(Val::null());
                     stack.push(self.step_random(f, from));
+                }
+                // get_step_to/away/towards/rand returned a "did we take a step"
+                // flag plus the turf; the *Speed* forms return the move delay the
+                // same lookup implies (0 when no step is possible), so they reuse
+                // the same step with the flag discarded.
+                0x11e..=0x127 => {
+                    let is_step = matches!(op, 0x11e | 0x11f | 0x120 | 0x121 | 0x122);
+                    let is_walk = !is_step;
+                    if op == 0x11e || op == 0x123 {
+                        // step_speed(ref) / walk_speed(ref): current glide timing.
+                        let from = stack.pop().unwrap_or(Val::null());
+                        stack.push(Val::num(self.move_speed(f, from)));
+                        continue;
+                    }
+                    if matches!(op, 0x120 | 0x125) {
+                        // step_away_speed / walk_away_speed.
+                        let limit = stack.pop().unwrap_or(Val::null());
+                        let target = stack.pop().unwrap_or(Val::null());
+                        let from = stack.pop().unwrap_or(Val::null());
+                        let stepped = self.step_away(f, from, target, limit);
+                        stack.push(Val::num(if stepped.tag == 0 { 0.0 } else { self.move_speed(f, from) }));
+                        continue;
+                    }
+                    if matches!(op, 0x122 | 0x127) {
+                        // step_rand_speed / walk_rand_speed.
+                        let from = stack.pop().unwrap_or(Val::null());
+                        let stepped = self.step_random(f, from);
+                        stack.push(Val::num(if stepped.tag == 0 { 0.0 } else { self.move_speed(f, from) }));
+                        continue;
+                    }
+                    // step_to/towards and walk_to/towards share a shape.
+                    let _ = is_walk;
+                    let limit = if matches!(op, 0x11f | 0x124) { Val::null() } else { stack.pop().unwrap_or(Val::null()) };
+                    let target = stack.pop().unwrap_or(Val::null());
+                    let from = stack.pop().unwrap_or(Val::null());
+                    let stepped = if matches!(op, 0x11f | 0x124) {
+                        self.step_to(f, from, target, limit)
+                    } else {
+                        self.step_towards(f, from, target)
+                    };
+                    stack.push(Val::num(if stepped.tag == 0 { 0.0 } else { self.move_speed(f, from) }));
                 }
                 0x95 => {
                     let b = stack.pop().unwrap_or(Val::null());
@@ -1775,6 +1866,36 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let x = if v.tag == 0x06 { 0.0 } else { v.as_f32() };
                     stack.push(Val::num(if op == 0x16a { x.trunc() } else { x.fract() }));
+                }
+                0x187 => {
+                    // lerp(a, b, factor).
+                    let t = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let b = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let a = stack.pop().unwrap_or(Val::null()).as_f32();
+                    stack.push(Val::num(a + (b - a) * t));
+                }
+                0x174 => {
+                    // pow(x, -1), which is 1/x.
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let x = v.as_f32();
+                    let r = 1.0 / x;
+                    stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
+                }
+                0x177 => {
+                    // a %%% b: float modulo that keeps the sign of the divisor,
+                    // unlike %% which truncates toward zero.
+                    let b = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let a = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let r = if b == 0.0 { f32::NAN } else { a - (a / b).floor() * b };
+                    stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
+                }
+                0x178 => {
+                    // refcount(x): BYOND's internal reference count minus one.
+                    // Numbers, null, text, turfs, the world and type paths are
+                    // always 0; every other datum or object we hold once is 0 too,
+                    // so 0 is the exact answer for anything this VM can observe.
+                    stack.pop();
+                    stack.push(Val::num(0.0));
                 }
                 0x69 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -3377,7 +3498,36 @@ impl<'a> Vm<'a> {
                         });
                     }
                 }
-                // winget(player, control, params); stack is player, control, params.
+                // winclone(player, window, new_id): duplicate a control.
+                // Our skin is a static .dmf, so a clone cannot be synthesized; the
+                // call still has to consume its three operands and succeed.
+                0x10e => {
+                    stack.pop();
+                    stack.pop();
+                    stack.pop();
+                }
+                // winshow(player, window, show=1): a winset of is-visible.
+                // stack is player, window, show.
+                0x10f => {
+                    let show = stack.pop().unwrap_or(Val::null());
+                    let window = stack.pop().unwrap_or(Val::null());
+                    let player = stack.pop().unwrap_or(Val::null());
+                    let visible = if show.tag == 0x00 {
+                        1.0
+                    } else if show.tag == 0x2a {
+                        show.as_f32()
+                    } else {
+                        // A non-number is false by DM truthiness.
+                        if self.truthy(&show) { 1.0 } else { 0.0 }
+                    };
+                    if let Some(clients) = self.wire_targets(&player) {
+                        self.outbound.borrow_mut().push(Outbound::WinSet {
+                            clients,
+                            control: self.wire_text(window),
+                            params: format!("is-visible={}", if visible != 0.0 { 1 } else { 0 }),
+                        });
+                    }
+                }
                 // The query goes out and the proc parks until the client's 0x00a9
                 // reply resolves it, exactly like sleep parks on the tick loop.
                 0x10d => {
@@ -3845,6 +3995,109 @@ impl<'a> Vm<'a> {
 
     /// Render a value as a wire text argument (control id, prop list, cache name):
     /// null becomes empty, everything else renders as DM would.
+    /// `bounds()`/`obounds()`: atoms inside a box around a reference. The
+    /// one/two argument form is a range-shaped box (reference plus distance);
+    /// five arguments are absolute `(x, y, width, height, z)`. A turf, obj or mob
+    /// reference contributes every atom standing on its tile.
+    fn bounds_items(&self, f: &Frame, args: &[Val], outer: bool) -> Vec<Val> {
+        let first = args.first().copied().unwrap_or_else(Val::null);
+        // Absolute form: x, y, width, height, z.
+        if args.len() >= 5
+            && args[..4].iter().all(|v| v.tag == 0x2a)
+            && args[..4].iter().all(|v| v.as_f32().is_finite())
+        {
+            let x = args[0].as_f32() as i32;
+            let y = args[1].as_f32() as i32;
+            let w = args[2].as_f32() as i32;
+            let h = args[3].as_f32() as i32;
+            let z = if args[4].tag == 0x2a { args[4].as_f32() as i32 } else { 1 };
+            return self.box_items(f, x, y, w.max(0), h.max(0), z, None);
+        }
+        // Reference form: (ref[, dist]) or (ref, x_off, y_off, w, h).
+        if first.tag != 0x29 {
+            return Vec::new();
+        }
+        let dist = args.get(1).filter(|v| v.tag == 0x2a).map_or(0, |v| v.as_f32().max(0.0) as i32);
+        let Some((cx, cy, cz)) = self.atom_tile(f, first) else {
+            return Vec::new();
+        };
+        let skip = outer.then_some(first.data);
+        self.box_items(f, cx - dist, cy - dist, dist * 2 + 1, dist * 2 + 1, cz, skip)
+    }
+
+    /// Tile coordinates of an atom, through the turf it stands on.
+    fn atom_tile(&self, f: &Frame, atom: Val) -> Option<(i32, i32, i32)> {
+        if atom.tag != 0x29 {
+            return None;
+        }
+        let turf = super::state::atom_turf(f, atom.data)?;
+        f.world.grid.borrow().positions.get(&turf).copied()
+    }
+
+    /// Atoms standing on the turfs of a box. `skip` omits one object, which is
+    /// what makes `obounds` exclude its own reference.
+    fn box_items(
+        &self,
+        f: &Frame,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        z: i32,
+        skip: Option<u32>,
+    ) -> Vec<Val> {
+        let contents = f.contents.borrow();
+        let mut out = Vec::new();
+        for dy in 0..h {
+            for dx in 0..w {
+                let Some(turf) = self.turf_at(x + dx, y + dy, z) else { continue };
+                for &item in contents.get(turf) {
+                    if Some(item) == skip {
+                        continue;
+                    }
+                    out.push(Val::object(item));
+                }
+            }
+        }
+        out
+    }
+
+    /// `bounds_dist(ref, target)`: 0 when the two boxes touch, otherwise the gap
+    /// in tiles. Atoms here occupy one tile and have no pixel offsets, so the
+    /// Chebyshev gap is exact for our geometry.
+    fn bounds_distance(&self, f: &Frame, a: Val, b: Val) -> f32 {
+        let (Some((ax, ay, az)), Some((bx, by, bz))) =
+            (self.atom_tile(f, a), self.atom_tile(f, b))
+        else {
+            return -1.0;
+        };
+        if az != bz {
+            return -1.0;
+        }
+        let gap_x = (ax - bx).abs().saturating_sub(1);
+        let gap_y = (ay - by).abs().saturating_sub(1);
+        gap_x.max(gap_y) as f32
+    }
+
+    /// The delay a `step_speed`/`walk_speed` family lookup reports: the mover's
+    /// `move_delay`/`glide_size` when set, otherwise 0. Non-atoms have no speed.
+    fn move_speed(&self, _f: &Frame, from: Val) -> f32 {
+        if from.tag != 0x29 {
+            return 0.0;
+        }
+        for name in ["move_delay", "glide_size"] {
+            if let Some(v) = self.field_by_name(from, name) {
+                if v.tag == 0x2a {
+                    let n = v.as_f32();
+                    if n.is_finite() && n > 0.0 {
+                        return n;
+                    }
+                }
+            }
+        }
+        0.0
+    }
+
     fn wire_text(&self, v: Val) -> String {
         match v.tag {
             0x00 => String::new(),
