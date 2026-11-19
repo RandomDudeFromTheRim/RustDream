@@ -77,7 +77,7 @@ impl<'a> Vm<'a> {
                 let mut lists = self.dmlists.borrow_mut();
                 let id = lists.len() as u32;
                 lists.push(items);
-                self.assoc.borrow_mut().resize(lists.len(), Vec::new());
+                self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
@@ -90,7 +90,7 @@ impl<'a> Vm<'a> {
                 let mut lists = self.dmlists.borrow_mut();
                 let id = lists.len() as u32;
                 lists.push(Vec::new());
-                self.assoc.borrow_mut().resize(lists.len(), Vec::new());
+                self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });

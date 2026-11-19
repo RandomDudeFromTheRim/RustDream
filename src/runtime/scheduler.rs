@@ -220,16 +220,16 @@ impl Vm<'_> {
                 let items = if value.tag == 0x28 {
                     positional.get(value.data as usize).map_or(&[][..], Vec::as_slice)
                 } else { &[] };
-                let entries = if value.tag == 0x28 {
-                    assoc.get(value.data as usize).map_or(&[][..], Vec::as_slice)
-                } else { &[] };
+                let entries: Vec<(Val, Val)> = if value.tag == 0x28 {
+                    assoc.get(value.data as usize).map(|a| a.iter().collect()).unwrap_or_default()
+                } else { Vec::new() };
                 let matches = |candidate| key.is_some_and(|needle| val_eq(&needle, &candidate));
                 Some(serde_json::json!({
                     "slot":slot, "is_null":value.tag == 0, "value":describe(value),
                     "length":items.len()+entries.len(), "positional_count":items.len(), "assoc_count":entries.len(),
                     "equal_key":items.iter().copied().any(matches) ||
-                        entries.iter().any(|&((tag,data),_)| matches(Val{tag,data})),
-                    "sample_keys":items.iter().copied().chain(entries.iter().map(|&((tag,data),_)| Val{tag,data}))
+                        entries.iter().any(|&(key,_)| matches(key)),
+                    "sample_keys":items.iter().copied().chain(entries.iter().map(|&(key,_)| key))
                         .take(6).map(describe).collect::<Vec<_>>()
                 }))
             }).collect::<Vec<_>>()

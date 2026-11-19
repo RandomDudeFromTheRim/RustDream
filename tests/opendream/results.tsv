@@ -33,15 +33,15 @@ Builtins/FallbackBuiltinArgs/fallback_tan.dm	SKIP_FLAG								COMPILE ERROR
 Builtins/JsonEncode.dm	SKIP_COMPILE								Total time: 0:00
 Builtins/LocateIn.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: A == obj1	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/MD5.dm	SKIP_COMPILE								Total time: 0:00
-Builtins/Matrix/MatrixAdd.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Add result: null	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/Matrix/MatrixInvert.dm	FAIL_MSG	<unset>	1	Unexpected matrix/Invert result '[-1.66667,0.666667,1,1.33333,-0.333333,-2]', difference is [1.19209e-07,0,0,0,0,0]	<unset>	1	Unexpected matrix/Invert result 'null', difference is null	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Matrix/MatrixAdd.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Add result: "/matrix"	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Matrix/MatrixInvert.dm	FAIL_MSG	<unset>	1	Unexpected matrix/Invert result '[-1.66667,0.666667,1,1.33333,-0.333333,-2]', difference is [1.19209e-07,0,0,0,0,0]	<unset>	1	Unexpected matrix/Invert result '"/matrix"', difference is "/matrix"	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/Matrix/MatrixLint.dm	SKIP_FLAG								COMPILE ERROR
-Builtins/Matrix/MatrixMultiply.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Multiply result: null	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/Matrix/MatrixNew.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/New/Copy result: null & null	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/Matrix/MatrixScale.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Scale result: null	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/Matrix/MatrixSubtract.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Subtract result: null	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/Matrix/MatrixTranslate.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Translate result: null	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/Matrix/MatrixTurn.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Turn result: null	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Matrix/MatrixMultiply.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Multiply result: "/matrix"	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Matrix/MatrixNew.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/New/Copy result: "/matrix" & "/matrix"	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Matrix/MatrixScale.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Scale result: "/matrix"	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Matrix/MatrixSubtract.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Subtract result: "/matrix"	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Matrix/MatrixTranslate.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Translate result: "/matrix"	runtime error: unimplemented opcode 0x5d at word 109	
+Builtins/Matrix/MatrixTurn.dm	FAIL_ERR	null	0		<unset>	1	Unexpected matrix/Turn result: "/matrix"	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/Matrix/MatrixUndocumented.dm	FAIL_MSG	<unset>	1	MATRIX_INVERT failed. Expected [-1.66667,0.666667,1,1.33333,-0.333333,-2], got [-1.66667,0.666667,1,1.33333,-0.333333,-2]	<unset>	1	MATRIX_COPY failed to copy a matrix, got /matrix instead.	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/Max.dm	FAIL_MSG	<unset>	1	test.dm:16:Assertion Failed: max("", null) == ""	<unset>	1	test.dm:15:Assertion Failed: max(null, "") == ""	runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/Nonspantext.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x135 at word 14	runtime error: unimplemented opcode 0x5d at word 109	
@@ -76,7 +76,7 @@ Builtins/log_one_base.dm	FAIL_ERR	<unset>	1	log(1,8) is not computable	num:nan	0
 Builtins/log_zero.dm	FAIL_ERR	<unset>	1	log(0) is not computable	num:-inf	0		runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/log_zero_base.dm	FAIL_ERR	<unset>	1	log(0,8) is not computable	num:nan	0		runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/misc_pass.dm	FAIL_ERR	num:1	0		<unset>	1	unimplemented opcode 0x164 at word 13	runtime error: unimplemented opcode 0x5d at word 109	
-Builtins/nameof_lvalues.dm	SKIP_COMPILE								Total time: 0:00
+Builtins/nameof_lvalues.dm	SKIP_COMPILE								Total time: 0:01
 Builtins/nameof_type.dm	SKIP_FLAG								COMPILE ERROR
 Builtins/nameof_type2.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Builtins/params2list.dm	FAIL_ERR	null	0		<unset>	1	test.dm:2:Assertion Failed: params2list("a;b;c") ~= list(a="", b="", c="")	runtime error: unimplemented opcode 0x5d at word 109	
@@ -202,9 +202,9 @@ Icon/_helpers.dm	SKIP_FLAG								IGNORE
 Image/mutableappearance_arguments.dm	SKIP_COMPILE								Total time: 0:00
 Indent/inconsistent.dm	SKIP_FLAG								COMPILE ERROR
 Indent/inner_root_in_proc.dm	SKIP_FLAG								COMPILE ERROR
-List/AssocListAdd.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: (L1 + L2)["B"] == 2 	runtime error: unimplemented opcode 0x5d at word 109	
+List/AssocListAdd.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/AssocListCombine.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: L ~= list("A", "B" = 1)	runtime error: unimplemented opcode 0x5d at word 109	
-List/AssocListIntoKey.dm	FAIL_ERR	null	0		<unset>	1	test.dm:9:Assertion Failed: length(L) == 1	runtime error: unimplemented opcode 0x5d at word 109	
+List/AssocListIntoKey.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/CreateAssociativeList.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/DimensionalListSizes.dm	FAIL_MSG	<unset>	1	test.dm:32:Assertion Failed: islist(neg_size)	<unset>	1	test.dm:57:Assertion Failed: negative_inner.len == 2 && negative_inner[1].len == 0	runtime error: unimplemented opcode 0x5d at word 109	
 List/DoubleSquareBracketEquals.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -228,26 +228,26 @@ List/ListVarDecl.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5
 List/RemoveKey.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/ValueInList.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListAdd.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: length(AL) == 4	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListAddOp.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: AL2["c"] == -4	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListAppend.dm	FAIL_ERR	null	0		<unset>	1	test.dm:12:Assertion Failed: length(AL) == 5	runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListAddOp.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: "A" in AL2	runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListAppend.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: "A" in AL	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListBadCopy.dm	FAIL_ERR	<unset>	1	list index out of bounds	null	0		runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListCombine.dm	FAIL_ERR	null	0		<unset>	1	test.dm:12:Assertion Failed: length(AL) == 5	runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListCombine.dm	FAIL_ERR	null	0		<unset>	1	test.dm:7:Assertion Failed: length(AL) == 4	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListCompoundedLists.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: istype(AL["left"], /alist)	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListCopy.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListCut.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListEquivalence.dm	FAIL_ERR	null	0		<unset>	1	test.dm:14:Assertion Failed: AL ~= L	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListFind.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: AL.Find("a")	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListInsert.dm	FAIL_MSG	<unset>	1	insert not allowed for this list	<unset>	1	list index out of bounds	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListJoin.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: string_output == "a,b,c"	runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListFind.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: AL.Find("a", 2, 3)	runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListInsert.dm	FAIL_NO_OUTPUT	<unset>	1	insert not allowed for this list					
+List/alist/AListJoin.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: string_output == "bc"	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListLen1.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListLen2.dm	FAIL_ERR	<unset>	1	length of strict associative list can only be set to 0	null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListLen3.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: length(A) == 0	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListLen4.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: length(A) == 0	runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListMask.dm	FAIL_ERR	null	0		<unset>	1	test.dm:12:Assertion Failed: !("b" in AL)	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListOr.dm	FAIL_ERR	null	0		<unset>	1	test.dm:4:Assertion Failed: AL2["c"] == -4	runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListOr.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListProcInteractions.dm	FAIL_ERR	null	0		<unset>	1	unimplemented opcode 0x18c at word 36	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListRemove.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: AL.Remove("a", "b")	runtime error: unimplemented opcode 0x5d at word 109	
-List/alist/AListRemoveAll.dm	FAIL_ERR	null	0		<unset>	1	test.dm:3:Assertion Failed: AL.RemoveAll("a", "b")	runtime error: [rustyond] unimplemented built-in proc /list/RemoveAll()	
+List/alist/AListRemove.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
+List/alist/AListRemoveAll.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListRemoveOp.dm	FAIL_ERR	<unset>	1	test.dm:23:Assertion Failed: !("b" in AL2)	null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListSetGet.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 List/alist/AListSplice.dm	FAIL_ERR	<unset>	1	special list may not be spliced	null	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -261,7 +261,7 @@ List/readonly3.dm	SKIP_FLAG								COMPILE ERROR
 List/readonly4.dm	SKIP_FLAG								COMPILE ERROR
 List/vars_list.dm	FAIL_ERR	null	0		<unset>	1	test.dm:13:Assertion Failed: varlist["vars"] == varlist	runtime error: unimplemented opcode 0x5d at word 109	
 Loop/For.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
-Loop/ForAssoc.dm	FAIL_MSG	<unset>	1	bad index	<unset>	1	test.dm:8:Assertion Failed: L[i] == keyQ	runtime error: unimplemented opcode 0x5d at word 109	
+Loop/ForAssoc.dm	FAIL_MSG	<unset>	1	bad index	<unset>	1	test.dm:29:Assertion Failed: WriteInto[2] == L[WriteInto[1]]	runtime error: unimplemented opcode 0x5d at word 109	
 Loop/ForShortCircuit.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Loop/GlobalLoop.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Math/IncrementAndDecrement.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
@@ -544,7 +544,7 @@ Stdlib/List/deref_assoc.dm	PASS	null	0		null	0		runtime error: unimplemented opc
 Stdlib/List/index_null.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/List/new_path.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/List/remove.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: L ~= list(1,2,3,1)	runtime error: unimplemented opcode 0x5d at word 109	
-Stdlib/List/removeall.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: L ~= list(1, 3, 1)	runtime error: [rustyond] unimplemented built-in proc /list/RemoveAll()	
+Stdlib/List/removeall.dm	FAIL_ERR	null	0		<unset>	1	test.dm:5:Assertion Failed: L ~= list(1, 3, 1)	runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/List/set_len_nonnum.dm	PASS	null	0		null	0		runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/List/type.dm	FAIL_ERR	null	0		<unset>	1	test.dm:6:Assertion Failed: L.type == /list	runtime error: unimplemented opcode 0x5d at word 109	
 Stdlib/addtext1.dm	SKIP_FLAG								COMPILE ERROR

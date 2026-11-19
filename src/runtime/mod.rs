@@ -9,6 +9,7 @@ mod dispatch;
 mod errors;
 mod execute;
 mod icons;
+mod lists;
 mod movement;
 mod native;
 pub(crate) mod progress;
@@ -20,6 +21,7 @@ mod state;
 mod text;
 
 pub(crate) use state::*;
+pub(crate) use lists::Assoc;
 pub(crate) use execute::params_decode;
 pub(crate) use text::ckey;
 pub(crate) use icons::IconStore;
