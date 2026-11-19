@@ -30,7 +30,15 @@ const INIT_TILE_SIZE_TG: &[u8] = &[0x20, 0x00, 0x20, 0x00, 0x02, 0x00];
 /// Stock DreamSeeker holds a skin-dependent winget for up to three seconds and
 /// then refuses it with an empty answer. Mirror that deadline so a proc parked
 /// on a query the desktop client never answers cannot stall the UI forever.
-const WINGET_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a `winget`/`winexists` query may wait for its answer. The client
+/// answers everything eventually, but a client that is busy pulling resource
+/// bundles answers late — stock TG's login asks seven `winexists` while the
+/// resource stream is still running, and those replies land well over three
+/// seconds later. Timing them out resumed the parked proc with an empty string,
+/// and `winexists` maps that to "control does not exist", which is what made TG
+/// fall back to custom-skin mode with dead tgui panes. The proc must wait for
+/// the real answer, so this is a safety net for a dead client, not a poll.
+const WINGET_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn wire_log_enabled() -> bool {
     std::env::var_os("RUSTYOND_WIRE_LOG").is_some()

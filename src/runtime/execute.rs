@@ -1327,6 +1327,22 @@ impl<'a> Vm<'a> {
                     let decoded = super::text::html_decode(&text);
                     stack.push(Val { tag: 0x06, data: self.alloc_string(decoded) });
                 }
+                0x107 => {
+                    // url_encode(text, format=0). In query mode (0) a space is
+                    // '+'; in full-URL mode (1) it is '%20' and the characters
+                    // that are legal in a URL stay literal.
+                    let format = stack.pop().unwrap_or_else(Val::null).as_f32() as i64;
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    let text = self.render_val(&value);
+                    let out = super::text::url_encode(&text, format == 1);
+                    stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
+                }
+                0x108 => {
+                    let value = stack.pop().unwrap_or_else(Val::null);
+                    let text = self.render_val(&value);
+                    let out = super::text::url_decode(&text);
+                    stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
+                }
                 0x99 => {
                     let file = stack.pop().unwrap_or(Val::null());
                     let text = stack.pop().unwrap_or(Val::null());
@@ -2997,6 +3013,13 @@ impl<'a> Vm<'a> {
                                     .push(Outbound::Sound { clients, sound: fields });
                             }
                         }
+                        continue;
+                    }
+                    // A file value is a resource handle, not text. `target << file`
+                    // does nothing in BYOND; rendering it printed the file's path
+                    // into chat, which is how escape-menu sounds leaked as
+                    // "sound/misc/escape_menu/esc_open.ogg".
+                    if value.tag == 0x27 || value.tag == 0x0c {
                         continue;
                     }
                     self.output(target, &self.render_val(&value))?;

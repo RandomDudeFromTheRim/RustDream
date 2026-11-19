@@ -7,8 +7,70 @@ pub(crate) fn ckey(input: &str) -> String {
         .collect()
 }
 
-pub(crate) fn html_decode(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
+/// `url_encode()`. In query mode (format 0) a space becomes `+` and everything
+/// outside the unreserved set is escaped. In full-URL mode (format 1) a space
+/// becomes `%20` and the characters that are legal in a URL stay literal, so an
+/// already-encoded URL is not double-escaped.
+pub(crate) fn url_encode(input: &str, full_url: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let literal = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            || (full_url
+                && matches!(
+                    byte,
+                    b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@' | b'!'
+                        | b'$' | b'\'' | b'(' | b')' | b'*' | b',' | b';' | b'='
+                ));
+        if literal {
+            out.push(char::from(byte));
+        } else if byte == b' ' && !full_url {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(char::from_digit(u32::from(byte) >> 4, 16).unwrap_or('0'));
+            out.push(char::from_digit(u32::from(byte) & 0xf, 16).unwrap_or('0'));
+        }
+    }
+    out
+}
+
+/// `url_decode()`. `+` is a space and `%XX` is one byte; a malformed escape is
+/// left as written rather than dropped.
+pub(crate) fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi * 16 + lo) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn html_decode(input: &str) -> String {    let mut output = String::with_capacity(input.len());
     let mut remaining = input;
     while let Some(amp) = remaining.find('&') {
         output.push_str(&remaining[..amp]);
