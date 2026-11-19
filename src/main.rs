@@ -441,6 +441,21 @@ fn sync_client_views(vm: &Vm<'_>, server: &mut net::server::Server) {
     }
 }
 
+/// Regenerate each client's live `/client/screen` snapshot after VM work and
+/// send only the changed frames. Without this, stock DreamSeeker keeps the
+/// login HUD forever even when TG swaps icons, states or screen locations.
+fn refresh_client_huds(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
+) {
+    for (connection, client_id) in server.active_vm_clients() {
+        let previous = server.client_hud(connection);
+        let hud = net::wire::hud_from_vm_with(vm, resources, client_id, previous.as_ref());
+        server.update_client_hud(connection, hud);
+    }
+}
+
 fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbIvocation>,
@@ -2377,7 +2392,6 @@ fn run() {
                 // clients that log in after that point.
                 let drive_vm_ticks = args.iter().any(|a| a == "--ticks");
                 let mut world_refreshed = false;
-                let mut client_connections: HashMap<u32, u64> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
                 loop {
                     if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
@@ -2400,7 +2414,6 @@ fn run() {
                     // the connection that asked for it.
                     for login in server.take_logins() {
                         if let Some(client_id) = start_client(&vm, &login) {
-                            client_connections.insert(client_id, login.connection);
                             // Generate the HUD before releasing the world burst:
                             // `set_vm_player` can send it immediately.
                             let hud = net::wire::hud_from_vm(&vm, &wire_resources, client_id);
@@ -2429,6 +2442,7 @@ fn run() {
                             vm.resolve_winget(req, &value);
                         }
                         sync_client_views(&vm, &mut server);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
                     let moves = server.take_moves();
@@ -2436,6 +2450,7 @@ fn run() {
                         dispatch_moves(&vm, moves, &mut server);
                         vm.drain();
                         sync_client_views(&vm, &mut server);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -2443,6 +2458,7 @@ fn run() {
                     if !verbs.is_empty() {
                         dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
                         sync_client_views(&vm, &mut server);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -2450,6 +2466,7 @@ fn run() {
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server);
                         vm.drain();
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -2458,6 +2475,7 @@ fn run() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
                         sync_client_views(&vm, &mut server);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -2477,14 +2495,8 @@ fn run() {
                             );
                             server.set_world(fresh);
                             world_refreshed = true;
-                            for (&client_id, &connection) in &client_connections {
-                                if server.vm_client_for(connection) != Some(client_id) {
-                                    continue;
-                                }
-                                let hud = net::wire::hud_from_vm(&vm, &wire_resources, client_id);
-                                server.update_client_hud(connection, hud);
-                            }
                         }
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                         last_tick = std::time::Instant::now();

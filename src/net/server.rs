@@ -15,7 +15,7 @@ use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
 use super::view::ClientView;
-use super::wire::{WireHud, WireWorld};
+use super::wire::{WireHud, WireHudDiff, WireWorld};
 use super::world;
 
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
@@ -490,27 +490,59 @@ impl Server {
         true
     }
 
-    /// Send a refreshed HUD as appearance updates followed by `0x0076` op 3.
+    /// The last generated `client.screen` snapshot for a connection.
+    pub fn client_hud(&self, connection: u64) -> Option<WireHud> {
+        self.clients.iter()
+            .find(|c| c.conn_id == connection)
+            .and_then(|c| c.hud.clone())
+    }
+
+    /// Send only what changed between the stored and new `client.screen`
+    /// snapshot: updated appearances, then `0x0076` removals and adds.
     pub fn update_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
-        if hud.placements.is_empty() {
-            return true;
-        }
-        // The first populated batch belongs in the world burst, which sends it
-        // as op 2 exactly once.
+        // The first batch belongs in the world burst, which sends it as op 2
+        // exactly once.
         if !self.clients[idx].sent_refresh {
             self.clients[idx].hud = Some(hud);
             return true;
         }
-        let op = if self.clients[idx].hud_sent { 3 } else { 2 };
-        for (_, body) in &hud.appearances {
-            self.clients[idx].send(S2C_APPEARANCE, body);
+        let old = self.clients[idx].hud.clone();
+        if old.as_ref() == Some(&hud) {
+            return true;
         }
-        self.clients[idx].send(S2C_HUD, &hud.placement_body(op));
+        // Stock DD emits one `0x0076` frame: old-list updates/removals first,
+        // then new-list additions. Appearance bodies go out in that same order
+        // before the frame that references them.
+        let diff = WireHudDiff::between(old.as_ref(), &hud);
+        let mut appearances = 0usize;
+        for appid in &diff.appids {
+            let new_body = hud.appearances.iter()
+                .find(|(id, _)| id == appid)
+                .map(|(_, body)| body);
+            let old_body = old.as_ref().and_then(|o| o.appearances.iter()
+                .find(|(id, _)| id == appid)
+                .map(|(_, body)| body));
+            if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
+                self.clients[idx].send(S2C_APPEARANCE, body);
+                appearances += 1;
+            }
+        }
+        if !diff.body.is_empty() {
+            self.clients[idx].send(S2C_HUD, &diff.body);
+        }
         self.clients[idx].hud = Some(hud);
         self.clients[idx].hud_sent = true;
+        if wire_log_enabled()
+            && (appearances + diff.removals + diff.adds + diff.updates) > 0
+        {
+            eprintln!(
+                "[hud] conn={} appearances={} removals={} adds={} updates={}",
+                connection, appearances, diff.removals, diff.adds, diff.updates
+            );
+        }
         true
     }
 

@@ -132,7 +132,7 @@ struct EyeState {
 }
 
 /// One live `/client/screen` entry, ready for an `0x0076` record.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireHudPlacement {
     pub ref_id: u32,
     pub ver: u16,
@@ -143,11 +143,35 @@ pub struct WireHudPlacement {
     pub icon: u32,
 }
 
+impl WireHudPlacement {
+    /// `op` is 2 for an initial add and 3 for a later update. The end offset
+    /// is cumulative from the body start, not relative to the record.
+    fn append_body(&self, w: &mut Writer, op: u8) {
+        let start = w.len();
+        w.u8(op).u16le(0).u8(2).u32le(self.ref_id).u16le(self.ver).u32le(self.appid);
+        let end = w.len() as u16;
+        w.buf[start + 1..start + 3].copy_from_slice(&end.to_le_bytes());
+    }
+
+    pub(crate) fn body(&self, op: u8) -> Vec<u8> {
+        let mut w = Writer::with_capacity(14);
+        self.append_body(&mut w, op);
+        w.into_vec()
+    }
+}
+
 /// Per-client HUD appearances and the frames that place them in screen order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WireHud {
     pub appearances: Vec<(u32, Vec<u8>)>,
     pub placements: Vec<WireHudPlacement>,
+}
+
+fn append_removal(w: &mut Writer, position: usize) {
+    let start = w.len();
+    w.u8(1).u16le(0).u32le(position as u32).u16le(1);
+    let end = w.len() as u16;
+    w.buf[start + 1..start + 3].copy_from_slice(&end.to_le_bytes());
 }
 
 impl WireHud {
@@ -155,12 +179,78 @@ impl WireHud {
     pub fn placement_body(&self, op: u8) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.placements.len() * 14);
         for p in &self.placements {
-            let start = w.len();
-            w.u8(op).u16le(0).u8(2).u32le(p.ref_id).u16le(p.ver).u32le(p.appid);
-            let end = w.len() as u16;
-            w.buf[start + 1..start + 3].copy_from_slice(&end.to_le_bytes());
+            p.append_body(&mut w, op);
         }
         w.into_vec()
+    }
+
+    /// Build `0x0076` op 1 records. The index is a list position, not a ref, so
+    /// callers remove positions in descending order to keep earlier ones valid.
+    pub fn removal_body(positions: &[usize]) -> Vec<u8> {
+        let mut w = Writer::with_capacity(positions.len() * 9);
+        for &position in positions {
+            append_removal(&mut w, position);
+        }
+        w.into_vec()
+    }
+}
+
+/// One stock-shaped `0x0076` refresh plus the appearances it references.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WireHudDiff {
+    pub body: Vec<u8>,
+    /// Appids in the order their records appear, for sending `0x0026` bodies
+    /// before the `0x0076` frame that points at them.
+    pub appids: Vec<u32>,
+    pub removals: usize,
+    pub adds: usize,
+    pub updates: usize,
+}
+
+impl WireHudDiff {
+    /// Diff two screen snapshots the way stock DD does:
+    /// walk the old list and emit an update or a positional removal for each
+    /// entry, then walk the new list and emit additions. All records share one
+    /// `0x0076` frame.
+    pub fn between(old: Option<&WireHud>, new: &WireHud) -> Self {
+        let old_placements: &[WireHudPlacement] = old
+            .map(|h| h.placements.as_slice())
+            .unwrap_or(&[]);
+        let mut diff = Self::default();
+        let mut w = Writer::with_capacity(
+            (old_placements.len() + new.placements.len()) * 14,
+        );
+
+        for (position, p) in old_placements.iter().enumerate() {
+            if let Some(q) = new.placements.iter().find(|q| q.ref_id == p.ref_id) {
+                if q != p {
+                    q.append_body(&mut w, 3);
+                    diff.push_appid(q.appid);
+                    diff.updates += 1;
+                }
+            } else {
+                // Stock computes each removal index against the list as it
+                // would be after earlier removals in the same frame, so a run
+                // of deletes can repeat the same index.
+                append_removal(&mut w, position - diff.removals);
+                diff.removals += 1;
+            }
+        }
+        for p in &new.placements {
+            if !old_placements.iter().any(|q| q.ref_id == p.ref_id) {
+                p.append_body(&mut w, 2);
+                diff.push_appid(p.appid);
+                diff.adds += 1;
+            }
+        }
+        diff.body = w.into_vec();
+        diff
+    }
+
+    fn push_appid(&mut self, appid: u32) {
+        if !self.appids.contains(&appid) {
+            self.appids.push(appid);
+        }
     }
 }
 
@@ -180,7 +270,15 @@ struct Builder<'a, 'b> {
     fields: Fields,
     next_appid: u32,
     used_reserved: Vec<u32>,
+    /// Current appid per screen object, used to detect appearance changes.
     by_object: HashMap<u32, u32>,
+    /// Last body sent for each appid, so a changed appearance gets a new appid
+    /// the way stock DD does instead of reusing the old one.
+    old_bodies: HashMap<u32, Vec<u8>>,
+    /// Stable `0x0076` version per screen object. Stock starts screen atoms at
+    /// 3 (the client and mob own 1 and 2) and increments for each new atom.
+    by_ver: HashMap<u32, u16>,
+    next_ver: u16,
     by_key: HashMap<VisualKey, u32>,
     appearances: Vec<(u32, Vec<u8>)>,
     area_appids: Vec<u32>,
@@ -209,10 +307,7 @@ fn non_null(value: Val) -> Option<Val> {
     (value.tag != 0).then_some(value)
 }
 
-/// Own field or inherited class default, across every interned id for the name.
-/// A null own field is ignored so a failed runtime proc cannot hide a DMB
-/// default from the wire snapshot.
-fn field_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
+fn field_any_ex(vm: &Vm<'_>, id: u32, name: &str, honor_null_own: bool) -> Option<Val> {
     let ids = field_ids(vm, name);
     let class_id = {
         let objects = vm.objects.borrow();
@@ -221,7 +316,7 @@ fn field_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
     if let Some(value) = ids.iter()
         .find_map(|&field| vm.objects.borrow().get(id as usize)
             .and_then(|slot| slot.fields.get(&field).copied())
-            .and_then(non_null)) {
+            .filter(|value| honor_null_own || non_null(*value).is_some())) {
         return Some(value);
     }
     let mut class_id = class_id;
@@ -248,6 +343,18 @@ fn field_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
         class_id = parent;
     }
     None
+}
+
+/// Own field or inherited class default. A null own field is ignored so a
+/// failed runtime proc cannot hide a DMB default from the wire snapshot.
+fn field_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
+    field_any_ex(vm, id, name, false)
+}
+
+/// Like `field_any`, but an explicit runtime `null` wins over the class
+/// default. `screen_loc = null` is how TG hides HUD elements.
+fn field_any_live(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
+    field_any_ex(vm, id, name, true)
 }
 
 /// Structural class defaults only. TG's runtime often leaves HUD vars at a
@@ -336,6 +443,10 @@ fn number_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
 
 fn text_any(vm: &Vm<'_>, id: u32, name: &str) -> String {
     text_of(vm, field_any(vm, id, name))
+}
+
+fn text_any_live(vm: &Vm<'_>, id: u32, name: &str) -> String {
+    text_of(vm, field_any_live(vm, id, name))
 }
 
 fn color_any(vm: &Vm<'_>, id: u32) -> Option<[u8; 4]> {
@@ -537,31 +648,17 @@ impl<'a, 'b> Builder<'a, 'b> {
         appid
     }
 
-    /// Build the appearance for one live `/client/screen` object. Its appid is
-    /// allocated from a 16-bit range above the map icons and cached per object,
-    /// so it is stable across refreshes without overflowing DreamSeeker's
-    /// icon table.
-    fn register_hud(&mut self, object_id: u32) -> Option<(u32, u8, u32)> {
-        let class_id = {
-            let objects = self.vm.objects.borrow();
-            objects.get(object_id as usize)?.class_id
-        };
-        let tag = self.vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
-        let kind = visual_kind(self.vm, class_id, tag);
-
-        let appid = if let Some(&appid) = self.by_object.get(&object_id) {
-            appid
-        } else {
-            let appid = self.alloc_appid();
-            if appid > u16::MAX as u32 {
-                return None;
-            }
-            self.by_object.insert(object_id, appid);
-            appid
-        };
+    /// Build the appearance body for one live `/client/screen` object.
+    fn hud_appearance_body(
+        &self,
+        object_id: u32,
+        class_id: usize,
+        kind: u8,
+        appid: u32,
+    ) -> Option<Vec<u8>> {
         let mut name = text_any(self.vm, object_id, "name");
         if name.is_empty() {
-            name = self.vm.class_paths.get(class_id as usize)
+            name = self.vm.class_paths.get(class_id)
                 .and_then(|p| p.rsplit('/').next())
                 .unwrap_or("object")
                 .to_string();
@@ -578,7 +675,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         // materialise these vars on a live screen object, so read the compiled
         // word instead of the runtime value. `0x200` is the obj/screen base bit
         // that the class record does not include.
-        let class_flags = self.vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
+        let class_flags = self.vm.class_flags_rc.get(class_id).copied().unwrap_or(0);
         let invisibility = number_any(self.vm, object_id, "invisibility");
         // A compile-time invisibility clears the visible bit in `class_flags`,
         // but TG sets it later through `SetInvisibility()`, so clear it again
@@ -593,7 +690,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         let tile_mover = number_any(self.vm, object_id, "appearance_flags")
             .map(|v| (v as u32) & 0x800 != 0)
             .unwrap_or(false);
-        let screen_loc = text_any(self.vm, object_id, "screen_loc");
+        // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
+        let screen_loc = text_any_live(self.vm, object_id, "screen_loc");
         let render_source = text_any(self.vm, object_id, "render_source");
         let render_target = text_any(self.vm, object_id, "render_target");
         let pixel = [
@@ -617,7 +715,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             render_target: &render_target,
         };
         let verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"));
-        let body = appearance(&AppearanceParams {
+        appearance(&AppearanceParams {
             template: template(kind, dir),
             id: appid,
             name: &name,
@@ -630,11 +728,48 @@ impl<'a, 'b> Builder<'a, 'b> {
             aflags,
             screen_loc: Some(&screen_loc),
             vars: Some(&vars),
-        })?;
+        })
+    }
+
+    /// Build one live `/client/screen` entry. Stock DD keeps a fresh appid for
+    /// each appearance change, but the `0x0076` version stays with the atom for
+    /// its lifetime, so both are tracked across refreshes.
+    fn register_hud(&mut self, object_id: u32) -> Option<(u32, u16, u8, u32)> {
+        let class_id = {
+            let objects = self.vm.objects.borrow();
+            objects.get(object_id as usize)?.class_id
+        };
+        let tag = self.vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+        let kind = visual_kind(self.vm, class_id, tag);
+        let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
+
+        let existing = self.by_object.get(&object_id).copied();
+        let mut appid = existing.unwrap_or_else(|| self.alloc_appid());
+        let mut body = self.hud_appearance_body(object_id, class_id as usize, kind, appid)?;
+        if let Some(old_appid) = existing {
+            let unchanged = self.old_bodies.get(&old_appid)
+                .is_some_and(|old| old == &body);
+            if !unchanged {
+                appid = self.alloc_appid();
+                body = self.hud_appearance_body(object_id, class_id as usize, kind, appid)?;
+            }
+        }
+        if appid > u16::MAX as u32 {
+            return None;
+        }
+        self.by_object.insert(object_id, appid);
         if !self.appearances.iter().any(|(id, _)| *id == appid) {
             self.appearances.push((appid, body));
         }
-        Some((appid, flick_target_kind(kind), icon))
+        let ver = if let Some(&ver) = self.by_ver.get(&object_id) {
+            ver
+        } else {
+            let ver = self.next_ver;
+            self.next_ver = self.next_ver.saturating_add(1);
+            self.by_ver.insert(object_id, ver);
+            ver
+        };
+        Some((appid, ver, flick_target_kind(kind), icon))
     }
 
     fn appid_for(&mut self, id: u32) -> u32 {
@@ -703,6 +838,9 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         next_appid: 5,
         used_reserved: Vec::new(),
         by_object: HashMap::new(),
+        old_bodies: HashMap::new(),
+        by_ver: HashMap::new(),
+        next_ver: 3,
         by_key: HashMap::new(),
         appearances: Vec::new(),
         area_appids: Vec::new(),
@@ -962,13 +1100,44 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
 
 /// Read one client's live `screen` list into generated HUD frames.
 pub fn hud_from_vm(vm: &Vm<'_>, resources: &[ResourceFile], client_id: u32) -> WireHud {
+    hud_from_vm_with(vm, resources, client_id, None)
+}
+
+/// As `hud_from_vm`, but carry the previous snapshot's appids and versions so a
+/// runtime refresh matches stock DD: unchanged appearances keep their appid,
+/// changed ones get a fresh appid, and each atom keeps its `0x0076` version.
+pub fn hud_from_vm_with(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    client_id: u32,
+    previous: Option<&WireHud>,
+) -> WireHud {
+    let mut by_object = HashMap::new();
+    let mut old_bodies = HashMap::new();
+    let mut by_ver = HashMap::new();
+    let mut next_appid = HUD_APPID_BASE;
+    let mut next_ver = 3u16;
+    if let Some(previous) = previous {
+        for (appid, body) in &previous.appearances {
+            old_bodies.insert(*appid, body.clone());
+            next_appid = next_appid.max(appid.saturating_add(1));
+        }
+        for p in &previous.placements {
+            by_object.insert(p.ref_id, p.appid);
+            by_ver.insert(p.ref_id, p.ver);
+            next_ver = next_ver.max(p.ver.saturating_add(1));
+        }
+    }
     let mut builder = Builder {
         vm,
         resources,
         fields: Fields::default(),
-        next_appid: HUD_APPID_BASE,
+        next_appid,
         used_reserved: Vec::new(),
-        by_object: HashMap::new(),
+        by_object,
+        old_bodies,
+        by_ver,
+        next_ver,
         by_key: HashMap::new(),
         appearances: Vec::new(),
         area_appids: Vec::new(),
@@ -983,8 +1152,8 @@ pub fn hud_from_vm(vm: &Vm<'_>, resources: &[ResourceFile], client_id: u32) -> W
         if item.tag != 0x29 {
             continue;
         }
-        if let Some((appid, kind, icon)) = builder.register_hud(item.data) {
-            placements.push(WireHudPlacement { ref_id: item.data, ver: 3, appid, kind, icon });
+        if let Some((appid, ver, kind, icon)) = builder.register_hud(item.data) {
+            placements.push(WireHudPlacement { ref_id: item.data, ver, appid, kind, icon });
         }
     }
     builder.appearances.sort_by_key(|(id, _)| *id);
@@ -1411,6 +1580,91 @@ impl WireWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_records_match_stock_wire_layout() {
+        let p = WireHudPlacement { ref_id: 7, ver: 3, appid: 0x2000, kind: 2, icon: 11 };
+        assert_eq!(
+            p.body(2),
+            [2, 0x0e, 0, 2, 7, 0, 0, 0, 3, 0, 0, 0x20, 0, 0]
+        );
+        assert_eq!(
+            WireHud::removal_body(&[0, 4]),
+            [1, 9, 0, 0, 0, 0, 0, 1, 0, 1, 18, 0, 4, 0, 0, 0, 1, 0]
+        );
+        let hud = WireHud {
+            placements: vec![p, WireHudPlacement { ref_id: 8, ..p }],
+            ..WireHud::default()
+        };
+        assert_eq!(
+            hud.placement_body(2),
+            [
+                2, 14, 0, 2, 7, 0, 0, 0, 3, 0, 0, 0x20, 0, 0,
+                2, 28, 0, 2, 8, 0, 0, 0, 3, 0, 0, 0x20, 0, 0,
+            ]
+        );
+    }
+
+    #[test]
+    fn hud_diff_matches_stock_mixed_frames() {
+        let p = |ref_id, ver, appid| WireHudPlacement {
+            ref_id,
+            ver,
+            appid,
+            kind: 2,
+            icon: 0,
+        };
+        let a = p(1, 2, 6);
+        let b = p(2, 3, 7);
+        let old = WireHud { placements: vec![a, b], ..WireHud::default() };
+        let new = WireHud {
+            placements: vec![p(1, 2, 10), p(3, 4, 8)],
+            ..WireHud::default()
+        };
+        let diff = WireHudDiff::between(Some(&old), &new);
+        assert_eq!(diff.appids, [10, 8]);
+        assert_eq!((diff.updates, diff.removals, diff.adds), (1, 1, 1));
+        let mut w = Writer::new();
+        new.placements[0].append_body(&mut w, 3);
+        append_removal(&mut w, 1);
+        new.placements[1].append_body(&mut w, 2);
+        assert_eq!(diff.body, w.into_vec());
+
+        let old2 = WireHud {
+            placements: vec![a, b, p(3, 4, 8)],
+            ..WireHud::default()
+        };
+        let new2 = WireHud {
+            placements: vec![p(4, 5, 9), b, p(3, 4, 10)],
+            ..WireHud::default()
+        };
+        let diff2 = WireHudDiff::between(Some(&old2), &new2);
+        assert_eq!(diff2.appids, [10, 9]);
+        assert_eq!((diff2.updates, diff2.removals, diff2.adds), (1, 1, 1));
+        let mut w2 = Writer::new();
+        append_removal(&mut w2, 0);
+        new2.placements[2].append_body(&mut w2, 3);
+        new2.placements[0].append_body(&mut w2, 2);
+        assert_eq!(diff2.body, w2.into_vec());
+
+        // Three deletes from [0,1,2,3,4,5] leave [0,3,5]. Stock emits
+        // positions 1,1,2 because each delete shifts the next one down.
+        let old3 = WireHud {
+            placements: (0..6).map(|i| p(i, i as u16 + 2, i as u32 + 6)).collect(),
+            ..WireHud::default()
+        };
+        let new3 = WireHud {
+            placements: vec![old3.placements[0], old3.placements[3], old3.placements[5]],
+            ..WireHud::default()
+        };
+        let diff3 = WireHudDiff::between(Some(&old3), &new3);
+        assert_eq!(diff3.removals, 3);
+        let mut w3 = Writer::new();
+        append_removal(&mut w3, 1);
+        append_removal(&mut w3, 1);
+        append_removal(&mut w3, 2);
+        assert_eq!(diff3.body, w3.into_vec());
+    }
 
     #[test]
     fn rle_matches_captured_turf_run() {
