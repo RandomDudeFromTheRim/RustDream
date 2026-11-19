@@ -1,0 +1,70 @@
+// /world/Error receives uncaught runtime errors and uncaught `throw` values.
+// dd.exe calls it with the /exception datum (or the thrown value), a null e_src,
+// src = world and usr = null. Caught errors must not reach it.
+#define DEBUG
+
+var/global/list/worlderror_log = list()
+
+/datum/worlderror_probe
+	var/value = 1
+
+/obj/worlderror_obj
+	var/value = 1
+	proc/boom()
+		var/obj/worlderror_obj/d = null
+		d.value = 1
+
+/world/Error(exception/E, datum/e_src)
+	var/kind = istype(E, /exception) ? "exception" : "value"
+	var/name = istype(E, /exception) ? E.name : "[E]"
+	var/desc = istype(E, /exception) ? E.desc : ""
+	worlderror_log += "[kind]|name=[name]|has_source=[findtext(desc, "source file:") > 0]"
+	worlderror_log += "e_src_null=[isnull(e_src)]|src_world=[src == world]|usr_null=[isnull(usr)]"
+	return 99
+
+/proc/worlderror_runtime()
+	var/datum/worlderror_probe/d = null
+	d.value = 1
+
+/obj/worlderror_obj/proc/obj_runtime()
+	var/obj/worlderror_obj/d = null
+	d.value = 1
+
+/proc/worlderror_throw()
+	throw "custom thrown"
+
+/proc/worlderror_caught()
+	try
+		var/datum/worlderror_probe/d = null
+		d.value = 1
+	catch(var/exception/e)
+		return e.name
+
+/proc/t1()
+	worlderror_log = list()
+	worlderror_runtime()
+	return worlderror_log.Join("|")
+
+/proc/t2()
+	worlderror_log = list()
+	worlderror_throw()
+	return worlderror_log.Join("|")
+
+/proc/t3()
+	worlderror_log = list()
+	var/caught = worlderror_caught()
+	return "log=[worlderror_log.Join("|")]|caught=[caught]"
+
+/proc/t4()
+	worlderror_log = list()
+	var/obj/worlderror_obj/o = new
+	o.obj_runtime()
+	return worlderror_log.Join("|")
+
+/world/New()
+	var/out = ""
+	out += "t1=[t1()]\n"
+	out += "t2=[t2()]\n"
+	out += "t3=[t3()]\n"
+	out += "t4=[t4()]\n"
+	text2file(out, "oracle_worlderror.txt")

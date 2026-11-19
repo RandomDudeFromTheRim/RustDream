@@ -180,8 +180,8 @@ impl<'a> Vm<'a> {
         self.describe_val(f, v)
     }
 
-    /// Print an uncaught error and count its site.
-    pub(crate) fn print_runtime_error(&self, origin: &ErrorOrigin) {
+    /// Count an uncaught error's site and report whether this is its first occurrence.
+    pub(crate) fn record_error_site(&self, origin: &ErrorOrigin) -> bool {
         let key = (origin.message.clone(), origin.file.clone().unwrap_or_else(|| origin.proc.clone()), origin.line);
         let mut sites = self.error_sites.borrow_mut();
         let first = !sites.contains_key(&key);
@@ -193,6 +193,12 @@ impl<'a> Vm<'a> {
             ..Default::default()
         });
         site.count += 1;
+        first
+    }
+
+    /// Print an uncaught error and count its site.
+    pub(crate) fn print_runtime_error(&self, origin: &ErrorOrigin) {
+        let first = self.record_error_site(origin);
         if first {
             eprintln!("runtime error: {}\n{}", origin.message, origin.desc);
         } else {

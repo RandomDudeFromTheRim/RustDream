@@ -139,7 +139,7 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn world_proc(&self, name: &str) -> Option<usize> {
+    pub(crate) fn world_proc(&self, name: &str) -> Option<usize> {
         self.proc_index.get(&format!("/world/proc/{name}"))
             .or_else(|| self.proc_index.get(&format!("/world/{name}"))).copied()
     }
