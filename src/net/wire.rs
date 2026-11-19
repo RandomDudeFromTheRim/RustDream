@@ -27,6 +27,9 @@ struct VisualKey {
     icon_state: String,
     dir: u8,
     layer_bits: u32,
+    /// Verb proc ids are part of the 0x0026 body, so they must distinguish
+    /// otherwise-identical appearances.
+    verbs: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +72,10 @@ fn is_reserved_appid(id: u32) -> bool {
 #[derive(Clone, Debug)]
 pub struct WireObject {
     pub object_id: u32,
+    /// Record generation within the update (`InViewRec.key`). `0x0008`'s first
+    /// array carries only records newly entering the client's view; the
+    /// remaining arrays name the same ids from that first array.
+    pub reference: u32,
     pub appid: u32,
     pub x: u16,
     pub y: u16,
@@ -86,8 +93,13 @@ pub struct WireWorld {
     pub win_h: u16,
     pub view_w: u16,
     pub view_h: u16,
+    /// VM turf object id per z-major grid cell; `0`/`u32::MAX` means no turf.
+    pub turf_ids: Vec<u32>,
     /// Appearance id per z-major grid cell; `0xffff` means no turf.
     pub turf_appids: Vec<u32>,
+    /// Area index per z-major grid cell, indexing `area_appids`; `0xffff` means
+    /// no area. `0x0020` carries these indices, not appearance ids.
+    pub turf_area_index: Vec<u32>,
     pub area_appids: Vec<u32>,
     pub objects: Vec<WireObject>,
     pub player: WireObject,
@@ -290,6 +302,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             icon_state: icon_state.clone(),
             dir,
             layer_bits: layer.to_bits(),
+            verbs: verbs.to_vec(),
         };
         if let Some(&appid) = self.by_key.get(&key) {
             return appid;
@@ -408,25 +421,42 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     drop(grid);
 
     let mut turf_appids = Vec::with_capacity(turfs.len());
-    for (index, &id) in turfs.iter().enumerate() {
+    let mut turf_area_index = Vec::with_capacity(turfs.len());
+    for &id in turfs.iter() {
         if id == 0 || id == u32::MAX {
             turf_appids.push(0xffff);
+            turf_area_index.push(0xffff);
             continue;
         }
         let appid = builder.appid_for(id);
         let loc = field_of(vm, id, Some(vm.loc_id_spatial)).filter(|v| v.tag == 0x29);
         if let Some(loc) = loc {
-            builder.area_appid(loc.data);
+            let area_appid = builder.area_appid(loc.data);
+            // The cell table stores area *indices* into the bind list, not
+            // appearance ids; find (or append) this area's slot.
+            let index = builder
+                .area_appids
+                .iter()
+                .position(|&a| a == area_appid)
+                .unwrap_or_else(|| {
+                    let index = builder.area_appids.len();
+                    builder.area_appids.push(area_appid);
+                    index
+                });
+            turf_area_index.push(index as u32);
+        } else {
+            turf_area_index.push(0xffff);
         }
         turf_appids.push(appid);
     }
 
-    // Movables live in turf contents. Only the first z plane is sent to the
-    // desktop client; deeper levels become relevant when the player changes z.
+    // Movables live in turf contents. Collect every z plane: the per-client
+    // view filters to its own z, so a player who changes z does not need a new
+    // boot snapshot.
     let mut objects = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut player = None;
-    for z in 0..depth.min(1) {
+    for z in 0..depth {
         for y in 0..height {
             for x in 0..width {
                 let index = grid_index(x as usize, y as usize, z as usize, width as usize, height as usize);
@@ -451,6 +481,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
                     let dir = num_of(field_of(vm, id, builder.fields.dir), 2.0) as u8;
                     let item = WireObject {
                         object_id: id,
+                        reference: 0,
                         appid,
                         x: x as u16,
                         y: y as u16,
@@ -471,6 +502,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
 
     let mut player = player.unwrap_or_else(|| WireObject {
         object_id: 0,
+        reference: 0,
         appid: 0,
         x: (width / 2).saturating_sub(1),
         y: (height / 2).saturating_sub(1),
@@ -478,6 +510,14 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         dir: DIR_SOUTH,
         kind: 0x08,
     });
+    // The only stock 0x0008 capture we have uses reference 0 for its single
+    // obstacle, and the regression test pins those bytes. Keep the stable
+    // `reference` field (a per-client registry can fill it once a multi-object
+    // dd.exe capture verifies the format) but do not invent ids yet.
+    player.reference = 0;
+    for object in &mut objects {
+        object.reference = 0;
+    }
 
     // Stock DS re-sends the player's appearance whenever it turns, so prepare
     // all four directional variants from the same VM-derived visual fields.
@@ -549,7 +589,9 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         win_h,
         view_w,
         view_h,
+        turf_ids: turfs,
         turf_appids,
+        turf_area_index,
         area_appids: builder.area_appids,
         objects,
         player,
@@ -633,39 +675,75 @@ impl WireWorld {
     }
 
     fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
-        if z != 0 || x >= self.width || y >= self.height {
+        if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
         }
-        let index = grid_index(x as usize, y as usize, 0, self.width as usize, self.height as usize);
+        let index = grid_index(
+            x as usize,
+            y as usize,
+            z as usize,
+            self.width as usize,
+            self.height as usize,
+        );
         self.turf_appids.get(index).copied().unwrap_or(0xffff)
     }
 
-    /// 0x0061: y-outer/x-inner RLE of turf appearance ids.
-    pub fn map_grid_body(&self, x: u16, y: u16) -> Vec<u8> {
+    /// Live objects in the same z plane and visible window, without the old
+    /// hard 64-object ceiling. `0x0008` encodes at most 255 records per section,
+    /// so `inview_body` chunks this list rather than discarding the rest.
+    fn visible_objects(&self, x: u16, y: u16, z: u16) -> Vec<&WireObject> {
+        let (ox, oy) = self.origin(x, y);
+        self.objects.iter()
+            .filter(|o| {
+                let dx = o.x as i32 - ox as i32;
+                let dy = o.y as i32 - oy as i32;
+                dx >= 0 && dy >= 0 && dx < self.win_w as i32 && dy < self.win_h as i32 && o.z == z
+            })
+            .collect()
+    }
+
+    /// 0x0061: y-outer/x-inner RLE of turf appearance ids for the player's z.
+    pub fn map_grid_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
         let (ox, oy) = self.origin(x, y);
         let cells = self.footprint(ox, oy);
         let mut w = Writer::with_capacity(cells.len() * 5 + 8);
-        w.u16le(ox).u16le(oy).u16le(0);
-        let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.turf_appid(cx, cy, 0)).collect();
+        w.u16le(ox).u16le(oy).u16le(z);
+        let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.turf_appid(cx, cy, z)).collect();
         encode_rle(&mut w, &ids);
         w.into_vec()
     }
 
-    /// 0x0020: terrain overlay indices plus area appearance bindings.
-    pub fn turf_grid_body(&self, x: u16, y: u16) -> Vec<u8> {
+    /// 0x0020: the per-cell area-index grid plus the index→appearance binds.
+    /// The cell stream is the same wide RLE as `0x0061`, and each entry is an
+    /// index into the bind table (not an appearance id).
+    pub fn turf_grid_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
         let (ox, oy) = self.origin(x, y);
         let cells = self.footprint(ox, oy);
         let mut w = Writer::with_capacity(cells.len() * 5 + 16);
         w.u16le(ox).u16le(oy);
-        // Unlike 0x0061, 0x0020 has no extra layer/z field: the RLE decoder's
-        // implicit initial 0xffffffff is the overlay value, so an all-overlay
-        // run emits only the repeat marker and count.
-        encode_rle(&mut w, &vec![0xffff; cells.len()]);
+        // Unlike 0x0061, 0x0020 has no z field: the cells belong to the z of the
+        // refresh that armed this grid.
+        let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.area_index(cx, cy, z)).collect();
+        encode_rle(&mut w, &ids);
         w.u16le(self.area_appids.len().min(0xffff) as u16);
         for (index, &appid) in self.area_appids.iter().enumerate() {
             w.u32le(index as u32).u32le(appid);
         }
         w.into_vec()
+    }
+
+    fn area_index(&self, x: u16, y: u16, z: u16) -> u32 {
+        if z >= self.depth || x >= self.width || y >= self.height {
+            return 0xffff;
+        }
+        let index = grid_index(
+            x as usize,
+            y as usize,
+            z as usize,
+            self.width as usize,
+            self.height as usize,
+        );
+        self.turf_area_index.get(index).copied().unwrap_or(0xffff)
     }
 
     pub fn self_ref_body(&self) -> Vec<u8> {
@@ -686,6 +764,12 @@ impl WireWorld {
 
     pub fn appearance_body(&self, appid: u32) -> Option<&[u8]> {
         self.appearances.iter().find(|(id, _)| *id == appid).map(|(_, b)| b.as_slice())
+    }
+
+    /// Grid index of a VM turf object id, for converting a moved mob's turf back
+    /// to wire coordinates.
+    pub fn turf_index_of(&self, turf: u32) -> Option<usize> {
+        self.turf_ids.iter().position(|&id| id == turf)
     }
 
     /// Build a client appearance `0x0026` body from a live DM `verbs` list. Stock
@@ -773,44 +857,58 @@ impl WireWorld {
 
     /// 0x0008: nearby movable object update. Record ids stay zero, as in the
     /// stock capture; key 1 selects the position/appearance update slot.
-    pub fn inview_body(&self, x: u16, y: u16) -> Vec<u8> {
-        let (ox, oy) = self.origin(x, y);
-        let mut items: Vec<&WireObject> = self.objects.iter()
-            .filter(|o| {
-                let dx = o.x as i32 - ox as i32;
-                let dy = o.y as i32 - oy as i32;
-                dx >= 0 && dy >= 0 && dx < self.win_w as i32 && dy < self.win_h as i32 && o.z == 0
-            })
-            .take(64)
-            .collect();
+    pub fn inview_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
+        let items = self.visible_objects(x, y, z);
         if items.is_empty() {
             // Keep a syntactically valid empty update instead of sending nothing.
             let mut w = Writer::new();
             w.u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0);
             return w.into_vec();
         }
+        // InViewRec = [id u32][key u16][payload]. The id is a record slot in
+        // this update's object table, not the VM object id. All-zero ids make
+        // the client collapse every atom into one record, which is why the old
+        // version only ever rendered a single obstacle. Enumerating keeps the
+        // stock single-object capture (id 0) byte-exact while giving a full
+        // view distinct records.
+        let records: Vec<(u32, &WireObject)> =
+            items.iter().enumerate().map(|(i, o)| (i as u32, *o)).collect();
+
         let mut w = Writer::new();
         w.u8(1); // flags
         w.u8(0); // new
-        w.u8(items.len() as u8);
-        for o in &items {
-            w.u32le(0).u16le(1).u16le(o.x).u16le(o.y).u16le(o.z);
+        // One update can name at most 255 records, so a full station view is
+        // split across consecutive `0x0008` frames instead of truncated at 64.
+        let chunk_size = 255usize;
+        for chunk in records.chunks(chunk_size) {
+            w.u8(chunk.len() as u8);
+            for (id, o) in chunk {
+                w.u32le(*id).u16le(1).u16le(o.x).u16le(o.y).u16le(o.z);
+            }
         }
-        w.u8(items.len() as u8);
-        for o in &items {
-            w.u32le(0).u16le(1).u32le(0xffff);
+        for chunk in records.chunks(chunk_size) {
+            w.u8(chunk.len() as u8);
+            for (id, _) in chunk {
+                w.u32le(*id).u16le(1).u32le(0xffff);
+            }
         }
-        w.u8(items.len() as u8);
-        for o in &items {
-            w.u32le(0).u16le(1).u8(o.dir);
+        for chunk in records.chunks(chunk_size) {
+            w.u8(chunk.len() as u8);
+            for (id, o) in chunk {
+                w.u32le(*id).u16le(1).u8(o.dir);
+            }
         }
-        w.u8(items.len() as u8);
-        for o in &items {
-            w.u32le(0).u16le(1).u32le(o.appid);
+        for chunk in records.chunks(chunk_size) {
+            w.u8(chunk.len() as u8);
+            for (id, o) in chunk {
+                w.u32le(*id).u16le(1).u32le(o.appid);
+            }
         }
-        w.u8(items.len() as u8);
-        for _ in &items {
-            w.u32le(0).u16le(1).u16le(0).u16le(0).u16le(0).u16le(0);
+        for chunk in records.chunks(chunk_size) {
+            w.u8(chunk.len() as u8);
+            for (id, _) in chunk {
+                w.u32le(*id).u16le(1).u16le(0).u16le(0).u16le(0).u16le(0);
+            }
         }
         w.u8(0).u8(0).u8(0).u8(0).u8(0);
         w.into_vec()
@@ -845,10 +943,12 @@ mod tests {
             win_h: 15,
             view_w: 13,
             view_h: 13,
+            turf_ids: vec![0; 144],
             turf_appids: vec![0xffff; 144],
+            turf_area_index: vec![0; 144],
             area_appids: vec![1],
             objects: Vec::new(),
-            player: WireObject { object_id: 0, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            player: WireObject { object_id: 0, reference: 0, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
             appearances: Vec::new(),
@@ -867,10 +967,12 @@ mod tests {
             win_h: 23,
             view_w: 15,
             view_h: 15,
+            turf_ids: vec![0; 144],
             turf_appids: vec![0xffff; 144],
+            turf_area_index: vec![0; 144],
             area_appids: vec![1],
             objects: Vec::new(),
-            player: WireObject { object_id: 0, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            player: WireObject { object_id: 0, reference: 0, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
             appearances: Vec::new(),
@@ -888,10 +990,14 @@ mod tests {
             win_h: 23,
             view_w: 15,
             view_h: 15,
+            turf_ids: vec![1; 144],
             turf_appids: vec![2; 144],
+            // The stock 0x0020 capture carries an all-0xffff area-index run.
+            turf_area_index: vec![0xffff; 144],
             area_appids: vec![1],
             objects: vec![WireObject {
                 object_id: 1,
+                reference: 0,
                 appid: 3,
                 x: 8,
                 y: 5,
@@ -899,7 +1005,7 @@ mod tests {
                 dir: DIR_SOUTH,
                 kind: 0x09,
             }],
-            player: WireObject { object_id: 0, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
+            player: WireObject { object_id: 0, reference: 0, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
             player_apps: HashMap::from([(DIR_SOUTH, 8)]),
             client_appid: 4,
             appearances: Vec::new(),
@@ -909,8 +1015,8 @@ mod tests {
     #[test]
     fn generated_world_bodies_match_stock_capture() {
         let world = capture_world();
-        assert_eq!(world.map_grid_body(4, 5), world::MAP_GRID);
-        assert_eq!(world.turf_grid_body(4, 5), world::TURF_GRID);
-        assert_eq!(world.inview_body(4, 5), world::INVIEW_OBSTACLE);
+        assert_eq!(world.map_grid_body(4, 5, 0), world::MAP_GRID);
+        assert_eq!(world.turf_grid_body(4, 5, 0), world::TURF_GRID);
+        assert_eq!(world.inview_body(4, 5, 0), world::INVIEW_OBSTACLE);
     }
 }

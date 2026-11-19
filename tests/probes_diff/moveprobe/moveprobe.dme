@@ -1,0 +1,94 @@
+#define DEBUG
+
+// Movement must go through the DM Move() chain, not a server-side coordinate
+// patcher. Each proc below sets up one case; the harness calls them directly.
+
+/area/moveprobe
+	icon = null
+
+/turf/moveprobe
+	icon = null
+	var/blocked = 0
+
+/turf/open/moveprobe
+	icon = null
+
+/turf/blocked/moveprobe
+	icon = null
+	density = 1
+
+/obj/moveprobe
+	icon = null
+	density = 0
+	var/moved = 0
+	var/bumped = 0
+
+/obj/moveprobe/dense
+	density = 1
+
+/obj/moveprobe/watcher
+	var/moves = 0
+	var/bumps = 0
+
+/mob/moveprobe
+	icon = null
+
+/proc/setup_moveprobe()
+	var/turf/open/moveprobe/a = locate(2, 2, 1)
+	var/turf/open/moveprobe/b = locate(3, 2, 1)
+	var/turf/open/moveprobe/c = locate(2, 3, 1)
+	var/turf/blocked/moveprobe/wall = locate(4, 2, 1)
+	var/mob/moveprobe/m = new(a)
+	return list(m, a, b, c, wall)
+
+/proc/t1()
+	var/list/ctx = setup_moveprobe()
+	var/mob/moveprobe/m = ctx[1]
+	var/turf/b = ctx[3]
+	var/ok = m.Move(b, EAST)
+	return "ok=[ok]|loc=[m.loc == b]|dir=[m.dir]"
+
+/proc/t2()
+	var/list/ctx = setup_moveprobe()
+	var/mob/moveprobe/m = ctx[1]
+	var/turf/wall = ctx[4]
+	var/ok = m.Move(wall, EAST)
+	return "ok=[ok]|blocked=[m.loc != wall]|dir=[m.dir]"
+
+/proc/t3()
+	var/list/ctx = setup_moveprobe()
+	var/mob/moveprobe/m = ctx[1]
+	var/turf/b = ctx[3]
+	step(m, EAST)
+	return "east=[m.loc == b]|dir=[m.dir]"
+
+/proc/t4()
+	var/list/ctx = setup_moveprobe()
+	var/mob/moveprobe/m = ctx[1]
+	var/turf/c = ctx[2]
+	step(m, SOUTH)
+	return "south=[m.loc == c]|dir=[m.dir]"
+
+/proc/t5()
+	var/list/ctx = setup_moveprobe()
+	var/mob/moveprobe/m = ctx[1]
+	var/turf/wall = ctx[4]
+	step(m, EAST)
+	return "wall_blocked=[m.loc != wall]|dir=[m.dir]"
+
+/proc/t6()
+	var/list/ctx = setup_moveprobe()
+	var/mob/moveprobe/m = ctx[1]
+	var/turf/b = ctx[3]
+	step(m, EAST)
+	return "t6_loc=[m.loc == b]|dir=[m.dir]"
+
+/world/New()
+	var/out = ""
+	out += "t1=[t1()]\n"
+	out += "t2=[t2()]\n"
+	out += "t3=[t3()]\n"
+	out += "t4=[t4()]\n"
+	out += "t5=[t5()]\n"
+	out += "t6=[t6()]\n"
+	text2file(out, "oracle_moveprobe.txt")

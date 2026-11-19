@@ -20,6 +20,7 @@ mod scheduler;
 mod spatial;
 mod state;
 mod text;
+mod walk;
 
 pub(crate) use state::*;
 pub(crate) use lists::Assoc;

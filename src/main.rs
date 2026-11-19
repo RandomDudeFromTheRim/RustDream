@@ -440,6 +440,41 @@ fn dispatch_topics(
     }
 }
 
+/// Run decoded arrow-key steps through the VM's real movement chain, then tell
+/// each client where its mob actually ended up.
+fn dispatch_moves(
+    vm: &Vm<'_>,
+    moves: Vec<net::server::MoveIntent>,
+    server: &mut net::server::Server,
+) {
+    for step in moves {
+        let Some(client_id) = server.vm_client_for(step.connection) else {
+            continue;
+        };
+        let client = Val::object(client_id);
+        let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) else {
+            continue;
+        };
+        match vm.walk_client_mob(client, mob, step.dir) {
+            Ok(Some((mob, turf))) => {
+                server.apply_moved_mob(step.connection, mob.data, turf, step.dir);
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("[move] client={client_id} dir={} error: {error}", step.dir),
+        }
+    }
+}
+
+/// Follow each client's bound mob after VM work. Movement sends its own update;
+/// this catches spawn, teleport, z changes and admin jumps.
+fn sync_client_views(vm: &Vm<'_>, server: &mut net::server::Server) {
+    for (connection, client_id) in server.active_vm_clients() {
+        if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
+            server.resync_view(connection, mob, x, y, z, dir);
+        }
+    }
+}
+
 fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbIvocation>,
@@ -500,17 +535,16 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
     if updates.is_empty() {
         return;
     }
-    let mut appid = server.world().map_or(5, |w| w.next_appid());
     let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
     let mut prepared = Vec::new();
     for object in updates {
         let client = Val { tag: 0x29, data: object };
         let verbs = net::wire::live_verb_ids(vm, client);
+        let appid = server.alloc_appid();
         let Some(body) = server.world().and_then(|w| w.client_appearance_with_verbs(&verbs, appid)) else {
             continue;
         };
         prepared.push((object, appid, body, verbs.len()));
-        appid += 1;
     }
     for (object, appid, body, count) in prepared {
         if server.send_client_appearance(object, appid, &body) && trace {
@@ -2244,6 +2278,8 @@ fn run() {
                         if let Some(client_id) = start_client(&vm, &login) {
                             if !server.bind_vm_client(login.connection, client_id) {
                                 eprintln!("[net] connection={} gone before client bind", login.connection);
+                            } else if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
+                                server.bind_vm_mob(login.connection, mob, x, y, z, dir);
                             }
                         } else {
                             eprintln!("[net] no /client class for connection={}", login.connection);
@@ -2260,6 +2296,13 @@ fn run() {
                             vm.resolve_winget(req, &value);
                         }
                         flush_outbound(&mut server, &vm);
+                    }
+                    let moves = server.take_moves();
+                    if !moves.is_empty() {
+                        dispatch_moves(&vm, moves, &mut server);
+                        vm.drain();
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
                     }
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
@@ -2278,6 +2321,7 @@ fn run() {
                         vm.drain();
                         vm.advance_tick();
                         vm.drain();
+                        sync_client_views(&vm, &mut server);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                         last_tick = std::time::Instant::now();

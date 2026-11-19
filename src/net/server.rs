@@ -15,6 +15,7 @@ use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
 use super::tg_login;
+use super::view::ClientView;
 use super::wire::WireWorld;
 use super::world;
 
@@ -100,6 +101,15 @@ pub struct TopicInvocation {
     /// Stable connection id, for the same reason as `VerbIvocation`.
     pub connection: u64,
     pub href: String,
+}
+
+/// A decoded arrow-key step. The VM performs the move through the atom's real
+/// `Move()` chain; the server only serializes the resulting position.
+#[derive(Clone, Debug)]
+pub struct MoveIntent {
+    pub client: usize,
+    pub connection: u64,
+    pub dir: u8,
 }
 
 /// A prompt the VM parked on, as seen by the wire layer. Choices are kept in
@@ -192,7 +202,9 @@ struct Client {
     peer_log: Vec<String>,
     player_x: u16,
     player_y: u16,
+    player_z: u16,
     player_dir: u8,
+    view: Option<ClientView>,
     self_ref: u32,
     ckey: String,
     build: u32,
@@ -222,7 +234,9 @@ impl Client {
             peer_log: Vec::new(),
             player_x: world::START_X,
             player_y: world::START_Y,
+            player_z: 0,
             player_dir: world::DIR_SOUTH,
+            view: None,
             self_ref: 0,
             ckey: String::new(),
             build: 0,
@@ -285,6 +299,8 @@ pub struct Server {
     hook: Option<Box<FrameHook>>,
     world: Option<Arc<WireWorld>>,
     verbs: Vec<VerbIvocation>,
+    /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
+    moves: Vec<MoveIntent>,
     /// Decoded topic hrefs waiting for the VM's `/client/Topic`.
     topics: Vec<TopicInvocation>,
     /// Completed logins waiting for the VM to start their `/client/New`.
@@ -302,6 +318,10 @@ pub struct Server {
     /// Resources stamped after boot (browse_rsc of files outside the .rsc).
     /// Their ordinals continue after `config.resources`.
     dynamic_resources: Vec<ResourceFile>,
+    /// Monotonic appearance-id allocator for runtime updates. It must live on
+    /// the server, not be recomputed from the immutable boot snapshot, or two
+    /// flushes would reuse the same id.
+    next_dynamic_appid: u32,
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
@@ -313,23 +333,35 @@ impl Server {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), hook: None, world: None,
-            verbs: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            verbs: Vec::new(), moves: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
+            next_dynamic_appid: 5,
             closed_clients: Vec::new(),
         })
     }
 
     /// Install the VM-derived world snapshot used by every new client.
     pub fn set_world(&mut self, world: WireWorld) {
+        self.next_dynamic_appid = world.next_appid();
         for client in &mut self.clients {
             if client.phase == Phase::Handshake {
                 client.player_x = world.player.x;
                 client.player_y = world.player.y;
+                client.player_z = world.player.z;
                 client.player_dir = world.player.dir;
+                client.view = Some(ClientView::new(&world));
             }
         }
         self.world = Some(Arc::new(world));
+    }
+
+    /// Allocate an appearance id that cannot collide with the boot snapshot or
+    /// with a previous runtime flush.
+    pub fn alloc_appid(&mut self) -> u32 {
+        let id = self.next_dynamic_appid;
+        self.next_dynamic_appid = self.next_dynamic_appid.saturating_add(1);
+        id
     }
 
     pub fn config(&self) -> &ServerConfig {
@@ -352,6 +384,11 @@ impl Server {
     /// Verbs decoded since the previous poll, for the main thread to dispatch.
     pub fn take_verbs(&mut self) -> Vec<VerbIvocation> {
         std::mem::take(&mut self.verbs)
+    }
+
+    /// Arrow-key steps decoded since the previous poll, for the VM's `Move()`.
+    pub fn take_moves(&mut self) -> Vec<MoveIntent> {
+        std::mem::take(&mut self.moves)
     }
 
     /// Topic hrefs decoded since the previous poll, for `/client/Topic`.
@@ -380,6 +417,76 @@ impl Server {
             return false;
         };
         client.vm_client = Some(object);
+        true
+    }
+
+    /// Active connections paired with their VM `/client` object, for syncing
+    /// each client's view after VM work.
+    pub fn active_vm_clients(&self) -> Vec<(u64, u32)> {
+        self.clients.iter()
+            .filter(|c| c.phase == Phase::Active)
+            .filter_map(|c| c.vm_client.map(|id| (c.conn_id, id)))
+            .collect()
+    }
+
+    /// Bring one client's view in line with its bound mob. Movement already
+    /// updates the view, so this only sends a refresh when the mob, position or
+    /// z changed underneath the client (spawn, teleport, admin jump, z change).
+    pub fn resync_view(&mut self, connection: u64, mob: u32, x: u16, y: u16, z: u16, dir: u8) -> bool {
+        let Some(snapshot) = self.world.clone() else {
+            return false;
+        };
+        let Some(c) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+            return false;
+        };
+        let old = c.view.clone();
+        let changed = old.as_ref().is_none_or(|v| v.mob != mob || v.x != x || v.y != y || v.z != z);
+        c.player_x = x;
+        c.player_y = y;
+        c.player_z = z;
+        c.player_dir = dir;
+        let view = c.view.get_or_insert_with(|| ClientView::new(&snapshot));
+        view.focus_mob(mob);
+        view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
+        view.dir = dir;
+        if !changed || !c.sent_refresh {
+            return true;
+        }
+        // The client is already in the world; send the new viewport rather than
+        // waiting for it to move again.
+        c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, z));
+        c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, z));
+        c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
+        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, false));
+        if wire_log_enabled() {
+            c.log(format!("resync view mob={mob} to ({x},{y},{z})"));
+        }
+        true
+    }
+
+    /// Bind a client to the mob its `/client/New` created or reused, so map
+    /// refreshes and movement follow the real player instead of the lobby
+    /// fixture's stand-in mob.
+    pub fn bind_vm_mob(&mut self, connection: u64, mob: u32, x: u16, y: u16, z: u16, dir: u8) -> bool {
+        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+            return false;
+        };
+        client.player_x = x;
+        client.player_y = y;
+        client.player_z = z;
+        client.player_dir = dir;
+        let view = client.view.get_or_insert_with(|| {
+            self.world.as_ref().map_or_else(
+                || ClientView {
+                    mob, eye: mob, x, y, z, dir,
+                    view_w: 0, view_h: 0, win_w: 0, win_h: 0,
+                },
+                |world| ClientView::new(world),
+            )
+        });
+        view.focus_mob(mob);
+        view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
+        view.dir = dir;
         true
     }
 
@@ -947,6 +1054,7 @@ impl Server {
             c.vm_bound = true;
             c.player_x = x;
             c.player_y = y;
+            c.player_z = 0;
             c.player_dir = dir;
             c.self_ref = 0;
             c.send(0x003e, &snapshot.bounds_body(false));
@@ -954,6 +1062,8 @@ impl Server {
             if !skin.is_empty() {
                 c.send(S2C_SKIN_TEXT, &skin_text(&skin, &hub, None));
             }
+            c.send(0x0037, world::INIT_CONFIG_EXT);
+            c.send(0x00c8, world::INIT_TILE_SIZE);
             c.send(0x0072, world::INIT_WORLD_INFO);
             c.send(S2C_SELFREF, &snapshot.self_ref_body());
             for (_, body) in &appearances {
@@ -962,9 +1072,9 @@ impl Server {
             c.send(S2C_REFBIND, &snapshot.refbind_body());
             c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
             c.send(0x003e, &snapshot.bounds_body(true));
-            c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y));
-            c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y));
-            c.send(S2C_INVIEW, &snapshot.inview_body(x, y));
+            c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, 0));
+            c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, 0));
+            c.send(S2C_INVIEW, &snapshot.inview_body(x, y, 0));
             c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, true));
             c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
             for frame in &verb_frames {
@@ -1006,52 +1116,79 @@ impl Server {
         }
     }
 
-    /// Apply one arrow-key step. Coordinates on the wire are zero-based, with
-    /// south decreasing y, matching the captured stock-DD movement frames.
+    /// Queue one arrow-key step for the VM. The server no longer invents a
+    /// position: `Vm::walk_client_mob` runs the real `Move()` chain and
+    /// `apply_moved_mob` serializes whatever the DM world actually did.
     fn move_player(&mut self, idx: usize, dir: u8) {
-        let snapshot = self.world.clone();
-        let (max_x, max_y) = snapshot.as_ref()
-            .map(|w| (w.width.saturating_sub(1), w.height.saturating_sub(1)))
-            .unwrap_or((world::WORLD_WIDTH - 1, world::WORLD_HEIGHT - 1));
-        let (x, y) = {
-            let c = &self.clients[idx];
-            let mut x = c.player_x;
-            let mut y = c.player_y;
-            match dir {
-                world::DIR_NORTH => y = (y + 1).min(max_y),
-                world::DIR_SOUTH => y = y.saturating_sub(1),
-                world::DIR_EAST => x = (x + 1).min(max_x),
-                world::DIR_WEST => x = x.saturating_sub(1),
-                _ => return,
-            }
-            (x, y)
-        };
+        let connection = self.clients[idx].conn_id;
+        self.moves.push(MoveIntent { client: idx, connection, dir });
+    }
 
-        let c = &mut self.clients[idx];
+    /// Serialize a VM-confirmed mob move to the owning connection. `turf` is the
+    /// mob's new turf; wire coordinates are zero-based while the VM's are 1-based.
+    pub fn apply_moved_mob(&mut self, connection: u64, mob: u32, turf: u32, dir: u8) -> bool {
+        let Some(coords) = self.turf_wire_coords(turf) else {
+            if let Some(c) = self.clients.iter_mut().find(|c| c.conn_id == connection) {
+                c.log(format!("move mob={mob} to unknown turf={turf}"));
+            }
+            return false;
+        };
+        let (x, y, z) = coords;
+        let Some(c) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+            return false;
+        };
         c.player_x = x;
         c.player_y = y;
+        c.player_z = z;
         c.player_dir = dir;
-        if let Some(snapshot) = snapshot {
-            // The lobby fixture binds the client to the captured player. Rebind
-            // to the real VM mob the first time the desktop player moves.
-            if !c.vm_bound {
-                c.send(S2C_REFBIND, &snapshot.refbind_body());
-                c.vm_bound = true;
-            }
-            let appid = snapshot.player_appid(dir);
-            if let Some(body) = snapshot.appearance_body(appid) {
-                c.send(S2C_APPEARANCE, body);
-            }
-            c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, false));
-            c.send(S2C_INVIEW, &snapshot.inview_body(x, y));
-        } else {
+        let view = c.view.get_or_insert_with(|| {
+            self.world.as_ref().map_or_else(
+                || ClientView {
+                    mob, eye: mob, x, y, z, dir,
+                    view_w: 0, view_h: 0, win_w: 0, win_h: 0,
+                },
+                |world| ClientView::new(world),
+            )
+        });
+        view.focus_mob(mob);
+        view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
+        view.dir = dir;
+        let Some(snapshot) = self.world.clone() else {
             c.send(S2C_APPEARANCE, world::appearance_for_dir(dir));
             c.send(S2C_WORLDSTATE, &world::worldstate_for_move(dir, x, y));
+            c.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
+            return true;
+        };
+        // The lobby fixture binds the client to the captured player. Rebind to
+        // the real VM mob the first time the desktop player moves.
+        if !c.vm_bound {
+            c.send(S2C_REFBIND, &snapshot.refbind_body());
+            c.vm_bound = true;
         }
+        let appid = snapshot.player_appid(dir);
+        if let Some(body) = snapshot.appearance_body(appid) {
+            c.send(S2C_APPEARANCE, body);
+        }
+        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, dir, false));
+        c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
         c.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
         if wire_log_enabled() {
-            c.log(format!("move dir={dir} to ({x},{y})"));
+            c.log(format!("move mob={mob} dir={dir} to ({x},{y},{z})"));
         }
+        true
+    }
+
+    /// Wire coordinates for a VM turf id, through the snapshot's grid.
+    fn turf_wire_coords(&self, turf: u32) -> Option<(u16, u16, u16)> {
+        let snapshot = self.world.as_ref()?;
+        let index = snapshot.turf_index_of(turf)?;
+        let width = snapshot.width as usize;
+        let height = snapshot.height as usize;
+        let z = index / (width * height);
+        let rest = index % (width * height);
+        let y = rest / width;
+        let x = rest % width;
+        Some((x as u16, y as u16, z as u16))
     }
 
     fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) {
