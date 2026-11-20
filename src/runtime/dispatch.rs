@@ -535,6 +535,10 @@ impl<'a> Vm<'a> {
                     self.audit_subsystem_init(idx, f.src, &f.args, Some(true));
                 }
                 self.audit_initializer_outcome(idx, "returned");
+                // `Master.Initialize()` may be spawned with `set waitfor = 0`: the
+                // frame is detached from its caller, but its own completion still
+                // means the MC is ready. Completion tracking is independent of
+                // whether the caller waits for this proc.
                 self.record_completion(idx);
                 Ok(v)
             }

@@ -83,7 +83,10 @@ impl WorldState {
                 // loops from ever sleeping, so ticks never advance.
                 let lag_ms = (self.tick_lag.get() as f64 * 100.0).max(1.0);
                 let elapsed = self.tick_started.get().elapsed().as_secs_f64() * 1000.0;
-                Val::num((elapsed / lag_ms * 100.0).min(100.0) as f32)
+                // BYOND lets this exceed 100 when a tick overruns. TG's MC
+                // doubles its limit during init (~196%), so clamping here would
+                // make every TICK_CHECK in subsystem init never sleep.
+                Val::num((elapsed / lag_ms * 100.0) as f32)
             }
             id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
             id if id == self.log_id => self.log.get(),
