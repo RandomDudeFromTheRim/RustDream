@@ -495,6 +495,10 @@ fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
 
 /// Collect the procpath values in a DM `verbs` list. Stock DD puts these ids in
 /// the 0x0026 appearance record so DreamSeeker can resolve verb commands.
+///
+/// The list is reversed relative to the VM's DM list: stock TG's client
+/// appearance is exactly the reverse of ours today, and DreamSeeker only
+/// resolves client verbs when the ids arrive in stock's order.
 fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u16> {
     let Some(value) = value else { return Vec::new() };
     if value.tag != 0x28 {
@@ -506,6 +510,7 @@ fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u16> {
             out.push(id);
         }
     }
+    out.reverse();
     out
 }
 

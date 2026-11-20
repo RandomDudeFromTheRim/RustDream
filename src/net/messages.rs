@@ -44,6 +44,9 @@ pub const S2C_BROWSE_RSC: u16 = 0x00fe;
 
 pub const C2S_HANDSHAKE: u16 = 0x0001;
 pub const C2S_INPUT: u16 = 0x0002;
+/// Client request for verb definitions it saw in an appearance but has not
+/// received yet. The body is a list of little-endian u32 proc ids.
+pub const C2S_VERB_REQUEST: u16 = 0x0010;
 pub const C2S_KEEPALIVE: u16 = 0x0016;
 pub const C2S_LOGIN: u16 = 0x001a;
 pub const C2S_CERT_ANSWER: u16 = 0x0036;

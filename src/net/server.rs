@@ -37,6 +37,11 @@ const INIT_TIMING_50_10: &[u8] = &[0x32, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x0
 /// fall back to custom-skin mode with dead tgui panes. The proc must wait for
 /// the real answer, so this is a safety net for a dead client, not a poll.
 const WINGET_TIMEOUT: Duration = Duration::from_secs(30);
+/// Live client-appearance refreshes use ids this far above the world snapshot's
+/// high-water mark. HUD screen atoms allocate from that same low range on every
+/// snapshot; without a gap a late snapshot can hand their ids to the bound
+/// client appearance and overwrite its verb list in DreamSeeker.
+const DYNAMIC_APPID_GAP: u32 = 0x8000;
 
 fn wire_log_enabled() -> bool {
     std::env::var_os("RUSTYOND_WIRE_LOG").is_some()
@@ -198,6 +203,10 @@ pub struct ServerConfig {
     pub client_script: Vec<u8>,
     /// Synthesized `0x0011` frames built from this DMB's verb proc metadata.
     pub verb_frames: Vec<Vec<u8>>,
+    /// Every buildable `0x0011` frame, indexed by proc id. DreamSeeker asks for
+    /// missing ids with c2s `0x0010`; TG adds proc paths to `verbs` that are not
+    /// marked `/verb/` in the DMB, so the login burst cannot predict all of them.
+    pub verb_definitions: HashMap<u16, Vec<u8>>,
     /// Lines sent as 0x00a7 output to the default control after login.
     pub motd: Vec<String>,
 }
@@ -220,6 +229,7 @@ impl Default for ServerConfig {
             skin_id: 0xffff_ffff,
             client_script: Vec::new(),
             verb_frames: Vec::new(),
+            verb_definitions: HashMap::new(),
             motd: Vec::new(),
         }
     }
@@ -453,7 +463,12 @@ impl Server {
 
     /// Install the VM-derived world snapshot used by every new client.
     pub fn set_world(&mut self, world: WireWorld) {
-        self.next_dynamic_appid = world.next_appid();
+        // A later MC snapshot replaces `self.world`, but ids already sent to a
+        // live client are still bound there. Never walk the allocator back to
+        // the fresh snapshot's low range, and keep clear of the HUD allocator
+        // that starts from the same base.
+        self.next_dynamic_appid = self.next_dynamic_appid
+            .max(world.next_appid().saturating_add(DYNAMIC_APPID_GAP));
         for client in &mut self.clients {
             if client.phase == Phase::Handshake {
                 client.player_x = world.player.x;
@@ -466,8 +481,9 @@ impl Server {
         self.world = Some(Arc::new(world));
     }
 
-    /// Allocate an appearance id that cannot collide with the boot snapshot or
-    /// with a previous runtime flush.
+    /// Allocate an appearance id in the high range reserved for live client
+    /// refreshes. It cannot collide with boot/HUD ids or an earlier refresh,
+    /// including after a later world snapshot resets the low-range allocator.
     pub fn alloc_appid(&mut self) -> u32 {
         let id = self.next_dynamic_appid;
         self.next_dynamic_appid = self.next_dynamic_appid.saturating_add(1);
@@ -846,6 +862,28 @@ impl Server {
             let state_kind = if target_kind == 3 { 0 } else { target_kind };
             c.send(S2C_FLICK_STATE, &flick_state(state, state_kind, ref_id, icon, aux));
         }
+    }
+
+    /// Re-send the `0x0011` definitions for a refreshed appearance. Stock DD's
+    /// appearance sender calls ServerSendVerbMsg for every verb id before it
+    /// writes the id into the `0x0026` record, so every runtime `verbs` change
+    /// must be preceded by the matching definitions. Without this the client
+    /// resolves the verb from the login burst once, then drops it after the
+    /// appearance is rebound.
+    pub fn send_client_verb_definitions(&mut self, object: u32, ids: &[u16]) -> usize {
+        let frames: Vec<Vec<u8>> = ids.iter()
+            .filter_map(|id| self.config.verb_definitions.get(id).cloned())
+            .collect();
+        let sent = frames.len();
+        if let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object) && c.phase == Phase::Active) {
+            for frame in frames {
+                client.send(0x0011, &frame);
+            }
+            if wire_log_enabled() {
+                client.log(format!("refreshed {} verb definitions", sent));
+            }
+        }
+        sent
     }
 
     /// Send a refreshed client appearance plus the `0x0038` clientbind that
@@ -1268,6 +1306,7 @@ impl Server {
             c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, hub_flags));
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().map(|r| (r.id, r.kind)).collect();
+        let verb_frames = self.config.verb_frames.clone();
         if !res_entries.is_empty() {
             let c = &mut self.clients[idx];
             c.res_ordinals = res_entries.iter().map(|&(id, _)| id).collect();
@@ -1281,6 +1320,13 @@ impl Server {
             c.send(S2C_CLIENT_READY, &[]);
             for line in &self.config.motd {
                 c.send(S2C_OUTPUT, &output(line, ""));
+            }
+            // Stock DD's appearance sender calls ServerSendVerbMsg for every
+            // unseen verb id before writing that id into a 0x0026 record. TG
+            // refreshes the client appearance before the world burst, so the
+            // definitions have to be in the login burst already.
+            for frame in &verb_frames {
+                c.send(0x0011, frame);
             }
             c.last_keepalive = Instant::now();
         }
@@ -1397,7 +1443,6 @@ impl Server {
         let skin = self.config.skin.clone();
         let hub = self.config.hub.clone();
         let script = self.config.client_script.clone();
-        let verb_frames = self.config.verb_frames.clone();
         let c = &mut self.clients[idx];
         c.sent_refresh = true;
         c.pending_world = false;
@@ -1465,9 +1510,6 @@ impl Server {
         c.send(S2C_INVIEW, &snapshot.initial_inview_body_for(&inview_items));
         c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, z, dir, true));
         c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
-        for frame in &verb_frames {
-            c.send(0x0011, frame);
-        }
         c.last_keepalive = Instant::now();
         c.view_objects = snapshot.visible_ids(x, y, z);
         c.view_sent = Some(c.view.clone().unwrap_or_else(|| ClientView::new(&snapshot)));
@@ -1477,7 +1519,7 @@ impl Server {
                 snapshot.width,
                 snapshot.height,
                 map_bodies.len() + area_bodies.len() + 2,
-                verb_frames.len()
+                self.config.verb_frames.len()
             ));
         }
     }
@@ -1570,6 +1612,26 @@ impl Server {
             C2S_RESOURCE => {
                 if let Some(pull) = parse_resource_pull(body) {
                     self.answer_pull(idx, &pull);
+                }
+            }
+            C2S_VERB_REQUEST => {
+                let requested: Vec<u16> = body.chunks_exact(4)
+                    .filter_map(le32)
+                    .filter_map(|id| u16::try_from(id).ok())
+                    .collect();
+                let answers: Vec<Vec<u8>> = requested.iter()
+                    .filter_map(|id| self.config.verb_definitions.get(id).cloned())
+                    .collect();
+                let c = &mut self.clients[idx];
+                for frame in &answers {
+                    c.send(0x0011, frame);
+                }
+                if wire_log_enabled() {
+                    c.log(format!(
+                        "verb request ids={} answered={}",
+                        requested.len(),
+                        answers.len()
+                    ));
                 }
             }
             C2S_KEEPALIVE => { /* 0x16 echoes keepalive state; nothing to send */ }

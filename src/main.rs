@@ -658,9 +658,15 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
         let Some(body) = server.world().and_then(|w| w.client_appearance_with_verbs(&verbs, appid)) else {
             continue;
         };
-        prepared.push((object, appid, body, verbs.len()));
+        prepared.push((object, appid, body, verbs));
     }
-    for (object, appid, body, count) in prepared {
+    for (object, appid, body, verbs) in prepared {
+        let count = verbs.len();
+        // Stock DD sends each verb definition before the appearance that first
+        // advertises it. Reassert them here; otherwise the client resolves the
+        // command once from the login burst and then drops it after the
+        // clientbind rebinds the desktop to this appearance.
+        server.send_client_verb_definitions(object, &verbs);
         if server.send_client_appearance(object, appid, &body) && trace {
             eprintln!("[verb] refreshed client={object} appid={appid} verbs={count}");
         }
@@ -2630,6 +2636,16 @@ fn run() {
                     &lists,
                     &verb_proc_ids,
                 );
+                let all_proc_ids: std::collections::HashSet<usize> = (0..proc_infos.len()).collect();
+                config.verb_definitions = build_verb_frames(
+                    &proc_infos,
+                    strings.as_slice(),
+                    &lists,
+                    &all_proc_ids,
+                ).into_iter().filter_map(|frame| {
+                    let id = u16::from_le_bytes([frame[0], frame[1]]);
+                    Some((id, frame))
+                }).collect();
                 // The world-defaults tail holds the string id of the compiled
                 // `/client/script`; the text itself lives in the DMB string
                 // table. Stock DD sends it with a cstring + `\0\n\0` tail.
