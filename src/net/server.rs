@@ -234,6 +234,11 @@ struct Client {
     addr: SocketAddr,
     reader: C2sFrameReader,
     out: Vec<u8>,
+    /// UI frames the VM emits during client login. DreamSeeker has no skin yet
+    /// at that point, so winsets would produce "Element ... not found" and the
+    /// browse bodies would be dropped. They are replayed once 0x00af is sent.
+    pending_ui: Vec<Vec<u8>>,
+    skin_sent: bool,
     phase: Phase,
     key: Option<u32>,
     seq: u16,
@@ -273,6 +278,15 @@ struct Client {
     vm_client: Option<u32>,
 }
 
+/// Frames that address named skin controls. Before 0x00af the client has no
+/// interface, so these either error ("Element ... not found") or are dropped.
+fn skin_dependent(typ: u16) -> bool {
+    matches!(
+        typ,
+        S2C_OUTPUT | S2C_BROWSE | S2C_WINSET | S2C_WINGET | S2C_BROWSE_RSC
+    )
+}
+
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
         Self {
@@ -281,6 +295,8 @@ impl Client {
             addr,
             reader: C2sFrameReader::new(),
             out: Vec::new(),
+            pending_ui: Vec::new(),
+            skin_sent: false,
             phase: Phase::Handshake,
             key: None,
             seq: 1,
@@ -318,7 +334,8 @@ impl Client {
         }
     }
 
-    /// Queue an encrypted s2c frame.
+    /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
+    /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
         let Some(key) = self.key else { return };
         let body = encrypt_body(plain, key);
@@ -326,6 +343,21 @@ impl Client {
             if wire_log_enabled() {
                 eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
             }
+            if !self.skin_sent && skin_dependent(typ) {
+                self.pending_ui.push(frame);
+            } else {
+                self.out.extend_from_slice(&frame);
+            }
+        }
+    }
+
+    /// The skin is on the wire now, so release any login UI the VM queued.
+    fn skin_installed(&mut self) {
+        if self.skin_sent {
+            return;
+        }
+        self.skin_sent = true;
+        for frame in self.pending_ui.drain(..) {
             self.out.extend_from_slice(&frame);
         }
     }
@@ -1269,6 +1301,7 @@ impl Server {
             c.send(0x003e, world::INIT_BOUNDS_1);
             c.send(0x008d, world::INIT_EMPTY_8D);
             c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
+            c.skin_installed();
             c.send(0x0072, &world_info("Rustyond Test"));
             c.send(S2C_SELFREF, world::INIT_SELF_REF);
             c.send(S2C_APPEARANCE, world::APP_MOB);
@@ -1374,6 +1407,9 @@ impl Server {
         } else {
             c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
         }
+        // No-skin fixtures never name controls, but still release any queued UI
+        // so the connection cannot hang with a full pending buffer.
+        c.skin_installed();
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(0x0037, INIT_TIMING_50_10);
         c.send(S2C_SELFREF, &snapshot.self_ref_body());

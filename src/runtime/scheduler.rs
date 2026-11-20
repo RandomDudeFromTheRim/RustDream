@@ -344,6 +344,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn advance_tick(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
+        self.world.tick_started.set(std::time::Instant::now());
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
     }
 

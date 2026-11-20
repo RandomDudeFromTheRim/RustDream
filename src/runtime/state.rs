@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::bytecode::*;
 
@@ -22,12 +23,16 @@ pub(crate) struct WorldState {
     pub(crate) grid: RefCell<MapGrid>,
     pub(crate) time: Cell<f64>,
     pub(crate) tick_lag: Cell<f32>,
+    /// Wall-clock start of the current tick, used to synthesize
+    /// `world.tick_usage` so DM's TICK_CHECK/CHECK_TICK macros sleep.
+    pub(crate) tick_started: Cell<Instant>,
     pub(crate) log: Cell<Val>,
     pub(crate) fields: HashMap<u32, Val>,
     pub(crate) dynamic_fields: RefCell<HashMap<u32, Val>>,
     pub(crate) time_id: u32,
     pub(crate) timeofday_id: u32,
     pub(crate) tick_lag_id: u32,
+    pub(crate) tick_usage_id: u32,
     pub(crate) fps_id: u32,
     pub(crate) log_id: u32,
     pub(crate) maxx_id: u32,
@@ -71,6 +76,15 @@ impl WorldState {
             id if id == self.time_id => Val::num(self.time.get() as f32),
             id if id == self.timeofday_id => Val::num(Self::realtimeofday()),
             id if id == self.tick_lag_id => Val::num(self.tick_lag.get()),
+            id if id == self.tick_usage_id => {
+                // BYOND reports the fraction of this tick already spent as a
+                // percentage. `Master.current_ticklimit` is compared against it
+                // by TICK_CHECK/CHECK_TICK; a constant zero keeps long DM init
+                // loops from ever sleeping, so ticks never advance.
+                let lag_ms = (self.tick_lag.get() as f64 * 100.0).max(1.0);
+                let elapsed = self.tick_started.get().elapsed().as_secs_f64() * 1000.0;
+                Val::num((elapsed / lag_ms * 100.0).min(100.0) as f32)
+            }
             id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
             id if id == self.log_id => self.log.get(),
             id if id == self.maxz_id => Val::num(self.grid.borrow().dimensions.2 as f32),
@@ -697,6 +711,12 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
         Var::Null => Val::null(),
         Var::Field(id) => {
             let receiver = f.cache.get();
+            // A verb/type path value is its own `type`, just like an object's.
+            if receiver.tag == 0x26
+                && f.strings.get(*id as usize).is_some_and(|s| s == "type")
+            {
+                return receiver;
+            }
             if receiver.tag == VEC_TAG {
                 let vecs = f.vectors.borrow();
                 if let Some(vec) = vecs.get(receiver.data as usize) {

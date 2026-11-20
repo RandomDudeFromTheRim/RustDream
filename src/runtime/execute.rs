@@ -198,6 +198,51 @@ impl<'a> Vm<'a> {
                             "/sound" | "/savefile" | "/generator" | "/regex" | "/matrix" | "/database"
                         )
                     });
+                    // `new` on a verb typepath is not an object allocation: dd.exe
+                    // returns the verb path itself and, when a location is passed,
+                    // adds it to that location's `verbs` list.
+                    let verb_proc = match tp.tag {
+                        0x26 => Some(tp.data as usize),
+                        0x06 | 0x24 => {
+                            let text = self.string_of(tp.data);
+                            self.proc_index.get(&text).copied()
+                        }
+                        _ => None,
+                    }
+                    .filter(|&i| self.proc_paths.get(i).is_some_and(|p| p.contains("/verb/")));
+                    if let Some(proc) = verb_proc {
+                        let verb = Val { tag: 0x26, data: proc as u32 };
+                        let verbs_id = self.strings.iter().position(|s| s == "verbs").map(|i| i as u32);
+                        if let (Some(vid), Some(&loc)) = (verbs_id, nargs.first())
+                            && loc.tag == 0x29
+                        {
+                            let current = {
+                                let objs = f.objects.borrow();
+                                objs.get(loc.data as usize).and_then(|slot| {
+                                    slot.fields.get(&vid).copied().or_else(|| {
+                                        self.class_defaults.get(slot.class_id as usize)
+                                            .and_then(|d| d.iter().find(|(k, _)| *k == vid).map(|(_, v)| *v))
+                                    })
+                                })
+                            };
+                            let list = match current {
+                                Some(Val { tag: 0x28, data: id }) => id,
+                                _ => {
+                                    let id = f.push_list(Vec::new());
+                                    f.objects.borrow_mut()
+                                        .get_mut(loc.data as usize)
+                                        .map(|slot| slot.fields.insert(vid, Val { tag: 0x28, data: id }));
+                                    id
+                                }
+                            };
+                            let lists = f.lists();
+                            let n = lists.len(list);
+                            lists.index_set(list, Val::num((n + 1) as f32), verb);
+                            self.verb_updates.borrow_mut().push(loc.data);
+                        }
+                        stack.push(verb);
+                        continue;
+                    }
                     if let Some(path) = builtin_path {
                         if let Some(builtin) = self.builtin_datum_new_named(&path, &nargs, &named, f) {
                             stack.push(builtin);
@@ -2829,7 +2874,12 @@ impl<'a> Vm<'a> {
                     let tv = stack.pop().unwrap_or(Val::null());
                     let t = self.string_of(tv.data);
                     let dl = if dlv.tag == 0x06 { self.string_of(dlv.data) } else { String::new() };
-                    let parts: Vec<String> = if dl.is_empty() {
+                    // dd.exe: `splittext(null, x)` and `splittext("", x)` are both
+                    // empty lists. An empty delimiter still splits into characters
+                    // for a non-empty source string.
+                    let parts: Vec<String> = if tv.tag != 0x06 || t.is_empty() {
+                        Vec::new()
+                    } else if dl.is_empty() {
                         t.chars().map(|c| c.to_string()).collect()
                     } else {
                         t.split(dl.as_str()).map(|s| s.to_string()).collect()

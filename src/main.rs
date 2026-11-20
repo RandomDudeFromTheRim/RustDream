@@ -1390,6 +1390,14 @@ fn run() {
         strings.push(system_type_text.to_string());
         string_raw.push(system_type_text.as_bytes().to_vec());
     }
+    // Engine defaults for built-in atom vars that the DMB doesn't carry as class
+    // overrides. Appending keeps every compiled string id stable.
+    for text in ["neuter", "32,32"] {
+        if !strings.iter().any(|s| s == text) {
+            strings.push(text.to_string());
+            string_raw.push(text.as_bytes().to_vec());
+        }
+    }
     // Frames share the immutable string table and the dynamic-string interner, so
     // field-level built-ins (mob key/ckey) can canonicalize text without a Vm.
     let strings = Rc::new(strings);
@@ -1409,6 +1417,25 @@ fn run() {
     let layer_id = id_of("layer");
     let type_field = id_of("type");
     let verbs_id = id_of("verbs");
+    // Built-in atom vars whose defaults come from the engine rather than the DMB.
+    let neutral_gender = Val { tag: 0x06, data: id_of("neuter") };
+    let default_bounds = Val { tag: 0x06, data: id_of("32,32") };
+    let engine_num_defaults: &[(&str, f32)] = &[
+        ("invisibility", 0.0),
+        ("pixel_x", 0.0),
+        ("pixel_y", 0.0),
+        ("pixel_z", 0.0),
+        ("mouse_opacity", 1.0),
+        ("glide_size", 0.0),
+        ("step_size", 32.0),
+        ("step_x", 0.0),
+        ("step_y", 0.0),
+        ("bound_x", 0.0),
+        ("bound_y", 0.0),
+        ("bound_width", 32.0),
+        ("bound_height", 32.0),
+        ("animate_movement", 1.0),
+    ];
     // BYOND seeds each object's `verbs` list from the verb procs declared on its
     // type and ancestors. The DMB stores those on the class's verb table, which
     // the class layout does not expose, so rebuild the inherited lists from the
@@ -1497,6 +1524,27 @@ fn run() {
                 for (id, value) in [(alpha_id, 255.0), (plane_id, 0.0)] {
                     if id != 0xFFFF {
                         map.entry(id).or_insert(Val::num(value));
+                    }
+                }
+                // The remaining engine defaults for built-in atom vars. These live
+                // in the class-default table, so instances still don't materialise
+                // them and `initial()` sees the same values as a fresh object.
+                let is_area = class_paths
+                    .get(i)
+                    .is_some_and(|p| p == "/area" || p.starts_with("/area/"));
+                for (name, value) in engine_num_defaults {
+                    let id = id_of(name);
+                    if id != 0xFFFF {
+                        map.entry(id).or_insert(Val::num(*value));
+                    }
+                }
+                for (id, value) in [
+                    (id_of("luminosity"), Val::num(if is_area { 1.0 } else { 0.0 })),
+                    (id_of("gender"), neutral_gender),
+                    (id_of("bounds"), default_bounds),
+                ] {
+                    if id != 0xFFFF {
+                        map.entry(id).or_insert(value);
                     }
                 }
                 if dir_id != 0xFFFF {
@@ -2092,29 +2140,42 @@ fn run() {
         eprintln!("[layout] mobtypes={} non-mob entries={} {:?}", mob_classes.len(), bad.len(),
             &bad[..bad.len().min(8)]);
     }
+    // `world.view` is a compile-time constant: the DMB stores the view span in
+    // its world header. dd.exe normalises a square "WxH" span to its tile radius
+    // ("15x15" -> 7), which is what DM reads back from `world.view`.
+    let view_id = id_of("view");
+    let world_view = layout
+        .as_ref()
+        .map(|l| Val::num(((l.view_size.0 - 1) / 2) as f32));
+    let mut world_fields = HashMap::from([
+        (id_of("name"), Val { tag: 0x06, data: world_name }),
+        (id_of("maxx"), Val::num(world_dims.0 as f32)),
+        (id_of("maxy"), Val::num(world_dims.1 as f32)),
+        (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
+        (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
+        (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
+        (id_of("port"), Val::num(0.0)),
+        (id_of("host"), Val { tag: 0x06, data: id_of("") }),
+        (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
+        (id_of("params"), world_params),
+        (id_of("map_format"), Val::num(map_format as f32)),
+        (id_of("icon_size"), Val::num(tile_w as f32)),
+    ]);
+    if let Some(v) = world_view {
+        world_fields.insert(view_id, v);
+    }
     let world = Rc::new(WorldState {
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
+        tick_started: Cell::new(std::time::Instant::now()),
         log: Cell::new(CONSOLE_LOG),
         dynamic_fields: RefCell::new(HashMap::new()),
-        fields: HashMap::from([
-            (id_of("name"), Val { tag: 0x06, data: world_name }),
-            (id_of("maxx"), Val::num(world_dims.0 as f32)),
-            (id_of("maxy"), Val::num(world_dims.1 as f32)),
-            (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
-            (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
-            (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
-            (id_of("port"), Val::num(0.0)),
-            (id_of("host"), Val { tag: 0x06, data: id_of("") }),
-            (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
-            (id_of("params"), world_params),
-            (id_of("map_format"), Val::num(map_format as f32)),
-            (id_of("icon_size"), Val::num(tile_w as f32)),
-        ]),
+        fields: world_fields,
         time_id: id_of("time"),
         timeofday_id: id_of("timeofday"),
         tick_lag_id: id_of("tick_lag"),
+        tick_usage_id: id_of("tick_usage"),
         fps_id: id_of("fps"),
         log_id: id_of("log"),
         maxx_id: id_of("maxx"),
