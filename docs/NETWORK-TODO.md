@@ -23,6 +23,66 @@ it "pass" 6/6. Any movement probe must assert on `istype`/`locate`, never on
 
 ## Known gaps, in priority order
 
+### P0 — engine built-in defaults are missing
+
+The VM applies only the DMB's `initialized_vars`; BYOND's engine defaults never
+appear there, so they read as null. `tests/probes_diff/vmdefaults` records the
+dd.exe values:
+
+| Var | dd.exe | Ours |
+|---|---|---|
+| `world.view` after `/world view = "15x15"` | `7` (normalized) | null |
+| `glide_size` | `0` | null |
+| `mouse_opacity` | `1` | null |
+| `invisibility` | `0` | null |
+| `luminosity` | `0`, `/area` `1` | null |
+| `pixel_x`/`pixel_y`/`pixel_z` | `0` | null |
+| `step_size` | `32` | null |
+| `bound_width`/`bound_height` | `32` | null |
+| `bound_x`/`bound_y` | `0` | null |
+| `bounds` | `"32,32"` | null |
+| `animate_movement` | `1` | null |
+| `gender` | `"neuter"` | null |
+
+`world.view` is never seeded from the `/world` class at all, so voidcrew's
+`world/view = "15x15"` leaves it null. `client.view` defaults to `world.view`,
+so it is null too. Consequences seen on voidcrew:
+
+- `getviewsize(null)` → `list index out of bounds` from
+  `/client/proc/apply_clickcatcher` and from parallax `update_o`.
+- `Undefined operation: 32 / null` in `/datum/hud/proc/update_parallax`.
+
+Fix shape: a built-in default table applied on read (and by `initial()`), keyed
+by the class's atom tree tag; seed `world` from the `/world` class defaults
+before the manual world fields.
+
+### P1 — `new` on a verb typepath is unsupported
+
+`/client/proc/initialize_menus` does `new child(src)` for every menu entry,
+where `child` is a verb path (constant tag `0x26`). dd.exe appends the verb path
+to the location's `verbs` list and returns the path:
+
+```
+new /datum/vtest/verb/ping(mob) -> /datum/vtest/verb/ping, mob.verbs.len == 1
+```
+
+We diagnose `new on unsupported type value ...` and return null, so the
+Preferences menu verbs are never registered.
+
+### P1 — verb invocation source is the client, not the mob
+
+Voidcrew's log shows `/mob/verb/up` and `/mob/verb/say_verb` running with
+`src` = `/client`, so `usr.can_z_move()` and `say()` resolve on the client and
+report undefined procs. `dispatch_verbs` maps src kinds `0x08`/`0x00` to the
+client; a capture of the real `0x0002` src refs from DreamSeeker is needed
+before changing the mapping.
+
+### P2 — `splittext` differs on empty input
+
+dd.exe returns an empty list for `splittext(null, "x")` and
+`splittext("", "x")`; we return a one-element list holding `""`. Probe
+`vmdefaults` T5.
+
 ### P0 — the map is still a boot snapshot
 
 `WireWorld` is built once at startup. Consequences:
