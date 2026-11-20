@@ -12,6 +12,8 @@ pub const S2C_REFBIND: u16 = 0x0009;
 pub const S2C_RESLIST: u16 = 0x000e;
 pub const S2C_CONFIG: u16 = 0x003b;
 pub const S2C_APPEARANCE: u16 = 0x0026;
+/// Plain `target << text` output: [value\n\0], with no skin control.
+pub const S2C_TEXT_OUTPUT: u16 = 0x0027;
 pub const S2C_TURFGRID: u16 = 0x0020;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
@@ -103,24 +105,43 @@ pub const BYOND_BUILD: u32 = 1667;
 ///
 /// Layout: `[0:8]` per-flag bytes, `[8:12]` resource count, `[12:16]`
 /// FormatFlags (the DMB header flags), `[16:20]` the config word (`0x01ea`),
-/// `[20:23]` view flags, `[23:32]` the default verb category, `[32]` the
-/// protocol marker, `[33:37]` the BYOND build and `[37:41]` the client word.
-/// Fugue only decodes FormatFlags at `[12:16]`; the rest is stock framing.
-pub fn world_config(flags: u32, resource_count: u32, build: u32) -> Vec<u8> {
-    let mut body = vec![
-        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,
-        0x04, 0x02, 0xea, 0x01, 0x01, 0x01, 0x00,
-        b'C', b'o', b'm', b'm', b'a', b'n', b'd', b's', 0,
-        0xff,
-        0x00, 0x00, 0x00, 0x00,
-        0x04, 0x02, 0x00, 0x00,
-    ];
-    body[8..12].copy_from_slice(&resource_count.to_le_bytes());
-    body[12..16].copy_from_slice(&flags.to_le_bytes());
-    body[33..37].copy_from_slice(&build.to_le_bytes());
-    body
+/// `[20:23]` view flags, then the `/client` `default_verb_category` cstring,
+/// with byte 5 carrying `client.show_verb_panel` (DMB flag `0x0400` clears it),
+/// an optional is-null byte (only when that cstring is empty), the protocol
+/// marker `0xff`, the BYOND build and the client word.
+///
+/// `None` means the DM value is `null`; `Some("")` means an empty string. Stock
+/// DD distinguishes them with the extra byte before `0xff`. Fugue only decodes
+/// FormatFlags; the rest of the layout comes from `ServerSendClientFlags`.
+pub fn world_config(
+    flags: u32,
+    resource_count: u32,
+    build: u32,
+    default_verb_category: Option<&str>,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(48);
+    // DMB FormatFlags bit 0x0400 is `client.show_verb_panel = 0`; stock sends
+    // byte 5 as 0 in that case and 1 when the panel is shown.
+    let show_verb_panel = flags & 0x0400 == 0;
+    w.raw(&[
+        0x01, 0x01, 0x01, 0x01, 0x00,
+        if show_verb_panel { 1 } else { 0 },
+        0x00, 0x00,
+    ])
+        .u32le(resource_count)
+        .u32le(flags)
+        .u16le(0x0204)
+        .u16le(0x01ea)
+        .raw(&[0x01, 0x01, 0x00]);
+    let category = default_verb_category.unwrap_or("");
+    w.cstr(category);
+    if category.is_empty() {
+        w.u8(if default_verb_category.is_none() { 1 } else { 0 });
+    }
+    w.u8(0xff)
+        .u32le(build)
+        .raw(&[0x04, 0x02, 0x00, 0x00]);
+    w.into_vec()
 }
 
 /// 0x00c8: `[icon_w u16][icon_h u16][map_format u16]`. The map format is the
@@ -155,6 +176,12 @@ pub fn world_info(name: &str) -> Vec<u8> {
     w.into_vec()
 }
 
+/// Stock DD sends a zero skin/hub flag word when the world has no hub and 1
+/// when it does. The same rule applies to both 0x00ef and 0x00af.
+pub fn skin_hub_flags(hub: &str) -> u16 {
+    if hub.is_empty() { 0 } else { 1 }
+}
+
 /// 0x00ef: the world skin by resource id. 0xffffffff means no .dmf skin.
 /// Layout: [resid u32][hub cstring][flags u16].
 pub fn skin_resource(res_id: u32, hub: &str, flags: u16) -> Vec<u8> {
@@ -173,7 +200,15 @@ pub fn skin_text(dmf: &str, hub: &str, flags: Option<u16>) -> Vec<u8> {
     w.finish()
 }
 
-/// 0x00a7: [value\n\0][control\0]. DM url-encodes `value` before it reaches the wire.
+/// 0x0027: [value\n\0]. Direct `target << text` has no control string at all.
+pub fn output_text(value: &str) -> Vec<u8> {
+    let mut w = Writer::with_capacity(value.len() + 2);
+    w.raw(value.as_bytes()).u8(b'\n').u8(0);
+    w.finish()
+}
+
+/// 0x00a7: [value\n\0][control\0]. DM url-encodes `value` before it reaches the
+/// wire. This is the `output(msg, control)` / `target << output(...)` form.
 pub fn output(value: &str, control: &str) -> Vec<u8> {
     let mut w = Writer::with_capacity(value.len() + control.len() + 3);
     w.raw(value.as_bytes()).u8(b'\n').u8(0);
@@ -685,6 +720,27 @@ mod tests {
     }
 
     #[test]
+    fn plain_output_layout() {
+        // Stock DD uses 0x0027 for direct `world << text`: no control cstring.
+        assert_eq!(output_text("hello"), b"hello\n\0");
+    }
+
+    #[test]
+    fn skin_frames_carry_hub_flags() {
+        // keymove: skin but no hub, stock ends both skin frames with flags 0.
+        assert_eq!(skin_hub_flags(""), 0);
+        assert_eq!(skin_resource(0xb5b7_a680, "", skin_hub_flags("")),
+                   vec![0x80, 0xa6, 0xb7, 0xb5, 0, 0, 0]);
+        assert_eq!(skin_text("abc", "", Some(skin_hub_flags(""))), b"abc\0\0\0\0");
+
+        // TG: hub present, stock ends both skin frames with flags 1.
+        assert_eq!(skin_hub_flags("Exadv1.spacestation13"), 1);
+        assert_eq!(skin_resource(0x5d600bed, "Exadv1.spacestation13", 1),
+                   [&[0xed, 0x0b, 0x60, 0x5d][..], b"Exadv1.spacestation13\0", &[1, 0][..]].concat());
+        assert_eq!(skin_text("abc", "hub", Some(1)), b"abc\0hub\0\x01\x00");
+    }
+
+    #[test]
     fn flick_frames_match_captures() {
         // Stock TG lobby button (FlickTarget then FlickState).
         assert_eq!(
@@ -712,7 +768,7 @@ mod tests {
 
     #[test]
     fn world_config_layout() {
-        let b = world_config(0x61e6_050d, 5203, BYOND_BUILD);
+        let b = world_config(0x61e6_050d, 5203, BYOND_BUILD, Some("Commands"));
         assert_eq!(b.len(), 41);
         assert_eq!(&b[0..8], &[1, 1, 1, 1, 0, 0, 0, 0]);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 5203);
@@ -723,6 +779,35 @@ mod tests {
         assert_eq!(b[32], 0xff);
         assert_eq!(u32::from_le_bytes(b[33..37].try_into().unwrap()), 1667);
         assert_eq!(&b[37..41], &[0x04, 0x02, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn world_config_carries_show_verb_panel() {
+        // Stock DMBs with the panel enabled use FormatFlags without 0x0400 and
+        // send byte 5 = 1. Setting `client.show_verb_panel = 0` adds 0x0400 and
+        // clears that byte.
+        let shown = world_config(0x0300, 0, BYOND_BUILD, Some("Commands"));
+        assert_eq!(shown[5], 1);
+        let hidden = world_config(0x0700, 0, BYOND_BUILD, Some("Commands"));
+        assert_eq!(hidden[5], 0);
+    }
+
+    #[test]
+    fn world_config_carries_default_verb_category() {
+        let b = world_config(0, 0, BYOND_BUILD, Some("Verbs"));
+        assert_eq!(&b[23..29], b"Verbs\0");
+        assert_eq!(b[29], 0xff);
+        assert_eq!(u32::from_le_bytes(b[30..34].try_into().unwrap()), 1667);
+
+        // Stock emits an extra 0 when the category is the empty string and 1
+        // when it is null, so DreamSeeker can hide the verb panel.
+        let empty = world_config(0, 0, BYOND_BUILD, Some(""));
+        assert_eq!(&empty[23..26], &[0, 0, 0xff]);
+        assert_eq!(empty.len(), 34);
+
+        let null = world_config(0, 0, BYOND_BUILD, None);
+        assert_eq!(&null[23..26], &[0, 1, 0xff]);
+        assert_eq!(null.len(), 34);
     }
 
     #[test]
@@ -752,7 +837,7 @@ mod tests {
     fn world_config_matches_stock_tg_capture() {
         // The 41-byte 0x003b body a stock 516.1667 DreamDaemon sent for TG:
         // 5303 resources, FormatFlags 0x61e7252d, build 1667.
-        let b = world_config(0x61e7_252d, 5303, BYOND_BUILD);
+        let b = world_config(0x61e7_252d, 5303, BYOND_BUILD, Some("Commands"));
         assert_eq!(
             b,
             vec![

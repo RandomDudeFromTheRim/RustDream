@@ -1204,6 +1204,12 @@ pub(crate) struct ProcInfo {
     pub(crate) name: u32,
     pub(crate) desc: u32,
     pub(crate) verb_cat: u32,
+    /// Verbatim proc-header fields copied into the client's `0x0011` verb frame.
+    pub(crate) head: u8,
+    pub(crate) src: u8,
+    pub(crate) flags: u8,
+    pub(crate) flags_ext: u32,
+    pub(crate) ext_byte: u8,
 }
 
 /// Post-call behaviour of a suspended frame when the callee's value is delivered.

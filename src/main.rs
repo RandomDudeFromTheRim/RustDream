@@ -772,8 +772,13 @@ fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
 fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
     match action {
         Outbound::Output { clients, text, control } => {
-            let body = net::messages::output(&text, control.as_deref().unwrap_or(""));
-            server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
+            if let Some(control) = control {
+                let body = net::messages::output(&text, &control);
+                server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
+            } else {
+                let body = net::messages::output_text(&text);
+                server.send_to_clients(&clients, net::messages::S2C_TEXT_OUTPUT, &body);
+            }
         }
         Outbound::WinOutput { clients, text, control } => {
             let body = net::messages::output(&text, &control);
@@ -826,7 +831,74 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
     }
 }
 
-fn build_server_config(path: &str, args: &[String], listen: &str) -> Option<net::server::ServerConfig> {
+/// The 0x003b category field is a tri-state: an unset var has DM's built-in
+/// `"Commands"` default, while an explicit `null` and an explicit `""` are
+/// distinct (stock sends an extra is-null byte for both).
+#[derive(Clone, Debug, PartialEq)]
+enum ClientVerbCategory {
+    Default,
+    Null,
+    Text(String),
+}
+
+impl ClientVerbCategory {
+    fn for_wire(&self) -> Option<&str> {
+        match self {
+            Self::Default => Some("Commands"),
+            Self::Null => None,
+            Self::Text(text) => Some(text),
+        }
+    }
+}
+
+/// Read `/client/var/default_verb_category` from the class override list. DM
+/// writes it as a TypeValue triple: `[var name string id, type, value]`. With no
+/// override, stock DD uses DM's built-in `"Commands"` default.
+fn client_default_verb_category(
+    strings: &[String],
+    string_raw: &[Vec<u8>],
+    overrides: Option<&[u32]>,
+) -> ClientVerbCategory {
+    let Some(name_id) = strings.iter().position(|s| s == "default_verb_category") else {
+        return ClientVerbCategory::Default;
+    };
+    let Some(overrides) = overrides else {
+        return ClientVerbCategory::Default;
+    };
+    let mut i = 0usize;
+    while i < overrides.len() {
+        let var_id = overrides[i] as usize;
+        i += 1;
+        let value = decode_value_val(overrides, &mut i);
+        if var_id != name_id {
+            continue;
+        }
+        return match value.tag {
+            0x00 => ClientVerbCategory::Null,
+            0x06 | 0x0d => {
+                if value.data == 0xffff {
+                    ClientVerbCategory::Null
+                } else {
+                    let text = string_raw
+                        .get(value.data as usize)
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                        .or_else(|| strings.get(value.data as usize).cloned())
+                        .unwrap_or_default();
+                    ClientVerbCategory::Text(text)
+                }
+            }
+            _ => ClientVerbCategory::Default,
+        };
+    }
+    ClientVerbCategory::Default
+}
+
+fn build_server_config(
+    path: &str,
+    args: &[String],
+    listen: &str,
+    default_verb_category: ClientVerbCategory,
+) -> Option<net::server::ServerConfig> {
     let addr = match parse_listen_addr(listen) {
         Some(a) => a,
         None => {
@@ -870,6 +942,7 @@ fn build_server_config(path: &str, args: &[String], listen: &str) -> Option<net:
         config.world_flags,
         resources.len() as u32,
         net::messages::BYOND_BUILD,
+        default_verb_category.for_wire(),
     );
     config.resources = resources;
     config.motd = option_values(args, "--motd").into_iter().map(str::to_string).collect();
@@ -915,11 +988,23 @@ fn build_verb_frames(
         let argc = lists.get(info.args)
             .map_or(0, |v| v.len() / 4)
             .min(usize::from(u8::MAX));
-        body.extend_from_slice(&[0xff, 0x00, 0x04]);
+        // The proc header carries the verb flags verbatim. `keyDown` and other
+        // `set instant`/`set hidden` verbs set 0x80, which adds an extended flag
+        // word; DreamSeeker uses it to decide that the verb is callable without
+        // a popup argument prompt.
+        body.extend_from_slice(&[info.head, info.src, info.flags]);
+        if info.flags & 0x80 != 0 {
+            body.extend_from_slice(&info.flags_ext.to_le_bytes());
+            body.push(info.ext_byte);
+        }
         body.push(argc as u8);
-        for _ in 0..argc {
-            // Stock text argument: typemask=4, filter=0x7d, kind=1.
-            body.extend_from_slice(&[0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
+        let args = lists.get(info.args).map_or(&[][..], Vec::as_slice);
+        for arg in args.chunks_exact(4).take(argc) {
+            // Each DMB argument descriptor is four words; the first is the
+            // client's type mask (`as text` = 4, `as num` = 8, atoms = 1/2/32).
+            // With no explicit `in` clause stock sends the default view filter.
+            body.extend_from_slice(&(arg[0] as u32).to_le_bytes());
+            body.extend_from_slice(&[0x7d, 0x01]);
         }
         frames.push(body);
     }
@@ -932,7 +1017,7 @@ mod verb_frame_tests {
     use crate::runtime::ProcInfo;
     use std::collections::HashSet;
 
-    fn proc_info() -> ProcInfo {
+    fn key_down_info() -> ProcInfo {
         ProcInfo {
             code: 0,
             locals: 0,
@@ -940,26 +1025,96 @@ mod verb_frame_tests {
             args: 2,
             waitfor: false,
             name: 1,
-            desc: 3,
+            desc: 2,
             verb_cat: 3,
+            head: 0xff,
+            src: 0,
+            flags: 0x80,
+            flags_ext: 0x285,
+            ext_byte: 0,
         }
     }
 
     #[test]
-    fn generated_tail_uses_argument_list_length() {
-        let strings = vec![String::new(), "OOC".into(), String::new()];
-        let lists = vec![Vec::new(), Vec::new(), vec![0, 0, 0, 0]];
+    fn generated_key_down_matches_stock_descriptor() {
+        let strings = vec![
+            String::new(),
+            "keyDown".into(),
+            String::new(),
+            String::new(),
+        ];
+        // The five DMB argument descriptors from TG's `/client/verb/keyDown`.
+        let args = [
+            [4, 32001, 22808, 0],
+            [8, 32001, 22809, 0],
+            [8, 32001, 22810, 0],
+            [8, 32001, 22811, 0],
+            [8, 32001, 22812, 0],
+        ]
+        .concat();
+        let lists = vec![Vec::new(), Vec::new(), args];
         let ids: HashSet<usize> = [0].into_iter().collect();
-        let frames = build_verb_frames(&[proc_info()], &strings, &lists, &ids);
+        let frames = build_verb_frames(&[key_down_info()], &strings, &lists, &ids);
         assert_eq!(frames.len(), 1);
-        let body = &frames[0];
-        // [id u16][unknown u16] then name, desc and category cstrings.
-        let tail_at = body.iter().enumerate().skip(4)
-            .filter(|(_, b)| **b == 0)
-            .nth(2)
-            .map(|(i, _)| i + 1)
-            .expect("three cstrings");
-        assert_eq!(&body[tail_at..], &[0xff, 0x00, 0x04, 0x01, 0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
+
+        let mut expected = vec![
+            0x00, 0x00, // proc id
+            0x00, 0x00, // reserved
+        ];
+        expected.extend_from_slice(b"keyDown\0\0\0");
+        expected.extend_from_slice(&[
+            0xff, 0x00, 0x80, // head, src, flags
+            0x85, 0x02, 0x00, 0x00, // flagsExt
+            0x00, // extByte
+            0x05, // argc
+            0x04, 0x00, 0x00, 0x00, 0x7d, 0x01, // `_key as text`
+            0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // mousepos_x
+            0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // mousepos_y
+            0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // sizex
+            0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // sizey
+        ]);
+        assert_eq!(frames[0], expected);
+    }
+}
+
+#[cfg(test)]
+mod client_category_tests {
+    use super::{client_default_verb_category, ClientVerbCategory};
+
+    fn strings() -> Vec<String> {
+        vec![
+            "default_verb_category".into(),
+            "Commands".into(),
+            "Verbs".into(),
+        ]
+    }
+
+    fn string_raw() -> Vec<Vec<u8>> {
+        vec![b"".to_vec(), b"Commands".to_vec(), b"Verbs".to_vec()]
+    }
+
+    fn lookup(tag: u32, data: u32) -> ClientVerbCategory {
+        let overrides = vec![0, tag, data];
+        client_default_verb_category(&strings(), &string_raw(), Some(&overrides))
+    }
+
+    #[test]
+    fn reads_string_default_from_dmb() {
+        assert_eq!(
+            lookup(6, 2),
+            ClientVerbCategory::Text("Verbs".to_string())
+        );
+        assert_eq!(lookup(6, 0), ClientVerbCategory::Text(String::new()));
+    }
+
+    #[test]
+    fn distinguishes_null_from_unset() {
+        assert_eq!(lookup(0, 0), ClientVerbCategory::Null);
+        assert_eq!(lookup(6, 0xffff), ClientVerbCategory::Null);
+        assert_eq!(
+            client_default_verb_category(&strings(), &string_raw(), None),
+            ClientVerbCategory::Default
+        );
     }
 }
 
@@ -1296,7 +1451,9 @@ fn run() {
             let mut n = 0;
             for (i, c) in l.class_list.iter().enumerate() {
                 let path = class_paths.get(i).cloned().unwrap_or_default();
-                if path.starts_with("/datum/foo") || (!path.is_empty() && path.starts_with("/datum/controller/subsystem") && n < 6) {
+                if path.starts_with("/datum/foo")
+                    || (!path.is_empty() && path.starts_with("/datum/controller/subsystem") && n < 6)
+                {
                     eprintln!(
                         "[cls] idx={} path={} init={} ivars={} vtable={} var_list={} ov={}",
                         i, path, c.initializer, c.initialized_vars, c.var_table, c.var_list, c.overrides
@@ -1332,12 +1489,14 @@ fn run() {
         let name = pr.id(h.large);
         let desc = pr.id(h.large);
         let verb_cat = pr.id(h.large);
-        let _src_param = pr.u8();
-        let _src_kind = pr.u8();
+        let head_byte = pr.u8();
+        let src = pr.u8();
         let flags = pr.u8();
-        if flags >= 0x80 {
-            let _ = pr.u32();
-            let _ = pr.u8();
+        let mut flags_ext = 0;
+        let mut ext_byte = 0;
+        if flags & 0x80 != 0 {
+            flags_ext = pr.u32();
+            ext_byte = pr.u8();
         }
         let code = pr.id(h.large);
         let locals = pr.id(h.large);
@@ -1370,6 +1529,11 @@ fn run() {
             name,
             desc,
             verb_cat,
+            head: head_byte,
+            src,
+            flags,
+            flags_ext,
+            ext_byte,
         });
     }
     let procs_end = pr.p;
@@ -2448,7 +2612,18 @@ fn run() {
                 } else {
                     eprintln!("[net] no /mob class found for VM snapshot");
                 }
-                let Some(mut config) = build_server_config(path, &args, listen) else { return };
+                let client_class = class_paths.iter().position(|path| path == "/client");
+                let override_list = client_class
+                    .and_then(|index| layout.as_ref()?.class_list.get(index))
+                    .map(|class| class.overrides)
+                    .filter(|&id| id != 0xFFFF);
+                let default_verb_category = client_default_verb_category(
+                    &strings,
+                    &string_raw,
+                    override_list.and_then(|id| lists.get(id as usize).map(Vec::as_slice)),
+                );
+                let Some(mut config) = build_server_config(path, &args, listen, default_verb_category)
+                else { return };
                 config.verb_frames = build_verb_frames(
                     &proc_infos,
                     strings.as_slice(),

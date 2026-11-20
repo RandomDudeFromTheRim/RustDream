@@ -211,7 +211,12 @@ impl Default for ServerConfig {
             skin: String::new(),
             hub: String::new(),
             resources: Vec::new(),
-            config_body: world_config(0x2100, 0, super::messages::BYOND_BUILD),
+            config_body: world_config(
+                0x2100,
+                0,
+                super::messages::BYOND_BUILD,
+                Some("Commands"),
+            ),
             skin_id: 0xffff_ffff,
             client_script: Vec::new(),
             verb_frames: Vec::new(),
@@ -1259,7 +1264,8 @@ impl Server {
             // The skin resource id is handshake metadata: the desktop client
             // needs it before it will declare resources and send 0x00b7.
             c.send(S2C_CONFIG, &self.config.config_body);
-            c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, 1));
+            let hub_flags = skin_hub_flags(&self.config.hub);
+            c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, hub_flags));
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().map(|r| (r.id, r.kind)).collect();
         if !res_entries.is_empty() {
@@ -1415,7 +1421,7 @@ impl Server {
         // DreamSeeker to load its default interface; without it the client
         // creates its windows hidden and never shows the map.
         if !skin.is_empty() {
-            c.send(S2C_SKIN_TEXT, &skin_text(&skin, &hub, None));
+            c.send(S2C_SKIN_TEXT, &skin_text(&skin, &hub, Some(skin_hub_flags(&hub))));
         } else {
             c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
         }

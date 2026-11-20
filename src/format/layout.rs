@@ -102,7 +102,7 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
 }
 
 fn small_516_profile(h: &Header) -> bool {
-    h.vgen >= 516 && !h.large && h.rhs >= 500
+    h.vgen >= 516 && !h.large
 }
 
 pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<ClassInfo>, usize)> {
@@ -892,8 +892,16 @@ pub(crate) fn compute_layout_from_offsets(
 
 #[cfg(test)]
 mod tests {
-    use super::{world_defaults, world_script_id, WORLD_DEFAULTS_SIGNATURE};
+    use super::{small_516_profile, world_defaults, world_script_id, WORLD_DEFAULTS_SIGNATURE};
     use crate::binary::Header;
+
+    #[test]
+    fn small_516_profile_covers_minimal_516_dmbs() {
+        let h = Header { vgen: 516, lhs: 514, rhs: 468, large: false, ..Header::default() };
+        assert!(small_516_profile(&h));
+        assert!(!small_516_profile(&Header { large: true, ..h }));
+        assert!(!small_516_profile(&Header { vgen: 515, ..Header::default() }));
+    }
 
     #[test]
     fn world_defaults_are_read_before_signature() {
