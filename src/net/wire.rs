@@ -12,7 +12,7 @@ use super::bytes::Writer;
 use super::resource::res_id;
 use super::server::ResourceFile;
 use super::world;
-use crate::runtime::{Val, Vm};
+use crate::runtime::{class_default_value, Val, Vm};
 
 pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
@@ -312,8 +312,13 @@ fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
 }
 
 /// Every interned id for a var name. DMBs can intern built-in names more than
-/// once, so structural reads must consider all of them.
+/// once, so structural reads must consider all of them. The result is cached:
+/// these names are fixed by the DMB, and scanning its ~386k strings once per
+/// screen atom per tick is orders of magnitude more expensive than the lookup.
 fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
+    if let Some(ids) = vm.wire_field_ids.borrow().get(name) {
+        return ids.clone();
+    }
     let mut ids: Vec<u32> = vm.strings.iter().enumerate()
         .filter(|(_, text)| text.as_str() == name)
         .map(|(i, _)| i as u32)
@@ -322,6 +327,7 @@ fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
     ids.extend(vm.dyn_strings.borrow().iter().enumerate()
         .filter(|(_, text)| text.as_str() == name)
         .map(|(i, _)| base + i as u32));
+    vm.wire_field_ids.borrow_mut().insert(name.to_owned(), ids.clone());
     ids
 }
 
@@ -422,11 +428,12 @@ fn field_of(vm: &Vm<'_>, id: u32, field: Option<u32>) -> Option<Val> {
     if let Some(v) = slot.fields.get(&field) {
         return Some(*v);
     }
-    vm.class_defaults
-        .get(slot.class_id as usize)?
-        .iter()
-        .find(|(key, _)| *key == field)
-        .map(|(_, value)| *value)
+    class_default_value(
+        &vm.class_defaults,
+        vm.class_tags_rc.as_slice(),
+        slot.class_id,
+        field,
+    )
 }
 
 fn text_of(vm: &Vm<'_>, value: Option<Val>) -> String {

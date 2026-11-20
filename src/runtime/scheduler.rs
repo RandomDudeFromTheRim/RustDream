@@ -406,7 +406,7 @@ impl<'a> Vm<'a> {
             self.call_stack.borrow_mut().pop();
             self.trace.borrow_mut().pop();
             self.cur_proc.set(prev_proc);
-            if std::env::var("DM_DEBUG_MI").is_ok() {
+            if self.debug.mi {
                 if let Some(pp) = self.proc_paths.get(c.proc) {
                     if pp.ends_with("/datum/controller/master/Initialize") {
                         eprintln!(
@@ -476,7 +476,7 @@ impl<'a> Vm<'a> {
     /// One line of live container sizes, for diagnosing memory growth.
     /// Gated behind `RUSTYOND_MEM_LOG` so it costs nothing in normal runs.
     pub(crate) fn log_memory(&self, label: &str) {
-        if std::env::var_os("RUSTYOND_MEM_LOG").is_none() {
+        if !self.debug.mem_log {
             return;
         }
         let objects = self.objects.borrow().len();
@@ -517,6 +517,7 @@ impl<'a> Vm<'a> {
             "[mem] {label} tick={} objects={objects} fields={fields} lists={lists} items={list_items} assoc={assoc} dynstrings={dyn_strings} pending={pending} frames={pending_frames} stackvals={pending_stack} errlog={errors} | {top_text}",
             self.now.get()
         );
+        self.dump_proc_profile();
     }
 
     /// Remove and return every queued client message (net loop side).

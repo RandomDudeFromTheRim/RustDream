@@ -1,4 +1,4 @@
-use super::state::{alloc_creation_seq, Frame, ObjSlot, Val, Vm};
+use super::state::{alloc_creation_seq, object_field_from, Frame, ObjSlot, Val, Vm};
 use crate::format::resources::Resources;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
@@ -354,10 +354,7 @@ impl Vm<'_> {
             .iter()
             .position(|path| path == "/image")
             .ok_or("DMB is missing its /image class")? as u32;
-        let mut fields: std::collections::HashMap<_, _> = self.class_defaults[class_id as usize]
-            .iter()
-            .copied()
-            .collect();
+        let mut fields: std::collections::HashMap<_, _> = std::collections::HashMap::new();
         fields.insert(
             self.type_field,
             Val {
@@ -390,11 +387,12 @@ impl Vm<'_> {
                     if index == 0 {
                         supplied = None;
                     }
-                    let inherited = donor.fields.get(&id).copied().or_else(|| {
-                        self.class_defaults[donor.class_id as usize]
-                            .iter()
-                            .find_map(|&(key, value)| (key == id).then_some(value))
-                    });
+                    let inherited = object_field_from(
+                        donor,
+                        id,
+                        &self.class_defaults,
+                        self.class_tags_rc.as_slice(),
+                    );
                     supplied = supplied.or(inherited);
                 }
                 fields.insert(id, supplied.unwrap_or(defaults[index]));
@@ -422,8 +420,12 @@ impl Vm<'_> {
                 .objects
                 .borrow()
                 .get(value.data as usize)
-                .and_then(|obj| obj.fields.get(&self.icon_field))
-                .copied();
+                .and_then(|obj| object_field_from(
+                    obj,
+                    self.icon_field,
+                    &self.class_defaults,
+                    self.class_tags_rc.as_slice(),
+                ));
             if let Some(inner) = inner.filter(|inner| inner.tag == PIXELS) {
                 return self.icon_pixels(inner);
             }

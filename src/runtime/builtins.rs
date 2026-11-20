@@ -148,10 +148,14 @@ impl<'a> Vm<'a> {
             .flatten()
             .filter(|key| key.tag != 0x00);
         let name = client_key
-            .as_ref()
-            .or_else(|| object.fields.get(&self.name_id));
+            .or_else(|| object_field_from(
+                object,
+                self.name_id,
+                &self.class_defaults,
+                self.class_tags_rc.as_slice(),
+            ));
         let Some(name) = name else { return path.to_owned() };
-        let text = self.render_val(name);
+        let text = self.render_val(&name);
         let atom = matches!(self.class_tags_rc.get(class), Some(0x08..=0x0B));
         if !atom || text.is_empty() {
             return text;
@@ -209,6 +213,26 @@ impl<'a> Vm<'a> {
             }
         }
         String::new()
+    }
+
+    /// A stable ref-counted view of an interned string. Unlike `string_of`, this
+    /// clones only an `Rc` pointer after the first lookup, so callers can hold the
+    /// text across mutations without copying the whole string.
+    pub(crate) fn string_rc(&self, id: u32) -> std::rc::Rc<String> {
+        if let Some(text) = self.string_cache.borrow().get(&id) {
+            return text.clone();
+        }
+        let owned = if let Some(text) = self.strings.get(id as usize) {
+            text.clone()
+        } else {
+            let base = self.strings.len() as u32;
+            self.dyn_strings.borrow().get(id.wrapping_sub(base) as usize)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let text = std::rc::Rc::new(owned);
+        self.string_cache.borrow_mut().insert(id, text.clone());
+        text
     }
 
     pub(crate) fn alloc_string(&self, s: String) -> u32 {
@@ -568,14 +592,19 @@ impl<'a> Vm<'a> {
                     } else {
                         format!("/{raw}")
                     };
-                    let mut out = Val::null();
-                    for (i, cp) in self.class_paths.iter().enumerate() {
-                        if *cp == full {
-                            let tag = class_type_tag(cp);
-                            out = Val { tag, data: i as u32 };
-                            break;
+                    let found = {
+                        let mut index = self.class_index.borrow_mut();
+                        if index.is_empty() {
+                            for (i, path) in self.class_paths.iter().enumerate() {
+                                index.entry(path.clone()).or_insert(i);
+                            }
                         }
-                    }
+                        index.get(&full).copied()
+                    };
+                    let mut out = found.map_or_else(Val::null, |i| Val {
+                        tag: class_type_tag(&self.class_paths[i]),
+                        data: i as u32,
+                    });
                     if out.tag == 0x00 {
                         if let Some(i) = self.proc_index.get(&full) {
                             out = Val { tag: 0x26, data: *i as u32 };
@@ -737,7 +766,7 @@ impl<'a> Vm<'a> {
             return Some(Ok(Val::num(0.0)));
         }
         if cname == "sound" {
-            if std::env::var("DM_DEBUG_SOUND").is_ok() {
+            if self.debug.sound {
                 let d: Vec<String> = argv
                     .iter()
                     .map(|v| format!("tag=0x{:02x},data={}", v.tag, v.data))

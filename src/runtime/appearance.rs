@@ -85,10 +85,7 @@ impl<'a> Vm<'a> {
             0x29 => {
                 let objects = f.objects.borrow();
                 let slot = objects.get(source.data as usize)?;
-                slot.fields.get(&id).copied().or_else(|| {
-                    self.class_defaults.get(slot.class_id as usize)?
-                        .iter().find_map(|&(k, v)| (k == id).then_some(v))
-                })
+                object_field_from(slot, id, &self.class_defaults, self.class_tags_rc.as_slice())
             }
             APPEARANCE => self.appearances.borrow().entries.get(source.data as usize)?.get(&id).copied(),
             _ => None,
@@ -185,7 +182,9 @@ impl<'a> Vm<'a> {
         if !self.has_appearance_var(f, Val::object(owner as u32)) {
             return;
         }
-        let missing = f.objects.borrow().get(owner).is_some_and(|o| o.fields.get(&id).is_none_or(|v| v.tag == 0));
+        let missing = f.objects.borrow().get(owner)
+            .and_then(|o| object_field(f, o, id))
+            .is_none_or(|v| v.tag == 0);
         if missing {
             let list = f.push_list(Vec::new());
             if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
@@ -201,12 +200,20 @@ impl<'a> Vm<'a> {
         // (`A.verbs += X` leaves another instance's verbs alone), so hand out a
         // private copy the first time an object's still-shared list is read.
         let shared = f.objects.borrow().get(owner).and_then(|o| {
-            let own = o.fields.get(&id).copied().filter(|v| v.tag == 0x28)?;
-            let default = f.class_defaults.get(o.class_id as usize)?
-                .iter()
-                .find(|(key, _)| *key == id)
-                .map(|(_, value)| *value)?;
-            (own == default).then_some(own.data)
+            let default = class_default_value(
+                f.class_defaults.as_slice(),
+                f.class_tags.as_slice(),
+                o.class_id,
+                id,
+            )?;
+            if default.tag != 0x28 {
+                return None;
+            }
+            match o.fields.get(&id).copied() {
+                None => Some(default.data),
+                Some(own) if own == default => Some(own.data),
+                _ => None,
+            }
         });
         if let Some(shared) = shared {
             let items = f.dmlists.borrow().get(shared as usize).cloned().unwrap_or_default();

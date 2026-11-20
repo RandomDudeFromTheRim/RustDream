@@ -23,7 +23,9 @@ impl<'a> Vm<'a> {
         let ids = self.string_ids(name);
         let objects = self.objects.borrow();
         let slot = objects.get(object.data as usize)?;
-        ids.into_iter().find_map(|id| slot.fields.get(&id).copied())
+        ids.into_iter().find_map(|id| {
+            object_field_from(slot, id, &self.class_defaults, self.class_tags_rc.as_slice())
+        })
     }
 
     /// The live object whose `tag` var is `tag`, or null. The name is resolved to
@@ -37,7 +39,7 @@ impl<'a> Vm<'a> {
                 continue;
             }
             // As `field_by_name`: the first populated binding is the object's tag.
-            let value = ids.iter().find_map(|field| slot.fields.get(field));
+            let value = ids.iter().find_map(|field| object_field(f, slot, *field));
             if value.is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag) {
                 return Val::object(id as u32);
             }
@@ -701,7 +703,10 @@ impl<'a> Vm<'a> {
 
     fn world_mob_class(&self) -> Option<u32> {
         for id in self.string_ids("mob") {
-            let Some(value) = self.world.fields.get(&id).copied() else { continue };
+            let value = self.world.get(id);
+            if value.tag == 0 {
+                continue;
+            }
             if wire_log() {
                 eprintln!("[client] world.mob candidate id={id} tag=0x{:02x} data={} path={:?}",
                     value.tag, value.data, self.class_paths.get(value.data as usize));
@@ -744,7 +749,10 @@ impl<'a> Vm<'a> {
     /// Allocate an object from DMB defaults, run its field initializers and its
     /// DM `New`, exactly as the VM's `new` opcode does for a mob.
     fn new_mob(&self, class: u32, depth: usize) -> Option<Result<Val, String>> {
-        let mut fields: HashMap<u32, Val> = self.class_defaults.get(class as usize)?.iter().copied().collect();
+        self.class_defaults.get(class as usize)?;
+        // Inherited defaults stay in `class_defaults` and are resolved on read;
+        // copying them per mob is the main source of RSS growth on TG.
+        let mut fields: HashMap<u32, Val> = HashMap::new();
         let tag = class_type_tag(self.class_paths.get(class as usize).map_or("", String::as_str));
         fields.insert(self.type_field, Val { tag, data: class });
         fields.insert(self.loc_id_spatial, Val::null());

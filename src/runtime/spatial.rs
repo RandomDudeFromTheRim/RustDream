@@ -57,7 +57,7 @@ impl Vm<'_> {
         }
         let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
         let create = |class_id, tag| {
-            let mut fields: HashMap<_, _> = self.class_defaults[class_id as usize].iter().copied().collect();
+            let mut fields: HashMap<_, _> = HashMap::new();
             fields.insert(self.type_field, Val { tag, data: class_id });
             let mut objects = f.objects.borrow_mut();
             let id = objects.len() as u32;
@@ -146,10 +146,7 @@ impl Vm<'_> {
             return Err("world defaults do not identify a turf and area class".into());
         }
         let create = |class_id, tag| {
-            let mut fields: HashMap<_, _> = self.class_defaults[class_id as usize]
-                .iter()
-                .copied()
-                .collect();
+            let mut fields: HashMap<_, _> = HashMap::new();
             fields.insert(self.type_field, Val { tag, data: class_id });
             let mut objects = f.objects.borrow_mut();
             let id = objects.len() as u32;
@@ -393,8 +390,8 @@ impl Vm<'_> {
         f.objects
             .borrow()
             .get(id as usize)
-            .and_then(|slot| slot.fields.get(&field))
-            .is_some_and(Val::truthy)
+            .and_then(|slot| object_field(f, slot, field))
+            .is_some_and(|v| v.truthy())
     }
 
     fn tile_visible(&self, f: &Frame, (cx, cy, z): Coords, (x, y, _): Coords) -> bool {

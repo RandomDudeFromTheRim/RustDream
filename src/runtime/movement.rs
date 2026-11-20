@@ -81,8 +81,8 @@ impl<'a> Vm<'a> {
 
     fn is_dense(&self, f: &Frame, v: Val) -> bool {
         v.tag == 0x29 && f.objects.borrow().get(v.data as usize)
-            .and_then(|slot| slot.fields.get(&self.density_id))
-            .is_some_and(Val::truthy)
+            .and_then(|slot| object_field(f, slot, self.density_id))
+            .is_some_and(|v| v.truthy())
     }
 
     fn cross_allows(&self, src: Val, mover: Val, f: &Frame) -> bool {

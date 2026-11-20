@@ -180,7 +180,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize, arglist: Option<Val>, receiver: Option<Val>) -> Result<Val, String> {
-        if std::env::var("DM_DEBUG_MI").is_ok() {
+        if self.debug.mi {
             if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                 if pp.ends_with("/proc/init_subsystem") {
                     let a0 = f.argument(0);
@@ -275,7 +275,7 @@ impl<'a> Vm<'a> {
                 // dmb stores the display name (spaces) while proc paths use underscores.
                 let cname_path = cname.replace(' ', "_");
                 dyn_name = Some(cname.clone());
-                if std::env::var("DM_DEBUG_DYN").is_ok() && self.sleep_seen.get() < 20 {
+                if self.debug.dynamic && self.sleep_seen.get() < 20 {
                     self.sleep_seen.set(self.sleep_seen.get() + 1);
                     eprintln!("[dyn] id={} name={:?} target_tag=0x{:x}", name_id, cname, target.tag);
                 }

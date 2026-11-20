@@ -1,13 +1,62 @@
 //! Bytecode instruction execution.
 
 use super::state::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use crate::opcodes::{opcode, OpKind};
+
+std::thread_local! {
+    /// Inclusive wall time per DM proc, enabled by `RUSTYOND_PROFILE`.
+    static PROC_PROFILE: RefCell<HashMap<usize, (u64, f64)>> = RefCell::new(HashMap::new());
+    /// Direct (non-child-call) time per proc. Inclusive timings make every
+    /// caller of `grant_language` look hot; this names the leaf that is slow.
+    static PROC_SELF: RefCell<HashMap<usize, (u64, f64)>> = RefCell::new(HashMap::new());
+    /// Microseconds spent in child proc calls, one frame per currently-executing proc.
+    static PROF_CHILD_TIME: RefCell<Vec<f64>> = RefCell::new(Vec::new());
+    static OPCODE_PROFILE: RefCell<HashMap<u32, (u64, f64)>> = RefCell::new(HashMap::new());
+    static TARGET_OP_PROFILE: RefCell<HashMap<(usize, u32), (u64, f64)>> = RefCell::new(HashMap::new());
+}
+
+/// Records wall time for one bytecode instruction. The `Drop` guard is needed
+/// because most match arms return or `continue` before the end of the loop.
+struct OpTimer {
+    op: u32,
+    target: Option<usize>,
+    started: Option<std::time::Instant>,
+}
+
+impl Drop for OpTimer {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            let us = started.elapsed().as_secs_f64() * 1_000_000.0;
+            if let Some(target) = self.target {
+                TARGET_OP_PROFILE.with(|profile| {
+                    let mut profile = profile.borrow_mut();
+                    let entry = profile.entry((target, self.op)).or_insert((0, 0.0));
+                    entry.0 += 1;
+                    entry.1 += us;
+                });
+            } else {
+                OPCODE_PROFILE.with(|profile| {
+                    let mut profile = profile.borrow_mut();
+                    let entry = profile.entry(self.op).or_insert((0, 0.0));
+                    entry.0 += 1;
+                    entry.1 += us;
+                });
+            }
+        }
+    }
+}
 
 impl<'a> Vm<'a> {
     /// Run `words` from `pc`, landing runtime errors on this frame's open `try` blocks.
     pub(crate) fn exec(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize) -> Result<Outcome, String> {
         self.open_tries.set(self.open_tries.get() + f.tries.len());
+        let profile_proc = self.cur_proc.get();
+        let started = self.debug.profile.then(std::time::Instant::now);
+        if started.is_some() {
+            PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
+        }
         loop {
             let out = self.exec_body(words, f, depth, stack, pc);
             if let Err(e) = &out {
@@ -20,9 +69,76 @@ impl<'a> Vm<'a> {
                 }
                 other => {
                     self.open_tries.set(self.open_tries.get() - f.tries.len());
+                    if let Some(started) = started {
+                        let us = started.elapsed().as_secs_f64() * 1_000_000.0;
+                        let child_us = PROF_CHILD_TIME.with(|s| {
+                            let mut stack = s.borrow_mut();
+                            let child = stack.pop().unwrap_or(0.0);
+                            if let Some(parent) = stack.last_mut() {
+                                *parent += us;
+                            }
+                            child
+                        });
+                        PROC_PROFILE.with(|profile| {
+                            let mut profile = profile.borrow_mut();
+                            let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                            entry.0 += 1;
+                            entry.1 += us;
+                        });
+                        PROC_SELF.with(|profile| {
+                            let mut profile = profile.borrow_mut();
+                            let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                            entry.0 += 1;
+                            entry.1 += (us - child_us).max(0.0);
+                        });
+                    }
                     return other;
                 }
             }
+        }
+    }
+
+    /// Print and clear the inclusive per-proc timings collected since the last call.
+    pub(crate) fn dump_proc_profile(&self) {
+        if !self.debug.profile { return; }
+        let mut rows: Vec<(usize, u64, f64)> = PROC_PROFILE.with(|profile| {
+            profile.borrow_mut().drain()
+                .map(|(proc, (calls, us))| (proc, calls, us))
+                .collect()
+        });
+        rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (proc, calls, us) in rows.into_iter().take(20) {
+            let path = self.proc_paths.get(proc).map_or("?", String::as_str);
+            eprintln!("[prof] {us:>10.0}us calls={calls:<7} {path}");
+        }
+        let mut self_rows: Vec<(usize, u64, f64)> = PROC_SELF.with(|profile| {
+            profile.borrow_mut().drain()
+                .map(|(proc, (calls, us))| (proc, calls, us))
+                .collect()
+        });
+        self_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (proc, calls, us) in self_rows.into_iter().take(20) {
+            let path = self.proc_paths.get(proc).map_or("?", String::as_str);
+            eprintln!("[proself] {us:>10.0}us calls={calls:<7} {path}");
+        }
+        let mut op_rows: Vec<(u32, u64, f64)> = OPCODE_PROFILE.with(|profile| {
+            profile.borrow_mut().drain()
+                .map(|(op, (calls, us))| (op, calls, us))
+                .collect()
+        });
+        op_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (op, calls, us) in op_rows.into_iter().take(12) {
+            eprintln!("[profop] {us:>10.0}us calls={calls:<7} op=0x{op:04x}");
+        }
+        let mut target_rows: Vec<(usize, u32, u64, f64)> = TARGET_OP_PROFILE.with(|profile| {
+            profile.borrow_mut().drain()
+                .map(|((proc, op), (calls, us))| (proc, op, calls, us))
+                .collect()
+        });
+        target_rows.sort_by(|a, b| b.3.total_cmp(&a.3));
+        for (proc, op, calls, us) in target_rows.into_iter().take(20) {
+            let path = self.proc_paths.get(proc).map_or("?", String::as_str);
+            eprintln!("[proftarget] {us:>10.0}us calls={calls:<7} op=0x{op:04x} {path}");
         }
     }
 
@@ -77,6 +193,11 @@ impl<'a> Vm<'a> {
 
     fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize) -> Result<Outcome, String> {
         let mut budget: u64 = 0;
+        // A chained call (`obj.method()`) is compiled as `SetVar cache`,
+        // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
+        // PopCache so the call uses the restored cache as its receiver instead of
+        // falling back to `src` when the proc's owner matches the caller's owner.
+        let mut pending_cache_receiver = false;
         while pc < words.len() {
             budget += 1;
             if budget % 16384 == 0 && self.boot_progress.is_some() {
@@ -87,7 +208,33 @@ impl<'a> Vm<'a> {
             }
             let here = pc;
             let op = words[pc];
-            if std::env::var("DM_DEBUG_MI").is_ok()
+            if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
+                pending_cache_receiver = false;
+            }
+            let target_proc = if self.debug.profile {
+                let cur = self.cur_proc.get();
+                self.proc_paths.get(cur).and_then(|p| match p.as_str() {
+                    "/atom/movable/proc/grant_language"
+                    | "/atom/movable/proc/get_language_holder"
+                    | "/datum/language_holder/proc/grant_language"
+                    | "/datum/language_holder/proc/gain_partial_understanding_from_language"
+                    | "/datum/language_holder/proc/calculate_best_mutual_language"
+                    | "/datum/controller/subsystem/early_assets/Initialize"
+                    | "/datum/map_generator/cave_generator/generate_terrain"
+                    | "/datum/map_generator/cave_generator/populate_terrain"
+                    | "/datum/map_generator/cave_generator/proc/generate_terrain_with_biomes"
+                    | "/datum/map_generator/cave_generator/proc/populate_terrain_with_biomes" => Some(cur),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            let _op_timer = self.debug.profile.then(|| OpTimer {
+                op,
+                target: target_proc,
+                started: Some(std::time::Instant::now()),
+            });
+            if self.debug.mi
                 && self.proc_paths.get(self.cur_proc.get()).map(|p| p.ends_with("/datum/controller/master/Initialize")).unwrap_or(false)
             {
                 self.typekey_sets.set(pc as u32);
@@ -168,7 +315,7 @@ impl<'a> Vm<'a> {
                     // from the class table; `new` on one builds a built-in
                     // datum. The same path can also arrive as a plain string,
                     // so both forms resolve through one path.
-                    if std::env::var("DM_DEBUG_NEW").is_ok() {
+                    if self.debug.new {
                         let text = if matches!(tp.tag, 0x06 | 0x24) {
                             self.string_of(tp.data)
                         } else {
@@ -219,10 +366,12 @@ impl<'a> Vm<'a> {
                             let current = {
                                 let objs = f.objects.borrow();
                                 objs.get(loc.data as usize).and_then(|slot| {
-                                    slot.fields.get(&vid).copied().or_else(|| {
-                                        self.class_defaults.get(slot.class_id as usize)
-                                            .and_then(|d| d.iter().find(|(k, _)| *k == vid).map(|(_, v)| *v))
-                                    })
+                                    object_field_from(
+                                        slot,
+                                        vid,
+                                        &self.class_defaults,
+                                        self.class_tags_rc.as_slice(),
+                                    )
                                 })
                             };
                             let list = match current {
@@ -276,44 +425,14 @@ impl<'a> Vm<'a> {
                     {
                         self.created_cfg.set(self.created_cfg.get() + 1);
                     }
-                    if self
-                        .class_paths
-                        .get(class_id as usize)
-                        .map(|p| p == "/datum/controller/global_vars")
-                        .unwrap_or(false)
-                        && self.gv_newop_seen.get() < 4
-                    {
-                        self.gv_newop_seen.set(self.gv_newop_seen.get() + 1);
-                        let cs = self.call_stack.borrow();
-                        let chain: Vec<String> = cs
-                            .iter()
-                            .rev()
-                            .take(7)
-                            .map(|i| {
-                                self.proc_paths
-                                    .get(*i)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("proc[{i}]"))
-                            })
-                            .collect();
-                        eprintln!(
-                            "[gvnewop] #{} now={} depth={} chain={:?}",
-                            self.gv_newop_seen.get(),
-                            self.now.get(),
-                            cs.len(),
-                            chain
-                        );
-                    }
                     let constructor = self.find_new_proc(class_id);
                     if let (Some(list), Some(proc)) = (arglist, constructor) {
                         nargs = self.bind_arglist(proc, list, f);
                     }
+                    // Class defaults are resolved lazily on field reads. The
+                    // new opcode used to copy ~174 entries into every object,
+                    // which is what made a TG world grow to several GB.
                     let mut fields: HashMap<u32, Val> = HashMap::new();
-                    if let Some(d) = self.class_defaults.get(class_id as usize) {
-                        for (k, v) in d {
-                            fields.insert(*k, *v);
-                        }
-                    }
                     let tag = class_type_tag(&self.class_paths[class_id as usize]);
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
                     fields.insert(self.type_field, Val { tag: type_tag, data: class_id });
@@ -461,13 +580,19 @@ impl<'a> Vm<'a> {
                 0x10a => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let text = self.string_of(v.data);
-                    let mut out = Val::null();
-                    for (i, p) in self.class_paths.iter().enumerate() {
-                        if *p == text {
-                            out = Val { tag: self.class_tags_rc[i], data: i as u32 };
-                            break;
+                    let found = {
+                        let mut index = self.class_index.borrow_mut();
+                        if index.is_empty() {
+                            for (i, path) in self.class_paths.iter().enumerate() {
+                                index.entry(path.clone()).or_insert(i);
+                            }
                         }
-                    }
+                        index.get(&text).copied()
+                    };
+                    let out = found.map_or_else(Val::null, |i| Val {
+                        tag: self.class_tags_rc[i],
+                        data: i as u32,
+                    });
                     stack.push(out);
                 }
                 0x11 => {
@@ -485,7 +610,7 @@ impl<'a> Vm<'a> {
                     let function = self.render_val(&stack.pop().unwrap_or_else(Val::null));
                     let library = self.render_val(&stack.pop().unwrap_or_else(Val::null));
                     let file_name = library.rsplit(['/', '\\']).next().unwrap_or("");
-                    let debug_callext = std::env::var_os("DM_DEBUG_CALLEXT").is_some();
+                    let debug_callext = self.debug.callext;
                     let val_path = |v: &Val| -> String {
                         if v.tag == 0x06 || v.tag == 0x27 {
                             self.string_of(v.data)
@@ -703,6 +828,7 @@ impl<'a> Vm<'a> {
                         let v = stack.remove(0);
                         f.cache.set(v);
                     }
+                    pending_cache_receiver = true;
                 }
                 0x144 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -833,26 +959,9 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num((lo + (r * n) as i64) as f32));
                 }
                 0x24 => {
-                    if std::env::var("DM_DEBUG_MI").is_ok() {
-                        let pp = self.proc_paths.get(self.cur_proc.get()).cloned().unwrap_or_default();
-                        if pp.ends_with("/datum/controller/master/Initialize") {
-                            eprintln!("[mIsleep] pc={} stack={} now={}", pc, stack.len(), self.now.get());
-                        }
-                    }
                     let d = stack.pop().unwrap_or(Val::null()).as_f32().max(0.0);
                     let wake = self.now.get() + ((d / self.world.tick_lag.get()).ceil() as u64).max(1);
                     self.audit_master_sleep(here, d, wake);
-                    if self.sleep_seen.get() < 12 {
-                        self.sleep_seen.set(self.sleep_seen.get() + 1);
-                        let cur = self
-                            .call_stack
-                            .borrow()
-                            .last()
-                            .and_then(|i| self.proc_paths.get(*i))
-                            .cloned()
-                            .unwrap_or_default();
-                        eprintln!("[sleep] d={} in={} depth={}", d, cur, self.call_stack.borrow().len());
-                    }
                     self.pending.borrow_mut().push(TaskState {
                         frames: vec![Cont {
                             words: words.to_vec(),
@@ -919,7 +1028,9 @@ impl<'a> Vm<'a> {
                         args.reverse();
                         args
                     };
-                    let r = self.invoke(var, argv, f, depth, arglist, None)?;
+                    let receiver = pending_cache_receiver.then(|| f.cache.get());
+                    pending_cache_receiver = false;
+                    let r = self.invoke(var, argv, f, depth, arglist, receiver)?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -1036,7 +1147,7 @@ impl<'a> Vm<'a> {
                             f.flag = self.truthy(&out);
                         } else {
                             self.unresolved_parent_call(f, name);
-                            if std::env::var_os("DM_DEBUG_PARENT").is_some() {
+                            if self.debug.parent {
                                 let path = self.proc_paths.get(cur).map_or("<unknown>", String::as_str);
                                 eprintln!("[noparent] {path}");
                             }
@@ -1983,7 +2094,7 @@ impl<'a> Vm<'a> {
                 }
                 0x6d => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    if std::env::var("DM_DEBUG_LEN").is_ok() && self.tag3e_seen.get() < 200 && (pc - 1) != 505 && (pc - 1) != 564 {
+                    if self.debug.len && self.tag3e_seen.get() < 200 && (pc - 1) != 505 && (pc - 1) != 564 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.tag3e_seen.set(self.tag3e_seen.get() + 1);
@@ -2329,7 +2440,7 @@ impl<'a> Vm<'a> {
                     } else {
                         v.tag != 0
                     };
-                    if std::env::var("DM_DEBUG_STAGE").is_ok() && self.gv_newop_seen.get() < 200 && pc - 1 > 1200 {
+                    if self.debug.stage && self.gv_newop_seen.get() < 200 && pc - 1 > 1200 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.gv_newop_seen.set(self.gv_newop_seen.get() + 1);
@@ -2520,7 +2631,7 @@ impl<'a> Vm<'a> {
                 0xa9 => {
                     let kind = *words.get(pc).unwrap_or(&5);
                     pc += 1;
-                    if std::env::var("DM_DEBUG_ISIN").is_ok() {
+                    if self.debug.isin {
                         eprintln!(
                             "[isin] kind={} stack={:?}",
                             kind,
@@ -2557,7 +2668,7 @@ impl<'a> Vm<'a> {
                             let cont = stack.pop().unwrap_or(Val::null());
                             if cont.tag == 0x28 {
                                 let items = f.list_items(cont.data);
-                                if std::env::var("DM_DEBUG_ISIN").is_ok() {
+                                if self.debug.isin {
                                     eprintln!(
                                         "[isin2] cont={} len={} items={:?} needle=({},{},{})",
                                         cont.data,
@@ -2818,7 +2929,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let var = decode_var(words, &mut pc);
                     let n = stack.len();
-                    if std::env::var("DM_DEBUG_MI").is_ok() && self.copy_seen.get() < 30 {
+                    if self.debug.mi && self.copy_seen.get() < 30 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.copy_seen.set(self.copy_seen.get() + 1);
@@ -3032,7 +3143,7 @@ impl<'a> Vm<'a> {
                         ).unwrap_or_else(|| "type mismatch".into());
                         return Err(error);
                     }
-                    if std::env::var("DM_DEBUG_ASSIGN").is_ok() && self.copy_seen.get() < 600 {
+                    if self.debug.assign && self.copy_seen.get() < 600 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.copy_seen.set(self.copy_seen.get() + 1);
@@ -4032,8 +4143,12 @@ impl<'a> Vm<'a> {
                     }
                     if self.class_tags_rc.get(class as usize) == Some(&0x08) {
                         let bound = self.objects.borrow().get(v.data as usize)
-                            .and_then(|slot| slot.fields.get(&self.client_field))
-                            .copied()
+                            .and_then(|slot| object_field_from(
+                                slot,
+                                self.client_field,
+                                &self.class_defaults,
+                                self.class_tags_rc.as_slice(),
+                            ))
                             .filter(|c| c.tag == 0x29);
                         if let Some(c) = bound {
                             let client_class = self.objects.borrow().get(c.data as usize).map(|s| s.class_id);

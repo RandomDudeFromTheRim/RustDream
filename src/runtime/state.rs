@@ -19,6 +19,45 @@ pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
 pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
 pub(crate) const CONSOLE_LOG: Val = Val { tag: 0x27, data: u32::MAX };
 
+/// Debug switches read once at VM construction. Several of these used to be
+/// checked with `std::env::var` from inside the bytecode loop, which is far too
+/// expensive on Windows for a flag that almost never changes.
+#[derive(Default)]
+pub(crate) struct DebugFlags {
+    pub(crate) mi: bool,
+    pub(crate) new: bool,
+    pub(crate) callext: bool,
+    pub(crate) parent: bool,
+    pub(crate) len: bool,
+    pub(crate) stage: bool,
+    pub(crate) isin: bool,
+    pub(crate) assign: bool,
+    pub(crate) dynamic: bool,
+    pub(crate) sound: bool,
+    pub(crate) mem_log: bool,
+    pub(crate) profile: bool,
+}
+
+impl DebugFlags {
+    pub(crate) fn from_env() -> Self {
+        let flag = |name: &str| std::env::var_os(name).is_some();
+        Self {
+            mi: flag("DM_DEBUG_MI"),
+            new: flag("DM_DEBUG_NEW"),
+            callext: flag("DM_DEBUG_CALLEXT"),
+            parent: flag("DM_DEBUG_PARENT"),
+            len: flag("DM_DEBUG_LEN"),
+            stage: flag("DM_DEBUG_STAGE"),
+            isin: flag("DM_DEBUG_ISIN"),
+            assign: flag("DM_DEBUG_ASSIGN"),
+            dynamic: flag("DM_DEBUG_DYN"),
+            sound: flag("DM_DEBUG_SOUND"),
+            mem_log: flag("RUSTYOND_MEM_LOG"),
+            profile: flag("RUSTYOND_PROFILE"),
+        }
+    }
+}
+
 pub(crate) struct WorldState {
     pub(crate) grid: RefCell<MapGrid>,
     pub(crate) time: Cell<f64>,
@@ -340,6 +379,41 @@ pub(crate) fn object_tag(f: &Frame, id: u32) -> u8 {
         .and_then(|slot| f.class_tags.get(slot.class_id as usize))
         .copied()
         .unwrap_or(0)
+}
+
+/// A class default, with the raw DMB type tag resolved to the runtime atom tag.
+/// `class_defaults` rows are built sorted by field id, so this is O(log n).
+pub(crate) fn class_default_value(
+    defaults: &[Vec<(u32, Val)>],
+    class_tags: &[u8],
+    class_id: u32,
+    field: u32,
+) -> Option<Val> {
+    let row = defaults.get(class_id as usize)?;
+    let index = row.binary_search_by_key(&field, |(id, _)| *id).ok()?;
+    let mut out = row[index].1;
+    if out.tag == 0x3E {
+        if let Some(&tag) = class_tags.get(out.data as usize) {
+            out.tag = tag;
+        }
+    }
+    Some(out)
+}
+
+/// Own field first, then inherited class default. A null own field is returned
+/// as-is: BYOND treats an explicit null as a value, not as "unset".
+pub(crate) fn object_field_from(
+    slot: &ObjSlot,
+    field: u32,
+    defaults: &[Vec<(u32, Val)>],
+    class_tags: &[u8],
+) -> Option<Val> {
+    slot.fields.get(&field).copied()
+        .or_else(|| class_default_value(defaults, class_tags, slot.class_id, field))
+}
+
+pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val> {
+    object_field_from(slot, field, f.class_defaults.as_slice(), f.class_tags.as_slice())
 }
 
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
@@ -844,28 +918,13 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
             if let Some(o) = field_target(f) {
                 let objs = f.objects.borrow();
                 if let Some(slot) = objs.get(o) {
-                    if let Some(v) = slot.fields.get(id) {
-                        return *v;
-                    }
                     // Class defaults are consulted on read, so an instance does
                     // not have to materialise every inherited default. Without
                     // this, a TG world keeps ~174 field entries per object
                     // (14.4M across 83k objects); with it, `slot.fields` holds
                     // only what this instance actually changed.
-                    if let Some((_, v)) = f
-                        .class_defaults
-                        .get(slot.class_id as usize)
-                        .and_then(|defs| defs.iter().find(|(k, _)| k == id))
-                    {
-                        let mut out = *v;
-                        // A class default can hold a raw type tag that the class
-                        // table resolves to the real atom tag.
-                        if out.tag == 0x3E {
-                            if let Some(&tag) = f.class_tags.get(out.data as usize) {
-                                out.tag = tag;
-                            }
-                        }
-                        return out;
+                    if let Some(v) = object_field(f, slot, *id) {
+                        return v;
                     }
                 }
             }
@@ -1356,6 +1415,9 @@ pub(crate) struct Vm<'a> {
     pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) string_raw: &'a [Vec<u8>],
     pub(crate) class_paths: &'a [String],
+    /// Built lazily by `text2path`. The old linear scan cost ~40 ms per tick
+    /// while TG built map-model caches, because the DM calls it thousands of times.
+    pub(crate) class_index: RefCell<HashMap<String, usize>>,
     pub(crate) class_parents: &'a [u32],
     pub(crate) proc_class: &'a [u32],
     pub(crate) proc_suffix: &'a [String],
@@ -1366,6 +1428,10 @@ pub(crate) struct Vm<'a> {
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<Vec<TaskState>>,
+    /// Cached name → interned-id sets for the wire's structural field reads. The
+    /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
+    /// every screen atom, so rescanning the table per read dominates refreshes.
+    pub(crate) wire_field_ids: RefCell<HashMap<String, Vec<u32>>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
     /// Object ids whose `verbs` list was mutated and whose appearance therefore
@@ -1386,9 +1452,14 @@ pub(crate) struct Vm<'a> {
     pub(crate) rng: Cell<u64>,
     pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
     pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
+    /// Stable reference-counted views of interned strings. Hot builtins such as
+    /// `/regex/proc/Find` used to clone the entire subject on every call; TG's
+    /// map parser calls it hundreds of times per tick with the same 190 KiB text.
+    pub(crate) string_cache: RefCell<HashMap<u32, Rc<String>>>,
     pub(crate) base_dir: String,
     pub(crate) cur_proc: Cell<usize>,
     pub(crate) call_stack: RefCell<Vec<usize>>,
+    pub(crate) debug: DebugFlags,
     pub(crate) lenient: bool,
     pub(crate) serve: bool,
     pub(crate) gv_newop_seen: Cell<u32>,

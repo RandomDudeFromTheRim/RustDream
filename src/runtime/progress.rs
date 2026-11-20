@@ -1,4 +1,4 @@
-use super::state::{Frame, Val, Vm};
+use super::state::{Frame, Val, Vm, object_field, object_field_from};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -118,7 +118,7 @@ impl Vm<'_> {
                 (path.ends_with("/New") || path.ends_with("/load_map"))
         }) {
             let loc = self.objects.borrow().get(frame.src.data as usize)
-                .and_then(|obj| obj.fields.get(&self.loc_id_spatial).copied());
+                .and_then(|obj| object_field(frame, obj, self.loc_id_spatial));
             eprintln!("BOOT-SHIP-MARKER {}", json!({
                 "proc": path, "tick": self.now.get(), "id": frame.src.data,
                 "stage": if result.is_some() { "return" } else { "entry" },
@@ -167,8 +167,13 @@ impl Vm<'_> {
             class.and_then(|id| self.class_paths.get(id as usize))
         };
         let field = |id: u32, field_id: u32| {
-            objects.get(id as usize)?.fields.get(&field_id).copied()
-                .filter(|value| value.tag == 0x29)
+            object_field_from(
+                objects.get(id as usize)?,
+                field_id,
+                &self.class_defaults,
+                self.class_tags_rc.as_slice(),
+            )
+            .filter(|value| value.tag == 0x29)
         };
         let placement = result.filter(|value| value.tag == 0x29).and_then(|ship| {
             let shuttle_id = self.strings.iter().position(|name| name == "shuttle")? as u32;
