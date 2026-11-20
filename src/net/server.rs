@@ -15,7 +15,7 @@ use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
 use super::view::ClientView;
-use super::wire::{WireHud, WireHudDiff, WireObject, WireWorld};
+use super::wire::{wire_ref_map, WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld};
 use super::world;
 
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
@@ -126,6 +126,8 @@ pub struct VerbIvocation {
     pub src_ref: u32,
     pub self_ref: u32,
     pub args: Vec<VerbArg>,
+    /// Wire refs this client was sent, mapped back to VM object ids.
+    pub refs: WireRefMap,
 }
 
 /// A decoded c2s mouse command waiting for the VM's `/client` mouse proc.
@@ -136,6 +138,8 @@ pub struct MouseInvocation {
     pub connection: u64,
     pub self_ref: u32,
     pub command: MouseCommand,
+    /// Wire refs this client was sent, mapped back to VM object ids.
+    pub refs: WireRefMap,
 }
 
 /// A decoded c2s `0x0081` topic href waiting for `/client/Topic` dispatch.
@@ -553,6 +557,14 @@ impl Server {
             .and_then(|c| c.hud.clone())
     }
 
+    /// Reverse refs for the snapshots a connection has actually been sent.
+    fn client_ref_map(&self, idx: usize) -> WireRefMap {
+        wire_ref_map(
+            self.world.as_deref(),
+            self.clients.get(idx).and_then(|c| c.hud.as_ref()),
+        )
+    }
+
     /// Send only what changed between the stored and new `client.screen`
     /// snapshot: updated appearances, then `0x0076` removals and adds.
     pub fn update_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
@@ -802,13 +814,13 @@ impl Server {
                 if let Some(w) = &world {
                     let is_player = w.player.object_id == object;
                     let mapped = if is_player {
-                        Some((w.player.object_id, w.player_appid(c.player_dir)))
+                        Some((w.player.reference, w.player_appid(c.player_dir)))
                     } else {
                         w.objects.iter().find(|o| o.object_id == object)
-                            .map(|o| (o.object_id, o.appid))
+                            .map(|o| (o.reference, o.appid))
                     };
-                    if let Some((_, mapped_appid)) = mapped {
-                        ref_id = object;
+                    if let Some((mapped_ref, mapped_appid)) = mapped {
+                        ref_id = mapped_ref;
                         aux = 1;
                         appid = mapped_appid;
                         icon = w.appearances.iter().find(|(id, _)| *id == appid)
@@ -1683,6 +1695,7 @@ impl Server {
             C2S_INPUT => {
                 if let Some(cmd) = parse_input(body) {
                     self.clients[idx].log(format!("input {cmd:?}"));
+                    let refs = self.client_ref_map(idx);
                     match cmd {
                         InputCommand::Move { dir } => self.move_player(idx, dir),
                         InputCommand::Mouse(command) => {
@@ -1691,6 +1704,7 @@ impl Server {
                                 connection: self.clients[idx].conn_id,
                                 self_ref: self.clients[idx].self_ref,
                                 command,
+                                refs,
                             });
                         }
                         InputCommand::Verb { id, src_kind, src_ref, args } => {
@@ -1707,6 +1721,7 @@ impl Server {
                                 src_ref,
                                 self_ref,
                                 args,
+                                refs,
                             });
                         }
                         _ => {}

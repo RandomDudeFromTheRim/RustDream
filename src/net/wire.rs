@@ -159,6 +159,31 @@ pub struct WireHud {
     pub placements: Vec<WireHudPlacement>,
 }
 
+/// Reverse lookup for refs DreamSeeker echoes in click and verb input. Wire
+/// snapshots use compact table refs, while the VM resolves atoms by object id.
+pub type WireRefMap = HashMap<u32, u32>;
+
+/// Build one client's wire-ref -> VM-object-id table from the world snapshot it
+/// was sent and its current HUD snapshot. HUD refs continue the world table, so
+/// the two can share a map without collisions in a valid snapshot.
+pub fn wire_ref_map(world: Option<&WireWorld>, hud: Option<&WireHud>) -> WireRefMap {
+    let mut map = WireRefMap::new();
+    if let Some(world) = world {
+        for object in &world.objects {
+            map.insert(object.reference, object.object_id);
+        }
+        if world.player.object_id != 0 {
+            map.insert(world.player.reference, world.player.object_id);
+        }
+    }
+    if let Some(hud) = hud {
+        for placement in &hud.placements {
+            map.insert(placement.ref_id, placement.object_id);
+        }
+    }
+    map
+}
+
 fn append_removal(w: &mut Writer, position: usize) {
     let start = w.len();
     w.u8(1).u16le(0).u32le(position as u32).u16le(1);
@@ -1996,6 +2021,51 @@ mod tests {
                 2, 28, 0, 2, 8, 0, 0, 0, 3, 0, 0, 0x20, 0, 0,
             ]
         );
+    }
+
+    #[test]
+    fn wire_ref_map_translates_compact_refs() {
+        let world = WireWorld {
+            objects: vec![WireObject {
+                object_id: 501,
+                reference: 1,
+                key: 1,
+                appid: 3,
+                x: 4,
+                y: 5,
+                z: 0,
+                dir: DIR_SOUTH,
+                kind: 0x09,
+            }],
+            player: WireObject {
+                object_id: 700,
+                reference: 0,
+                key: 2,
+                appid: 7,
+                x: 4,
+                y: 5,
+                z: 0,
+                dir: DIR_SOUTH,
+                kind: 0x08,
+            },
+            ..capture_defaults()
+        };
+        let hud = WireHud {
+            placements: vec![WireHudPlacement {
+                object_id: 900,
+                ref_id: 2,
+                key: 3,
+                ver: 3,
+                appid: 8,
+                kind: 2,
+                icon: 11,
+            }],
+            ..WireHud::default()
+        };
+        let map = wire_ref_map(Some(&world), Some(&hud));
+        assert_eq!(map.get(&0), Some(&700));
+        assert_eq!(map.get(&1), Some(&501));
+        assert_eq!(map.get(&2), Some(&900));
     }
 
     #[test]

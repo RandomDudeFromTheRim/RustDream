@@ -277,6 +277,7 @@ fn verb_ref_val(
     self_ref: u32,
     client: Val,
     player: Val,
+    refs: &net::wire::WireRefMap,
 ) -> Val {
     if kind == 0x08 || kind == 0x00 || (kind == 0x02 && ref_id == self_ref) {
         return client;
@@ -284,12 +285,18 @@ fn verb_ref_val(
     if kind == 0x02 && player.tag == 0x29 && ref_id == player.data {
         return player;
     }
+    // DreamSeeker echoes the compact wire ref, not the VM object id. The map is
+    // built from the world and HUD snapshots that were actually sent.
+    if let Some(&object_id) = refs.get(&ref_id) {
+        if vm.objects.borrow().get(object_id as usize).is_some() {
+            return Val::object(object_id);
+        }
+    }
     let object = ref_id as usize;
     if matches!(kind, 0x01 | 0x02 | 0x04) && vm.objects.borrow().get(object).is_some() {
         Val::object(ref_id)
     } else {
-        // Turf refs encode coordinates rather than an object id, and the wire
-        // snapshot has no reverse ref map yet.
+        // Turf refs encode coordinates rather than an object id.
         Val::null()
     }
 }
@@ -482,13 +489,27 @@ fn dispatch_verbs(
             eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
             continue;
         }
-        let src = verb_ref_val(vm, verb.src_kind, verb.src_ref, verb.self_ref, client, player);
+        let src = verb_ref_val(
+            vm,
+            verb.src_kind,
+            verb.src_ref,
+            verb.self_ref,
+            client,
+            player,
+            &verb.refs,
+        );
         let args = verb.args.iter().map(|arg| match arg {
             net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
             net::messages::VerbArg::Number(number) => Val::num(*number),
-            net::messages::VerbArg::Atom { kind, ref_id, .. } => {
-                verb_ref_val(vm, *kind, *ref_id, verb.self_ref, client, player)
-            }
+            net::messages::VerbArg::Atom { kind, ref_id, .. } => verb_ref_val(
+                vm,
+                *kind,
+                *ref_id,
+                verb.self_ref,
+                client,
+                player,
+                &verb.refs,
+            ),
         }).collect();
         if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
             let ready = vm.field_by_name(client, "fully_created")
@@ -512,6 +533,7 @@ fn mouse_value_val(
     self_ref: u32,
     client: Val,
     player: Val,
+    refs: &net::wire::WireRefMap,
 ) -> Val {
     match value {
         net::messages::MouseValue::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text) },
@@ -530,7 +552,7 @@ fn mouse_value_val(
                     .map(Val::object)
                     .unwrap_or(Val::null());
             }
-            verb_ref_val(vm, kind, ref_id, self_ref, client, player)
+            verb_ref_val(vm, kind, ref_id, self_ref, client, player, refs)
         }
     }
 }
@@ -578,8 +600,22 @@ fn dispatch_mouse(
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
         let command = invocation.command;
-        let over = mouse_value_val(vm, command.over, invocation.self_ref, client, player);
-        let location = mouse_value_val(vm, command.location, invocation.self_ref, client, player);
+        let over = mouse_value_val(
+            vm,
+            command.over,
+            invocation.self_ref,
+            client,
+            player,
+            &invocation.refs,
+        );
+        let location = mouse_value_val(
+            vm,
+            command.location,
+            invocation.self_ref,
+            client,
+            player,
+            &invocation.refs,
+        );
         let args = vec![
             over.clone(),
             location,
