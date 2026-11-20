@@ -477,9 +477,9 @@ impl<'a> Vm<'a> {
     /// `L |= x` on a list is BYOND's union: append the items not already present, with
     /// their values.
     pub(crate) fn dm_bor(&self, f: &Frame, a: Val, b: Val) -> Val {
-        if a.tag == 0x28 || a.tag == 0x00 {
+        if a.tag == 0x28 {
             let lists = f.lists();
-            let target = if a.tag == 0x28 { a.data } else { lists.create(Vec::new(), false) };
+            let target = a.data;
             let (more, values) = if b.tag == 0x28 {
                 (lists.items(b.data), lists.values_of(b.data))
             } else if b.tag != 0x00 {

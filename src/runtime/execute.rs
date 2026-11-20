@@ -3013,6 +3013,25 @@ impl<'a> Vm<'a> {
                     }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
+                    // Compound bitwise operators are not the binary operator followed by
+                    // an assignment: dd.exe rejects a non-number right operand when the
+                    // left operand is a number (or null), even though `null | list` is
+                    // legal as a binary expression. See tests/probes_diff/nulcompound.
+                    let numeric_rhs = matches!(b.tag, 0x2A | 0x00);
+                    if op == 0x4a && a.tag == 0x2A && !numeric_rhs {
+                        let error = self.arith_error(
+                            f, "&=", a, b, &super::arith::Arith::TypeMismatch,
+                        ).unwrap_or_else(|| "type mismatch".into());
+                        return Err(error);
+                    }
+                    if op == 0x4b && a.tag != 0x28 && !numeric_rhs {
+                        // A null left operand is printed as 0 in this error.
+                        let lhs = if a.tag == 0x00 { Val::num(0.0) } else { a };
+                        let error = self.arith_error(
+                            f, "|=", lhs, b, &super::arith::Arith::TypeMismatch,
+                        ).unwrap_or_else(|| "type mismatch".into());
+                        return Err(error);
+                    }
                     if std::env::var("DM_DEBUG_ASSIGN").is_ok() && self.copy_seen.get() < 600 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
