@@ -1,4 +1,4 @@
-use super::state::{Frame, ObjSlot, Val, Vm};
+use super::state::{alloc_creation_seq, Frame, ObjSlot, Val, Vm};
 use crate::format::resources::Resources;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
@@ -403,7 +403,7 @@ impl Vm<'_> {
         drop(objects);
         let mut objects = f.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields });
+        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
         Ok(Val::object(id))
     }
 

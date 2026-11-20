@@ -56,7 +56,11 @@ impl<'a> Vm<'a> {
             fields.insert(self.alloc_string("line".to_owned()), Val::num(origin.line as f32));
         }
         let mut objs = f.objects.borrow_mut();
-        objs.push(ObjSlot { class_id: cls as u32, fields });
+        objs.push(ObjSlot {
+            class_id: cls as u32,
+            fields,
+            created: alloc_creation_seq(&f.world),
+        });
         Val { tag: 0x29, data: objs.len() as u32 - 1 }
     }
 
@@ -283,10 +287,18 @@ impl<'a> Vm<'a> {
                             if let Some(area) = slot.fields.get(&f.loc_id_spatial) {
                                 fields.insert(f.loc_id_spatial, *area);
                             }
-                            *slot = ObjSlot { class_id, fields };
+                            *slot = ObjSlot {
+                                class_id,
+                                fields,
+                                created: alloc_creation_seq(&f.world),
+                            };
                             location.data
                         } else {
-                            objs.push(ObjSlot { class_id, fields });
+                            objs.push(ObjSlot {
+                                class_id,
+                                fields,
+                                created: alloc_creation_seq(&f.world),
+                            });
                             (objs.len() - 1) as u32
                         }
                     };
@@ -531,7 +543,11 @@ impl<'a> Vm<'a> {
                         .map(|i| i as u32)
                         .unwrap_or(0);
                     let mut objs = f.objects.borrow_mut();
-                    objs.push(ObjSlot { class_id: cls, fields: HashMap::new() });
+                    objs.push(ObjSlot {
+                        class_id: cls,
+                        fields: HashMap::new(),
+                        created: alloc_creation_seq(&f.world),
+                    });
                     let oid = objs.len() as u32 - 1;
                     drop(objs);
                     stack.push(Val { tag: 0x29, data: oid });

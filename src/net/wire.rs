@@ -5,7 +5,7 @@
 //! captured minimal-world bodies in `world.rs` are kept only as appearance
 //! templates and as regression fixtures; no world content is replayed here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::appearance::{appearance, short_label, AppearanceParams, AppearanceVars};
 use super::bytes::Writer;
@@ -18,6 +18,10 @@ pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
 pub const DIR_EAST: u8 = 4;
 pub const DIR_WEST: u8 = 8;
+
+/// `world.map_format` constants as stored in the DMB tail.
+pub const MAP_TOPDOWN: u16 = 0;
+pub const MAP_ISOMETRIC: u16 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct VisualKey {
@@ -35,42 +39,6 @@ struct Visual {
     body: Vec<u8>,
 }
 
-/// Stock DD assigns a few well-known appearance ids before any other atom.
-/// The desktop client uses them for its client/mob bindings and map RLE, so
-/// matching them is part of the wire contract rather than a cosmetic detail.
-#[derive(Clone, Copy, Debug)]
-enum VisualRole {
-    Area,
-    Floor,
-    Obstacle,
-    Client,
-    Player(u8),
-    Other,
-}
-
-fn reserved_appid(role: VisualRole) -> Option<u32> {
-    match role {
-        VisualRole::Area => Some(1),
-        VisualRole::Floor => Some(2),
-        VisualRole::Obstacle => Some(3),
-        VisualRole::Client => Some(4),
-        VisualRole::Player(DIR_EAST) => Some(6),
-        VisualRole::Player(DIR_SOUTH) => Some(8),
-        VisualRole::Player(DIR_WEST) => Some(9),
-        VisualRole::Player(DIR_NORTH) => Some(10),
-        VisualRole::Player(_) | VisualRole::Other => None,
-    }
-}
-
-fn is_reserved_appid(id: u32) -> bool {
-    matches!(id, 1 | 2 | 3 | 4 | 6 | 8 | 9 | 10)
-}
-
-/// Stock DreamSeeker stores appearance ids in a 16-bit icon table. Map ids
-/// never get near this range; screen ids start above both the reserved ids and
-/// the stock TG appearance range (`0x199b`) so they cannot alias a map icon.
-const HUD_APPID_BASE: u32 = 0x2000;
-
 #[derive(Clone, Debug)]
 pub struct WireObject {
     pub object_id: u32,
@@ -82,6 +50,8 @@ pub struct WireObject {
     pub kind: u8,
     /// Stable wire record id, allocated per table at snapshot time.
     pub reference: u32,
+    /// Monotonic generation key paired with `reference` in inview records.
+    pub key: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -93,13 +63,19 @@ pub struct WireWorld {
     pub win_h: u16,
     pub view_w: u16,
     pub view_h: u16,
+    /// Live `world.name`, sent by the `0x0072` world-info frame.
+    pub world_name: String,
     /// VM turf object id per z-major grid cell; `u32::MAX` means no turf.
     pub turf_ids: Vec<u32>,
-    /// Appearance id per z-major grid cell; `0xffff` means no turf.
+    /// Appearance id per z-major grid cell. `0` is the implicit default turf;
+    /// no cell uses the `0xffff` sentinel in a normal map cache.
     pub turf_appids: Vec<u32>,
-    /// Area index per z-major grid cell, indexing `area_appids`.
+    /// Compact area index per z-major grid cell, matching the first word of an
+    /// `area_appids` binding. `0` is the implicit default area and `0xffff`
+    /// means no area.
     pub turf_area_index: Vec<u32>,
-    pub area_appids: Vec<u32>,
+    /// `(compact area index, appearance id)` bindings sent by `0x0020`.
+    pub area_appids: Vec<(u32, u32)>,
     pub objects: Vec<WireObject>,
     pub player: WireObject,
     /// The player's base appearance, used by the initial `0x0007`.
@@ -108,8 +84,19 @@ pub struct WireWorld {
     pub player_apps: HashMap<u8, u32>,
     pub client_appid: u32,
     pub appearances: Vec<(u32, Vec<u8>)>,
-    /// `world.map_format`, as `0x0007`'s eye block reports it.
+    /// One past the highest appid allocated for this snapshot. This is higher
+    /// than the highest appearance body: stock leaves gaps for hidden atoms and
+    /// for the client/mob boundary, and dynamic updates must not reuse them.
+    pub allocated_appid_high: u32,
+    /// Projection reported by `0x0007`'s eye block. This is the wire camera
+    /// mode, not the DM `world.map_format` constant.
     pub view_mode: u8,
+    /// Raw `world.icon_size` components sent by `0x00c8`.
+    pub tile_w: u16,
+    pub tile_h: u16,
+    /// Raw `world.map_format` constant sent by `0x00c8`. Tiled icons use
+    /// `0x8000`.
+    pub map_format: u16,
     /// The eye's `glide_size` (TG: 8.0, minimal world: 0.0).
     pub glide_size: f32,
     /// The mob's `sight` mask (minimal world: 0, stock TG: 0x3c).
@@ -134,7 +121,12 @@ struct EyeState {
 /// One live `/client/screen` entry, ready for an `0x0076` record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireHudPlacement {
+    /// VM object this placement tracks. Runtime `flick()` targets name it.
+    pub object_id: u32,
+    /// Stable inview record id, allocated after the snapshot's map objects.
     pub ref_id: u32,
+    /// Generation key published alongside `ref_id` in boot `0x0008`.
+    pub key: u16,
     pub ver: u16,
     pub appid: u32,
     /// Wire atom kind used by `0x00c7`/`0x006c`: 1 turf, 2 obj, 3 mob, 4 area.
@@ -222,7 +214,7 @@ impl WireHudDiff {
         );
 
         for (position, p) in old_placements.iter().enumerate() {
-            if let Some(q) = new.placements.iter().find(|q| q.ref_id == p.ref_id) {
+            if let Some(q) = new.placements.iter().find(|q| q.object_id == p.object_id) {
                 if q != p {
                     q.append_body(&mut w, 3);
                     diff.push_appid(q.appid);
@@ -237,7 +229,7 @@ impl WireHudDiff {
             }
         }
         for p in &new.placements {
-            if !old_placements.iter().any(|q| q.ref_id == p.ref_id) {
+            if !old_placements.iter().any(|q| q.object_id == p.object_id) {
                 p.append_body(&mut w, 2);
                 diff.push_appid(p.appid);
                 diff.adds += 1;
@@ -269,20 +261,25 @@ struct Builder<'a, 'b> {
     resources: &'a [ResourceFile],
     fields: Fields,
     next_appid: u32,
-    used_reserved: Vec<u32>,
     /// Current appid per screen object, used to detect appearance changes.
     by_object: HashMap<u32, u32>,
     /// Last body sent for each appid, so a changed appearance gets a new appid
     /// the way stock DD does instead of reusing the old one.
     old_bodies: HashMap<u32, Vec<u8>>,
-    /// Stable `0x0076` version per screen object. Stock starts screen atoms at
-    /// 3 (the client and mob own 1 and 2) and increments for each new atom.
-    by_ver: HashMap<u32, u16>,
-    next_ver: u16,
     by_key: HashMap<VisualKey, u32>,
+    /// Appids whose `0x0026` is already on the wire. Invisible objects still
+    /// consume an id, but stock does not send their appearance body.
+    sent_appids: HashSet<u32>,
+    default_turf_registered: bool,
+    default_area_registered: bool,
     appearances: Vec<(u32, Vec<u8>)>,
-    area_appids: Vec<u32>,
+    /// VM object ids whose appearance is inside the current map footprint.
+    visible_objects: HashSet<u32>,
+    /// Compact `0x0020` indices. Index 0 is always the implicit default area;
+    /// custom areas are numbered in creation order from 1.
+    area_appids: Vec<(u32, u32)>,
     by_area: HashMap<u32, u32>,
+    next_area_index: u32,
 }
 
 fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
@@ -556,16 +553,6 @@ fn template(kind: u8, dir: u8) -> &'static [u8] {
     }
 }
 
-fn role_for(kind: u8, dir: u8) -> VisualRole {
-    match kind {
-        0x0b => VisualRole::Area,
-        0x0a => VisualRole::Floor,
-        0x09 => VisualRole::Obstacle,
-        0x08 => VisualRole::Player(dir),
-        _ => VisualRole::Other,
-    }
-}
-
 impl<'a, 'b> Builder<'a, 'b> {
     fn icon_ordinal(&self, value: Option<Val>) -> u32 {
         let Some(value) = value else { return 0xffff };
@@ -593,44 +580,51 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn alloc_appid(&mut self) -> u32 {
-        while is_reserved_appid(self.next_appid) {
-            self.next_appid += 1;
-        }
         let appid = self.next_appid;
-        self.next_appid += 1;
+        self.next_appid = self.next_appid.saturating_add(1);
         appid
     }
 
-    fn register_visual(
+    fn visual_key(
+        kind: u8,
+        name: &str,
+        icon: u32,
+        icon_state: &str,
+        dir: u8,
+        layer: f32,
+    ) -> VisualKey {
+        VisualKey {
+            kind,
+            name: name.to_owned(),
+            icon,
+            icon_state: icon_state.to_owned(),
+            dir,
+            layer_bits: layer.to_bits(),
+        }
+    }
+
+    fn put_visual(
         &mut self,
+        appid: u32,
         kind: u8,
         name: String,
         icon: u32,
         icon_state: String,
         dir: u8,
         layer: f32,
-        role: VisualRole,
         verbs: &[u16],
+        visible: bool,
     ) -> u32 {
-        let short = short_label(&icon_state, &name);
-        let key = VisualKey {
-            kind,
-            name: name.clone(),
-            icon,
-            icon_state: icon_state.clone(),
-            dir,
-            layer_bits: layer.to_bits(),
-        };
-        if let Some(&appid) = self.by_key.get(&key) {
+        self.by_key.insert(
+            Self::visual_key(kind, &name, icon, &icon_state, dir, layer),
+            appid,
+        );
+        // An invisible atom still owns its creation-ordered appid. Stock only
+        // sends the appearance body once a visible atom reuses that key.
+        if !visible || self.sent_appids.contains(&appid) {
             return appid;
         }
-        let appid = match reserved_appid(role) {
-            Some(reserved) if !self.used_reserved.contains(&reserved) => {
-                self.used_reserved.push(reserved);
-                reserved
-            }
-            _ => self.alloc_appid(),
-        };
+        let short = short_label(kind, &icon_state, &name);
         let body = appearance(&AppearanceParams {
             template: template(kind, dir),
             id: appid,
@@ -644,8 +638,90 @@ impl<'a, 'b> Builder<'a, 'b> {
             ..Default::default()
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
         self.appearances.push((appid, body));
-        self.by_key.insert(key, appid);
+        self.sent_appids.insert(appid);
         appid
+    }
+
+    fn register_visual(
+        &mut self,
+        kind: u8,
+        name: String,
+        icon: u32,
+        icon_state: String,
+        dir: u8,
+        layer: f32,
+        verbs: &[u16],
+        visible: bool,
+    ) -> u32 {
+        let key = Self::visual_key(kind, &name, icon, &icon_state, dir, layer);
+        let appid = self.by_key.get(&key).copied().unwrap_or_else(|| self.alloc_appid());
+        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible)
+    }
+
+    /// Appearance 0 is the implicit default `/turf`. Stock only puts its
+    /// `0x0026` on the wire when a map cell actually uses it.
+    fn register_default_turf(&mut self, visible: bool) -> u32 {
+        if self.default_turf_registered {
+            if visible {
+                let _ = self.put_visual(
+                    0,
+                    0x0a,
+                    "turf".to_string(),
+                    0xffff,
+                    String::new(),
+                    DIR_SOUTH,
+                    default_layer(0x0a),
+                    &[],
+                    true,
+                );
+            }
+            return 0;
+        }
+        self.default_turf_registered = true;
+        self.put_visual(
+            0,
+            0x0a,
+            "turf".to_string(),
+            0xffff,
+            String::new(),
+            DIR_SOUTH,
+            default_layer(0x0a),
+            &[],
+            visible,
+        )
+    }
+
+    /// Appearance 1 is always the implicit default `/area`, even when no cell
+    /// uses it. Stock only puts its `0x0026` on the wire when a cell binds it.
+    fn register_default_area(&mut self, visible: bool) -> u32 {
+        if self.default_area_registered {
+            if visible {
+                let _ = self.put_visual(
+                    1,
+                    0x0b,
+                    "area".to_string(),
+                    0xffff,
+                    String::new(),
+                    DIR_SOUTH,
+                    default_layer(0x0b),
+                    &[],
+                    true,
+                );
+            }
+            return 1;
+        }
+        self.default_area_registered = true;
+        self.put_visual(
+            1,
+            0x0b,
+            "area".to_string(),
+            0xffff,
+            String::new(),
+            DIR_SOUTH,
+            default_layer(0x0b),
+            &[],
+            visible,
+        )
     }
 
     /// Build the appearance body for one live `/client/screen` object.
@@ -732,9 +808,9 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     /// Build one live `/client/screen` entry. Stock DD keeps a fresh appid for
-    /// each appearance change, but the `0x0076` version stays with the atom for
-    /// its lifetime, so both are tracked across refreshes.
-    fn register_hud(&mut self, object_id: u32) -> Option<(u32, u16, u8, u32)> {
+    /// each appearance change; the `0x0076` version is the atom's inview key and
+    /// is supplied by the caller so it stays with the atom for its lifetime.
+    fn register_hud(&mut self, object_id: u32) -> Option<(u32, u8, u32)> {
         let class_id = {
             let objects = self.vm.objects.borrow();
             objects.get(object_id as usize)?.class_id
@@ -758,18 +834,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             return None;
         }
         self.by_object.insert(object_id, appid);
-        if !self.appearances.iter().any(|(id, _)| *id == appid) {
+        if self.sent_appids.insert(appid) {
             self.appearances.push((appid, body));
         }
-        let ver = if let Some(&ver) = self.by_ver.get(&object_id) {
-            ver
-        } else {
-            let ver = self.next_ver;
-            self.next_ver = self.next_ver.saturating_add(1);
-            self.by_ver.insert(object_id, ver);
-            ver
-        };
-        Some((appid, ver, flick_target_kind(kind), icon))
+        Some((appid, flick_target_kind(kind), icon))
     }
 
     fn appid_for(&mut self, id: u32) -> u32 {
@@ -793,27 +861,44 @@ impl<'a, 'b> Builder<'a, 'b> {
         let layer = num_of(field_of(self.vm, id, self.fields.layer), default_layer(kind));
         let verbs = verb_ids(self.vm, field_of(self.vm, id, self.fields.verbs));
         drop(objects);
-        let role = role_for(kind, dir);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, role, &verbs);
+        let visible = self.visible_objects.contains(&id);
+        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible);
         self.by_object.insert(id, appid);
         appid
     }
 
+    /// Return the compact `0x0020` index for an area object id. The appid is
+    /// allocated in creation order; the bind trailer is emitted only once the
+    /// area is actually visible in the map footprint.
     fn area_appid(&mut self, id: u32) -> u32 {
         // Object id 0 is a valid mapped area. Only the explicit sentinel means
         // "no area".
         if id == u32::MAX {
             return 0xffff;
         }
-        if let Some(&appid) = self.by_area.get(&id) {
-            return appid;
+        let visible = self.visible_objects.contains(&id);
+        let (index, appid) = if let Some(&index) = self.by_area.get(&id) {
+            let appid = if id == 0 {
+                self.register_default_area(visible)
+            } else {
+                self.appid_for(id)
+            };
+            (index, appid)
+        } else if id == 0 {
+            let appid = self.register_default_area(visible);
+            self.by_area.insert(id, 0);
+            (0, appid)
+        } else {
+            let appid = self.appid_for(id);
+            let index = self.next_area_index;
+            self.next_area_index = self.next_area_index.saturating_add(1);
+            self.by_area.insert(id, index);
+            (index, appid)
+        };
+        if visible && !self.area_appids.iter().any(|&(bound, _)| bound == index) {
+            self.area_appids.push((index, appid));
         }
-        let appid = self.appid_for(id);
-        self.by_area.insert(id, appid);
-        if !self.area_appids.contains(&appid) {
-            self.area_appids.push(appid);
-        }
-        appid
+        index
     }
 }
 
@@ -821,8 +906,34 @@ fn grid_index(x: usize, y: usize, z: usize, width: usize, height: usize) -> usiz
     (z * height + y) * width + x
 }
 
+fn object_class_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
+    vm.objects.borrow().get(id as usize).map(|slot| slot.class_id)
+}
+
+fn object_created(vm: &Vm<'_>, id: u32) -> Option<u32> {
+    vm.objects.borrow().get(id as usize).map(|slot| slot.created)
+}
+
+fn object_visual_kind(vm: &Vm<'_>, id: u32) -> Option<u8> {
+    let slot = vm.objects.borrow().get(id as usize)?.clone();
+    let tag = vm.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0x20);
+    Some(visual_kind(vm, slot.class_id, tag))
+}
+
+fn object_area_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
+    let value = field_of(vm, id, Some(vm.loc_id_spatial))?;
+    (value.tag == 0x29 && value.data != u32::MAX).then_some(value.data)
+}
+
 /// Read the current VM state into a wire-serializable snapshot.
 pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
+    #[derive(Clone, Copy)]
+    struct VisualRecord {
+        created: u32,
+        id: u32,
+        is_area: bool,
+    }
+
     let fields = Fields {
         name: field_id(vm, "name"),
         icon: field_id(vm, "icon"),
@@ -830,21 +941,6 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         dir: field_id(vm, "dir"),
         layer: field_id(vm, "layer"),
         verbs: field_id(vm, "verbs"),
-    };
-    let mut builder = Builder {
-        vm,
-        resources,
-        fields,
-        next_appid: 5,
-        used_reserved: Vec::new(),
-        by_object: HashMap::new(),
-        old_bodies: HashMap::new(),
-        by_ver: HashMap::new(),
-        next_ver: 3,
-        by_key: HashMap::new(),
-        appearances: Vec::new(),
-        area_appids: Vec::new(),
-        by_area: HashMap::new(),
     };
 
     let (grid_w, grid_h, depth) = vm.world.grid.borrow().dimensions;
@@ -872,6 +968,18 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     let view_h = client_view.saturating_add(2);
     let win_w = client_view.saturating_add(10);
     let win_h = client_view.saturating_add(10);
+    let world_name = field_id(vm, "name")
+        .map(|id| text_of(vm, Some(vm.world.get(id))))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Rustyond Test".to_string());
+    let tile_w = vm.world.tile_w;
+    let tile_h = vm.world.tile_h;
+    let map_format = vm.world.map_format;
+    // Stock uses the lazy-eye camera descriptor (48) only when the map fits
+    // the viewport. Isometric maps suppress inview camera extras, but keep the
+    // normal projection descriptor (3) on a scrolling grid.
+    let map_scrolls = width >= view_w && height >= view_h;
+    let view_mode = if map_scrolls { 3 } else { 48 };
     let grid = vm.world.grid.borrow();
     let mut turfs = grid.turfs.clone();
     drop(grid);
@@ -879,79 +987,69 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         turfs.resize(width as usize * height as usize, vm.world.default_turf);
     }
 
-    let mut turf_appids = Vec::with_capacity(turfs.len());
-    let mut turf_area_index = Vec::with_capacity(turfs.len());
-    for &id in turfs.iter() {
-        if id == 0 || id == u32::MAX {
-            turf_appids.push(0xffff);
-            turf_area_index.push(0xffff);
-            continue;
+    // Split the map into the wire identity used in the grid and the VM object
+    // that stores it. Instances of the world's default turf share appid 0 with
+    // an empty cell; every other turf owns a creation-ordered appid.
+    let mut turf_object_ids = Vec::with_capacity(turfs.len());
+    let mut turf_default = Vec::with_capacity(turfs.len());
+    let mut turf_area_ids = vec![0u32; turfs.len()];
+    for (index, &id) in turfs.iter().enumerate() {
+        let empty = id == 0 || id == u32::MAX;
+        let default = empty || object_class_id(vm, id) == Some(vm.world.default_turf);
+        turf_default.push(default);
+        turf_object_ids.push(if default { 0 } else { id });
+        if let Some(area) = object_area_id(vm, id) {
+            turf_area_ids[index] = area;
         }
-        let appid = builder.appid_for(id);
-        let loc = field_of(vm, id, Some(vm.loc_id_spatial)).filter(|v| v.tag == 0x29);
-        if let Some(loc) = loc {
-            let area_appid = builder.area_appid(loc.data);
-            // The cell table stores area *indices* into the bind list.
-            let index = builder
-                .area_appids
-                .iter()
-                .position(|&a| a == area_appid)
-                .unwrap_or_else(|| {
-                    let index = builder.area_appids.len();
-                    builder.area_appids.push(area_appid);
-                    index
-                });
-            turf_area_index.push(index as u32);
-        } else {
-            turf_area_index.push(0xffff);
-        }
-        turf_appids.push(appid);
     }
 
-    // Movables live in turf contents. Collect every z plane: the per-client
-    // view filters to its own z, so a player who changes z does not need a new
-    // boot snapshot.
-    let mut objects = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    // Movables live in turf contents. Collect every z plane so a client that
+    // changes z does not need a new boot snapshot, then pick the mob whose class
+    // path names the player. Most worlds use the first mob when no such path
+    // exists. The player's own appearance is allocated after the client, so it
+    // is excluded from map appid allocation.
+    let mut movable_items = Vec::new();
+    let mut seen_movables = std::collections::HashSet::new();
     let mut player = None;
-    for z in 0..depth {
-        for y in 0..height {
-            for x in 0..width {
-                let index = grid_index(x as usize, y as usize, z as usize, width as usize, height as usize);
-                let Some(&turf) = turfs.get(index) else { continue };
-                let members = vm.contents.borrow().get(turf).to_vec();
-                for id in members {
-                    if id == 0 || id == u32::MAX || !seen.insert(id) {
-                        continue;
-                    }
-                    let objects_ref = vm.objects.borrow();
-                    let Some(slot) = objects_ref.get(id as usize) else { continue };
-                    let class_id = slot.class_id as usize;
-                    let tag = vm.class_tags_rc.get(class_id).copied().unwrap_or(0x20);
-                    let kind = visual_kind(vm, slot.class_id, tag);
-                    let is_player = kind == 0x08
-                        && vm.class_paths.get(class_id).is_some_and(|p| p.contains("player"));
-                    drop(objects_ref);
-                    if kind != 0x08 && kind != 0x09 {
-                        continue;
-                    }
-                    let appid = builder.appid_for(id);
-                    let dir = num_of(field_of(vm, id, builder.fields.dir), 2.0) as u8;
-                    let item = WireObject {
-                        object_id: id,
-                        reference: 0,
-                        appid,
-                        x: x as u16,
-                        y: y as u16,
-                        z: z as u16,
-                        dir,
-                        kind,
-                    };
-                    if kind == 0x08 && (player.is_none() || is_player) {
-                        player = Some(item.clone());
-                    }
-                    if !is_player {
-                        objects.push(item);
+    let mut player_score = 0u8;
+    {
+        let contents = vm.contents.borrow();
+        for z in 0..depth {
+            for y in 0..height {
+                for x in 0..width {
+                    let index = grid_index(x as usize, y as usize, z as usize, width as usize, height as usize);
+                    let Some(&turf) = turfs.get(index) else { continue };
+                    for id in contents.get(turf).to_vec() {
+                        if id == 0 || id == u32::MAX || !seen_movables.insert(id) {
+                            continue;
+                        }
+                        let Some(kind) = object_visual_kind(vm, id) else { continue };
+                        if kind != 0x08 && kind != 0x09 {
+                            continue;
+                        }
+                        let named_player = object_class_id(vm, id)
+                            .and_then(|class| vm.class_paths.get(class as usize))
+                            .is_some_and(|path| path.contains("player"));
+                        let dir = num_of(field_of(vm, id, fields.dir), 2.0) as u8;
+                        let item = WireObject {
+                            object_id: id,
+                            reference: 0,
+                            key: 0,
+                            appid: 0,
+                            x: x as u16,
+                            y: y as u16,
+                            z: z as u16,
+                            dir,
+                            kind,
+                        };
+                        if kind == 0x08 {
+                            let score = if named_player { 2 } else { 1 };
+                            if score > player_score {
+                                player = Some(item.clone());
+                                player_score = score;
+                            }
+                        }
+                        movable_items.push(item);
                     }
                 }
             }
@@ -961,6 +1059,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     let mut player = player.unwrap_or_else(|| WireObject {
         object_id: 0,
         reference: 0,
+        key: 1,
         appid: 0,
         x: (width / 2).saturating_sub(1),
         y: (height / 2).saturating_sub(1),
@@ -968,13 +1067,144 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         dir: DIR_SOUTH,
         kind: 0x08,
     });
-    // Allocate stable per-table record ids. Ids are per table (mobs and objs are
-    // numbered independently), so a contiguous run from 0 reproduces the
-    // single-object stock capture exactly.
+
+    // 0x0061 arms a square cache centred on the player and clamped to the
+    // world. Its footprint defines which atoms get an appearance body; atoms
+    // outside it still reserve a creation-ordered appid.
+    let span = view_w.saturating_add(10);
+    let half = span / 2;
+    let origin_x = player.x.saturating_sub(half).min(width.saturating_sub(span));
+    let origin_y = player.y.saturating_sub(half).min(height.saturating_sub(span));
+    let mut visible_objects = std::collections::HashSet::new();
+    let mut default_turf_used = false;
+    let mut default_area_used = false;
+    {
+        let contents = vm.contents.borrow();
+        for gy in 0..span {
+            for gx in 0..span {
+                let wx = origin_x as i32 + gx as i32;
+                let wy = origin_y as i32 + gy as i32;
+                if wx < 0 || wy < 0 || wx >= width as i32 || wy >= height as i32 {
+                    continue;
+                }
+                let index = grid_index(wx as usize, wy as usize, player.z as usize, width as usize, height as usize);
+                let Some(&turf) = turfs.get(index) else { continue };
+                if turf_default[index] {
+                    default_turf_used = true;
+                } else {
+                    visible_objects.insert(turf);
+                }
+                let area = turf_area_ids[index];
+                if area == 0 {
+                    default_area_used = true;
+                    visible_objects.insert(0);
+                } else if area != u32::MAX {
+                    visible_objects.insert(area);
+                }
+                for id in contents.get(turf).to_vec() {
+                    if id != 0 && id != u32::MAX {
+                        visible_objects.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    if player.object_id != 0 {
+        visible_objects.insert(player.object_id);
+    }
+
+    // One list, ordered by VM creation sequence, drives both appid allocation
+    // and compact area indexing. A hidden object keeps its id but gets no body.
+    let mut records = Vec::new();
+    let mut seen_records = std::collections::HashSet::new();
+    for index in 0..turfs.len() {
+        let turf = turfs[index];
+        if turf_default[index] {
+            continue;
+        }
+        if seen_records.insert((turf, false)) {
+            if let Some(created) = object_created(vm, turf) {
+                records.push(VisualRecord { created, id: turf, is_area: false });
+            }
+        }
+        let area = turf_area_ids[index];
+        let default_area = object_class_id(vm, area) == Some(vm.world.default_area);
+        if area != 0 && area != u32::MAX && !default_area && seen_records.insert((area, true)) {
+            if let Some(created) = object_created(vm, area) {
+                records.push(VisualRecord { created, id: area, is_area: true });
+            }
+        }
+    }
+    for item in &movable_items {
+        if item.object_id == player.object_id {
+            continue;
+        }
+        if seen_records.insert((item.object_id, false)) {
+            if let Some(created) = object_created(vm, item.object_id) {
+                records.push(VisualRecord { created, id: item.object_id, is_area: false });
+            }
+        }
+    }
+    records.sort_by_key(|record| (record.created, record.id, record.is_area));
+
+    let mut builder = Builder {
+        vm,
+        resources,
+        fields,
+        // Appids 0 and 1 are the implicit default turf and area. Stock starts
+        // its allocator at 2 even when neither default body is on the wire.
+        next_appid: 2,
+        by_object: HashMap::new(),
+        old_bodies: HashMap::new(),
+        by_key: HashMap::new(),
+        sent_appids: HashSet::new(),
+        default_turf_registered: false,
+        default_area_registered: false,
+        appearances: Vec::new(),
+        visible_objects,
+        area_appids: Vec::new(),
+        by_area: HashMap::from([(0, 0)]),
+        next_area_index: 1,
+    };
+    if default_turf_used {
+        builder.register_default_turf(true);
+    }
+    if default_area_used {
+        builder.register_default_area(true);
+    }
+    for record in records {
+        if record.is_area {
+            builder.area_appid(record.id);
+        } else {
+            builder.appid_for(record.id);
+        }
+    }
+
+    let mut turf_appids = Vec::with_capacity(turfs.len());
+    for &id in &turf_object_ids {
+        let appid = if id == 0 {
+            0
+        } else {
+            builder.by_object.get(&id).copied().unwrap_or(0xffff)
+        };
+        turf_appids.push(appid);
+    }
+    let mut turf_area_index = Vec::with_capacity(turf_area_ids.len());
+    for &area in &turf_area_ids {
+        turf_area_index.push(if area == u32::MAX { 0xffff } else { builder.area_appid(area) });
+    }
+
+    let mut objects: Vec<WireObject> = movable_items
+        .into_iter()
+        .filter(|item| item.object_id != player.object_id && builder.visible_objects.contains(&item.object_id))
+        .collect();
+    for object in &mut objects {
+        object.appid = builder.by_object.get(&object.object_id).copied().unwrap_or(0xffff);
+    }
     player.reference = 0;
     let mut next_obj = 0u32;
     let mut next_mob = 0u32;
-    for object in &mut objects {
+    for (index, object) in objects.iter_mut().enumerate() {
         if object.kind == 0x08 {
             object.reference = next_mob;
             next_mob = next_mob.saturating_add(1);
@@ -982,10 +1212,10 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
             object.reference = next_obj;
             next_obj = next_obj.saturating_add(1);
         }
+        object.key = (index as u16).saturating_add(1);
     }
+    player.key = objects.len() as u16 + 1;
 
-    // Stock DS re-sends the player's appearance whenever it turns, so prepare
-    // all four directional variants from the same VM-derived visual fields.
     let fields_copy = builder.fields;
     let mut player_name = if player.object_id != 0 {
         text_of(vm, field_of(vm, player.object_id, fields_copy.name))
@@ -1015,25 +1245,28 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     } else {
         Vec::new()
     };
-    let mut player_apps = HashMap::new();
-    for dir in [DIR_NORTH, DIR_SOUTH, DIR_EAST, DIR_WEST] {
-        let appid = builder.register_visual(
-            0x08,
-            player_name.clone(),
-            player_icon,
-            player_state.clone(),
-            dir,
-            player_layer,
-            VisualRole::Player(dir),
-            &player_verbs,
-        );
-        player_apps.insert(dir, appid);
-    }
-    player.appid = *player_apps.get(&player.dir).unwrap_or(&player.appid);
-    // The initial `0x0007` names the player's base record (flags 0x86), not a
-    // directional one; stock DD switches to the directional frames on the first
-    // movement. The eye block reports this same word, so it is also what
-    // `eye_flags` carries.
+    let client_verbs = verbs_for_class(vm, "/client");
+    // The initial bind order is client, one reserved id, then mob. Assigning
+    // the bodies directly keeps those ids distinct even if another atom shares
+    // the same visual key.
+    let client_appid = builder.alloc_appid();
+    builder.put_visual(
+        client_appid,
+        0x20,
+        "client".to_string(),
+        0xffff,
+        String::new(),
+        DIR_SOUTH,
+        0.0,
+        &client_verbs,
+        true,
+    );
+    builder.alloc_appid();
+    let player_appid = builder.alloc_appid();
+    // Stock DD's initial player record uses the non-directional mob template.
+    // The directional variants are only sent after the first movement. The
+    // atom flags in that record are also the word the initial `0x0007` eye
+    // block reports.
     let player_flags = if player.object_id != 0 {
         field_of(vm, player.object_id, field_id(vm, "appearance_flags"))
             .filter(|v| v.tag == 0x2a)
@@ -1043,22 +1276,59 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     } else {
         None
     };
-    let base_visual = player_apps.get(&player.dir).copied().unwrap_or(player.appid);
+    let player_flags = player_flags.unwrap_or(6);
+    let short = short_label(0x08, &player_state, &player_name);
+    let player_body = appearance(&AppearanceParams {
+        template: world::APP_MOB,
+        id: player_appid,
+        name: &player_name,
+        icon: player_icon,
+        icon_state: &player_state,
+        short: &short,
+        dir: player.dir,
+        layer: Some(player_layer),
+        verbs: &player_verbs,
+        aflags: Some(player_flags),
+        ..Default::default()
+    }).unwrap_or_else(|| world::APP_MOB.to_vec());
+    builder.appearances.push((player_appid, player_body));
+    builder.sent_appids.insert(player_appid);
+    let mut player_apps = HashMap::new();
+    for dir in [DIR_NORTH, DIR_SOUTH, DIR_EAST, DIR_WEST] {
+        player_apps.insert(dir, player_appid);
+    }
+    player.appid = player_appid;
 
-    let client_verbs = verbs_for_class(vm, "/client");
-    let client_appid = builder.register_visual(
-        0x20,
-        "client".to_string(),
-        0xffff,
-        String::new(),
-        DIR_SOUTH,
-        0.0,
-        VisualRole::Client,
-        &client_verbs,
-    );
-
-    let mut appearances = builder.appearances;
-    appearances.sort_by_key(|(id, _)| *id);
+    // Stock sends one player body, then the client, then the visible map atoms,
+    // and finally the area bodies that the 0x0020 trailer binds. Keep that
+    // grouping instead of sorting purely by appid.
+    builder.area_appids.sort_by_key(|(index, _)| *index);
+    builder.area_appids.dedup_by_key(|(index, _)| *index);
+    let mut area_body_ids: Vec<u32> = builder.area_appids.iter().map(|(_, appid)| *appid).collect();
+    area_body_ids.sort_unstable();
+    area_body_ids.dedup();
+    let area_body_set: std::collections::HashSet<u32> = area_body_ids.iter().copied().collect();
+    let mut map_body_ids: Vec<u32> = builder.appearances.iter()
+        .map(|(id, _)| *id)
+        .filter(|id| *id != client_appid && *id != player_appid && !area_body_set.contains(id))
+        .collect();
+    map_body_ids.sort_unstable();
+    map_body_ids.dedup();
+    let bodies: HashMap<u32, Vec<u8>> = builder.appearances.into_iter().collect();
+    let mut appearances = Vec::new();
+    let mut push_body = |id: u32| {
+        if let Some(body) = bodies.get(&id) {
+            appearances.push((id, body.clone()));
+        }
+    };
+    push_body(player_appid);
+    push_body(client_appid);
+    for id in map_body_ids {
+        push_body(id);
+    }
+    for id in area_body_ids {
+        push_body(id);
+    }
 
     WireWorld {
         width,
@@ -1068,17 +1338,22 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         win_h,
         view_w,
         view_h,
+        world_name,
         turf_ids: turfs,
         turf_appids,
         turf_area_index,
         area_appids: builder.area_appids,
         objects,
         player: player.clone(),
-        base_appid: base_visual,
+        base_appid: player_appid,
         player_apps,
         client_appid,
         appearances,
-        view_mode: world_num(vm, "map_format", 48.0) as u8,
+        allocated_appid_high: builder.next_appid,
+        view_mode,
+        tile_w,
+        tile_h,
+        map_format,
         glide_size: if player.object_id != 0 {
             num_of(field_of(vm, player.object_id, field_id(vm, "glide_size")), 0.0)
         } else {
@@ -1094,38 +1369,45 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         } else {
             2
         },
-        eye_flags: player_flags.unwrap_or(0x86),
+        eye_flags: player_flags,
     }
 }
 
 /// Read one client's live `screen` list into generated HUD frames.
-pub fn hud_from_vm(vm: &Vm<'_>, resources: &[ResourceFile], client_id: u32) -> WireHud {
-    hud_from_vm_with(vm, resources, client_id, None)
-}
-
-/// As `hud_from_vm`, but carry the previous snapshot's appids and versions so a
-/// runtime refresh matches stock DD: unchanged appearances keep their appid,
-/// changed ones get a fresh appid, and each atom keeps its `0x0076` version.
-pub fn hud_from_vm_with(
+///
+/// `appid_base` continues the world snapshot's allocator: stock DD gives screen
+/// atoms the first appearance ids after the client/mob pair. `ref_base` and
+/// `key_base` continue the snapshot's inview table, so screen atoms can share
+/// boot `0x0008` with map movables without colliding with their wire ids.
+pub fn hud_from_vm_with_bases(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     client_id: u32,
     previous: Option<&WireHud>,
+    appid_base: u32,
+    ref_base: u32,
+    key_base: u16,
 ) -> WireHud {
     let mut by_object = HashMap::new();
     let mut old_bodies = HashMap::new();
-    let mut by_ver = HashMap::new();
-    let mut next_appid = HUD_APPID_BASE;
-    let mut next_ver = 3u16;
+    let mut sent_appids = HashSet::new();
+    let mut hud_refs = HashMap::new();
+    let mut hud_keys = HashMap::new();
+    let mut next_appid = appid_base;
+    let mut next_ref = ref_base;
+    let mut next_key = key_base;
     if let Some(previous) = previous {
         for (appid, body) in &previous.appearances {
             old_bodies.insert(*appid, body.clone());
+            sent_appids.insert(*appid);
             next_appid = next_appid.max(appid.saturating_add(1));
         }
         for p in &previous.placements {
-            by_object.insert(p.ref_id, p.appid);
-            by_ver.insert(p.ref_id, p.ver);
-            next_ver = next_ver.max(p.ver.saturating_add(1));
+            by_object.insert(p.object_id, p.appid);
+            hud_refs.insert(p.object_id, p.ref_id);
+            hud_keys.insert(p.object_id, p.key);
+            next_ref = next_ref.max(p.ref_id.saturating_add(1));
+            next_key = next_key.max(p.key.saturating_add(1));
         }
     }
     let mut builder = Builder {
@@ -1133,15 +1415,17 @@ pub fn hud_from_vm_with(
         resources,
         fields: Fields::default(),
         next_appid,
-        used_reserved: Vec::new(),
         by_object,
         old_bodies,
-        by_ver,
-        next_ver,
         by_key: HashMap::new(),
+        sent_appids,
+        default_turf_registered: false,
+        default_area_registered: false,
         appearances: Vec::new(),
+        visible_objects: HashSet::new(),
         area_appids: Vec::new(),
         by_area: HashMap::new(),
+        next_area_index: 1,
     };
     let Some(screen) = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28) else {
         return WireHud::default();
@@ -1152,8 +1436,21 @@ pub fn hud_from_vm_with(
         if item.tag != 0x29 {
             continue;
         }
-        if let Some((appid, ver, kind, icon)) = builder.register_hud(item.data) {
-            placements.push(WireHudPlacement { ref_id: item.data, ver, appid, kind, icon });
+        let object_id = item.data;
+        let ref_id = *hud_refs.entry(object_id).or_insert_with(|| {
+            let id = next_ref;
+            next_ref = next_ref.saturating_add(1);
+            id
+        });
+        let key = *hud_keys.entry(object_id).or_insert_with(|| {
+            let key = next_key;
+            next_key = next_key.saturating_add(1);
+            key
+        });
+        if let Some((appid, kind, icon)) = builder.register_hud(object_id) {
+            // Stock's `0x0076` version is the same generation key published in
+            // boot `0x0008` for that inview record.
+            placements.push(WireHudPlacement { object_id, ref_id, key, ver: key, appid, kind, icon });
         }
     }
     builder.appearances.sort_by_key(|(id, _)| *id);
@@ -1161,7 +1458,12 @@ pub fn hud_from_vm_with(
 }
 
 fn encode_rle(w: &mut Writer, ids: &[u32]) {
-    let mut last = 0xffffu32;
+    // The decoder holds a current value. Stock DD emits that value once per
+    // chunk (up to 256 cells), followed by a repeat marker for the remaining
+    // cells in the chunk. It only omits the very first literal when the value
+    // already equals the decoder's initial 0xffff.
+    let mut current = 0xffffu32;
+    let mut emitted = false;
     let mut i = 0usize;
     while i < ids.len() {
         let value = ids[i];
@@ -1170,19 +1472,21 @@ fn encode_rle(w: &mut Writer, ids: &[u32]) {
             run += 1;
         }
         let mut remaining = run;
-        // Stock RLE omits the explicit value when it equals the decoder's
-        // initial 0xffff, which is what the all-overlay 0x0020 run uses. The
-        // implicit first cell still counts towards this run.
-        if last != value {
-            w.u32le(value);
-        }
-        remaining -= 1;
+        let mut first_chunk = true;
         while remaining > 0 {
+            let omit_literal = first_chunk && !emitted && value == current;
+            if !omit_literal {
+                w.u32le(value);
+            }
             let n = remaining.min(256);
-            w.u32le(0xffff_ffff).u8((n - 1) as u8);
+            if n > 1 {
+                w.u32le(0xffff_ffff).u8((n - 2) as u8);
+            }
             remaining -= n;
+            first_chunk = false;
         }
-        last = value;
+        current = value;
+        emitted = true;
         i += run;
     }
 }
@@ -1233,15 +1537,16 @@ impl WireWorld {
         cells
     }
 
-    /// Top-left of the square map cache. Stock DD leaves `view` tiles between
-    /// the cache top and the player, then clamps the cache to the world edges.
+    /// Top-left of the square map cache. Stock DD centres the expanded cache on
+    /// the player with `span / 2`, then clamps it to the world edges.
     fn origin(&self, x: u16, y: u16) -> (u16, u16) {
         let span = self.map_span();
+        let half = span / 2;
         let max_x = self.width.saturating_sub(span);
         let max_y = self.height.saturating_sub(span);
         (
-            x.saturating_sub(self.view_w).min(max_x),
-            y.saturating_sub(self.view_w).min(max_y),
+            x.saturating_sub(half).min(max_x),
+            y.saturating_sub(half).min(max_y),
         )
     }
 
@@ -1269,14 +1574,14 @@ impl WireWorld {
         let (ox, oy) = self.origin(x, y);
         let cells = self.footprint(ox, oy);
         let mut w = Writer::with_capacity(cells.len() * 5 + 16);
-        w.u16le(ox).u16le(oy);
-        // Unlike 0x0061, 0x0020 has no layer/z field: the cells belong to the z
-        // of the refresh that armed this grid.
+        // Unlike 0x0061, 0x0020 has no origin or layer header. The footprint
+        // armed by the preceding 0x0061 is implicit; the first word here is the
+        // first RLE value.
         let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.area_index(cx, cy, z)).collect();
         encode_rle(&mut w, &ids);
         w.u16le(self.area_appids.len().min(0xffff) as u16);
-        for (index, &appid) in self.area_appids.iter().enumerate() {
-            w.u32le(index as u32).u32le(appid);
+        for &(area_id, appid) in &self.area_appids {
+            w.u32le(area_id).u32le(appid);
         }
         w.into_vec()
     }
@@ -1366,11 +1671,46 @@ impl WireWorld {
 
     /// Highest appearance id currently in use, for allocating dynamic updates.
     pub fn next_appid(&self) -> u32 {
-        self.appearances.iter().map(|(id, _)| *id).max().unwrap_or(4) + 1
+        self.allocated_appid_high
+    }
+
+    /// Generate one client's HUD snapshot in this world's id space. Screen atoms
+    /// continue both the appearance allocator and the inview table after the
+    /// boot map objects, which is why stock can place them in `0x0008`.
+    pub fn hud_from_vm(
+        &self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        client_id: u32,
+        previous: Option<&WireHud>,
+    ) -> WireHud {
+        let player_key = if self.player.key != 0 { self.player.key } else { self.objects.len() as u16 + 1 };
+        hud_from_vm_with_bases(
+            vm,
+            resources,
+            client_id,
+            previous,
+            self.allocated_appid_high,
+            self.objects.len() as u32,
+            player_key.saturating_add(1),
+        )
     }
 
     pub fn player_appid(&self, dir: u8) -> u32 {
         self.player_apps.get(&dir).copied().unwrap_or(self.player.appid)
+    }
+
+    /// Whether the camera can move over the map. Vision bounds still follow
+    /// this even when the inview camera extras are suppressed by map format.
+    fn scrolls(&self) -> bool {
+        self.width >= self.view_w && self.height >= self.view_h
+    }
+
+    /// Initial `0x0007` flags. Isometric maps suppress the two camera-extra
+    /// fields exactly like a map that fits the viewport, but keep the scrolling
+    /// vision bounds.
+    fn initial_worldstate_flags(&self) -> u8 {
+        if self.map_format == MAP_ISOMETRIC || !self.scrolls() { 0xe7 } else { 0xff }
     }
 
     /// Half-extent of the client view after it has been clamped to a map that
@@ -1433,10 +1773,10 @@ impl WireWorld {
         let mut w = Writer::with_capacity(if initial { 128 } else { 77 });
         // Flag bits: 0x02 X axis, 0x04 Y axis, 0x06 eye block, 0x20 sight,
         // 0x40 DM value, 0x80 vision sub-block. The initial frame also carries
-        // 0x08/0x10 (the view's origin tile) when the map can scroll.
-        let scrolls = self.width >= self.view_w && self.height >= self.view_h;
+        // 0x08/0x10 (the view's origin tile) for a scrolling non-isometric map.
+        let scrolls = self.scrolls();
         let flags: u8 = if initial {
-            if scrolls { 0xff } else { 0xe7 }
+            self.initial_worldstate_flags()
         } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 {
             0x05
         } else {
@@ -1455,7 +1795,8 @@ impl WireWorld {
             w.u8(state.view_mode);
             let flags32 = if initial { state.eye_flags } else { state.moving_flags };
             w.u32le(flags32).u32le(0);
-            w.f32le(state.glide_size).f32le(32.0);
+            // The eye descriptor's step size is the world's tile width.
+            w.f32le(state.glide_size).f32le(self.tile_w as f32);
             // The eye descriptor's trailing pair is the player's current tile.
             w.u16le(x).u16le(y);
         }
@@ -1490,7 +1831,10 @@ impl WireWorld {
         }
         // Object arrays: only the player's record. The initial frame adds a
         // zeroed pixel record; movement frames carry only the four arrays.
-        let key: u16 = 2;
+        // Generation key of the player's mob record. Stock allocates the key
+        // after any visible movable records already placed in the inview table;
+        // a map with an /obj gets key 2, a bare map gets key 1.
+        let key: u16 = if self.player.key != 0 { self.player.key } else { self.objects.len() as u16 + 1 };
         w.u8(0); // new
         for array in 0..4 {
             w.u8(1);
@@ -1520,7 +1864,54 @@ impl WireWorld {
         self.inview_frames(&items).into_iter().next().unwrap_or_default()
     }
 
-    fn visible_objects(&self, x: u16, y: u16, z: u16) -> Vec<&WireObject> {
+    /// Boot-only variant of `0x0008`. Stock DD's first inview frame declares
+    /// the eye's two camera arrays before the ordinary movable records; later
+    /// movement frames use the shorter form. An empty boot frame still carries
+    /// those declarations followed by eleven zero bytes.
+    pub fn initial_inview_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
+        let items = self.visible_objects(x, y, z);
+        self.initial_inview_body_for(&items)
+    }
+
+    /// As `initial_inview_body`, with an explicit item list. Boot HUD atoms are
+    /// appended to the map movables here so one frame declares both.
+    pub fn initial_inview_body_for(&self, items: &[&WireObject]) -> Vec<u8> {
+        let body = self.inview_frames(items).into_iter().next().unwrap_or_default();
+        // Stock's header depends on the camera and map format. A world that
+        // fits the view and an isometric world use the short form; other
+        // scrolling projections declare the camera extras.
+        let mut out = if !self.scrolls() || self.map_format == MAP_ISOMETRIC {
+            vec![0x01]
+        } else {
+            // Minimal captures show the same camera-extras header with and
+            // without boot HUD records; screen atoms only change the body.
+            vec![0x07, 0x03, 0x00, 0x03, 0x00]
+        };
+        out.extend_from_slice(body.get(1..).unwrap_or(&[]));
+        if items.is_empty() {
+            out.extend_from_slice(&[0, 0]);
+        }
+        out
+    }
+
+    /// Replace the name cstring in a `0x0026` body. Login identity is only known
+    /// when the burst is released, after the snapshot has been built.
+    pub fn appearance_with_name(body: &[u8], name: &str) -> Vec<u8> {
+        if body.len() < 5 {
+            return body.to_vec();
+        }
+        let end = body[4..].iter().position(|&b| b == 0).map(|n| n + 4).unwrap_or(body.len());
+        let mut out = Vec::with_capacity(body.len() + name.len());
+        out.extend_from_slice(&body[..4]);
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        if end < body.len() {
+            out.extend_from_slice(&body[end + 1..]);
+        }
+        out
+    }
+
+    pub fn visible_objects(&self, x: u16, y: u16, z: u16) -> Vec<&WireObject> {
         let (ox, oy) = self.origin(x, y);
         self.objects.iter()
             .filter(|o| {
@@ -1552,23 +1943,23 @@ impl WireWorld {
                 w.u8(0); // new: `pos` creates the record
                 w.u8(chunk.len() as u8);
                 for o in chunk {
-                    w.u32le(o.reference).u16le(1).u16le(o.x).u16le(o.y).u16le(o.z);
+                    w.u32le(o.reference).u16le(o.key).u16le(o.x).u16le(o.y).u16le(o.z);
                 }
                 w.u8(chunk.len() as u8);
                 for o in chunk {
-                    w.u32le(o.reference).u16le(1).u32le(0xffff);
+                    w.u32le(o.reference).u16le(o.key).u32le(0xffff);
                 }
                 w.u8(chunk.len() as u8);
                 for o in chunk {
-                    w.u32le(o.reference).u16le(1).u8(o.dir);
+                    w.u32le(o.reference).u16le(o.key).u8(o.dir);
                 }
                 w.u8(chunk.len() as u8);
                 for o in chunk {
-                    w.u32le(o.reference).u16le(1).u32le(o.appid);
+                    w.u32le(o.reference).u16le(o.key).u32le(o.appid);
                 }
                 w.u8(chunk.len() as u8);
                 for o in chunk {
-                    w.u32le(o.reference).u16le(1).u16le(0).u16le(0).u16le(0).u16le(0);
+                    w.u32le(o.reference).u16le(o.key).u16le(0).u16le(0).u16le(0).u16le(0);
                 }
                 w.u8(0).u8(0).u8(0).u8(0).u8(0);
                 w.into_vec()
@@ -1583,7 +1974,9 @@ mod tests {
 
     #[test]
     fn hud_records_match_stock_wire_layout() {
-        let p = WireHudPlacement { ref_id: 7, ver: 3, appid: 0x2000, kind: 2, icon: 11 };
+        let p = WireHudPlacement {
+            object_id: 1, ref_id: 7, key: 9, ver: 3, appid: 0x2000, kind: 2, icon: 11,
+        };
         assert_eq!(
             p.body(2),
             [2, 0x0e, 0, 2, 7, 0, 0, 0, 3, 0, 0, 0x20, 0, 0]
@@ -1593,7 +1986,7 @@ mod tests {
             [1, 9, 0, 0, 0, 0, 0, 1, 0, 1, 18, 0, 4, 0, 0, 0, 1, 0]
         );
         let hud = WireHud {
-            placements: vec![p, WireHudPlacement { ref_id: 8, ..p }],
+            placements: vec![p, WireHudPlacement { object_id: 2, ref_id: 8, key: 10, ..p }],
             ..WireHud::default()
         };
         assert_eq!(
@@ -1607,8 +2000,10 @@ mod tests {
 
     #[test]
     fn hud_diff_matches_stock_mixed_frames() {
-        let p = |ref_id, ver, appid| WireHudPlacement {
-            ref_id,
+        let p = |id: u32, ver: u16, appid: u32| WireHudPlacement {
+            object_id: id,
+            ref_id: id,
+            key: id as u16 + 2,
             ver,
             appid,
             kind: 2,
@@ -1681,6 +2076,21 @@ mod tests {
     }
 
     #[test]
+    fn map_format_controls_camera_extras() {
+        let mut world = capture_defaults();
+        world.width = 25;
+        world.height = 25;
+        world.view_w = 17;
+        world.view_h = 17;
+        assert_eq!(world.worldstate_body(12, 12, 0, DIR_SOUTH, true)[0], 0xff);
+        assert_eq!(&world.initial_inview_body_for(&[])[..5], &[0x07, 0x03, 0x00, 0x03, 0x00]);
+
+        world.map_format = MAP_ISOMETRIC;
+        assert_eq!(world.worldstate_body(12, 12, 0, DIR_SOUTH, true)[0], 0xe7);
+        assert_eq!(&world.initial_inview_body_for(&[])[..1], &[0x01]);
+    }
+
+    #[test]
     fn origin_is_clamped_to_world() {
         let world = WireWorld {
             width: 12,
@@ -1691,9 +2101,9 @@ mod tests {
             view_w: 13,
             view_h: 13,
             turf_appids: vec![0xffff; 144],
-            area_appids: vec![1],
+            area_appids: vec![(0, 1)],
             objects: Vec::new(),
-            player: WireObject { object_id: 0, reference: 0, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
@@ -1715,9 +2125,9 @@ mod tests {
             view_w: 17,
             view_h: 17,
             turf_appids: vec![0xffff; 25 * 32],
-            area_appids: vec![1],
+            area_appids: vec![(0, 1)],
             objects: Vec::new(),
-            player: WireObject { object_id: 0, reference: 0, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
+            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
             base_appid: 8,
             player_apps: HashMap::from([(DIR_SOUTH, 8)]),
             client_appid: 4,
@@ -1740,9 +2150,9 @@ mod tests {
             view_w: 15,
             view_h: 15,
             turf_appids: vec![0xffff; 144],
-            area_appids: vec![1],
+            area_appids: vec![(0, 1)],
             objects: Vec::new(),
-            player: WireObject { object_id: 0, reference: 0, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
@@ -1764,20 +2174,25 @@ mod tests {
             win_h: 0,
             view_w: 0,
             view_h: 0,
+            world_name: "Rustyond Test".to_string(),
             turf_ids: Vec::new(),
             turf_appids: Vec::new(),
             turf_area_index: Vec::new(),
             area_appids: Vec::new(),
             objects: Vec::new(),
             player: WireObject {
-                object_id: 0, reference: 0, appid: 0,
+                object_id: 0, reference: 0, key: 1, appid: 0,
                 x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
             },
             base_appid: 0,
             player_apps: HashMap::new(),
             client_appid: 0,
             appearances: Vec::new(),
+            allocated_appid_high: 11,
             view_mode: 48,
+            tile_w: 32,
+            tile_h: 32,
+            map_format: MAP_TOPDOWN,
             glide_size: 0.0,
             sight: 0,
             see_in_dark: 2,
@@ -1796,12 +2211,13 @@ mod tests {
             view_h: 15,
             turf_ids: vec![1; 144],
             turf_appids: vec![2; 144],
-            // The stock 0x0020 capture carries an all-0xffff area-index run.
-            turf_area_index: vec![0xffff; 144],
-            area_appids: vec![1],
+            // The stock 0x0020 capture carries an all-default-area run.
+            turf_area_index: vec![0; 144],
+            area_appids: vec![(0, 1)],
             objects: vec![WireObject {
                 object_id: 1,
                 reference: 0,
+                key: 1,
                 appid: 3,
                 x: 8,
                 y: 5,
@@ -1809,7 +2225,7 @@ mod tests {
                 dir: DIR_SOUTH,
                 kind: 0x09,
             }],
-            player: WireObject { object_id: 0, reference: 0, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
+            player: WireObject { object_id: 0, reference: 0, key: 2, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
             base_appid: 7,
             player_apps: HashMap::from([
                 (DIR_NORTH, 10),

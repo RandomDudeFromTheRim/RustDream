@@ -15,7 +15,7 @@ use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
 use super::view::ClientView;
-use super::wire::{WireHud, WireHudDiff, WireWorld};
+use super::wire::{WireHud, WireHudDiff, WireObject, WireWorld};
 use super::world;
 
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
@@ -25,8 +25,6 @@ const RES_CHUNK: usize = 512 * 1024;
 /// frame DreamSeeker has no repaint interval and leaves the map control black.
 const INIT_TIMING_50_50: &[u8] = &[0x32, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00];
 const INIT_TIMING_50_10: &[u8] = &[0x32, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00];
-/// 32x32 tiles with the tile-size word stock DD sends for a full world.
-const INIT_TILE_SIZE_TG: &[u8] = &[0x20, 0x00, 0x20, 0x00, 0x02, 0x00];
 /// Stock DreamSeeker holds a skin-dependent winget for up to three seconds and
 /// then refuses it with an empty answer. Mirror that deadline so a proc parked
 /// on a query the desktop client never answers cannot stall the UI forever.
@@ -87,6 +85,19 @@ fn login_ckey(body: &[u8]) -> String {
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
     let key = String::from_utf8_lossy(&body[..end]).trim().to_string();
     if key.is_empty() || key == "/" { "Guest".to_owned() } else { key }
+}
+
+/// DreamSeeker's unauthenticated key is `Guest-<computer id>`. The login body
+/// used by our captures has the fixed guest computer id below; named accounts
+/// keep their key.
+const GUEST_COMPUTER_ID: &str = "3600859478";
+
+fn login_display_key(ckey: &str) -> String {
+    if ckey == "Guest" {
+        format!("Guest-{GUEST_COMPUTER_ID}")
+    } else {
+        ckey.to_owned()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +267,8 @@ struct Client {
     pending_world: bool,
     self_ref: u32,
     ckey: String,
+    /// The key DS uses as the mob's display name in `0x0026`.
+    display_key: String,
     build: u32,
     vm_client: Option<u32>,
 }
@@ -292,6 +305,7 @@ impl Client {
             pending_world: false,
             self_ref: 0,
             ckey: String::new(),
+            display_key: String::new(),
             build: 0,
             vm_client: None,
         }
@@ -480,9 +494,19 @@ impl Server {
         true
     }
 
+    fn reserve_hud_appids(&mut self, hud: &WireHud) {
+        let high = hud.appearances.iter()
+            .map(|(id, _)| *id)
+            .chain(hud.placements.iter().map(|p| p.appid))
+            .max()
+            .unwrap_or(0);
+        self.next_dynamic_appid = self.next_dynamic_appid.max(high.saturating_add(1));
+    }
+
     /// Install a fresh generated `client.screen` snapshot for one connection.
     /// Call this before releasing the world burst.
     pub fn set_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
+        self.reserve_hud_appids(&hud);
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
@@ -503,10 +527,29 @@ impl Server {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
+        self.reserve_hud_appids(&hud);
         // The first batch belongs in the world burst, which sends it as op 2
-        // exactly once.
+        // exactly once. A tick refresh can regenerate the HUD before that
+        // burst runs; unchanged atoms then have no new bodies, so keep the
+        // pending bodies for every appid the placements still reference.
         if !self.clients[idx].sent_refresh {
-            self.clients[idx].hud = Some(hud);
+            let referenced: std::collections::HashSet<u32> = hud.placements.iter()
+                .map(|p| p.appid).collect();
+            let mut appearances: Vec<(u32, Vec<u8>)> = self.clients[idx].hud.as_ref()
+                .map(|old| old.appearances.iter()
+                    .filter(|(id, _)| referenced.contains(id))
+                    .cloned()
+                    .collect())
+                .unwrap_or_default();
+            for (id, body) in &hud.appearances {
+                if let Some(slot) = appearances.iter_mut().find(|(old, _)| old == id) {
+                    slot.1 = body.clone();
+                } else {
+                    appearances.push((*id, body.clone()));
+                }
+            }
+            appearances.sort_by_key(|(id, _)| *id);
+            self.clients[idx].hud = Some(WireHud { appearances, ..hud });
             return true;
         }
         let old = self.clients[idx].hud.clone();
@@ -714,7 +757,7 @@ impl Server {
             let mut icon = 0xffffu32;
             let mut found = false;
             if let Some(hud) = &c.hud {
-                if let Some(p) = hud.placements.iter().find(|p| p.ref_id == object) {
+                if let Some(p) = hud.placements.iter().find(|p| p.object_id == object) {
                     target_kind = p.kind;
                     ref_id = p.ref_id;
                     aux = p.ver;
@@ -1019,13 +1062,13 @@ impl Server {
             {
                 client.last_keepalive = Instant::now();
                 client.keepalive = client.keepalive.wrapping_add(1);
-                // Re-send the current eye position: a zeroed 0x0007 moves the
-                // viewport to (0,0) and scrolls the map out of view.
-                let body = keepalive_snapshot
-                    .as_ref()
-                    .map(|w| w.worldstate_body(client.player_x, client.player_y, client.player_z, client.player_dir, true))
-                    .unwrap_or_else(|| vec![0u8; 12]);
-                client.send(S2C_WORLDSTATE, &body);
+                // Stock DD does not repeat 0x0007 on its idle tick. Sending a
+                // full eye frame here moves the viewport back to the boot tile
+                // after every movement and leaves stray world-state records in
+                // the client; the boot frame already established the eye.
+                if keepalive_snapshot.is_none() {
+                    client.send(S2C_WORLDSTATE, &[0u8; 12]);
+                }
             }
             if let Err(e) = client.flush() {
                 if wire_log_enabled() {
@@ -1149,6 +1192,7 @@ impl Server {
             let c = &mut self.clients[idx];
             c.phase = Phase::Active;
             c.ckey = login_ckey(body);
+            c.display_key = login_display_key(&c.ckey);
             c.log(format!("login 0x1a ckey={:?} ({} bytes)", c.ckey, body.len()));
         }
         let c = &self.clients[idx];
@@ -1225,7 +1269,7 @@ impl Server {
             c.send(0x003e, world::INIT_BOUNDS_1);
             c.send(0x008d, world::INIT_EMPTY_8D);
             c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
-            c.send(0x0072, world::INIT_WORLD_INFO);
+            c.send(0x0072, &world_info("Rustyond Test"));
             c.send(S2C_SELFREF, world::INIT_SELF_REF);
             c.send(S2C_APPEARANCE, world::APP_MOB);
             c.send(S2C_REFBIND, world::BIND_MOB);
@@ -1248,17 +1292,56 @@ impl Server {
             let c = &self.clients[idx];
             (c.player_x, c.player_y, c.player_z, c.player_dir)
         };
-        let mut appearances: Vec<(u32, Vec<u8>)> = snapshot.appearances.clone();
-        appearances.sort_by_key(|(id, _)| *id);
-        // HUD appearances ride with the map ones so the client has every appid
-        // before the `0x0076` placement that names them.
-        if let Some(hud) = &self.clients[idx].hud {
-            for (appid, body) in &hud.appearances {
-                if !appearances.iter().any(|(id, _)| id == appid) {
-                    appearances.push((*appid, body.clone()));
-                }
-            }
-        }
+        let player_appid = snapshot.player.appid;
+        let client_appid = snapshot.client_appid;
+        let area_appids: std::collections::HashSet<u32> = snapshot.area_appids.iter()
+            .map(|(_, appid)| *appid)
+            .collect();
+        let turf_appids: std::collections::HashSet<u32> = snapshot.turf_appids.iter()
+            .copied()
+            .collect();
+        let mut map_bodies: Vec<(u32, Vec<u8>)> = snapshot.appearances.iter()
+            .filter(|(id, _)| *id != player_appid && *id != client_appid && !area_appids.contains(id))
+            .cloned()
+            .collect();
+        map_bodies.sort_by_key(|(id, _)| *id);
+        // Stock publishes appearances at the point the matching grid is built:
+        // turfs before 0x0061, areas before 0x0020, and loose movables after it.
+        let mut turf_bodies: Vec<(u32, Vec<u8>)> = map_bodies.iter()
+            .filter(|(id, _)| turf_appids.contains(id))
+            .cloned()
+            .collect();
+        let mut obj_bodies: Vec<(u32, Vec<u8>)> = map_bodies.iter()
+            .filter(|(id, _)| !turf_appids.contains(id))
+            .cloned()
+            .collect();
+        let mut area_bodies: Vec<(u32, Vec<u8>)> = snapshot.appearances.iter()
+            .filter(|(id, _)| area_appids.contains(id))
+            .cloned()
+            .collect();
+        turf_bodies.sort_by_key(|(id, _)| *id);
+        obj_bodies.sort_by_key(|(id, _)| *id);
+        area_bodies.sort_by_key(|(id, _)| *id);
+        // Stock publishes the screen atoms with the rest of the boot burst:
+        // their appearances and 0x0076 records come before the map grids, and
+        // their sentinel-position inview records share the first 0x0008 frame.
+        let hud_snapshot = self.clients[idx].hud.clone();
+        let hud_objects: Vec<WireObject> = hud_snapshot.as_ref()
+            .map(|hud| hud.placements.iter().map(|p| WireObject {
+                object_id: p.object_id,
+                reference: p.ref_id,
+                key: p.key,
+                appid: p.appid,
+                x: u16::MAX,
+                y: u16::MAX,
+                z: u16::MAX,
+                dir: 2,
+                kind: p.kind,
+            }).collect())
+            .unwrap_or_default();
+        let mut inview_items = snapshot.visible_objects(x, y, z);
+        inview_items.extend(hud_objects.iter());
+        let display_key = self.clients[idx].display_key.clone();
 
         let skin = self.config.skin.clone();
         let hub = self.config.hub.clone();
@@ -1276,48 +1359,70 @@ impl Server {
         // Timing and tile size must precede the viewport grids or DreamSeeker
         // never starts its repaint timer.
         c.send(0x0037, INIT_TIMING_50_50);
-        c.send(0x00c8, INIT_TILE_SIZE_TG);
+        c.send(0x00c8, &tile_size(snapshot.tile_w, snapshot.tile_h, snapshot.map_format));
         c.send(0x003e, &snapshot.bounds_body(false));
         if script.is_empty() {
             c.send(0x008d, world::INIT_EMPTY_8D);
         } else {
             c.send(0x008d, &script);
         }
+        // Stock always declares the skin before world info. An empty body tells
+        // DreamSeeker to load its default interface; without it the client
+        // creates its windows hidden and never shows the map.
         if !skin.is_empty() {
             c.send(S2C_SKIN_TEXT, &skin_text(&skin, &hub, None));
+        } else {
+            c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
         }
-        c.send(0x0072, world::INIT_WORLD_INFO);
+        c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(0x0037, INIT_TIMING_50_10);
         c.send(S2C_SELFREF, &snapshot.self_ref_body());
-        for (_, body) in &appearances {
-            c.send(S2C_APPEARANCE, body);
+        if let Some(body) = snapshot.appearance_body(player_appid) {
+            let body = WireWorld::appearance_with_name(body, &display_key);
+            c.send(S2C_APPEARANCE, &body);
         }
         c.send(S2C_REFBIND, &snapshot.refbind_body());
-        c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
-        c.send(0x003e, &snapshot.bounds_body(true));
-        c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, z));
-        c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, z));
-        c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
-        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, z, dir, true));
-        let hud_batch = self.clients[idx].hud.as_ref().map(|hud| hud.placement_body(2));
-        if let Some(body) = hud_batch {
-            let c = &mut self.clients[idx];
-            c.send(S2C_HUD, &body);
-            c.hud_sent = true;
+        if let Some(body) = snapshot.appearance_body(client_appid) {
+            c.send(S2C_APPEARANCE, body);
         }
-        let c = &mut self.clients[idx];
+        c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
+        if let Some(hud) = &hud_snapshot {
+            for (_, body) in &hud.appearances {
+                c.send(S2C_APPEARANCE, body);
+            }
+            let body = hud.placement_body(2);
+            if !body.is_empty() {
+                c.send(S2C_HUD, &body);
+                c.hud_sent = true;
+            }
+        }
+        c.send(0x003e, &snapshot.bounds_body(true));
+        for (_, body) in &turf_bodies {
+            c.send(S2C_APPEARANCE, body);
+        }
+        c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, z));
+        for (_, body) in &area_bodies {
+            c.send(S2C_APPEARANCE, body);
+        }
+        c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, z));
+        for (_, body) in &obj_bodies {
+            c.send(S2C_APPEARANCE, body);
+        }
+        c.send(S2C_INVIEW, &snapshot.initial_inview_body_for(&inview_items));
+        c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, z, dir, true));
         c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
         for frame in &verb_frames {
             c.send(0x0011, frame);
         }
         c.last_keepalive = Instant::now();
         c.view_objects = snapshot.visible_ids(x, y, z);
+        c.view_sent = Some(c.view.clone().unwrap_or_else(|| ClientView::new(&snapshot)));
         if wire_log_enabled() {
             c.log(format!(
                 "world burst: {}x{} spawn=({x},{y}) {} appearances, {} verbs",
                 snapshot.width,
                 snapshot.height,
-                appearances.len(),
+                map_bodies.len() + area_bodies.len() + 2,
                 verb_frames.len()
             ));
         }
@@ -1420,13 +1525,20 @@ impl Server {
                 self.send_world_burst(idx);
             }
             0x000d => {
-                // The fallback path used by protocol tests (no VM) needs the
-                // matching refbind and 0x0018 here.
-                if self.world.is_none() {
-                    let c = &mut self.clients[idx];
+                // Stock DD repeats the self mob binding once the client reports
+                // itself ready. The no-VM fixture uses a captured body; a live
+                // world uses the player appid from its own snapshot.
+                let world = self.world.clone();
+                let has_world = world.is_some();
+                let c = &mut self.clients[idx];
+                if let Some(world) = world.filter(|_| c.sent_refresh) {
+                    c.send(S2C_REFBIND, &world.refbind_body());
+                } else if !has_world {
                     c.send(S2C_REFBIND, world::BIND_MOB);
-                    c.send(0x0018, &[]);
+                } else {
+                    return;
                 }
+                c.send(0x0018, &[]);
             }
             C2S_TOPIC => {
                 let href = topic_href(body);

@@ -123,6 +123,38 @@ pub fn world_config(flags: u32, resource_count: u32, build: u32) -> Vec<u8> {
     body
 }
 
+/// 0x00c8: `[icon_w u16][icon_h u16][map_format u16]`. The map format is the
+/// raw DM constant, so `TILED_ICON_MAP` is `0x8000`.
+pub fn tile_size(tile_w: u16, tile_h: u16, map_format: u16) -> Vec<u8> {
+    let mut w = Writer::with_capacity(6);
+    w.u16le(tile_w).u16le(tile_h).u16le(map_format);
+    w.finish()
+}
+
+/// Stable 32-character resource digest stock DD sends after `default`.
+const WORLD_INFO_DIGEST: &[u8; 32] =
+    b"2f31c93010025e78848bc03c067da24f";
+
+/// 0x0072: world info. The leading cstring is the live `world.name`; the four
+/// bytes after the `SR` block are process-specific in stock DD and DreamSeeker
+/// ignores them, so a fixed value is sufficient.
+pub fn world_info(name: &str) -> Vec<u8> {
+    let mut w = Writer::with_capacity(name.len() + 77);
+    w.cstr(name);
+    w.cstr("SR");
+    w.raw(&[0; 9]);
+    w.u32le(0x13d4_f712);
+    w.raw(&[0x01, 0x00, 0x00]);
+    w.cstr("default");
+    w.raw(&[0x04, 0x02, 0x00, 0x00]);
+    w.u32le(2);
+    w.u32le(1);
+    w.raw(WORLD_INFO_DIGEST);
+    w.u8(0);
+    w.raw(&[0x04, 0x02, 0x00, 0x00]);
+    w.into_vec()
+}
+
 /// 0x00ef: the world skin by resource id. 0xffffffff means no .dmf skin.
 /// Layout: [resid u32][hub cstring][flags u16].
 pub fn skin_resource(res_id: u32, hub: &str, flags: u16) -> Vec<u8> {
@@ -691,6 +723,29 @@ mod tests {
         assert_eq!(b[32], 0xff);
         assert_eq!(u32::from_le_bytes(b[33..37].try_into().unwrap()), 1667);
         assert_eq!(&b[37..41], &[0x04, 0x02, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn tile_size_layout() {
+        assert_eq!(tile_size(32, 32, 0), vec![0x20, 0x00, 0x20, 0x00, 0x00, 0x00]);
+        assert_eq!(tile_size(64, 48, 0x8000), vec![0x40, 0x00, 0x30, 0x00, 0x00, 0x80]);
+    }
+
+    #[test]
+    fn world_info_uses_live_name() {
+        let b = world_info("Field Base");
+        assert_eq!(b.len(), 87);
+        assert_eq!(&b[..11], b"Field Base\0");
+        let tail = &b[11..];
+        assert_eq!(tail.len(), 76);
+        assert_eq!(&tail[..12], b"SR\0\0\0\0\0\0\0\0\0\0");
+        assert_eq!(u32::from_le_bytes(tail[12..16].try_into().unwrap()), 0x13d4_f712);
+        assert_eq!(&tail[19..27], b"default\0");
+        assert_eq!(&tail[27..31], &[0x04, 0x02, 0x00, 0x00]);
+        assert_eq!(u32::from_le_bytes(tail[31..35].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(tail[35..39].try_into().unwrap()), 1);
+        assert_eq!(&tail[39..71], WORLD_INFO_DIGEST);
+        assert_eq!(&tail[71..], &[0x00, 0x04, 0x02, 0x00, 0x00]);
     }
 
     #[test]

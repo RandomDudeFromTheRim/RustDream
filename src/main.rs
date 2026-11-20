@@ -191,7 +191,7 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     let id = {
         let mut objects = vm.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields });
+        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&vm.world) });
         id
     };
     let object = Val::object(id);
@@ -220,7 +220,7 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
     let id = {
         let mut objects = vm.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields });
+        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&vm.world) });
         id
     };
     if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
@@ -450,8 +450,9 @@ fn refresh_client_huds(
     resources: &[net::server::ResourceFile],
 ) {
     for (connection, client_id) in server.active_vm_clients() {
+        let Some(world) = server.world() else { continue };
         let previous = server.client_hud(connection);
-        let hud = net::wire::hud_from_vm_with(vm, resources, client_id, previous.as_ref());
+        let hud = world.hud_from_vm(vm, resources, client_id, previous.as_ref());
         server.update_client_hud(connection, hud);
     }
 }
@@ -1238,6 +1239,7 @@ fn run() {
     let globals: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
     let mut var_names: Vec<u32> = Vec::new();
     let objects: Rc<RefCell<Vec<ObjSlot>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut next_created = 1u32;
     let lists_h: Rc<RefCell<Vec<Vec<Val>>>> = Rc::new(RefCell::new(Vec::new()));
     let assoc_h: Rc<RefCell<Vec<Assoc>>> = Rc::new(RefCell::new(Vec::new()));
     let class_paths: Vec<String> = layout
@@ -1739,7 +1741,8 @@ fn run() {
                                 let id = o.len() as u32;
                                 let mut fields: HashMap<_, _> = defaults[class_id as usize].iter().copied().collect();
                                 fields.insert(type_field, Val { tag: 0x0B, data: class_id });
-                                o.push(ObjSlot { class_id, fields });
+                                o.push(ObjSlot { class_id, fields, created: next_created });
+                                next_created += 1;
                                 mapped_areas.push((id, class_id));
                                 areas += 1;
                                 id
@@ -1764,7 +1767,8 @@ fn run() {
                                 if area != u32::MAX {
                                     fields.insert(loc_id_spatial, Val::object(area));
                                 }
-                                o.push(ObjSlot { class_id: val, fields });
+                                o.push(ObjSlot { class_id: val, fields, created: next_created });
+                                next_created += 1;
                                 *turf_hist.entry(val).or_insert(0) += 1;
                                 turfs += 1;
                             }
@@ -1809,7 +1813,8 @@ fn run() {
                                 fields.insert(loc_id_spatial, Val::object(tid));
                             }
                         }
-                        o.push(ObjSlot { class_id: val, fields });
+                        o.push(ObjSlot { class_id: val, fields, created: next_created });
+                        next_created += 1;
                         extras += 1;
                         extra_cells.push(pos);
                     }
@@ -2054,6 +2059,9 @@ fn run() {
     let world_name = layout.as_ref().map_or(0xFFFF, |l| l.world_name);
     let tick_lag = layout.as_ref().filter(|l| l.tick_millis != 0)
         .map_or(1.0, |l| l.tick_millis as f32 / 100.0);
+    let tile_w = layout.as_ref().map_or(32, |l| l.tile_w);
+    let tile_h = layout.as_ref().map_or(32, |l| l.tile_h);
+    let map_format = layout.as_ref().map_or(0, |l| l.map_format);
     // world.params is always a list in dd.exe (empty without launch parameters).
     let world_params = {
         let mut lists = lists_h.borrow_mut();
@@ -2101,6 +2109,8 @@ fn run() {
             (id_of("host"), Val { tag: 0x06, data: id_of("") }),
             (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
             (id_of("params"), world_params),
+            (id_of("map_format"), Val::num(map_format as f32)),
+            (id_of("icon_size"), Val::num(tile_w as f32)),
         ]),
         time_id: id_of("time"),
         timeofday_id: id_of("timeofday"),
@@ -2112,6 +2122,10 @@ fn run() {
         maxz_id: id_of("maxz"),
         default_turf: layout.as_ref().map_or(0xffff, |l| l.world_turf),
         default_area: layout.as_ref().map_or(0xffff, |l| l.world_area),
+        tile_w,
+        tile_h,
+        map_format,
+        next_object_creation: Cell::new(next_created),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -2415,9 +2429,12 @@ fn run() {
                     for login in server.take_logins() {
                         if let Some(client_id) = start_client(&vm, &login) {
                             // Generate the HUD before releasing the world burst:
-                            // `set_vm_player` can send it immediately.
-                            let hud = net::wire::hud_from_vm(&vm, &wire_resources, client_id);
-                            server.set_client_hud(login.connection, hud);
+                            // `set_vm_player` can send it immediately. Its ids
+                            // must continue the current world snapshot.
+                            if let Some(world) = server.world() {
+                                let hud = world.hud_from_vm(&vm, &wire_resources, client_id, None);
+                                server.set_client_hud(login.connection, hud);
+                            }
                             // Stock DD centres the viewport on the client's own
                             // mob, not on the snapshot's pre-login placeholder.
                             // `bind_vm_mob` (below) records that position and

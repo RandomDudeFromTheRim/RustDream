@@ -35,6 +35,16 @@ pub(crate) struct WorldState {
     pub(crate) maxz_id: u32,
     pub(crate) default_turf: u32,
     pub(crate) default_area: u32,
+    /// World defaults read from the DMB tail. These drive `0x00c8` and the
+    /// camera projection in `0x0007`/`0x0008`.
+    pub(crate) tile_w: u16,
+    pub(crate) tile_h: u16,
+    pub(crate) map_format: u16,
+    /// Next creation sequence number for freshly instantiated atoms. DMB map
+    /// cells consume the first numbers during load; replacing a turf with
+    /// `new /turf/...` allocates a new number even though it reuses the slot.
+    /// The wire layer needs this order to match stock appearance ids.
+    pub(crate) next_object_creation: Cell<u32>,
 }
 
 pub(crate) struct MapGrid {
@@ -1081,6 +1091,17 @@ pub(crate) fn decode_value_val(words: &[u32], i: &mut usize) -> Val {
 pub(crate) struct ObjSlot {
     pub(crate) class_id: u32,
     pub(crate) fields: HashMap<u32, Val>,
+    /// Monotonic creation order. Object ids stay stable when a turf is
+    /// replaced, so they cannot recover the order stock DD uses to allocate
+    /// appearance ids.
+    pub(crate) created: u32,
+}
+
+/// Allocate the next creation sequence number for a runtime object.
+pub(crate) fn alloc_creation_seq(world: &WorldState) -> u32 {
+    let seq = world.next_object_creation.get();
+    world.next_object_creation.set(seq.saturating_add(1));
+    seq
 }
 
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;

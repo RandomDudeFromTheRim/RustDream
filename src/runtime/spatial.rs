@@ -61,7 +61,7 @@ impl Vm<'_> {
             fields.insert(self.type_field, Val { tag, data: class_id });
             let mut objects = f.objects.borrow_mut();
             let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id, fields });
+            objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
             id
         };
         let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
@@ -153,7 +153,7 @@ impl Vm<'_> {
             fields.insert(self.type_field, Val { tag, data: class_id });
             let mut objects = f.objects.borrow_mut();
             let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id, fields });
+            objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
             id
         };
         let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);

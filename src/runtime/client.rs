@@ -751,7 +751,11 @@ impl<'a> Vm<'a> {
         let id = {
             let mut objects = self.objects.borrow_mut();
             let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id: class, fields });
+            objects.push(ObjSlot {
+                class_id: class,
+                fields,
+                created: alloc_creation_seq(&self.world),
+            });
             id
         };
         let object = Val::object(id);

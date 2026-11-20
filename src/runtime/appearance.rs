@@ -322,6 +322,7 @@ impl<'a> Vm<'a> {
             // No DMB class: the slot carries the tag on the type field instead.
             class_id: 0,
             fields,
+            created: alloc_creation_seq(&f.world),
         });
         drop(objects);
         // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.

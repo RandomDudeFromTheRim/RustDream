@@ -161,10 +161,20 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     Some(w.into_vec())
 }
 
-/// Short label stock DS puts after icon_state: the icon state's first byte, or
-/// the atom name's first byte when the atom has no icon state.
-pub fn short_label(icon_state: &str, name: &str) -> String {
-    let source = if icon_state.is_empty() { name } else { icon_state };
+/// Short label stock DS puts after `icon_state`.
+///
+/// Mob records use the icon state when it exists; turf, area and obj records
+/// use the atom's name. This is why a turf named `alpha` with `icon_state =
+/// "floor"` is labelled `a`, while a mob named `Astelyth` with `icon_state =
+/// "player"` is labelled `p`.
+pub fn short_label(kind: u8, icon_state: &str, name: &str) -> String {
+    let source = if kind == 0x08 && !icon_state.is_empty() {
+        icon_state
+    } else if !name.is_empty() {
+        name
+    } else {
+        icon_state
+    };
     source.chars().next().map(|c| c.to_string()).unwrap_or_default()
 }
 
@@ -218,8 +228,10 @@ mod tests {
 
     #[test]
     fn short_label_matches_stock() {
-        assert_eq!(short_label("player", "Astelyth"), "p");
-        assert_eq!(short_label("", "client"), "c");
+        assert_eq!(short_label(0x08, "player", "Astelyth"), "p");
+        assert_eq!(short_label(0x08, "", "client"), "c");
+        assert_eq!(short_label(0x0a, "floor", "alpha"), "a");
+        assert_eq!(short_label(0x0b, "", "area"), "a");
     }
 
     #[test]

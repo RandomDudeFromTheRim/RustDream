@@ -207,6 +207,12 @@ pub(crate) struct Layout {
     pub(crate) tick_millis: u32,
     /// String id of the `/client/script` text stored in the world-defaults tail.
     pub(crate) client_script: Option<u32>,
+    /// Raw `world.icon_size` components from the world-defaults tail.
+    pub(crate) tile_w: u16,
+    pub(crate) tile_h: u16,
+    /// Raw `world.map_format` from the world-defaults tail. `TILED_ICON_MAP`
+    /// appears here as `0x8000`.
+    pub(crate) map_format: u16,
 }
 
 /// The world-defaults tail keeps `client.script` as a string id after the
@@ -225,6 +231,30 @@ fn world_script_id(data: &[u8], h: &Header, map_add_end: usize) -> Option<u32> {
         None
     } else {
         Some(id)
+    }
+}
+
+/// The GEN 516 world-defaults tail ends with a fixed signature. Immediately
+/// before it are `icon_size` width, `icon_size` height, and `map_format`, each
+/// a little-endian u16, followed by a constant `02 00`.
+const WORLD_DEFAULTS_SIGNATURE: &[u8] = &[
+    0x9e, 0x1a, 0x9e, 0x80, 0x03, 0xaf, 0xcb, 0x60, 0x76, 0x03,
+];
+
+fn world_defaults(data: &[u8]) -> (u16, u16, u16) {
+    let Some(at) = data.windows(WORLD_DEFAULTS_SIGNATURE.len())
+        .position(|window| window == WORLD_DEFAULTS_SIGNATURE)
+    else {
+        return (32, 32, 0);
+    };
+    let read = |offset: usize| -> Option<u16> {
+        let p = at.checked_sub(offset)?;
+        let bytes = data.get(p..p + 2)?;
+        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    };
+    match (read(8), read(6), read(4)) {
+        (Some(tile_w), Some(tile_h), Some(map_format)) => (tile_w, tile_h, map_format),
+        _ => (32, 32, 0),
     }
 }
 
@@ -652,6 +682,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     } else {
         (0, (15, 15))
     };
+    let (tile_w, tile_h, map_format) = world_defaults(data);
     Some(Layout {
         class_list,
         inst_list,
@@ -678,6 +709,9 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         global_initializer,
         tick_millis,
         client_script: world_script_id(data, h, map_add_end),
+        tile_w,
+        tile_h,
+        map_format,
     })
 }
 
@@ -821,6 +855,7 @@ pub(crate) fn compute_layout_from_offsets(
     } else {
         (0, (15, 15))
     };
+    let (tile_w, tile_h, map_format) = world_defaults(data);
 
     let class_count = class_list.len();
     Some(Layout {
@@ -849,13 +884,27 @@ pub(crate) fn compute_layout_from_offsets(
         global_initializer,
         tick_millis,
         client_script: world_script_id(data, h, map_add_end),
+        tile_w,
+        tile_h,
+        map_format,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::world_script_id;
+    use super::{world_defaults, world_script_id, WORLD_DEFAULTS_SIGNATURE};
     use crate::binary::Header;
+
+    #[test]
+    fn world_defaults_are_read_before_signature() {
+        let mut data = vec![0u8; 20];
+        data[2..4].copy_from_slice(&32u16.to_le_bytes());
+        data[4..6].copy_from_slice(&48u16.to_le_bytes());
+        data[6..8].copy_from_slice(&0x8000u16.to_le_bytes());
+        data[10..20].copy_from_slice(WORLD_DEFAULTS_SIGNATURE);
+        assert_eq!(world_defaults(&data), (32, 48, 0x8000));
+        assert_eq!(world_defaults(&[0u8; 20]), (32, 32, 0));
+    }
 
     #[test]
     fn world_script_id_matches_header_width() {

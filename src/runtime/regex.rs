@@ -1,4 +1,4 @@
-use super::state::{Frame, ObjSlot, Val, Vm};
+use super::state::{alloc_creation_seq, Frame, ObjSlot, Val, Vm};
 use fancy_regex::{Captures, Regex, RegexBuilder};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -106,7 +106,11 @@ impl Vm<'_> {
                         data: class_id,
                     },
                 );
-                objects.push(ObjSlot { class_id, fields });
+                objects.push(ObjSlot {
+                    class_id,
+                    fields,
+                    created: alloc_creation_seq(&f.world),
+                });
                 Val::object(id)
             }
         };
