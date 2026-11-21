@@ -395,7 +395,7 @@ impl Vm<'_> {
         out
     }
 
-    fn atom_flag(&self, f: &Frame, id: u32, field: u32) -> bool {
+    pub(crate) fn atom_flag(&self, f: &Frame, id: u32, field: u32) -> bool {
         f.objects
             .borrow()
             .get(id as usize)
