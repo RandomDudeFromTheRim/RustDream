@@ -114,7 +114,7 @@ impl<'a> Vm<'a> {
         if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
             return result;
         }
-        if let Some(result) = self.world_builtin(name, target) {
+        if let Some(result) = self.world_builtin(name, target, f) {
             return result;
         }
         if let Some(result) = self.matrix_builtin(f, target, name, argv) {

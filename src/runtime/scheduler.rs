@@ -361,6 +361,7 @@ impl<'a> Vm<'a> {
             f: f.clone(),
             proc: self.cur_proc.get(),
             action,
+            hook: None,
         };
         let mut p = self.pending.borrow_mut();
         if let Some(t) = p.last_mut() {
@@ -383,6 +384,7 @@ impl<'a> Vm<'a> {
     /// deepest proc; each finishing frame's value is delivered to its caller's continuation.
     pub(crate) fn resume_chain(&self, frames: Vec<Cont>) {
         let mut frames = frames;
+        let hook = frames.last().and_then(|c| c.hook);
         let mut value: Option<Val> = None;
         let mut k = 0;
         while k < frames.len() {
@@ -443,6 +445,9 @@ impl<'a> Vm<'a> {
                     // frame; attach the still-suspended outer frames behind it.
                     let rest: Vec<Cont> = frames[k + 1..].to_vec();
                     self.append_chain(rest);
+                    if let Some(id) = hook {
+                        self.rehook_newest_task(id);
+                    }
                     return;
                 }
                 Err(e) => {
@@ -460,6 +465,9 @@ impl<'a> Vm<'a> {
                     k += 1;
                 }
             }
+        }
+        if let Some(id) = hook {
+            self.deliver_hook(id, value.unwrap_or(Val::null()));
         }
     }
 

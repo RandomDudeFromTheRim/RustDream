@@ -1148,7 +1148,7 @@ impl<'a> Vm<'a> {
                             stack: stack.clone(),
                             f: f.clone(),
                             proc: self.cur_proc.get(),
-                            action: ResumeAction::None,
+                            action: ResumeAction::None, hook: None,
                         }],
                         wake,
                         winget: None,
@@ -1182,7 +1182,7 @@ impl<'a> Vm<'a> {
                                 stack: Vec::new(),
                                 f: spawned,
                                 proc: self.cur_proc.get(),
-                                action: ResumeAction::None,
+                                action: ResumeAction::None, hook: None,
                             }],
                             wake: self.now.get().saturating_add(ticks),
                             winget: None,
@@ -1310,7 +1310,7 @@ impl<'a> Vm<'a> {
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v;
                             f.flag = false;
-                        } else if let Some(result) = self.world_builtin(name, f.src) {
+                        } else if let Some(result) = self.world_builtin(name, f.src, f) {
                             out = result?;
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
@@ -4053,7 +4053,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4092,7 +4092,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4131,7 +4131,7 @@ impl<'a> Vm<'a> {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
                                     stack: stack.clone(), f: f.clone(),
-                                    proc: self.cur_proc.get(), action: ResumeAction::None,
+                                    proc: self.cur_proc.get(), action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX, winget: None,
                                 prompt: Some(PromptWait {
@@ -4195,7 +4195,7 @@ impl<'a> Vm<'a> {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
                                         stack: stack.clone(), f: f.clone(),
-                                        proc: self.cur_proc.get(), action: ResumeAction::None,
+                                        proc: self.cur_proc.get(), action: ResumeAction::None, hook: None,
                                     }],
                                     wake: u64::MAX, winget: None,
                                     prompt: Some(PromptWait {

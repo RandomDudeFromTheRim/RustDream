@@ -134,6 +134,16 @@ impl<'a> Vm<'a> {
                     if name == "Login" {
                         return Some(login);
                     }
+                    // A connection topic goes to `client.Topic(TopicData)`
+                    // once the mob is bound.
+                    if let Some(topic) = argv.first().filter(|v| v.tag == 0x06 && self.truthy(v)) {
+                        if let Err(error) = &login {
+                            return Some(Err(error.clone()));
+                        }
+                        if let Err(error) = self.call_connect_topic(src, mob, *topic, depth) {
+                            return Some(Err(error));
+                        }
+                    }
                     // dd.exe's built-in `/client/New` returns the chosen mob
                     // (or null to reject the connection); TG does `. = ..()`
                     // and reads the result.
@@ -659,6 +669,19 @@ impl<'a> Vm<'a> {
             self.set_field_by_name(mob, "client", Val::null());
             self.call_mob_logout(mob, depth);
         }
+    }
+
+    /// The built-in `client/New`'s connection topic: `client.Topic(href,
+    /// href_list, hsrc, hsrc_command)` as for a topic link the client follows.
+    fn call_connect_topic(&self, client: Val, mob: Val, href: Val, depth: usize) -> Result<Val, String> {
+        let class = self.objects.borrow().get(client.data as usize).map(|slot| slot.class_id as usize);
+        let Some(proc) = class.and_then(|class| self.class_method(class, "Topic")) else {
+            return Ok(Val::null());
+        };
+        let text = self.string_of(href.data);
+        let href_list = self.params2list(&text);
+        let (hsrc, command) = crate::topic_source_args(self, &text, href_list, client, mob);
+        self.call_as(proc, vec![href, href_list, hsrc, command], depth + 1, client, mob)
     }
 
     /// A wire connection went away: run the DMB's `/client/Del` (TG's cleanup),

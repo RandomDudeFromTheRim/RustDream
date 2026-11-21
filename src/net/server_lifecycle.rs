@@ -2,14 +2,17 @@
 //! keys, `client/New` refusing), world Topic links (c2s `0x0083`), and
 //! closing every link when the world shuts down.
 //!
-//! DD's order on a login (byond-re `CheckBans`, `CheckBans_Finish`,
-//! `Login_KickDuplicateKey`, `Login_Complete`): the 0x001a credential arrives,
-//! `world/IsBanned(key, address, computer_id, type)` runs, a duplicate key is
-//! resolved, and only then does the link get its config/skin/resource frames.
-//! With the gate on (`set_login_gate`), `on_login` queues the login and holds
-//! those frames until the VM calls `admit_login`.
+//! DreamDaemon's order on a login: the 0x001a credential arrives,
+//! `world/IsBanned(key, address, computer_id, type)` runs (and is waited for
+//! when it sleeps), a duplicate key is resolved, and only then does the link
+//! get its config, skin and resource frames. With the gate on
+//! (`set_login_gate`), `on_login` queues the login and holds those frames
+//! until the VM calls `admit_login`. docs/audit/lifecycle.md lists the
+//! byond-re sources.
 
 use super::*;
+use std::collections::VecDeque;
+use std::net::IpAddr;
 
 /// s2c `0x00b6`: text DreamSeeker prints for the host ("Banned by host: ...").
 pub const S2C_HOST_TEXT: u16 = 0x00b6;
@@ -20,11 +23,11 @@ pub const WORLD_TOPIC: u16 = 0x0083;
 /// `0x0000` quit reasons the lifecycle sends (the reason word DreamSeeker
 /// reads to explain why the link ended).
 pub mod quit {
-    /// `Link_FinishLogin`: no mob carries the client's key after `client/New`.
+    /// No mob carries the client's key once `client/New` has returned.
     pub const NO_MOB: u16 = 0;
-    /// `Login_KickDuplicateKey`: another link logged in with the same key.
+    /// Another link logged in with the same key.
     pub const DUPLICATE_KEY: u16 = 3;
-    /// `CheckBans` / `CheckBans_Finish`: banned by the host.
+    /// Banned by the host (`world/IsBanned` or a host ban).
     pub const BANNED: u16 = 10;
 }
 
@@ -36,7 +39,8 @@ pub struct WorldTopic {
     pub query: String,
     /// `Addr`: the peer's IP, then `:port` when the message named a port.
     pub addr: String,
-    /// `Keys`: present only when the sender set flag 2.
+    /// `Keys`: a list only when the sender set flag 2 and named at least one
+    /// key; null otherwise.
     pub keys: Option<Vec<String>>,
 }
 
@@ -47,6 +51,63 @@ pub enum TopicReply {
     Text(String),
 }
 
+/// The outcome of a duplicate-key check for a new login.
+#[derive(Debug, Default, PartialEq)]
+pub struct DuplicateKey {
+    /// The new link survived (it may have ended older ones).
+    pub keep_new: bool,
+    /// VM clients of the older links that were ended. Their `client/Del`
+    /// must run before the new client's `client/New`.
+    pub ended_clients: Vec<u32>,
+}
+
+/// DreamDaemon's per-IP limiter for world Topic messages. Each accepted
+/// message from a non-exempt IP is recorded with its time in whole seconds;
+/// records more than 10 s old are forgotten. A message that would make 100
+/// recent messages within 5 s of the oldest, or 200 within the 10 s window,
+/// bans the IP for the rest of the session and is dropped; reaching exactly
+/// 20 within 5 s only logs a warning.
+#[derive(Default)]
+pub struct TopicFlood {
+    hits: VecDeque<(IpAddr, u64)>,
+    banned: HashSet<IpAddr>,
+}
+
+impl TopicFlood {
+    /// Record one message from `ip` at `now` (seconds). Returns false when the
+    /// message is dropped (the IP is banned for the session).
+    pub fn admit(&mut self, ip: IpAddr, now: u64) -> bool {
+        if self.banned.contains(&ip) {
+            return false;
+        }
+        self.hits.retain(|&(_, t)| now.saturating_sub(t) <= 10);
+        let mut count = 1usize;
+        let mut oldest = None;
+        for &(hit, t) in &self.hits {
+            if hit == ip {
+                count += 1;
+                oldest.get_or_insert(t);
+            }
+        }
+        let burst = oldest.is_some_and(|t| now.saturating_sub(t) < 5);
+        if count == 20 {
+            if burst {
+                eprintln!("Possible denial of service attempt from {ip}");
+            }
+        } else if (count >= 100 && burst) || count >= 200 {
+            eprintln!("Banned IP address {ip} for this session");
+            self.banned.insert(ip);
+            return false;
+        }
+        self.hits.push_back((ip, now));
+        true
+    }
+
+    pub fn is_banned(&self, ip: IpAddr) -> bool {
+        self.banned.contains(&ip)
+    }
+}
+
 /// Lifecycle state the server keeps beside its links.
 #[derive(Default)]
 pub struct LinkGate {
@@ -55,15 +116,16 @@ pub struct LinkGate {
     /// Connections whose login waits for `admit_login`/`refuse_login`.
     pub(super) held: HashSet<u64>,
     pub(super) world_topics: Vec<WorldTopic>,
-    /// DD's global tick counter, as the VM reports it (`set_tick`).
+    pub(super) flood: TopicFlood,
+    /// The engine's tick counter, as the VM reports it (`set_tick`).
     pub(super) tick: u64,
     /// Per connection: the tick it connected, then the tick of its latest
-    /// in-game input (DD's link +0x428, compared on a duplicate key).
+    /// in-game input. On a duplicate key the link with the older value ends.
     pub(super) last_input: HashMap<u64, u64>,
 }
 
-/// c2s ids whose handler stamps the link's input tick in DD's
-/// `ServerHandleClientMsg` (moves, verbs, clicks, topics, uploads).
+/// c2s ids that count as the player's input for duplicate-key resolution
+/// (moves, verbs, clicks, topics, uploads).
 fn stamps_input(typ: u16) -> bool {
     matches!(typ, 0x0002 | 0x003a | 0x007c | 0x0081 | 0x0082 | 0x00d1)
 }
@@ -88,7 +150,8 @@ pub fn world_topic_reply_body(reply: &TopicReply) -> Vec<u8> {
 
 /// Parse a `0x0083` body: `[u8 flags]`, flag 1 adds two u32s, `[u32 port]`,
 /// `[cstring query]`, flag 2 adds `[u16 n]` key strings. Bytes after that
-/// (an encrypted key) are not read.
+/// (an encrypted key) are not read. `Keys` is None unless flag 2 named at
+/// least one key.
 pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>>)> {
     let mut pos = 0usize;
     let flags = *body.first()?;
@@ -106,21 +169,38 @@ pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>
         Some(text)
     };
     let query = cstr(&mut pos)?;
-    let keys = if flags & 2 != 0 {
+    let mut keys = None;
+    if flags & 2 != 0 {
         let n = body.get(pos..pos + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         pos += 2;
-        let mut keys = Vec::new();
-        for _ in 0..n {
-            if pos >= body.len() {
-                break;
+        if n != 0 {
+            let mut list = Vec::new();
+            for _ in 0..n {
+                if pos >= body.len() {
+                    break;
+                }
+                list.push(cstr(&mut pos)?);
             }
-            keys.push(cstr(&mut pos)?);
+            keys = Some(list);
         }
-        Some(keys)
-    } else {
-        None
-    };
+    }
     Some((port, query, keys))
+}
+
+/// The limiter does not count messages from loopback or from the world's own
+/// address.
+fn topic_exempt(peer: IpAddr, own: Option<IpAddr>) -> bool {
+    let v4 = match peer {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    v4.is_some_and(|v4| v4 == std::net::Ipv4Addr::LOCALHOST) || own == Some(peer)
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl Server {
@@ -130,7 +210,7 @@ impl Server {
         self.lifecycle.gate = on;
     }
 
-    /// DD's global tick counter, for duplicate-key resolution.
+    /// The engine's tick counter, for duplicate-key resolution.
     pub fn set_tick(&mut self, tick: u64) {
         self.lifecycle.tick = tick;
     }
@@ -150,7 +230,14 @@ impl Server {
         if !self.lifecycle.gate {
             return false;
         }
-        self.lifecycle.held.insert(self.clients[idx].conn_id);
+        let c = &self.clients[idx];
+        if self.lifecycle.flood.is_banned(c.addr.ip()) {
+            eprintln!(
+                "[rustyond] {} logged in from an IP banned for this session by the topic limiter; dd.exe refuses it as a host ban, rustyond does not yet",
+                c.addr
+            );
+        }
+        self.lifecycle.held.insert(c.conn_id);
         true
     }
 
@@ -158,8 +245,8 @@ impl Server {
         self.clients.iter().position(|c| c.conn_id == conn)
     }
 
-    /// The login passed the ban and duplicate-key checks: send the frames
-    /// DD's `Login_Complete` sends (config, skin, resource list).
+    /// The login passed the ban and duplicate-key checks: send the config,
+    /// skin and resource frames. False when the link is gone.
     pub fn admit_login(&mut self, conn: u64) -> bool {
         let Some(idx) = self.index_of(conn) else { return false };
         if self.lifecycle.held.remove(&conn) {
@@ -168,12 +255,13 @@ impl Server {
         true
     }
 
-    /// End one link the way DD's `DeallocateLink` does after a refusal:
-    /// queue `frames`, flush, close the socket. A link that already has a VM
-    /// `/client` is reported through `take_closed_clients` so its
-    /// `/client/Del` runs, unless `report` is false (the VM ends it itself).
-    fn end_link(&mut self, conn: u64, frames: &[(u16, Vec<u8>)], report: bool) -> bool {
-        let Some(idx) = self.index_of(conn) else { return false };
+    /// End one link after a refusal: queue `frames`, flush, close the socket.
+    /// A link that already has a VM `/client` is reported through
+    /// `take_closed_clients` so its `/client/Del` runs, unless `report` is
+    /// false (the caller ends the VM client itself). Returns the link's VM
+    /// client, or None when the link was already gone.
+    fn end_link(&mut self, conn: u64, frames: &[(u16, Vec<u8>)], report: bool) -> Option<Option<u32>> {
+        let idx = self.index_of(conn)?;
         let mut c = self.clients.remove(idx);
         for (typ, body) in frames {
             if c.key.is_some() {
@@ -190,7 +278,7 @@ impl Server {
             self.closed_clients.push(object);
         }
         eprintln!("[net] ended link {} ({:?})", c.addr, c.connected.elapsed());
-        true
+        Some(c.vm_client)
     }
 
     /// `world/IsBanned` said no: `0x00b6` "Banned by host: <message>\n" when
@@ -203,51 +291,66 @@ impl Server {
             frames.push((S2C_HOST_TEXT, body));
         }
         frames.push((S2C_QUIT, quit::BANNED.to_le_bytes().to_vec()));
-        self.end_link(conn, &frames, false)
+        self.end_link(conn, &frames, false).is_some()
     }
 
     /// End a link with a bare `0x0000 [reason]`. `report` passes its VM client
     /// to `take_closed_clients`.
     pub fn end_with_reason(&mut self, conn: u64, reason: u16, report: bool) -> bool {
-        self.end_link(conn, &[(S2C_QUIT, reason.to_le_bytes().to_vec())], report)
+        self.end_link(conn, &[(S2C_QUIT, reason.to_le_bytes().to_vec())], report).is_some()
     }
 
-    /// DD's `Login_KickDuplicateKey` for a new login: every other logged-in
-    /// link with the same key is compared by its latest input tick. The new
-    /// link is dropped when its tick is not later than the other's (a tie
-    /// drops the newcomer); otherwise the other link is dropped. Either way
-    /// the dropped link gets `0x0000` reason 3. Returns false when the new
-    /// link itself was dropped.
-    pub fn resolve_duplicate_key(&mut self, conn: u64) -> bool {
-        let Some(idx) = self.index_of(conn) else { return false };
-        let key = self.clients[idx].display_key.clone();
-        if key.is_empty() {
-            return true;
+    /// Resolve a new login whose ckey another logged-in link already has.
+    /// Each such link is compared with the new one: rustyond's keys are all
+    /// guests, whose login priority is equal, so the link whose latest input
+    /// tick is not later ends (a tie ends the newcomer). The ended link gets
+    /// `0x0000` reason 3. An ended older link's VM client is returned for the
+    /// caller to delete before it runs the new `client/New`.
+    pub fn resolve_duplicate_key(&mut self, conn: u64) -> DuplicateKey {
+        let mut outcome = DuplicateKey::default();
+        let Some(idx) = self.index_of(conn) else { return outcome };
+        let ckey = crate::runtime::ckey(&self.clients[idx].display_key);
+        if ckey.is_empty() {
+            outcome.keep_new = true;
+            return outcome;
         }
         let others: Vec<u64> = self.clients.iter()
-            .filter(|c| c.conn_id != conn && c.phase == Phase::Active && c.display_key == key)
+            .filter(|c| c.conn_id != conn && c.phase == Phase::Active
+                && crate::runtime::ckey(&c.display_key) == ckey)
             .map(|c| c.conn_id)
             .collect();
         for other in others {
             let mine = self.lifecycle.last_input.get(&conn).copied().unwrap_or(0);
             let theirs = self.lifecycle.last_input.get(&other).copied().unwrap_or(0);
             if mine <= theirs {
-                eprintln!("[net] duplicate key {key:?}: dropping the new connection={conn}");
+                eprintln!("[net] duplicate key {ckey:?}: dropping the new connection={conn}");
                 self.end_with_reason(conn, quit::DUPLICATE_KEY, true);
-                return false;
+                return outcome;
             }
-            eprintln!("[net] duplicate key {key:?}: dropping connection={other}");
-            self.end_with_reason(other, quit::DUPLICATE_KEY, true);
+            eprintln!("[net] duplicate key {ckey:?}: dropping connection={other}");
+            let ended = self.end_link(other, &[(S2C_QUIT, quit::DUPLICATE_KEY.to_le_bytes().to_vec())], false);
+            if let Some(Some(client)) = ended {
+                outcome.ended_clients.push(client);
+            }
         }
-        true
+        outcome.keep_new = true;
+        outcome
     }
 
     /// c2s `0x0083` on a link that has not handshaken: queue the query for
-    /// `world/Topic`.
+    /// `world/Topic`. A message the flood limiter drops closes the link.
     pub(super) fn on_world_topic(&mut self, idx: usize, body: &[u8]) -> Result<(), String> {
+        let c = &self.clients[idx];
+        let peer = c.addr.ip();
+        let own = c.stream.local_addr().ok().map(|a| a.ip());
+        if self.lifecycle.flood.is_banned(peer)
+            || (!topic_exempt(peer, own) && !self.lifecycle.flood.admit(peer, unix_seconds()))
+        {
+            return Err(format!("world topic from {peer} dropped (banned for this session)"));
+        }
         let (port, query, keys) = parse_world_topic(body).ok_or("malformed world topic")?;
         let c = &self.clients[idx];
-        let ip = c.addr.ip().to_string();
+        let ip = peer.to_string();
         let addr = if port == 0 { ip } else { format!("{ip}:{port}") };
         let query = query.strip_prefix(['?', '#']).map(str::to_owned).unwrap_or(query);
         c.log(format!("world topic {query:?} from {addr}"));
@@ -303,12 +406,71 @@ mod tests {
         assert_eq!(query, "ping");
         assert_eq!(keys, Some(vec!["a".to_owned(), "bb".to_owned()]));
         assert!(parse_world_topic(&[0, 1]).is_none());
+
+        // Flag 2 with no keys leaves Keys null.
+        let mut body = vec![2u8, 0, 0, 0, 0];
+        body.extend_from_slice(b"x\0");
+        body.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(parse_world_topic(&body).unwrap().2, None);
     }
 
     #[test]
     fn world_topic_reply_encodes_number_and_text() {
         assert_eq!(world_topic_reply_body(&TopicReply::Num(1.5)), [0x2a, 0, 0, 0xc0, 0x3f]);
         assert_eq!(world_topic_reply_body(&TopicReply::Text("ok".into())), b"\x06ok\0");
+    }
+
+    #[test]
+    fn topic_flood_warns_at_twenty_and_bans_at_a_hundred_in_five_seconds() {
+        let ip: IpAddr = "10.0.0.5".parse().unwrap();
+        let other: IpAddr = "10.0.0.6".parse().unwrap();
+        let mut flood = TopicFlood::default();
+        for _ in 0..99 {
+            assert!(flood.admit(ip, 1000));
+        }
+        // Another IP is counted on its own.
+        assert!(flood.admit(other, 1000));
+        // The hundredth within 5 s bans the IP; later messages are dropped.
+        assert!(!flood.admit(ip, 1004));
+        assert!(flood.is_banned(ip));
+        assert!(!flood.admit(ip, 2000));
+        assert!(!flood.is_banned(other));
+    }
+
+    #[test]
+    fn topic_flood_window_is_ten_seconds() {
+        let ip: IpAddr = "10.0.0.7".parse().unwrap();
+        let mut flood = TopicFlood::default();
+        // 150 messages spread so no 5 s burst reaches 100: allowed.
+        for i in 0..150u64 {
+            assert!(flood.admit(ip, 1000 + i / 10), "message {i}");
+        }
+        // Records older than 10 s are forgotten.
+        let mut flood = TopicFlood::default();
+        for _ in 0..90 {
+            assert!(flood.admit(ip, 1000));
+        }
+        for _ in 0..90 {
+            assert!(flood.admit(ip, 1011));
+        }
+        // 200 inside 10 s bans even without a 5 s burst.
+        let mut flood = TopicFlood::default();
+        for _ in 0..99 {
+            assert!(flood.admit(ip, 1000));
+        }
+        for _ in 0..100 {
+            assert!(flood.admit(ip, 1005));
+        }
+        assert!(!flood.admit(ip, 1005));
+    }
+
+    #[test]
+    fn loopback_and_own_address_are_exempt_from_the_limiter() {
+        let own: IpAddr = "192.168.1.2".parse().unwrap();
+        assert!(topic_exempt("127.0.0.1".parse().unwrap(), Some(own)));
+        assert!(topic_exempt("::ffff:127.0.0.1".parse().unwrap(), None));
+        assert!(topic_exempt(own, Some(own)));
+        assert!(!topic_exempt("192.168.1.3".parse().unwrap(), Some(own)));
     }
 
     #[test]
@@ -354,15 +516,39 @@ mod tests {
         assert_eq!(logins[0].key, logins[1].key, "the same guest credential is the same key");
         // Both are held: nothing was sent past the 0x0001 reply.
         assert_eq!(server.lifecycle.held.len(), 2);
+        // Give the older link a VM client: it is handed back, not queued.
+        let old = server.clients.iter_mut().find(|c| c.conn_id == logins[0].connection).unwrap();
+        old.vm_client = Some(77);
         // The newer link connected later than the old one's last input: the
         // old one is dropped.
-        assert!(server.resolve_duplicate_key(logins[1].connection));
+        let outcome = server.resolve_duplicate_key(logins[1].connection);
+        assert_eq!(outcome, DuplicateKey { keep_new: true, ended_clients: vec![77] });
+        assert!(server.take_closed_clients().is_empty());
         assert!(server.clients.iter().all(|c| c.conn_id != logins[0].connection));
         // A tie drops the newcomer.
         let _c = super::super::tests::MockClient::login(&mut server, addr);
         let third = server.take_logins().pop().unwrap();
-        assert!(!server.resolve_duplicate_key(third.connection));
+        assert!(!server.resolve_duplicate_key(third.connection).keep_new);
         assert!(server.clients.iter().any(|c| c.conn_id == logins[1].connection));
+    }
+
+    #[test]
+    fn duplicate_key_matches_on_ckey() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        server.set_tick(10);
+        let _a = super::super::tests::MockClient::login(&mut server, addr);
+        server.set_tick(20);
+        let _b = super::super::tests::MockClient::login(&mut server, addr);
+        let logins = server.take_logins();
+        // "Foo Bar" and "foobar" are one ckey.
+        for (c, key) in server.clients.iter_mut().zip(["Foo Bar", "foobar"]) {
+            c.display_key = key.to_owned();
+        }
+        assert!(server.resolve_duplicate_key(logins[1].connection).keep_new);
+        assert_eq!(server.clients.len(), 1);
     }
 
     #[test]

@@ -1630,6 +1630,9 @@ pub(crate) struct Cont {
     pub(crate) f: Frame,
     pub(crate) proc: usize,
     pub(crate) action: ResumeAction,
+    /// Set on the outermost frame of an engine call that slept
+    /// (`runtime/lifecycle.rs`): its return value is reported under this id.
+    pub(crate) hook: Option<u32>,
 }
 
 /// The DM value an `input()`/`alert()` answer resolves to. Wire kinds 2/1/0

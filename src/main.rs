@@ -402,7 +402,7 @@ fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
 /// Build the undocumented `hsrc` and `hsrc_command` arguments. A leading
 /// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. TG's
 /// `_src_` aliases (`usr`, `holder`) then replace hsrc as in client_procs.dm.
-fn topic_source_args(
+pub(crate) fn topic_source_args(
     vm: &Vm<'_>,
     href: &str,
     href_list: Val,
@@ -3111,6 +3111,7 @@ fn run() {
                 vm.hand_shutdown_to_serve_loop();
                 server.set_login_gate(true);
                 let serve_started = std::time::Instant::now();
+                let mut pending_logins = lifecycle::PendingLogins::default();
                 eprintln!("[net] listening on {addr}");
                 // A full DM tick on tgstation is far slower than a network poll
                 // and would starve the handshake/world burst, so ticks are
@@ -3141,7 +3142,7 @@ fn run() {
                     // ticks are driven (duplicate-key resolution reads it).
                     server.set_tick((serve_started.elapsed().as_secs_f64() * 10.0
                         / f64::from(vm.world.tick_lag.get()).max(0.01)) as u64);
-                    lifecycle::answer_world_topics(&vm, &mut server);
+                    lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins);
                     // One VM tick per `world.tick_lag` (deciseconds), read each
                     // time because DM code may change `world.fps` at runtime.
                     let tick_interval = std::time::Duration::from_secs_f64(
@@ -3192,21 +3193,31 @@ fn run() {
                     // Each login gets its own `/client` and its own mob. Bind the
                     // object before running New so winset/winget output reaches
                     // the connection that asked for it.
+                    // Logins whose sleeping IsBanned has returned go first.
+                    let mut admitted = pending_logins.poll(&vm, &mut server);
                     for login in server.take_logins() {
-                        if !lifecycle::gate_login(&vm, &mut server, &login) {
-                            vm.drain();
-                            flush_outbound(&mut server, &vm);
-                            continue;
+                        match lifecycle::gate_login(&vm, &mut server, &login, &mut pending_logins) {
+                            lifecycle::Gate::Admit => admitted.push(login),
+                            lifecycle::Gate::Wait => {}
+                            lifecycle::Gate::Stop => {
+                                vm.drain();
+                                flush_outbound(&mut server, &vm);
+                            }
                         }
+                    }
+                    for login in admitted {
                         let route_ready = vm.master_completed.get().is_some();
                         let started_client = start_client(&vm, &login, force_weird_route, route_ready);
                         let new_slept = vm.suspended.replace(false);
-                        if let Some(client_id) = started_client
-                            && lifecycle::refuse_unbound_client(&vm, &mut server, &login, client_id, new_slept)
-                        {
-                            vm.drain();
-                            flush_outbound(&mut server, &vm);
-                            continue;
+                        if let Some(client_id) = started_client {
+                            // DD checks the mob once New returns, however long it sleeps.
+                            if new_slept {
+                                pending_logins.watch_new(&vm, &login, client_id);
+                            } else if lifecycle::refuse_unbound_client(&vm, &mut server, &login, client_id) {
+                                vm.drain();
+                                flush_outbound(&mut server, &vm);
+                                continue;
+                            }
                         }
                         if let Some(client_id) = started_client {
                             if force_weird_route && !route_ready {
