@@ -223,6 +223,10 @@ impl<'a> Vm<'a> {
 
         if target.tag == 0x27 && target != CONSOLE_LOG {
             let path = self.resolve_path(&self.string_of(target.data));
+            if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("output to {}: {err}", path.display()))?;
+            }
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .map_err(|err| format!("output to {}: {err}", path.display()))?;
             file.write_all(&disk_text(text)).map_err(|err| format!("output to {}: {err}", path.display()))?;

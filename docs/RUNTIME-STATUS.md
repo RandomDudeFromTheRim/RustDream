@@ -2,6 +2,13 @@
 
 ## START HERE (current state, 2026-11-21)
 
+The [Voidcrew Mothgen triage](audit/VOIDCREW-MOTHGEN-2026-11-21.md) records
+the live rendering observations and separates confirmed runtime gaps
+from game and environment issues. Direct file output now creates missing
+parent directories, verified against DD 516.1667. The differential suite
+on `mothgentake2` is 1289 pass, zero fail and 40 N/A. The fast-profile
+Rust suite is 84/84.
+
 **Update 2026-11-21 (review pass over `mofferslopfactory`, merged to main):** a review of
 the collaborators' branch found VM, network, state and tooling bugs; they are fixed on
 `fix/mofferslop-review` together with the branch itself. Highlights:
