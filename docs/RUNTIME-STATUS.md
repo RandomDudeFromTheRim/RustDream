@@ -54,8 +54,10 @@ Association maps now have dedicated empty, one-entry, two-entry and tree states
 instead of allocating a `BTreeMap` node for every signal/component table. Object
 fields use the same idea: up to four are inline in `ObjSlot`, then they spill to a
 sorted vector. The compact association storage alone measured 2,455.9 MiB at
-600 seconds, down from 2,587.9 MiB in the earlier 600-second run. A combined
-600-second comparison with the field change is in progress.
+600 seconds, down from 2,587.9 MiB in the earlier 600-second run; the combined
+field+association build finished at **2,396.4 MiB and 370.3 CPU seconds** over
+the same 600 seconds. Growth is slower but still not flat, so DreamSeeker remains
+on hold.
 
 ## START HERE (archived state, 2026-11-19)
 
