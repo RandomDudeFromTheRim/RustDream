@@ -13,11 +13,13 @@
 	L[m] = list("amount" = 10)
 	return "len=[L.len]|one=[L[1]]|assoc=[L[m]["amount"]]"
 
+// "[f]" is left out: dd.exe sometimes prints a filter as "" and sometimes as
+// "filter(type=<string table id>, ...)" depending on the world (see filterprobe).
 /proc/t2()
 	var/obj/O = new
 	var/f = filter(type="color", color="white")
 	O.filters += f
-	return "len=[O.filters.len]|f=[f]"
+	return "len=[O.filters.len]|f=[!isnull(f)]"
 
 /proc/t3()
 	var/list/L = list()

@@ -67,6 +67,25 @@
 
 /world/New()
 	var/out = ""
-	for (var/i in 1 to 10)
+	for (var/i in 1 to 12)
 		out += "T[i]=[call("/proc/t[i]")()]\n"
 	text2file(out, "oracle_filterprobe.txt")
+
+// Not checked: how a filter prints once it has been added to an atom. dd.exe gives
+// "" for some and "filter(type=<string table id>, size=)" for others (a blur stays
+// "", an outline did not), which looks like it depends on the world's string table.
+/proc/t11()
+	var/obj/fp/O = new
+	var/dm_filter/F = filter(type = "outline", size = 1, color = "#ff0000")
+	O.filters += F
+	var/dm_filter/G = O.filters[1]
+	. = "[F.size]|[G.color]|[G.size]|[G.type]"
+	del(O)
+
+/proc/t12()
+	var/obj/fp/O = new
+	var/dm_filter/F = filter(type = "color", color = "white")
+	O.filters += F
+	O.filters += F
+	. = "[length(O.filters)]|[O.filters[1] == O.filters[2]]"
+	del(O)
