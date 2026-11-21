@@ -45,6 +45,8 @@ pub(crate) enum Arith {
     TypeMismatchZero,
     Undefined,
     DivisionByZero,
+    /// `illegal: pow(a,b)`: a negative base with a fractional exponent.
+    IllegalPow,
 }
 
 /// The rule for `a <op> b`, or `None` if an operand kind isn't covered.
@@ -84,6 +86,7 @@ pub(crate) fn rule(op: &str, a: Val, b: Val) -> Option<Arith> {
             _ => Arith::TypeMismatch,
         },
         "**" => match ka {
+            Num if kb == Num && a.as_f32() < 0.0 && b.as_f32().fract() != 0.0 => Arith::IllegalPow,
             Num if kb == Num => Arith::Compute,
             Num => Arith::Value(Val::num(1.0)),
             Null if kb == Num => Arith::Value(Val::num(0f32.powf(b.as_f32()))),
@@ -118,6 +121,11 @@ impl<'a> Vm<'a> {
     /// "|="): `Some(result)` when A's type defines one. Built-in datums (/matrix,
     /// /icon, /sound, ...) keep their built-in arithmetic.
     pub(crate) fn call_operator(&self, f: &Frame, a: Val, symbol: &str, b: Val, depth: usize) -> Result<Option<Val>, String> {
+        self.call_operator_args(f, a, symbol, vec![b], depth)
+    }
+
+    /// `call_operator` with any argument list: `-A` and `++A` pass none, `A++` passes 1.
+    pub(crate) fn call_operator_args(&self, f: &Frame, a: Val, symbol: &str, args: Vec<Val>, depth: usize) -> Result<Option<Val>, String> {
         if a.tag != 0x29 || self.builtin_types.borrow().contains_key(&a.data) {
             return Ok(None);
         }
@@ -133,7 +141,7 @@ impl<'a> Vm<'a> {
             return Ok(None);
         };
         let suspended = self.suspended.replace(false);
-        let result = self.call_frame(proc, vec![b], depth + 1, a, f);
+        let result = self.call_frame(proc, args, depth + 1, a, f);
         self.suspended.set(suspended);
         result.map(Some)
     }
@@ -175,6 +183,10 @@ impl<'a> Vm<'a> {
     pub(crate) fn operand_text(&self, f: &Frame, v: Val) -> String {
         match v.tag {
             0x28 => "/list (/list)".into(),
+            0x26 => {
+                let path = self.proc_paths.get(v.data as usize).cloned().unwrap_or_default();
+                format!("{path} ({path})")
+            }
             0x08 | 0x09 | 0x0A | 0x0B | 0x20 => {
                 let path = self.class_paths.get(v.data as usize).cloned().unwrap_or_default();
                 format!("{path} ({path})")
@@ -192,6 +204,7 @@ impl<'a> Vm<'a> {
             Arith::TypeMismatchZero => format!("type mismatch: 0 {op} {}", right()),
             Arith::Undefined => format!("Undefined operation: {} {op} {}", left(), right()),
             Arith::DivisionByZero => "Division by zero".into(),
+            Arith::IllegalPow => format!("illegal: pow({:.6},{:.6})", a.as_f32(), b.as_f32()),
             _ => return None,
         })
     }
@@ -242,9 +255,18 @@ pub(crate) enum Compare {
     Mismatch,
 }
 
+/// `kind` for the comparisons, where proc paths, files and icons are references like
+/// objects (`3 < /proc/p` is 3, dd.exe). Arithmetic on them keeps its own paths.
+fn compare_kind(v: Val) -> Option<Kind> {
+    match v.tag {
+        0x26 | 0x0C | 0x27 | super::icons::PIXELS => Some(Kind::Obj),
+        _ => kind(v),
+    }
+}
+
 pub(crate) fn compare_rule(a: Val, b: Val) -> Option<Compare> {
     use Kind::*;
-    let (ka, kb) = (kind(a)?, kind(b)?);
+    let (ka, kb) = (compare_kind(a)?, compare_kind(b)?);
     Some(match (ka, kb) {
         (_, Obj | List | Type) => Compare::Left,
         (Num | Null, Num | Null) => Compare::Numbers,

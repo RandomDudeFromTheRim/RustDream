@@ -59,6 +59,12 @@ fn table_has(table: &[(&str, &[&str])], class_path: &str, name: &str) -> bool {
     table.iter().any(|(path, names)| *path == class_path && names.contains(&name))
 }
 
+/// The call depth past which dd.exe raises "Maximum recursion level reached" while
+/// `world.loop_checks` is on: 201 frames below `/world/New` (tests/probes_diff/opfix).
+const DD_RECURSION_LIMIT: usize = 200;
+/// rustyond's own limit with loop checks off, bounded by the VM thread's stack.
+const HARD_RECURSION_LIMIT: usize = 1000;
+
 impl<'a> Vm<'a> {
     /// The classes `v` dispatches through, nearest first: an object's class chain, or
     /// the type itself for a type value.
@@ -285,7 +291,7 @@ impl<'a> Vm<'a> {
                         resolved = i;
                     }
                 }
-                let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(resolved, list, f));
+                let args = match arglist { Some(list) => self.bind_arglist(resolved, list, f)?, None => argv.clone() };
                 r = self.call_frame(resolved, args, depth + 1, target, f)?;
                 if self.suspended.get() {
                     return Ok(Val::null());
@@ -316,7 +322,7 @@ impl<'a> Vm<'a> {
                 }
                 if cname.starts_with('/') {
                     if let Some(i) = self.proc_index.get(&cname) {
-                        let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(*i, list, f));
+                        let args = match arglist { Some(list) => self.bind_arglist(*i, list, f)?, None => argv.clone() };
                         r = self.call_frame(*i, args, depth + 1, target, f)?;
                         if self.suspended.get() {
                             return Ok(Val::null());
@@ -345,7 +351,7 @@ impl<'a> Vm<'a> {
                     }
                 }
                 if let Some(i) = found.filter(|_| !dispatched) {
-                    let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(i, list, f));
+                    let args = match arglist { Some(list) => self.bind_arglist(i, list, f)?, None => argv.clone() };
                     r = self.call_frame(i, args, depth + 1, target, f)?;
                     if self.suspended.get() {
                         return Ok(Val::null());
@@ -472,8 +478,16 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn call_as(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val) -> Result<Val, String> {
-        if depth > 64 {
-            return Err("call depth exceeded".into());
+        if depth > DD_RECURSION_LIMIT {
+            // dd.exe's safety check, which `world.loop_checks = 0` turns off. Past that
+            // rustyond still stops at its own (stack-bound) limit.
+            if self.loop_checks_on() {
+                return Err("Maximum recursion level reached (perhaps there is an infinite loop)\n\
+                    To avoid this safety check, set world.loop_checks=0.".into());
+            }
+            if depth > HARD_RECURSION_LIMIT {
+                return Err(format!("[rustyond] call depth limit {HARD_RECURSION_LIMIT} reached"));
+            }
         }
         let waitfor = self.procs.get(idx).is_none_or(|proc| proc.waitfor);
         self.suspended.set(false);

@@ -1,0 +1,4 @@
+#define PROBE "opfixmap"
+#include "opfixmap.dm"
+#include "opfixmap.dmm"
+#include "../_shared/oracle.dm"

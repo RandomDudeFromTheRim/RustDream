@@ -20,9 +20,9 @@ this table, when a change moves any of them.
 |---|---|
 | `cargo build --release` | 0 warnings |
 | `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
+| Differential suite (`run_diff.ps1`) | `checks=1402 PASS=1362 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=357` of 509 tests run (109 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 831 after 138 s on a loaded machine (main measured 162 s alongside); 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
@@ -71,7 +71,18 @@ VM:
   `/obj`, ...), not by inheritance.
 - `contents` of a mob, obj or turf is a snapshot: `+=`/`-=` through it don't move atoms.
   Area contents is live.
-- Object refs print as `[0x29…]`; dd.exe prints `[0x20…]`.
+- Object refs print as `[0x29…]`; dd.exe prints `[0x<type><id>]` with its own type ids
+  (obj 0x02, mob 0x03, datum 0x21, list 0x0f, ...) and per-type id spaces. The topic
+  parser in `main.rs` reads the `0x29` form, so the two change together.
+- Stat panels: `stat()` (0x05) is unimplemented, `statpanel(panel, name, value)` sends
+  nothing, and `statpanel(panel)` is never the current panel.
+- `target << link(url)`, `ftp(file, name)` and `run(file)` send nothing: the wire layer has
+  no message for them.
+- With `world.loop_checks` on (TG's default), a proc is switched to the background (it
+  prints dd.exe's "Infinite loop suspected" text and sleeps a tick) after 50M instructions
+  in one run; dd.exe's budget is a per-tick slice, so the point differs.
+- `shutdown()` (0x5d) is unimplemented.
+- `json_decode(T, flags)` ignores the flags.
 - `world.movement_mode` isn't defined.
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
 - byondapi (`call_ext("byond:…")`) isn't implemented.

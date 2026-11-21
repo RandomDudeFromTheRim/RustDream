@@ -31,6 +31,22 @@ TYPE_MAP = {
     "other": "Opaque",
 }
 
+# Entries dmasm lacks or gets wrong, from the 516.1667 handler table
+# (../byond-re/ghidra/annotated/interp/OPCODES.md). They replace or add to the parsed rows.
+OVERRIDES = {
+    0x006: ("OutputSoundOld", []),
+    0x026: ("SpawnProcCall", ["U32"]),
+    0x04f: ("NotFlag", []),
+    0x09c: ("Nop", []),
+    0x09d: ("InputMode0", ["U32", "U32", "U32"]),
+    0x0bd: ("ToNull", []),
+    0x0ce: ("SpawnArgList", []),
+    0x0d5: ("SoundSendLegacy", ["U32"]),
+    0x0d6: ("SoundDatumSendLegacy", []),
+    0x0d8: ("BadInstruction", []),
+    0x17e: ("KeyValueIter", ["Variable"]),
+}
+
 line_re = re.compile(r"^\s*0x([0-9a-fA-F]+)\s*=\s*(\w+)\s*(?:\((.*)\))?\s*,?\s*(?://.*)?$")
 
 
@@ -54,6 +70,10 @@ def main():
                     typ = part.split(":")[-1].strip()
                     kinds.append(TYPE_MAP.get(typ, "Opaque"))
             entries.append((op, name, kinds))
+
+    table = {op: (name, kinds) for op, name, kinds in entries}
+    table.update(OVERRIDES)
+    entries = [(op, name, kinds) for op, (name, kinds) in sorted(table.items())]
 
     lines = []
     lines.append("// Generated from dmasm/src/instructions.rs — do not edit by hand.")

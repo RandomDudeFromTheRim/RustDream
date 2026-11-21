@@ -2764,6 +2764,8 @@ fn run() {
         (id_of("params"), world_params),
         (id_of("map_format"), Val::num(map_format as f32)),
         (icon_size_id, Val::num(tile_w as f32)),
+        // `world.loop_checks = 0` sets header flag bit 0x02 (two-DMB diff).
+        (id_of("loop_checks"), Val::num(if h.flags & 0x02 != 0 { 0.0 } else { 1.0 })),
     ]);
     if let Some(v) = world_view {
         world_fields.insert(view_id, v);

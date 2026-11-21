@@ -300,6 +300,7 @@ impl Val {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Var {
     Arg(usize),
     Args,
