@@ -1,4 +1,6 @@
 /target/
+# Cached builds of other revisions (tools/scripts/at_rev.py).
+/.worktrees/
 /graphify-out/
 
 # DreamMaker/DreamDaemon outputs in test worlds: the harnesses recompile them with dm.exe.

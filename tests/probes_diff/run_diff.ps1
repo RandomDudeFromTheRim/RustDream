@@ -184,7 +184,7 @@ function Invoke-Oracle([string]$dir, [string]$name) {
     $so = Join-Path $dir 'dd_stdout.txt'
     $se = Join-Path $dir 'dd_stderr.txt'
     foreach ($p in @($so, $se)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
-    $p = Start-Process -FilePath $ddExe -ArgumentList @("`"$name.dmb`"", '-trusted') -WorkingDirectory $dir `
+    $p = Start-Process -FilePath $ddExe -ArgumentList @("`"$name.dmb`"", '-trusted', '-invisible') -WorkingDirectory $dir `
         -NoNewWindow -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
     $deadline = (Get-Date).AddSeconds($OracleTimeoutSec)
     $lastLen = -1

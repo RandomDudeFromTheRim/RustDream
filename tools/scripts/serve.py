@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Start and stop test servers without windows, tracking exactly what was started.
+
+    python tools/scripts/serve.py start --engine dd   --dmb tests/live/live.dmb --port 26001
+    python tools/scripts/serve.py start --engine ours --dmb tests/live/live.dmb --port 26002 --build fast
+    python tools/scripts/serve.py status
+    python tools/scripts/serve.py stop --port 26002
+    python tools/scripts/serve.py stop --all
+
+Servers start with no console window, in the DMB's folder, with their output in
+%TEMP%/rustyond-serve/<port>.out/.err (read those, or `seeker.ps1 -Action
+waitlog`, for readiness lines). Each start writes a pidfile; `stop` ends only
+pids from those files, so other dd.exe or byond-dmb processes on the machine
+(the user's, another session's) are never touched. --max-sec (default 900)
+stops a forgotten server by itself. `start` returns once the port accepts
+connections.
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from winproc import alive, kill, popen  # noqa: E402  (no console windows, no tasklist)
+
+REPO = Path(__file__).resolve().parents[2]
+STATE = Path(tempfile.gettempdir()) / "rustyond-serve"
+
+
+def byond_bin():
+    return Path(os.environ.get("BYOND_BIN", r"C:\Program Files (x86)\BYOND\bin"))
+
+
+def listening(port):
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def start(args):
+    STATE.mkdir(exist_ok=True)
+    pidfile = STATE / f"{args.port}.json"
+    if pidfile.exists():
+        old = json.loads(pidfile.read_text())
+        if alive(old["pid"]):
+            raise SystemExit(f"port {args.port} already has our server (pid {old['pid']}); stop it first")
+    if listening(args.port):
+        raise SystemExit(f"something else is already listening on {args.port}")
+    dmb = Path(args.dmb).resolve()
+    if args.engine == "dd":
+        cmd = [str(byond_bin() / "dd.exe"), dmb.name, str(args.port), "-trusted", "-invisible"]
+    else:
+        exe = Path(args.exe) if args.exe else REPO / "target" / args.build / "byond-dmb.exe"
+        cmd = [str(exe), dmb.name, "--auto", "--listen", f"127.0.0.1:{args.port}", "--ticks", *args.extra]
+    out = open(STATE / f"{args.port}.out", "w")
+    err = open(STATE / f"{args.port}.err", "w")
+    proc = popen(cmd, cwd=dmb.parent, stdout=out, stderr=err)
+    pidfile.write_text(json.dumps({"pid": proc.pid, "engine": args.engine, "dmb": str(dmb), "cmd": cmd,
+                                   "deadline": time.time() + args.max_sec}))
+    # A detached watchdog ends the server at --max-sec even if nobody stops it.
+    watchdog = [sys.executable, "-I", str(Path(__file__).resolve()), "watchdog", "--port", str(args.port)]
+    popen(watchdog, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    deadline = time.time() + args.wait_sec
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise SystemExit(f"server exited with {proc.returncode}; see {STATE / f'{args.port}.err'}")
+        if listening(args.port):
+            print(f"{args.engine} listening on 127.0.0.1:{args.port} (pid {proc.pid}); logs {STATE}\\{args.port}.out/.err")
+            return
+        time.sleep(0.3)
+    raise SystemExit(f"pid {proc.pid} is running but not listening on {args.port} after {args.wait_sec} s")
+
+
+def stop_port(port):
+    pidfile = STATE / f"{port}.json"
+    if not pidfile.exists():
+        return f"{port}: nothing of ours"
+    info = json.loads(pidfile.read_text())
+    if alive(info["pid"]):
+        kill(info["pid"])
+    pidfile.unlink()
+    return f"{port}: stopped {info['engine']} pid {info['pid']}"
+
+
+def stop(args):
+    ports = [p.stem for p in STATE.glob("*.json")] if args.all else [str(args.port)]
+    for port in ports:
+        print(stop_port(port))
+
+
+def status(_args):
+    rows = sorted(STATE.glob("*.json")) if STATE.exists() else []
+    if not rows:
+        print("no servers of ours")
+    for p in rows:
+        info = json.loads(p.read_text())
+        state = "running" if alive(info["pid"]) else "gone"
+        print(f"{p.stem}: {info['engine']} pid {info['pid']} {state} {info['dmb']}")
+
+
+def watchdog(args):
+    pidfile = STATE / f"{args.port}.json"
+    while pidfile.exists():
+        info = json.loads(pidfile.read_text())
+        if not alive(info["pid"]):
+            pidfile.unlink(missing_ok=True)
+            return
+        if time.time() > info["deadline"]:
+            stop_port(args.port)
+            return
+        time.sleep(5)
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("--engine", choices=["dd", "ours"], required=True)
+    s.add_argument("--dmb", required=True)
+    s.add_argument("--port", type=int, required=True)
+    s.add_argument("--build", default="release")
+    s.add_argument("--exe")
+    s.add_argument("--max-sec", type=float, default=900)
+    s.add_argument("--wait-sec", type=float, default=120)
+    s.add_argument("extra", nargs="*")
+    t = sub.add_parser("stop")
+    t.add_argument("--port", type=int)
+    t.add_argument("--all", action="store_true")
+    sub.add_parser("status")
+    w = sub.add_parser("watchdog")
+    w.add_argument("--port", type=int, required=True)
+    args = ap.parse_args()
+    {"start": start, "stop": stop, "status": status, "watchdog": watchdog}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
