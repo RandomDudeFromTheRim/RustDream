@@ -495,6 +495,15 @@ impl<'a> Vm<'a> {
                     let replaced_turf = tag == 0x0a && location.tag == 0x29
                         && f.world.grid.borrow().positions.contains_key(&location.data)
                         && object_tag(f, location.data) == 0x0a;
+                    // A turf created over another turf inherits its area even when
+                    // the location is not in the grid's turf table (a previous raw
+                    // turf swap can leave it out). Otherwise /turf/Initialize reads
+                    // a null `loc` and reports `Cannot read null.area_has_base_lighting`.
+                    if tag == 0x0a && !replaced_turf && location.tag == 0x29
+                        && let Some(area) = object_loc(f, location.data)
+                    {
+                        fields.insert(f.loc_id_spatial, Val::object(area));
+                    }
                     let id = {
                         let mut objs = f.objects.borrow_mut();
                         if replaced_turf {
