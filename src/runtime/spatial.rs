@@ -190,8 +190,8 @@ impl Vm<'_> {
             let mut grid = self.world.grid.borrow_mut();
             grid.turfs = new_turfs;
             grid.dimensions = (new_w, new_h, old_d);
-            for turf in removed {
-                grid.positions.remove(&turf);
+            for turf in &removed {
+                grid.positions.remove(turf);
             }
             for (turf, x, y, z) in &added {
                 grid.positions.insert(*turf, (*x, *y, *z));
@@ -202,6 +202,11 @@ impl Vm<'_> {
         }
         for (turf, _, _, _) in &added {
             set_loc(f, *turf, Val::object(area));
+        }
+        // dd.exe deletes the turfs past the new edge together with everything on
+        // them, as shrinking `maxz` does (probe: worldshrink).
+        for turf in removed {
+            self.delete_movable(f, turf);
         }
         self.world.set(id, value);
         f.world.note_mutation(MapMutation::WorldResized);

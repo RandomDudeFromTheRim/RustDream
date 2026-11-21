@@ -83,6 +83,14 @@ impl<'a> Vm<'a> {
         if v.tag == 0x06 {
             return !self.string_of(v.data).is_empty();
         }
+        // dd.exe nulls every reference to a deleted object, so a reference the VM
+        // still holds to one is false, as `isnull()` already reports.
+        if v.tag == 0x29
+            && self.objects.borrow().get(v.data as usize)
+                .is_some_and(|slot| slot.class_id == super::state::DELETED_CLASS)
+        {
+            return false;
+        }
         v.truthy()
     }
 
