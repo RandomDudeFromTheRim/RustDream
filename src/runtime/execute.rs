@@ -1141,7 +1141,7 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                         if argc >= 2 {
-                            stack.pop();
+                            stack.truncate(stack.len().saturating_sub(argc as usize - 1));
                         }
                     }
                     let v = stack.pop().unwrap_or(Val::null());
@@ -1161,29 +1161,6 @@ impl<'a> Vm<'a> {
                             stack.push(out);
                         }
                         // dd.exe words its parser errors differently; the prefix matches.
-                        Err(error) => return Err(format!("json_decode error: {error}")),
-                    }
-                }
-                // json_decode(T, flags): no arguments push null; the flags (default 2,
-                // comments allowed) come off the top, then T decodes as in 0x139. The
-                // parser has no flag modes yet, so the flags are not applied.
-                0x168 => {
-                    let argc = *words.get(pc).ok_or("missing json_decode argument count")?;
-                    pc += 1;
-                    if argc == 0 {
-                        stack.push(Val::null());
-                        continue;
-                    }
-                    if argc >= 2 {
-                        stack.truncate(stack.len().saturating_sub(argc as usize - 1));
-                    }
-                    let v = stack.pop().unwrap_or(Val::null());
-                    let text = if v.tag == 0x06 { self.string_of(v.data) } else { String::new() };
-                    match serde_json::from_str::<serde_json::Value>(&text) {
-                        Ok(j) => {
-                            let out = self.json_to_val(f, &j);
-                            stack.push(out);
-                        }
                         Err(error) => return Err(format!("json_decode error: {error}")),
                     }
                 }
