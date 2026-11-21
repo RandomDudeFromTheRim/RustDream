@@ -1,0 +1,187 @@
+# Engine lifecycle, scheduling and engine-called procs
+
+Scope: world startup, shutdown and reboot, world procs the engine calls, the tick loop,
+sleep/spawn, loop and recursion limits, client and mob lifecycle, input dispatch (verbs, topics,
+mouse, movement keys) and the built-in movement procs. Read for rustyond: `src/main.rs` (boot,
+`start_client`, the serve loop, `dispatch_*`), `src/runtime/{scheduler,dispatch,client,movement,walk,spatial,builtins,state}.rs`,
+`execute.rs` sleep/spawn/step/del/stat opcodes, and `src/net/messages.rs` `parse_input`. Read for
+DD: the annotated byondcore (`interp/functions.c` Movable_Move, ClientStep, ClientMoveProc,
+DoEventNewLink, Client_CallTopic, CrashProc; `net/functions.c` LoadServer, Server_Start,
+CheckBans, Login_KickDuplicateKey, RebootWorldEvent, ShutdownWorld, CloseServer;
+`annotations/runproc/runproc.json` for the recursion budget), `OPCODES.md` (0x00c, 0x024, 0x025,
+0x05d/0x05e/0x0b6, loop opcodes 0x0f8-0x0fa), and the reference text for every world, client
+and mob proc named below. The probes `moveprobe`, `spawnmarker`, `loginplace` and `loginvm` were also read.
+
+## Gap table
+
+| item | DD behaviour (own words, short) | rustyond now (file:line) | status | impact | size |
+|---|---|---|---|---|---|
+| Map-loaded atom `New()` | Every atom placed by the compiled map is created with `New()` during map load, before `world/New` | Only mapped areas get `New()`. Turfs, objs and mobs from the DMB map get field initializers only (`main.rs:2993-3005`) | missing | SS13 | M |
+| Boot-time preview mob | No mob exists until a client logs in (or the map/DM code makes one) | `ensure_listen_player` creates a `world.mob` instance and runs its `New()` at boot for the wire snapshot (`main.rs:160-211`, called at `main.rs:3024`). TG gets one extra `/mob/dead/new_player` | wrong | TG | M |
+| Port open before load | `Server_Start` opens the listening socket before `LoadServer` loads the DMB | Binds only after `world/New` returns (`main.rs:3089`) | partial | rare | M |
+| `world/Tick()` | Called every tick after sleepers and queued commands, just before map sends. Treated as `waitfor=0` | Never called. It is only in `NOOP_BUILTINS` (`dispatch.rs:55`). TG's `/world/Tick` sets `GLOB.last_maptick_time` | missing | TG | S |
+| `world/Reboot()` built-in | `..()` sets the reboot flag, runs `world/Del` once, reloads the DMB from scratch, and clients relogin. Reason is 0 for code, 1 for host Ctrl+R, 2 for Topic | No built-in: `..()` only gets a diagnostic (`dispatch.rs:145`). A TG restart vote leaves the world ending (known, RUNTIME-STATUS) | missing | TG | L |
+| `world/Del`, `del(world)`, `shutdown()` | `del world` and `shutdown()` call ShutdownWorld, which calls `world/Del` once and then quits the links. `startup()` parks the proc | The `del` opcode ignores everything except tag 0x29 (`execute.rs:3766`). Opcodes 0x05d, 0x05e and 0x0b6 hit "unimplemented opcode" (`execute.rs:4236`). `world/Del` is never run | missing | TG | M |
+| `world/IsBanned` | Called before `client/New` with (key, address, computer_id, type). A list result rejects the login and shows its message | Never called. `start_client` goes straight to `/client/New` (`main.rs:246`) | missing | TG | M |
+| `client/New` returning null | A null return refuses the connection | The result is only logged (`main.rs:310-316`). The client stays connected | missing | TG | S |
+| Connection topic | `client/New(TopicData)` receives the connect topic, and the engine then calls `client/Topic` with it | Always passes null (`main.rs:303`). The topic in the login URL is never delivered | missing | SS13 | M |
+| Inbound `world/Topic` | `?query` packets on the world port call `world/Topic(T, addr, master, key)`. `Reboot`/`Del` are honoured for master. The result is sent back | No listener for server-to-server topics. TGS and hub status queries get nothing | missing | TG | M |
+| `world.Export` / `world.Import` | Sends a topic to another server or an HTTP GET, sleeps, and returns the reply. Import fetches the sent file | Unresolved built-in: a diagnostic and null (`dispatch.rs:132-137`) | missing | SS13 | M |
+| `SetConfig`/`GetConfig("env", ...)` | The `env` set is the real process environment (not persistent) | Kept in an in-memory map only (`builtins.rs:774-825`). TG's `SetConfig("env","LUAU_PATH",...)` never reaches the Lua DLL | wrong | TG | S |
+| `SetConfig`/`GetConfig` other sets | Stored in BYOND's cfg files. The `ban`/`keyban` sets feed the default `IsBanned` | Memory only, gone on restart, not consulted at login | partial | SS13 | M |
+| `world.Profile()` | Controls the profiler. REFRESH returns a report (text, or JSON with `format="json"`) | Always returns null (`builtins.rs:829`). TG `init_profiler`/`profiler` get null where they expect a JSON string | partial | TG | M |
+| `OpenPort`, `SetMedal`/`GetMedal`/`ClearMedal`, `SetScores`/`GetScores` | Hub-backed. With no hub they return null; OpenPort returns 1/0 | Diagnostic plus null (`dispatch.rs:132-137`). OpenPort never returns 1 | unverified | rare | S |
+| `world.cpu`, `world.map_cpu` | Percent of a tick spent on procs plus map sends, and the map-send share alone | Not computed: they read the stored default (`state.rs:225-252`). TG's stat panel shows CPU 0, and MC lag heuristics see 0 | missing | TG | M |
+| `world.tick_usage` | Share of the current tick used so far | Wall time since `advance_tick`, which also keeps growing while input is dispatched between ticks (`state.rs:231-242`) | partial | TG | M |
+| `world.timeofday` | Deciseconds since 00:00 GMT, finer than a second | Whole seconds times 10 (`state.rs:203-210`) (known) | wrong | TG | S |
+| Tick structure | One tick: resume sleepers, run queued client commands (one normal verb per client, any instant ones), `world/Tick`, then map sends | Input (moves, verbs, mouse, topics) runs as soon as it is polled, between ticks, with a flush after each kind (`main.rs:3123-3264`). Ticks run only with `--ticks` (`main.rs:3115`), so by default `world.time` never moves while serving | wrong | TG | M |
+| Verb rate and `set instant` | A player gets one non-instant verb per tick. Instant verbs skip the queue | Every queued verb runs at once (`main.rs:3236-3244`) | missing | TG | M |
+| `sleep(-1)` and other negative values | A backlog check: the proc continues unless events are backlogged. Values of -5 or below never sleep | Clamped to 0 and then sleeps a full tick (`execute.rs:1141-1142`) | wrong | SS13 | S |
+| `sleep(0)` | Resumes "as soon as other immediately pending events are processed". The opcode schedules it for 0 ticks | Rounded up to one tick: `.max(1)` (`execute.rs:1142`) | unverified | TG | M |
+| Sleeper whose src was deleted | Ends when it would resume (reference, `sleep`) | `resume_chain` runs it anyway (`scheduler.rs:384-407`) | missing | SS13 | S |
+| Wake ordering and cap | Sleepers are woken by wake time. Same-time order is not pinned | Linear scan in insertion order. At most 50,000 tasks per drain, and the rest wait (`scheduler.rs:466-480`) | unverified | rare | S |
+| `set background` and the infinite loop check | Loop opcodes count a per-frame budget. When it runs out, DD prints "Infinite loop suspected--switching proc to background..." and the proc yields. `world.loop_checks=0` turns this off | Not implemented: no background flag, no loop budget, and `loop_checks` is a plain var | missing | SS13 | M |
+| Recursion limit | A global call budget. When it runs out, DD raises "Maximum recursion level reached..." and unwinds the whole call chain. `loop_checks=0` turns this off | A fixed depth of 64 with the error "call depth exceeded", and only the deepest frame fails (`dispatch.rs:475-477`) | wrong | SS13 | M |
+| `client/Stat`, `stat()`, `statpanel()` | `client/Stat` runs periodically (not again while one is asleep) and its default calls `statobj.Stat()`. `stat()`/`statpanel()` fill the panels | `Stat` is never called. Opcode 0x005 (`stat`) is unimplemented. `statpanel` drops its arguments, and `statpanel(name)` always returns 1 (`execute.rs:2788-2795`) | missing | SS13 | L |
+| `client/Command` | Gets typed text that matches no verb | The wire subtypes for it are parsed as `Other` and dropped (`messages.rs:708`) | missing | SS13 | M |
+| Verb access and src range | DD only runs a verb the player has (in their verbs or a src in range) and checks `set src in view(1)` and similar | Any `/verb/` proc id is accepted with any src (`main.rs:646-672`). Mob verbs are forced onto the current mob (known, NETWORK-TODO) | wrong | TG | M |
+| Verb argument types | Arguments are checked against the input type and pool (mob/obj in view, num, text) | Wire values are passed through unchecked (`main.rs:690-702`) | missing | SS13 | M |
+| `client/Topic` with no DM override | The built-in parses the href and calls `hsrc.Topic` | `dispatch_topics` drops the topic when the client class has no `Topic` proc (`main.rs:455-458`), although `client_builtin("Topic")` exists | wrong | SS13 | S |
+| `client/Topic` with no mob | Still runs, with usr null | Skipped (`main.rs:449-452`) | wrong | rare | S |
+| `_src_` aliases | The engine sets hsrc only from a leading `[ref]` or `src=`. TG's own `client/Topic` handles `_src_` | The engine replaces hsrc for `_src_=holder` and `_src_=usr` itself (`main.rs:419-430`) | wrong | TG | S |
+| Client mouse built-ins | Each client mouse proc's default forwards to the object: `MouseEntered`/`Exited`/`Move` as `(location, control, params)`; `MouseDrag`/`Drop` as `src_object.Proc(over_object, src_location, over_location, src_control, over_control, params)`; `MouseWheel` as `object.MouseWheel(dx, dy, location, control, params)` | Only Click, DblClick, MouseDown and MouseUp forward (`client.rs:171-182`). The others get a diagnostic plus null through `..()` | missing | TG | S |
+| Drag, drop and wheel input | Mouse subtype 7 carries drag/drop/wheel | Not parsed (`messages.rs:707`) and not dispatched (`main.rs:903-913`). MouseDrag, MouseDrop and MouseWheel never fire | missing | TG | M |
+| Hover procs | The client reports hover. DD derives Entered/Exited/Move | Derived on the server from consecutive hover reports (`main.rs:861-899`) | unverified | client | M |
+| `client/Del` on disconnect | Default: call `mob.Logout()`, then kill the link | usr is the client object (`client.rs:673`). usr is never a client in DD, and the kick path uses null | wrong | TG | S |
+| `del(client)` | Sends a quit to the link, runs `client/Del` and disconnects | No-op (`spatial.rs:281`) | missing | TG | S |
+| `mob/Logout()` default | Does nothing | Sets `mob.client` to null (`client.rs:270-274`), so an explicit `M.Logout()` desyncs client and mob | wrong | rare | S |
+| Duplicate key | The newer (higher-priority) login ends the older one with quit reason 3 ("Another connection has been made using your login key") | Not implemented (known) | missing | client | M |
+| Key authentication | Keys are checked against the hub, and a machine gets one stable guest key | Every connection is a fresh guest (known) | missing | client | L |
+| Direction key at the map edge or in a container | `ClientStep` targets the tile from the mob's own turf, clamped to the map. A mob not on a turf passes null. `client.Move` is always called | `step_from_mob` uses the outermost turf, and when the step leaves the map it returns 0 without calling `client.Move` (`client.rs:184-202`, `walk.rs:64-71`) | wrong | TG | S |
+| `walk()` family | Steps every Lag ticks through `Move`. A new walk replaces the old one. A manual `client.Move` cancels it | Accepted and does nothing (`execute.rs:1969-1973`) (known) | missing | SS13 | M |
+| Pixel movement | `Move(loc, dir, step_x, step_y)`, bounds, `step_size` slides and box-based Cross/Uncross | The step arguments are ignored and moves are tile-only (`movement.rs:162`) | missing | SS13 | L |
+| Slide return value | Pixels moved: one tile is `world.icon_size` | Fixed at 32 (`movement.rs:31`) | wrong | rare | S |
+| `world.movement_mode` | Selects legacy, tile or pixel rules | Not defined (known) | missing | rare | M |
+| Diagonal fallback | Not described in the reference or the decompilation | Tries only the diagonal (`movement.rs`) | unverified | TG | S |
+| `mob/Login` placement | Places a locationless mob "near (1,1,1)" and sets `statobj`. The search order is not in the decompilation | Scans x, then y, then z, skips dense turfs, and tries `Move` on each (`client.rs:417-441`) | unverified | client | S |
+| `new` on a verb typepath | Returns the path and adds it to `loc.verbs` | Implemented (`execute.rs:493-530`), but RUNTIME-STATUS and NETWORK-TODO still list it as unsupported, and no probe covers it | unverified | TG | S |
+| Global init versus map load order | Globals, then the map, then `world/New` (exact order not found) | Globals, then Genesis, then mapped field initializers, then area `New()`, then `world/New` (`main.rs:2971-3014`) | unverified | SS13 | S |
+
+Checked OK (13): the Move/Enter/Exit/Cross/Uncross/Bump/Exited/Entered order and return values
+for tile moves (`moveprobe`); `spawn(-1)` running inline, `spawn(0)` and delayed spawn
+(`spawnmarker`); `set waitfor=0` returning `.` on the first sleep; usr and src surviving
+sleep and spawn (frames are cloned); the caller waiting while a callee sleeps; a clientless
+`Login()` (`loginplace`); key, ckey, client and mob transfer order (`loginvm`); the `client/New`
+mob choice (bound mob, then a mob with the key, then a prototype with the key default, then
+`world.mob`, named after the key); the built-in `client/Topic` redirect to `hsrc.Topic`;
+`client.Click`/`DblClick`/`MouseDown`/`MouseUp` forwarding; `client.North` going through
+`client.Move` to `mob.Move`; `world.time` stepping by `tick_lag` and `fps` mirroring it;
+`step*()` going through `Move`.
+
+## Quick fixes (size S)
+
+1. `world/Tick` (`src/main.rs`, the serve loop at `main.rs:3133-3136`, and the headless tick
+   loops at `main.rs:3271`/`3286`/`3369`/`3503`). After the post-advance `vm.drain()` and
+   before `flush_map_mutations`, look up `vm.world_proc("Tick")` and call it with `WORLD` as src.
+   Save `vm.suspended` and restore it afterwards so the tick never waits. Evidence: the
+   reference entry for `world_proc_Tick` says it runs "after sleeping procs and queued commands, just
+   before map information is sent" and has `waitfor=0` built in. TG defines `/world/Tick`
+   (`tgstation/code/game/world.dm:274`).
+2. `client/New` returning null (`main.rs:start_client`). When the call returns `Ok(v)` with
+   `v.tag == 0` and `vm.suspended` is false (it didn't sleep), refuse the connection: remove
+   `client_id` from `vm_clients`, push `Outbound::Disconnect { client: client_id }`, mark the
+   slot `DELETED_CLASS` and return None. Evidence: `client_proc_New` in the reference (a null
+   return disallows the connection), and `DoEventNewLink` in `interp/functions.c` (~28135).
+3. `SetConfig`/`GetConfig` env set (`builtins.rs`, the `GetConfig`/`SetConfig` arm near line
+   774). When `set == "env"`, SetConfig calls `std::env::set_var(name, value)` (or
+   `remove_var` for null). GetConfig with a name returns `std::env::var(name)` as text, or null.
+   Evidence: `world_proc_GetConfig` in the reference ("env: system environment variables
+   (changes are not persistent)"), and TG's `SetConfig("env", "LUAU_PATH", ...)` in
+   `code/controllers/subsystem/lua.dm:41`.
+4. `world.timeofday` (`state.rs:realtimeofday`). Use `as_millis() % 86_400_000 / 100` so the
+   value has decisecond resolution instead of whole seconds. Evidence: `world_var_timeofday`
+   in the reference ("time (in 1/10 seconds) since 00:00:00 GMT today"), and RUNTIME-STATUS
+   lists it as a known gap.
+5. `sleep` with a negative value (`execute.rs`, opcode 0x24 at line 1140). Read the raw value
+   before the `.max(0.0)`. If it is negative, continue without yielding; a full fix would yield
+   only when `tick_usage > 100`. Evidence: OPCODES.md 0x024 (-5 < n < 0 parks only when the
+   server is behind, n <= -5 continues), and `proc_sleep` in the reference (sleep(-1) "only
+   sleeps the current procedure if other scheduled events have become backlogged").
+6. A sleeper whose src was deleted (`scheduler.rs:resume_chain`). Before `self.exec` for frame
+   `c`, if `c.f.src.tag == 0x29` and its slot is `DELETED_CLASS`, don't run it: set
+   `value = Some(Val::null())`, `k += 1` and `continue`. Evidence: `proc_sleep` in the reference
+   ("a sleeping procedure whose src object gets deleted will automatically terminate when
+   execution returns to it").
+7. `client/Topic` with no DM override (`main.rs:dispatch_topics`, lines 455-458). When
+   `class_method(class, "Topic")` is None, call `vm.client_builtin("Topic", client, &[href,
+   href_list, hsrc], &frame, 0)` with a standalone frame whose usr is the player, instead of
+   `continue`. Evidence: `client_proc_Topic` in the reference ("Default action: Call the hsrc
+   object's own Topic() proc").
+8. `client/Topic` with no mob (`main.rs:dispatch_topics`, lines 449-452). Don't skip: call
+   with `player = null` as usr. Evidence: `Client_CallTopic` (`interp/functions.c` ~27474)
+   doesn't depend on the mob.
+9. `_src_` aliases (`main.rs:topic_source_args`, lines 419-430). Delete the `_src_` block so
+   hsrc comes only from a leading `[ref]` or `src=`. Evidence: `Client_CallTopic` resolves only
+   those two; TG's own `/client/Topic` handles `_src_` (`code/modules/client/client_procs.dm`).
+10. Client mouse built-ins (`client.rs:client_builtin`, the `"Click" | ...` arm at line 171).
+    - Add `MouseEntered`, `MouseExited` and `MouseMove` to the same forwarding arm.
+    - Add `MouseDrag`/`MouseDrop`: call `argv[0].<name>(argv[1..])`, where argv is
+      `(src_object, over_object, src_location, over_location, src_control, over_control, params)`.
+    - Add `MouseWheel`: call `argv[0].MouseWheel(argv[1..])`, where argv is
+      `(object, delta_x, delta_y, location, control, params)`.
+
+    Evidence: the reference for `client_proc_MouseDrag`, `MouseDrop`, `MouseWheel`,
+    `MouseEntered` and the others ("Default action: call object.Proc(...)").
+11. `client/Del` usr on disconnect (`client.rs:client_gone`, line 673). Pass `Val::null()` (or
+    the client's mob) as usr instead of `object`. Evidence: usr is always a mob or null in DM.
+    The kick path in the same file (`kick_client`, from a dd.exe oracle) runs `client/Del` with
+    `usr == null`.
+12. `del(client)` (`spatial.rs:delete_object`, line 281). For a client class, call
+    `self.client_gone(v.data)` and then push `Outbound::Disconnect { client: v.data }`, instead
+    of returning. Evidence: OPCODES.md 0x00c ("5 (client) sends a quit message and deallocates
+    the link"), and `client_proc_Del` in the reference ("Called when the player disconnects").
+13. `mob/Logout` default (`client.rs:client_builtin`, lines 270-274). Return `Ok(null)` without
+    touching `mob.client`. Evidence: `mob_proc_Logout` in the reference ("Default action: None").
+    The engine already clears `mob.client` before it calls Logout (`transfer_client`,
+    `detach_client`).
+14. Direction keys at the map edge and in containers (`client.rs:client_builtin`, the
+    `"North" | ...` arm, plus `walk.rs:step_from_mob`).
+    - Use the mob's own loc when it is a turf. Otherwise use null.
+    - When the step would leave the map, use the current turf (clamped).
+    - Always call `client.Move(target, dir)`.
+    - In the `"Move"` arm, call `mob.Move(new_loc, dir)` even when `new_loc` is null.
+
+    Evidence: `ClientStep` (`interp/functions.c:19385`) clamps to the map bounds and passes null
+    for a mob not on a turf. `ClientMoveProc`/`MoveDir` (`functions.c:19357`, `19930`) always
+    call `mob.Move`.
+15. Slide return value (`movement.rs`, `TILE_PIXELS`). Read `world.icon_size` (its width, for
+    the `"WxH"` form) instead of a constant 32. Evidence: the reference for
+    `atom_movable_proc_Move` (a slide returns the pixels moved), and `Movable_Move`
+    (`functions.c:20099`).
+
+Not S yet (behaviour not pinned): `sleep(0)` in the same tick, the recursion limit value, and
+the `OpenPort`/medal/score return values.
+
+## Open questions (need a dd.exe probe or live capture)
+
+- Does `sleep(0)` resume in the same tick (after other due events) or the next one? Probe: log
+  `world.time` around `sleep(0)` and a same-tick `spawn(0)`.
+- What is the recursion budget's starting value? Is the error text exactly "Maximum recursion
+  level reached"? Does the whole chain unwind? Probe: a recursive counter under
+  `try`/`catch` at each level.
+- How many loop iterations does it take to print "Infinite loop suspected"? Does the proc
+  resume in the next tick? Probe: a counting `while` loop that logs `world.time`.
+- In what order do map atoms get `New()` (per z/y/x, turfs before contents?), relative to
+  global initializers and `world/New`? Probe: append to a global list from turf, obj and
+  area `New()` and from a global var initializer.
+- Does a diagonal `Move` that fails fall back to its cardinal components, and in which order?
+  Probe: a diagonal step with one cardinal blocked, tracing Enter and Bump.
+- What search order does `mob/Login` use when it places a mob? Probe: a dense (1,1,1) and a
+  dense row, logged in from a live client.
+- What is usr in `client/Del` on a real disconnect? Does deleting a mob that has a client
+  disconnect that client? Needs a live client (`tests/live`).
+- What does `world.Profile(PROFILE_REFRESH, format="json")` return with the profiler off
+  (null, or "[]")? Probe.
+- Does `client/New` that sleeps still bind the mob, and what does the engine do with the value
+  it returns later? Needs a live client.
+- What does the wire subtype 7 drag/drop/wheel body look like? Needs a DreamSeeker capture.

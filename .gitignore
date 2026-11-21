@@ -61,3 +61,4 @@ __pycache__/
 /tests/probes/*/result.txt
 /tests/probes/*/*.out
 /tests/probes/callext/ce_out/
+/.corpora/
