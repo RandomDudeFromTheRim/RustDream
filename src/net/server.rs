@@ -26,10 +26,16 @@ use crate::runtime::{MapMutation, Val, Vm};
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
 /// the wire but need tens of thousands of client pulls for TG's RSC.
 const RES_CHUNK: usize = 512 * 1024;
-/// Pre-map timing frames: `[tick ms][client frame ms]`. Without the second
-/// frame DreamSeeker has no repaint interval and leaves the map control black.
-const INIT_TIMING_50_50: &[u8] = &[0x32, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00];
-const INIT_TIMING_50_10: &[u8] = &[0x32, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00];
+/// Pre-map timing frame: `[tick ms][client frame ms]`. The tick is
+/// `world.tick_lag`; dd.exe sends `[100][100]` for a 10 fps world. The second
+/// frame (`[tick][10]`) was seen in a stock TG capture; without it DreamSeeker
+/// had no repaint interval there and left the map control black, so it is
+/// kept with the tick derived.
+fn init_timing(tick_ms: u32, frame_ms: u32) -> Vec<u8> {
+    let mut out = tick_ms.to_le_bytes().to_vec();
+    out.extend_from_slice(&frame_ms.to_le_bytes());
+    out
+}
 /// Stock DreamSeeker holds a skin-dependent winget for up to three seconds and
 /// then refuses it with an empty answer. Mirror that deadline so a proc parked
 /// on a query the desktop client never answers cannot stall the UI forever.
@@ -2258,7 +2264,7 @@ impl Server {
         let me = c.self_rec;
         // Timing and tile size must precede the viewport grids or DreamSeeker
         // never starts its repaint timer.
-        c.send(0x0037, INIT_TIMING_50_50);
+        c.send(0x0037, &init_timing(snapshot.tick_ms, snapshot.tick_ms));
         c.send(0x00c8, &tile_size(snapshot.tile_w, snapshot.tile_h, snapshot.map_format));
         c.send(0x003e, &snapshot.bounds_body_with(false, viewport));
         if config.client_script.is_empty() {
@@ -2278,7 +2284,7 @@ impl Server {
         // so the connection cannot hang with a full pending buffer.
         c.skin_installed();
         c.send(0x0072, &world_info(&snapshot.world_name));
-        c.send(0x0037, INIT_TIMING_50_10);
+        c.send(0x0037, &init_timing(snapshot.tick_ms, 10));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         if let Some(body) = snapshot.appearance_body(player_appid) {
             let body = WireWorld::appearance_with_name(body, &display_key);
@@ -2318,7 +2324,7 @@ impl Server {
         for id in obj_ids.iter().filter(|id| special(id)) {
             c.ensure_appid(snapshot, *id);
         }
-        let frames = snapshot.initial_inview_frames(&inview_items, viewport);
+        let frames = snapshot.initial_inview_frames(x, y, &inview_items, viewport);
         let (mob_frames, obj_frames): (Vec<_>, Vec<_>) =
             frames.into_iter().partition(|(typ, _)| *typ == S2C_WORLDSTATE);
         c.send_frames(obj_frames);
@@ -2331,7 +2337,7 @@ impl Server {
         // Other mobs live in the mob table, which only `0x0007` addresses; send
         // them once the client's own eye frame has gone out.
         c.send_frames(mob_frames);
-        c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
+        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, player_appid));
         c.last_keepalive = Instant::now();
         c.held.clear();
         c.held_by_object.clear();
@@ -2436,7 +2442,8 @@ impl Server {
             &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me),
         );
         c.sync_objects(snapshot, None);
-        c.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
+        let stat_appid = c.identity_appid.unwrap_or(appid);
+        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, stat_appid));
         if let Some(view) = c.view.clone() {
             c.view_sent = Some(view);
         }
@@ -3028,8 +3035,8 @@ mod tests {
         server.poll(Duration::ZERO).unwrap();
         let seen = b.read_until(S2C_WORLDSTATE);
         let (_, body) = seen.last().unwrap();
-        assert_eq!(body[0], 0, "a mob update carries no eye prologue");
-        // [flags 0][new 0][pos 1][ref u32][key u16][x y z]
+        assert_eq!(body[0], 1, "a mob update carries no eye prologue (flags 1, as dd.exe sends)");
+        // [flags 1][new 0][pos 1][ref u32][key u16][x y z]
         assert_eq!(&body[1..3], &[0, 1]);
         assert_eq!(&body[3..7], &ref_a.to_le_bytes());
         assert_eq!(&body[7..9], &key.to_le_bytes());

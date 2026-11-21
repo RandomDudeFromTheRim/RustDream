@@ -98,6 +98,8 @@ pub struct WireWorld {
     pub view_h: u16,
     /// Live `world.name`, sent by the `0x0072` world-info frame.
     pub world_name: String,
+    /// `world.tick_lag` in milliseconds, the first word of `0x0037`.
+    pub tick_ms: u32,
     /// VM turf object id per z-major grid cell; `u32::MAX` means no turf.
     pub turf_ids: Vec<u32>,
     /// Appearance id per z-major grid cell. `0` is the implicit default turf;
@@ -320,6 +322,9 @@ struct Builder<'a, 'b> {
     area_appids: Vec<(u32, u32)>,
     by_area: HashMap<u32, u32>,
     next_area_index: u32,
+    /// A map cell holding the world's default turf (`world.turf`), whose look
+    /// the implicit appearance 0 carries.
+    default_turf_instance: Option<u32>,
 }
 
 fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
@@ -866,34 +871,34 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// Appearance 0 is the implicit default `/turf`. Stock only puts its
     /// `0x0026` on the wire when a map cell actually uses it.
     fn register_default_turf(&mut self, visible: bool) -> u32 {
-        if self.default_turf_registered {
-            if visible {
-                let _ = self.put_visual(
-                    0,
-                    0x0a,
-                    "turf".to_string(),
-                    0xffff,
-                    String::new(),
-                    DIR_SOUTH,
-                    default_layer(0x0a),
-                    &[],
-                    true,
-                );
-            }
+        if self.default_turf_registered && !visible {
             return 0;
         }
         self.default_turf_registered = true;
-        self.put_visual(
-            0,
-            0x0a,
-            "turf".to_string(),
-            0xffff,
-            String::new(),
-            DIR_SOUTH,
-            default_layer(0x0a),
-            &[],
-            visible,
-        )
+        // Appearance 0 is `world.turf`, not a bare `/turf`: stock sends the
+        // default turf's own name and icon (a world with `turf = /turf/floor`
+        // gets a "floor" body for id 0).
+        let (name, icon, icon_state, layer) = match self.default_turf_instance {
+            Some(id) => {
+                let class_name = object_class_id(self.vm, id)
+                    .and_then(|class| self.vm.class_paths.get(class as usize))
+                    .and_then(|p| p.rsplit('/').next())
+                    .unwrap_or("turf")
+                    .to_string();
+                let mut name = text_of(self.vm, field_any(self.vm, id, "name"));
+                if name.is_empty() {
+                    name = class_name;
+                }
+                (
+                    name,
+                    self.icon_ordinal(field_any(self.vm, id, "icon")),
+                    text_of(self.vm, field_any(self.vm, id, "icon_state")),
+                    num_of(field_any(self.vm, id, "layer"), default_layer(0x0a)),
+                )
+            }
+            None => ("turf".to_string(), 0xffff, String::new(), default_layer(0x0a)),
+        };
+        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible)
     }
 
     /// Appearance 1 is always the implicit default `/area`, even when no cell
@@ -1110,6 +1115,12 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 }
 
+/// `world.tick_lag` (deciseconds) as whole milliseconds.
+fn tick_ms(vm: &Vm<'_>) -> u32 {
+    let lag = vm.world.tick_lag.get();
+    if lag.is_finite() && lag > 0.0 { (lag * 100.0).round().clamp(1.0, 60_000.0) as u32 } else { 50 }
+}
+
 fn grid_index(x: usize, y: usize, z: usize, width: usize, height: usize) -> usize {
     (z * height + y) * width + x
 }
@@ -1140,7 +1151,12 @@ fn object_area_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
 }
 
 /// Read the current VM state into a wire-serializable snapshot.
-pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
+///
+/// `preview` is the mob the self record starts from before a client binds its
+/// own (`ensure_listen_player`'s mob). Map mobs are never borrowed for it: a
+/// wandering NPC used as the placeholder disappeared from the map and lent its
+/// look to every connecting client.
+pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) -> WireWorld {
     #[derive(Clone, Copy)]
     struct VisualRecord {
         created: u32,
@@ -1212,14 +1228,12 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     }
 
     // Movables live in turf contents. Collect every z plane so a client that
-    // changes z does not need a new boot snapshot, then pick the mob whose class
-    // path names the player. Most worlds use the first mob when no such path
-    // exists. The player's own appearance is allocated after the client, so it
-    // is excluded from map appid allocation.
+    // changes z does not need a new boot snapshot. The preview mob's own
+    // appearance is allocated after the client, so it is excluded from map
+    // appid allocation.
     let mut movable_items = Vec::new();
     let mut seen_movables = std::collections::HashSet::new();
-    let mut player = None;
-    let mut player_score = 0u8;
+    let mut player: Option<WireObject> = None;
     {
         let contents = vm.contents.borrow();
         for z in 0..depth {
@@ -1235,9 +1249,6 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
                         if kind != 0x08 && kind != 0x09 {
                             continue;
                         }
-                        let named_player = object_class_id(vm, id)
-                            .and_then(|class| vm.class_paths.get(class as usize))
-                            .is_some_and(|path| path.contains("player"));
                         let dir = num_of(field_any(vm, id, "dir"), 2.0) as u8;
                         let item = WireObject {
                             object_id: id,
@@ -1250,12 +1261,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
                             dir,
                             kind,
                         };
-                        if kind == 0x08 {
-                            let score = if named_player { 2 } else { 1 };
-                            if score > player_score {
-                                player = Some(item.clone());
-                                player_score = score;
-                            }
+                        if Some(id) == preview {
+                            player = Some(item.clone());
                         }
                         movable_items.push(item);
                     }
@@ -1265,7 +1272,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     }
 
     let mut player = player.unwrap_or_else(|| WireObject {
-        object_id: 0,
+        // A preview mob in nullspace still names the body; it just has no tile.
+        object_id: preview.filter(|&id| object_class_id(vm, id).is_some()).unwrap_or(0),
         reference: 0,
         key: 1,
         appid: 0,
@@ -1373,7 +1381,12 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         area_appids: Vec::new(),
         by_area: HashMap::from([(0, 0)]),
         next_area_index: 1,
+        default_turf_instance: None,
     };
+    builder.default_turf_instance = turfs.iter().enumerate()
+        .find(|&(index, &id)| turf_default[index] && id != 0 && id != u32::MAX
+            && object_class_id(vm, id).is_some())
+        .map(|(_, &id)| id);
     if default_turf_used {
         builder.register_default_turf(true);
     }
@@ -1543,6 +1556,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         view_w,
         view_h,
         world_name,
+        tick_ms: tick_ms(vm),
         turf_ids: turfs,
         turf_appids,
         turf_area_index,
@@ -1725,6 +1739,7 @@ pub fn hud_from_vm_with(
         area_appids: Vec::new(),
         by_area: HashMap::new(),
         next_area_index: 1,
+        default_turf_instance: None,
     };
     let Some(screen) = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28) else {
         return WireHud::default();
@@ -2026,6 +2041,20 @@ impl WireWorld {
                 table_frame(table, w.into_vec())
             })
             .collect()
+    }
+
+    /// `0x006a` statpanel naming the client's own mob, as dd.exe sends it in
+    /// the login burst: flags `0x09` (sections 1 and 8), token 1, then a kind-3
+    /// value `[ref u32][key u16][appid u32]` for the mob (Fugue's statpanel
+    /// grammar), no rows and no clears. The section-8 value (kind 1, words
+    /// `0x10`, `0`) is copied from that capture; what it names is not decoded.
+    pub fn stat_panel_body(me: SelfRec, appid: u32) -> Vec<u8> {
+        let mut w = Writer::with_capacity(26);
+        w.u8(0x09).u8(0x01);
+        w.u8(0x03).u32le(me.reference).u16le(me.key).u32le(appid);
+        w.u8(0x01).u32le(0x10).u32le(0);
+        w.u16le(0).u16le(0);
+        w.into_vec()
     }
 
     /// `0x0071`: the client's own mob-table ref.
@@ -2606,7 +2635,7 @@ impl WireWorld {
     }
 
     /// Every frame needed to place `items`. Objs go in `0x0008` (the obj
-    /// table) and mobs in the object arrays of a header-less `0x0007` (flags 0,
+    /// table) and mobs in the object arrays of a header-less `0x0007` (flags 1,
     /// the mob table), each split into complete frames of at most 255 records.
     pub fn object_frames(items: &[&WireObject]) -> Vec<(u16, Vec<u8>)> {
         let (mobs, objs): (Vec<&WireObject>, Vec<&WireObject>) =
@@ -2631,39 +2660,43 @@ impl WireWorld {
 
     pub fn initial_inview_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
         let items = self.visible_objects_with(x, y, z, view);
-        self.initial_inview_body_for_with(&items, view)
+        self.initial_inview_frames(x, y, &items, view).remove(0).1
     }
 
     /// As `initial_inview_body`, with an explicit item list. Boot HUD atoms are
     /// appended to the map movables here so one frame declares both.
-    pub fn initial_inview_body_for(&self, items: &[&WireObject]) -> Vec<u8> {
-        self.initial_inview_body_for_with(items, self.viewport())
-    }
-
-    /// The first boot frame only. A view with more than 255 objs, or with mobs,
-    /// needs the rest of `initial_inview_frames`.
-    pub fn initial_inview_body_for_with(&self, items: &[&WireObject], view: Viewport) -> Vec<u8> {
-        self.initial_inview_frames(items, view).remove(0).1
+    pub fn initial_inview_body_for(&self, x: u16, y: u16, items: &[&WireObject]) -> Vec<u8> {
+        self.initial_inview_frames(x, y, items, self.viewport()).remove(0).1
     }
 
     /// The complete boot object update: the header frame stock sends (with the
     /// first 255 objs), continuation `0x0008` frames for the rest, then the mob
     /// records as header-less `0x0007` frames.
-    pub fn initial_inview_frames(&self, items: &[&WireObject], view: Viewport) -> Vec<(u16, Vec<u8>)> {
+    pub fn initial_inview_frames(&self, x: u16, y: u16, items: &[&WireObject], view: Viewport) -> Vec<(u16, Vec<u8>)> {
         let (mobs, objs): (Vec<&WireObject>, Vec<&WireObject>) =
             items.iter().copied().partition(|o| Table::for_kind(o.kind) == Table::Mob);
         let mut frames = record_frames(&objs);
         let first = if frames.is_empty() { None } else { Some(frames.remove(0)) };
-        // Stock's header depends on the camera and map format. A world that
-        // fits the view and an isometric world use the short form; other
-        // scrolling projections declare the camera extras.
-        let mut out = if !self.scrolls(view) || self.map_format == MAP_ISOMETRIC {
-            vec![0x01]
-        } else {
-            // Minimal captures show the same camera-extras header with and
-            // without boot HUD records; screen atoms only change the body.
-            vec![0x07, 0x03, 0x00, 0x03, 0x00]
-        };
+        // The boot header's two optional words are the view's origin tile, the
+        // same values (and the same omission rule) as the initial `0x0007`'s
+        // 0x08/0x10 extras: present only when the origin is past the world
+        // edge. The 25x25 capture (eye at 12,12, origin 3,3) sends `07 03 00 03
+        // 00`; dd.exe with the eye at 1,1 in a 15x15 world sends `01`. A world
+        // that fits the view and an isometric world never send them.
+        let mut out = vec![0x01u8];
+        if self.scrolls(view) && self.map_format != MAP_ISOMETRIC {
+            let (ox, oy) = self.view_origin(x, y, view);
+            if ox > 0 {
+                out[0] |= 0x02;
+                let width = view.view_w.saturating_add(2);
+                out.extend_from_slice(&((ox as u16).min(self.width.saturating_sub(width))).to_le_bytes());
+            }
+            if oy > 0 {
+                out[0] |= 0x04;
+                let height = view.view_h.saturating_add(2);
+                out.extend_from_slice(&((oy as u16).min(self.height.saturating_sub(height))).to_le_bytes());
+            }
+        }
         match &first {
             Some(body) => out.extend_from_slice(body.get(1..).unwrap_or(&[])),
             None => {
@@ -2732,20 +2765,16 @@ const EMPTY_ARRAYS: [u8; 10] = [0; 10];
 /// Each of the ten arrays is independently u8-counted.
 pub const MAX_RECORDS: usize = 255;
 
-/// A record update for one table: `0x0008` for objs; for mobs the same arrays
-/// as a `0x0007` with flags 0, which carries no eye prologue. Fugue's model
-/// applies `0x0008` arrays to the obj table and `0x0007` arrays to the mob
-/// table, so a mob sent in `0x0008` would become an obj record.
+/// A record update for one table: `0x0008` for objs; for mobs the same body
+/// as a `0x0007`. Flags 1 carries no eye prologue (no 0x02/0x04/0x06 bits), so
+/// the object arrays follow directly; a dd.exe capture of a wandering NPC shows
+/// exactly this shape. Fugue's model applies `0x0008` arrays to the obj table
+/// and `0x0007` arrays to the mob table, so a mob sent in `0x0008` would become
+/// an obj record.
 fn table_frame(table: Table, body: Vec<u8>) -> (u16, Vec<u8>) {
     match table {
         Table::Obj => (super::messages::S2C_INVIEW, body),
-        Table::Mob => {
-            let mut out = body;
-            if let Some(flags) = out.first_mut() {
-                *flags = 0;
-            }
-            (super::messages::S2C_WORLDSTATE, out)
-        }
+        Table::Mob => (super::messages::S2C_WORLDSTATE, body),
     }
 }
 
@@ -2916,11 +2945,12 @@ mod tests {
         world.view_w = 17;
         world.view_h = 17;
         assert_eq!(world.worldstate_body(12, 12, 0, DIR_SOUTH, true)[0], 0xff);
-        assert_eq!(&world.initial_inview_body_for(&[])[..5], &[0x07, 0x03, 0x00, 0x03, 0x00]);
+        assert_eq!(&world.initial_inview_body_for(12, 12, &[])[..5], &[0x07, 0x03, 0x00, 0x03, 0x00]);
+        assert_eq!(&world.initial_inview_body_for(1, 1, &[])[..1], &[0x01]);
 
         world.map_format = MAP_ISOMETRIC;
         assert_eq!(world.worldstate_body(12, 12, 0, DIR_SOUTH, true)[0], 0xe7);
-        assert_eq!(&world.initial_inview_body_for(&[])[..1], &[0x01]);
+        assert_eq!(&world.initial_inview_body_for(12, 12, &[])[..1], &[0x01]);
     }
 
     #[test]
@@ -3033,6 +3063,7 @@ mod tests {
             view_w: 0,
             view_h: 0,
             world_name: "Rustyond Test".to_string(),
+            tick_ms: 50,
             turf_ids: Vec::new(),
             turf_appids: Vec::new(),
             turf_area_index: Vec::new(),
@@ -3166,9 +3197,9 @@ mod tests {
         // Every frame is complete: all five leading arrays carry the chunk.
         assert_eq!(array_counts(&frames[0].1, 1)[..6], [0, 255, 255, 255, 255, 255]);
         assert_eq!(array_counts(&frames[1].1, 1)[..6], [0, 45, 45, 45, 45, 45]);
-        // A mob update is a 0x0007 with flags 0: no eye prologue, so the object
+        // A mob update is a 0x0007 with flags 1: no eye prologue, so the object
         // arrays start at byte 1 and address the mob table.
-        assert_eq!(frames[2].1[0], 0);
+        assert_eq!(frames[2].1[0], 1);
         assert_eq!(array_counts(&frames[2].1, 1)[..6], [0, 3, 3, 3, 3, 3]);
     }
 
@@ -3179,7 +3210,7 @@ mod tests {
         let view = world.viewport();
         let items = world.visible_objects_with(4, 5, 0, view);
         assert_eq!(items.len(), 302);
-        let frames = world.initial_inview_frames(&items, view);
+        let frames = world.initial_inview_frames(4, 5, &items, view);
         let types: Vec<u16> = frames.iter().map(|(t, _)| *t).collect();
         assert_eq!(types, vec![0x0008, 0x0008, 0x0007]);
         // The capture world fits its view, so the boot header is the short form.
@@ -3188,7 +3219,7 @@ mod tests {
         assert_eq!(total, 302);
         // The single-object capture is unchanged.
         let single = capture_world();
-        let frames = single.initial_inview_frames(&single.visible_objects(4, 5, 0), single.viewport());
+        let frames = single.initial_inview_frames(4, 5, &single.visible_objects(4, 5, 0), single.viewport());
         assert_eq!(frames.len(), 1);
     }
 
@@ -3204,7 +3235,7 @@ mod tests {
         assert_eq!(&body[7..9], &42u16.to_le_bytes());
         assert_eq!(&body[9..13], &[0xff, 0xff, 0xff, 0xff]);
         let mobs = WireWorld::offview_frames(Table::Mob, &[(1, 2)]);
-        assert_eq!((mobs[0].0, mobs[0].1[0]), (0x0007, 0));
+        assert_eq!((mobs[0].0, mobs[0].1[0]), (0x0007, 1));
         let records: Vec<(u32, u16)> = (0..300).map(|i| (i, 1)).collect();
         assert_eq!(WireWorld::delete_frames(Table::Obj, &records).len(), 2);
     }

@@ -150,9 +150,9 @@ client gets its own mob's ref as its self record (`0x0071`, `0x0009`, the
 `0x0007` object arrays, teleports, flicks).
 
 Mobs other than the client's own go in the mob table, which only `0x0007`
-addresses, so they are sent as a `0x0007` with flags 0 (no eye prologue) carrying
-just the object arrays. That follows Fugue's grammar and model; no multi-mob DD
-capture confirms it is what stock emits.
+addresses, so they are sent as a `0x0007` with flags 1 (no eye prologue) carrying
+just the object arrays. A dd.exe capture of `tests/live` confirms the shape: the
+wandering NPC arrives and moves in exactly such frames.
 
 Ref numbers are not DD's (DD's are its slot indices), and a client whose mob is
 not the preview gets ref 1+ where a stock single-player world would use 0. Any
