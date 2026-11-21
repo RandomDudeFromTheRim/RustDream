@@ -1,0 +1,20 @@
+/datum/crafting_recipe/rcl
+/datum/crafting_recipe/honkbot
+
+/proc/takes_list(list/values)
+	if(!islist(values))
+		return "notlist=[values]"
+	return "len=[values.len]|join=[values.Join("-")]"
+
+/proc/t1()
+	return takes_list(/datum/crafting_recipe/rcl)
+
+/proc/t2()
+	var/list/L = list(/datum/crafting_recipe/rcl, /datum/crafting_recipe/honkbot)
+	return takes_list(L)
+
+/proc/t3()
+	return takes_list("abc")
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\n", "oracle_argcast.txt")

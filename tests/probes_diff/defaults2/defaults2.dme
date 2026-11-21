@@ -1,0 +1,31 @@
+/datum/material/iron
+/datum/material/glass
+
+/obj/item/gun/energy
+	var/list/ammo_type = list(/datum/material/iron)
+	var/select = 1
+	var/cell_type = /datum/material/glass
+
+/obj/item/gun/energy/laser
+	ammo_type = list(/datum/material/glass)
+
+/proc/t1()
+	var/obj/item/gun/energy/G = new
+	return "base=[G.ammo_type.len]|[G.ammo_type[1]]|sel=[G.select]|cell=[G.cell_type]"
+
+/proc/t2()
+	var/obj/item/gun/energy/laser/G = new
+	return "laser=[G.ammo_type.len]|[G.ammo_type[1]]|sel=[G.select]|cell=[G.cell_type]"
+
+/proc/t3()
+	var/obj/item/gun/energy/p = /obj/item/gun/energy/laser
+	return "pathammo=[p.ammo_type]|pathsel=[p.select]|pathcell=[p.cell_type]"
+
+/proc/t4()
+	var/obj/item/gun/energy/G = new
+	G.ammo_type[1] = 42
+	var/obj/item/gun/energy/H = new
+	return "G=[G.ammo_type[1]]|H=[H.ammo_type[1]]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_defaults2.txt")

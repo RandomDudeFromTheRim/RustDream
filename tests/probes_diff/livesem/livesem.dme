@@ -1,0 +1,78 @@
+/datum/material/iron
+
+/obj/item/ammo_casing/energy
+	var/e_cost = 35
+	var/fire_sound = "sound/weapons/laser.ogg"
+
+/obj/item/ammo_casing/energy/laser
+	e_cost = 50
+
+/proc/t1()
+	var/list/L = list()
+	var/datum/material/m = new /datum/material/iron
+	L[m] = list("amount" = 10)
+	return "len=[L.len]|one=[L[1]]|assoc=[L[m]["amount"]]"
+
+/proc/t2()
+	var/obj/O = new
+	var/f = filter(type="color", color="white")
+	O.filters += f
+	return "len=[O.filters.len]|f=[f]"
+
+/proc/t3()
+	var/list/L = list()
+	return "len=[L.len]|one=[L[1]]"
+
+/proc/t4()
+	var/list/p = /obj/item/ammo_casing/energy/laser
+	return "join=[p.Join("-")]|copy=[p.Copy()]"
+
+/proc/t5()
+	var/list/ammo = list(/obj/item/ammo_casing/energy/laser)
+	var/obj/item/ammo_casing/energy/shot = ammo[1]
+	return "cost=[shot.e_cost]|sound=[shot.fire_sound]|type=[shot.type]"
+
+/proc/t6()
+	var/f = filter(type="blur", size=4)
+	return "f=[f]"
+
+/proc/t7()
+	var/f = filter(type="color", color="#ff0000")
+	return "f=[f]"
+
+/proc/t8()
+	var/f = filter(type="outline", size=2, color="#00ff00")
+	return "f=[f]"
+
+/proc/t9()
+	var/f = filter(type="drop_shadow", x=2, y=2)
+	return "f=[f]"
+
+/proc/t10()
+	var/f = filter(type="color", color="red")
+	return "f=[f]"
+
+/proc/t11()
+	var/f = filter(type="color", color=rgb(255,0,0))
+	return "f=[f]"
+
+/proc/t12()
+	var/f = filter(type="outline", size=1, color=rgb(255,0,0))
+	return "f=[f]"
+
+/proc/t13()
+	var/f = filter(type="blur", size=4)
+	return "f=[f]"
+
+/proc/t14()
+	var/f = filter(type="alpha", icon='blank.dmi')
+	return "f=[f]"
+
+/proc/t15()
+	var/obj/O = new
+	O.filters += filter(type="color", color="white")
+	var/color_filter = O.filters[O.filters.len]
+	return "isnull=[isnull(color_filter)]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\nT11=[t11()]\nT12=[t12()]\nT13=[t13()]\nT14=[t14()]\nT15=[t15()]\n", "oracle_livesem.txt")

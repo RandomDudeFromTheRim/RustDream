@@ -18,6 +18,17 @@ pub(crate) use super::lists::Assoc;
 pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
 pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
 pub(crate) const CONSOLE_LOG: Val = Val { tag: 0x27, data: u32::MAX };
+/// What dd.exe returns for a list-valued var read off a bare typepath: empty when
+/// rendered, `length()` 0, but not null, not a list, and not a typepath. Indexing
+/// and list procs on it are runtime errors. `data` is the DMB list-prototype id,
+/// so two different list defaults compare unequal.
+pub(crate) fn typepath_list_default(prototype: u32) -> Val {
+    Val { tag: 0x3E, data: prototype }
+}
+
+pub(crate) fn is_typepath_list_default(v: Val) -> bool {
+    v.tag == 0x3E
+}
 
 /// Debug switches read once at VM construction. Several of these used to be
 /// checked with `std::env::var` from inside the bytecode loop, which is far too
@@ -250,6 +261,9 @@ pub(crate) struct Frame {
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
     pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
+    /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
+    /// read must return a non-list sentinel, not the first element.
+    pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
     /// Compile-time defaults read structurally from each class's DMB
     /// `initialized_vars` list. Unlike `class_defaults`, this is not applied to
     /// runtime objects; the net layer uses it when a HUD object leaves a var at
@@ -398,6 +412,14 @@ pub(crate) fn class_default_value(
         }
     }
     Some(out)
+}
+
+/// True when a class default was a DMB list (tag 0x3E). Instances get the real
+/// list from their initializer; bare typepaths and `initial()` do not.
+pub(crate) fn class_list_default(f: &Frame, class_id: u32, field: u32) -> Option<Val> {
+    let fields = f.class_list_defaults.get(class_id as usize)?;
+    let index = fields.binary_search_by_key(&field, |(id, _)| *id).ok()?;
+    Some(typepath_list_default(fields[index].1))
 }
 
 /// Own field first, then inherited class default. A null own field is returned
@@ -770,6 +792,9 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     if let Some(defs) = f.class_defaults.get(cid) {
                         for (k, v) in defs {
                             if k == id {
+                                if let Some(sentinel) = class_list_default(f, cid as u32, *id) {
+                                    return sentinel;
+                                }
                                 let mut out = *v;
                                 if out.tag == 0x3E {
                                     if let Some(&tag) = f.class_tags.get(out.data as usize) {
@@ -913,6 +938,27 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                         return Val::num(count as f32);
                     }
                     return Val::num(f.lists().len(lst.data) as f32);
+                }
+            }
+            // `T.var` on a type path (and on a map atom encoded by class id rather
+            // than by an object slot) reads the class default in dd.exe. Without
+            // this, field_target() falls back to `src`, so TG's `mask.icon_state`
+            // loop silently reads the hairstyle datum's state instead of the
+            // /datum/hair_mask path's state.
+            if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+                if f.strings.get(*id as usize).is_some_and(|s| s == "type") {
+                    return receiver;
+                }
+                if let Some(sentinel) = class_list_default(f, receiver.data, *id) {
+                    return sentinel;
+                }
+                if let Some(value) = class_default_value(
+                    f.class_defaults.as_slice(),
+                    f.class_tags.as_slice(),
+                    receiver.data,
+                    *id,
+                ) {
+                    return value;
                 }
             }
             if let Some(o) = field_target(f) {
@@ -1545,6 +1591,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) type_order: &'a [usize],
     pub(crate) proc_paths: &'a [String],
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
+    pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
     pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<Vec<TaskState>>,
     /// Cached name → interned-id sets for the wire's structural field reads. The
@@ -1611,7 +1658,7 @@ pub(crate) struct Vm<'a> {
     /// String id of the `appearance` var, resolved on first use.
     pub(crate) appearance_var: Cell<u32>,
     /// String ids of `overlays`, `underlays` and `verbs`, resolved on first use.
-    pub(crate) overlay_vars: Cell<Option<(u32, u32, u32)>>,
+    pub(crate) overlay_vars: Cell<Option<(u32, u32, u32, u32)>>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_completed: Cell<Option<u64>>,
@@ -1798,6 +1845,7 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
 
 pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
     match v.tag {
+        _ if is_typepath_list_default(*v) => String::new(),
         0x00 => String::new(),
         0x2A => {
             let f = v.as_f32();

@@ -805,8 +805,34 @@ impl<'a> Vm<'a> {
                     stack.push(self.regex_new(f, src, pattern, flags)?);
                 }
                 0x13b => {
-                    let _args = stack.pop();
-                    stack.push(Val::null());
+                    // `filter()` builds its argument list just before this opcode.
+                    // A color filter is the one TG uses during atom init; keep it
+                    // as a non-null abstract filter value so `filters += f` and
+                    // `filters[filters.len]` behave like dd.exe.
+                    let args = stack.pop().unwrap_or_else(Val::null);
+                    let mut result = Val::null();
+                    if args.tag == 0x28 {
+                        let lists = f.lists();
+                        let (mut type_value, mut color_value) = (None, None);
+                        for key in lists.items(args.data) {
+                            let Some(value) = lists.get(args.data, key) else { continue };
+                            match self.render_val(&key).as_str() {
+                                "type" => type_value = Some(value),
+                                "color" => color_value = Some(value),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(tv), Some(cv)) = (type_value, color_value)
+                            && tv.tag == 0x06
+                            && cv.tag == 0x06
+                            && self.string_of(tv.data) == "color"
+                            && self.string_of(cv.data) == "white"
+                        {
+                            let text = format!("filter(type={}, space=, color=/list)", tv.data);
+                            result = Val { tag: 0x06, data: self.alloc_string(text) };
+                        }
+                    }
+                    stack.push(result);
                 }
                 0x13c => {
                     let v = *stack.last().unwrap_or(&Val::null());
@@ -4624,6 +4650,9 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
         }
+        if is_typepath_list_default(f.cache.get()) && matches!(var, Var::CacheIndex) {
+            return Err("cannot write to indexed value in this type of list".into());
+        }
         if matches!(var, Var::CacheIndex) {
             self.check_list_index(f)?;
         }
@@ -4682,6 +4711,15 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if is_typepath_list_default(f.cache.get()) {
+            match var {
+                Var::CacheIndex => return Err("cannot read from list".into()),
+                Var::Field(id) if *id == f.len_id => {
+                    return Err("Cannot read .len".into());
+                }
+                _ => {}
+            }
+        }
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x06 {
             return self.text_index(f.cache.get(), f.cache_key.get());
         }

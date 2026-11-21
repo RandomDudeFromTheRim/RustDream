@@ -1,0 +1,37 @@
+/proc/t1()
+	var/icon/I = icon('human_face.dmi', "hair_cia")
+	return "w=[I.Width()]|h=[I.Height()]"
+
+/proc/t2()
+	return "states=[length(icon_states('human_face.dmi'))]|has=[("hair_cia" in icon_states('human_face.dmi'))]"
+
+/proc/t3()
+	var/icon/I = icon('human_face.dmi', "hair_business")
+	return "w=[I.Width()]|h=[I.Height()]"
+
+/proc/t4()
+	var/icon/base = icon('human_face.dmi', "hair_cia")
+	var/icon/mask = icon('human_face.dmi', "hair_business")
+	base.Blend(mask, 0)
+	return "w=[base.Width()]|h=[base.Height()]"
+
+/proc/t5()
+	var/icon/I = icon('human_face.dmi', "definitely_missing")
+	return "ok|w=[I.Width()]|h=[I.Height()]"
+
+/proc/t6()
+	var/icon/I = new /icon('human_face.dmi', "definitely_missing")
+	I.Shift(2, 0)
+	return "ok|w=[I.Width()]|h=[I.Height()]"
+
+/proc/t8()
+	var/icon/I = icon('human_face.dmi', "definitely_missing")
+	return "states=[length(icon_states(I))]|[icon_states(I)[1]]"
+
+/proc/t7()
+	var/icon/I = icon('human_face.dmi', "hair_cia")
+	I.Shift(2, 0)
+	return "w=[I.Width()]|h=[I.Height()]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\n", "oracle_iconstatesel.txt")

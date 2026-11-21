@@ -241,6 +241,15 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
         $result.Detail = 'string'
         return $result
     }
+    # BYOND null stringifies to the empty string in a text file. The runtime
+    # prints its tag as 0 for null, so normalize that one case before comparing.
+    $m = [regex]::Match($out, '(?m)^EXEC ok result=0 \(tag 0x00\)\s*$')
+    if ($m.Success) {
+        $result.Status = 'OK'
+        $result.Value = ''
+        $result.Detail = 'null'
+        return $result
+    }
     $m = [regex]::Match($out, '(?m)^EXEC ok result=(.*) \(tag 0x[0-9a-fA-F]{2}\)\s*$')
     if ($m.Success) {
         $result.Status = 'OK'

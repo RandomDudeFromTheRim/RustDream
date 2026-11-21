@@ -87,6 +87,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn render_val(&self, v: &Val) -> String {
         match v.tag {
+            _ if is_typepath_list_default(*v) => String::new(),
             0x00 | super::appearance::APPEARANCE => String::new(),
             0x2A => format_val(v, self.strings),
             0x06 => self.string_of(v.data),
@@ -579,6 +580,25 @@ impl<'a> Vm<'a> {
         argv: &[Val],
         f: &Frame,
     ) -> Option<Result<Val, String>> {
+        // A list method on a value that is not a list is a runtime error in
+        // dd.exe. This covers both the typepath-list sentinel and the
+        // `string_list(/datum/foo)` shape, where a bare typepath is passed to a
+        // `list/...` parameter without being wrapped.
+        let list_method = matches!(
+            cname,
+            "Join" | "Add" | "Remove" | "RemoveAll" | "Find" | "Copy" | "Cut" | "Insert"
+                | "Swap" | "Splice"
+        );
+        if list_method
+            && (is_typepath_list_default(target)
+                || matches!(target.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20))
+        {
+            return Some(Err(format!(
+                "Cannot execute {}.{}().",
+                self.render_val(&target),
+                cname
+            )));
+        }
         if cname == "length" || cname == "file" || cname == "file2text"
             || cname == "fexists" || cname == "text2file" || cname == "text2path"
             || cname == "fcopy" || cname == "fdel" || cname == "frename"

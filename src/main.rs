@@ -1940,6 +1940,11 @@ fn run() {
     let strings = Rc::new(strings);
 
     let mut defaults: Vec<Vec<(u32, Val)>> = Vec::new();
+    // DMB encodes a list-valued class default as tag 0x3E carrying the class id of
+    // its first element. Instances materialise the real list from the initializer;
+    // a bare typepath read (and `initial()`) must expose an empty non-list sentinel
+    // instead, matching dd.exe. Keep the field ids so the VM can tell the two apart.
+    let mut list_defaults: Vec<Vec<(u32, u32)>> = Vec::new();
     let id_of = |name: &str| {
         strings.iter().position(|s| s == name).map_or(0xFFFF, |i| i as u32)
     };
@@ -2000,6 +2005,7 @@ fn run() {
             }
             chain.reverse();
             let mut map: HashMap<u32, Val> = HashMap::new();
+            let mut list_fields: HashMap<u32, u32> = HashMap::new();
             for &ci in &chain {
                 let c = &l.class_list[ci];
                 if c.var_list != 0xFFFF {
@@ -2010,6 +2016,11 @@ fn run() {
                             if vi < var_names.len() {
                                 let fid = var_names[vi];
                                 let val = globals.borrow().get(vi).copied().unwrap_or(Val::null());
+                                if val.tag == 0x3E {
+                                    list_fields.insert(fid, val.data);
+                                } else {
+                                    list_fields.remove(&fid);
+                                }
                                 map.insert(fid, val);
                             }
                             k += 2;
@@ -2024,6 +2035,11 @@ fn run() {
                             k += 1;
                             let val = remap_mob_type(decode_value_val(ov, &mut k), &l.mob_classes);
                             if vid < var_names.len() {
+                                if val.tag == 0x3E {
+                                    list_fields.insert(var_names[vid], val.data);
+                                } else {
+                                    list_fields.remove(&var_names[vid]);
+                                }
                                 map.insert(var_names[vid], val);
                             }
                         }
@@ -2113,6 +2129,9 @@ fn run() {
             // instance field instead of scanning every inherited default.
             let mut row: Vec<(u32, Val)> = map.into_iter().collect();
             row.sort_unstable_by_key(|(id, _)| *id);
+            let mut fields: Vec<(u32, u32)> = list_fields.into_iter().collect();
+            fields.sort_unstable_by_key(|(field, _)| *field);
+            list_defaults.push(fields);
             defaults.push(row);
         }
     }
@@ -2472,6 +2491,7 @@ fn run() {
         }
     }
     defaults_rc = Rc::new(defaults.clone());
+    let list_defaults_rc: Rc<Vec<Vec<(u32, u32)>>> = Rc::new(list_defaults.clone());
     let class_index: HashMap<String, u32> = class_paths
         .iter()
         .enumerate()
@@ -2876,6 +2896,7 @@ fn run() {
             type_order: &type_order,
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
+            class_list_defaults: list_defaults_rc.clone(),
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
@@ -3402,6 +3423,7 @@ fn run() {
             type_order: &type_order,
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
+            class_list_defaults: list_defaults_rc.clone(),
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),

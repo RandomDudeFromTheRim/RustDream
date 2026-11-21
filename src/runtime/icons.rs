@@ -389,9 +389,12 @@ impl Icon {
     }
 
     fn select(&self, name: &str, moving: bool, dir: i32, frame: usize) -> Result<Self, String> {
-        let original = self
-            .state(name, moving)
-            .ok_or_else(|| format!("DMI state {name:?} not found"))?;
+        // dd.exe does not runtime when `icon(file, state)` names a state the DMI
+        // does not contain: it leaves the icon as the whole file. TG relies on
+        // this for mask states that only exist in some icon revisions.
+        let Some(original) = self.state(name, moving) else {
+            return Ok(self.clone());
+        };
         let mut state = State::new(String::new());
         state.frames = if frame == 0 { original.frames } else { 1 };
         state.directions = if dir == 0 { original.directions } else { 1 };

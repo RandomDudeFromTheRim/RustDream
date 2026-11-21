@@ -292,6 +292,19 @@ impl<'a> Vm<'a> {
             }
             Var::DynamicProc(name_id) | Var::Field(name_id) => {
                 let cname = self.string_of(name_id);
+                // A list method called on a bare typepath is a runtime error even
+                // when the receiver came through a `list/...` parameter. dd.exe
+                // never wraps the typepath, and there is no /list/proc to dispatch.
+                if matches!(cname.as_str(), "Join" | "Add" | "Remove" | "RemoveAll" | "Find"
+                    | "Copy" | "Cut" | "Insert" | "Swap" | "Splice")
+                    && matches!(target.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3E)
+                {
+                    return Err(format!(
+                        "Cannot execute {}.{}().",
+                        self.describe_arg(f, target),
+                        cname
+                    ));
+                }
                 // dmb stores the display name (spaces) while proc paths use underscores.
                 let cname_path = cname.replace(' ', "_");
                 dyn_name = Some(cname.clone());
@@ -505,6 +518,7 @@ impl<'a> Vm<'a> {
             dmlists: self.dmlists.clone(),
             assoc: self.assoc.clone(),
             class_defaults: self.class_defaults.clone(),
+            class_list_defaults: self.class_list_defaults.clone(),
             dmb_defaults: self.dmb_defaults.clone(),
             strings: self.strings_rc.clone(),
             dyn_strings: self.dyn_strings.clone(),

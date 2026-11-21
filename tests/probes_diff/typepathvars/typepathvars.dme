@@ -1,0 +1,32 @@
+/datum/hair_mask
+	var/icon/icon = 'blank.dmi'
+	var/icon_state = "hide"
+	var/strict = 1
+
+/datum/hair_mask/hat
+	icon_state = "hat"
+	strict = 4
+
+/obj/item/probe
+	var/hair_mask = /datum/hair_mask/hat
+	var/e_cost = 35
+
+/proc/t1()
+	var/datum/hair_mask/mask = /datum/hair_mask/hat
+	return "icon=[mask.icon]|state=[mask.icon_state]|strict=[mask.strict]"
+
+/proc/t2()
+	var/obj/item/probe/P = /obj/item/probe
+	return "mask=[P.hair_mask]|cost=[P.e_cost]|type=[P.type]|parent=[P.parent_type]"
+
+/proc/t3()
+	var/list/masks = list(/datum/hair_mask/hat)
+	for(var/datum/hair_mask/mask as anything in masks)
+		return "state=[mask.icon_state]|strict=[mask.strict]"
+
+/proc/t4()
+	var/obj/item/probe/P = /obj/item/probe
+	return "ispath=[ispath(P)]|text=[P]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_typepathvars.txt")

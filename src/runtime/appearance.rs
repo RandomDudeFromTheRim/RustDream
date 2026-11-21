@@ -162,20 +162,22 @@ impl<'a> Vm<'a> {
         self.appearance_var.get()
     }
 
-    /// `overlays` / `underlays` / `verbs` on an atom or image-family object are always
-    /// lists in dd.exe. Create the empty list the first time a null one is read.
+    /// `overlays` / `underlays` / `verbs` / `filters` on an atom or image-family
+    /// object are always lists in dd.exe. Create the empty list the first time a
+    /// null one is read.
     pub(crate) fn ensure_overlay_list(&self, f: &Frame, var: &Var) {
         let Var::Field(id) = *var else { return };
-        let (over, under, verbs) = self.overlay_vars.get().unwrap_or_else(|| {
+        let (over, under, verbs, filters) = self.overlay_vars.get().unwrap_or_else(|| {
             let ids = (
                 self.alloc_string("overlays".to_owned()),
                 self.alloc_string("underlays".to_owned()),
                 self.alloc_string("verbs".to_owned()),
+                self.alloc_string("filters".to_owned()),
             );
             self.overlay_vars.set(Some(ids));
             ids
         });
-        if id != over && id != under && id != verbs {
+        if id != over && id != under && id != verbs && id != filters {
             return;
         }
         let Some(owner) = field_target(f) else { return };
