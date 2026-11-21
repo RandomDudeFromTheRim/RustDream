@@ -130,6 +130,23 @@ fn template_tail(template: &[u8]) -> Option<&[u8]> {
     Some(&template[r.p..])
 }
 
+/// OR `bits` into the 32-bit appearance word of a built `0x0026` body (the
+/// word is tail bytes 10..14 after the head: id, name, suffix, icon,
+/// icon_state, text). None when the body is too short.
+pub fn or_appearance_word(body: &mut [u8], bits: u32) -> Option<()> {
+    let mut r = Reader::new(body);
+    r.u32le()?;
+    r.cstr()?;
+    r.cstr()?;
+    r.u32le()?;
+    r.cstr()?;
+    r.cstr()?;
+    let at = r.p + 10;
+    let word = u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?);
+    body[at..at + 4].copy_from_slice(&(word | bits).to_le_bytes());
+    Some(())
+}
+
 /// Build one 0x0026 body from a captured stock template plus VM-derived fields.
 pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     let template_tail = template_tail(p.template)?;
@@ -295,6 +312,26 @@ mod tests {
         // Opacity is bit 0 of the flags word (obstacle template word 0x06).
         let text_end = 4 + 5 + 2 + 4 + 1 + 2;
         assert_eq!(got[text_end + 10], 0x07);
+    }
+
+    #[test]
+    fn appearance_word_bits_land_in_the_word() {
+        let build = |aflags| appearance(&AppearanceParams {
+            template: world::APP_OBSTACLE,
+            id: 8,
+            name: "image",
+            suffix: "sfx",
+            icon: 0,
+            icon_state: "state",
+            short: "i",
+            dir: 2,
+            layer: Some(-1.0),
+            aflags: Some(aflags),
+            ..Default::default()
+        }).unwrap();
+        let mut plain = build(0x204);
+        or_appearance_word(&mut plain, 0x40000).unwrap();
+        assert_eq!(plain, build(0x40204));
     }
 
     #[test]

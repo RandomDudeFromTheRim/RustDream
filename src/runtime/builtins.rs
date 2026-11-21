@@ -1097,6 +1097,12 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
+        if name == "Add" && self.client_image_list_owner(id).is_some() {
+            for &value in argv {
+                self.client_images_add(f, id, value)?;
+            }
+            return Ok(Val::null());
+        }
         if matches!(name, "Add" | "Remove" | "RemoveAll" | "Cut" | "Insert" | "Swap" | "Splice") {
             if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
                 self.mark_verbs_dirty(owner);

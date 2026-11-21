@@ -785,6 +785,46 @@ impl Vm<'_> {
     }
 
     pub(crate) fn new_image(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<Val, String> {
+        let class_id = self
+            .class_paths
+            .iter()
+            .position(|path| path == "/image")
+            .ok_or("DMB is missing its /image class")? as u32;
+        let values = self.image_arg_values(f, argv, arglist, &[], true)?;
+        let mut fields: std::collections::HashMap<_, _> = std::collections::HashMap::new();
+        fields.insert(self.type_field, Val { tag: 0x3f, data: class_id });
+        self.image_defaults(&mut fields);
+        fields.extend(values);
+        let mut objects = f.objects.borrow_mut();
+        let id = objects.len() as u32;
+        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
+        Ok(Val::object(id))
+    }
+
+    /// `new /image(...)` with no DM `New`: the built-in New takes image()'s
+    /// arguments (dd.exe, tests/probes_diff/imagevars). Only supplied values are
+    /// written, so a subtype's own defaults stay.
+    pub(crate) fn apply_image_args(&self, f: &Frame, image: u32, argv: &[Val], named: &[(String, Val)]) -> Result<(), String> {
+        let values = self.image_arg_values(f, argv, Val::null(), named, false)?;
+        if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
+            for (id, value) in values {
+                slot.fields.insert(id, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// The vars image() / new /image set from their arguments: icon, loc,
+    /// icon_state, layer, dir, pixel_x, pixel_y (a text second argument skips
+    /// loc; an atom or image first argument donates its appearance vars).
+    fn image_arg_values(
+        &self,
+        f: &Frame,
+        argv: &[Val],
+        arglist: Val,
+        extra_named: &[(String, Val)],
+        with_defaults: bool,
+    ) -> Result<Vec<(u32, Val)>, String> {
         const NAMES: [&str; 7] = [
             "icon",
             "loc",
@@ -816,27 +856,16 @@ impl Vm<'_> {
                 *target = value;
             }
         }
-        for (key, value) in named {
-            let name = self.render_val(&key);
+        let named = named.into_iter().map(|(key, value)| (self.render_val(&key), value))
+            .chain(extra_named.iter().cloned());
+        for (name, value) in named {
             let slot = NAMES
                 .iter()
                 .position(|&param| param == name)
                 .ok_or_else(|| format!("bad arg name '{name}'"))?;
             values[slot] = Some(value);
         }
-        let class_id = self
-            .class_paths
-            .iter()
-            .position(|path| path == "/image")
-            .ok_or("DMB is missing its /image class")? as u32;
-        let mut fields: std::collections::HashMap<_, _> = std::collections::HashMap::new();
-        fields.insert(
-            self.type_field,
-            Val {
-                tag: 0x3f,
-                data: class_id,
-            },
-        );
+        let mut fields = Vec::new();
         let objects = f.objects.borrow();
         let donor = values[0]
             .filter(|value| value.tag == 0x29)
@@ -870,14 +899,12 @@ impl Vm<'_> {
                     );
                     supplied = supplied.or(inherited);
                 }
-                fields.insert(id, supplied.unwrap_or(defaults[index]));
+                if let Some(value) = supplied.or(with_defaults.then_some(defaults[index])) {
+                    fields.push((id, value));
+                }
             }
         }
-        drop(objects);
-        let mut objects = f.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-        Ok(Val::object(id))
+        Ok(fields)
     }
 
     fn icon_pixels(&self, value: Val) -> Result<Rc<Icon>, String> {

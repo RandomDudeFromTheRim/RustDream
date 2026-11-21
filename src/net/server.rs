@@ -750,6 +750,8 @@ pub struct Server {
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
+    /// `client.images` ids, appearances and what each connection holds.
+    images: super::images::ImageCache,
 }
 
 /// Wire (zero-based) coordinates of a VM turf, from the VM's own turf index.
@@ -764,7 +766,7 @@ fn vm_turf_wire_coords(vm: &Vm<'_>, turf: u32) -> Option<(u16, u16, u16)> {
 }
 
 /// Flat wire cell of a VM turf.
-fn vm_turf_cell(vm: &Vm<'_>, world: &WireWorld, turf: u32) -> Option<usize> {
+pub(super) fn vm_turf_cell(vm: &Vm<'_>, world: &WireWorld, turf: u32) -> Option<usize> {
     let (x, y, z) = vm_turf_wire_coords(vm, turf)?;
     if x >= world.width || y >= world.height || z >= world.depth {
         return None;
@@ -807,6 +809,7 @@ impl Server {
             winget_replies: Vec::new(), winget_sent: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
+            images: Default::default(),
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
@@ -1024,6 +1027,52 @@ impl Server {
             self.set_client_hud(connection, hud)
         } else {
             self.update_client_hud(connection, hud)
+        }
+    }
+
+    /// Send each connection what changed in its `client.images` since the
+    /// last call: `0x0034` for images it lost (one frame), then `0x0033` for
+    /// new ones and `0x0035` for changed ones, each after its appearance.
+    pub fn refresh_client_images(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
+        use super::images::{delete_body, ImageDiff, S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY};
+        let wanted: Vec<(usize, u64, Vec<u32>)> = self.clients.iter().enumerate()
+            .filter(|(_, c)| c.phase == Phase::Active && c.sent_refresh)
+            .filter_map(|(i, c)| c.vm_client.map(|id| (i, c.conn_id, super::images::client_image_objects(vm, id))))
+            .collect();
+        let live: HashSet<u64> = wanted.iter().map(|(_, conn, _)| *conn).collect();
+        self.images.held.retain(|conn, _| live.contains(conn));
+        if wanted.iter().all(|(_, _, objects)| objects.is_empty()) && self.images.held.values().all(Vec::is_empty) {
+            return;
+        }
+        let mut shown: Vec<u32> = Vec::new();
+        for (_, _, objects) in &wanted {
+            for &object in objects {
+                if !shown.contains(&object) {
+                    shown.push(object);
+                }
+            }
+        }
+        let Some(world) = self.world.as_mut() else { return };
+        let (records, recycled) = self.images.update(vm, resources, world, &shown);
+        for appid in recycled {
+            self.invalidate_appid(appid);
+        }
+        let Some(world) = self.world.as_ref() else { return };
+        for (idx, conn, objects) in wanted {
+            let new: Vec<_> = objects.iter().filter_map(|o| records.get(o).copied()).collect();
+            let old = self.images.held.remove(&conn).unwrap_or_default();
+            let diff = ImageDiff::between(&old, &new);
+            let client = &mut self.clients[idx];
+            if !diff.deleted.is_empty() {
+                client.send(S2C_IMAGE_DELETE, &delete_body(&diff.deleted));
+            }
+            for (typ, image) in diff.created.iter().map(|i| (S2C_IMAGE_CREATE, i))
+                .chain(diff.modified.iter().map(|i| (S2C_IMAGE_MODIFY, i)))
+            {
+                client.ensure_appid(world, image.appid);
+                client.send(typ, &image.body());
+            }
+            self.images.held.insert(conn, new);
         }
     }
 

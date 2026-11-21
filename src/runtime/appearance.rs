@@ -111,6 +111,12 @@ impl<'a> Vm<'a> {
     /// `source`'s appearance. Returns None when `src` isn't a mutable appearance.
     pub(crate) fn image_builtin_new(&self, src: Val, argv: &[Val], f: &Frame) -> Option<Val> {
         if !self.is_mutable_appearance(f, src) {
+            // `..()` from an /image New override: the built-in takes image()'s
+            // positional arguments.
+            if self.is_image_value(f, src) {
+                self.apply_image_args(f, src.data, argv, &[]).ok()?;
+                return Some(Val::null());
+            }
             return None;
         }
         if let Some(&source) = argv.first()
@@ -389,7 +395,11 @@ impl<'a> Vm<'a> {
     /// Built-in defaults for a new image-family object that its class table lacks
     /// (dd.exe: an empty mutable appearance has dir 2, plane 0, alpha 255).
     pub(crate) fn image_defaults(&self, fields: &mut HashMap<u32, Val>) {
-        for (name, value) in [("dir", 2.0), ("plane", 0.0), ("alpha", 255.0)] {
+        let defaults = [
+            ("dir", 2.0), ("plane", 0.0), ("alpha", 255.0), ("override", 0.0),
+            ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0), ("pixel_z", 0.0),
+        ];
+        for (name, value) in defaults {
             fields.entry(self.alloc_string(name.to_owned())).or_insert(Val::num(value));
         }
     }

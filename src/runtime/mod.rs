@@ -5,6 +5,7 @@ mod arith;
 mod builtin_vars;
 mod builtins;
 mod client;
+mod client_images;
 mod colors;
 mod dispatch;
 mod errors;

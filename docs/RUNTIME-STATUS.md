@@ -133,6 +133,8 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   dd.exe gives a machine one stable key and, when a second connection uses a key, ends
   the older one ("Another connection has been made using your login key"). Neither is
   implemented.
+- `client.images` is sent (`0x0033`-`0x0035`) but not yet checked on a live client; the
+  per-tick differences from dd.exe are listed in `docs/NETWORK-TODO.md`.
 - TG's verb panel asks for `spawn_menu_atom_data.json` before its asset mapping arrives
   and gets a 404; not yet compared with dd.exe.
 - TG's first chat message per ckey has an empty `sequence` and fails to parse in the

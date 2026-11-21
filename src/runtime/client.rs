@@ -112,6 +112,13 @@ impl<'a> Vm<'a> {
         {
             self.verb_list_owners.borrow_mut().insert(verbs.data, client.data);
         }
+        // `client.images` is a special list in dd.exe (image values only, no
+        // duplicates); client_images.rs enforces that for this list.
+        if let Some(images) = self.field_by_name(client, "images")
+            && images.tag == 0x28
+        {
+            self.image_list_owners.borrow_mut().insert(images.data, client.data);
+        }
     }
 
     /// The built-in form of a client or mob lifecycle proc, reached through

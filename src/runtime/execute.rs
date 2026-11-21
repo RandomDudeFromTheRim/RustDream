@@ -937,6 +937,8 @@ impl<'a> Vm<'a> {
                             return Err("new depth exceeded".into());
                         }
                         self.call_frame(proc, nargs, depth + 1, obj, f)?;
+                    } else if self.is_image_value(f, obj) {
+                        self.apply_image_args(f, id, &nargs, &named)?;
                     } else {
                         self.image_builtin_new(obj, &nargs, f);
                     }
@@ -3820,7 +3822,15 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    let r = if op == 0x45 {
+                    let image_list = if matches!(op, 0x45 | 0x4b) && a.tag == 0x28 {
+                        self.client_image_list_owner(a.data).map(|_| a.data)
+                    } else {
+                        None
+                    };
+                    let r = if let Some(list) = image_list {
+                        self.client_images_add(f, list, b)?;
+                        a
+                    } else if op == 0x45 {
                         self.dm_add_inplace(f, a, b)
                     } else if op == 0x46 {
                         self.dm_sub_inplace(f, a, b)
@@ -3944,6 +3954,10 @@ impl<'a> Vm<'a> {
                                     .push(Outbound::Sound { clients, sound: fields });
                             }
                         }
+                        continue;
+                    }
+                    if self.is_image_value(f, value) {
+                        self.output_image(f, target, value)?;
                         continue;
                     }
                     // A file value is a resource handle, not text. `target << file`
@@ -5561,6 +5575,12 @@ impl<'a> Vm<'a> {
             let list = self.filters_list_for(f, owner as u32, value);
             set_var(f, var, list);
             return Ok(());
+        }
+        if let Var::Field(id) = var
+            && let Some(owner) = field_target(f)
+            && let Some(list) = self.client_images_field(f, owner as u32, id)
+        {
+            return self.assign_client_images(f, list, value);
         }
         if let Var::Field(id) = var
             && let Some(owner) = field_target(f)

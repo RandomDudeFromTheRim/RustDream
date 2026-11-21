@@ -57,6 +57,20 @@ unverified.
   for screen atoms and for map records the client holds; `aux` is the record's
   generation key.
 
+### P2 — `client.images` (`0x0033`-`0x0035`) is untested live
+
+`src/net/images.rs` sends `0x0033` create, `0x0034` delete (every lost id in one
+frame) and `0x0035` modify with the layouts of byond-re ServerMakeImageMsg /
+ServerSendImageDeleteMsg and Fugue `g4_imageop.cpp`, each after its `0x0026`
+body, with the override bit (`0x40000`) in the appearance word. Not yet seen by a
+stock DreamSeeker. Known differences from dd.exe: the lists are compared once
+after VM work, so several changes to one image in a tick give one `0x0035` and a
+remove-then-add in one tick gives nothing; removals go out in reverse list order
+before that tick's adds; image ids are handed out at first send, not at image
+creation; image vis_contents is sent empty and an image on an area is sent with a
+null loc (both print a `[rustyond]` line once); `animate()` on an image is not
+replayed on `0x0033`; the image's `0x0026` uses the generic obj template.
+
 ### Captured constants still replayed
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are

@@ -67,7 +67,7 @@ appearances (Fugue `render/scene.cpp`).
 | animate() | sets the vars to their final values at once and sends `0x00f0` steps (from/to appids, time, loop, easing, flags, delay, tag) to clients | opcode 0x128 pops its args and returns null: no frame, vars unchanged (`src/runtime/execute.rs:1535-1539`) | missing | TG, client | L |
 | animate end state | "This change will take place immediately" (DM ref) | not applied, so DM code reading alpha/transform after animate sees the old values | missing | TG | M |
 | flick | `0x00c7` + `0x006c` for the atom | sent for screen atoms and held map records (`server.rs:1586`) | unverified | client | - |
-| images | client.images adds send `0x0033`, var changes `0x0035`, removal/deletion `0x0034`; override sets word bit 0x40000; image.loc attaches | none sent | missing | TG, client | L |
+| images | client.images adds send `0x0033`, var changes `0x0035`, removal/deletion `0x0034`; override sets word bit 0x40000; image.loc attaches | sent from a per-tick list compare (`src/net/images.rs`), override bit set; changes within one tick coalesce, ids assigned at first send, vis_contents empty, no live check yet (`docs/NETWORK-TODO.md`) | partial | TG, client | S |
 | vis_contents | turf: `0x00d8`; movable: the inview visContents array | not sent | missing | TG (multi-z, emissives), client | L |
 | particles | inview particles array | not sent | missing | TG, client | L |
 | step/bounds arrays | inview step_x/step_y and bound_* arrays | only one zeroed pixel record on the initial frame (`wire.rs:2573-2580`) | missing | SS13 | M |
