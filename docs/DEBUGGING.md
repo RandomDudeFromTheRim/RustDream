@@ -15,6 +15,8 @@ move it here.
 | `tools/scripts/serve.py` | Starts dd.exe or rustyond servers with no window and a pidfile; `stop` ends only what it started; a watchdog ends forgotten servers. |
 | `tests/live/seeker.ps1` | Drives stock DreamSeeker on a hidden desktop (no focus, cursor, visible window or screen capture). See `tests/live/README.md`. |
 | `tools/scripts/at_rev.py` | Builds any revision once into `.worktrees/` and prints (or runs a command with) its binary, for before/after comparisons. |
+| `tools/scripts/dead_code.py` | Splits compiler warnings into dead code (delete) and code only tests use (`#[cfg(test)]`). |
+| `tools/scripts/checkout.py` | `sibling("tgstation")`: the repositories next to the main checkout, also from a git worktree. |
 | `tools/scripts/replace.py` | Exact-text multi-file edits from a JSON spec, all or nothing, line endings kept. |
 | `tools/cargo.ps1` | cargo for Windows PowerShell 5.1 with the real exit code (5.1 reports stderr output as failure). |
 | `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |

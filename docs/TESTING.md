@@ -1,163 +1,56 @@
-# TESTING — runtime, oracle probes, differential suite
+# Testing: CLI, probes, traps
 
-House rule: **real BYOND is the oracle.** Every semantic change starts as a small probe that is
-run under `dd.exe` and under `byond-dmb.exe`, then the differential suite must stay green.
+House rule: **real BYOND is the oracle.** A semantic change starts as a small probe run
+under `dd.exe` and under rustyond, and the differential suite stays at 0 FAIL. The build
+and test commands, and what results to expect, are in `AGENTS.md`; the tools are in
+`docs/DEBUGGING.md`.
 
-## 1. Build and run the runtime
+## Runtime command line
 
-```powershell
-cd C:\Users\moffer\Documents\deepseek-harness\default-workspace\byond500\runtime-modular
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-cargo build --release
-```
-
-Binary: `runtime-modular\target\release\byond-dmb.exe`.
-
-Useful flags:
+`target\release\byond-dmb.exe <world>.dmb [flags]`:
 
 | Flag | Meaning |
 |---|---|
-| `--auto` | parse/print dmb tables + proc list (`proc[i] path=...`) |
-| `--exec N` | execute proc index N directly, then exit (best for map-less probe dmbs) |
-| `--boot` | run global initializer/Genesis, then `/world/New` |
-| `--serve N` | service scheduler for N ticks after boot |
-| `--until-mc N` | keep serving until Master completes or tick N |
-| `--disasm N` | disassemble proc index N (combine with `--auto --quiet`) |
-| `--boot-progress` | print `BOOT-PROGRESS {json}` milestones + VM/memory stats |
-| `--boot-max-rss-mib M` / `--boot-wall-limit S` | memory/wall guard for production boots |
-| `--boot-audit` | audit frames/errors during boot/serve |
+| `--auto` | Parse the DMB layout automatically and print its tables and proc list (`proc[i] path=...`) |
+| `--quiet` / `--verbose` | Less / more output |
+| `--exec N` (`--args a b ...`), `--exec-seq i,j,...` | Run proc index N (or several in order) directly, then exit; for map-less probe DMBs |
+| `--boot` | Run the global initializer and `/world/New` |
+| `--serve N` | Run the scheduler for N ticks after boot |
+| `--until-mc N` | Keep serving until the Master controller finishes initializing, or tick N |
+| `--listen ADDR` | Serve DreamSeeker on `ADDR` (e.g. `127.0.0.1:25567`); add `--ticks` to run DM ticks while serving |
+| `--skin F`, `--rsc F`, `--asset F` | Extra skin, resource archive or asset files to serve |
+| `--disasm N` | Disassemble proc index N (with `--auto --quiet`) |
+| `--error-sites` | `ERROR-SITE {json}` lines per distinct runtime-error site at the end of the run |
+| `--boot-progress` | `BOOT-PROGRESS {json}` milestones with VM and memory counters |
+| `--boot-max-rss-mib M`, `--boot-wall-limit S` | Memory and wall-time guards |
+| `--boot-audit` | Audit frames and errors during boot and serve |
+| `--lenient` | Keep going past errors (diagnostic only, never the real path) |
+| `--force-weird-route` (`--local-force-login`) | Voidcrew diagnostic route; `--local-force-login` adds one synthetic client after MC init |
 
-Examples:
+## Writing a probe
 
-```powershell
-# one proc, no map needed
-.\target\release\byond-dmb.exe .\probe\truth\truth.dmb --auto --quiet --exec 1
-
-# boot + serve a small amount
-.\target\release\byond-dmb.exe G:\Voidcrew-mothgen\tgstation.dmb --auto --boot --serve 12
+```
+python tools/scripts/new_probe.py <name> "what it checks"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe <name>
 ```
 
-## 2. DD oracle probe recipe
+The probe's `.dme` includes `tests/probes_diff/_shared/oracle.dm`, which writes the oracle
+from every `/proc/tN` under dd.exe; add a check by adding a `tN` proc. `run_diff.ps1`
+compiles it, takes the dd.exe oracle, runs rustyond and compares. Its last line is
+`SUMMARY: checks=… PASS=… FAIL=… N-A=…`; the per-check table is the generated
+`results.tsv` (`pack / case / status / oracle / ours`). Commit only the sources.
 
-Probes live in `probe\<name>\` and write `result.txt` from `/world/New()` via `text2file`.
-The DD run is the `dd_result.txt` oracle; the runtime run is `ours.txt`.
+## Probe traps
 
-1. Write `<name>.dme` (ASCII only — see traps), with:
-
-```dm
-/world/New()
-	run_all()
-
-/proc/run_all()
-	var/list/L = list()
-	L += "case1=[some_builtin()]"
-	text2file(jointext(L, "\n") + "\n", "result.txt")
-	world.log << "PROBE_DONE"
-```
-
-2. Compile with real BYOND:
-
-```powershell
-& 'C:\Program Files (x86)\BYOND\bin\dm.exe' <name>.dme
-```
-
-3. Run real DreamDaemon (oracle):
-
-```powershell
-$p = Start-Process -FilePath 'C:\Program Files (x86)\BYOND\bin\dd.exe' `
-  -ArgumentList '"<name>.dmb"','-trusted' -WorkingDirectory $dir `
-  -NoNewWindow -RedirectStandardOutput out.log -RedirectStandardError err.log -PassThru
-Start-Sleep -Seconds 6
-if (-not $p.HasExited) { $p.Kill() }
-Copy-Item result.txt dd_result.txt -Force
-Remove-Item result.txt
-```
-
-4. Run our runtime on the same dmb (find proc index first):
-
-```powershell
-$exe = '...\runtime-modular\target\release\byond-dmb.exe'
-$idx = (& $exe <name>.dmb --auto 2>&1 | Select-String 'path=/proc/run_all ' |
-        ForEach-Object { $_.Line -replace '^proc\[(\d+)\].*','$1' })
-& $exe <name>.dmb --auto --quiet --exec $idx 2>$null | Out-Null
-Copy-Item result.txt ours.txt -Force
-```
-
-5. Diff `dd_result.txt` vs `ours.txt` (Python `difflib` or `fc`). Expect a trailing-newline
-difference because DD's `text2file` adds a newline on top of the written text; ignore that.
-
-### Probe traps (learned the hard way)
-
-- **ASCII only.** `dm.exe` rejects UTF-8 non-ASCII (e.g. Cyrillic) in `.dme`; use ASCII test strings.
-- **`/world/New()` is required.** A probe dme without it opens the world but never runs the test.
-- **Map-less dmb + `--boot`.** Tiny probes have no map section; `--boot` may not resolve
-  `/world/New`. Use `--auto` + `--exec <index>` for probe dmbs.
-- **`text2file` appends.** Copy DD's `result.txt` to `dd_result.txt` and delete it before running
-  ours, otherwise outputs concatenate.
-- **DD needs a few seconds.** Wait 6–8 s and kill; check `err.log` for runtime errors if no result.
-- **Typed vars for `.len`.** `.len` on an untyped var fails to compile; use `length(x)` or
-  `var/list/L = ...`.
-- **Don't guess missing values.** Print `isnull/istext/isnum/islist/ispath/length` and the rendering
-  (`[x]`) so mismatches are diagnosable.
-- **DD-only compile checks.** If the dme fails to compile, pull the DD compile errors first; don't
-  debug the runtime against an invalid probe.
-- **Disasm when semantics are unclear.** `--auto --quiet --disasm <idx>` prints opcode stream;
-  combine with `docs/dmasm-spec.md` for stack effects.
-
-## 3. Differential suite
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1
-```
-
-- `powershell.exe` 5.1 is used because `pwsh` 7 is not installed on this box; the bypass flag is
-  needed for the unsigned script.
-- Oracles are generated, not committed (see `AGENTS.md`). A plain run takes fresh oracles from
-  dd.exe; `-ReuseOracle` reuses this machine's last ones, and still runs dd.exe for a probe that
-  has none.
-- The console's last line is `SUMMARY: checks=… PASS=… FAIL=… N-A=…`; the per-check table is in
-  the generated `results.tsv`.
-- A regression means a `FAIL` row; columns are `pack / case / status / oracle / ours`.
-- Adding a probe: create `tests/probes_diff/<name>/<name>.dme` whose `/world/New()` writes
-  `label=value` lines to `oracle_<name>.txt` and whose `/proc/<name>_<label>()` procs return each
-  value, then run `run_diff.ps1 -Probe <name>`. Commit only the sources.
-
-## 4. Production Voidcrew regression
-
-```powershell
-cd G:\Voidcrew-mothgen
-& ...\byond-dmb.exe tgstation.dmb --auto --boot --until-mc 300 --serve 26 --boot-audit --quiet `
-  --boot-progress --boot-max-rss-mib 3072 --boot-wall-limit 330
-```
-
-Read from the captured logs:
-
-- `SERVE: N errors captured over M ticks` (audit caps at 5000; `stderr` has the full count).
-- `AUDIT-MC-SLEEP {"tick":...}` — Master progressed to the target tick.
-- `BOOT-PROGRESS` `private_bytes` — take the max for peak private memory.
-- `runtime error:` / `[crash]` counts, and `unimplemented opcode 0x...` distributions.
-- DMI metadata errors are noisy and known.
-
-Typical current baseline (2026-11-17): 300 ticks, ~184 s, ~2.6 GiB peak, no guard trip,
-458 unimplemented opcodes (Batch 2), large icon/GAGS error mass. See `docs/RUNTIME-STATUS.md`.
-
-## 5. Upstream tgstation check
-
-```powershell
-cd C:\Users\moffer\Documents\tgstation-master
-& ...\byond-dmb.exe tgstation.dmb --auto --boot --serve 2
-```
-
-This target checks generality (non-Voidcrew code). It currently boots clean on a 2-tick serve.
-A real DD control on upstream is slow (still loading maps at 150 s), so compare phases over
-longer runs rather than wall-clock seconds.
-
-## 6. Logs and debugging
-
-- Regression logs: `byond500\logs\` (`voidcrew-regress*.out/err.log`, `upstream-boot*.out/err.log`).
-- DD probe logs: per-probe folder `out.log`/`err.log`; DD writes runtime errors to stderr.
-- Runtime error reports already go to stderr; `--boot-progress` gives VM counters
-  (proc calls, list/assoc sizes, icon bytes, live objects, peak private/RSS).
-- Debug traces (e.g. `DM_TRACE_*` env gates) have been removed from hot paths deliberately:
-  a `std::env::var` per proc call is expensive. If adding new diagnostics, cache the env check
-  in a `OnceLock`/`Cell` and remove before production runs.
+- **ASCII only.** `dm.exe` rejects non-ASCII UTF-8 (Cyrillic, for example) in a `.dme`.
+- **Print the shape, not just the value.** Return `isnull/istext/isnum/islist/ispath/length`
+  as well as `"[x]"`, so a mismatch says what differs.
+- **A movement or map probe needs its `.dmm`.** Without a map every `locate()` is null and
+  `null == null` passes.
+- **Typed vars for `.len`.** `.len` on an untyped var doesn't compile; use `length(x)` or
+  `var/list/L`.
+- **Fix the probe's compile errors first.** Don't debug the runtime against a probe dd.exe
+  can't compile.
+- **Disassemble when semantics are unclear.** `--auto --quiet --disasm <idx>` prints the
+  opcode stream; `docs/dmasm-spec.md` has the stack effects.
+- **The harness runs `target/<build>/byond-dmb.exe` and never builds it.** Build first.

@@ -37,7 +37,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-OD_TESTS = REPO.parent / "OpenDream" / "Content.Tests" / "DMProject" / "Tests"
+sys.path.insert(0, str(REPO / "tools" / "scripts"))
+from checkout import sibling  # noqa: E402  (also right from a git worktree)
+
+OD_TESTS = sibling("OpenDream") / "Content.Tests" / "DMProject" / "Tests"
 BYOND_BIN = Path(os.environ.get("BYOND_BIN", r"C:\Program Files (x86)\BYOND\bin"))
 DM_EXE = BYOND_BIN / "dm.exe"
 DD_EXE = BYOND_BIN / "dd.exe"

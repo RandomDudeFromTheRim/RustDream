@@ -1,7 +1,7 @@
 # Network layer: what works, what is unverified
 
-Status after the `0x0007`/`0x0008`/`0x0026` rework. Companion to
-`NETWORK-PROTOCOL.md` (wire grammar) and `RUNTIME-STATUS.md` (runtime state).
+Companion to `NETWORK-PROTOCOL.md` (wire grammar) and `RUNTIME-STATUS.md` (runtime
+state and suite results).
 
 ## Verified against the oracle
 
@@ -15,47 +15,14 @@ Status after the `0x0007`/`0x0008`/`0x0026` rework. Companion to
 | `0x0061` / `0x0020` framing | byte-for-byte vs captures; `0x0020` cells are area **indices** |
 | `0x0008`/`0x0007` record frames above 255, mob routing | `object_frames_split_above_255_and_route_mobs_to_0007`, `initial_inview_sends_every_frame` (unit tests, not a capture) |
 | Two clients: own self refs, mob deltas, retraction, input refs | `two_clients_get_their_own_self_records_and_see_each_other` (in-process mock clients) |
-| Full differential suite | 943 checks, 918 pass, 0 fail, 25 N/A |
+| Engine built-in defaults (`world.view`, `glide_size`, `step_size`, `bounds`, `gender`, ...) and `splittext` on empty input | `tests/probes_diff/vmdefaults` 5/5 vs dd.exe |
+| Live DreamSeeker on a small world | `tests/live`: same picture and behaviour as on dd.exe |
 
-`moveprobe` is only meaningful because it now **includes its `.dmm`**. The
-earlier version had no map, so every `locate()` was null and `null == null` made
-it "pass" 6/6. Any movement probe must assert on `istype`/`locate`, never on
-`m.loc == expected` alone.
+`moveprobe` includes its `.dmm`: without a map every `locate()` is null and
+`null == null` passes. A movement probe must assert on `istype`/`locate`, never
+on `m.loc == expected` alone.
 
 ## Known gaps, in priority order
-
-### P0 — engine built-in defaults are missing
-
-The VM applies only the DMB's `initialized_vars`; BYOND's engine defaults never
-appear there, so they read as null. `tests/probes_diff/vmdefaults` records the
-dd.exe values:
-
-| Var | dd.exe | Ours |
-|---|---|---|
-| `world.view` after `/world view = "15x15"` | `7` (normalized) | null |
-| `glide_size` | `0` | null |
-| `mouse_opacity` | `1` | null |
-| `invisibility` | `0` | null |
-| `luminosity` | `0`, `/area` `1` | null |
-| `pixel_x`/`pixel_y`/`pixel_z` | `0` | null |
-| `step_size` | `32` | null |
-| `bound_width`/`bound_height` | `32` | null |
-| `bound_x`/`bound_y` | `0` | null |
-| `bounds` | `"32,32"` | null |
-| `animate_movement` | `1` | null |
-| `gender` | `"neuter"` | null |
-
-`world.view` is never seeded from the `/world` class at all, so voidcrew's
-`world/view = "15x15"` leaves it null. `client.view` defaults to `world.view`,
-so it is null too. Consequences seen on voidcrew:
-
-- `getviewsize(null)` → `list index out of bounds` from
-  `/client/proc/apply_clickcatcher` and from parallax `update_o`.
-- `Undefined operation: 32 / null` in `/datum/hud/proc/update_parallax`.
-
-Fix shape: a built-in default table applied on read (and by `initial()`), keyed
-by the class's atom tree tag; seed `world` from the `/world` class defaults
-before the manual world fields.
 
 ### P1 — `new` on a verb typepath is unsupported
 
@@ -82,21 +49,35 @@ owned the verb when the client cached it (often the lobby mob), which made TG's
 dead to use this!" after ghosting. Object verbs still resolve through the wire
 ref map and need a capture of their `0x0002` src refs before further changes.
 
-### P1 — built-in `/client/Move()`
+### P1 — viewport eye position is guessed for large worlds
 
-TG's `SSinput` calls `client.Move(new_loc, dir)` from
-`/atom/movable/keyLoop()`. Its override calls `..()`, which used to report
-`unimplemented built-in proc /client/Move()` and return null, so WASD movement
-never reached the mob's real `Move()` chain. The built-in now forwards to the
-current `client.mob`'s `Move()`, including its DM overrides and movement hooks.
-Wire arrow-key intents still call the mob directly; they do not set TG's
-`intended_direction`, so they are a separate input path.
+The `0x0007` world state reports the eye at `(view - 1) / 2`. That reproduces the 12x12
+capture (eye 6 on a 13-tile view), but no capture exists of a world larger than
+the window, so the clamped-camera case is unverified.
 
-### P2 — `splittext` differs on empty input
+The camera-extras decision (`initial_worldstate_flags`, the boot `0x0008`
+header) only special-cases `MAP_ISOMETRIC`. Once the DMB tail parses
+`map_format` correctly, /tg/station reports `SIDE_MAP` (2), which takes the
+top-down path; whether stock DD treats `SIDE_MAP` like top-down there is
+unverified.
 
-dd.exe returns an empty list for `splittext(null, "x")` and
-`splittext("", "x")`; we return a one-element list holding `""`. Probe
-`vmdefaults` T5.
+### P1 — `0x000a`/`0x006d` are unimplemented or untested
+
+- `0x006d` sound is sent (`Outbound::Sound`, encoded by
+  `net::messages::sound_play`) but has not been compared with a capture.
+- `0x000a` (the `usr.contents` delta) is never sent.
+- `0x00c7` (flick target) and `0x006c` (flick state) are sent by `send_flick`
+  for screen atoms and for map records the client holds; `aux` is the record's
+  generation key.
+
+### Captured constants still replayed
+
+Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are
+commented at their definition: the `0x003b` words `0x0204`/`0x01ea`, the
+`0x0072` digest and process word, the teleport `0x0008` preamble and `0x006a`
+stat body.
+
+## How the wire layer keeps state
 
 ### The scene: boot snapshot plus live journal
 
@@ -179,34 +160,6 @@ A guest's computer id comes from its `0x001a` credential (layout from Fugue's
 `net/guest.h`), so each guest gets its own `Guest-<id>` key and
 `client.computer_id`; a body in another layout gets a per-connection id.
 
-### P1 — viewport eye position is guessed for large worlds
-
-`worldstate_body` reports the eye at `(view - 1) / 2`. That reproduces the 12x12
-capture (eye 6 on a 13-tile view), but no capture exists of a world larger than
-the window, so the clamped-camera case is unverified.
-
-The camera-extras decision (`initial_worldstate_flags`, the boot `0x0008`
-header) only special-cases `MAP_ISOMETRIC`. Once the DMB tail parses
-`map_format` correctly, /tg/station reports `SIDE_MAP` (2), which takes the
-top-down path; whether stock DD treats `SIDE_MAP` like top-down there is
-unverified.
-
-### P1 — `0x000a`/`0x006d` are unimplemented or untested
-
-- `0x006d` sound has an encoder (`net::messages::sound_play`) and an
-  `Outbound::Sound` path, but nothing emits it: `/sound` is not a VM type.
-- `0x000a` (the `usr.contents` delta) is never sent.
-- `0x00c7` (flick target) and `0x006c` (flick state) are sent by `send_flick`
-  for screen atoms and for map records the client holds; `aux` is the record's
-  generation key.
-
-### Captured constants still replayed
-
-Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are
-commented at their definition: the `0x003b` words `0x0204`/`0x01ea`, the
-`0x0072` digest and process word, the teleport `0x0008` preamble and `0x006a`
-stat body.
-
 ## Things that are correct but look wrong
 
 - `0x0008`'s `new` array is empty by design. `pos` creates the record
@@ -228,13 +181,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.p
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1 -Probe moveprobe
 ```
 
-`run_diff.ps1 -Probe a -Probe b` is accepted; `-Probe a,b` is **not** (the
-parameter is `[string[]]`, so a comma list is bound as one name and matches
-nothing).
-
-The release binary is what the harness runs, and `cargo test` does not rebuild
-it. Run `cargo build --release` after changing `src/` or the suite silently
-tests the previous build.
+The harness runs `target/<build>/byond-dmb.exe` (`-Build`, default release) and
+never builds it; `cargo test` doesn't either. Run `cargo build --release` (or
+`--profile fast` with `-Build fast`) after changing `src/`, or the suite tests
+the previous build.
 
 ## Reference
 

@@ -37,25 +37,15 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from winproc import popen, run  # noqa: E402  (no console windows)
+from winproc import popen  # noqa: E402  (no console windows)
+from checkout import sibling  # noqa: E402
 STATE = Path(tempfile.gettempdir()) / "rustyond-boot-last.json"
-
-
-def main_checkout():
-    """The main rustyond checkout, also from a git worktree under it, since
-    the sibling repositories (tgstation, OpenDream) sit next to that one."""
-    try:
-        out = run(["git", "-C", str(REPO), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                  capture_output=True, text=True).stdout.strip()
-        return Path(out).parent if out else REPO
-    except OSError:
-        return REPO
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dmb", default=str(main_checkout().parent / "tgstation" / "tgstation.dmb"))
+    ap.add_argument("--dmb", default=str(sibling("tgstation") / "tgstation.dmb"))
     ap.add_argument("--build", default="release", help="target/<build>/byond-dmb.exe")
     ap.add_argument("--exe", help="runtime binary (overrides --build)")
     ap.add_argument("--every", type=float, default=10)

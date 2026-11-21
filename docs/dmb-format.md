@@ -1553,8 +1553,8 @@ Key symbols: `ExecProc` 0x2b0d30, `ProtoCellLoad` 0x328e00, `ProtoObjLoad` 0x329
 # UPDATE 2026-11-12 (rounds 41-60) - CURRENT STATE
 
 This log is chronological; the sections above are the historical derivation.
-**This section is the current summary.** Companion docs: `docs/STATUS.md`
-(state + round log), `docs/TODO.md`, `docs/FAITHFULNESS.md` (evidence rules).
+**This section is the current summary.** Companion docs: `docs/RUNTIME-STATUS.md`
+(runtime state), `docs/FAITHFULNESS.md` (evidence rules).
 
 ## Two class-entry profiles (earlier notes mixed them)
 
@@ -1640,8 +1640,6 @@ let profile516 = h.large && h.vgen >= 516 && h.rhs >= 516;
   with `CRASH: Multiple instances of global variable controller created`;
   `world/New` ok; `Master.Initialize` now runs as an async task (`master_Init=1`);
   subsystem objects exist (`sub_any` approx 181) but `subsystem_Init/fire = 0`.
-- Probe suite (`run_probes.cmd`): **16/16**.
-  `probe/typekey` oracle probe still shows the `initial()` override gap above.
 
 ## Repro tips
 
