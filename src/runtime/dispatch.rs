@@ -114,7 +114,16 @@ impl<'a> Vm<'a> {
             return result;
         }
         let Some((path, roots)) = self.call_type_paths(target) else {
-            self.diagnose(f, format!("call to {name}() on unsupported value {}", self.describe_arg(f, target)));
+            let description = self.describe_arg(f, target);
+            // A method call on a bare typepath is a runtime error in DM: the
+            // caller aborts and yields null, rather than the method silently
+            // returning null. This is the `string_list(/datum/foo)` shape.
+            if self.class_paths.get(target.data as usize).is_some()
+                && matches!(target.tag, 0x08..=0x0B | 0x20 | 0x24 | 0x3E)
+            {
+                return Err(format!("Cannot execute {description}.{name}().\n"));
+            }
+            self.diagnose(f, format!("call to {name}() on unsupported value {description}"));
             return Ok(Val::null());
         };
         if roots.iter().any(|root| table_has(NOOP_BUILTINS, root, name)) {

@@ -74,11 +74,19 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
     let shift = if special == 0x0F { 4usize } else { 0usize };
     let flags = u32at(0x1C + shift)?;
     let atom_flags = flags as u8;
-    let initializer = u16at(0x24 + shift)?;
+    // Narrow 516 tail ids, starting at +0x24:
+    // var_table, initialized_vars, initializer, overrides, var_list, unused.
+    // The generated initializer proc id is one slot later than the
+    // Eden-shaped parser's `varTable`; reading the bytecode list as direct-name
+    // var defaults makes `dmb_defaults` decode opcodes as field names.
+    let var_table = u16at(0x24 + shift)?;
     let initialized_vars = u16at(0x26 + shift)?;
-    let var_table = u16at(0x28 + shift)?;
+    let initializer = u16at(0x28 + shift)?;
     let layer = f32::from_bits(u32at(0x30 + shift)?);
-    let overrides = u16at(0x36 + shift)?;
+    // +0x2A is the per-type override list (var index followed by DM value
+    // words). The trailing +0x36 word is something else; reading overrides
+    // there loses subclass assignments such as `x = 7`.
+    let overrides = u16at(0x2A + shift)?;
     Some((
         ClassInfo {
             name,
@@ -93,7 +101,11 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
             var_table,
             initialized_vars,
             initializer,
-            var_list: 0xFFFF,
+            // +0x2C is the class-local own-variable defaults list: pairs of
+            // vars-table indices. The +0x28 list is bytecode-like getter data,
+            // not the var list, even though the Eden-shaped parser calls it
+            // `varTable`.
+            var_list: u16at(0x2C + shift)?,
             overrides,
             entry_off: start,
         },
