@@ -1169,10 +1169,129 @@ pub(crate) fn decode_value_val(words: &[u32], i: &mut usize) -> Val {
     }
 }
 
+/// Object fields are usually a handful of associative writes, so a hash table
+/// costs more in allocation and hashing than a sorted vector does. Keep the
+/// common small case inline; spill to a sorted vector for larger objects.
+const INLINE_FIELDS: usize = 4;
+
+#[derive(Clone, Debug)]
+pub(crate) enum Fields {
+    Inline {
+        ids: [u32; INLINE_FIELDS],
+        values: [Val; INLINE_FIELDS],
+        len: u8,
+    },
+    Dense(Vec<(u32, Val)>),
+}
+
+impl Default for Fields {
+    fn default() -> Self {
+        Fields::Inline { ids: [0; INLINE_FIELDS], values: [Val::null(); INLINE_FIELDS], len: 0 }
+    }
+}
+
+impl Fields {
+    fn inline_pos(ids: &[u32], len: usize, id: u32) -> Result<usize, usize> {
+        ids[..len].binary_search(&id)
+    }
+
+    pub(crate) fn get(&self, id: &u32) -> Option<&Val> {
+        match self {
+            Fields::Inline { ids, values, len } => {
+                Self::inline_pos(ids, *len as usize, *id).ok().map(|i| &values[i])
+            }
+            Fields::Dense(entries) => {
+                entries.binary_search_by_key(id, |(key, _)| *key).ok().map(|i| &entries[i].1)
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: u32, value: Val) -> Option<Val> {
+        match self {
+            Fields::Inline { ids, values, len } => {
+                if let Ok(i) = Self::inline_pos(ids, *len as usize, id) {
+                    return Some(std::mem::replace(&mut values[i], value));
+                }
+                let used = *len as usize;
+                let at = Self::inline_pos(ids, used, id).unwrap_err();
+                if used < INLINE_FIELDS {
+                    for i in (at..used).rev() {
+                        ids[i + 1] = ids[i];
+                        values[i + 1] = values[i];
+                    }
+                    ids[at] = id;
+                    values[at] = value;
+                    *len = (used + 1) as u8;
+                    return None;
+                }
+            }
+            Fields::Dense(entries) => {
+                return match entries.binary_search_by_key(&id, |(key, _)| *key) {
+                    Ok(i) => Some(std::mem::replace(&mut entries[i].1, value)),
+                    Err(i) => {
+                        entries.insert(i, (id, value));
+                        None
+                    }
+                };
+            }
+        }
+        // The common case overflowed: keep every field in one sorted vector.
+        let Fields::Inline { ids, values, len } = self else { unreachable!() };
+        let mut entries: Vec<(u32, Val)> = (0..*len as usize).map(|i| (ids[i], values[i])).collect();
+        let at = entries.binary_search_by_key(&id, |(key, _)| *key).unwrap_err();
+        entries.insert(at, (id, value));
+        *self = Fields::Dense(entries);
+        None
+    }
+
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Fields::Inline { len, .. } => *len = 0,
+            Fields::Dense(entries) => entries.clear(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Fields::Inline { len, .. } => *len as usize,
+            Fields::Dense(entries) => entries.len(),
+        }
+    }
+}
+
+impl Fields {
+    fn from_entries(mut entries: Vec<(u32, Val)>) -> Self {
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        if entries.len() > INLINE_FIELDS {
+            return Fields::Dense(entries);
+        }
+        let len = entries.len();
+        let mut ids = [0u32; INLINE_FIELDS];
+        let mut values = [Val::null(); INLINE_FIELDS];
+        for (i, (id, value)) in entries.into_iter().enumerate() {
+            ids[i] = id;
+            values[i] = value;
+        }
+        Fields::Inline { ids, values, len: len as u8 }
+    }
+}
+
+impl From<Vec<(u32, Val)>> for Fields {
+    fn from(entries: Vec<(u32, Val)>) -> Self {
+        Self::from_entries(entries)
+    }
+}
+
+impl From<HashMap<u32, Val>> for Fields {
+    fn from(map: HashMap<u32, Val>) -> Self {
+        Self::from_entries(map.into_iter().collect())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ObjSlot {
     pub(crate) class_id: u32,
-    pub(crate) fields: HashMap<u32, Val>,
+    pub(crate) fields: Fields,
     /// Monotonic creation order. Object ids stay stable when a turf is
     /// replaced, so they cannot recover the order stock DD uses to allocate
     /// appearance ids.

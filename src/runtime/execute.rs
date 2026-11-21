@@ -174,7 +174,7 @@ impl<'a> Vm<'a> {
         let mut objs = f.objects.borrow_mut();
         objs.push(ObjSlot {
             class_id: cls as u32,
-            fields,
+            fields: fields.into(),
             created: alloc_creation_seq(&f.world),
         });
         Val { tag: 0x29, data: objs.len() as u32 - 1 }
@@ -453,14 +453,14 @@ impl<'a> Vm<'a> {
                             }
                             *slot = ObjSlot {
                                 class_id,
-                                fields,
+                                fields: fields.into(),
                                 created: alloc_creation_seq(&f.world),
                             };
                             location.data
                         } else {
                             objs.push(ObjSlot {
                                 class_id,
-                                fields,
+                                fields: fields.into(),
                                 created: alloc_creation_seq(&f.world),
                             });
                             (objs.len() - 1) as u32
@@ -715,7 +715,7 @@ impl<'a> Vm<'a> {
                     let mut objs = f.objects.borrow_mut();
                     objs.push(ObjSlot {
                         class_id: cls,
-                        fields: HashMap::new(),
+                        fields: Fields::default(),
                         created: alloc_creation_seq(&f.world),
                     });
                     let oid = objs.len() as u32 - 1;
@@ -863,14 +863,20 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(text.chars().count() as f32));
                 }
                 0x14e => {
-                    let end = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
-                    let start = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
+                    let start = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
                     let tv = stack.pop().unwrap_or(Val::null());
                     let text = self.string_of(tv.data);
                     let chars: Vec<char> = text.chars().collect();
-                    let len = chars.len();
-                    let s0 = if start < 1 { 0 } else { (start as usize - 1).min(len) };
-                    let e0 = if end <= 0 { len } else { ((end as usize).saturating_sub(1)).min(len) };
+                    let len = chars.len() as i64;
+                    // Match the byte-wide CopyText opcode: negative bounds count
+                    // backwards from the end, and End=0 means "through the end".
+                    let boundary = |position: i64| {
+                        if position < 0 { (len + position).max(0) }
+                        else { position.saturating_sub(1).max(0).min(len) }
+                    };
+                    let s0 = boundary(start) as usize;
+                    let e0 = if end == 0 { len } else { boundary(end) } as usize;
                     let e0 = e0.max(s0);
                     let out: String = chars[s0..e0].iter().collect();
                     let id = self.alloc_string(out);

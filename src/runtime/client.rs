@@ -761,7 +761,7 @@ impl<'a> Vm<'a> {
             let id = objects.len() as u32;
             objects.push(ObjSlot {
                 class_id: class,
-                fields,
+                fields: fields.into(),
                 created: alloc_creation_seq(&self.world),
             });
             id

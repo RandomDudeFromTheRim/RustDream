@@ -41,7 +41,7 @@ const MUTABLE_EXTRA_VARS: &[&str] = &["density", "dir", "screen_loc", "verbs"];
 
 #[derive(Default)]
 pub(crate) struct AppearanceStore {
-    pub(crate) entries: Vec<HashMap<u32, Val>>,
+    pub(crate) entries: Vec<Fields>,
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
 }
 
@@ -135,7 +135,7 @@ impl<'a> Vm<'a> {
             return Val { tag: APPEARANCE, data: id };
         }
         let id = store.entries.len() as u32;
-        store.entries.push(fields.into_iter().collect());
+        store.entries.push(fields.into());
         store.index.insert(key, id);
         Val { tag: APPEARANCE, data: id }
     }
@@ -328,7 +328,7 @@ impl<'a> Vm<'a> {
         objects.push(ObjSlot {
             // No DMB class: the slot carries the tag on the type field instead.
             class_id: 0,
-            fields,
+            fields: fields.into(),
             created: alloc_creation_seq(&f.world),
         });
         drop(objects);

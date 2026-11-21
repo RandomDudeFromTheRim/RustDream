@@ -43,15 +43,19 @@ dd.exe's recorded result is an empty string while `--exec` renders rustyond's nu
 The error itself is already produced correctly (`Cannot execute /datum/foo
 (/datum/foo).Join().`); the raw-value rendering is not emulated.
 
-Full differential suite after these changes: `checks=1031 PASS=998 FAIL=3 N-A=29`.
-The three failures are `builtintypes/t21` (the harness mismatch above), `namefilter/T1`
-and one `regex` case, all pre-existing parity gaps also present at baseline `f103efc`.
-`cargo test --release` is green at 63/63.
+Full differential suite after these changes: `checks=1031 PASS=1000 FAIL=1 N-A=29`.
+The only failure is `builtintypes/t21` (the harness mismatch above).
+`namefilter/T1` now passes because `copytext_char` handles negative bounds like
+dd.exe, and the `regex` suite is 10/10 because a fresh regex initializes `group`
+to null and `Replace()` leaves match state untouched. `cargo test --release` is
+green at 63/63.
 
-A compact association-map representation now keeps one or two entries inline in
-`Assoc` instead of allocating a `BTreeMap` node per signal/component table, which
-should substantially reduce the boot RSS. The differential suite is unchanged; a
-600-second RSS comparison against the previous 2,587.9 MiB is in progress.
+Association maps now have dedicated empty, one-entry, two-entry and tree states
+instead of allocating a `BTreeMap` node for every signal/component table. Object
+fields use the same idea: up to four are inline in `ObjSlot`, then they spill to a
+sorted vector. The compact association storage alone measured 2,455.9 MiB at
+600 seconds, down from 2,587.9 MiB in the earlier 600-second run. A combined
+600-second comparison with the field change is in progress.
 
 ## START HERE (archived state, 2026-11-19)
 

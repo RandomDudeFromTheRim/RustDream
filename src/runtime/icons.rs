@@ -604,7 +604,7 @@ impl Vm<'_> {
         drop(objects);
         let mut objects = f.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
+        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
         Ok(Val::object(id))
     }
 

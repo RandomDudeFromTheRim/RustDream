@@ -191,7 +191,7 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     let id = {
         let mut objects = vm.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&vm.world) });
+        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
         id
     };
     let object = Val::object(id);
@@ -217,7 +217,7 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
     let id = {
         let mut objects = vm.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&vm.world) });
+        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
         id
     };
     if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
@@ -242,7 +242,7 @@ fn make_object_path(vm: &Vm<'_>, path: &str, with_loc: bool) -> Option<(u32, Val
     let id = {
         let mut objects = vm.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&vm.world) });
+        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
         id
     };
     let object = Val::object(id);
@@ -2332,7 +2332,7 @@ fn run() {
                                 // materialize the identity vars of a mapped atom.
                                 let mut fields: HashMap<_, _> = HashMap::new();
                                 fields.insert(type_field, Val { tag: 0x0B, data: class_id });
-                                o.push(ObjSlot { class_id, fields, created: next_created });
+                                o.push(ObjSlot { class_id, fields: fields.into(), created: next_created });
                                 next_created += 1;
                                 mapped_areas.push((id, class_id));
                                 areas += 1;
@@ -2353,7 +2353,7 @@ fn run() {
                                 if area != u32::MAX {
                                     fields.insert(loc_id_spatial, Val::object(area));
                                 }
-                                o.push(ObjSlot { class_id: val, fields, created: next_created });
+                                o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
                                 next_created += 1;
                                 *turf_hist.entry(val).or_insert(0) += 1;
                                 turfs += 1;
@@ -2394,7 +2394,7 @@ fn run() {
                                 fields.insert(loc_id_spatial, Val::object(tid));
                             }
                         }
-                        o.push(ObjSlot { class_id: val, fields, created: next_created });
+                        o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
                         next_created += 1;
                         extras += 1;
                         extra_cells.push(pos);

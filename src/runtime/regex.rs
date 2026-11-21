@@ -105,7 +105,7 @@ impl Vm<'_> {
                 );
                 objects.push(ObjSlot {
                     class_id,
-                    fields,
+                    fields: fields.into(),
                     created: alloc_creation_seq(&f.world),
                 });
                 Val::object(id)
@@ -120,12 +120,10 @@ impl Vm<'_> {
             },
         );
         self.regex_store.set(f, obj, 0, self.regex_text(pattern));
-        // Reuse one list for `group` across Find calls. Allocating a fresh list
-        // for every match made TG's map parser grow the list table by ~130
-        // entries per tick even though the object's field was overwritten.
-        let group = Val { tag: 0x28, data: f.push_list(Vec::new()) };
-        self.regex_store.set(f, obj, 2, group);
-        for field in [1, 3, 4] {
+        // A fresh regex has null state, including `group`. Find() reuses the
+        // first group list it allocates so TG's map parser does not grow the
+        // list table on every match.
+        for field in [1, 2, 3, 4] {
             self.regex_store.set(f, obj, field, Val::null());
         }
         Ok(obj)
@@ -267,6 +265,8 @@ impl Vm<'_> {
             };
         }
         out.push_str(&text[copied..]);
+        // Replace() does not change the regex state. A fresh regex's group is
+        // null, while a regex that has run Find() keeps that match's state.
         Ok(self.regex_text(out))
     }
 }
