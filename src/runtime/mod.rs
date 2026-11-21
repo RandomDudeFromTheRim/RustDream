@@ -31,3 +31,4 @@ pub(crate) use execute::params_decode;
 pub(crate) use text::ckey;
 pub(crate) use icons::IconStore;
 pub(crate) use regex::RegexStore;
+pub(crate) use pure::MtRand;

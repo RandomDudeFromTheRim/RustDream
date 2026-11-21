@@ -394,6 +394,20 @@ impl<'a> Vm<'a> {
             p.clamp(1, n + 1)
         };
         let (lo, hi) = (position(start, 1), position(end, n + 1));
+        // An empty needle inserts the replacement before each unit k with
+        // max(Start, 2) <= k <= min(End, len): never before the first unit or after the
+        // last (dd.exe: replacetext("ABCDEF", null, "G", 1, 2) is "AGBCDEF").
+        if needle.is_empty() {
+            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+            for (k, w) in bounds.windows(2).enumerate() {
+                let k = k as i64 + 1;
+                if k >= lo.max(2) && k <= hi.min(n) {
+                    out.extend_from_slice(repl.as_bytes());
+                }
+                out.extend_from_slice(&bytes[w[0]..w[1]]);
+            }
+            return String::from_utf8_lossy(&out).into_owned();
+        }
         if lo >= hi {
             return hay.to_string();
         }
@@ -401,14 +415,7 @@ impl<'a> Vm<'a> {
         let needle = needle.as_bytes();
         let fold = |b: u8| if ci { b.to_ascii_lowercase() } else { b };
         let mut out: Vec<u8> = bytes[..lo].to_vec();
-        if needle.is_empty() {
-            for (k, w) in bounds.windows(2).filter(|w| w[0] >= lo && w[1] <= hi).enumerate() {
-                if k > 0 {
-                    out.extend_from_slice(repl.as_bytes());
-                }
-                out.extend_from_slice(&bytes[w[0]..w[1]]);
-            }
-        } else {
+        {
             let mut i = lo;
             while i < hi {
                 if i + needle.len() <= hi && needle.iter().enumerate().all(|(k, b)| fold(bytes[i + k]) == fold(*b)) {

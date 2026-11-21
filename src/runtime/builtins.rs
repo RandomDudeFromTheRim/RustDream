@@ -54,16 +54,13 @@ fn file_pattern_matches(mut pattern: &[u8], mut name: &[u8]) -> bool {
 
 impl<'a> Vm<'a> {
     pub(crate) fn next_u64(&self) -> u64 {
-        let mut x = self.rng.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng.set(x);
-        x
+        let mut rng = self.rng.borrow_mut();
+        (u64::from(rng.next_u32()) << 32) | u64::from(rng.next_u32())
     }
 
+    /// One draw in [0, 1): the next 32-bit output over 2^32, as dd.exe's `rand()`.
     pub(crate) fn next_f64(&self) -> f64 {
-        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+        f64::from(self.rng.borrow_mut().next_u32()) / 4_294_967_296.0
     }
 
     pub(crate) fn list_to_params(&self, f: &Frame, value: Val) -> Result<Val, String> {
@@ -158,6 +155,15 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn render_interpolation(&self, value: Val, code: u8, article: u8) -> String {
+        // `\a`, `\A`, `\the`, `\The` (6..=9) also apply to text, which is its own
+        // name, and turn a number into "" (dd.exe, OpenDream Text/StringInterpolation).
+        let articled = (6..=9).contains(&article);
+        if articled && value.tag == 0x2A {
+            return String::new();
+        }
+        if articled && value.tag == 0x06 {
+            return self.article_text(value, code, article);
+        }
         if value.tag != 0x29 {
             return self.render_val(&value);
         }
@@ -189,9 +195,19 @@ impl<'a> Vm<'a> {
                 self.class_tags_rc.as_slice(),
             ));
         let Some(name) = name else { return path.to_owned() };
-        let text = self.render_val(&name);
         let atom = matches!(self.class_tags_rc.get(class), Some(0x08..=0x0B));
-        if !atom || text.is_empty() {
+        if !atom && !articled {
+            return self.render_val(&name);
+        }
+        drop(objects);
+        self.article_text(name, code, article)
+    }
+
+    /// A name with the article `article` asks for: none for a proper noun (a `\proper`
+    /// marker, or a capital first letter without `\improper`).
+    fn article_text(&self, name: Val, code: u8, article: u8) -> String {
+        let text = self.render_val(&name);
+        if text.is_empty() {
             return text;
         }
         let marker = (name.tag == 0x06)
@@ -200,8 +216,10 @@ impl<'a> Vm<'a> {
         let text = if matches!(marker, Some(0x15 | 0x16)) {
             text.trim_start_matches('\u{fffd}').trim_start_matches(['\u{15}', '\u{16}'])
         } else { &text };
+        // A name that starts with whitespace gets no article either (OpenDream
+        // Text/StringInterpolation3 against dd.exe: `\the` of "   " is "   ").
         let proper = marker == Some(&0x15) || marker != Some(&0x16)
-            && text.chars().next().is_some_and(char::is_uppercase);
+            && text.chars().next().is_some_and(|c| c.is_uppercase() || c.is_whitespace());
         if proper || text.is_empty() {
             return text.to_owned();
         }
@@ -450,12 +468,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn next_rand(&self) -> f32 {
-        let mut x = self.rng.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng.set(x);
-        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+        self.next_f64() as f32
     }
 
     /// Flag the owner of a tracked `verbs` list after an actual mutation. TG's
@@ -473,16 +486,13 @@ impl<'a> Vm<'a> {
         if a.tag == 0x28 {
             let lists = f.lists();
             let before = lists.len(a.data);
-            if b.tag == 0x28 {
+            if lists.is_alist(a.data) {
+                lists.alist_merge(a.data, b, true);
+            } else if b.tag == 0x28 {
                 let (items, values) = (lists.items(b.data), lists.values_of(b.data));
-                if lists.is_alist(a.data) {
-                    for (key, value) in values {
-                        lists.set(a.data, key, value);
-                    }
-                } else {
-                    lists.append(a.data, &items, &values);
-                }
-            } else if b.tag != 0x00 && !lists.is_alist(a.data) {
+                lists.append(a.data, &items, &values);
+            } else {
+                // `L += null` appends a null (dd.exe).
                 lists.append(a.data, &[b], &[]);
             }
             if lists.len(a.data) != before {
@@ -498,11 +508,15 @@ impl<'a> Vm<'a> {
         if a.tag == 0x28 {
             let lists = f.lists();
             let before = lists.len(a.data);
-            let rm = if b.tag == 0x28 {
+            let mut rm = if b.tag == 0x28 {
                 f.list_keys(b.data)
             } else {
                 vec![b]
             };
+            // dd.exe quirk: `AL -= AL` on an alist removes only its first key.
+            if b == a && lists.is_alist(a.data) {
+                rm.truncate(1);
+            }
             if lists.is_alist(a.data) {
                 for r in &rm {
                     lists.remove_key(a.data, *r);
@@ -529,12 +543,20 @@ impl<'a> Vm<'a> {
     pub(crate) fn dm_band(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
             let keep: Vec<Val> = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
-            let items: Vec<Val> = f.list_items(a.data).into_iter()
-                .filter(|x| keep.iter().any(|k| val_eq(x, k))).collect();
-            f.lists().replace_items(a.data, items);
+            let lists = f.lists();
+            if lists.is_alist(a.data) {
+                for key in lists.items(a.data) {
+                    if !keep.iter().any(|k| val_eq(&key, k)) {
+                        lists.remove_key(a.data, key);
+                    }
+                }
+                return a;
+            }
+            let items = super::arith::multiset_and(f.list_items(a.data), keep);
+            lists.replace_items(a.data, items);
             return a;
         }
-        Val::num(((a.as_f32() as i64) & (b.as_f32() as i64)) as f32)
+        Val::num(super::pure::bit_op("&", a.as_f32(), b.as_f32(), true))
     }
 
     /// `L |= x` on a list is BYOND's union: append the items not already present, with
@@ -543,12 +565,14 @@ impl<'a> Vm<'a> {
         if a.tag == 0x28 {
             let lists = f.lists();
             let target = a.data;
+            if lists.is_alist(target) {
+                lists.alist_merge(target, b, false);
+                return a;
+            }
             let (more, values) = if b.tag == 0x28 {
                 (lists.items(b.data), lists.values_of(b.data))
-            } else if b.tag != 0x00 {
-                (vec![b], Vec::new())
             } else {
-                (Vec::new(), Vec::new())
+                (vec![b], Vec::new())
             };
             let mut added: Vec<Val> = Vec::new();
             for m in more {
@@ -559,7 +583,7 @@ impl<'a> Vm<'a> {
             lists.append(target, &added, &values);
             return Val { tag: 0x28, data: target };
         }
-        Val::num(((a.as_f32() as i64) | (b.as_f32() as i64)) as f32)
+        Val::num(super::pure::bit_op("|", a.as_f32(), b.as_f32(), true))
     }
 
     /// `L + x`: a new list with L's items, then x's (a list's items and values).
@@ -567,9 +591,6 @@ impl<'a> Vm<'a> {
         if a.tag == 0x28 {
             let id = f.lists().copy(a.data, None);
             self.dm_add_inplace(f, Val { tag: 0x28, data: id }, b);
-            if b.tag == 0x00 && !f.lists().is_alist(id) {
-                f.lists().append(id, &[b], &[]);
-            }
             return Val { tag: 0x28, data: id };
         }
         if b.tag == 0x28 {
@@ -987,6 +1008,25 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// `jointext(L, Glue, Start, End)` and `L.Join(Glue, Start, End)` (an alist joins its
+    /// keys). Glue that isn't text is "". Start and End that aren't numbers take their
+    /// defaults (1 and 0); a position <= 0 counts from len+1, and both are clamped to
+    /// 1..=len+1. The items joined are [Start, End).
+    pub(crate) fn join_list(&self, f: &Frame, id: u32, glue: Val, start: Val, end: Val) -> String {
+        let items = f.list_keys(id);
+        let len = items.len() as i64;
+        let position = |v: Val, default: i64| {
+            let p = if v.tag == 0x2A { v.as_f32() as i64 } else { default };
+            (if p <= 0 { len + 1 + p } else { p }).clamp(1, len + 1)
+        };
+        let (s0, e0) = (position(start, 1) as usize - 1, position(end, 0) as usize - 1);
+        let glue = if glue.tag == 0x06 { self.string_of(glue.data) } else { String::new() };
+        let parts: Vec<String> = items.get(s0..e0.max(s0)).unwrap_or(&[]).iter()
+            .map(|v| if v.tag == 0x06 { self.string_of(v.data) } else { self.render_val(v) })
+            .collect();
+        parts.join(&glue)
+    }
+
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
         if matches!(name, "Add" | "Remove" | "RemoveAll" | "Cut" | "Insert" | "Swap" | "Splice") {
             if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
@@ -1028,34 +1068,19 @@ impl<'a> Vm<'a> {
         };
         match name {
             "Join" => {
-                let sep = argv.first().copied().unwrap_or(Val::null());
-                let sp = self.string_of(sep.data);
-                let parts: Vec<String> = items
-                    .iter()
-                    .map(|v| {
-                        if v.tag == 0x06 {
-                            self.string_of(v.data)
-                        } else {
-                            self.render_val(v)
-                        }
-                    })
-                    .collect();
-                let sid = self.alloc_string(parts.join(&sp));
-                Ok(Val { tag: 0x06, data: sid })
+                let arg = |i: usize| argv.get(i).copied().unwrap_or_else(Val::null);
+                let out = self.join_list(f, id, arg(0), arg(1), arg(2));
+                Ok(Val { tag: 0x06, data: self.alloc_string(out) })
             }
             "Add" => {
                 // dd.exe: a list argument adds its items and carries their values.
                 for v in argv {
-                    if v.tag == 0x28 {
+                    if alist {
+                        lists.alist_merge(id, *v, true);
+                    } else if v.tag == 0x28 {
                         let (more, values) = (lists.items(v.data), lists.values_of(v.data));
-                        if alist {
-                            for (key, value) in values {
-                                lists.set(id, key, value);
-                            }
-                        } else {
-                            lists.append(id, &more, &values);
-                        }
-                    } else if !alist {
+                        lists.append(id, &more, &values);
+                    } else {
                         lists.append(id, &[*v], &[]);
                     }
                 }
@@ -1064,7 +1089,12 @@ impl<'a> Vm<'a> {
             "Remove" => {
                 // The last copy of each item goes, with its value.
                 let mut removed = false;
-                for v in spread(argv) {
+                let mut targets = spread(argv);
+                // As `AL -= AL`: an alist removing itself loses only its first key.
+                if alist && argv.len() == 1 && argv[0] == (Val { tag: 0x28, data: id }) {
+                    targets.truncate(1);
+                }
+                for v in targets {
                     if alist {
                         removed |= lists.remove_key(id, v);
                         continue;
@@ -1098,27 +1128,37 @@ impl<'a> Vm<'a> {
                 Ok(Val::num(removed.len() as f32))
             }
             "Find" => {
-                let mut out = Val::num(0.0);
-                if let Some(v) = argv.first() {
-                    let start = argv
-                        .get(1)
-                        .map(|s| s.as_f32())
-                        .filter(|x| *x > 0.0)
-                        .map(|x| (x as usize).saturating_sub(1))
-                        .unwrap_or(0);
-                    if start < items.len() {
-                        if let Some(pos) = items[start..].iter().position(|x| val_eq(x, v)) {
-                            out = Val::num((start + pos + 1) as f32);
-                        }
-                    }
+                // Find(Elem, Start=1, End=0) searches [Start, End); End 0 is len+1, and an
+                // End below 0 or past len+1 is out of bounds. A negative Start finds
+                // nothing (dd.exe). An alist answers 1 or 0 for the key, ignoring both.
+                let v = argv.first().copied().unwrap_or_else(Val::null);
+                if alist {
+                    return Ok(Val::num(f32::from(u8::from(lists.contains(id, v)))));
                 }
-                Ok(out)
+                let len = items.len() as i64;
+                let number = |i: usize| argv.get(i).filter(|a| a.tag == 0x2A).map(|a| a.as_f32() as i64);
+                let start = number(1).unwrap_or(1);
+                let end = match number(2).unwrap_or(0) {
+                    0 => len + 1,
+                    e if e < 0 || e > len + 1 => return Err("list index out of bounds".into()),
+                    e => e,
+                };
+                if start < 0 {
+                    return Ok(Val::num(0.0));
+                }
+                let (s0, e0) = (start.max(1) as usize - 1, end as usize - 1);
+                let found = items.get(s0..e0.max(s0)).unwrap_or(&[]).iter().position(|x| val_eq(x, &v));
+                Ok(Val::num(found.map_or(0.0, |p| (s0 + p + 1) as f32)))
             }
             "Copy" | "Cut" => {
                 let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
                 let (s0, e0) = list_range(start, end, items.len())?;
                 if alist {
+                    // Only the whole alist may be copied or cut.
+                    if start as i64 != 1 || end as i64 != 0 {
+                        return Err("list index out of bounds".into());
+                    }
                     if name == "Copy" {
                         return Ok(Val { tag: 0x28, data: lists.copy(id, None) });
                     }
@@ -1141,6 +1181,9 @@ impl<'a> Vm<'a> {
                 // dd.exe: an index of 0 or below appends; past len+1 is out of bounds. List
                 // arguments insert their items, without values. Returns the index just after
                 // the inserted items.
+                if alist {
+                    return Err("insert not allowed for this list".into());
+                }
                 let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0) as i64;
                 if idx > items.len() as i64 + 1 {
                     return Err("list index out of bounds".into());
@@ -1148,12 +1191,16 @@ impl<'a> Vm<'a> {
                 let mut n = if idx < 1 { items.len() } else { idx as usize - 1 };
                 let inserted = spread(argv.get(1..).unwrap_or(&[]));
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
+                    n = n.min(list.len());
                     list.splice(n..n, inserted.iter().copied());
                 }
                 n += inserted.len();
                 Ok(Val::num((n + 1) as f32))
             }
             "Swap" => {
+                if alist {
+                    return Err("swap not allowed for this list".into());
+                }
                 let a = argv.first().map(|v| v.as_f32()).unwrap_or(0.0) as usize;
                 let b = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0) as usize;
                 let mut ls = f.dmlists.borrow_mut();
@@ -1169,10 +1216,14 @@ impl<'a> Vm<'a> {
                 // (list arguments spliced in, without values); the removed items' values go.
                 let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
+                if alist {
+                    return Err("special list may not be spliced".into());
+                }
                 let (s0, e0) = list_range(start, end, items.len())?;
                 let repl = spread(argv.get(2..).unwrap_or(&[]));
                 lists.cut(id, s0..e0);
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
+                    let s0 = s0.min(list.len());
                     list.splice(s0..s0, repl);
                 }
                 Ok(Val::null())
@@ -1183,54 +1234,63 @@ impl<'a> Vm<'a> {
 
     /// `json_encode(v)`, compact.
     pub(crate) fn json_encode_val(&self, f: &Frame, v: &Val) -> String {
-        self.json_node(f, v, 0).compact()
+        self.json_node(f, v, &mut Vec::new()).compact()
     }
 
     /// `json_encode(v, JSON_PRETTY_PRINT)`.
     pub(crate) fn json_encode_pretty(&self, f: &Frame, v: &Val) -> String {
-        self.json_node(f, v, 0).pretty(0)
+        self.json_node(f, v, &mut Vec::new()).pretty(0)
     }
 
     /// A value as BYOND's JSON. A list with associated values (and every alist) is an
     /// object with one entry per item, so duplicate keys repeat; other lists are arrays.
-    /// Keys are text except numbers, which dd.exe writes bare (`{5:null}`). Values that
-    /// aren't numbers, text or lists are written as their text (`"/obj/item"`, `"the
-    /// chair"`).
-    fn json_node(&self, f: &Frame, v: &Val, depth: usize) -> JsonNode {
+    /// Keys are text except numbers, which dd.exe writes bare (`{5:null}`). Numbers are
+    /// written as `"[x]"` writes them (6 significant digits), NaN and infinities as
+    /// `{"__number__":"NaN"}` objects, a matrix as the array of its six components, and
+    /// a list inside itself as null. Other values are written as their text
+    /// (`"/obj/item"`, `"the chair"`). `open` holds the lists being written.
+    fn json_node(&self, f: &Frame, v: &Val, open: &mut Vec<u32>) -> JsonNode {
         let text = |s: String| JsonNode::Raw(serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".into()));
         match v.tag {
             0x00 => JsonNode::Raw("null".into()),
             0x2A => {
                 let x = v.as_f32();
-                JsonNode::Raw(if x.is_nan() {
-                    "null".to_string()
-                } else if x.fract() == 0.0 && x.abs() < 1e15 {
-                    format!("{}", x as i64)
+                if x.is_nan() {
+                    JsonNode::Special(if x.is_sign_negative() { "-NaN" } else { "NaN" })
+                } else if x.is_infinite() {
+                    JsonNode::Special(if x < 0.0 { "-Infinity" } else { "Infinity" })
                 } else {
-                    format!("{}", x)
-                })
+                    JsonNode::Raw(format_val(v, self.strings))
+                }
             }
             0x06 => text(self.string_of(v.data)),
-            0x28 if depth < 64 => {
+            0x28 if open.contains(&v.data) || open.len() >= 256 => JsonNode::Raw("null".into()),
+            0x28 => {
                 let lists = f.lists();
                 let items = f.list_keys(v.data);
                 let has_values = lists.is_alist(v.data)
                     || f.assoc.borrow().get(v.data as usize).is_some_and(|a| !a.is_empty());
-                if !has_values {
-                    return JsonNode::Array(items.iter().map(|x| self.json_node(f, x, depth + 1)).collect());
-                }
-                JsonNode::Object(items.iter().map(|key| {
-                    let name = match key.tag {
-                        0x2A => self.json_node(f, key, depth + 1).compact(),
-                        0x06 => serde_json::to_string(&self.string_of(key.data)).unwrap_or_default(),
-                        _ => serde_json::to_string(&self.render_interpolation(*key, 1, 0)).unwrap_or_default(),
-                    };
-                    let value = lists.get(v.data, *key).unwrap_or_else(Val::null);
-                    (name, self.json_node(f, &value, depth + 1))
-                }).collect())
+                open.push(v.data);
+                let node = if !has_values {
+                    JsonNode::Array(items.iter().map(|x| self.json_node(f, x, open)).collect())
+                } else {
+                    JsonNode::Object(items.iter().map(|key| {
+                        let name = match key.tag {
+                            0x2A => self.json_node(f, key, open).compact(),
+                            0x06 => serde_json::to_string(&self.string_of(key.data)).unwrap_or_default(),
+                            _ => serde_json::to_string(&self.render_interpolation(*key, 1, 0)).unwrap_or_default(),
+                        };
+                        let value = lists.get(v.data, *key).unwrap_or_else(Val::null);
+                        (name, self.json_node(f, &value, open))
+                    }).collect())
+                };
+                open.pop();
+                node
             }
-            0x28 => JsonNode::Raw("null".into()),
-            _ => text(self.render_interpolation(*v, 1, 0)),
+            _ => match self.matrix_components(f, *v) {
+                Some(m) => JsonNode::Inline(m.iter().map(|&x| self.json_node(f, &Val::num(x), open)).collect()),
+                None => text(self.render_interpolation(*v, 1, 0)),
+            },
         }
     }
 
@@ -1362,6 +1422,8 @@ impl<'a> Vm<'a> {
         let [a, b, c, d, e, ft] = m;
         Ok(match (op, args.len()) {
             (0, 1) => other(0).ok_or(WRONG)?,
+            // matrix(M, MATRIX_COPY) is a copy; M.Multiply(null) leaves M as it is.
+            (0, 0) | (1, 0) => m,
             (1, 1) => match other(0) {
                 Some(n) => matrix_multiply(m, n),
                 None => {
@@ -1517,7 +1579,10 @@ fn matrix_invert(m: [f32; 6]) -> [f32; 6] {
     if det == 0.0 {
         return [0.0; 6];
     }
-    let (ia, ib, id, ie) = (e / det, -b / det, -d / det, a / det);
+    // dd.exe multiplies by the reciprocal of the determinant (in f32), which rounds
+    // differently from dividing: the inverse of a = -0.6 is -1.6666667.
+    let inv = 1.0 / det;
+    let (ia, ib, id, ie) = (e * inv, -b * inv, -d * inv, a * inv);
     [ia, ib, -(ia * c + ib * f), id, ie, -(id * c + ie * f)]
 }
 
@@ -1591,6 +1656,11 @@ pub(crate) enum JsonNode {
     Array(Vec<JsonNode>),
     /// Entries in item order; each key is already encoded.
     Object(Vec<(String, JsonNode)>),
+    /// A matrix: an array that pretty printing keeps on one line.
+    Inline(Vec<JsonNode>),
+    /// NaN or an infinity, `{"__number__":"NaN"}`. Pretty printing puts a space before
+    /// the name (dd.exe: `{"__number__":" -NaN"}`).
+    Special(&'static str),
 }
 
 impl JsonNode {
@@ -1604,6 +1674,10 @@ impl JsonNode {
                 let parts: Vec<String> = entries.iter().map(|(k, v)| format!("{k}:{}", v.compact())).collect();
                 format!("{{{}}}", parts.join(","))
             }
+            JsonNode::Inline(items) => {
+                format!("[{}]", items.iter().map(JsonNode::compact).collect::<Vec<_>>().join(","))
+            }
+            JsonNode::Special(name) => format!("{{\"__number__\":\"{name}\"}}"),
         }
     }
 
@@ -1634,6 +1708,10 @@ impl JsonNode {
             JsonNode::Array(items) => block('[', ']', items.iter().map(|v| v.pretty(indent + 1)).collect()),
             JsonNode::Object(entries) => block('{', '}', entries.iter()
                 .map(|(k, v)| format!("{k}: {}", v.pretty(indent + 1))).collect()),
+            JsonNode::Inline(items) => {
+                format!("[{}]", items.iter().map(|v| v.pretty(indent + 1)).collect::<Vec<_>>().join(", "))
+            }
+            JsonNode::Special(name) => format!("{{\"__number__\":\" {name}\"}}"),
         }
     }
 }

@@ -204,7 +204,7 @@ impl<'a> Vm<'a> {
         let right = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
         let has = |items: &[Val], v: &Val| items.iter().any(|x| val_eq(x, v));
         let out: Vec<Val> = match op {
-            "&" => left.into_iter().filter(|x| has(&right, x)).collect(),
+            "&" => multiset_and(left, right.clone()),
             "|" => {
                 let mut out = left;
                 for x in right {
@@ -224,10 +224,47 @@ impl<'a> Vm<'a> {
         let mut values = if b.tag == 0x28 { lists.values_of(b.data) } else { Vec::new() };
         // L's own values win over x's for items in both.
         values.extend(lists.values_of(a.data));
+        // The result is an alist when L is one.
+        if lists.is_alist(a.data) {
+            let id = lists.create(Vec::new(), true);
+            for key in out {
+                let value = values.iter().rev().find(|(k, _)| val_eq(k, &key)).map_or_else(Val::null, |(_, v)| *v);
+                lists.set(id, key, value);
+            }
+            return Val { tag: 0x28, data: id };
+        }
         let id = lists.create(Vec::new(), false);
         lists.append(id, &out, &values);
         Val { tag: 0x28, data: id }
     }
+
+    /// `L ^= x` on a `/list`, in place: each item of x cancels one matching copy in L,
+    /// and the items of x with no copy left are appended with their values.
+    pub(crate) fn list_xor_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
+        let right = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
+        let mut out = f.list_keys(a.data);
+        let mut extra = Vec::new();
+        for r in right {
+            match out.iter().position(|x| val_eq(x, &r)) {
+                Some(i) => { out.remove(i); }
+                None => extra.push(r),
+            }
+        }
+        let lists = f.lists();
+        lists.replace_items(a.data, out);
+        let values = if b.tag == 0x28 { lists.values_of(b.data) } else { Vec::new() };
+        lists.append(a.data, &extra, &values);
+        a
+    }
+}
+
+/// `L & M` keeps an item of L only while M has an unused matching copy:
+/// `list(7,1,7,9) & list(7,9)` is 7,9 (dd.exe).
+pub(crate) fn multiset_and(left: Vec<Val>, mut pool: Vec<Val>) -> Vec<Val> {
+    left.into_iter().filter(|x| match pool.iter().position(|p| val_eq(p, x)) {
+        Some(i) => { pool.remove(i); true }
+        None => false,
+    }).collect()
 }
 
 /// How `<`, `>`, `<=` and `>=` treat a pair of operands (the same for all four).

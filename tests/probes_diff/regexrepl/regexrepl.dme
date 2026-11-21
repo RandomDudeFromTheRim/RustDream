@@ -1,0 +1,3 @@
+#define PROBE "regexrepl"
+#include "regexrepl.dm"
+#include "../_shared/oracle.dm"

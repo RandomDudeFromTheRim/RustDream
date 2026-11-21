@@ -454,6 +454,36 @@ impl Lists<'_> {
         }
     }
 
+    /// Merge into an alist (`AL += x`, `AL |= x`, `AL.Add(x)`): a list source adds its
+    /// keys, anything else is one key. A missing key gets the source's value, or null.
+    /// An existing key keeps its value, unless `overwrite_plain` is set and the source is
+    /// a plain list that gives the key a value (`+=` and `Add`, not `|=`).
+    pub(crate) fn alist_merge(&self, id: u32, src: Val, overwrite_plain: bool) {
+        let (keys, src_alist) = if src.tag == 0x28 {
+            (self.items(src.data), self.is_alist(src.data))
+        } else {
+            (vec![src], true)
+        };
+        for key in keys {
+            let value = if src.tag == 0x28 { self.get(src.data, key) } else { None };
+            if !self.contains(id, key) {
+                self.set(id, key, value.unwrap_or_else(Val::null));
+            } else if overwrite_plain && !src_alist && let Some(value) = value {
+                self.set(id, key, value);
+            }
+        }
+    }
+
+    /// Empty a list or alist, values and all.
+    pub(crate) fn clear(&self, id: u32) {
+        if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
+            items.clear();
+        }
+        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
+            *assoc = Assoc::default();
+        }
+    }
+
     /// A copy of the items in `range` (zero-based) with their values. Copying a whole
     /// alist keeps it an alist.
     pub(crate) fn copy(&self, id: u32, range: Option<std::ops::Range<usize>>) -> u32 {
