@@ -2,6 +2,16 @@
 	name = "Asset Hash Probe"
 	tick_lag = 1
 
+// md5asfile is not a BYOND built-in: /tg/station defines it in
+// code/__HELPERS/files.dm as "fcopy to a scratch name, hash that file, delete it".
+// This stand-in keeps the built-ins it leans on (fcopy, md5 on a file, fdel) and
+// uses md5(file()) where TG calls rust_g.
+/proc/md5asfile(file)
+	var/filename = "tmp/md5asfile.scratch"
+	fcopy(file, filename)
+	. = md5(file(filename))
+	fdel(filename)
+
 /proc/t1()
 	var/text = ""
 	// md5asfile over a real file in the working directory.

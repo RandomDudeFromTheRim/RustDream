@@ -72,7 +72,10 @@
 
 // --- /savefile (the "type36" failures) -----------------------------------
 /proc/t4()
-	// A savefile in a directory that already exists.
+	// A savefile in a directory that already exists. The probe makes the
+	// directory and starts from no file, so a previous run cannot leak in.
+	text2file("", "tmp/keep.txt")
+	fdel("tmp/builtintypes_test.sav")
 	var/savefile/f = new /savefile("tmp/builtintypes_test.sav")
 	if(!f)
 		return "null"
@@ -86,6 +89,7 @@
 	// Savefile storage works (t4); the *serialised icon* is the remaining gap,
 	// because BYOND writes a base64 DMI block and rustyond does not emit one yet.
 	var/icon/I = new /icon()
+	fdel("tmp/builtintypes_icon.sav")
 	var/savefile/f = new /savefile("tmp/builtintypes_icon.sav")
 	f["dummy"] << I
 	var/txt = f.ExportText("dummy")

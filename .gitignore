@@ -36,4 +36,9 @@ __pycache__/
 /tests/probes_icon/oracle_icon.txt
 /tests/probes_icon/resources/oracle_resource.txt
 
-tests/probes_diff/*/tmp_probe_save.sav
+# Files the probes themselves write while running (savefiles, fcopy targets).
+/tests/probes_diff/*/tmp/
+/tests/probes_diff/*/tmp_probe_save.sav
+/tests/probes_diff/iconfile/iconfile_*.sav
+/tests/probes_diff/iconfile/iconfile_*_export.txt
+/tests/probes_diff/iconfile/iconfile_rsc_*.bin

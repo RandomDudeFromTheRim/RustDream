@@ -4,6 +4,7 @@
 
 /proc/t1()
 	var/text = ""
+	fdel("tmp_probe_save.sav")
 	var/savefile/S = new /savefile("tmp_probe_save.sav")
 	if (isnull(S))
 		return "savefile=NULL|"

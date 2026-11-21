@@ -79,6 +79,7 @@
 /proc/t17()
 	var/icon/I = new /icon()
 	var/f = fcopy_rsc(I)
+	fdel("iconfile_empty.sav")
 	var/savefile/S = new /savefile("iconfile_empty.sav")
 	S["x"] << f
 	var/t = S.ExportText("x")
@@ -88,6 +89,7 @@
 /proc/t18()
 	var/icon/I = icon('blank.dmi', "nothing")
 	var/f = fcopy_rsc(I)
+	fdel("iconfile_pixels.sav")
 	var/savefile/S = new /savefile("iconfile_pixels.sav")
 	S["x"] << f
 	var/t = S.ExportText("x")
