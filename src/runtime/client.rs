@@ -28,23 +28,25 @@ impl<'a> Vm<'a> {
         })
     }
 
-    /// The live object whose `tag` var is `tag`, or null. The name is resolved to
-    /// its field ids once, so the scan costs one field lookup per object; resolving
-    /// it per object made each call scan the whole string table that many times.
-    pub(crate) fn locate_by_tag(&self, f: &Frame, tag: &str) -> Val {
-        let ids = self.string_ids("tag");
-        let objects = f.objects.borrow();
-        for (id, slot) in objects.iter().enumerate() {
-            if f.class_tags.get(slot.class_id as usize).is_none_or(|&class_tag| class_tag == 0) {
-                continue;
-            }
-            // As `field_by_name`: the first populated binding is the object's tag.
-            let value = ids.iter().find_map(|field| object_field(f, slot, *field));
-            if value.is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag) {
-                return Val::object(id as u32);
-            }
+    /// Whether `object` is a live datum whose `tag` var is `tag`. The name is
+    /// resolved to its field ids once, so each check costs one field lookup;
+    /// resolving it per object made a scan walk the whole string table that
+    /// many times.
+    pub(crate) fn object_has_tag(&self, f: &Frame, object: Val, tag: &str) -> bool {
+        if object.tag != 0x29 {
+            return false;
         }
-        Val::null()
+        let objects = f.objects.borrow();
+        let Some(slot) = objects.get(object.data as usize) else {
+            return false;
+        };
+        if f.class_tags.get(slot.class_id as usize).is_none_or(|&class_tag| class_tag == 0) {
+            return false;
+        }
+        let ids = self.string_ids("tag");
+        // As `field_by_name`: the first populated binding is the object's tag.
+        ids.iter().find_map(|field| object_field(f, slot, *field))
+            .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag)
     }
 
     /// Write a field by DM name under every interned id. Some large DMBs carry

@@ -1505,8 +1505,7 @@ impl<'a> Vm<'a> {
                 }
                 0x97 => {
                     let container = stack.pop().unwrap_or_else(Val::null);
-                    let kind = stack.pop().unwrap_or_else(Val::null);
-                    stack.push(self.locate_type(f, kind, container));
+                    let kind = stack.pop().unwrap_or_else(Val::null);stack.push(self.locate_in(f, kind, container));
                 }
                 0x128 => {
                     // Animate: not implemented; it consumed its argument list and pushed null.
@@ -2123,36 +2122,7 @@ impl<'a> Vm<'a> {
                 }
                 0x5b => {
                     let tp = stack.pop().unwrap_or(Val::null());
-                    let mut found = Val::null();
-                    if tp.tag == 0x06 {
-                        let text = self.string_of(tp.data);
-                        if let Some(value) = text.strip_prefix("[0x").and_then(|s| s.strip_suffix(']'))
-                            .and_then(|s| u32::from_str_radix(s, 16).ok())
-                            && value >> 24 == 0x29
-                        {
-                            let id = value & 0x00ff_ffff;
-                            if object_tag(f, id) != 0 {
-                                found = Val::object(id);
-                            }
-                        } else if let Some(tag) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                            // TG's REF() returns a tag-backed ref such as
-                            // `[mob_2540]` for objects with DF_USE_TAG. BYOND's
-                            // locate() resolves those by matching the datum tag.
-                            found = self.locate_by_tag(f, tag);
-                        } else {
-                            // A bare tag string. `get_armor_by_type()` builds one
-                            // with `replacetext("[type]", "/", "-")` and passes it
-                            // to `locate()` unwrapped; dd.exe matches any datum
-                            // whose `tag` var equals it. Without this branch every
-                            // armor lookup returned null, so
-                            // `get_armor().generate_new_with_multipliers(...)`
-                            // ran on null.
-                            found = self.locate_by_tag(f, &text);
-                        }
-                    } else {
-                        found = self.locate_type(f, tp, WORLD);
-                    }
-                    stack.push(found);
+                    stack.push(self.locate_in(f, tp, WORLD));
                 }
                 0x6c => {
                     // addtext(a, b, ...): concatenate every argument as text.
@@ -4722,6 +4692,77 @@ impl<'a> Vm<'a> {
             lists.set(id, key, value);
         }
         Val { tag: 0x28, data: id }
+    }
+
+    /// Scan a container for the first value accepted by `matches`, using the same
+    /// container shapes as `locate(type) in container`: world, a /list, or an
+    /// object's contents (one extra level for areas).
+    fn find_in_container(
+        &self,
+        f: &Frame,
+        container: Val,
+        mut matches: impl FnMut(&Val) -> bool,
+    ) -> Val {
+        match container {
+            WORLD => f.objects.borrow().iter().enumerate()
+                .map(|(id, _)| Val::object(id as u32))
+                .find(|value| matches(value))
+                .unwrap_or_else(Val::null),
+            Val { tag: 0x28, data } => f.list_items(data)
+                .into_iter()
+                .find(|value| matches(value))
+                .unwrap_or_else(Val::null),
+            Val { tag: 0x29, data } => {
+                let contents = f.contents.borrow();
+                if let Some(value) = contents.get(data).iter().copied()
+                    .map(Val::object)
+                    .find(|value| matches(value))
+                {
+                    return value;
+                }
+                let is_area = f.objects.borrow().get(data as usize).is_some_and(|object| {
+                    f.class_tags.get(object.class_id as usize) == Some(&0x0b)
+                });
+                if is_area {
+                    contents.get(data).iter().copied()
+                        .flat_map(|id| contents.get(id).iter().copied().map(Val::object))
+                        .find(|value| matches(value))
+                        .unwrap_or_else(Val::null)
+                } else {
+                    Val::null()
+                }
+            }
+            _ => Val::null(),
+        }
+    }
+
+    /// Both `locate(x)` and `locate(x) in container` come here. DD gives string
+    /// arguments the same ref/tag resolution in the two forms; the container form
+    /// additionally restricts the result to values actually in that container.
+    fn locate_in(&self, f: &Frame, kind: Val, container: Val) -> Val {
+        if kind.tag != 0x06 {
+            return self.locate_type(f, kind, container);
+        }
+        let text = self.string_of(kind.data);
+        if let Some(value) = text.strip_prefix("[0x").and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            && value >> 24 == 0x29
+        {
+            let id = value & 0x00ff_ffff;
+            if object_tag(f, id) == 0 {
+                return Val::null();
+            }
+            return self.find_in_container(f, container, |value| {
+                value.tag == 0x29 && value.data == id
+            });
+        }
+        let tag = text.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&text);
+        // TG's REF() returns `[mob_2540]`; bare tag strings are accepted too (the
+        // armor helpers pass those to locate()). The old 0x97 path rejected every
+        // string, so `locate(ref) in GLOB.mob_list` returned null and TG printed
+        // "This can only be used on instances of type /mob." from adminmoreinfo.
+        self.find_in_container(f, container, |value| self.object_has_tag(f, *value, tag))
     }
 
     fn locate_type(&self, f: &Frame, kind: Val, container: Val) -> Val {
