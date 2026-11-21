@@ -75,7 +75,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x17d Spaceship | `a <=> b`: overload, else -1/0/1 (null as 0, strings by text order), else `type mismatch: cannot compare` | no arm | missing | rare | S |
 | 0x17f NewPixloc | `pixloc(...)` | no arm | missing | rare | M |
 | 0x181 BoundPixloc | `bound_pixloc(atom, dir)` | no arm | missing | rare | M |
-| 0x128 Animate | runs `animate()` from its assoc argument list; pushes null | `runtime/animate.rs` (`animate` probe); `ANIMATION_SLICE` diagnoses and changes nothing. TG 933 | partial | TG, client | S |
+| 0x128 Animate | runs `animate()` from its assoc argument list; pushes null | `runtime/animate.rs` (`animate` probe); `ANIMATION_SLICE` writes no vars, as dd.exe (probe T40/T41), but its slice node is not kept or sent (diagnosed). TG 933 | partial | TG, client | S |
 | 0x08b Walk | `walk(ref, dir, lag)` starts walking | pops args, does nothing (`execute.rs:1969`); known in RUNTIME-STATUS. TG 1 each for 0x8b..0x8f | missing | SS13 | M |
 | 0x08c WalkTo | `walk_to` | no-op (same arm) | missing | SS13 | M |
 | 0x08d WalkAway | `walk_away` (max 0 means world default) | no-op | missing | SS13 | M |

@@ -1,6 +1,6 @@
 //! S2C `0x00f0`: an object's animate() step list.
 //!
-//! Layout for a 516.1667 client (DD's animate sender; Fugue `dec_s2c_00f0_animate.cpp`):
+//! Layout for a 516.1667 client (DD's ServerSendAnimateMsg; Fugue `dec_s2c_00f0_animate.cpp`):
 //!
 //! ```text
 //! [kind u8][ref u32][ver u16][delay f32][fresh u8][count u16]
@@ -14,12 +14,17 @@
 //!   [slice f32]   when flags has 0x8
 //! ```
 //!
-//! `delay` values are relative to the send time. `fresh` is 1 when the message holds
-//! the object's whole step list (0 would mean "append these steps"). DD never sends
-//! the internal 0x8000 bit, nor bit 31 for an object other than the one it reserves it
-//! for.
+//! Fugue names the u16 `tag` and the u32 `TimeBase`; the bytes are the same. DD's step
+//! node holds the sequence id it takes from its global counter at offset 0x34 (the u16)
+//! and the tag string id at 0x40 (the u32), which is where these names come from.
+//!
+//! `delay` values are the step's start minus the send time. `fresh` is 1 when the
+//! message holds the object's whole step list (0 would mean "append these steps"). DD
+//! never sends the internal 0x8000 bit, nor bit 31 for an object other than the one it
+//! reserves it for.
 
 use super::bytes::Writer;
+use std::collections::HashMap;
 
 pub const S2C_ANIMATE: u16 = 0x00f0;
 
@@ -32,8 +37,8 @@ pub struct WireAnimStep {
     pub loops: i32,
     pub easing: u8,
     pub flags: u32,
-    /// Start time minus the send time.
-    pub delay: f32,
+    /// World time the step starts (deciseconds).
+    pub start: f64,
     pub seq: u16,
     pub tag: u32,
     pub command: Option<String>,
@@ -44,10 +49,10 @@ const HEAD_FLAGS: u32 = 0x4000_0000 | 0x4;
 const SLICE: u32 = 0x8;
 const HAS_COMMAND: u32 = 0x1000_0000;
 
-/// Build the `0x00f0` body for one object.
-pub fn animate_body(kind: u8, reference: u32, ver: u16, steps: &[WireAnimStep]) -> Vec<u8> {
+/// Build the `0x00f0` body for one object, sent at world time `now`.
+pub fn animate_body(kind: u8, reference: u32, ver: u16, steps: &[WireAnimStep], now: f64) -> Vec<u8> {
     let mut w = Writer::with_capacity(14 + steps.len() * 32);
-    let delay = steps.first().map_or(0.0, |s| s.delay);
+    let delay = steps.first().map_or(0.0, |s| (s.start - now) as f32);
     w.u8(kind).u32le(reference).u16le(ver).f32le(delay).u8(1).u16le(steps.len() as u16);
     let mut want_tag = true;
     let mut after_slice = false;
@@ -61,7 +66,7 @@ pub fn animate_body(kind: u8, reference: u32, ver: u16, steps: &[WireAnimStep]) 
         }
         let head = flags & HEAD_FLAGS != 0;
         if head || after_slice {
-            w.f32le(step.delay);
+            w.f32le((step.start - now) as f32);
         }
         w.u16le(step.seq);
         if head {
@@ -82,22 +87,53 @@ pub fn animate_body(kind: u8, reference: u32, ver: u16, steps: &[WireAnimStep]) 
     w.finish()
 }
 
-thread_local! {
-    /// Appearance ids each object's last frame named, held until the next one.
-    static HELD: std::cell::RefCell<std::collections::HashMap<u32, Vec<u32>>> = Default::default();
-    static NOTED: std::cell::RefCell<std::collections::HashSet<&'static str>> = Default::default();
+/// One recorded step handed to the net loop: the bodies (built with id 0) of the
+/// appearance before and after it, or `None` when the net loop already holds its ids.
+pub struct AnimStepInput {
+    pub uid: u64,
+    pub from: Option<Vec<u8>>,
+    pub to: Option<Vec<u8>>,
+    /// `from`/`to` are filled in from the interned ids.
+    pub step: WireAnimStep,
 }
 
-/// Keep `appids` for `object`; returns the ids its previous frame held, to release.
-pub fn retain_appids(object: u32, appids: Vec<u32>) -> Vec<u32> {
-    HELD.with(|h| {
-        let mut h = h.borrow_mut();
-        if appids.is_empty() {
-            h.remove(&object).unwrap_or_default()
+/// One object's new step list.
+pub struct AnimInput {
+    pub object: u32,
+    pub steps: Vec<AnimStepInput>,
+    /// Send the list to the clients that see the object (an animate() call changed it).
+    /// False when only finished sequences were dropped.
+    pub send: bool,
+}
+
+/// The step lists the clients were last sent, with the appearance ids each step holds
+/// (one acquire each for `from` and `to`). An object entering a client's view is sent
+/// its list from here, as DD does when it adds the object to a client.
+#[derive(Default)]
+pub struct AnimCache {
+    objects: HashMap<u32, Vec<(u64, WireAnimStep)>>,
+}
+
+impl AnimCache {
+    pub fn steps(&self, object: u32) -> Option<&[(u64, WireAnimStep)]> {
+        self.objects.get(&object).map(Vec::as_slice)
+    }
+
+    pub fn take(&mut self, object: u32) -> Vec<(u64, WireAnimStep)> {
+        self.objects.remove(&object).unwrap_or_default()
+    }
+
+    pub fn put(&mut self, object: u32, steps: Vec<(u64, WireAnimStep)>) {
+        if steps.is_empty() {
+            self.objects.remove(&object);
         } else {
-            h.insert(object, appids).unwrap_or_default()
+            self.objects.insert(object, steps);
         }
-    })
+    }
+}
+
+thread_local! {
+    static NOTED: std::cell::RefCell<std::collections::HashSet<&'static str>> = Default::default();
 }
 
 /// Say once per kind that rustyond does not send a frame DD would send.
@@ -114,40 +150,144 @@ mod tests {
     fn step(flags: u32) -> WireAnimStep {
         WireAnimStep {
             from: 10, to: 11, time: 5.0, loops: 1, easing: 0, flags,
-            delay: 0.0, seq: 3, tag: 0, command: None, slice: 0.0,
+            start: 100.0, seq: 3, tag: 0, command: None, slice: 0.0,
         }
+    }
+
+    /// A reader that follows Fugue's `dec_s2c_00f0_animate.cpp` field by field, so the
+    /// writer is checked against an independent decoder rather than against itself.
+    #[derive(Debug, PartialEq)]
+    struct Decoded {
+        kind: u8,
+        reference: u32,
+        ver: u16,
+        delay: f32,
+        chain: u8,
+        steps: Vec<DecodedStep>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct DecodedStep {
+        from: u32,
+        to: u32,
+        time: f32,
+        loops: i32,
+        easing: u8,
+        flags: u32,
+        /// Fugue's u16 `tag`.
+        fugue_tag: u16,
+        delay: Option<f32>,
+        /// Fugue's u32 `TimeBase`.
+        time_base: Option<u32>,
+        text: String,
+        ext: Option<f32>,
+    }
+
+    fn fugue_decode(body: &[u8]) -> Decoded {
+        let mut at = 0usize;
+        let mut take = |n: usize| {
+            let s = &body[at..at + n];
+            at += n;
+            s.to_vec()
+        };
+        let u8_ = |b: Vec<u8>| b[0];
+        let u16_ = |b: Vec<u8>| u16::from_le_bytes([b[0], b[1]]);
+        let u32_ = |b: Vec<u8>| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let kind = u8_(take(1));
+        let reference = u32_(take(4));
+        let ver = u16_(take(2));
+        let delay = f32::from_bits(u32_(take(4)));
+        let chain = u8_(take(1));
+        let n = u16_(take(2));
+        let mut steps = Vec::new();
+        let mut prev_ext = false;
+        let mut want_base = chain != 0;
+        for _ in 0..n {
+            let from = u32_(take(4));
+            let to = u32_(take(4));
+            let time = f32::from_bits(u32_(take(4)));
+            let loops = u32_(take(4)) as i32;
+            let easing = u8_(take(1));
+            let lo = u8_(take(1));
+            let mut flags = u32::from(lo);
+            if lo & 0x80 != 0 {
+                flags |= u32::from(u16_(take(2))) << 16;
+            }
+            let head = flags & (0x4000_0000 | 0x4) != 0;
+            let delay = (head || prev_ext).then(|| f32::from_bits(u32_(take(4))));
+            let fugue_tag = u16_(take(2));
+            if head {
+                want_base = true;
+            }
+            let time_base = want_base.then(|| u32_(take(4)));
+            want_base = false;
+            let mut text = String::new();
+            if flags & 0x1000_0000 != 0 {
+                loop {
+                    let ch = u8_(take(1));
+                    if ch == 0 {
+                        break;
+                    }
+                    text.push(ch as char);
+                }
+            }
+            let ext = (flags & 0x8 != 0).then(|| f32::from_bits(u32_(take(4))));
+            prev_ext = flags & 0x8 != 0;
+            steps.push(DecodedStep { from, to, time, loops, easing, flags, fugue_tag, delay, time_base, text, ext });
+        }
+        assert_eq!(at, body.len(), "trailing bytes");
+        Decoded { kind, reference, ver, delay, chain, steps }
     }
 
     #[test]
     fn empty_list_stops_the_animation() {
-        let body = animate_body(2, 0x0200_0001, 7, &[]);
+        let body = animate_body(2, 0x0200_0001, 7, &[], 50.0);
         assert_eq!(body, [2, 1, 0, 0, 2, 7, 0, 0, 0, 0, 0, 1, 0, 0]);
     }
 
     #[test]
-    fn first_step_carries_the_tag_word() {
-        let body = animate_body(2, 1, 1, &[step(0)]);
-        // header 14 + from/to/time/loop 16 + easing 1 + flags 1 + seq 2 + tag 4
-        assert_eq!(body.len(), 14 + 16 + 1 + 1 + 2 + 4);
-        assert_eq!(&body[14 + 16 + 2..14 + 16 + 4], &[3, 0]);
+    fn chained_and_tagged_lists_decode_as_fugue_reads_them() {
+        // A plain step, a chained step, then a tagged (parallel) sequence with a command.
+        let mut tagged = step(0x4 | HAS_COMMAND);
+        tagged.seq = 9;
+        tagged.tag = 0x1234;
+        tagged.start = 102.5;
+        tagged.command = Some(".x".into());
+        let mut chained = step(0);
+        chained.from = 11;
+        chained.to = 12;
+        let first = step(0);
+        let body = animate_body(3, 77, 5, &[first, chained, tagged], 100.0);
+        let d = fugue_decode(&body);
+        assert_eq!((d.kind, d.reference, d.ver, d.delay, d.chain), (3, 77, 5, 0.0, 1));
+        assert_eq!(d.steps.len(), 3);
+        // Fugue's u16 "tag" is the sequence id; its u32 "TimeBase" is the tag string.
+        assert_eq!(d.steps[0].fugue_tag, 3);
+        assert_eq!(d.steps[0].time_base, Some(0));
+        assert_eq!(d.steps[0].delay, None);
+        assert_eq!((d.steps[1].from, d.steps[1].to, d.steps[1].time_base), (11, 12, None));
+        let t = &d.steps[2];
+        // As Fugue keeps it: the low byte still has the 0x80 "high word follows" bit.
+        assert_eq!(t.flags, 0x4 | 0x80 | HAS_COMMAND);
+        assert_eq!((t.fugue_tag, t.time_base, t.delay), (9, Some(0x1234), Some(2.5)));
+        assert_eq!(t.text, ".x");
+        assert_eq!(t.ext, None);
     }
 
     #[test]
-    fn chained_step_has_no_delay_or_tag() {
-        let body = animate_body(2, 1, 1, &[step(0), step(0)]);
-        assert_eq!(body.len(), 14 + 24 + 20);
+    fn slice_step_carries_its_point_and_the_next_step_a_delay() {
+        let mut slice = step(SLICE);
+        slice.slice = 0.75;
+        let body = animate_body(2, 1, 1, &[slice, step(0)], 100.0);
+        let d = fugue_decode(&body);
+        assert_eq!(d.steps[0].ext, Some(0.75));
+        assert_eq!(d.steps[1].delay, Some(0.0));
     }
 
     #[test]
-    fn head_step_with_high_flags() {
-        let mut s = step(0x4000_0000 | 0x1000_0000);
-        s.command = Some(".x".into());
-        let body = animate_body(2, 1, 1, &[step(0), s]);
-        let second = &body[14 + 24..];
-        assert_eq!(second[17], 0x80);
-        assert_eq!(&second[18..20], &0x5000u16.to_le_bytes());
-        // delay f32, seq u16, tag u32, ".x\0"
-        assert_eq!(second.len(), 20 + 4 + 2 + 4 + 3);
-        assert_eq!(&second[30..], b".x\0");
+    fn internal_flag_bits_stay_off_the_wire() {
+        let body = animate_body(2, 1, 1, &[step(0x8000_8000 | 0x4000_0000)], 100.0);
+        let d = fugue_decode(&body);
+        assert_eq!(d.steps[0].flags, 0x4000_0000 | 0x80);
     }
 }

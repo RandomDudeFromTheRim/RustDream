@@ -344,3 +344,19 @@
 	var/obj/O = mk()
 	animate(O, list("alpha" = 40), pixel_x = 6, time = 5)
 	return "[O.alpha],[O.pixel_x]"
+
+// ANIMATION_SLICE on an animated object: DD's slice branch writes no vars.
+/proc/t40()
+	var/obj/O = mk()
+	animate(O, alpha = 50, time = 5)
+	var/r = animate(O, alpha = 0, pixel_x = 3, time = 5, delay = 2, flags = ANIMATION_SLICE)
+	return "[O.alpha],[O.pixel_x]|[isnull(r)]"
+
+// ANIMATION_SLICE on an object with no animation.
+/proc/t41()
+	var/obj/O = mk()
+	try
+		animate(O, alpha = 0, time = 5, delay = 1, flags = ANIMATION_SLICE)
+	catch (var/e)
+		return err(e)
+	return "[O.alpha]"

@@ -17,9 +17,10 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    eye_state_for_vm, live_object_kind, map_appearance_body, EyeState, SelfRec, Viewport,
-    WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
+    eye_state_for_vm, live_object_kind, map_appearance_body, screen_appearance_body, EyeState,
+    SelfRec, Viewport, WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
+use super::animate::WireAnimStep;
 use super::world;
 use crate::runtime::{MapMutation, Val, Vm};
 
@@ -327,6 +328,9 @@ struct Client {
     identity_mob: Option<u32>,
     identity_appid: Option<u32>,
     identity_body: Option<Vec<u8>>,
+    /// Objects this connection started showing (a new map record, its own mob, a
+    /// new screen atom) whose animate() list it has not been sent yet.
+    anim_pending: Vec<u32>,
     /// The VM has supplied this connection's login mob position. Production
     /// servers must not send the world burst before this happens; otherwise the
     /// desktop centres the map on the snapshot's pre-login fallback position.
@@ -409,6 +413,7 @@ impl Client {
             identity_mob: None,
             identity_appid: None,
             identity_body: None,
+            anim_pending: Vec::new(),
             player_ready: false,
             pending_world: false,
             world_requested: None,
@@ -494,10 +499,13 @@ impl Client {
     }
 
     fn hold(&mut self, table: Table, o: &WireObject) {
-        if let Some(old) = self.held_by_object.insert(o.object_id, (table, o.reference)) {
-            if old != (table, o.reference) {
+        match self.held_by_object.insert(o.object_id, (table, o.reference)) {
+            Some(old) if old == (table, o.reference) => {}
+            Some(old) => {
                 self.held.remove(&old);
+                self.anim_pending.push(o.object_id);
             }
+            None => self.anim_pending.push(o.object_id),
         }
         self.held.insert((table, o.reference), Held::of(o));
     }
@@ -716,6 +724,8 @@ pub struct Server {
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
+    /// The animate() step lists clients were last sent, with their appearance ids.
+    animations: super::animate::AnimCache,
 }
 
 /// Wire (zero-based) coordinates of a VM turf, from the VM's own turf index.
@@ -776,12 +786,15 @@ impl Server {
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
+            animations: Default::default(),
         })
     }
 
     /// Install the initial VM-derived wire scene. Live updates patch this scene
     /// in place; a full snapshot should only be installed once at boot.
     pub fn set_world(&mut self, world: WireWorld) {
+        // Cached animation ids belong to the old scene's allocator.
+        self.animations = Default::default();
         for client in &mut self.clients {
             if client.phase == Phase::Handshake {
                 client.player_x = world.player.x;
@@ -948,6 +961,7 @@ impl Server {
         let had_old = c.self_mob.is_some();
         c.self_mob = Some(mob);
         c.self_rec = me;
+        c.anim_pending.push(mob);
         // The new self may have been held as another client's mob.
         c.unhold(mob);
         if c.sent_refresh {
@@ -1000,6 +1014,7 @@ impl Server {
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
+        client.anim_pending.extend(hud.placements.iter().map(|p| p.object_id));
         client.hud = Some(hud);
         true
     }
@@ -1057,6 +1072,12 @@ impl Server {
         // then new-list additions. Appearance bodies go out in that same order
         // before the frame that references them.
         let diff = WireHudDiff::between(old.as_ref(), &hud);
+        // New screen atoms get their animate() list once their placement is sent.
+        let added: Vec<u32> = hud.placements.iter()
+            .map(|p| p.object_id)
+            .filter(|id| !old.as_ref().is_some_and(|o| o.placements.iter().any(|p| p.object_id == *id)))
+            .collect();
+        self.clients[idx].anim_pending.extend(added);
         let mut appearances = 0usize;
         for appid in &diff.appids {
             let new_body = hud.appearances.iter()
@@ -1647,87 +1668,164 @@ impl Server {
         }
     }
 
-    /// Send `0x00f0` for every object whose animate() step list changed. Each step's
-    /// before and after appearances are built from the VM's recorded fields, interned
-    /// and sent (`0x0026`) ahead of the frame, as DD's sender does. Only map objs and
-    /// mobs that a client holds as records are covered.
+    /// Send `0x00f0` for every object whose animate() step list changed, and the
+    /// current list to every client that started holding an animated object since
+    /// the last call. Each new step's before and after appearances are built from the
+    /// VM fields recorded at that step: with the HUD builder for a client's screen
+    /// atom, the map builder otherwise. Turfs, areas, images, `client.color` and
+    /// filters are not covered.
     pub fn send_animations(&mut self, vm: &Vm<'_>, updates: Vec<crate::runtime::animate::AnimUpdate>) {
-        use super::animate::{animate_body, WireAnimStep, S2C_ANIMATE};
-        if updates.is_empty() {
-            return;
-        }
+        use super::animate::{AnimInput, AnimStepInput, WireAnimStep};
+        let now = vm.world.time.get();
         let config = Arc::clone(&self.config);
+        let mut inputs = Vec::with_capacity(updates.len());
         for update in updates {
             let object = update.object;
-            if update.steps.is_empty()
-                && let Some(world) = self.world.as_mut()
-            {
-                for old in super::animate::retain_appids(object, Vec::new()) {
-                    world.release_appearance(old);
-                }
+            let on_hud = self.clients.iter().any(|c| c.hud.as_ref()
+                .is_some_and(|hud| hud.placements.iter().any(|p| p.object_id == object)));
+            let movable = matches!(live_object_kind(vm, object), Some(0x08 | 0x09));
+            if !movable && !update.steps.is_empty() {
+                super::animate::note_unsent("turf, area, image, client and filter targets");
             }
-            let kind = match live_object_kind(vm, object) {
-                Some(0x08) => 3u8,
-                Some(0x09) => 2u8,
-                _ => {
-                    super::animate::note_unsent("turf, area, image, client and filter targets");
-                    continue;
-                }
-            };
-            let Some(world) = self.world.as_mut() else { return };
             // The step's recorded fields stand in for the live ones while its body is built.
-            let mut intern = |fields: &crate::runtime::animate::StepFields| -> Option<u32> {
+            let build = |fields: Option<&std::rc::Rc<crate::runtime::animate::StepFields>>| -> Option<Vec<u8>> {
+                let fields = fields?;
                 let saved = {
                     let mut objects = vm.objects.borrow_mut();
                     let slot = objects.get_mut(object as usize)?;
-                    std::mem::replace(&mut slot.fields, fields.clone())
+                    std::mem::replace(&mut slot.fields, (**fields).clone())
                 };
-                let body = map_appearance_body(vm, &config.resources, object, 0);
+                let body = if on_hud {
+                    screen_appearance_body(vm, &config.resources, object)
+                } else {
+                    map_appearance_body(vm, &config.resources, object, 0)
+                };
                 if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
                     slot.fields = saved;
                 }
-                Some(world.intern_appearance(body?).0)
+                body
             };
-            let mut steps = Vec::with_capacity(update.steps.len());
-            let mut appids = Vec::with_capacity(update.steps.len() * 2);
-            for step in &update.steps {
-                let (Some(from), Some(to)) = (intern(&step.from), intern(&step.to)) else { continue };
-                appids.push(from);
-                appids.push(to);
-                steps.push(WireAnimStep {
-                    from,
-                    to,
-                    time: step.time,
-                    loops: step.loops,
-                    easing: step.easing,
-                    flags: step.flags,
-                    delay: (step.start - update.now) as f32,
-                    seq: step.seq,
-                    tag: step.tag,
-                    command: step.command.clone(),
-                    slice: 0.0,
+            let steps = if movable {
+                update.steps.iter().map(|step| AnimStepInput {
+                    uid: step.uid,
+                    from: build(step.from.as_ref()),
+                    to: build(step.to.as_ref()),
+                    step: WireAnimStep {
+                        from: 0xffff,
+                        to: 0xffff,
+                        time: step.time,
+                        loops: step.loops,
+                        easing: step.easing,
+                        flags: step.flags,
+                        start: step.start,
+                        seq: step.seq,
+                        tag: step.tag,
+                        command: step.command.clone(),
+                        slice: 0.0,
+                    },
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            inputs.push(AnimInput { object, steps, send: update.by_call && movable });
+        }
+        self.send_animation_frames(inputs, now);
+    }
+
+    /// The VM-free half of `send_animations`: intern the new steps' bodies, keep the
+    /// ids per object, and send the frames. A step already sent keeps its ids (by
+    /// `uid`); ids of steps that left the list are released after the new ones are
+    /// interned. An interned id that was recycled from another body is invalidated
+    /// on every connection first, so `ensure_appid` sends its new body.
+    pub(crate) fn send_animation_frames(&mut self, inputs: Vec<super::animate::AnimInput>, now: f64) {
+        let mut sent = HashSet::new();
+        for input in inputs {
+            let Some(world) = self.world.as_mut() else { return };
+            let object = input.object;
+            let mut old: HashMap<u64, WireAnimStep> = self.animations.take(object).into_iter().collect();
+            let mut steps = Vec::with_capacity(input.steps.len());
+            let mut recycled = Vec::new();
+            for s in input.steps {
+                let mut step = s.step;
+                if let Some(kept) = old.remove(&s.uid) {
+                    step.from = kept.from;
+                    step.to = kept.to;
+                } else {
+                    let from = s.from.map(|body| world.intern_appearance(body));
+                    let to = s.to.map(|body| world.intern_appearance(body));
+                    match (from, to) {
+                        (Some((from, _, from_new)), Some((to, _, to_new))) => {
+                            if from_new {
+                                recycled.push(from);
+                            }
+                            if to_new {
+                                recycled.push(to);
+                            }
+                            step.from = from;
+                            step.to = to;
+                        }
+                        (Some((id, ..)), None) | (None, Some((id, ..))) => {
+                            world.release_appearance(id);
+                            continue;
+                        }
+                        (None, None) => continue,
+                    }
+                }
+                steps.push((s.uid, step));
+            }
+            for gone in old.into_values() {
+                world.release_appearance(gone.from);
+                world.release_appearance(gone.to);
+            }
+            for id in recycled {
+                self.invalidate_appid(id);
+            }
+            if input.send {
+                sent.insert(object);
+                let wire: Vec<WireAnimStep> = steps.iter().map(|(_, s)| s.clone()).collect();
+                self.send_animation_to_clients(object, &wire, now, None);
+            }
+            self.animations.put(object, steps);
+        }
+        // Objects a client started holding since the last call get their current list.
+        for idx in 0..self.clients.len() {
+            let pending = std::mem::take(&mut self.clients[idx].anim_pending);
+            for object in pending {
+                if sent.contains(&object) {
+                    continue;
+                }
+                let Some(steps) = self.animations.steps(object) else { continue };
+                let wire: Vec<WireAnimStep> = steps.iter().map(|(_, s)| s.clone()).collect();
+                self.send_animation_to_clients(object, &wire, now, Some(idx));
+            }
+        }
+    }
+
+    /// Send one object's list to every connection that shows it (or only `only`):
+    /// its screen atom, its own mob, or a map record it holds.
+    fn send_animation_to_clients(&mut self, object: u32, steps: &[WireAnimStep], now: f64, only: Option<usize>) {
+        use super::animate::{animate_body, S2C_ANIMATE};
+        let Some(world) = self.world.as_ref() else { return };
+        for (idx, c) in self.clients.iter_mut().enumerate() {
+            if !c.sent_refresh || only.is_some_and(|o| o != idx) {
+                continue;
+            }
+            let hud = c.hud.as_ref()
+                .and_then(|hud| hud.placements.iter().find(|p| p.object_id == object))
+                .map(|p| (p.kind, p.ref_id, p.ver));
+            let target = hud.or_else(|| (c.self_mob == Some(object))
+                .then_some((3u8, c.self_rec.reference, c.self_rec.key)))
+                .or_else(|| {
+                    let &(table, reference) = c.held_by_object.get(&object)?;
+                    let key = c.held.get(&(table, reference))?.key;
+                    Some((if table == Table::Mob { 3 } else { 2 }, reference, key))
                 });
+            let Some((kind, reference, ver)) = target else { continue };
+            for step in steps {
+                c.ensure_appid(world, step.from);
+                c.ensure_appid(world, step.to);
             }
-            for old in super::animate::retain_appids(object, appids) {
-                world.release_appearance(old);
-            }
-            let Some(world) = self.world.as_ref() else { return };
-            for c in &mut self.clients {
-                if !c.sent_refresh {
-                    continue;
-                }
-                if c.self_mob == Some(object) {
-                    super::animate::note_unsent("a client's own mob");
-                    continue;
-                }
-                let Some(&(table, reference)) = c.held_by_object.get(&object) else { continue };
-                let Some(key) = c.held.get(&(table, reference)).map(|h| h.key) else { continue };
-                for step in &steps {
-                    c.ensure_appid(world, step.from);
-                    c.ensure_appid(world, step.to);
-                }
-                c.send(S2C_ANIMATE, &animate_body(kind, reference, key, &steps));
-            }
+            c.send(S2C_ANIMATE, &animate_body(kind, reference, ver, steps, now));
         }
     }
 
@@ -3020,6 +3118,132 @@ mod tests {
         assert_eq!(&body[7..9], &key.to_le_bytes());
         assert_eq!(&body[9..13], &[0xff; 4]);
         assert_eq!(server.clients[1].resolve_ref(Table::Mob, ref_a), None);
+    }
+
+    fn anim_input(object: u32, steps: &[(u64, &[u8], &[u8])]) -> super::super::animate::AnimInput {
+        use super::super::animate::{AnimInput, AnimStepInput};
+        let body = |tail: &[u8]| {
+            let mut b = vec![0u8; 4];
+            b.extend_from_slice(tail);
+            b
+        };
+        AnimInput {
+            object,
+            steps: steps.iter().map(|&(uid, from, to)| AnimStepInput {
+                uid,
+                from: Some(body(from)),
+                to: Some(body(to)),
+                step: WireAnimStep {
+                    from: 0xffff, to: 0xffff, time: 5.0, loops: 1, easing: 0, flags: 0,
+                    start: 10.0, seq: uid as u16, tag: 0, command: None, slice: 0.0,
+                },
+            }).collect(),
+            send: true,
+        }
+    }
+
+    fn appearances(frames: &[(u16, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {
+        frames.iter()
+            .filter(|(t, _)| *t == S2C_APPEARANCE)
+            .map(|(_, b)| (le32(b).unwrap(), b[4..].to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn animate_frames_resend_recycled_appearances_and_follow_new_records() {
+        use super::super::animate::S2C_ANIMATE;
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0) };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        // An obj next to the client's mob, which the client then holds as a record.
+        let place = |server: &mut Server, object: u32, x: u16| {
+            let world = server.world.as_mut().unwrap();
+            let (reference, key) = world.refs.ensure(Table::Obj, object);
+            world.objects.insert(WireObject {
+                object_id: object, appid: 3, x, y: 5, z: 0, dir: 2, kind: 0x09, reference, key,
+            });
+            server.changed_objects.push(object);
+            server.flush_object_deltas();
+            (reference, key)
+        };
+        let (reference, key) = place(&mut server, 950, 6);
+        server.send_animation_frames(Vec::new(), 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_INVIEW);
+        assert!(a.nothing_pending(), "an object with no animation gets no frame");
+
+        // Frame 1: X -> Y. Both bodies go out before the frame, which names the record.
+        server.send_animation_frames(vec![anim_input(950, &[(1, b"X", b"Y")])], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_ANIMATE);
+        let first = appearances(&frames);
+        assert_eq!(first.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![b"X".to_vec(), b"Y".to_vec()]);
+        let anim = &frames.last().unwrap().1;
+        assert_eq!(anim[0], 2);
+        assert_eq!(&anim[1..5], &reference.to_le_bytes());
+        assert_eq!(&anim[5..7], &key.to_le_bytes());
+        let old_ids: Vec<u32> = first.iter().map(|(id, _)| *id).collect();
+
+        // Frame 2 replaces the step: P and Q get new ids, X and Y's are released.
+        server.send_animation_frames(vec![anim_input(950, &[(2, b"P", b"Q")])], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        let second = appearances(&a.read_until(S2C_ANIMATE));
+        assert_eq!(second.len(), 2);
+        assert!(second.iter().all(|(id, _)| !old_ids.contains(id)));
+
+        // Frame 3 interns a new body into a recycled id: the client already has
+        // that id with X or Y, so the new body must be sent again.
+        server.send_animation_frames(vec![anim_input(950, &[(3, b"R", b"R")])], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        let third = appearances(&a.read_until(S2C_ANIMATE));
+        assert_eq!(third.len(), 1);
+        assert!(old_ids.contains(&third[0].0), "the id is recycled");
+        assert_eq!(third[0].1, b"R".to_vec());
+
+        // A kept step (same uid) reuses its ids: no appearance is sent again.
+        server.send_animation_frames(vec![anim_input(950, &[(3, b"", b"")])], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        let again = a.read_until(S2C_ANIMATE);
+        assert!(appearances(&again).is_empty());
+
+        // An empty list stops the animation: a 14-byte frame with no steps.
+        server.send_animation_frames(vec![anim_input(950, &[])], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        let stop = a.read_until(S2C_ANIMATE);
+        let body = &stop.last().unwrap().1;
+        assert_eq!(body.len(), 14);
+        assert_eq!(&body[12..14], &[0, 0]);
+
+        // An object animated out of view is sent its list when it comes into view,
+        // with the delay measured from the send time.
+        let world = server.world.as_mut().unwrap();
+        let (far_ref, _) = world.refs.ensure(Table::Obj, 951);
+        world.objects.insert(WireObject {
+            object_id: 951, appid: 3, x: 200, y: 5, z: 0, dir: 2, kind: 0x09, reference: far_ref, key: 1,
+        });
+        server.send_animation_frames(vec![anim_input(951, &[(4, b"S", b"T")])], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        assert!(a.nothing_pending(), "nobody holds the object yet");
+        server.world.as_mut().unwrap().objects.update(951, |o| o.x = 7);
+        server.changed_objects.push(951);
+        server.flush_object_deltas();
+        server.send_animation_frames(Vec::new(), 12.0);
+        server.poll(Duration::ZERO).unwrap();
+        let late = a.read_until(S2C_ANIMATE);
+        assert_eq!(appearances(&late).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![b"S".to_vec(), b"T".to_vec()]);
+        let body = &late.last().unwrap().1;
+        assert_eq!(&body[1..5], &far_ref.to_le_bytes());
+        assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), -2.0);
     }
 
     #[test]

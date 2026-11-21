@@ -37,11 +37,12 @@ codebases).
    field), appearance_flags and the opacity bit are missing or wrong. Without the opacity bit
    DreamSeeker shows everything behind walls. TG's plane masters, lighting and every layered
    sprite depend on this. **L.**
-2. **animate()** sets the final values and keeps DD's step list (`runtime/animate.rs`), but
-   `0x00f0` reaches clients only for map objs/mobs they hold as records: not HUD screen
-   atoms, a client's own mob, turfs, areas, images, client.color or filters, and not when an
-   object comes into view mid-animation (6933 uses). flick works only for some atoms and
-   doesn't send icon values. **M.**
+2. **animate()** sets the final values and keeps DD's step list (`runtime/animate.rs`).
+   `0x00f0` reaches the map objs/mobs a client holds, its own mob and its screen atoms, at
+   animate time and again when one comes into view; turfs, areas, images, client.color and
+   filters get no frame, and the layout is not yet compared with a DD capture or checked
+   live (6933 uses). flick is not covered by this work: it sends state names for screen
+   atoms and held records only, and diagnoses icon values. **M.**
 3. **client.images and image override** are not sent (`0x0033`-`0x0035`); `client.images` reads
    null (191 TG uses). **M.**
 4. **Visibility.** `view()` and the per-client footprint ignore luminosity/darkness,

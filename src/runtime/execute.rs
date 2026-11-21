@@ -4880,7 +4880,12 @@ impl<'a> Vm<'a> {
         Ok(var)
     }
 
-    pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+    /// The normal var write, for runtime modules outside this file (animate()).
+    pub(crate) fn assign_var(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        self.assign(f, var, value, depth)
+    }
+
+    fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
         if f.cache.get() == WORLD {
             if matches!(var, Var::Field(id) if id == f.world.maxz_id) {
@@ -4926,12 +4931,7 @@ impl<'a> Vm<'a> {
         let value = if matches!(var, Var::Field(id) if id == self.transform_id)
             && let Some(owner) = field_target(f)
             && self.has_appearance_var(f, Val::object(owner as u32))
-            && let Some(m) = if value.tag == 0x00 {
-                // `A.transform = null` resets to the identity matrix (dd.exe, animate probe T7).
-                Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
-            } else {
-                self.matrix_components(f, value)
-            }
+            && let Some(m) = self.matrix_components(f, value)
             && let Some(copy) = self.new_matrix(f, m)
         {
             copy

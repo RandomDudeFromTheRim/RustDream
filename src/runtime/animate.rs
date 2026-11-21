@@ -57,12 +57,21 @@ const RELATIVE_NUMBERS: &[&str] = &[
 /// The recorded fields of a step, nameable outside the runtime.
 pub(crate) type StepFields = Fields;
 
+/// Pruning runs at least once per this many animate() calls, so a run with no net loop
+/// (probes, run-to-completion) keeps only live sequences.
+const PRUNE_EVERY: u32 = 256;
+
 /// One recorded step. `from`/`to` are the animated object's fields before and after the
-/// step, for the net loop to turn into appearance ids.
+/// step, for the net loop to turn into appearance ids. They are dropped once the net
+/// loop has taken them (it keeps the ids by `uid`), so a long-running loop=-1 step holds
+/// no field snapshot.
 #[derive(Clone, Debug)]
 pub(crate) struct AnimStep {
-    pub(crate) from: Rc<Fields>,
-    pub(crate) to: Rc<Fields>,
+    /// Unique per recorded step, so the net loop can reuse a step's appearance ids
+    /// when the list is sent again.
+    pub(crate) uid: u64,
+    pub(crate) from: Option<Rc<Fields>>,
+    pub(crate) to: Option<Rc<Fields>>,
     /// This step's time, in deciseconds.
     pub(crate) time: f32,
     /// On a sequence's first step: the sequence's total time.
@@ -98,7 +107,9 @@ struct ObjAnim {
 pub(crate) struct AnimUpdate {
     pub(crate) object: u32,
     pub(crate) steps: Vec<AnimStep>,
-    pub(crate) now: f64,
+    /// An animate() call changed the list (DD then refreshes the object for every
+    /// client that sees it); false when only pruning dropped finished sequences.
+    pub(crate) by_call: bool,
 }
 
 #[derive(Default)]
@@ -107,8 +118,17 @@ struct Registry {
     last: Option<(u32, u32)>,
     objects: HashMap<u32, ObjAnim>,
     seq: u16,
-    dirty: Vec<u32>,
+    next_uid: u64,
+    /// Objects whose list changed, and whether an animate() call changed it.
+    dirty: std::collections::BTreeMap<u32, bool>,
     flushes: u32,
+    calls: u32,
+}
+
+impl Registry {
+    fn mark(&mut self, object: u32, by_call: bool) {
+        *self.dirty.entry(object).or_insert(false) |= by_call;
+    }
 }
 
 thread_local! {
@@ -164,47 +184,59 @@ impl Vm<'_> {
             let mut r = r.borrow_mut();
             r.last = Some((target.owner, self.creation_of(target.owner)));
             if r.objects.remove(&target.owner).is_some_and(|a| !a.steps.is_empty()) {
-                r.dirty.push(target.owner);
+                r.mark(target.owner, true);
             }
         });
         Ok(())
     }
 
-    /// Step lists changed since the last call, for the net loop.
+    /// Step lists changed since the last call, for the net loop. The field snapshots
+    /// of the steps handed out are dropped here: the net loop keeps their appearance ids.
     pub(crate) fn take_animations(&self) -> Vec<AnimUpdate> {
         let now = self.world.time.get();
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
-            let mut dirty = std::mem::take(&mut r.dirty);
             r.flushes = r.flushes.wrapping_add(1);
             if r.flushes % 256 == 0 {
-                // Forget deleted objects and sequences that have run out; an empty
-                // update lets the net loop release the appearances it kept for them.
-                let objects = self.objects.borrow();
-                let mut gone = Vec::new();
-                for (&id, anim) in r.objects.iter_mut() {
-                    let alive = objects.get(id as usize)
-                        .is_some_and(|slot| slot.class_id != DELETED_CLASS && slot.created == anim.created);
-                    if alive {
-                        remove_sequences(&mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5);
-                    }
-                    if !alive || anim.steps.is_empty() {
-                        gone.push(id);
-                    }
-                }
-                for id in gone {
-                    r.objects.remove(&id);
-                    dirty.push(id);
-                }
+                self.prune_animations(&mut r, now);
             }
-            dirty.sort_unstable();
-            dirty.dedup();
-            dirty.into_iter().map(|object| AnimUpdate {
-                object,
-                steps: r.objects.get(&object).map(|a| a.steps.clone()).unwrap_or_default(),
-                now,
+            let dirty = std::mem::take(&mut r.dirty);
+            dirty.into_iter().map(|(object, by_call)| {
+                let steps = match r.objects.get_mut(&object) {
+                    Some(anim) => {
+                        let steps = anim.steps.clone();
+                        for step in &mut anim.steps {
+                            step.from = None;
+                            step.to = None;
+                        }
+                        steps
+                    }
+                    None => Vec::new(),
+                };
+                AnimUpdate { object, steps, by_call }
             }).collect()
         })
+    }
+
+    /// Forget deleted objects and sequences that have run out; the emptied objects are
+    /// marked so the net loop can release the appearances it kept for them.
+    fn prune_animations(&self, r: &mut Registry, now: f64) {
+        let objects = self.objects.borrow();
+        let mut gone = Vec::new();
+        for (&id, anim) in r.objects.iter_mut() {
+            let alive = objects.get(id as usize)
+                .is_some_and(|slot| slot.class_id != DELETED_CLASS && slot.created == anim.created);
+            if alive {
+                remove_sequences(&mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+            }
+            if !alive || anim.steps.is_empty() {
+                gone.push(id);
+            }
+        }
+        for id in gone {
+            r.objects.remove(&id);
+            r.mark(id, false);
+        }
     }
 
     fn creation_of(&self, object: u32) -> u32 {
@@ -367,7 +399,10 @@ impl Vm<'_> {
         let creation = self.creation_of(target.owner);
         REGISTRY.with(|r| r.borrow_mut().last = Some((target.owner, creation)));
         if flags & ANIMATION_SLICE != 0 {
-            self.diagnose(f, "animate(): ANIMATION_SLICE is not modelled; the call changes nothing".into());
+            // DD's slice branch writes no vars: it adds or updates a slice node at the
+            // head of the step list (time, loop, start, and `delay` as the slice point).
+            // rustyond keeps no slice node, so the client is sent nothing for it.
+            self.diagnose(f, "animate(): ANIMATION_SLICE's slice node is not modelled; no frame is sent".into());
             return Ok(());
         }
         let has_step = !args.vars.is_empty() || args.source.is_some() || args.time > 0.0;
@@ -394,14 +429,21 @@ impl Vm<'_> {
                 r.seq = 1;
             }
             let seq = r.seq;
+            r.next_uid += 1;
+            let uid = r.next_uid;
+            r.calls = r.calls.wrapping_add(1);
+            if r.calls % PRUNE_EVERY == 0 {
+                self.prune_animations(&mut r, now);
+            }
             let anim = r.objects.entry(target.owner).or_default();
             if anim.created != creation {
                 *anim = ObjAnim { created: creation, steps: Vec::new() };
             }
             let step_time = args.time.max(0.0);
             let mut step = AnimStep {
-                from: Rc::new(from),
-                to: Rc::new(to),
+                uid,
+                from: Some(Rc::new(from)),
+                to: Some(Rc::new(to)),
                 time: step_time,
                 duration: step_time,
                 loops: 1,
@@ -444,7 +486,7 @@ impl Vm<'_> {
                 }
                 anim.steps.push(step);
             }
-            r.dirty.push(target.owner);
+            r.mark(target.owner, true);
         });
         if debug_enabled() {
             eprintln!("[animate] object={} chain={chain} flags={flags:#x} time={}", target.owner, args.time);
@@ -469,7 +511,7 @@ impl Vm<'_> {
             } else {
                 remove_sequences(&mut anim.steps, |head| head.tag == tag);
             }
-            r.dirty.push(owner);
+            r.mark(owner, true);
         });
     }
 
@@ -492,11 +534,14 @@ impl Vm<'_> {
             let value = if relative {
                 let current = self.read_var(f, &Var::Field(id))?;
                 self.relative_value(f, name, current, *value)
+            } else if name == "transform" && value.tag == 0x00 && target.write == target.owner {
+                // `transform = null` animates to the identity matrix (dd.exe, animate probe T7).
+                self.new_matrix(f, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap_or(*value)
             } else {
                 *value
             };
             f.cache.set(object);
-            self.assign(f, Var::Field(id), value, depth)?;
+            self.assign_var(f, Var::Field(id), value, depth)?;
         }
         Ok(())
     }
@@ -757,8 +802,9 @@ mod tests {
 
     fn step(flags: u32, tag: u32, start: f64, end: f64) -> AnimStep {
         AnimStep {
-            from: Rc::new(Fields::default()),
-            to: Rc::new(Fields::default()),
+            uid: 0,
+            from: None,
+            to: None,
             time: 1.0,
             duration: 1.0,
             loops: 1,
