@@ -703,24 +703,35 @@ impl<'a> Vm<'a> {
                 0x12a => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    for _ in 0..argc {
-                        stack.pop();
+                    // `matrix(a,b,c,d,e,f)` pushes its components in order; the
+                    // stack pops them back-to-front.
+                    let mut args: Vec<Val> = (0..argc)
+                        .filter_map(|_| stack.pop())
+                        .collect();
+                    args.reverse();
+                    let mut fields = Fields::default();
+                    // DM reference: a fresh matrix is the identity. `matrix()`
+                    // with fewer than six components keeps the missing ones.
+                    let names = ["a", "b", "c", "d", "e", "f"];
+                    for (i, name) in names.iter().enumerate() {
+                        let value = args.get(i).copied()
+                            .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }));
+                        fields.insert(self.alloc_string((*name).to_owned()), value);
                     }
-                    let cls = self
-                        .class_paths
-                        .iter()
-                        .position(|p| p == "/matrix")
-                        .map(|i| i as u32)
-                        .unwrap_or(0);
+                    let matrix_class = self.class_paths.iter().position(|p| p == "/matrix").unwrap_or(0) as u32;
                     let mut objs = f.objects.borrow_mut();
+                    let oid = objs.len() as u32;
                     objs.push(ObjSlot {
-                        class_id: cls,
-                        fields: Fields::default(),
+                        class_id: matrix_class,
+                        fields,
                         created: alloc_creation_seq(&f.world),
                     });
-                    let oid = objs.len() as u32 - 1;
                     drop(objs);
-                    stack.push(Val { tag: 0x29, data: oid });
+                    self.builtin_types.borrow_mut().insert(
+                        oid,
+                        BuiltinType { tag: 0x24, path: "/matrix".to_owned() },
+                    );
+                    stack.push(Val::object(oid));
                 }
                 0x12c => {
                     let catch_pc = *words.get(pc).ok_or("missing try label")? as usize;
@@ -4719,7 +4730,13 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        let is_transform = matches!(var, Var::Field(id) if *id == self.transform_id);
         let out = get_var(f, var);
+        if is_transform && out.tag == 0x29 && out.data == self.shared_transform.get()
+            && let Some(copy) = self.copy_matrix_value(f, out)
+        {
+            return Ok(copy);
+        }
         Ok(out)
     }
 

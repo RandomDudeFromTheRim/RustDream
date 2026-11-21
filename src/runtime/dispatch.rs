@@ -113,6 +113,9 @@ impl<'a> Vm<'a> {
         if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
             return result;
         }
+        if let Some(result) = self.matrix_builtin(f, target, name, argv) {
+            return result;
+        }
         let Some((path, roots)) = self.call_type_paths(target) else {
             let description = self.describe_arg(f, target);
             // A method call on a bare typepath is a runtime error in DM: the
@@ -253,6 +256,14 @@ impl<'a> Vm<'a> {
         let mut dyn_name: Option<String> = None;
         match var {
             Var::StaticProc(id) => {
+                // stddef.dm defines /matrix/proc/Scale and friends as thin wrappers
+                // over BYOND internals. Handle them before the DMB body so the
+                // matrix procs keep their documented in-place semantics.
+                if let Some(name) = &method
+                    && let Some(result) = self.matrix_builtin(f, target, name, &argv)
+                {
+                    return result;
+                }
                 // DM proc calls are virtual: the operand names the proc as resolved at
                 // compile time, but the runtime src class may override it.
                 let mut resolved = id as usize;

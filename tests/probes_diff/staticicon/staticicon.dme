@@ -1,0 +1,73 @@
+/proc/static_icon()
+	var/static/icon/I = icon('blank.dmi', "nothing")
+	return I
+
+/proc/plain_icon()
+	var/icon/I = icon('blank.dmi', "nothing")
+	return I
+
+/proc/t1()
+	var/icon/I = static_icon()
+	return "static=[isnull(I)]|[I ? "[I.Width()]x[I.Height()]" : "null"]"
+
+/proc/t2()
+	var/icon/I = plain_icon()
+	return "plain=[isnull(I)]|[I ? "[I.Width()]x[I.Height()]" : "null"]"
+
+/proc/has_state(file, state)
+	for(var/istate in icon_states(file))
+		if(istate == state)
+			return TRUE
+	return FALSE
+
+/proc/t3()
+	var/icon/I = icon('blank.dmi')
+	return "exists=[has_state(I,"nothing")]|missing=[has_state(I,"nope")]|empty=[has_state(I,"")]"
+
+/proc/t4()
+	var/icon/I = icon('blank.dmi')
+	return "states=[jointext(icon_states(I),",")]"
+
+/proc/t5()
+	var/icon/I = icon('blank.dmi')
+	return "text=[I]|isfile=[isfile(I)]"
+
+/obj/probe
+	icon = 'blank.dmi'
+	icon_state = "nothing"
+
+/proc/t6()
+	var/obj/probe/O = new
+	return "text=[O.icon]|isfile=[isfile(O.icon)]|states=[jointext(icon_states(O.icon),",")]"
+
+/proc/t7()
+	var/obj/probe/O = new
+	var/list/meta = list()
+	return "iconval=[O.icon]"
+
+var/static/list/lookup = list()
+
+/proc/compile_states(file)
+	lookup[file] = list("nothing" = TRUE)
+
+/proc/icon_exists2(file, state)
+	if(isnull(lookup[file]))
+		compile_states(file)
+	return !isnull(lookup[file][state])
+
+/proc/t9()
+	var/obj/probe/O = new
+	return "exists=[icon_exists2(O.icon,"nothing")]|missing=[icon_exists2(O.icon,"nope")]"
+
+/proc/t8()
+	var/list/L = json_decode("{\"states\":\[{\"name\":\"nothing\"}\],\"width\":32}")
+	var/skey = "states"
+	var/wkey = "width"
+	var/list/S = islist(L) ? L[skey] : null
+	var/first = islist(S) ? S[1] : "null"
+	var/width = islist(L) ? L[wkey] : "null"
+	return "islist=[islist(L)]|slist=[islist(S)]|first=[first]|width=[width]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\n", "oracle_staticicon.txt")
+	world.log << "STATICICON_DONE"

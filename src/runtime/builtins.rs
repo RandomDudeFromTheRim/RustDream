@@ -1207,6 +1207,195 @@ fn list_range(start: f32, end: f32, len: usize) -> Result<(usize, usize), String
     Ok((s0, e0.max(s0)))
 }
 
+impl<'a> Vm<'a> {
+    /// Whether a value is a `/matrix` datum, from either the DMB class table or
+    /// the built-in type record used by `matrix()` and `new /matrix`.
+    fn is_matrix_value(&self, f: &Frame, v: Val) -> bool {
+        if v.tag != 0x29 {
+            return false;
+        }
+        if self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == "/matrix") {
+            return true;
+        }
+        let objects = f.objects.borrow();
+        objects.get(v.data as usize)
+            .and_then(|slot| self.class_paths.get(slot.class_id as usize))
+            .is_some_and(|path| path == "/matrix")
+    }
+
+    /// BYOND returns a fresh matrix when an atom's `transform` var is read, so
+    /// `A.transform.Scale(2)` mutates only the temporary and leaves `A` alone.
+    pub(crate) fn copy_matrix_value(&self, f: &Frame, v: Val) -> Option<Val> {
+        if v.tag != 0x29 {
+            return None;
+        }
+        let source = f.objects.borrow().get(v.data as usize)?.fields.clone();
+        let created = self.builtin_datum_new_named("/matrix", &[], &[], f)?;
+        let mut objects = f.objects.borrow_mut();
+        let slot = objects.get_mut(created.data as usize)?;
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let id = self.alloc_string(name.to_owned());
+            if let Some(value) = source.get(&id) {
+                slot.fields.insert(id, *value);
+            }
+        }
+        Some(created)
+    }
+
+    /// The `/matrix` procs the compiler emits as ordinary method calls. DM's
+    /// matrix datum has no DMB class, so `unresolved_call` would otherwise
+    /// report them as unimplemented. Every proc except `Interpolate` mutates
+    /// `src` in place and returns it.
+    pub(crate) fn matrix_builtin(
+        &self,
+        f: &Frame,
+        src: Val,
+        name: &str,
+        argv: &[Val],
+    ) -> Option<Result<Val, String>> {
+        if !self.is_matrix_value(f, src) {
+            return None;
+        }
+        let ids: Vec<u32> = ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .map(|n| self.alloc_string((*n).to_owned()))
+            .collect();
+        let read = |v: Val| -> [f32; 6] {
+            let objects = f.objects.borrow();
+            let Some(slot) = objects.get(v.data as usize) else {
+                return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            };
+            let mut out = [0.0f32; 6];
+            for (i, id) in ids.iter().enumerate() {
+                out[i] = slot.fields.get(id).copied()
+                    .or_else(|| class_default_value(
+                        self.class_defaults.as_slice(),
+                        self.class_tags_rc.as_slice(),
+                        slot.class_id,
+                        *id,
+                    ))
+                    .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }))
+                    .as_f32();
+            }
+            out
+        };
+        let write = |v: Val, m: [f32; 6]| {
+            let mut objects = f.objects.borrow_mut();
+            if let Some(slot) = objects.get_mut(v.data as usize) {
+                for (i, id) in ids.iter().enumerate() {
+                    slot.fields.insert(*id, Val::num(m[i]));
+                }
+            }
+        };
+        let arg_num = |i: usize, default: f32| argv.get(i).map_or(default, Val::as_f32);
+        let mut m = read(src);
+        // Every atom's default `transform` points at one identity matrix. Copy
+        // it before a mutating proc so `atom.transform.Scale(x)` gives that atom
+        // its own matrix instead of rescaling the whole map.
+        let mut target = src;
+        if name != "Interpolate" && src.data == self.shared_transform.get() {
+            if let Some(created) = self.builtin_datum_new_named("/matrix", &[], &[], f) {
+                write(created, m);
+                target = created;
+            }
+        }
+        match name {
+            "Scale" => {
+                let x = arg_num(0, 1.0);
+                let y = arg_num(1, x);
+                for (i, factor) in [x, x, x, y, y, y].into_iter().enumerate() {
+                    m[i] *= factor;
+                }
+                write(target, m);
+                Some(Ok(target))
+            }
+            "Translate" => {
+                let (x, y) = (arg_num(0, 0.0), arg_num(1, 0.0));
+                m[2] += m[0] * x + m[1] * y;
+                m[5] += m[3] * x + m[4] * y;
+                write(target, m);
+                Some(Ok(target))
+            }
+            "Multiply" => {
+                let [a, b, c, d, e, ft] = m;
+                if let Some(other) = argv.first().filter(|v| self.is_matrix_value(f, **v)) {
+                    let [a2, b2, c2, d2, e2, f2] = read(*other);
+                    // DM composes src first, then the argument: src * arg in
+                    // the row-vector layout documented for /matrix.
+                    m = [
+                        a * a2 + d * b2,
+                        b * a2 + e * b2,
+                        c * a2 + ft * b2 + c2,
+                        a * d2 + d * e2,
+                        b * d2 + e * e2,
+                        c * d2 + ft * e2 + f2,
+                    ];
+                } else {
+                    let n = arg_num(0, 1.0);
+                    m = [a * n, b * n, c * n, d * n, e * n, ft * n];
+                }
+                write(target, m);
+                Some(Ok(target))
+            }
+            "Add" | "Subtract" => {
+                if let Some(other) = argv.first().filter(|v| self.is_matrix_value(f, **v)) {
+                    let o = read(*other);
+                    let sign = if name == "Add" { 1.0 } else { -1.0 };
+                    for i in 0..6 {
+                        m[i] += sign * o[i];
+                    }
+                    write(target, m);
+                }
+                Some(Ok(target))
+            }
+            "Invert" => {
+                let [a, b, c, d, e, f] = m;
+                let det = a * e - b * d;
+                if det != 0.0 {
+                    let (ia, ib, id, ie) = (e / det, -b / det, -d / det, a / det);
+                    m = [ia, ib, -(ia * c + ib * f), id, ie, -(id * c + ie * f)];
+                    write(target, m);
+                }
+                Some(Ok(target))
+            }
+            "Turn" => {
+                // BYOND's positive turn is counterclockwise on screen (y down).
+                let angle = -arg_num(0, 0.0).to_radians();
+                let (cos, sin) = (angle.cos(), angle.sin());
+                let snap = |v: f32| if v.abs() < 1e-6 { 0.0 } else { v };
+                let [a, b, c, d, e, f] = m;
+                m = [
+                    snap(a * cos + b * sin),
+                    snap(b * cos - a * sin),
+                    snap(c * cos + f * sin),
+                    snap(d * cos + e * sin),
+                    snap(e * cos - d * sin),
+                    snap(f * cos - c * sin),
+                ];
+                write(target, m);
+                Some(Ok(target))
+            }
+            "Interpolate" => {
+                let Some(other) = argv.first().filter(|v| self.is_matrix_value(f, **v)) else {
+                    return Some(Ok(src));
+                };
+                let o = read(*other);
+                let t = arg_num(1, 0.0);
+                let mut result = [0.0f32; 6];
+                for i in 0..6 {
+                    result[i] = m[i] + (o[i] - m[i]) * t;
+                }
+                let Some(created) = self.builtin_datum_new_named("/matrix", &[], &[], f) else {
+                    return None;
+                };
+                write(created, result);
+                Some(Ok(created))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// BYOND's JSON output, which isn't always valid JSON (repeated keys, bare number keys),
 /// so it is built as its own tree rather than a `serde_json::Value`.
 pub(crate) enum JsonNode {

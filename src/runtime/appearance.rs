@@ -286,7 +286,15 @@ impl<'a> Vm<'a> {
             "/savefile" => &[],
             "/generator" => &[],
             "/regex" => &[],
-            "/matrix" => &[],
+            // DM reference: the default matrix is the identity.
+            "/matrix" => &[
+                ("a", Val::num(1.0)),
+                ("b", Val::num(0.0)),
+                ("c", Val::num(0.0)),
+                ("d", Val::num(0.0)),
+                ("e", Val::num(1.0)),
+                ("f", Val::num(0.0)),
+            ],
             "/database" => &[],
             _ => return None,
         };
@@ -323,11 +331,19 @@ impl<'a> Vm<'a> {
             fields.insert(self.alloc_string(name.clone()), *value);
         }
         let type_field = self.type_field;
+        // A built-in type path is not normally a DMB class, but a codebase can
+        // still define procs on it (`/matrix/proc/get_x_shift()` in TG). When
+        // that class exists, use it so ordinary method dispatch finds those
+        // procs; the built-in type record still supplies the type path/tag.
+        let class_id = if path == "/matrix" {
+            self.class_paths.iter().position(|p| p == path).unwrap_or(0) as u32
+        } else {
+            0
+        };
         let mut objects = f.objects.borrow_mut();
         let id = objects.len() as u32;
         objects.push(ObjSlot {
-            // No DMB class: the slot carries the tag on the type field instead.
-            class_id: 0,
+            class_id,
             fields: fields.into(),
             created: alloc_creation_seq(&f.world),
         });

@@ -183,6 +183,46 @@ impl<'a> Vm<'a> {
                     return Some(self.call_as(proc, argv[1..].to_vec(), depth + 1, object, f.usr));
                 }
                 "Logout" => return Some(Ok(Val::null())),
+                "MeasureText" => {
+                    // Maptext measurement is client-side in BYOND. The server
+                    // only needs a plausible size so TG can lay out chat and
+                    // balloon alerts; use a fixed default-font metric rather
+                    // than returning null and aborting the caller.
+                    let text = self.render_val(argv.first().unwrap_or(&Val::null()));
+                    let style = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
+                    let scale = style
+                        .split(';')
+                        .find_map(|part| part.trim().strip_prefix("font-size:"))
+                        .and_then(|size| size.trim_end_matches("px").trim().parse::<f32>().ok())
+                        .unwrap_or(16.0) / 16.0;
+                    let advance = |ch: char| -> f32 {
+                        (if ch.is_whitespace() { 4.0 } else { 8.0 }) * scale
+                    };
+                    let limit = argv.get(2).map_or(0.0, Val::as_f32);
+                    let mut lines = 1.0f32;
+                    let mut widest = 0.0f32;
+                    let mut line = 0.0f32;
+                    for ch in text.chars() {
+                        if ch == '\n' {
+                            widest = widest.max(line);
+                            lines += 1.0;
+                            line = 0.0;
+                        } else {
+                            line += advance(ch);
+                            if limit > 0.0 && line > limit {
+                                widest = widest.max(limit);
+                                lines += 1.0;
+                                line = advance(ch);
+                            }
+                        }
+                    }
+                    widest = widest.max(line);
+                    if limit > 0.0 {
+                        widest = widest.min(limit);
+                    }
+                    let result = format!("{}x{}", widest.round() as i32, (lines * 16.0 * scale).round() as i32);
+                    return Some(Ok(Val { tag: 0x06, data: self.alloc_string(result) }));
+                }
                 _ => return None,
             }
         }

@@ -1621,6 +1621,13 @@ pub(crate) struct Vm<'a> {
     /// `/generator`, ...) rather than a DMB class. They have no class id, so the
     /// tag and type path for `istype`, `"[x]"` and `x.type` live here.
     pub(crate) builtin_types: RefCell<HashMap<u32, BuiltinType>>,
+    /// The single default identity matrix shared by atom `transform` values.
+    /// Matrix procs mutate in place, so this object must be copied before any
+    /// write or one atom's `transform.Scale()` would change every atom.
+    pub(crate) shared_transform: Cell<u32>,
+    /// Interned string id of the atom `transform` var, whose value is copied on
+    /// read like BYOND's built-in matrix-valued vars.
+    pub(crate) transform_id: u32,
     /// Keyed values held by a `/savefile` datum: object id -> key -> value.
     /// A savefile is BYOND's serialisation store (`f["key"] << v`,
     /// `v >> f["key"]`, `f.ExportText("key")`), and TG's `icon2base64()` relies

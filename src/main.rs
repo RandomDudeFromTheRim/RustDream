@@ -2205,7 +2205,7 @@ fn run() {
         .as_ref()
         .map(|l| l.class_list.iter().map(|c| c.initializer).collect())
         .unwrap_or_default();
-    let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
+    let mut defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(Vec::new());
     // Structural DMB class defaults, kept separate from the runtime defaults
     // above because changing those also changes map/object initialization. The
     // net layer consults these when a HUD atom leaves a var at its class value.
@@ -2431,6 +2431,47 @@ fn run() {
             );
         }
     }
+    // dd.exe supplies an identity matrix for every atom's engine-owned
+    // `transform` var; the DMB does not store it. One shared matrix datum is
+    // enough here: the matrix procs mutate in place and assigning
+    // `atom.transform` creates a fresh matrix, so instances need only the
+    // default on read. Create it after DMB instances so their object ids stay.
+    let matrix_ids: Vec<u32> = ["a", "b", "c", "d", "e", "f"].iter().map(|n| id_of(n)).collect();
+    let mut matrix_fields = HashMap::new();
+    for (id, value) in matrix_ids.iter().zip([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]) {
+        if *id != 0xFFFF {
+            matrix_fields.insert(*id, Val::num(value));
+        }
+    }
+    let identity_matrix = {
+        let mut o = objects.borrow_mut();
+        let id = o.len() as u32;
+        o.push(ObjSlot { class_id: 0, fields: matrix_fields.into(), created: next_created });
+        next_created += 1;
+        id
+    };
+    let mut builtin_types_seed = HashMap::new();
+    builtin_types_seed.insert(
+        identity_matrix,
+        BuiltinType { tag: 0x24, path: "/matrix".to_owned() },
+    );
+    let transform_id = id_of("transform");
+    if transform_id != 0xFFFF {
+        for (i, row) in defaults.iter_mut().enumerate() {
+            let appearance_default = class_paths.get(i).is_some_and(|p| {
+                matches!(class_type_tag(p), 0x08..=0x0B)
+                    || p == "/image" || p.starts_with("/image/")
+                    || p == "/mutable_appearance" || p.starts_with("/mutable_appearance/")
+            });
+            if !appearance_default {
+                continue;
+            }
+            if let Err(at) = row.binary_search_by_key(&transform_id, |(id, _)| *id) {
+                row.insert(at, (transform_id, Val::object(identity_matrix)));
+            }
+        }
+    }
+    defaults_rc = Rc::new(defaults.clone());
     let class_index: HashMap<String, u32> = class_paths
         .iter()
         .enumerate()
@@ -2877,7 +2918,9 @@ fn run() {
             master_completed: Cell::new(None),
             proc_calls: Cell::new(0),
             type_field,
-            builtin_types: RefCell::new(HashMap::new()),
+            builtin_types: RefCell::new(builtin_types_seed.clone()),
+            shared_transform: Cell::new(identity_matrix),
+            transform_id,
             savefiles: RefCell::new(HashMap::new()),
             savefile_paths: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
@@ -3401,7 +3444,9 @@ fn run() {
             master_completed: Cell::new(None),
             proc_calls: Cell::new(0),
             type_field,
-            builtin_types: RefCell::new(HashMap::new()),
+            builtin_types: RefCell::new(builtin_types_seed.clone()),
+            shared_transform: Cell::new(identity_matrix),
+            transform_id,
             savefiles: RefCell::new(HashMap::new()),
             savefile_paths: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),

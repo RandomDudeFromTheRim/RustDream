@@ -1,0 +1,24 @@
+/matrix/proc/get_x_shift()
+	return c
+
+/matrix/proc/dm_add_one()
+	a += 1
+	return a
+
+/proc/t1()
+	var/matrix/m = matrix(1, 2, 3, 4, 5, 6)
+	return "x=[m.get_x_shift()]"
+
+/proc/t2()
+	var/matrix/m = matrix()
+	var/before = m.a
+	var/result = m.dm_add_one()
+	return "before=[before]|result=[result]|a=[m.a]"
+
+/proc/t3()
+	var/matrix/m = matrix()
+	return "x=[m.c]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\n", "oracle_matrixdmproc.txt")
+	world.log << "MATRIXDMPROC_DONE"
