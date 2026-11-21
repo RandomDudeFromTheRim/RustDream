@@ -53,7 +53,7 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | guest identity | tail length from the byte 6 from the end (0 -> 6, 1..5 -> 12, n -> n+6); tail = [u8][u32][u8 rsc flags][16-byte digest][u32 check]. computer_id = CRC32 (Fugue: CRC-32/XFER) of the lowercase hex of the digest up to its last nonzero byte; key `Guest-<computer_id>`; the u32 must equal CRC32("Guest"+hex) | Fugue's 47-byte layout only; a stock 56-byte body gets a random per-connection id (`server.rs:97-118`) | wrong | TG | S |
 | rsc-accept flags | login tail u8 and c2s 0x0069 [u8] set the link's resource-accept flags; bit 0x02 newly set triggers the full 0x0003 resend | ignored | missing | rare | M |
 | member login + hub cert | mode 0 record (two Tfm passes, xor/add checksums, clock-skew check, reason 7) -> s2c 0x001c challenge -> c2s 0x0036 -> hub -> s2c 0x0036 ack and re-key; login priority from the record | no hub; 0x0036 ignored (`server.rs:2668`); every player is a guest | missing | TG | L |
-| world/IsBanned at login | `CheckBans` calls `world/IsBanned(key, address, computer_id, type)`; a true result logs "Denied access", sends 0x00b6 "Banned by host: <message>" and 0x0000 reason 10 | never called | missing | TG | M |
+| world/IsBanned at login | `CheckBans` calls `world/IsBanned(key, address, computer_id, type)`; a true result logs "Denied access", sends 0x00b6 "Banned by host: <message>" and 0x0000 reason 10 | done before the init burst (`server_lifecycle.rs`, `lifecycle.rs:gate_login`); see lifecycle.md for what is left | partial | TG | S |
 | duplicate key | `Login_KickDuplicateKey`: of two links with one key, the higher login priority stays; on a tie the less recently active one gets 0x0000 reason 3 and is dropped | no check; both stay | missing | TG | M |
 | hosting restrictions | friends-only / invite worlds refuse with 0x00b6 + reason 10; reserved key slot | none | missing | rare | M |
 | Steam / web / telnet links | mode 0xff Steam ids, web-client 0x00d1/0x00d7/0x00f5, 0x00cf/0x00e7/0x00f7/0x00f8, telnet 0x001a/0x003a | none | missing | rare | L |
@@ -74,7 +74,7 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | unknown c2s id | 0x0000 reason 2 and drop the link | logged and ignored (`server.rs:2669`) | wrong | rare | S |
 | **Disconnect / reboot** ||||||
 | kick (`del client`) | `DeallocateLink` -> `ClientSocket::Shutdown(0)` -> TCP EOF; no message | sends s2c 0x001e, the *world reboot* frame, so DreamSeeker reconnects (`server.rs:1281`) | wrong | TG | S |
-| 0x0000 reasons | 2 unexpected, 3 duplicate key, 4/5 version, 6 bad key, 7 clock skew, 8 timeout, 9 cert, 10 banned | never sent | missing | client | S each |
+| 0x0000 reasons | 0 no mob after `client/New`, 2 unexpected, 3 duplicate key, 4/5 version, 6 bad key, 7 clock skew, 8 timeout, 9 cert, 10 banned | 0, 2, 3, 4, 5 and 10 are sent; 6-9 are not | partial | client | S each |
 | world reboot | `world.Reboot()` sends 0x001e to every link and recycles it (key, version, cid kept); the client's c2s 0x001e runs `RecycleLink` | no `/world/Reboot` built-in; c2s 0x001e unhandled | missing | TG | L |
 | c2s 0x002a | host's "Reboot World": `world/Reboot(1)` if the link is local/listed (remote needs config permission 7) | unhandled | missing | rare | S |
 | **Hub / pager / world Topic** ||||||
@@ -82,7 +82,7 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | c2s 0x00bf | connection test: s2c 0x00bf [1] then close | unhandled | missing | rare | S |
 | world.name change | `BroadcastWorldName` sends a fresh 0x0072 to every client | only at login (`server.rs:2240`) | missing | client | M |
 | 0x0072 body | per-link body comes from an undecompiled helper; the broadcast form is name, "SR", "SR", u32 0, u32 0, u32 id, u8 0, hub path, u8 visibility | replays a capture with a digest and process word (`messages.rs:160-181`) | unverified | client | M |
-| world Topic (0x0083) | a state-0 link may send [flags][port][query][keys][key] -> `world/Topic(T, Addr, Master, Keys)` with reply; per-IP flood limiter | listener requires 0x0001 first; TGS / status queries / server-to-server topics are refused | missing | TG | M |
+| world Topic (0x0083) | a state-0 link may send [flags][port][query][keys][key] -> `world/Topic(T, Addr, Master, Keys)` with reply; per-IP flood limiter | parsed on a fresh link and answered for number/text results (`server_lifecycle.rs`); no flood limiter, the key tail is not decrypted, Master is never set | partial | TG | S |
 | **Appearances and object tables** ||||||
 | c2s 0x000c / 0x0023 | the client asks for appearances it lacks; DD resends each 0x0026 (forced) | ignored | missing | client | S |
 | c2s 0x0073 | the client lists appearances it dropped; DD removes them from the link's sent set so they are resent when next named | ignored; `sent_appids` keeps them (`server.rs:323`), so a dropped appearance is never resent | missing | TG | S |

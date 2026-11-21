@@ -65,6 +65,11 @@ VM:
   walk-times old, so it can be stale.
 - `/world/Reboot()` has no built-in behind `..()`, so a passed TG restart vote leaves the
   world in its ending state instead of rebooting.
+- A `world/Del` run by `del world`/`shutdown()` that sleeps is not waited for (dd.exe
+  waits up to 30 s); `startup()` child worlds are not supported.
+- `world/IsBanned`, `client/New` and `world/Topic` that sleep are not waited for: the
+  login goes ahead, the unbound-client check is skipped, the Topic gets no reply. Each
+  prints a `[rustyond]` line. `world.Export`/`Import` are still unimplemented.
 - `json_encode` prints floats at shortest round-trip precision; dd.exe uses 6 significant
   figures.
 - Opcode `0x105` (IconDrawBox) is unimplemented.
@@ -94,9 +99,11 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
-  dd.exe gives a machine one stable key and, when a second connection uses a key, ends
-  the older one ("Another connection has been made using your login key"). Neither is
-  implemented.
+  When a second connection uses a key, rustyond ends the older one with `0x0000`
+  reason 3 as dd.exe does ("Another connection has been made using your login key").
+- `world/Reboot()`'s built-in (s2c `0x001e`, recycled links, an in-process DMB reload)
+  and `world.Export` are missing; inbound world Topic (`0x0083`) answers number and text
+  results only.
 - TG's verb panel asks for `spawn_menu_atom_data.json` before its asset mapping arrives
   and gets a 404; not yet compared with dd.exe.
 - TG's first chat message per ckey has an empty `sequence` and fails to parse in the

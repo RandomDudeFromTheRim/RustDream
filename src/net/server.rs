@@ -60,6 +60,10 @@ fn wire_log_enabled() -> bool {
     crate::net::trace("net")
 }
 
+#[path = "server_lifecycle.rs"]
+mod lifecycle;
+pub use lifecycle::{quit, TopicReply};
+
 fn hex_dump(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 3);
     for x in b {
@@ -218,6 +222,8 @@ pub struct ClientLogin {
     pub build: u32,
     /// `client.computer_id`, decimal, from the login credential.
     pub computer_id: String,
+    /// TopicData: the connect URL's query, one leading `#`/`?` dropped.
+    pub topic: String,
 }
 
 #[derive(Clone)]
@@ -750,6 +756,8 @@ pub struct Server {
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
+    /// Login gate, input ticks and world Topic queue (`server_lifecycle.rs`).
+    lifecycle: lifecycle::LinkGate,
 }
 
 /// Wire (zero-based) coordinates of a VM turf, from the VM's own turf index.
@@ -810,6 +818,7 @@ impl Server {
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
+            lifecycle: lifecycle::LinkGate::default(),
         })
     }
 
@@ -1866,6 +1875,7 @@ impl Server {
                     let c = Client::new(s, addr, conn_id);
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
                     self.clients.push(c);
+                    self.note_connect(conn_id);
                     had_work = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -2017,6 +2027,8 @@ impl Server {
             if let Some(object) = c.vm_client {
                 self.closed_clients.push(object);
             }
+            self.lifecycle.last_input.remove(&c.conn_id);
+            self.lifecycle.held.remove(&c.conn_id);
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
         }
 
@@ -2034,6 +2046,9 @@ impl Server {
         if self.clients[idx].phase == Phase::Handshake {
             if typ == C2S_CONNECTION_TEST {
                 return Err(self.answer_connection_test(idx));
+            }
+            if typ == lifecycle::WORLD_TOPIC {
+                return self.on_world_topic(idx, &f.payload);
             }
             if typ != C2S_HANDSHAKE {
                 return Err(format!("expected handshake, got 0x{typ:04x}"));
@@ -2148,8 +2163,11 @@ impl Server {
             addr: c.addr,
             build: c.build,
             computer_id: c.computer_id.clone(),
+            topic: c.login_topic.clone(),
         });
-        self.send_init_burst(idx);
+        if !self.hold_login(idx) {
+            self.send_init_burst(idx);
+        }
     }
 
     /// First half of the stock login sequence: config, skin-by-resource,
@@ -2572,6 +2590,7 @@ impl Server {
     }
 
     fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) -> Result<(), String> {
+        self.note_input(self.clients[idx].conn_id, typ);
         match typ {
             C2S_RESDECLARE => {
                 let ords = parse_res_declare(body);
@@ -2999,7 +3018,7 @@ mod tests {
         assert_eq!(c.resolve_ref(Table::Obj, 4), None);
     }
 
-    struct MockClient {
+    pub(super) struct MockClient {
         stream: TcpStream,
         reader: FrameReader,
         key: u32,
@@ -3007,7 +3026,7 @@ mod tests {
     }
 
     impl MockClient {
-        fn login(server: &mut Server, addr: SocketAddr) -> Self {
+        pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
             let mut stream = TcpStream::connect(addr).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let hs = Handshake {
@@ -3034,7 +3053,7 @@ mod tests {
             server.poll(Duration::ZERO).unwrap();
         }
 
-        fn read_until(&mut self, last: u16) -> Vec<(u16, Vec<u8>)> {
+        pub(super) fn read_until(&mut self, last: u16) -> Vec<(u16, Vec<u8>)> {
             let mut out = Vec::new();
             loop {
                 let f = recv_frame(&mut self.stream, &mut self.reader);

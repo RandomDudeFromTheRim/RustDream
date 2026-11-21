@@ -164,12 +164,34 @@ A login's computer id follows DD's key handler: the byte six from the end of
 the `0x001a` body codes the tail length, the tail holds a 16-byte machine
 digest, and the id is the resource CRC of the digest's lowercase hex (up to its
 last nonzero byte). The leading cstring is the connect URL's TopicData, never
-the key (`Server::login_topic`; not yet passed to `client/New`). With no hub,
-every player is `Guest-<computer id>`. Two clients on one machine therefore
-share one key, as on dd.exe; dd.exe then ends the older connection
-(`Login_KickDuplicateKey`), which rustyond does not do yet. A body without a
+the key; it is passed to `client/New(TopicData)` (the built-in `client/New`
+does not call `client/Topic` with it yet). With no hub, every player is
+`Guest-<computer id>`. Two clients on one machine therefore share one key, as
+on dd.exe, and the second connection ends the first as `Login_KickDuplicateKey`
+does: the link whose latest input tick is not later than the other's gets
+`0x0000` reason 3 (a link's tick starts at its connect time; a tie drops the
+newcomer). A body without a
 valid guest check word is logged (dd.exe refuses a guest record with reason 6)
 but kept, because rustyond cannot tell a guest record from a member's.
+
+## World lifecycle on the wire
+
+With the VM serving, a login waits for `world/IsBanned(key, address,
+computer_id, "seeker")` before the link gets its config, skin and resource
+frames, as in DD's `CheckBans`. A refusal sends `0x00b6` "Banned by host:
+<message>" (when the result list has a `message`, or else a `desc`) and
+`0x0000` reason 10. After `client/New` returns, a client with no mob gets
+`0x0000` reason 0 and is deleted (`Link_FinishLogin`). A `0x0083` world Topic on
+a fresh link (TGS, status tools) calls `world/Topic(T, "ip[:port]", null, Keys)`
+and gets `0x0083 [0x2a][f32]` or `[0x06][cstring]` back; null and other results
+get no reply (what DD sends for them is not known). A shutdown (`del world`,
+`shutdown()`) runs `world/Del` and closes every link.
+
+Still missing: `world/Reboot()`'s built-in (s2c `0x001e` to every link, the
+recycled-link re-handshake, and reloading the DMB in-process; `run()` would
+have to keep the `Server` across a VM rebuild), `world.Export` to `byond://`
+and `http://`, the world Topic flood limiter and encrypted key tail, and
+waiting for an `IsBanned`, `client/New` or `world/Topic` that sleeps.
 
 ## Things that are correct but look wrong
 

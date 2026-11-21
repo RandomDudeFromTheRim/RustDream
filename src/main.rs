@@ -3,6 +3,7 @@
 mod binary;
 mod bytecode;
 mod force_route;
+mod lifecycle;
 mod format;
 mod net;
 mod opcodes;
@@ -296,12 +297,14 @@ fn start_client(
         .or_else(|| vm.find_new_proc(client_class));
     // Without a DM `/client/New`, BYOND's built-in one still binds the mob and
     // calls its `Login()`.
+    // `client/New(TopicData)`: the connect URL's query, or null without one.
+    let topic_data = if login.topic.is_empty() { Val::null() } else { text(&login.topic) };
     let result = match new_proc {
-        Some(proc) => vm.call_as(proc, vec![Val::null()], 0, client, usr),
+        Some(proc) => vm.call_as(proc, vec![topic_data], 0, client, usr),
         None => {
             let mut frame = vm.standalone_frame(client, 0);
             frame.usr = usr;
-            vm.client_builtin("New", client, &[Val::null()], &frame, 0)
+            vm.client_builtin("New", client, &[topic_data], &frame, 0)
                 .unwrap_or(Ok(Val::null()))
         }
     };
@@ -2962,6 +2965,7 @@ fn run() {
             savefiles: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
+            lifecycle: Default::default(),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
@@ -3103,6 +3107,10 @@ fn run() {
                 // A client proc error is reported like a normal runtime error,
                 // not used to tear down the server.
                 vm.serve = true;
+                // Logins wait for world/IsBanned; a shutdown closes the links.
+                vm.hand_shutdown_to_serve_loop();
+                server.set_login_gate(true);
+                let serve_started = std::time::Instant::now();
                 eprintln!("[net] listening on {addr}");
                 // A full DM tick on tgstation is far slower than a network poll
                 // and would starve the handshake/world burst, so ticks are
@@ -3125,6 +3133,15 @@ fn run() {
                         eprintln!("[net] server error: {e}");
                         break;
                     }
+                    if vm.shutdown_pending() {
+                        lifecycle::shutdown_serve(&vm, &mut server);
+                        break;
+                    }
+                    // DD's tick counter runs on wall time whether or not VM
+                    // ticks are driven (duplicate-key resolution reads it).
+                    server.set_tick((serve_started.elapsed().as_secs_f64() * 10.0
+                        / f64::from(vm.world.tick_lag.get()).max(0.01)) as u64);
+                    lifecycle::answer_world_topics(&vm, &mut server);
                     // One VM tick per `world.tick_lag` (deciseconds), read each
                     // time because DM code may change `world.fps` at runtime.
                     let tick_interval = std::time::Duration::from_secs_f64(
@@ -3164,6 +3181,7 @@ fn run() {
                             addr: "127.0.0.1:0".parse().unwrap(),
                             build: 516,
                             computer_id: "0".to_owned(),
+                            topic: String::new(),
                         };
                         let _ = start_client(&vm, &login, true, true);
                         vm.drain();
@@ -3175,8 +3193,22 @@ fn run() {
                     // object before running New so winset/winget output reaches
                     // the connection that asked for it.
                     for login in server.take_logins() {
+                        if !lifecycle::gate_login(&vm, &mut server, &login) {
+                            vm.drain();
+                            flush_outbound(&mut server, &vm);
+                            continue;
+                        }
                         let route_ready = vm.master_completed.get().is_some();
-                        if let Some(client_id) = start_client(&vm, &login, force_weird_route, route_ready) {
+                        let started_client = start_client(&vm, &login, force_weird_route, route_ready);
+                        let new_slept = vm.suspended.replace(false);
+                        if let Some(client_id) = started_client
+                            && lifecycle::refuse_unbound_client(&vm, &mut server, &login, client_id, new_slept)
+                        {
+                            vm.drain();
+                            flush_outbound(&mut server, &vm);
+                            continue;
+                        }
+                        if let Some(client_id) = started_client {
                             if force_weird_route && !route_ready {
                                 let client = Val::object(client_id);
                                 if let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
@@ -3482,6 +3514,7 @@ fn run() {
             savefiles: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
+            lifecycle: Default::default(),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),

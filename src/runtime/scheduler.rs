@@ -464,6 +464,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn drain(&self) {
+        self.finish_headless_shutdown();
         let now = self.now.get();
         for _ in 0..50_000 {
             let next = {

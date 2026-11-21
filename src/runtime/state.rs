@@ -1860,6 +1860,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) last_savefile_slot: RefCell<Option<(u32, String, usize, usize)>>,
     /// `world.SetConfig` storage: config set -> parameter -> value.
     pub(crate) config_sets: RefCell<HashMap<String, HashMap<String, Val>>>,
+    /// Pending world shutdown (`runtime/lifecycle.rs`).
+    pub(crate) lifecycle: super::lifecycle::WorldLifecycle,
     pub(crate) class_inits: Vec<u32>,
     pub(crate) parents_rc: Rc<Vec<u32>>,
     /// Compiled appearance words from the DMB class table, for wire generation.

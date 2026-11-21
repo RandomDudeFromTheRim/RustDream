@@ -39,6 +39,8 @@ def main():
     ap.add_argument("--exe", help="byond-dmb.exe; cross-check its DM_DEBUG_LAYOUT offsets")
     ap.add_argument("--class", dest="cls", action="append", default=[],
                     help="dump the decoded fields of this class path (repeatable)")
+    ap.add_argument("--string", dest="strings", action="append", default=[], type=lambda v: int(v, 0),
+                    help="print the string table entry with this id (repeatable, 0x.. allowed)")
     args = ap.parse_args()
 
     d = open(args.dmb, "rb").read()
@@ -124,6 +126,9 @@ def main():
 
     def string(i):
         return strs[i] if i < nstr else b"?"
+
+    for i in args.strings:
+        print(f"string {i:#x} = {string(i)!r}")
 
     # lists
     list_start = q
