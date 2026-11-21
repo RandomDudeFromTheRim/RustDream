@@ -812,16 +812,19 @@ impl<'a> Vm<'a> {
                         stack.push(self.regex_replace(needle, hay, repl, start, end, op >= 0x151)?);
                         continue;
                     }
-                    if op >= 0x151 {
-                        return Err(format!("unimplemented opcode 0x{op:x} at word {here}"));
-                    }
                     if hay.tag != 0x06 {
                         // dd.exe: replacetext() on a non-text haystack is empty.
                         stack.push(Val::null());
                         continue;
                     }
+                    // 0x130/0x151 are the case-insensitive text variants;
+                    // 0x131/0x152 are their case-sensitive Ex counterparts.
+                    // The 0x151 pair only differs in that Start/End count
+                    // characters rather than bytes, which replace_text_impl
+                    // already does.
+                    let case_insensitive = matches!(op, 0x130 | 0x151);
                     let out = self.replace_text_impl(&self.render_val(&hay), &self.render_val(&needle),
-                        &self.render_val(&repl), start.as_f32() as i64, end.as_f32() as i64, op == 0x130);
+                        &self.render_val(&repl), start.as_f32() as i64, end.as_f32() as i64, case_insensitive);
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
