@@ -1,0 +1,40 @@
+# Debugging and tooling
+
+Shared tools for the work that kept being redone by hand. Prefer extending one of
+these over writing a one-off script; if a one-off turns out to be needed twice,
+move it here.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `cargo build --profile fast` | Debug build that rebuilds in ~2 s; overflow checks and debug assertions on. Release for TG boots. |
+| `tests/probes_diff/run_diff.ps1` | Differential suite against dd.exe. `-ReuseOracle -Build fast -Quiet` while iterating (~25 s); `-Probe a,b`; ends with a `FAILURES:` list. |
+| `tools/scripts/new_probe.py` | Creates a probe whose oracle is written from every `/proc/tN` (shared `tests/probes_diff/_shared/oracle.dm`). |
+| `tools/scripts/watch_boot.py` | Headless boot (TG by default) with a status line every few seconds, ETA from the last run, and an automatic stop on stall or MC init. `--profile` adds the profiler. |
+| `tools/scripts/serve.py` | Starts dd.exe or rustyond servers with no window and a pidfile; `stop` ends only what it started; a watchdog ends forgotten servers. |
+| `tests/live/seeker.ps1` | Drives stock DreamSeeker on a hidden desktop (no focus, cursor, visible window or screen capture). See `tests/live/README.md`. |
+| `tools/scripts/at_rev.py` | Builds any revision once into `.worktrees/` and prints (or runs a command with) its binary, for before/after comparisons. |
+| `tools/scripts/replace.py` | Exact-text multi-file edits from a JSON spec, all or nothing, line endings kept. |
+| `tools/cargo.ps1` | cargo for Windows PowerShell 5.1 with the real exit code (5.1 reports stderr output as failure). |
+| `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |
+| `tools/scripts/dmref.py` | Looks up the DM reference. |
+
+## Runtime switches (environment variables)
+
+Set to any value to enable unless noted.
+
+| Variable | Effect |
+|---|---|
+| `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`) and self (`[proself]`) time and per-opcode time (`[profop]`, `[proftarget]`), printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, at MC init, and with the memory log. Roughly doubles run time. |
+| `RUSTYOND_MEM_LOG` | Periodic `[mem]` lines: object/list/field counts and the top classes. |
+| `RUSTYOND_WIRE_LOG` | Network frame and client-event logging. |
+| `RUSTYOND_FORCE_DEBUG` | Extra output from the Voidcrew `--force-weird-route` path. |
+| `DM_DEBUG_LAYOUT` | DMB layout parsing: offsets, view size, icon size, map format. |
+| `DM_DEBUG_CLS` | Class table parsing and class defaults. |
+| `DM_DEBUG_INIT`, `DM_DEBUG_VAS`, `DM_DEBUG_SUB`, `DM_DEBUG_TOPIC` | Boot-time initializer, var-assignment, subsystem and topic tracing (see their call sites in `src/main.rs`). |
+| `DM_DEBUG_MI`, `DM_DEBUG_NEW`, `DM_DEBUG_CALLEXT`, `DM_DEBUG_PARENT`, `DM_DEBUG_LEN`, `DM_DEBUG_STAGE`, `DM_DEBUG_ISIN`, `DM_DEBUG_ASSIGN`, `DM_DEBUG_DYN`, `DM_DEBUG_SOUND` | VM tracing for MC init frames, `new`, `call_ext`, `..()`, `len`, boot stages, `in`, assignments, dynamic strings and sounds (`DebugFlags` in `src/runtime/state.rs`). |
+
+When a question needs new tracing, add it behind one of these (or a new `DM_DEBUG_*`
+in `DebugFlags`, listed here) rather than as temporary `eprintln!` lines that get
+deleted afterwards.

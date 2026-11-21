@@ -10,16 +10,25 @@
        or a --exec-seq chain for labels listed in $seqSpecs (numeric procs only).
     4. compare oracle value with runtime value, print PASS/FAIL table, write results.tsv
 
-  Everything a run writes (oracle_<name>.txt, dd_*.txt, compile_*.txt, ours_log.txt,
+  Everything a run writes (oracle_<name>.txt/.key, dd_*.txt, compile_*.txt, ours_log.txt,
   results.tsv) is generated output and is not committed (.gitignore). Every developer has
-  BYOND, so a run takes fresh oracles from dd.exe. -ReuseOracle reuses this machine's last
-  oracle output to save about a minute, and still runs dd.exe for any probe that has none
-  yet (a fresh clone, a new probe).
+  BYOND, so a run takes fresh oracles from dd.exe.
+
+  -ReuseOracle reuses a probe's last oracle only while its key still matches: a hash of
+  the probe's source files (everything git tracks or would track in its folder) and the
+  BYOND version. Any edit to a probe, or a new probe, reruns dd.exe for that probe, so a
+  reused oracle is never stale.
+
+  Probes run in parallel (-Jobs, default: the number of CPUs; -Jobs 1 runs them in this
+  process one after another). Results and the summary are the same either way.
+
+  -Build picks the runtime build (target\<build>\byond-dmb.exe); `-Build fast`
+  uses the quick-to-rebuild `cargo build --profile fast` binary. -RuntimePath overrides.
 
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -Probe controlflow
-    powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -ReuseOracle
+    powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -ReuseOracle -Build fast
 #>
 [CmdletBinding()]
 param(
@@ -27,14 +36,22 @@ param(
     [switch]$ReuseOracle,
     [switch]$NoOurs,
     [string]$RuntimePath,
+    [string]$Build = 'release',
+    [int]$Jobs = [Environment]::ProcessorCount,
     [int]$OracleTimeoutSec = 20,
-    [int]$OursTimeoutSec = 30
+    [int]$OursTimeoutSec = 30,
+    # Print only the summary and the failing checks (per-check lines are skipped).
+    [switch]$Quiet,
+    # Internal: a parallel child writes its rows here instead of results.tsv.
+    [string]$RowsPath
 )
 
 $ErrorActionPreference = 'Stop'
+# `-File run_diff.ps1 -Probe a,b` passes one string; accept a comma list either way.
+$Probe = @($Probe | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $root = $PSScriptRoot
 if (-not $RuntimePath) {
-    $RuntimePath = Join-Path $root '..\..\target\release\byond-dmb.exe'
+    $RuntimePath = Join-Path $root "..\..\target\$Build\byond-dmb.exe"
 }
 . (Join-Path $root '..\byond.ps1')
 $byondBin = Assert-Byond
@@ -67,6 +84,42 @@ $seqSpecs = @{
 }
 
 $results = [System.Collections.Generic.List[object]]::new()
+
+# Progress output; -Quiet keeps only the summary and the failure list.
+function Say {
+    if (-not $Quiet) { Write-Host @args }
+}
+
+# The oracle key: the BYOND version plus every source file of a probe (what git tracks
+# or would track in its folder; generated output is gitignored, so it never counts).
+$byondBanner = (& $dmExe 2>&1 | Select-Object -First 1) -join ''
+$probeSources = @{}
+$repoRoot = (Resolve-Path (Join-Path $root '..\..')).Path
+$listed = & git -C $repoRoot ls-files -co --exclude-standard -- 'tests/probes_diff' 2>$null
+foreach ($rel in $listed) {
+    $parts = $rel -split '/'
+    if ($parts.Count -lt 4) { continue }
+    $probeName = $parts[2]
+    if (-not $probeSources.ContainsKey($probeName)) { $probeSources[$probeName] = [System.Collections.Generic.List[string]]::new() }
+    $probeSources[$probeName].Add($rel)
+}
+
+function Get-ProbeKey([string]$name) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $buf = [System.IO.MemoryStream]::new()
+    $add = { param([byte[]]$b) $buf.Write($b, 0, $b.Length) }
+    & $add ([System.Text.Encoding]::UTF8.GetBytes("byond=$byondBanner`n"))
+    $files = @()
+    if ($probeSources.ContainsKey($name)) { $files = @($probeSources[$name] | Sort-Object) }
+    foreach ($rel in $files) {
+        $full = Join-Path $repoRoot $rel
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+        & $add ([System.Text.Encoding]::UTF8.GetBytes("file=$rel`n"))
+        & $add ([System.IO.File]::ReadAllBytes($full))
+    }
+    $hash = $sha.ComputeHash($buf.ToArray())
+    return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+}
 
 function New-TempName([string]$dir, [string]$stem) {
     return (Join-Path $dir ("_tmp_" + $stem + "_" + [guid]::NewGuid().ToString('N').Substring(0, 8)))
@@ -131,7 +184,7 @@ function Invoke-Oracle([string]$dir, [string]$name) {
     $so = Join-Path $dir 'dd_stdout.txt'
     $se = Join-Path $dir 'dd_stderr.txt'
     foreach ($p in @($so, $se)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
-    $p = Start-Process -FilePath $ddExe -ArgumentList @("`"$name.dmb`"", '-trusted') -WorkingDirectory $dir `
+    $p = Start-Process -FilePath $ddExe -ArgumentList @("`"$name.dmb`"", '-trusted', '-invisible') -WorkingDirectory $dir `
         -NoNewWindow -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
     $deadline = (Get-Date).AddSeconds($OracleTimeoutSec)
     $lastLen = -1
@@ -317,26 +370,90 @@ if (-not $probeDirs -or $probeDirs.Count -eq 0) {
 
 $table = [System.Collections.Generic.List[object]]::new()
 
-foreach ($pd in $probeDirs) {
+# ---------------------------------------------------------------------------
+# parallel mode: one child run of this script per probe, at most $Jobs at once
+# ---------------------------------------------------------------------------
+$probeDirs = @($probeDirs)
+$runInline = $true
+if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
+    $runInline = $false
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("run_diff_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void][IO.Directory]::CreateDirectory($work)
+    $psExe = (Get-Process -Id $PID).Path
+    $queue = [System.Collections.Generic.Queue[object]]::new()
+    foreach ($pd in $probeDirs) { $queue.Enqueue($pd) }
+    $running = @{}
+    $rowsByProbe = @{}
+    Say ("running {0} probes, {1} at a time" -f $probeDirs.Count, $Jobs)
+    while ($queue.Count -gt 0 -or $running.Count -gt 0) {
+        while ($queue.Count -gt 0 -and $running.Count -lt $Jobs) {
+            $pd = $queue.Dequeue()
+            $rows = Join-Path $work "$($pd.Name).json"
+            $log = Join-Path $work "$($pd.Name).log"
+            $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
+                '-Probe', $pd.Name, '-Jobs', '1', '-RowsPath', "`"$rows`"", '-RuntimePath', "`"$oursExe`"",
+                '-OracleTimeoutSec', $OracleTimeoutSec, '-OursTimeoutSec', $OursTimeoutSec)
+            if ($ReuseOracle) { $childArgs += '-ReuseOracle' }
+            if ($NoOurs) { $childArgs += '-NoOurs' }
+            $p = Start-Process -FilePath $psExe -ArgumentList $childArgs -NoNewWindow -PassThru `
+                -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+            $running[$pd.Name] = [pscustomobject]@{ Process = $p; Rows = $rows; Log = $log }
+        }
+        Start-Sleep -Milliseconds 100
+        foreach ($name in @($running.Keys)) {
+            $job = $running[$name]
+            if (-not $job.Process.HasExited) { continue }
+            $running.Remove($name)
+            $rowsOk = Test-Path -LiteralPath $job.Rows
+            if ($rowsOk) {
+                # PowerShell 5.1 emits a parsed JSON array as one object; enumerate it.
+                $parsed = ConvertFrom-Json (Get-Content -LiteralPath $job.Rows -Raw)
+                $rowsByProbe[$name] = @($parsed | ForEach-Object { $_ })
+            } else {
+                $rowsByProbe[$name] = @([pscustomobject]@{ Probe = $name; Check = '<harness>'; Status = 'OURS_NOEXEC'; Oracle = ''; Ours = ''; Note = 'child run produced no results' })
+            }
+            $line = Get-Content -LiteralPath $job.Log -ErrorAction SilentlyContinue | Where-Object { $_ -match "^\s*-> $([regex]::Escape($name)):" } | Select-Object -Last 1
+            if (-not $line) { $line = "  -> ${name}: (no summary line; see below)" }
+            $bad = @($rowsByProbe[$name] | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') }).Count
+            if ($bad -gt 0 -or -not $rowsOk) {
+                Write-Host $line -ForegroundColor Red
+                Get-Content -LiteralPath $job.Log -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch '^\s*$' } | ForEach-Object { Write-Host "     $_" }
+                Get-Content -LiteralPath "$($job.Log).err" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "     $_" -ForegroundColor DarkYellow }
+            } else {
+                Say $line -ForegroundColor Cyan
+            }
+        }
+    }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    # Assemble the table in probe order, as a sequential run writes it.
+    foreach ($pd in $probeDirs) {
+        foreach ($r in @($rowsByProbe[$pd.Name])) { if ($r) { $table.Add($r) } }
+    }
+}
+
+foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
     $name = $pd.Name
     $dir = $pd.FullName
-    Write-Host ""
-    Write-Host ("=" * 100)
-    Write-Host "PROBE $name" -ForegroundColor Cyan
-    Write-Host ("=" * 100)
+    Say ""
+    Say ("=" * 100)
+    Say "PROBE $name" -ForegroundColor Cyan
+    Say ("=" * 100)
 
     # --- 1. compile ---
     $cmp = Compile-Probe -dir $dir -name $name
     $compileTail = (($cmp.Text -split "`r?`n") | Where-Object { $_ -match 'error|warning' } | Select-Object -Last 3) -join ' / '
     if (-not $cmp.Ok) {
-        Write-Host "  COMPILE FAILED: $compileTail" -ForegroundColor Red
+        Say "  COMPILE FAILED: $compileTail" -ForegroundColor Red
         $table.Add([pscustomobject]@{ Probe = $name; Check = '<compile>'; Status = 'COMPILE_ERR'; Oracle = ''; Ours = ''; Note = (Shorten $compileTail) })
         continue
     }
-    Write-Host "  compiled ok    $compileTail"
+    Say "  compiled ok    $compileTail"
 
     # --- 2. oracle ---
-    if ($ReuseOracle -and (Test-Path -LiteralPath (Join-Path $dir "oracle_$name.txt"))) {
+    $probeKey = Get-ProbeKey $name
+    $keyFile = Join-Path $dir "oracle_$name.key"
+    $keyMatches = (Test-Path -LiteralPath $keyFile) -and ((Get-Text $keyFile) -replace '\s', '') -eq $probeKey
+    if ($ReuseOracle -and $keyMatches -and (Test-Path -LiteralPath (Join-Path $dir "oracle_$name.txt"))) {
         $oracleFile = Join-Path $dir "oracle_$name.txt"
         $oracle = [pscustomobject]@{
             Ok = (Test-Path -LiteralPath $oracleFile)
@@ -345,11 +462,17 @@ foreach ($pd in $probeDirs) {
             StdOut = (Get-Text (Join-Path $dir 'dd_stdout.txt'))
             StdErr = (Get-Text (Join-Path $dir 'dd_stderr.txt'))
         }
-        Write-Host "  oracle reused  $oracleFile"
+        Say "  oracle reused  $oracleFile"
     } else {
         $oracle = Invoke-Oracle -dir $dir -name $name
-        $ddTail = ((($oracle.StdOut + "`n" + $oracle.StdErr) -split "`r?`n") | Where-Object { $_ -match 'DONE' } | Select-Object -First 1)
-        Write-Host "  oracle         ok=$($oracle.Ok) file=$([System.IO.Path]::GetFileName($oracle.File)) marker=[$ddTail]"
+        if ($oracle.Ok) {
+            Set-Content -LiteralPath $keyFile -Value $probeKey -Encoding ascii
+        } elseif (Test-Path -LiteralPath $keyFile) {
+            Remove-Item -LiteralPath $keyFile -Force
+        }
+        if ($ReuseOracle) { Say "  oracle rerun   (no oracle for this probe source yet)" }
+        $ddTail =((($oracle.StdOut + "`n" + $oracle.StdErr) -split "`r?`n") | Where-Object { $_ -match 'DONE' } | Select-Object -First 1)
+        Say "  oracle         ok=$($oracle.Ok) file=$([System.IO.Path]::GetFileName($oracle.File)) marker=[$ddTail]"
     }
     $ora = ConvertFrom-OracleText $oracle.Text
     $oracleErrors = @{}
@@ -358,7 +481,7 @@ foreach ($pd in $probeDirs) {
             $oracleErrors[$m.Groups[2].Value.ToLowerInvariant()] = $m.Groups[1].Value.Trim()
         }
         if ($oracleErrors.Count -gt 0) {
-            Write-Host ("  oracle rt-errs  " + (($oracleErrors.Keys | ForEach-Object { "$_=$($oracleErrors[$_])" }) -join '; ')) -ForegroundColor DarkYellow
+            Say ("  oracle rt-errs  " + (($oracleErrors.Keys | ForEach-Object { "$_=$($oracleErrors[$_])" }) -join '; ')) -ForegroundColor DarkYellow
         }
     }
 
@@ -366,7 +489,7 @@ foreach ($pd in $probeDirs) {
     $procMap = $null
     if (-not $NoOurs) {
         $procMap = Get-OursProcMap -dmb $cmp.Dmb -dir $dir
-        Write-Host "  ours procs     $(($procMap.Keys | Sort-Object) -join ', ')"
+        Say "  ours procs     $(($procMap.Keys | Sort-Object) -join ', ')"
     }
 
     $specs = @{}
@@ -465,7 +588,7 @@ foreach ($pd in $probeDirs) {
         }
         $col = switch ($status) { 'PASS' { 'Green' } 'PASS_NUM' { 'DarkGreen' } 'FAIL' { 'Red' } 'ORACLE_MISSING' { 'Yellow' } 'ORACLE_ERR' { 'Yellow' } 'DRIVER' { 'DarkYellow' } 'OURS_NOPROC' { 'Magenta' } default { 'DarkYellow' } }
         $color = $col
-        Write-Host ("  {0,-16} {1,-14} oracle=[{2}]  ours=[{3}] {4}" -f $label, $status, (Shorten $oracleValue 60), (Shorten $oursValue 60), $note) -ForegroundColor $color
+        Say ("  {0,-16} {1,-14} oracle=[{2}]  ours=[{3}] {4}" -f $label, $status, (Shorten $oracleValue 60), (Shorten $oursValue 60), $note) -ForegroundColor $color
         $table.Add([pscustomobject]@{
                 Probe  = $name
                 Check  = $label
@@ -481,7 +604,14 @@ foreach ($pd in $probeDirs) {
         $hdr = @("# ours runtime run log for probe '$name'", "# generated $(Get-Date -Format u)")
         Set-Content -LiteralPath $logPath -Value (($hdr + $logLines) -join "`n") -Encoding utf8
     }
-    Write-Host ("  -> {0}: PASS={1} PASS_NUM-included FAIL={2} NA={3}" -f $name, $probePass, $probeFail, $probeNa) -ForegroundColor Cyan
+    Say ("  -> {0}: PASS={1} PASS_NUM-included FAIL={2} NA={3}" -f $name, $probePass, $probeFail, $probeNa) -ForegroundColor Cyan
+}
+
+# A parallel child hands its rows to the parent, which prints the summary.
+if ($RowsPath) {
+    $json = ConvertTo-Json -InputObject @($table.ToArray()) -Depth 3
+    Set-Content -LiteralPath $RowsPath -Value $json -Encoding utf8
+    exit 0
 }
 
 # ---------------------------------------------------------------------------
@@ -489,7 +619,7 @@ foreach ($pd in $probeDirs) {
 # ---------------------------------------------------------------------------
 $total = $table.Count
 $pass = @($table | Where-Object { $_.Status -eq 'PASS' -or $_.Status -eq 'PASS_NUM' }).Count
-$fail = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC') }).Count
+$fail = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') }).Count
 $na = @($table | Where-Object { $_.Status -like 'ORACLE*' -or $_.Status -eq 'DRIVER' -or $_.Status -eq 'ORACLE_ERR' }).Count
 $other = $total - $pass - $fail - $na
 
@@ -500,9 +630,18 @@ Write-Host ("=" * 100)
 $byProbe = $table | Group-Object Probe | Sort-Object Name
 foreach ($g in $byProbe) {
     $p = @($g.Group | Where-Object { $_.Status -in @('PASS', 'PASS_NUM') }).Count
-    $f = @($g.Group | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC') }).Count
+    $f = @($g.Group | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') }).Count
     $n = @($g.Group | Where-Object { $_.Status -like 'ORACLE*' -or $_.Status -eq 'DRIVER' -or $_.Status -eq 'ORACLE_ERR' }).Count
-    Write-Host ("  {0,-16} pass={1,-3} fail={2,-3} na={3}" -f $g.Name, $p, $f, $n)
+    Say ("  {0,-16} pass={1,-3} fail={2,-3} na={3}" -f $g.Name, $p, $f, $n)
+}
+
+$failRows = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') })
+if ($failRows.Count -gt 0) {
+    Write-Host ""
+    Write-Host "FAILURES:" -ForegroundColor Red
+    foreach ($r in $failRows) {
+        Write-Host ("  {0} {1} {2} | dd=[{3}] ours=[{4}] {5}" -f $r.Probe, $r.Check, $r.Status, (Shorten $r.Oracle 70), (Shorten $r.Ours 70), $r.Note) -ForegroundColor Red
+    }
 }
 
 $tsvPath = Join-Path $root 'results.tsv'

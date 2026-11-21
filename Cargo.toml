@@ -11,3 +11,15 @@ md-5 = "0.10"
 sha1 = "0.10"
 png = "0.17"
 serde_json = { version = "1", features = ["preserve_order"] }
+
+# Debug/iteration build: `cargo build --profile fast` -> target/fast/byond-dmb.exe.
+# An edit rebuilds in about 2 s instead of about 24 s (release), and the
+# differential suite runs just as fast with it (probe time is dm.exe and process
+# start-up). It keeps dev's overflow checks and debug assertions, so an overflow
+# that release silently wraps panics here with a file:line backtrace. Use release
+# for /tg/station boots and anything timing-sensitive.
+[profile.fast]
+inherits = "dev"
+opt-level = 0
+debug = "line-tables-only"
+incremental = true

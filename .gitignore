@@ -1,4 +1,6 @@
 /target/
+# Cached builds of other revisions (tools/scripts/at_rev.py).
+/.worktrees/
 /graphify-out/
 
 # DreamMaker/DreamDaemon outputs in test worlds: the harnesses recompile them with dm.exe.
@@ -25,6 +27,7 @@ __pycache__/
 # Test-harness output, regenerated on every run (see AGENTS.md, "Tests"). Every developer
 # has BYOND, so dd.exe oracles are generated locally like .dmb files, never committed.
 /tests/probes_diff/*/oracle_*.txt
+/tests/probes_diff/*/oracle_*.key
 /tests/probes_diff/*/dd_stdout.txt
 /tests/probes_diff/*/dd_stderr.txt
 /tests/probes_diff/*/compile_stdout.txt

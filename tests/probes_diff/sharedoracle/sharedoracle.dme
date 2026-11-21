@@ -1,0 +1,3 @@
+#define PROBE "sharedoracle"
+#include "sharedoracle.dm"
+#include "../_shared/oracle.dm"

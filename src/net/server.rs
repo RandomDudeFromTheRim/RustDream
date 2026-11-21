@@ -2338,6 +2338,9 @@ impl Server {
         // them once the client's own eye frame has gone out.
         c.send_frames(mob_frames);
         c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, player_appid));
+        // One line per connection: the point from which the client has the map,
+        // which tests wait for before sending input (tests/live).
+        eprintln!("[net] world burst sent to {}", c.addr);
         c.last_keepalive = Instant::now();
         c.held.clear();
         c.held_by_object.clear();

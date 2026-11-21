@@ -127,6 +127,7 @@ pub(crate) struct WorldState {
     pub(crate) dynamic_fields: RefCell<HashMap<u32, Val>>,
     pub(crate) time_id: u32,
     pub(crate) timeofday_id: u32,
+    pub(crate) realtime_id: u32,
     pub(crate) tick_lag_id: u32,
     pub(crate) tick_usage_id: u32,
     pub(crate) fps_id: u32,
@@ -208,8 +209,22 @@ impl WorldState {
         (secs * 10) as f32
     }
 
+    /// BYOND's `world.realtime`: deciseconds since 00:00:00 GMT, 2000-01-01 (the
+    /// BYOND era). As in dd.exe it is a float, so it is only accurate to a few
+    /// seconds.
+    fn realtime() -> f32 {
+        const BYOND_EPOCH_UNIX: u64 = 946_684_800;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            - BYOND_EPOCH_UNIX as f64;
+        (secs * 10.0) as f32
+    }
+
     pub(crate) fn get(&self, id: u32) -> Val {
         match id {
+            id if id == self.realtime_id => Val::num(Self::realtime()),
             id if id == self.time_id => Val::num(self.time.get() as f32),
             id if id == self.timeofday_id => Val::num(Self::realtimeofday()),
             id if id == self.tick_lag_id => Val::num(self.tick_lag.get()),
