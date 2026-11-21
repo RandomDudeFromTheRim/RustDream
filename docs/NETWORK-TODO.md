@@ -9,7 +9,7 @@ state and suite results).
 |---|---|
 | `/world/Error` for uncaught errors and `throw` | `tests/probes_diff/worlderror` 4/4 vs dd.exe |
 | Movement through `Move()`/`step()` | `tests/probes_diff/moveprobe` 7/7 vs dd.exe |
-| `0x0026` appearance layout | 9 captured records rebuilt byte-for-byte (`src/net/appearance.rs` tests) |
+| `0x0026` appearance layout | 9 captured records decoded and re-encoded byte-for-byte; every field and var-tail bit in DD's order and send conditions (`src/net/appearance.rs` tests) |
 | `0x0007` initial frame | byte-for-byte vs `WORLDSTATE_INIT` |
 | `0x0007` movement frames (4 dirs) | byte-for-byte vs the four captures |
 | `0x0061` / `0x0020` framing | byte-for-byte vs captures; `0x0020` cells are area **indices** |

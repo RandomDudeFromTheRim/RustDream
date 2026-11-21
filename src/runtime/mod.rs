@@ -4,7 +4,7 @@ mod appearance;
 mod arith;
 mod builtins;
 mod client;
-mod colors;
+pub(crate) mod colors;
 mod dispatch;
 mod errors;
 mod execute;

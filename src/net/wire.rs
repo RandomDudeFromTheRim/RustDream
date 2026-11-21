@@ -7,7 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::appearance::{appearance, short_label, AppearanceParams, AppearanceVars};
+use super::appearance::{
+    appearance, color_matrix, short_label, AppearanceParams, AppearanceRecord, ColorValue,
+    MatrixEntry, IDENTITY_TRANSFORM,
+};
 use super::bytes::Writer;
 use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
 use super::resource::res_id;
@@ -34,6 +37,7 @@ struct VisualKey {
     icon_state: String,
     dir: u8,
     layer_bits: u32,
+    opaque: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -624,26 +628,178 @@ fn text_any_live(vm: &Vm<'_>, id: u32, name: &str) -> String {
     text_of(vm, field_any_live(vm, id, name))
 }
 
-fn color_any(vm: &Vm<'_>, id: u32) -> Option<[u8; 4]> {
+/// The plain colour word an atom's `color` and `alpha` give: RGB from a colour
+/// string (any form `rgb()` and the colour names accept), alpha from `alpha`
+/// when it is set, else from the string's alpha, else opaque.
+fn color_any(vm: &Vm<'_>, id: u32) -> [u8; 4] {
+    let mut rgba = [255u8; 4];
     let text = text_any(vm, id, "color");
-    let hex = text.strip_prefix('#')?;
-    let byte = |at: usize| -> Option<u8> { u8::from_str_radix(hex.get(at..at + 2)?, 16).ok() };
-    match hex.len() {
-        6 => Some([byte(0)?, byte(2)?, byte(4)?, 255]),
-        8 => Some([byte(0)?, byte(2)?, byte(4)?, byte(6)?]),
-        _ => None,
+    if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
+        rgba[..3].copy_from_slice(&rgb.to_be_bytes()[1..]);
+        if let Some(alpha) = alpha {
+            rgba[3] = alpha;
+        }
+    }
+    if let Some(alpha) = number_any(vm, id, "alpha") {
+        rgba[3] = alpha.clamp(0.0, 255.0) as u8;
+    }
+    rgba
+}
+
+/// `color = list(...)`: the colour matrix (or the plain colour it reduces to).
+fn color_value_any(vm: &Vm<'_>, id: u32, rgba: [u8; 4]) -> Option<ColorValue> {
+    let value = field_any(vm, id, "color").filter(|v| v.tag == 0x28)?;
+    let lists = vm.dmlists.borrow();
+    let items = lists.get(value.data as usize)?;
+    let entries: Vec<MatrixEntry> = items.iter().map(|item| match item.tag {
+        0x2a => MatrixEntry::Num(item.as_f32()),
+        0x06 | 0x0d => MatrixEntry::Color(crate::runtime::colors::parse(&vm.string_of(item.data))
+            .map(|(rgb, alpha)| {
+                let b = rgb.to_be_bytes();
+                ([b[1], b[2], b[3]], alpha)
+            })),
+        0x28 => MatrixEntry::Row(lists.get(item.data as usize).map(|row| row.iter()
+            .map(|v| if v.tag == 0x2a { v.as_f32() } else { 0.0 }).collect()).unwrap_or_default()),
+        _ => MatrixEntry::Other,
+    }).collect();
+    color_matrix(&entries, rgba)
+}
+
+/// The atom's `transform`: the six components (a..f) of its `/matrix`, or
+/// `None` for the identity, which the record does not send.
+fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
+    let matrix = field_any(vm, id, "transform").filter(|v| v.tag == 0x29)?;
+    let mut out = IDENTITY_TRANSFORM;
+    for (slot, name) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
+        if let Some(value) = number_any(vm, matrix.data, name) {
+            *slot = value;
+        }
+    }
+    (out != IDENTITY_TRANSFORM).then_some(out)
+}
+
+fn clamp_i8(v: f32) -> i8 {
+    v.clamp(-128.0, 127.0) as i8
+}
+
+fn clamp_i16(v: f32) -> i16 {
+    v.clamp(-32768.0, 32767.0) as i16
+}
+
+/// Fill an appearance record's text fields, word and variable tail from the
+/// live atom. A var that is not set anywhere (own field or class default)
+/// keeps the record's template value, which is that var's built-in default.
+fn fill_live_record(vm: &Vm<'_>, id: u32, record: &mut AppearanceRecord) {
+    record.suffix = text_any(vm, id, "suffix");
+    let text = text_any(vm, id, "text");
+    if !text.is_empty() {
+        record.text = text;
+    }
+    record.maptext = text_any(vm, id, "maptext");
+    for (slot, name) in record.maptext_size.iter_mut().zip(["maptext_width", "maptext_height"]) {
+        if let Some(v) = number_any(vm, id, name) {
+            *slot = v.clamp(0.0, 65535.0) as u16;
+        }
+    }
+    for (slot, name) in record.maptext_offset.iter_mut().zip(["maptext_x", "maptext_y"]) {
+        if let Some(v) = number_any(vm, id, name) {
+            *slot = clamp_i16(v);
+        }
+    }
+    record.word = live_word(vm, id, record.word);
+
+    let v = &mut record.vars;
+    if let Some(n) = number_any(vm, id, "infra_luminosity") {
+        v.infra_luminosity = clamp_i8(n) as u8;
+    }
+    if let Some(n) = number_any(vm, id, "luminosity") {
+        v.luminosity = clamp_i8(n);
+    }
+    if let Some(n) = number_any(vm, id, "invisibility") {
+        v.invisibility = clamp_i8(n) as u8;
+    }
+    v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
+        .map(|name| hud_number(vm, id, name).map_or(0, clamp_i16));
+    if let Some(glide) = hud_number(vm, id, "glide_size") {
+        v.glide_size = glide.abs();
+    }
+    v.transform = transform_any(vm, id);
+    let rgba = color_any(vm, id);
+    match color_value_any(vm, id, rgba) {
+        Some(ColorValue::Matrix(m)) => {
+            v.color = [255, 255, 255, rgba[3]];
+            v.color_matrix = Some(m);
+        }
+        Some(ColorValue::Plain(c)) => v.color = c,
+        None => v.color = rgba,
+    }
+    if let Some(n) = hud_number(vm, id, "blend_mode") {
+        v.blend_mode = n.clamp(0.0, 255.0) as u8;
+    }
+    if let Some(n) = hud_number(vm, id, "plane") {
+        v.plane = clamp_i16(n);
+    }
+    v.render_source = text_any(vm, id, "render_source");
+    v.render_target = text_any(vm, id, "render_target");
+    if let Some(n) = number_any(vm, id, "vis_flags") {
+        v.vis_flags = n.clamp(0.0, 65535.0) as u16;
+    }
+    if let Some(n) = number_any(vm, id, "appearance_flags") {
+        v.flags2 = (v.flags2 & !1) | ((n.clamp(0.0, 65535.0) as u32 >> 11) & 1);
+    }
+    for (slot, name) in v.icon_wz.iter_mut().zip(["icon_w", "icon_z"]) {
+        if let Some(n) = number_any(vm, id, name) {
+            *slot = clamp_i16(n);
+        }
+    }
+    if has_filters(vm, id) {
+        warn_filters_unsent();
     }
 }
 
-/// DM matrices store their six components on the object under single-letter
-/// names. Read whichever spelling the DMB interned.
-fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
-    let candidates = ["a", "b", "c", "d", "e", "f"];
-    let mut out = [0.0; 6];
-    for (slot, name) in candidates.iter().enumerate() {
-        out[slot] = hud_number(vm, id, name)?;
+fn has_filters(vm: &Vm<'_>, id: u32) -> bool {
+    field_any(vm, id, "filters")
+        .filter(|v| v.tag == 0x28)
+        .is_some_and(|v| vm.dmlists.borrow().get(v.data as usize).is_some_and(|l| !l.is_empty()))
+}
+
+fn warn_filters_unsent() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| eprintln!(
+        "[rustyond] atom filters are not sent in 0x0026 yet (filter parameter slots unmapped); \
+         DreamSeeker draws these atoms unfiltered"
+    ));
+}
+
+/// The appearance word bits a live atom's vars set: bit 0 from `opacity`,
+/// bit 1 from `density`, bits 12-13 from `mouse_opacity` (stored as value - 1), bits 21-31 from
+/// `appearance_flags` bits 0-10. A var that is not set keeps `base`.
+///
+/// `appearance_flags` is ORed in rather than replacing bits 21-31: a screen
+/// object's base is its compiled class word, whose flag bits rustyond's class
+/// defaults do not always carry in large-id DMBs. [rustyond] A runtime clear
+/// of a compiled flag on a screen object therefore still shows the flag.
+fn live_word(vm: &Vm<'_>, id: u32, base: u32) -> u32 {
+    let mut word = base;
+    if let Some(opacity) = number_any(vm, id, "opacity") {
+        word = (word & !1) | u32::from(opacity != 0.0);
     }
-    Some(out)
+    if let Some(density) = number_any(vm, id, "density") {
+        word = (word & !2) | (u32::from(density != 0.0) << 1);
+    }
+    if let Some(mouse) = number_any(vm, id, "mouse_opacity") {
+        let encoded = (i32::from(clamp_i8(mouse)) - 1) as u32 & 3;
+        word = (word & !0x3000) | (encoded << 12);
+    }
+    if let Some(flags) = number_any(vm, id, "appearance_flags") {
+        word |= (flags.clamp(0.0, 65535.0) as u32 & 0x7ff) << 21;
+    }
+    word
+}
+
+/// Encode a live atom's record over a kind template.
+fn live_record_body(vm: &Vm<'_>, record: &AppearanceRecord) -> Vec<u8> {
+    record.encode([vm.world.tile_w, vm.world.tile_h])
 }
 
 /// Collect the procpath values in a DM `verbs` list. Stock DD puts these ids in
@@ -779,6 +935,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         icon_state: &str,
         dir: u8,
         layer: f32,
+        opaque: bool,
     ) -> VisualKey {
         VisualKey {
             kind,
@@ -787,9 +944,12 @@ impl<'a, 'b> Builder<'a, 'b> {
             icon_state: icon_state.to_owned(),
             dir,
             layer_bits: layer.to_bits(),
+            opaque,
         }
     }
 
+    /// `opaque` sets bit 0 of the appearance word: DreamSeeker computes line
+    /// of sight from it.
     fn put_visual(
         &mut self,
         appid: u32,
@@ -801,9 +961,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         layer: f32,
         verbs: &[u16],
         visible: bool,
+        opaque: bool,
     ) -> u32 {
         self.by_key.insert(
-            Self::visual_key(kind, &name, icon, &icon_state, dir, layer),
+            Self::visual_key(kind, &name, icon, &icon_state, dir, layer, opaque),
             appid,
         );
         // Every visual key owns one body. Hidden atoms keep theirs in the
@@ -816,8 +977,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             return appid;
         }
         let short = short_label(kind, &icon_state, &name);
+        let template = template(kind, dir);
+        let word = AppearanceRecord::template(template)
+            .map(|r| (r.word & !1) | u32::from(opaque));
         let body = appearance(&AppearanceParams {
-            template: template(kind, dir),
+            template,
             id: appid,
             name: &name,
             icon,
@@ -826,6 +990,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             dir,
             layer: Some(layer),
             verbs,
+            aflags: word,
             ..Default::default()
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
         if let Some(slot) = self.appearances.iter_mut().find(|(id, _)| *id == appid) {
@@ -847,10 +1012,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         layer: f32,
         verbs: &[u16],
         visible: bool,
+        opaque: bool,
     ) -> u32 {
-        let key = Self::visual_key(kind, &name, icon, &icon_state, dir, layer);
+        let key = Self::visual_key(kind, &name, icon, &icon_state, dir, layer, opaque);
         let appid = self.by_key.get(&key).copied().unwrap_or_else(|| self.alloc_appid());
-        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible)
+        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible, opaque)
     }
 
     /// Appearance 0 is the implicit default `/turf`. Stock only puts its
@@ -863,6 +1029,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         // Appearance 0 is `world.turf`, not a bare `/turf`: stock sends the
         // default turf's own name and icon (a world with `turf = /turf/floor`
         // gets a "floor" body for id 0).
+        let opaque = self.default_turf_instance
+            .and_then(|id| number_any(self.vm, id, "opacity"))
+            .is_some_and(|v| v != 0.0);
         let (name, icon, icon_state, layer) = match self.default_turf_instance {
             Some(id) => {
                 let class_name = object_class_id(self.vm, id)
@@ -883,7 +1052,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             None => ("turf".to_string(), 0xffff, String::new(), default_layer(0x0a)),
         };
-        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible)
+        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible, opaque)
     }
 
     /// Appearance 1 is always the implicit default `/area`, even when no cell
@@ -901,6 +1070,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     default_layer(0x0b),
                     &[],
                     true,
+                    false,
                 );
             }
             return 1;
@@ -916,6 +1086,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             default_layer(0x0b),
             &[],
             visible,
+            false,
         )
     }
 
@@ -955,51 +1126,21 @@ impl<'a, 'b> Builder<'a, 'b> {
         if invisibility.map(|v| v != 0.0).unwrap_or(false) {
             wire_flags &= !0x4;
         }
-        let aflags = Some(wire_flags);
-        // TILE_MOVER is compiled into a separate var bit and travels in the
-        // variable tail rather than the appearance word.
-        let tile_mover = number_any(self.vm, object_id, "appearance_flags")
-            .map(|v| (v as u32) & 0x800 != 0)
-            .unwrap_or(false);
+        let mut record = AppearanceRecord::template(template(kind, dir))?;
+        record.id = appid;
+        record.name = name;
+        record.icon = icon;
+        record.icon_state = icon_state;
+        record.text = short;
+        record.dir = dir;
+        record.layer = layer;
+        record.word = wire_flags;
         // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
-        let screen_loc = text_any_live(self.vm, object_id, "screen_loc");
-        let render_source = text_any(self.vm, object_id, "render_source");
-        let render_target = text_any(self.vm, object_id, "render_target");
-        let pixel = [
-            hud_number(self.vm, object_id, "pixel_x").unwrap_or(0.0) as i16,
-            hud_number(self.vm, object_id, "pixel_y").unwrap_or(0.0) as i16,
-            hud_number(self.vm, object_id, "pixel_w").unwrap_or(0.0) as i16,
-            hud_number(self.vm, object_id, "pixel_z").unwrap_or(0.0) as i16,
-        ];
-        let transform = transform_any(self.vm, object_id);
-        let vars = AppearanceVars {
-            alpha: hud_number(self.vm, object_id, "alpha").map(|v| v as u8).filter(|&v| v != 255),
-            invisibility: invisibility.map(|v| v as u8).filter(|&v| v != 0),
-            pixel: (pixel != [0; 4]).then_some(pixel),
-            glide_size: hud_number(self.vm, object_id, "glide_size"),
-            transform: transform.filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-            color: color_any(self.vm, object_id).filter(|c| *c != [255, 255, 255, 255]),
-            blend_mode: hud_number(self.vm, object_id, "blend_mode").map(|v| v as u8).filter(|&v| v != 0),
-            plane: hud_number(self.vm, object_id, "plane").map(|v| v as i16).filter(|&v| v != 0),
-            tile_mover,
-            render_source: &render_source,
-            render_target: &render_target,
-        };
-        let verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"));
-        appearance(&AppearanceParams {
-            template: template(kind, dir),
-            id: appid,
-            name: &name,
-            icon,
-            icon_state: &icon_state,
-            short: &short,
-            dir,
-            layer: Some(layer),
-            verbs: &verbs,
-            aflags,
-            screen_loc: Some(&screen_loc),
-            vars: Some(&vars),
-        })
+        record.screen_loc = text_any_live(self.vm, object_id, "screen_loc");
+        record.verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"))
+            .into_iter().map(u32::from).collect();
+        fill_live_record(self.vm, object_id, &mut record);
+        Some(live_record_body(self.vm, &record))
     }
 
     /// Build one live `/client/screen` entry. Stock DD keeps a fresh appid for
@@ -1060,7 +1201,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         let verbs = verb_ids(self.vm, field_any(self.vm, id, "verbs"));
         drop(objects);
         let visible = self.visible_objects.contains(&id);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible);
+        let opaque = number_any(self.vm, id, "opacity").is_some_and(|v| v != 0.0);
+        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible, opaque);
         self.by_object.insert(id, appid);
         appid
     }
@@ -1184,6 +1326,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     let tile_w = vm.world.tile_w;
     let tile_h = vm.world.tile_h;
     let map_format = vm.world.map_format;
+    // DD fixes the record's verb id width once, when the DMB loads.
+    super::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
     // Stock uses the lazy-eye camera descriptor (48) only when the map fits
     // the viewport. Isometric maps suppress inview camera extras, but keep the
     // normal projection descriptor (3) on a scrolling grid.
@@ -1473,6 +1617,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         0.0,
         &client_verbs,
         true,
+        false,
     );
     // Stock reserves two ids between the client and the player's boot
     // appearance. The first is also the allocator's first post-login id (6 in a
@@ -1627,58 +1772,23 @@ pub fn map_appearance_body(
     let dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
     let layer = number_any(vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
     let short = short_label(kind, &icon_state, &name);
-    let verbs = verb_ids(vm, field_any(vm, object_id, "verbs"));
-    let render_source = text_any(vm, object_id, "render_source");
-    let render_target = text_any(vm, object_id, "render_target");
-    let pixel = [
-        hud_number(vm, object_id, "pixel_x").unwrap_or(0.0) as i16,
-        hud_number(vm, object_id, "pixel_y").unwrap_or(0.0) as i16,
-        hud_number(vm, object_id, "pixel_w").unwrap_or(0.0) as i16,
-        hud_number(vm, object_id, "pixel_z").unwrap_or(0.0) as i16,
-    ];
-    let transform = transform_any(vm, object_id);
-    let invisibility = number_any(vm, object_id, "invisibility");
-    let vars = AppearanceVars {
-        alpha: hud_number(vm, object_id, "alpha").map(|v| v as u8).filter(|&v| v != 255),
-        invisibility: invisibility.map(|v| v as u8).filter(|&v| v != 0),
-        pixel: (pixel != [0; 4]).then_some(pixel),
-        glide_size: hud_number(vm, object_id, "glide_size"),
-        transform: transform.filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-        color: color_any(vm, object_id).filter(|c| *c != [255, 255, 255, 255]),
-        blend_mode: hud_number(vm, object_id, "blend_mode").map(|v| v as u8).filter(|&v| v != 0),
-        plane: hud_number(vm, object_id, "plane").map(|v| v as i16).filter(|&v| v != 0),
-        tile_mover: number_any(vm, object_id, "appearance_flags")
-            .map(|v| (v as u32) & 0x800 != 0).unwrap_or(false),
-        render_source: &render_source,
-        render_target: &render_target,
-    };
-    let has_vars = vars.alpha.is_some()
-        || vars.invisibility.is_some()
-        || vars.pixel.is_some()
-        || vars.glide_size.is_some()
-        || vars.transform.is_some()
-        || vars.color.is_some()
-        || vars.blend_mode.is_some()
-        || vars.plane.is_some()
-        || vars.tile_mover
-        || !render_source.is_empty()
-        || !render_target.is_empty();
-    appearance(&AppearanceParams {
-        template: template(kind, dir),
-        id: appid,
-        name: &name,
-        icon,
-        icon_state: &icon_state,
-        short: &short,
-        dir,
-        layer: Some(layer),
-        verbs: &verbs,
-        // The obstacle template carries a direction bit that stock's live map
-        // `/obj` appearances do not set; captured adds use the plain atom flags.
-        aflags: (kind == 0x09).then_some(0x04),
-        vars: has_vars.then_some(&vars),
-        ..Default::default()
-    })
+    let mut record = AppearanceRecord::template(template(kind, dir))?;
+    record.id = appid;
+    record.name = name;
+    record.icon = icon;
+    record.icon_state = icon_state;
+    record.text = short;
+    record.dir = dir;
+    record.layer = layer;
+    record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs")).into_iter().map(u32::from).collect();
+    // The obstacle template's word carries a density bit that stock's live map
+    // `/obj` appearances do not have by default; captured adds use the plain
+    // visible word, and the live vars add the rest.
+    if kind == 0x09 {
+        record.word = 0x04;
+    }
+    fill_live_record(vm, object_id, &mut record);
+    Some(live_record_body(vm, &record))
 }
 
 /// Read one client's live `screen` list into generated HUD frames.
@@ -1800,27 +1910,20 @@ pub fn live_mob_appearance(
     let icon_state = text_of(vm, field_any(vm, mob, "icon_state"));
     let icon = icon_ordinal_for(vm, resources, field_any(vm, mob, "icon"));
     let layer = num_of(field_any(vm, mob, "layer"), 4.0);
-    let verbs = verb_ids(vm, field_any(vm, mob, "verbs"));
-    let flags = field_any(vm, mob, "appearance_flags")
-        .filter(|value| value.tag == 0x2a)
-        .map(|value| value.as_f32())
-        .filter(|value| value.is_finite() && *value != 0.0)
-        .map(|value| value as u32)
-        .unwrap_or(6);
     let short = short_label(0x08, &icon_state, &name);
-    appearance(&AppearanceParams {
-        template: world::APP_MOB,
-        id: appid,
-        name: &name,
-        icon,
-        icon_state: &icon_state,
-        short: &short,
-        dir,
-        layer: Some(layer),
-        verbs: &verbs,
-        aflags: Some(flags),
-        ..Default::default()
-    })
+    let mut record = AppearanceRecord::template(world::APP_MOB)?;
+    record.id = appid;
+    record.name = name;
+    record.icon = icon;
+    record.icon_state = icon_state;
+    record.text = short;
+    record.dir = dir;
+    record.layer = layer;
+    record.verbs = verb_ids(vm, field_any(vm, mob, "verbs")).into_iter().map(u32::from).collect();
+    // The same word the boot player record and the `0x0007` eye block use.
+    record.word = eye_flags(vm, mob);
+    fill_live_record(vm, mob, &mut record);
+    Some(live_record_body(vm, &record))
 }
 
 impl WireWorld {
