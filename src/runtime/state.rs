@@ -1477,6 +1477,12 @@ pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 /// tag, so give it a class id outside the class table.
 pub(crate) const SOUND_CLASS_TAG: u32 = u32::MAX - 1;
 
+/// Class id of a `/client` in a world whose DMB never declares `/client` (no
+/// procs or vars on it). BYOND still gives every connection a client object;
+/// this id sits outside the class table like `DELETED_CLASS`, so lookups find
+/// no DM procs or defaults and fall through to the built-in client behaviour.
+pub(crate) const BUILTIN_CLIENT_CLASS: u32 = u32::MAX - 2;
+
 /// The identity of an object that came from a BYOND built-in type rather than a
 /// DMB class. Those types are compiled as a type-path value, so they have no
 /// class id; `tag` is the value tag (`0x24`) and `path` the type path.

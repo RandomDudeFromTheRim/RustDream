@@ -51,7 +51,8 @@ const NOOP_BUILTINS: &[(&str, &[&str])] = &[
         "MouseMove", "MouseUp", "MouseWheel", "Entered", "Exited", "Crossed", "Uncrossed", "Stat",
     ]),
     ("/atom/movable", &["Bump"]),
-    ("/world", &["Topic", "Tick", "Profile"]),
+    // The default `/world/New` does nothing a DM program can observe.
+    ("/world", &["New", "Topic", "Tick", "Profile"]),
 ];
 
 fn table_has(table: &[(&str, &[&str])], class_path: &str, name: &str) -> bool {

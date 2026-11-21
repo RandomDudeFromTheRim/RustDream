@@ -249,8 +249,21 @@ fn start_client(
     force_route: bool,
     launch_route: bool,
 ) -> Option<u32> {
-    let client_class = vm.class_paths.iter().position(|p| p == "/client")? as u32;
-    let client_id = make_object(vm, client_class)?;
+    // A world that never declares `/client` has no class for it; BYOND still
+    // creates a built-in client, which this id stands for.
+    let client_class = vm.class_paths.iter().position(|p| p == "/client")
+        .map_or(runtime::BUILTIN_CLIENT_CLASS, |index| index as u32);
+    let client_id = if client_class == runtime::BUILTIN_CLIENT_CLASS {
+        let mut fields: HashMap<u32, Val> = HashMap::new();
+        // Tag 0x3B with data 0 is the built-in `/client` type path.
+        fields.insert(vm.type_field, Val { tag: 0x3b, data: 0 });
+        let mut objects = vm.objects.borrow_mut();
+        let id = objects.len() as u32;
+        objects.push(ObjSlot { class_id: client_class, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
+        id
+    } else {
+        make_object(vm, client_class)?
+    };
     let client = Val::object(client_id);
     vm.init_client_builtin_fields(client);
     let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
@@ -280,8 +293,19 @@ fn start_client(
     let new_proc = vm.proc_index.get("/client/New")
         .or_else(|| vm.proc_index.get("/client/proc/New"))
         .copied()
-        .or_else(|| vm.find_new_proc(client_class))?;
-    match vm.call_as(new_proc, vec![Val::null()], 0, client, usr) {
+        .or_else(|| vm.find_new_proc(client_class));
+    // Without a DM `/client/New`, BYOND's built-in one still binds the mob and
+    // calls its `Login()`.
+    let result = match new_proc {
+        Some(proc) => vm.call_as(proc, vec![Val::null()], 0, client, usr),
+        None => {
+            let mut frame = vm.standalone_frame(client, 0);
+            frame.usr = usr;
+            vm.client_builtin("New", client, &[Val::null()], &frame, 0)
+                .unwrap_or(Ok(Val::null()))
+        }
+    };
+    match result {
         Ok(_) => eprintln!(
             "[net] /client/New started connection={} object={client_id}",
             login.connection

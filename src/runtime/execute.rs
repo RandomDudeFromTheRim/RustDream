@@ -4269,6 +4269,9 @@ impl<'a> Vm<'a> {
 
     /// True when the class is `/client` or derives from it.
     pub(crate) fn class_is_client(&self, class: u32) -> bool {
+        if class == super::state::BUILTIN_CLIENT_CLASS {
+            return true;
+        }
         let mut class = class;
         for _ in 0..64 {
             if self.class_paths.get(class as usize).is_some_and(|p| p == "/client") {
