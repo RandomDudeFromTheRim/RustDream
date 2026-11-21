@@ -336,6 +336,267 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// BYOND's text-to-type lookup (`text2path`, `call("/proc/p")`): a class path, or a
+    /// proc or verb declared at exactly that path (`/T/proc/p`, `/T/verb/v`, `/proc/p`).
+    /// An override written `/T/p` or an inherited `/Sub/proc/p` is no path of its own.
+    pub(crate) fn text_to_path(&self, text: &str) -> Val {
+        let found = {
+            let mut index = self.class_index.borrow_mut();
+            if index.is_empty() {
+                for (i, path) in self.class_paths.iter().enumerate() {
+                    index.entry(path.clone()).or_insert(i);
+                }
+            }
+            index.get(text).copied()
+        };
+        if let Some(i) = found {
+            return Val { tag: self.class_tags_rc[i], data: i as u32 };
+        }
+        let declared = text.contains("/proc/") || text.contains("/verb/");
+        match self.proc_index.get(text) {
+            Some(&i) if declared && self.proc_paths.get(i).is_some_and(|p| p == text) => Val { tag: 0x26, data: i as u32 },
+            _ => Val::null(),
+        }
+    }
+
+    /// istype(v, ty) for a type value `ty`.
+    pub(crate) fn istype_value(&self, f: &Frame, v: Val, ty: Val) -> bool {
+        if ty.tag == 0x59 {
+            // /vector and /alist share the tag; the class says which.
+            if self.class_paths.get(ty.data as usize).is_some_and(|p| p == "/alist") {
+                v.tag == 0x28 && f.lists().is_alist(v.data)
+            } else {
+                v.tag == VEC_TAG
+            }
+        } else if ty.tag == 0x28 {
+            // `/list` type, as pushed for istype(x, /list) and for the implicit
+            // form istype(L) on a `var/list/L`. Only list values match, as in
+            // islist() and IsList; dd.exe 516.1667 gives 0 for text and null, and
+            // for an alist.
+            v.tag == 0x28 && !f.lists().is_alist(v.data)
+        } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
+            self.is_object_type(f, v, ty)
+        } else {
+            v.tag != 0
+        }
+    }
+
+    /// round(), ceil(), trunc() and fract(): numbers (null and other values as 0) and
+    /// each component of a vector.
+    fn map_components(&self, v: Val, op: fn(f32) -> f32) -> Val {
+        if let Some(vec) = vector_of(self, v) {
+            return push_vector(self, vec.dim, [op(vec.x), op(vec.y), op(vec.z)]);
+        }
+        let x = if v.tag == 0x06 { 0.0 } else { v.as_f32() };
+        Val::num(op(x))
+    }
+
+    /// `x ** 2` / `x ** -1`, compiled as their own opcodes: a datum's operator**(exp),
+    /// `None` for numbers and null, else `type mismatch`.
+    fn pow_operand(&self, f: &Frame, v: Val, exp: f32, depth: usize) -> Result<Option<Val>, String> {
+        if matches!(v.tag, 0x2A | 0x00) {
+            return Ok(None);
+        }
+        if let Some(r) = self.call_operator(f, v, "**", Val::num(exp), depth)? {
+            return Ok(Some(r));
+        }
+        Err(format!("type mismatch: {} ** {exp}", self.operand_text(f, v)))
+    }
+
+    /// Vector arithmetic: `+`/`-` of two vectors, `*`/`/` by a number or another vector
+    /// (piecewise; a 0 numerator gives 0). The dimension is the larger one. `None` when
+    /// the operands are not one of these forms.
+    pub(crate) fn vector_arith(&self, symbol: &str, a: Val, b: Val) -> Option<Val> {
+        let va = vector_of(self, a)?;
+        let div = |x: f32, y: f32| if x == 0.0 { 0.0 } else { x / y };
+        if let Some(vb) = vector_of(self, b) {
+            let dim = va.dim.max(vb.dim);
+            let r = match symbol {
+                "+" => [va.x + vb.x, va.y + vb.y, va.z + vb.z],
+                "-" => [va.x - vb.x, va.y - vb.y, va.z - vb.z],
+                "*" => [va.x * vb.x, va.y * vb.y, va.z * vb.z],
+                "/" => [div(va.x, vb.x), div(va.y, vb.y), div(va.z, vb.z)],
+                _ => return None,
+            };
+            return Some(push_vector(self, dim, r));
+        }
+        if b.tag != 0x2A {
+            return None;
+        }
+        let k = b.as_f32();
+        let r = match symbol {
+            "*" => [va.x * k, va.y * k, va.z * k],
+            "/" => [va.x / k, va.y / k, va.z / k],
+            _ => return None,
+        };
+        Some(push_vector(self, va.dim, r))
+    }
+
+    /// `new /list(a, b, ...)`: a list of `dims[0]` lists of `dims[1]` ... nulls.
+    fn dimensional_list(&self, f: &Frame, dims: &[usize]) -> Val {
+        let items = match dims {
+            [] => Vec::new(),
+            [n] => vec![Val::null(); *n],
+            [n, rest @ ..] => (0..*n).map(|_| self.dimensional_list(f, rest)).collect(),
+        };
+        let id = f.push_list(items);
+        Val { tag: 0x28, data: id }
+    }
+
+    /// The legacy sound sends (0x06, 0xd5): play `file` on the target's clients.
+    fn send_legacy_sound(&self, target: Val, file: Val, repeat: bool, wait: bool, channel: f32, volume: f32) {
+        use super::super::net::messages::SoundFields;
+        if !matches!(file.tag, 0x27 | 0x0c) {
+            return;
+        }
+        let Some(clients) = self.wire_targets(&target) else { return };
+        let fields = SoundFields {
+            resource_id: file.data,
+            repeat: u8::from(repeat),
+            wait: u8::from(wait),
+            channel: channel.clamp(0.0, 255.0) as u8,
+            channel_wide: (channel > 255.0).then(|| channel.clamp(0.0, 1024.0) as u16),
+            volume: volume.clamp(0.0, 1024.0) as u16,
+            pan: 0,
+            frequency: 1.0,
+            priority: 0,
+            status: 0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            falloff: 0.0,
+        };
+        self.outbound.borrow_mut().push(Outbound::Sound { clients, sound: fields });
+    }
+
+    /// `call_ext(lib, func)(args)` (0x116, and 0x117 with an arglist's items).
+    fn call_ext(&self, library: Val, function: Val, args: &[Val]) -> Val {
+        let function = self.render_val(&function);
+        let library = self.render_val(&library);
+        let file_name = library.rsplit(['/', '\\']).next().unwrap_or("");
+        let debug_callext = self.debug.callext;
+        let val_path = |v: &Val| -> String {
+            if v.tag == 0x06 || v.tag == 0x27 {
+                self.string_of(v.data)
+            } else {
+                self.render_val(v)
+            }
+        };
+        // Real native library first (see runtime/native.rs). DM passes every
+        // argument as text; strings and file references pass their raw path.
+        let rendered: Vec<String> = args.iter().map(&val_path).collect();
+        // DM_DEBUG_CALLEXT=1: show each argument (its value tag and the text
+        // actually passed) and the result, truncated, to compare with what
+        // DreamDaemon would pass.
+        let clip = |s: &str| -> String {
+            let mut t: String = s.chars().take(300).collect();
+            if s.chars().count() > 300 {
+                t.push_str("...");
+            }
+            t
+        };
+        if debug_callext {
+            eprintln!("[callext] lib={library:?} fn={function:?} argc={}", args.len());
+            for (i, (v, text)) in args.iter().zip(&rendered).enumerate() {
+                eprintln!("[callext]   arg{i} tag=0x{:02x} {:?}", v.tag, clip(text));
+            }
+        }
+        let native_result = super::native::call(&self.base_dir, &library, &function, &rendered);
+        if debug_callext {
+            match &native_result {
+                Ok(text) => eprintln!("[callext]   -> {:?}", clip(text)),
+                Err(e) => eprintln!("[callext]   -> error: {e}"),
+            }
+        }
+        let native_failed = match &native_result {
+            Ok(_) => false,
+            Err(e) => {
+                super::native::warn_once(&library, &function, e);
+                true
+            }
+        };
+        let result = if let Ok(text) = native_result {
+            Val { tag: 0x06, data: self.alloc_string(text) }
+        } else if native_failed && matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so") {
+            // Compatibility shim, used only when no 64-bit rust_g can be loaded:
+            // the handful of rust_g file functions needed to boot, reimplemented.
+            let text = match (function.as_str(), args) {
+                ("file_read", [path, ..]) => {
+                    let path = self.resolve_path(&val_path(path));
+                    Some(std::fs::read_to_string(path).unwrap_or_default())
+                }
+                ("file_write", [text, path, ..]) => {
+                    let body = self.render_val(text);
+                    let path = self.resolve_path(&val_path(path));
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&path, body);
+                    Some(String::new())
+                }
+                ("file_append", [text, path, ..]) => {
+                    let body = self.render_val(text);
+                    let path = self.resolve_path(&val_path(path));
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .and_then(|mut fh| std::io::Write::write_all(&mut fh, body.as_bytes()));
+                    Some(String::new())
+                }
+                ("file_exists", [path, ..]) => {
+                    let path = self.resolve_path(&val_path(path));
+                    Some(if path.exists() { "true".into() } else { "false".into() })
+                }
+                ("hash_file", [algo, path, ..]) if self.render_val(algo) == "md5" => {
+                    let path = self.resolve_path(&self.render_val(path));
+                    Some(std::fs::read(path).map(|bytes| Self::md5_text(&bytes)).unwrap_or_default())
+                }
+                _ => None,
+            };
+            text.map_or_else(Val::null, |text| Val { tag: 0x06, data: self.alloc_string(text) })
+        } else {
+            Val::null()
+        };
+        result
+    }
+
+    /// `world.loop_checks`, which defaults to on.
+    pub(crate) fn loop_checks_on(&self) -> bool {
+        let Some(id) = self.strings.iter().position(|s| s == "loop_checks") else {
+            return true;
+        };
+        let id = id as u32;
+        let set = self.world.dynamic_fields.borrow().get(&id).copied().or_else(|| self.world.fields.get(&id).copied());
+        set.is_none_or(|v| self.truthy(&v))
+    }
+
+    /// viewers/oviewers/hearers/ohearers(depth, center): the mobs that can see (or
+    /// hear) the centre, rather than what it can see. Built from the same range so the
+    /// size and bounds rules match view().
+    fn viewers_items(&self, f: &Frame, depth: Val, center: Val, outer: bool, hearers: bool) -> Vec<Val> {
+        let cells = self.range_items(f, depth, center, outer, true);
+        let mut mobs: Vec<Val> = Vec::new();
+        let contents = f.contents.borrow();
+        for cell in &cells {
+            if cell.tag != 0x29 {
+                continue;
+            }
+            for &item in contents.get(cell.data) {
+                // A hearer need not be a mob: anything with a client
+                // counts, which for our purposes is the same set.
+                let _ = hearers;
+                if object_tag(f, item) == 0x08 {
+                    mobs.push(Val::object(item));
+                }
+            }
+        }
+        mobs
+    }
+
     fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize) -> Result<Outcome, String> {
         let mut budget: u64 = 0;
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
@@ -343,13 +604,43 @@ impl<'a> Vm<'a> {
         // PopCache so the call uses the restored cache as its receiver instead of
         // falling back to `src` when the proc's owner matches the caller's owner.
         let mut pending_cache_receiver = false;
+        // Where the last compound assignment's variable operand starts: `PushEval`
+        // (0x13f) decodes and reads it again when the assignment is used as a value
+        // (`y = max(x += 5, 0)`), as dd.exe re-evaluates the previous instruction's operand.
+        let mut last_aug_operand: Option<usize> = None;
         while pc < words.len() {
             budget += 1;
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
             }
-            if budget > 50_000_000 {
-                return Err(format!("instruction budget exceeded at pc {pc}"));
+            if budget > LOOP_CHECK_BUDGET {
+                budget = 0;
+                // dd.exe has no limit while `world.loop_checks` is off (TG). With it on,
+                // a long-running proc is "switched to background": it reports this and
+                // sleeps, then carries on. dd.exe's own budget is per tick slice; this
+                // one counts instructions (`[rustyond]` difference).
+                if self.loop_checks_on() {
+                    let path = self.proc_paths.get(self.cur_proc.get()).map_or("?", String::as_str);
+                    eprintln!(
+                        "Infinite loop suspected--switching proc to background.\n\
+                         If it is not an infinite loop, either do 'set background=1' or set world.loop_checks=0.\n\
+                         proc name: {path}"
+                    );
+                    self.pending.borrow_mut().push(TaskState {
+                        frames: vec![Cont {
+                            words: words.to_vec(),
+                            pc,
+                            stack: stack.clone(),
+                            f: f.clone(),
+                            proc: self.cur_proc.get(),
+                            action: ResumeAction::None,
+                        }],
+                        wake: self.now.get() + 1,
+                        winget: None,
+                        prompt: None,
+                    });
+                    return Ok(Outcome::Yielded);
+                }
             }
             let here = pc;
             let op = words[pc];
@@ -430,13 +721,12 @@ impl<'a> Vm<'a> {
                     };
                     let tp = stack.pop().unwrap_or(Val::null());
                     if tp.tag == 0x28 {
-                        let n = nargs
-                            .first()
-                            .map(|v| v.as_f32().max(0.0) as usize)
-                            .unwrap_or(0)
-                            .min(1_000_000);
-                        let id = f.push_list(vec![Val::null(); n]);
-                        stack.push(Val { tag: 0x28, data: id });
+                        // `new /list(a, b, ...)` nests one list per dimension. Each size is
+                        // truncated; a negative or non-number size is 0 (dd.exe).
+                        let dims: Vec<usize> = nargs.iter()
+                            .map(|v| (v.as_f32().trunc().max(0.0) as usize).min(1_000_000))
+                            .collect();
+                        stack.push(self.dimensional_list(f, &dims));
                         continue;
                     }
                     if tp.tag == 0x27 {
@@ -588,7 +878,7 @@ impl<'a> Vm<'a> {
                     }
                     let constructor = self.find_new_proc(class_id);
                     if let (Some(list), Some(proc)) = (arglist, constructor) {
-                        nargs = self.bind_arglist(proc, list, f);
+                        nargs = self.bind_arglist(proc, list, f)?;
                     }
                     // Class defaults are resolved lazily on field reads. The
                     // new opcode used to copy ~174 entries into every object,
@@ -757,21 +1047,9 @@ impl<'a> Vm<'a> {
                     stack.push(digest.map_or_else(Val::null, |text| Val { tag: 0x06, data: self.alloc_string(text) }));
                 }
                 0x10a => {
+                    // text2path(T): only text resolves; anything else is null (dd.exe).
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = self.string_of(v.data);
-                    let found = {
-                        let mut index = self.class_index.borrow_mut();
-                        if index.is_empty() {
-                            for (i, path) in self.class_paths.iter().enumerate() {
-                                index.entry(path.clone()).or_insert(i);
-                            }
-                        }
-                        index.get(&text).copied()
-                    };
-                    let out = found.map_or_else(Val::null, |i| Val {
-                        tag: self.class_tags_rc[i],
-                        data: i as u32,
-                    });
+                    let out = if v.tag == 0x06 { self.text_to_path(&self.string_of(v.data)) } else { Val::null() };
                     stack.push(out);
                 }
                 0x11 => {
@@ -786,97 +1064,9 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let start = stack.len().checked_sub(argc).ok_or("missing external call arguments")?;
                     let args = stack.split_off(start);
-                    let function = self.render_val(&stack.pop().unwrap_or_else(Val::null));
-                    let library = self.render_val(&stack.pop().unwrap_or_else(Val::null));
-                    let file_name = library.rsplit(['/', '\\']).next().unwrap_or("");
-                    let debug_callext = self.debug.callext;
-                    let val_path = |v: &Val| -> String {
-                        if v.tag == 0x06 || v.tag == 0x27 {
-                            self.string_of(v.data)
-                        } else {
-                            self.render_val(v)
-                        }
-                    };
-                    // Real native library first (see runtime/native.rs). DM passes every
-                    // argument as text; strings and file references pass their raw path.
-                    let rendered: Vec<String> = args.iter().map(&val_path).collect();
-                    // DM_DEBUG_CALLEXT=1: show each argument (its value tag and the text
-                    // actually passed) and the result, truncated, to compare with what
-                    // DreamDaemon would pass.
-                    let clip = |s: &str| -> String {
-                        let mut t: String = s.chars().take(300).collect();
-                        if s.chars().count() > 300 {
-                            t.push_str("...");
-                        }
-                        t
-                    };
-                    if debug_callext {
-                        eprintln!("[callext] lib={library:?} fn={function:?} argc={argc}");
-                        for (i, (v, text)) in args.iter().zip(&rendered).enumerate() {
-                            eprintln!("[callext]   arg{i} tag=0x{:02x} {:?}", v.tag, clip(text));
-                        }
-                    }
-                    let native_result = super::native::call(&self.base_dir, &library, &function, &rendered);
-                    if debug_callext {
-                        match &native_result {
-                            Ok(text) => eprintln!("[callext]   -> {:?}", clip(text)),
-                            Err(e) => eprintln!("[callext]   -> error: {e}"),
-                        }
-                    }
-                    let native_failed = match &native_result {
-                        Ok(_) => false,
-                        Err(e) => {
-                            super::native::warn_once(&library, &function, e);
-                            true
-                        }
-                    };
-                    let result = if let Ok(text) = native_result {
-                        Val { tag: 0x06, data: self.alloc_string(text) }
-                    } else if native_failed && matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so") {
-                        // Compatibility shim, used only when no 64-bit rust_g can be loaded:
-                        // the handful of rust_g file functions needed to boot, reimplemented.
-                        let text = match (function.as_str(), args.as_slice()) {
-                            ("file_read", [path, ..]) => {
-                                let path = self.resolve_path(&val_path(path));
-                                Some(std::fs::read_to_string(path).unwrap_or_default())
-                            }
-                            ("file_write", [text, path, ..]) => {
-                                let body = self.render_val(text);
-                                let path = self.resolve_path(&val_path(path));
-                                if let Some(parent) = path.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                let _ = std::fs::write(&path, body);
-                                Some(String::new())
-                            }
-                            ("file_append", [text, path, ..]) => {
-                                let body = self.render_val(text);
-                                let path = self.resolve_path(&val_path(path));
-                                if let Some(parent) = path.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                let _ = std::fs::OpenOptions::new()
-                                    .create(true)
-                                    .append(true)
-                                    .open(&path)
-                                    .and_then(|mut fh| std::io::Write::write_all(&mut fh, body.as_bytes()));
-                                Some(String::new())
-                            }
-                            ("file_exists", [path, ..]) => {
-                                let path = self.resolve_path(&val_path(path));
-                                Some(if path.exists() { "true".into() } else { "false".into() })
-                            }
-                            ("hash_file", [algo, path, ..]) if self.render_val(algo) == "md5" => {
-                                let path = self.resolve_path(&self.render_val(path));
-                                Some(std::fs::read(path).map(|bytes| Self::md5_text(&bytes)).unwrap_or_default())
-                            }
-                            _ => None,
-                        };
-                        text.map_or_else(Val::null, |text| Val { tag: 0x06, data: self.alloc_string(text) })
-                    } else {
-                        Val::null()
-                    };
-                    stack.push(result);
+                    let function = stack.pop().unwrap_or_else(Val::null);
+                    let library = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(self.call_ext(library, function, &args));
                 }
                 0x12 => return Ok(Outcome::Done(stack.pop().unwrap_or(Val::null()))),
                 0x12a => {
@@ -974,6 +1164,29 @@ impl<'a> Vm<'a> {
                         Err(error) => return Err(format!("json_decode error: {error}")),
                     }
                 }
+                // json_decode(T, flags): no arguments push null; the flags (default 2,
+                // comments allowed) come off the top, then T decodes as in 0x139. The
+                // parser has no flag modes yet, so the flags are not applied.
+                0x168 => {
+                    let argc = *words.get(pc).ok_or("missing json_decode argument count")?;
+                    pc += 1;
+                    if argc == 0 {
+                        stack.push(Val::null());
+                        continue;
+                    }
+                    if argc >= 2 {
+                        stack.truncate(stack.len().saturating_sub(argc as usize - 1));
+                    }
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let text = if v.tag == 0x06 { self.string_of(v.data) } else { String::new() };
+                    match serde_json::from_str::<serde_json::Value>(&text) {
+                        Ok(j) => {
+                            let out = self.json_to_val(f, &j);
+                            stack.push(out);
+                        }
+                        Err(error) => return Err(format!("json_decode error: {error}")),
+                    }
+                }
                 0x13a => {
                     let count = words[pc];
                     pc += 1;
@@ -1006,7 +1219,16 @@ impl<'a> Vm<'a> {
                         pc = label;
                     }
                 }
-                0x13f => stack.push(Val::null()),
+                0x13f => {
+                    let value = match last_aug_operand {
+                        Some(mut operand) => {
+                            let var = decode_var(words, &mut operand);
+                            self.read_var(f, &var)?
+                        }
+                        None => Val::null(),
+                    };
+                    stack.push(value);
+                }
                 0x140 | 0x141 => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
@@ -1016,6 +1238,14 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(if t { 1.0 } else { 0.0 }));
                 }
                 0x142 => stack.insert(0, f.cache.get()),
+                // PushCacheKey / PopCacheKey: as PushCache / PopCache, for cache_key.
+                0x15b => stack.insert(0, f.cache_key.get()),
+                0x15c => {
+                    if !stack.is_empty() {
+                        let v = stack.remove(0);
+                        f.cache_key.set(v);
+                    }
+                }
                 0x143 => {
                     if !stack.is_empty() {
                         let v = stack.remove(0);
@@ -1139,8 +1369,13 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x19 => {
-                    let n = stack.pop().unwrap_or(Val::null()).as_f32().max(0.0) as usize;
-                    let n = n.min(1_000_000);
+                    // `var/L[n]`: the size is truncated; below 0 the list is null (dd.exe).
+                    let n = stack.pop().unwrap_or(Val::null()).as_f32().trunc();
+                    if n < 0.0 {
+                        stack.push(Val::null());
+                        continue;
+                    }
+                    let n = (n as usize).min(1_000_000);
                     let id = f.push_list(vec![Val::null(); n]);
                     stack.push(Val { tag: 0x28, data: id });
                 }
@@ -1269,10 +1504,8 @@ impl<'a> Vm<'a> {
                     if pv.tag == 0x26 {
                         found = Some(pv.data as usize);
                     } else if pv.tag == 0x06 {
-                        let path = self.string_of(pv.data);
-                        if path.starts_with('/') {
-                            found = self.proc_index.get(&path).copied();
-                        }
+                        let path = self.text_to_path(&self.string_of(pv.data));
+                        found = (path.tag == 0x26).then_some(path.data as usize);
                     }
                     let r = match found {
                         Some(i) => self.call_frame(i, argv, depth + 1, Val::null(), f)?,
@@ -1329,7 +1562,10 @@ impl<'a> Vm<'a> {
                         })
                     };
                     if let Some(pidx) = parent_proc {
-                        let argv = arglist.map_or(argv, |list| self.bind_arglist(pidx, list, f));
+                        let argv = match arglist {
+                            Some(list) => self.bind_arglist(pidx, list, f)?,
+                            None => argv,
+                        };
                         out = self.call_frame(pidx, argv, depth + 1, f.src, f)?;
                         if self.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
@@ -1393,6 +1629,7 @@ impl<'a> Vm<'a> {
                     stack.push(v);
                 }
                 0x34 | 0x35 => {
+                    last_aug_operand = Some(pc);
                     let var = decode_var(words, &mut pc);
                     let v = stack.pop().unwrap_or(Val::null());
                     self.assign(f, var, v, depth)?;
@@ -1436,7 +1673,8 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     if op == 0x3e {
-                        stack.push(self.dm_add(f, a, b));
+                        let sum = self.vector_arith("+", a, b).unwrap_or_else(|| self.dm_add(f, a, b));
+                        stack.push(sum);
                         continue;
                     }
                     let list_op = op == 0x3f && (a.tag == 0x28 || b.tag == 0x28);
@@ -1467,30 +1705,13 @@ impl<'a> Vm<'a> {
                         let id = f.push_list(out);
                         Val { tag: 0x28, data: id }
                     } else if a.tag == VEC_TAG || b.tag == VEC_TAG {
-                        let va = vector_of(self, a);
-                        let vb = vector_of(self, b);
-                        match (op, va, vb) {
-                            (0x3e | 0x3f, Some(va), Some(vb)) => {
-                                let dim = va.dim.max(vb.dim);
-                                let sign = if op == 0x3e { 1.0 } else { -1.0 };
-                                stack.push(push_vector(self, dim, [
-                                    va.x + sign * vb.x,
-                                    va.y + sign * vb.y,
-                                    va.z + sign * vb.z,
-                                ]));
+                        let symbol = match op { 0x3e => "+", 0x3f => "-", 0x40 => "*", 0x41 => "/", _ => "" };
+                        match self.vector_arith(symbol, a, b) {
+                            Some(result) => {
+                                stack.push(result);
                                 continue;
                             }
-                            (0x40, Some(va), None) if b.tag == 0x2a => {
-                                let k = b.as_f32();
-                                stack.push(push_vector(self, va.dim, [va.x * k, va.y * k, va.z * k]));
-                                continue;
-                            }
-                            (0x41, Some(va), None) if b.tag == 0x2a => {
-                                let k = b.as_f32();
-                                stack.push(push_vector(self, va.dim, [va.x / k, va.y / k, va.z / k]));
-                                continue;
-                            }
-                            _ => {
+                            None => {
                                 let (x, y) = (a.as_f32(), b.as_f32());
                                 Val::num(match op {
                                     0x3f => x - y,
@@ -1586,12 +1807,13 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x173 => {
-                    let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(x * x));
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let x = self.pow_operand(f, v, 2.0, depth)?;
+                    stack.push(x.map_or_else(|| Val::num(v.as_f32() * v.as_f32()), |r| r));
                 }
                 0x169 => {
-                    let value = stack.pop().unwrap_or_else(Val::null).as_f32();
-                    stack.push(Val::num(value.ceil()));
+                    let v = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(self.map_components(v, f32::ceil));
                 }
                 // Sin2 / Cos2: sin() and cos() as DM 516 compiles them.
                 0x182 | 0x183 => {
@@ -1793,8 +2015,12 @@ impl<'a> Vm<'a> {
                 }
                 0x17e => {
                     let var = decode_var(words, &mut pc);
-                    let v = stack.pop().unwrap_or(Val::null());
+                    // IterNext pushed a value only for a list iterated by key and value.
+                    let paired = f.iters.last().is_some_and(|it| it.kind == 20);
+                    let v = if paired { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
+                    let flag = f.flag;
                     self.assign(f, var, v, depth)?;
+                    f.flag = flag;
                 }
                 0x1b..=0x1e | 0x59 | 0xad => {
                     let b = stack.pop().unwrap_or(Val::null());
@@ -1835,23 +2061,7 @@ impl<'a> Vm<'a> {
                     let depth = stack.pop().unwrap_or(Val::null());
                     let outer = matches!(op, 0xe6 | 0xe8);
                     let hearers = matches!(op, 0xe7 | 0xe8);
-                    let cells = self.range_items(f, depth, center, outer, true);
-                    let mut mobs: Vec<Val> = Vec::new();
-                    let contents = f.contents.borrow();
-                    for cell in &cells {
-                        if cell.tag != 0x29 {
-                            continue;
-                        }
-                        for &item in contents.get(cell.data) {
-                            // A hearer need not be a mob: anything with a client
-                            // counts, which for our purposes is the same set.
-                            let _ = hearers;
-                            if object_tag(f, item) == 0x08 {
-                                mobs.push(Val::object(item));
-                            }
-                        }
-                    }
-                    drop(contents);
+                    let mobs = self.viewers_items(f, depth, center, outer, hearers);
                     let id = f.push_list(mobs);
                     stack.push(Val { tag: 0x28, data: id });
                 }
@@ -2084,6 +2294,9 @@ impl<'a> Vm<'a> {
                     let filter = *words.get(pc).unwrap_or(&0);
                     pc += 1;
                     let top = stack.pop().unwrap_or(Val::null());
+                    // `for (k, v in X)` over anything but a list iterates X like
+                    // `for (k in X)`; KeyValueIter then gives v null (dd.exe).
+                    let kind = if kind == 20 && top.tag != 0x28 { 5 } else { kind };
                     let mut items: Vec<Val> = Vec::new();
                     let atom_contents = kind == 5 && top.tag == 0x29;
                     // `for(x in world)`: every atom (dd.exe order: mobs, objs, areas, turfs).
@@ -2096,6 +2309,11 @@ impl<'a> Vm<'a> {
                         7 | 8 | 13 | 14 => {
                             let a = stack.pop().unwrap_or(Val::null());
                             items = self.range_items(f, a, top, matches!(kind, 8 | 14), matches!(kind, 7 | 8));
+                        }
+                        // viewers, oviewers, hearers, ohearers (centre on top, as 0xe5..0xe8).
+                        15..=18 => {
+                            let a = stack.pop().unwrap_or(Val::null());
+                            items = self.viewers_items(f, a, top, matches!(kind, 16 | 18), matches!(kind, 17 | 18));
                         }
                         19 => {
                             stack.push(top);
@@ -2124,7 +2342,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    if (atom_contents || world_atoms || matches!(kind, 6..=8 | 13 | 14 | 19)) && filter != 0 && filter & 0x1000 == 0 {
+                    if (atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19)) && filter != 0 && filter & 0x1000 == 0 {
                         items.retain(|item| {
                             let bit = match object_tag(f, item.data) {
                                 0x08 => 0x1,
@@ -2165,12 +2383,11 @@ impl<'a> Vm<'a> {
                     }
                     f.flag = more;
                     if kind20 {
+                        stack.push(pushed);
+                        // The exhausted iterator is gone, so the KeyValueIter after this
+                        // assigns null without popping: push the value only while it runs.
                         if more {
-                            stack.push(pushed);
                             stack.push(value20);
-                        } else {
-                            stack.push(Val::null());
-                            stack.push(Val::null());
                         }
                     } else {
                         stack.push(pushed);
@@ -2184,8 +2401,12 @@ impl<'a> Vm<'a> {
                 }
                 0x55 => {
                     f.iters.pop();
-                    if let Some(it) = f.saved_iters.pop() {
-                        f.iters.push(it);
+                    match f.saved_iters.pop() {
+                        Some(it) => f.iters.push(it),
+                        None => {
+                            f.iters.clear();
+                            return Err("bad loop operation".into());
+                        }
                     }
                 }
                 0x5b => {
@@ -2259,8 +2480,21 @@ impl<'a> Vm<'a> {
                     stack.push(self.new_image(f, &[icon, second], Val::null())?);
                 }
                 0x62 | 0x63 | 0x64 | 0x65 => {
-                    let var = decode_var(words, &mut pc);
+                    let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let old = get_var(f, &var);
+                    // A datum's operator++/operator--: `++A` calls it with no argument,
+                    // `A++` with 1. A non-null result becomes the new A; the value of
+                    // `++A` is that result (src when null), of `A++` the old A (dd.exe).
+                    let symbol = if matches!(op, 0x62 | 0x63) { "++" } else { "--" };
+                    let post = matches!(op, 0x63 | 0x65);
+                    let args = if post { vec![Val::num(1.0)] } else { Vec::new() };
+                    if let Some(r) = self.call_operator_args(f, old, symbol, args, depth)? {
+                        if r.tag != 0x00 {
+                            self.assign(f, var, r, depth)?;
+                        }
+                        stack.push(if post || r.tag == 0x00 { old } else { r });
+                        continue;
+                    }
                     let delta = if op == 0x62 || op == 0x63 { 1.0 } else { -1.0 };
                     let new = Val::num(old.as_f32() + delta);
                     self.assign(f, var, new, depth)?;
@@ -2271,7 +2505,13 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x66 | 0x67 => {
-                    let var = decode_var(words, &mut pc);
+                    let var = self.assignment_target(f, decode_var(words, &mut pc))?;
+                    // Statement `A++` / `++A` on a datum: operator++() runs and its result
+                    // is discarded (dd.exe).
+                    let symbol = if op == 0x66 { "++" } else { "--" };
+                    if self.call_operator_args(f, get_var(f, &var), symbol, Vec::new(), depth)?.is_some() {
+                        continue;
+                    }
                     let cur = get_var(f, &var).as_f32();
                     let nv = if op == 0x66 { cur + 1.0 } else { cur - 1.0 };
                     self.assign(f, var, Val::num(nv), depth)?;
@@ -2304,8 +2544,7 @@ impl<'a> Vm<'a> {
                     // trunc() drops the fraction toward zero; fract() keeps the
                     // fractional part, and for negatives keeps the sign.
                     let v = stack.pop().unwrap_or(Val::null());
-                    let x = if v.tag == 0x06 { 0.0 } else { v.as_f32() };
-                    stack.push(Val::num(if op == 0x16a { x.trunc() } else { x.fract() }));
+                    stack.push(self.map_components(v, if op == 0x16a { f32::trunc } else { f32::fract }));
                 }
                 0x187 => {
                     // lerp(a, b, factor).
@@ -2317,6 +2556,10 @@ impl<'a> Vm<'a> {
                 0x174 => {
                     // pow(x, -1), which is 1/x.
                     let v = stack.pop().unwrap_or(Val::null());
+                    if let Some(r) = self.pow_operand(f, v, -1.0, depth)? {
+                        stack.push(r);
+                        continue;
+                    }
                     let x = v.as_f32();
                     let r = 1.0 / x;
                     stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
@@ -2566,6 +2809,9 @@ impl<'a> Vm<'a> {
                     if lst == WORLD_CONTENTS || is_typepath_list_default(lst) {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
+                    if lst.tag == 0x06 {
+                        return Err(text_index_write_error(idx).into());
+                    }
                     list_index_in_bounds(f, lst, idx)?;
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
@@ -2659,7 +2905,8 @@ impl<'a> Vm<'a> {
                 0x185 => {
                     let expected = stack.pop().unwrap_or_else(Val::null);
                     let value = stack.pop().unwrap_or_else(Val::null);
-                    let valid = value.tag == 0x29 && self.is_object_type(f, value, expected);
+                    // astype(): the same type test as istype().
+                    let valid = self.istype_value(f, value, expected);
                     stack.push(if valid { value } else { Val::null() });
                 }
                 // text2ascii(T, pos) / text2ascii_char(T, pos). The _char form counts
@@ -2701,18 +2948,7 @@ impl<'a> Vm<'a> {
                 0x7d => {
                     let ty = stack.pop().unwrap_or(Val::null());
                     let v = stack.pop().unwrap_or(Val::null());
-                    let ok = if ty.tag == 0x59 {
-                        v.tag == VEC_TAG
-                    } else if ty.tag == 0x28 {
-                        // `/list` type, as pushed for istype(x, /list) and for the implicit
-                        // form istype(L) on a `var/list/L`. Only list values match, as in
-                        // islist() and IsList; dd.exe 516.1667 gives 0 for text and null.
-                        v.tag == 0x28
-                    } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
-                        self.is_object_type(f, v, ty)
-                    } else {
-                        v.tag != 0
-                    };
+                    let ok = self.istype_value(f, v, ty);
                     if self.debug.stage && self.gv_newop_seen.get() < 200 && pc - 1 > 1200 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
@@ -2826,17 +3062,25 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     stack.push(Val::num(if v.tag == 0x06 { 1.0 } else { 0.0 }));
                 }
+                // statpanel(panel, name, value): pops all three. Stat panels aren't sent
+                // yet, so nothing reaches the client; with no usr dd.exe raises `bad usr`.
                 0xa1 => {
-                    stack.pop();
-                    stack.pop();
+                    stack.truncate(stack.len().saturating_sub(3));
+                    if f.usr.tag == 0x00 {
+                        return Err("bad usr".into());
+                    }
                 }
+                // statpanel(panel): sets the test flag when panel is the client's current
+                // one and pushes nothing. With no stat panels it is never current.
                 0xa2 => {
-                    let v = stack.pop().unwrap_or(Val::null());
-                    stack.push(Val::num(if v.tag == 0x00 { 0.0 } else { 1.0 }));
+                    stack.pop();
+                    if f.usr.tag == 0x00 {
+                        return Err("bad usr".into());
+                    }
+                    f.flag = false;
                 }
-                0xa3 => {
-                    pc += 1;
-                }
+                // Legacy markers around a waitfor block: a counter dd.exe no longer reads.
+                0xa3 | 0xa4 => {}
                 0xa5 | 0xa6 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
@@ -2856,7 +3100,6 @@ impl<'a> Vm<'a> {
                         argsv.push(stack.pop().unwrap_or(Val::null()));
                     }
                     argsv.reverse();
-                    let tag = argsv.first().map(|v| v.tag).unwrap_or(0x09);
                     let mut items: Vec<Val> = Vec::new();
                     for a in &argsv {
                         if a.tag == 0x06 {
@@ -2869,13 +3112,48 @@ impl<'a> Vm<'a> {
                             }
                             continue;
                         }
-                        if let Some(root) = self.class_paths.get(a.data as usize) {
-                            let prefix = format!("{}/", root);
-                            for &i in self.type_order {
-                                let cp = &self.class_paths[i];
-                                if cp == root || cp.starts_with(&prefix) {
-                                    items.push(Val { tag, data: i as u32 });
+                        // A type and everything that inherits from it (so typesof(/datum)
+                        // has /obj and /mob), each with its own path tag. Anything that
+                        // isn't a type path (null, numbers) adds nothing (dd.exe).
+                        if !matches!(a.tag, 0x08..=0x0B | 0x20) || a.data as usize >= self.class_paths.len() {
+                            continue;
+                        }
+                        // Memoised per call: 1 inherits from the root, 2 doesn't.
+                        let mut memo = vec![0u8; self.class_paths.len()];
+                        memo[a.data as usize] = 1;
+                        let classes = memo.len();
+                        let parent_of = |class: usize| match self.class_parents.get(class) {
+                            Some(&parent) if parent != 0xFFFF && (parent as usize) < classes => Some(parent as usize),
+                            _ => None,
+                        };
+                        for &i in self.type_order {
+                            if i >= memo.len() {
+                                continue;
+                            }
+                            // Walk up to the first ancestor already decided, then mark the
+                            // classes on the way with its verdict.
+                            let mut class = i;
+                            let mut steps = 0;
+                            let verdict = loop {
+                                if memo[class] != 0 {
+                                    break memo[class];
                                 }
+                                steps += 1;
+                                match parent_of(class) {
+                                    Some(parent) if steps < 256 => class = parent,
+                                    _ => break 2,
+                                }
+                            };
+                            let mut class = i;
+                            while memo[class] == 0 {
+                                memo[class] = verdict;
+                                match parent_of(class) {
+                                    Some(parent) => class = parent,
+                                    None => break,
+                                }
+                            }
+                            if verdict == 1 {
+                                items.push(Val { tag: self.class_tags_rc[i], data: i as u32 });
                             }
                         }
                     }
@@ -2944,6 +3222,12 @@ impl<'a> Vm<'a> {
                                 if !found && f.lists().is_alist(cont.data) {
                                     found = f.lists().contains(cont.data, needle);
                                 }
+                            } else if cont == WORLD {
+                                // Every atom is in the world, wherever it is; datums are not.
+                                found = needle.tag == 0x29 && matches!(object_tag(f, needle.data), 0x08..=0x0B);
+                            } else if cont.tag == 0x29 && matches!(object_tag(f, cont.data), 0x08..=0x0B) {
+                                // An atom container: its contents.
+                                found = needle.tag == 0x29 && f.contained_atoms(cont.data).contains(&needle);
                             }
                         }
                     }
@@ -3062,14 +3346,12 @@ impl<'a> Vm<'a> {
                     if pv.tag == 0x26 {
                         found = Some(pv.data as usize);
                     } else if pv.tag == 0x06 {
-                        let path = self.string_of(pv.data);
-                        if path.starts_with('/') {
-                            found = self.proc_index.get(&path).copied();
-                        }
+                        let path = self.text_to_path(&self.string_of(pv.data));
+                        found = (path.tag == 0x26).then_some(path.data as usize);
                     }
                     // `call(/proc/p)(arglist(L))`: L's keyed items are named arguments.
                     let r = match found {
-                        Some(i) => self.call_frame(i, self.bind_arglist(i, lst, f), depth + 1, Val::null(), f)?,
+                        Some(i) => self.call_frame(i, self.bind_arglist(i, lst, f)?, depth + 1, Val::null(), f)?,
                         None => return Err("bad proc".into()),
                     };
                     if self.suspended.get() {
@@ -3085,7 +3367,7 @@ impl<'a> Vm<'a> {
                     let result = match proc.tag {
                         0x26 => {
                             let pid = proc.data as usize;
-                            self.call_frame(pid, self.bind_arglist(pid, list, f), depth + 1, receiver, f)?
+                            self.call_frame(pid, self.bind_arglist(pid, list, f)?, depth + 1, receiver, f)?
                         }
                         0x06 => {
                             let args = if list.tag == 0x28 {
@@ -3162,7 +3444,10 @@ impl<'a> Vm<'a> {
                 }
                 0xf5 => {
                     let thing = stack.pop().unwrap_or(Val::null());
-                    let ok = matches!(thing.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x26 | 0x3b)
+                    // dd.exe's type-path tags: atoms, datums, built-in types (/sound...),
+                    // /list, /client (0x3b), /image (0x3f), /vector and /alist (0x59).
+                    // A proc path is not a type path.
+                    let ok = matches!(thing.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x24 | 0x28 | 0x3b | 0x3F | 0x59)
                         && (thing.tag != 0x3b || thing.data == 0);
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
@@ -3181,19 +3466,13 @@ impl<'a> Vm<'a> {
                     }
                     stack.push(Val::num(if exists { 1.0 } else { 0.0 }));
                 }
-                0xfc => {
-                    let end_v = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let start_v = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(start_v));
-                    stack.push(Val::num(end_v));
-                }
-                0xfe => {
-                    let step_v = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let end_v = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let start_v = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(start_v));
-                    stack.push(Val::num(end_v));
-                    stack.push(Val::num(step_v));
+                // Check2Numbers / Check3Numbers (`for (i in a to b [step c])`): the
+                // bounds must already be numbers; null and text raise `bad number`.
+                0xfc | 0xfe => {
+                    let n = if op == 0xfc { 2 } else { 3 };
+                    if stack.len() < n || stack[stack.len() - n..].iter().any(|v| v.tag != 0x2A) {
+                        return Err("bad number".into());
+                    }
                 }
                 0xfd => {
                     let start_word = pc - 1;
@@ -3378,6 +3657,11 @@ impl<'a> Vm<'a> {
                 }
                 0x3d => {
                     let v = stack.pop().unwrap_or(Val::null());
+                    // -A calls A.operator-() with no argument.
+                    if let Some(result) = self.call_operator_args(f, v, "-", Vec::new(), depth)? {
+                        stack.push(result);
+                        continue;
+                    }
                     if let Some(vec) = vector_of(self, v) {
                         stack.push(push_vector(self, vec.dim, [-vec.x, -vec.y, -vec.z]));
                     } else {
@@ -3385,8 +3669,8 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x43 => {
-                    let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(x.floor()));
+                    let v = stack.pop().unwrap_or(Val::null());
+                    stack.push(self.map_components(v, f32::floor));
                 }
                 0x44 => {
                     let n = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -3398,6 +3682,7 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
                 }
                 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x177 => {
+                    last_aug_operand = Some(pc);
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
                     if let Some(t) = self.trace.borrow_mut().last_mut() {
@@ -3463,6 +3748,47 @@ impl<'a> Vm<'a> {
                             f, "|=", lhs, b, &super::arith::Arith::TypeMismatch,
                         ).unwrap_or_else(|| "type mismatch".into());
                         return Err(error);
+                    }
+                    if op == 0x48
+                        && let Some(rule) = self.arith_rule("/", a, b)
+                    {
+                        // `x /= 0` is `Division by zero`, `x /= "a"` and `x /= null`
+                        // `Undefined operation`, `null /= x` 0 (dd.exe).
+                        if let Some(error) = self.arith_error(f, "/=", a, b, &rule) {
+                            return Err(error);
+                        }
+                        if let super::arith::Arith::Value(v) = rule {
+                            self.assign(f, var, v, depth)?;
+                            continue;
+                        }
+                    }
+                    if op == 0x4c && a.tag == 0x28 && !f.lists().is_alist(a.data) {
+                        // `L ^= x` changes L in place.
+                        let result = self.list_bitwise(f, "^", a, b);
+                        let lists = f.lists();
+                        let items = lists.items(result.data);
+                        let values = lists.values_of(result.data);
+                        lists.cut(a.data, 0..usize::MAX);
+                        lists.append(a.data, &items, &values);
+                        continue;
+                    }
+                    // Matrices and vectors: the same result as the binary operator, stored
+                    // in the variable (a vector is a value, so an alias keeps the old one).
+                    if matches!(op, 0x45..=0x48) {
+                        let symbol = match op { 0x45 => "+", 0x46 => "-", 0x47 => "*", _ => "/" };
+                        if (a.tag == 0x29 || b.tag == 0x29)
+                            && let Some(result) = self.matrix_arith(f, symbol, a, b)
+                        {
+                            self.assign(f, var, result?, depth)?;
+                            continue;
+                        }
+                        if let Some(result) = self.vector_arith(symbol, a, b) {
+                            // dd.exe changes the vector itself: an alias sees the result.
+                            let mut vectors = self.vectors.borrow_mut();
+                            let computed = vectors[result.data as usize];
+                            vectors[a.data as usize] = computed;
+                            continue;
+                        }
                     }
                     if matches!(op, 0x49 | 0x177) {
                         let symbol = if op == 0x49 { "%=" } else { "%%=" };
@@ -3530,7 +3856,7 @@ impl<'a> Vm<'a> {
                     let pid = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let lst = stack.pop().unwrap_or(Val::null());
-                    let argv = self.bind_arglist(pid, lst, f);
+                    let argv = self.bind_arglist(pid, lst, f)?;
                     let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
@@ -3909,7 +4235,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let arglist = (argc == u16::MAX as usize).then(|| stack.pop().unwrap_or_else(Val::null));
                     let argv = if let Some(list) = arglist {
-                        self.bind_arglist(self.cur_proc.get(), list, f)
+                        self.bind_arglist(self.cur_proc.get(), list, f)?
                     } else {
                         let mut args: Vec<Val> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
                         args.reverse();
@@ -4224,6 +4550,126 @@ impl<'a> Vm<'a> {
                             state: self.wire_text(icon),
                         });
                     }
+                }
+                // NOP.
+                0x9c => {}
+                // ToNull: the top value becomes null.
+                0xbd => {
+                    if let Some(top) = stack.last_mut() {
+                        *top = Val::null();
+                    }
+                }
+                // NotFlag.
+                0x4f => f.flag = !f.flag,
+                // NewListTarget builds dd.exe's shared scratch list from the stack; a
+                // fresh list is the same to DM code.
+                0x58 => {
+                    let argc = *words.get(pc).ok_or("missing list argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing list arguments")?;
+                    let items = stack.split_off(start);
+                    let id = f.push_list(items);
+                    stack.push(Val { tag: 0x28, data: id });
+                }
+                // `target << link(url)`, `target << ftp(file, name)`, `target << run(file)`.
+                // The wire layer has no message for these yet, so nothing is sent; they
+                // raise nothing, as in dd.exe when the target has no client.
+                0x07 | 0x09 => {
+                    stack.truncate(stack.len().saturating_sub(2));
+                }
+                0x08 => {
+                    stack.truncate(stack.len().saturating_sub(3));
+                }
+                // Legacy `target << sound(file, repeat)` at volume 100 (no 516 compiler
+                // path emits it).
+                0x06 => {
+                    let repeat = stack.pop().unwrap_or_else(Val::null);
+                    let file = stack.pop().unwrap_or_else(Val::null);
+                    let target = stack.pop().unwrap_or_else(Val::null);
+                    let repeat = self.truthy(&repeat);
+                    self.send_legacy_sound(target, file, repeat, false, 0.0, 100.0);
+                }
+                // Legacy `target << sound(file, repeat, wait, channel, volume)`.
+                0xd5 => {
+                    let argc = *words.get(pc).ok_or("missing sound argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing sound arguments")?;
+                    let args = stack.split_off(start);
+                    let target = stack.pop().unwrap_or_else(Val::null);
+                    let arg = |i: usize| args.get(i).copied().unwrap_or_else(Val::null);
+                    let volume = if args.len() > 4 { arg(4).as_f32() } else { 100.0 };
+                    self.send_legacy_sound(target, arg(0), self.truthy(&arg(1)), self.truthy(&arg(2)), arg(3).as_f32(), volume);
+                }
+                // Legacy `target << /sound`.
+                0xd6 => {
+                    let sound = stack.pop().unwrap_or_else(Val::null);
+                    let target = stack.pop().unwrap_or_else(Val::null);
+                    if self.is_sound_datum(sound)
+                        && let Some(fields) = self.sound_fields(sound)
+                        && let Some(clients) = self.wire_targets(&target)
+                    {
+                        self.outbound.borrow_mut().push(Outbound::Sound { clients, sound: fields });
+                    }
+                }
+                // BadInstruction: dd.exe reports it and carries on.
+                0xd8 => eprintln!("BYOND Error: bad instruction: {op}"),
+                // `.(arglist(L))`: this proc again, with L as its arguments.
+                0xca => {
+                    let list = stack.pop().unwrap_or_else(Val::null);
+                    let pid = self.cur_proc.get();
+                    let argv = self.bind_arglist(pid, list, f)?;
+                    let r = self.call_frame(pid, argv, depth + 1, f.src, f)?;
+                    if self.suspended.get() {
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        return Ok(Outcome::Yielded);
+                    }
+                    stack.push(r);
+                }
+                // `call_ext(lib, func)(arglist(L))`.
+                0x117 => {
+                    let list = stack.pop().unwrap_or_else(Val::null);
+                    let function = stack.pop().unwrap_or_else(Val::null);
+                    let library = stack.pop().unwrap_or_else(Val::null);
+                    let args = if list.tag == 0x28 { f.list_items(list.data) } else { Vec::new() };
+                    stack.push(self.call_ext(library, function, &args));
+                }
+                // `A := B`: A's operator:=(B) when A is a datum that has one, keeping A
+                // (or the non-null result); otherwise a plain assignment.
+                0x15a => {
+                    let var = self.assignment_target(f, decode_var(words, &mut pc))?;
+                    let b = stack.pop().unwrap_or_else(Val::null);
+                    let cur = get_var(f, &var);
+                    match self.call_operator(f, cur, ":=", b, depth)? {
+                        Some(r) => {
+                            if r.tag != 0x00 && r != cur {
+                                self.assign(f, var, r, depth)?;
+                            }
+                        }
+                        None => self.assign(f, var, b, depth)?,
+                    }
+                }
+                // `a <=> b`: operator<=> on a datum, else -1, 0 or 1 for numbers (null
+                // is 0) and for texts.
+                0x17d => {
+                    let b = stack.pop().unwrap_or_else(Val::null);
+                    let a = stack.pop().unwrap_or_else(Val::null);
+                    if let Some(r) = self.call_operator(f, a, "<=>", b, depth)? {
+                        stack.push(r);
+                        continue;
+                    }
+                    let order = match (a.tag, b.tag) {
+                        (0x2A | 0x00, 0x2A | 0x00) => a.as_f32().partial_cmp(&b.as_f32()),
+                        (0x06, 0x06) => Some(self.string_of(a.data).cmp(&self.string_of(b.data))),
+                        _ => None,
+                    };
+                    let Some(order) = order else {
+                        return Err(self.compare_error(f, a, b));
+                    };
+                    stack.push(Val::num(match order {
+                        std::cmp::Ordering::Less => -1.0,
+                        std::cmp::Ordering::Equal => 0.0,
+                        std::cmp::Ordering::Greater => 1.0,
+                    }));
                 }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }
@@ -4782,15 +5228,16 @@ impl<'a> Vm<'a> {
         found.unwrap_or_else(Val::null)
     }
 
-    pub(crate) fn bind_arglist(&self, pid: usize, lst: Val, f: &Frame) -> Vec<Val> {
+    pub(crate) fn bind_arglist(&self, pid: usize, lst: Val, f: &Frame) -> Result<Vec<Val>, String> {
         let mut argv: Vec<Val> = Vec::new();
         if lst.tag == 0x28 {
-            // Items that are keys (have a value) are named arguments; the rest are
-            // positional, in order: `arglist(list(1, "c"=3))` is `(1, c=3)` (dd.exe).
+            // Items that are text or number keys (have a value) are named arguments;
+            // the rest are positional, in order: `arglist(list(1, "c"=3))` is `(1, c=3)`,
+            // and `f(/obj = 2, 6)` passes /obj and 6 (dd.exe).
             let lists = f.lists();
             let assoc_items = lists.values_of(lst.data);
             argv = lists.items(lst.data).into_iter()
-                .filter(|item| lists.is_alist(lst.data) || lists.get(lst.data, *item).is_none())
+                .filter(|item| lists.is_alist(lst.data) || !matches!(item.tag, 0x06 | 0x2A) || lists.get(lst.data, *item).is_none())
                 .collect();
             if lists.is_alist(lst.data) {
                 argv.clear();
@@ -4804,11 +5251,15 @@ impl<'a> Vm<'a> {
                 let slot = match tag {
                     0x06 => {
                         let name = self.string_of(data);
-                        params.and_then(|p| p.chunks_exact(4).position(|arg| {
+                        let slot = params.and_then(|p| p.chunks_exact(4).position(|arg| {
                             self.var_names.get(arg[2] as usize)
                                 .and_then(|&id| self.strings.get(id as usize))
                                 .is_some_and(|param| param == &name)
-                        }))
+                        }));
+                        if slot.is_none() && params.is_some() {
+                            return Err(format!("bad arg name '{name}'"));
+                        }
+                        slot
                     }
                     0x2A => {
                         let index = Val { tag, data }.as_f32();
@@ -4828,7 +5279,7 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        argv
+        Ok(argv)
     }
 
     /// min()/max(): the first extreme value itself (text compares as text), or null
@@ -4928,6 +5379,9 @@ impl<'a> Vm<'a> {
         }
         if is_typepath_list_default(f.cache.get()) && matches!(var, Var::CacheIndex) {
             return Err("cannot write to indexed value in this type of list".into());
+        }
+        if f.cache.get().tag == 0x06 && matches!(var, Var::CacheIndex) {
+            return Err(text_index_write_error(f.cache_key.get()).into());
         }
         // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
         let cache = f.cache.get();
@@ -5040,6 +5494,31 @@ impl<'a> Vm<'a> {
         }
         if matches!(var, Var::CacheIndex) {
             self.check_list_index(f)?;
+        }
+        // initial() of anything but a field is its current value, except
+        // `initial(D.vars["A"])`, which is A's class default (dd.exe).
+        if let Var::Initial(inner) = var {
+            match &**inner {
+                Var::Field(_) => {}
+                Var::SetCache(base, member) => {
+                    let receiver = self.read_var(f, base)?;
+                    f.cache.set(receiver);
+                    return self.read_var(f, &Var::Initial(member.clone()));
+                }
+                Var::CacheIndex => {
+                    let list = f.cache.get();
+                    let key = f.cache_key.get();
+                    let proxy = (list.tag == 0x28).then(|| f.vars_proxies.borrow().get(&list.data).copied()).flatten();
+                    if key.tag == 0x06 && let Some(VarProxy::Obj(owner)) = proxy {
+                        f.cache.set(Val::object(owner));
+                        let value = self.read_var(f, &Var::Initial(Box::new(Var::Field(key.data))));
+                        f.cache.set(list);
+                        return value;
+                    }
+                    return self.read_var(f, inner);
+                }
+                other => return self.read_var(f, other),
+            }
         }
         if let Var::Initial(inner) = var
             && let Var::Field(id) = **inner
@@ -5465,6 +5944,14 @@ fn render_time_format(
     out
 }
 
+
+/// `T[i] = x` on text (dd.exe): a number index can't be written, anything else is no index.
+fn text_index_write_error(index: Val) -> &'static str {
+    if index.tag == 0x2A { "cannot write to indexed value in this type of list" } else { "bad index" }
+}
+
+/// Instructions one `exec_body` run may execute before the `world.loop_checks` check.
+const LOOP_CHECK_BUDGET: u64 = 50_000_000;
 
 fn push_vector(vm: &Vm<'_>, dim: u8, coords: [f32; 3]) -> Val {
     let mut vecs = vm.vectors.borrow_mut();

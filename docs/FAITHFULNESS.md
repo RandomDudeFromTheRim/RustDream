@@ -38,6 +38,9 @@ oracle; never add a fallback in its place.
 - The `.type` intrinsic is string id 37.
 - `subtypesof` compiles to `TypesOf` plus `Sub`.
 - `set waitfor` is proc flag bit 0x04 (two-DMB diff).
+- `world.loop_checks = 0` is bit 0x02 of the DMB header flags word (two-DMB diff). TG
+  leaves loop checks on (it sets them off only under `FIND_REF_NO_CHECK_TICK`), so dd.exe
+  stops TG recursion at 201 frames with "Maximum recursion level reached".
 - `sleep` is a per-proc tick countdown with a `-1` sentinel; no OS threads.
 - `FindText` takes 4 arguments, `SplitText` 5, `JoinText` 4, `CopyText` 3
   (`docs/dmasm-spec.md`).
