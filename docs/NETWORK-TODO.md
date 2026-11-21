@@ -81,6 +81,16 @@ owned the verb when the client cached it (often the lobby mob), which made TG's
 dead to use this!" after ghosting. Object verbs still resolve through the wire
 ref map and need a capture of their `0x0002` src refs before further changes.
 
+### P1 — built-in `/client/Move()`
+
+TG's `SSinput` calls `client.Move(new_loc, dir)` from
+`/atom/movable/keyLoop()`. Its override calls `..()`, which used to report
+`unimplemented built-in proc /client/Move()` and return null, so WASD movement
+never reached the mob's real `Move()` chain. The built-in now forwards to the
+current `client.mob`'s `Move()`, including its DM overrides and movement hooks.
+Wire arrow-key intents still call the mob directly; they do not set TG's
+`intended_direction`, so they are a separate input path.
+
 ### P2 — `splittext` differs on empty input
 
 dd.exe returns an empty list for `splittext(null, "x")` and
@@ -102,6 +112,11 @@ dd.exe returns an empty list for `splittext(null, "x")` and
   rejected nonzero z and always indexed layer 0. It now indexes the requested
   level in the z-major `turf_appids` table, which is why an observer placed at
   `observer_start` on an upper level saw only void while the lobby (z=1) worked.
+- The snapshot used `field_id()` (the first interned id) for `icon`, `icon_state`
+  and the other structural vars. DMBs can intern built-in names more than once,
+  so a mapped atom could get `icon = 0xffff` and render as empty space. All
+  structural reads now go through `field_any()`, which checks every interned id
+  plus class defaults.
 
 Fix shape: a live scene extractor (`MapGrid` + `ContentsIndex` + atom fields)
 that produces the per-client visible set, plus a delta builder that compares
