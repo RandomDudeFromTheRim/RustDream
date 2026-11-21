@@ -18,8 +18,9 @@ bytes, so line endings and encodings are kept (no CRLF from Python text mode).
 Edits to the same file apply in order. Paths are relative to the current
 directory unless absolute.
 
-Writing the spec to a file (with an editor or the Write tool) avoids putting
-Windows paths and nested quotes into shell heredocs, which break.
+Write the spec to a file (with an editor or the Write tool). Typed into a
+Bash tool command instead, every doubled backslash reaches the shell as one,
+so JSON escapes in Windows paths come out wrong.
 """
 
 import json

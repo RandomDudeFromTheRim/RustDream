@@ -676,7 +676,6 @@ impl Client {
     }
 }
 
-/// Called on the server thread for every plaintext c2s frame after login.
 pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
@@ -1845,10 +1844,7 @@ impl Server {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        if wire_log_enabled() {
-                            eprintln!("[net] !! {} read error: {e}", client.addr);
-                        }
-                        client.log(format!("read error: {e}"));
+                        client.log(format!("!! read error: {e}"));
                         if !closed.contains(&i) {
                             closed.push(i);
                         }
@@ -1867,10 +1863,7 @@ impl Server {
                     Ok(Some(item)) => frames[i].push(item),
                     Ok(None) => break,
                     Err(e) => {
-                        if wire_log_enabled() {
-                            eprintln!("[net] !! {} framing error: {e}", client.addr);
-                        }
-                        client.log(format!("framing error: {e}"));
+                        client.log(format!("!! framing error: {e}"));
                         drop_frames.push(i);
                         if !closed.contains(&i) {
                             closed.push(i);
@@ -1887,10 +1880,7 @@ impl Server {
             for (seq, f) in fs {
                 let err = self.handle_frame(i, seq, f);
                 if let Err(e) = err {
-                    if wire_log_enabled() {
-                        eprintln!("[net] !! {} handle error: {e}", self.clients[i].addr);
-                    }
-                    self.clients[i].log(e);
+                    self.clients[i].log(format!("!! handle error: {e}"));
                     if !closed.contains(&i) {
                         closed.push(i);
                     }
@@ -1960,10 +1950,7 @@ impl Server {
                 }
             }
             if let Err(e) = client.flush() {
-                if wire_log_enabled() {
-                    eprintln!("[net] !! {} write error: {e}", client.addr);
-                }
-                client.log(format!("write error: {e}"));
+                client.log(format!("!! write error: {e}"));
                 if !closed.contains(&i) {
                     closed.push(i);
                 }

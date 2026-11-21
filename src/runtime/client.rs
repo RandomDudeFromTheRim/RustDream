@@ -10,7 +10,7 @@ use super::state::*;
 use std::collections::HashMap;
 
 fn wire_log() -> bool {
-    std::env::var_os("RUSTYOND_WIRE_LOG").is_some()
+    crate::net::trace("ui")
 }
 
 impl<'a> Vm<'a> {

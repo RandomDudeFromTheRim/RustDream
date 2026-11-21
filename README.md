@@ -22,9 +22,8 @@ branding.
 | `tests/probes_*` | Other probe sets (icons, intrinsics, mapping, round, area, copy) |
 | `tools/proxy/` | `wire_relay.py` (logging relay between client and server), `decrypt_relay.py` (decrypts a relay log) |
 | `tools/scripts/` | `.dmb` analysis helpers, and `gen_opcodes.py` (regenerates `src/opcodes.rs` from a dmasm checkout) |
-| `tools/run_server.cmd`, `tools/run_probes.ps1` | Convenience launchers |
-| `docs/` | `RUNTIME-STATUS.md` (current state), `TODO-BYOND500.md` (backlog), `TESTING.md`, `dmb-format.md`, `dmasm-spec.md`, ... |
-| `docs/history/` | Original notes from the byond500 tree and the handoff (their paths are stale) |
+| `tools/run_server.cmd` | Boots a DMB for N ticks and logs to `logs/` |
+| `docs/` | `RUNTIME-STATUS.md` (current state and known gaps), `DEBUGGING.md`, `TESTING.md`, `dmb-format.md`, `dmasm-spec.md`, ...; `MATERIALS.md` indexes them |
 
 ## Build and test
 
