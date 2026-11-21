@@ -1742,6 +1742,9 @@ pub(crate) struct Vm<'a> {
     pub(crate) rng: Cell<u64>,
     pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
     pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
+    /// Every DMB string-table id spelling each name (the table has duplicates),
+    /// built on first use so name lookups don't scan the whole table.
+    pub(crate) static_string_ids: std::cell::OnceCell<HashMap<String, Vec<u32>>>,
     /// Stable reference-counted views of interned strings. Hot builtins such as
     /// `/regex/proc/Find` used to clone the entire subject on every call; TG's
     /// map parser calls it hundreds of times per tick with the same 190 KiB text.
