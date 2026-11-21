@@ -43,7 +43,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x0d5 SoundSendLegacy | legacy `target << sound(file,repeat,wait,channel,volume)` | not decoded, no arm | missing | rare | S |
 | 0x0d6 SoundDatumSendLegacy | legacy `target << /sound` datum | not decoded, no arm | missing | rare | S |
 | 0x0d8 BadInstruction | raises `BYOND Error: bad instruction: %hu` and skips | not decoded; rustyond's text is `unimplemented opcode 0x.. at word ..` | missing | rare | S |
-| 0x0df TurnOrFlipIcon | `icon.Turn()/Flip()` body opcode (mode 5 turn, 9 antialiased turn, 6 flip) | arm in `execute.rs`; the native icon value path is `icon_method_call` (probe `iconops` T32) | done | rare | - |
+| 0x0df TurnOrFlipIcon | `icon.Turn()/Flip()` body opcode (mode 5 turn, 9 antialiased turn, 6 flip) | arm in `execute.rs`; the native icon value path is `icon_method_call` (probe `iconproc` T32); mode 9 gives the same pixels as mode 5 in dd.exe | done | rare | - |
 | 0x0e0 IconBlendSimple | `icon.Blend(icon, fn)` at 1,1 | no arm (stub only; natively intercepted) | missing | rare | S |
 | 0x0e1 IconIntensity | `icon.SetIntensity(r,g,b)` | no arm. TG 1 (stub only) | missing | rare | S |
 | 0x0e2 IconSwapColor | `icon.SwapColor(old,new)` | arm in `execute.rs` (probe `iconops` T32) | done | rare | - |
@@ -89,7 +89,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 
 | item | DD behaviour (own words, short) | rustyond now (file:line) | status | impact | size |
 |---|---|---|---|---|---|
-| 0x022 Rand | `rand(H)` is `int(r*(H+1))`, so 0..H inclusive (DM ref: L defaults to 0); also works for a negative H; a `/generator` argument draws from the generator | `1 + int(r*H)`, so 1..H; H <= 0 gives 0; generators unsupported (`execute.rs:3453`). TG 78 (e.g. `rot_react`'s `rand(4*strength*...)`) | wrong | TG | S |
+| 0x022 Rand | `rand(H)` is `int(r*(H+1))`, so 0..H inclusive (DM ref: L defaults to 0); also works for a negative H; a `/generator` argument draws from the generator | `1 + int(r*H)`, so 1..H; H <= 0 gives 0 (`execute.rs:3453`). A generator value or /generator datum (subtypes too) draws from the generator (probe `generator` T28). TG 78 (e.g. `rot_react`'s `rand(4*strength*...)`) | wrong | TG | S |
 | 0x145 ArcTan | `arctan(x)` in degrees; a vector argument gives atan2 of its components in degrees (0 below 1e-10); non-number 0 | returns radians, no vector case (`execute.rs:1010`). TG 10 (`get_angle_raw`, `delta_to_angle`, beams, holopads) | wrong | TG | S |
 | 0x146 ArcTan2 | `arctan(x, y)` in degrees; 0 when both are below 1e-10 | radians (`execute.rs:1014`). TG 2 (`/matrix/proc/decompose`) | wrong | TG | S |
 | 0x144 Tan | old-compiler `tan(x)`, degrees | `x.tan()` in radians (`execute.rs:1006`). 516 emits 0x184 instead | wrong | rare | S |

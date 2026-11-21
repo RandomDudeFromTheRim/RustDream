@@ -11,22 +11,23 @@
 //! the same seed, so every formula here consumes the VM's one random stream in the
 //! order dd.exe does.
 //!
-//! * `t` for a range `A..B` is `A + (B - A) * t01`, where `t01` is:
+//! * a value from `A..B` is `(B - A) * t + A`, where the fraction `t` is:
 //!   UNIFORM `r`; NORMAL `sigmoid(sqrt(2) * erfinv(2r - 1))` with Winitzki's erfinv
 //!   approximation (a = 0.147), which reproduces dd.exe to float precision; LINEAR and
 //!   SQUARE the inverse CDF of a density proportional to |x| (or x^2) over the sorted
-//!   range, when the range does not cross zero.
-//! * `vector` lerps both ends by one `t01`; `box` draws each axis in x, y, z order.
-//! * `circle` / `sphere`: the radius is drawn first, then a direction from components
-//!   `2r - 1`; a candidate outside the unit disc/ball (or at its centre) drops its first
-//!   component and draws one more (a sliding window), until one lands inside.
-//! * `square` / `cube`: the half-size is drawn first, then one draw picks a side (4) or a
-//!   face (6) and its fractional part is one coordinate; a cube draws one more for the
-//!   second face coordinate.
+//!   range, with dd.exe's own handling of a range that crosses zero (`linear`, `square`;
+//!   Fugue's model/particles.cpp has the same curves for the client side).
+//! * `num` always draws once, even when `A == B`.
+//! * `vector` lerps both ends by one fraction, distributed over max(|A|)..max(|B|);
+//!   `box` draws each axis in x, y, z order and skips an axis whose ends are equal.
+//! * `circle` / `sphere`: the radius is drawn first (no draw when `A == B`), then a
+//!   direction from components `2r - 1`; a candidate outside the unit disc/ball (or
+//!   within 0.0001 of its centre) drops its first component and draws one more (a
+//!   sliding window), until one lands inside.
+//! * `square` / `cube`: the half-size is drawn first (no draw when `A == B`), then one
+//!   draw picks a side (4) or a face (6) and its fractional part is one coordinate; a
+//!   cube draws one more for the second face coordinate.
 //! * `color` lerps channels (truncated) or the 20 colour-matrix values.
-//!
-//! Known differences, reported through `[rustyond]` diagnostics: LINEAR/SQUARE on a
-//! range that crosses zero (dd.exe uses a piecewise curve not yet measured).
 
 use super::state::{Frame, Val, Vector, Vm, VEC_TAG};
 
@@ -78,34 +79,89 @@ fn erfinv(x: f32) -> f32 {
     ((first * first - l / a).sqrt() - first).sqrt().copysign(x)
 }
 
-impl Generator {
-    /// The `0..1` interpolation parameter for one draw over `lo..hi`.
-    fn t01(dist: u8, lo: f32, hi: f32, r: f32) -> (f32, bool) {
-        let power = match dist {
-            1 => {
-                let z = std::f32::consts::SQRT_2 * erfinv(2.0 * r - 1.0);
-                return (1.0 / (1.0 + (-z).exp()), true);
-            }
-            2 => 2.0,
-            3 => 3.0,
-            _ => return (r, true),
-        };
-        let (low, high) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-        if low < 0.0 && high > 0.0 {
-            // dd.exe's curve for a range crossing zero is not measured yet.
-            return (r, false);
-        }
-        if high == low {
-            return (0.0, true);
-        }
-        // Density proportional to |x|^(power - 1) over the sorted range, inverted from
-        // its low end. dd.exe then applies that fraction from A towards B, so a
-        // reversed range mirrors the curve.
-        let (x0, x1) = (low.abs().powf(power), high.abs().powf(power));
-        let magnitude = (x0 + (x1 - x0) * r).powf(1.0 / power);
-        let value = if low >= 0.0 { magnitude } else { -magnitude };
-        ((value - low) / (high - low), true)
+/// LINEAR_RAND: density proportional to |x| over the sorted range. A range that
+/// crosses zero picks a side with weight lo^2 : hi^2, and the positive side's fraction
+/// is measured from zero although the caller lerps from the range's low end (dd.exe,
+/// generator T19).
+fn linear(u: f32, lo: f32, hi: f32) -> f32 {
+    let (lo, hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
+    let span = hi - lo;
+    if span < 0.0001 {
+        return u;
     }
+    if lo < 0.0 {
+        if hi <= 0.0 {
+            return 1.0 - linear(1.0 - u, -hi, -lo);
+        }
+        let w = lo * lo / (hi * hi + lo * lo);
+        if u < w {
+            return 1.0 - linear(1.0 - u / w, 0.0, -lo);
+        }
+        let u = (u - w) / (1.0 - w);
+        if hi < 0.0001 {
+            return u;
+        }
+        return (hi * hi * u).sqrt() / hi;
+    }
+    (((hi * hi - lo * lo) * u + lo * lo).sqrt() - lo) / span
+}
+
+/// SQUARE_RAND: density proportional to x^2. On a range that crosses zero the split
+/// weight keeps lo^3's sign, so it is negative: the draw always lands on the positive
+/// side, and a symmetric range divides by zero and gives NaN (dd.exe, generator T20, T21).
+fn square(u: f32, lo: f32, hi: f32) -> f32 {
+    let (mut lo, hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
+    if hi - lo < 0.0001 {
+        return u;
+    }
+    let mut u = u;
+    let hi3 = hi * hi * hi;
+    let mut lo3 = 0.0;
+    if lo >= 0.0 {
+        lo3 = lo * lo * lo;
+    } else {
+        if hi <= 0.0 {
+            return 1.0 - square(1.0 - u, -hi, -lo);
+        }
+        let neg = lo * lo * lo;
+        let w = neg / (hi3 + neg);
+        if u < w {
+            return 1.0 - square(1.0 - u / w, 0.0, -lo);
+        }
+        lo = 0.0;
+        u = (u - w) / (1.0 - w);
+        if hi < 0.0001 {
+            return u;
+        }
+    }
+    (((hi3 - lo3) * u + lo3).cbrt() - lo) / (hi - lo)
+}
+
+impl Generator {
+    /// The fraction of the way from `lo` to `hi` for one uniform draw `u`.
+    fn fraction(dist: u8, u: f32, lo: f32, hi: f32) -> f32 {
+        match dist {
+            1 => {
+                if u <= 0.0 {
+                    return 0.0;
+                }
+                if u >= 1.0 {
+                    return 1.0;
+                }
+                let z = std::f32::consts::SQRT_2 * erfinv(2.0 * u - 1.0);
+                1.0 / (1.0 + (-z).exp())
+            }
+            2 => linear(u, lo, hi),
+            3 => square(u, lo, hi),
+            _ => u,
+        }
+    }
+}
+
+/// The largest of a vector end's |x|, |y|, |z|: the range a vector generator's
+/// distribution works over (generator T25).
+fn max_abs(c: &[f32; 3]) -> f32 {
+    c.iter().fold(0.0f32, |m, v| m.max(v.abs()))
 }
 
 impl Vm<'_> {
@@ -209,14 +265,50 @@ impl Vm<'_> {
         };
         let dist = arg(3).as_f32();
         let dist = if arg(3).tag == 0x2A && (1.0..=3.0).contains(&dist) && dist.fract() == 0.0 { dist as u8 } else { 0 };
+        // Each call makes a distinct value: dd.exe compares two generators made from the
+        // same arguments as different (generator T27), so they are not interned.
         let mut generators = self.generators.borrow_mut();
         let id = generators.len() as u32;
-        generators.insert(id, Generator { kind, a, b, dist });
+        generators.push(Generator { kind, a, b, dist });
         Ok(Val { tag: BINOBJ, data: id })
     }
 
     pub(crate) fn generator_of(&self, value: Val) -> Option<Generator> {
-        (value.tag == BINOBJ).then(|| self.generators.borrow().get(&value.data).cloned()).flatten()
+        let value = self.generator_value(value)?;
+        self.generators.borrow().get(value.data as usize).cloned()
+    }
+
+    /// True when `class` is /generator or derives from it.
+    pub(crate) fn class_is_generator(&self, class: u32) -> bool {
+        let mut class = class;
+        for _ in 0..64 {
+            if self.class_paths.get(class as usize).is_some_and(|p| p == "/generator") {
+                return true;
+            }
+            let Some(&parent) = self.class_parents.get(class as usize) else { break };
+            if parent == class || parent == 0xFFFF {
+                break;
+            }
+            class = parent;
+        }
+        false
+    }
+
+    /// The native generator a value stands for: a generator value itself, or the
+    /// `_binobj` of a /generator datum (or a subtype's). The Rand opcode takes either
+    /// (OPCODES.md 0x022; generator T28).
+    pub(crate) fn generator_value(&self, value: Val) -> Option<Val> {
+        match value.tag {
+            BINOBJ => Some(value),
+            0x29 => {
+                let class = self.objects.borrow().get(value.data as usize)?.class_id;
+                if !self.class_is_generator(class) {
+                    return None;
+                }
+                self.field_by_name(value, "_binobj").filter(|inner| inner.tag == BINOBJ)
+            }
+            _ => None,
+        }
     }
 
     fn gen_num_text(&self, x: f32) -> String {
@@ -274,16 +366,15 @@ impl Vm<'_> {
         Val { tag: VEC_TAG, data: id }
     }
 
-    /// One value from `lo..hi` with the generator's distribution.
-    fn gen_draw(&self, f: &Frame, dist: u8, lo: f32, hi: f32) -> f32 {
-        let (t, exact) = Generator::t01(dist, lo, hi, self.next_rand());
-        if !exact {
-            self.diagnose(
-                f,
-                format!("generator {} over a range crossing zero ({lo} to {hi}) is not dd.exe's curve", DIST_NAMES[dist as usize]),
-            );
-        }
-        lo + (hi - lo) * t
+    /// One value from `lo..hi` with the generator's distribution (one draw).
+    fn gen_draw(&self, dist: u8, lo: f32, hi: f32) -> f32 {
+        (hi - lo) * Generator::fraction(dist, self.next_rand(), lo, hi) + lo
+    }
+
+    /// The radius (or half-size) of a shape generator: `a` itself when `a == b`,
+    /// which spends no draw (generator T23, T24).
+    fn gen_radius(&self, dist: u8, a: f32, b: f32) -> f32 {
+        if a == b { a } else { self.gen_draw(dist, a, b) }
     }
 
     /// The `Rand` opcode on a generator value (`/generator/proc/Rand`).
@@ -293,7 +384,7 @@ impl Vm<'_> {
         let (a, b) = (number(&g.a), number(&g.b));
         Some(match g.kind {
             Kind::Blank => Val::num(self.next_rand()),
-            Kind::Num => Val::num(self.gen_draw(f, g.dist, a, b)),
+            Kind::Num => Val::num(self.gen_draw(g.dist, a, b)),
             Kind::Vector | Kind::Box => {
                 let (End::Vec { c: ca, dim: da }, End::Vec { c: cb, dim: db }) = (&g.a, &g.b) else {
                     return Some(Val::null());
@@ -301,27 +392,28 @@ impl Vm<'_> {
                 let dim = (*da).max(*db);
                 let mut out = [0.0f32; 3];
                 if g.kind == Kind::Vector {
-                    let t = self.gen_draw(f, g.dist, 0.0, 1.0);
+                    let t = Generator::fraction(g.dist, self.next_rand(), max_abs(ca), max_abs(cb));
                     for i in 0..3 {
                         out[i] = ca[i] + (cb[i] - ca[i]) * t;
                     }
                 } else {
-                    for i in 0..dim as usize {
-                        out[i] = self.gen_draw(f, g.dist, ca[i], cb[i]);
+                    // An axis whose ends are equal spends no draw (generator T22).
+                    for i in 0..3 {
+                        out[i] = if ca[i] == cb[i] { ca[i] } else { self.gen_draw(g.dist, ca[i], cb[i]) };
                     }
                 }
                 self.push_gen_vector(dim, out)
             }
             Kind::Circle | Kind::Sphere => {
-                let radius = self.gen_draw(f, g.dist, a, b);
+                let radius = self.gen_radius(g.dist, a, b);
                 let n = if g.kind == Kind::Circle { 2 } else { 3 };
                 let mut window: Vec<f32> = (0..n).map(|_| 2.0 * self.next_rand() - 1.0).collect();
                 loop {
                     let length = window.iter().map(|c| c * c).sum::<f32>().sqrt();
-                    if length > 0.0 && length <= 1.0 {
+                    if (0.0001..=1.0).contains(&length) {
                         let mut out = [0.0f32; 3];
                         for (slot, c) in out.iter_mut().zip(&window) {
-                            *slot = c / length * radius;
+                            *slot = c * radius / length;
                         }
                         break self.push_gen_vector(n as u8, out);
                     }
@@ -330,7 +422,7 @@ impl Vm<'_> {
                 }
             }
             Kind::Square => {
-                let m = self.gen_draw(f, g.dist, a, b);
+                let m = self.gen_radius(g.dist, a, b);
                 let p = self.next_rand() * 4.0;
                 let side = (p as usize).min(3);
                 let s = 2.0 * (p - side as f32) - 1.0;
@@ -338,7 +430,7 @@ impl Vm<'_> {
                 self.push_gen_vector(2, [x * m, y * m, 0.0])
             }
             Kind::Cube => {
-                let m = self.gen_draw(f, g.dist, a, b);
+                let m = self.gen_radius(g.dist, a, b);
                 let p = self.next_rand() * 6.0;
                 let face = (p as usize).min(5);
                 let s = 2.0 * (p - face as f32) - 1.0;
@@ -354,7 +446,7 @@ impl Vm<'_> {
                 self.push_gen_vector(3, [c[0] * m, c[1] * m, c[2] * m])
             }
             Kind::Color => {
-                let t = self.gen_draw(f, g.dist, 0.0, 1.0);
+                let t = Generator::fraction(g.dist, self.next_rand(), 0.0, 1.0);
                 match (&g.a, &g.b) {
                     (End::Rgba { rgba: x, .. }, End::Rgba { rgba: y, .. }) => {
                         let c: Vec<u8> = (0..4)
@@ -391,29 +483,40 @@ fn rgba_matrix(rgba: [u8; 4]) -> [f32; 20] {
 mod tests {
     use super::Generator;
 
+    fn value(dist: u8, a: f32, b: f32, u: f32) -> f32 {
+        (b - a) * Generator::fraction(dist, u, a, b) + a
+    }
+
     #[test]
     fn same_sign_linear_and_square_follow_the_measured_curves() {
         // dd.exe: generator("num", 10, 20, LINEAR_RAND) after rand() = 0.191519439 gives 12.5481405.
-        let (t, exact) = Generator::t01(2, 10.0, 20.0, 0.191_519_44);
-        assert!(exact && (10.0 + 10.0 * t - 12.548_14).abs() < 1e-3);
+        assert!((value(2, 10.0, 20.0, 0.191_519_44) - 12.548_14).abs() < 1e-3);
         // SQUARE_RAND over 10..20 gives 13.2773485.
-        let (t, _) = Generator::t01(3, 10.0, 20.0, 0.191_519_44);
-        assert!((10.0 + 10.0 * t - 13.277_349).abs() < 1e-3);
+        assert!((value(3, 10.0, 20.0, 0.191_519_44) - 13.277_349).abs() < 1e-3);
         // LINEAR_RAND from 20 down to 10 mirrors the curve: r = 0.0103741288 gives 19.8455811.
-        let (t, _) = Generator::t01(2, 20.0, 10.0, 0.010_374_129);
-        assert!((20.0 - 10.0 * t - 19.845_58).abs() < 1e-3);
+        assert!((value(2, 20.0, 10.0, 0.010_374_129) - 19.845_58).abs() < 1e-3);
         // Negative ranges: -20..-10 SQUARE_RAND, r = 0.41702199, gives -17.191431.
-        let (t, _) = Generator::t01(3, -20.0, -10.0, 0.417_022);
-        assert!((-20.0 + 10.0 * t + 17.191_431).abs() < 1e-3);
-        assert!(!Generator::t01(2, -20.0, 20.0, 0.5).1);
+        assert!((value(3, -20.0, -10.0, 0.417_022) + 17.191_431).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ranges_crossing_zero() {
+        // LINEAR over -10..10 splits at w = 0.5; above it the fraction is sqrt((u - w) / (1 - w)).
+        assert!((Generator::fraction(2, 0.75, -10.0, 10.0) - 0.5f32.sqrt()).abs() < 1e-6);
+        // Below it: 1 - linear(1 - u / w, 0, 10) = 1 - sqrt(1 - u / w).
+        assert!((Generator::fraction(2, 0.25, -10.0, 10.0) - (1.0 - 0.5f32.sqrt())).abs() < 1e-6);
+        // SQUARE over -10..20: w = -1000 / 7000, so u is rescaled onto the positive side.
+        let w = -1000.0f32 / 7000.0;
+        let u = (0.3 - w) / (1.0 - w);
+        assert!((Generator::fraction(3, 0.3, -10.0, 20.0) - (8000.0 * u).cbrt() / 20.0).abs() < 1e-5);
+        // A symmetric SQUARE range divides by zero.
+        assert!(Generator::fraction(3, 0.3, -10.0, 10.0).is_nan());
     }
 
     #[test]
     fn normal_matches_dd_to_float_precision() {
         // dd.exe: generator("num", 10, 20, NORMAL_RAND) after rand() = 0.0103741288 gives 10.9027071.
-        let (t, _) = Generator::t01(1, 10.0, 20.0, 0.010_374_129);
-        assert!((10.0 + 10.0 * t - 10.902_707).abs() < 1e-3);
-        let (t, _) = Generator::t01(1, 10.0, 20.0, 0.967_029_8);
-        assert!((10.0 + 10.0 * t - 18.627_411).abs() < 1e-3);
+        assert!((value(1, 10.0, 20.0, 0.010_374_129) - 10.902_707).abs() < 1e-3);
+        assert!((value(1, 10.0, 20.0, 0.967_029_8) - 18.627_411).abs() < 1e-3);
     }
 }

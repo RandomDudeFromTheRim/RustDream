@@ -24,6 +24,7 @@ mod scheduler;
 mod spatial;
 mod state;
 mod text;
+mod vision;
 mod walk;
 
 pub(crate) use state::*;

@@ -1846,8 +1846,9 @@ pub(crate) struct Vm<'a> {
     /// `/generator`, ...) rather than a DMB class. They have no class id, so the
     /// tag and type path for `istype`, `"[x]"` and `x.type` live here.
     pub(crate) builtin_types: RefCell<HashMap<u32, BuiltinType>>,
-    /// `/generator` datums by object id (`generator()`, `new /generator`).
-    pub(crate) generators: RefCell<HashMap<u32, super::generator::Generator>>,
+    /// Native generator values (tag 0x45) by id, made by MakeGenerator. Like lists
+    /// and objects they are never freed.
+    pub(crate) generators: RefCell<Vec<super::generator::Generator>>,
     /// The single default identity matrix shared by atom `transform` values.
     /// Matrix procs mutate in place, so this object must be copied before any
     /// write or one atom's `transform.Scale()` would change every atom.

@@ -19,10 +19,10 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1378 PASS=1338 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
+| `cargo test --release` | 90 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1476 PASS=1436 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=347` of 509 tests run (119 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 733 after 99 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
@@ -66,7 +66,25 @@ VM:
   world in its ending state instead of rebooting.
 - `json_encode` prints floats at shortest round-trip precision; dd.exe uses 6 significant
   figures.
-- Opcode `0x105` (IconDrawBox) is unimplemented.
+- view()/viewers() line of sight (`src/runtime/vision.rs`) is fitted to dd.exe probe
+  layouts; a few corners of multi-wall layouts still differ (a wall end beside a
+  three-tile pillar, `viewrules` blockers 12,9;12,10;11,11, and a wall with a corner).
+  Light sources farther away than the brightest one near the view are not counted.
+- Compiled overrides of built-in atom vars kept in a DMB class's override list by
+  built-in var number (`luminosity`, `invisibility`, `see_in_dark` outside the mob type
+  table, ...) read as the engine default: `/obj/x luminosity = 3` reads 0 and an area's
+  `luminosity = 0` reads 1. Run-time assignments work. A plain `/mob` reads
+  `see_in_dark`/`see_invisible`/`sight` as null (dd.exe: 2/0/0); view() uses the right
+  defaults.
+- `bound_width`/`bound_height` read 32 whatever `world.icon_size` is (bounds() uses the
+  icon size).
+- A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists
+  objs before mobs (view()/range() already do).
+- `"
+ef[x]"` in a text expression renders empty; `ref(x)` works.
+- Pointers (`&x`, `*p`) are not implemented, so `ispointer()` is always 0.
+- `del(null)` compiles to an assignment to `null`, which dd.exe rejects with
+  "writing to read-only variable"; rustyond accepts it.
 - `class_type_tag` (`src/runtime/state.rs`) classifies types by path prefix (`/mob`,
   `/obj`, ...), not by inheritance.
 - `contents` of a mob, obj or turf is a snapshot: `+=`/`-=` through it don't move atoms.
@@ -79,14 +97,20 @@ VM:
 - The `findtext` family ignores negative `Start`/`End`.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
-- `generator()`: LINEAR_RAND and SQUARE_RAND over a range that crosses zero use a
-  curve dd.exe doesn't (reported as a `[rustyond]` diagnostic); arithmetic and `turn()` on
-  a generator (`/generator/proc/operator+` etc.) are not implemented. The random stream
-  itself is not dd.exe's, so seeded results differ in value but follow dd.exe's formulas.
-- `icon.Turn()` at angles other than multiples of 90 differs from dd.exe at a few edge
-  pixels (30 and 45 degrees in `iconops`), and `Turn(angle, antialias)` ignores
-  antialiasing; both report a `[rustyond]` diagnostic. `ICON_OVERLAY`/`ICON_UNDERLAY` of a
-  translucent source round some channels one step differently from dd.exe.
+- `generator()`: arithmetic and `turn()` on a generator (`/generator/proc/operator+`
+  etc.) are not implemented. The random stream itself is not dd.exe's, so seeded results
+  differ in value but follow dd.exe's formulas and draw order (probe `generator`).
+- `icon.Turn()` at angles other than multiples of 90 is not dd.exe's pixel sampling: about
+  4% of pixels differ in the `tests/probes_icon/turnmap` measurements (more at 30 and 45
+  degrees), and each such call prints a `[rustyond]` diagnostic. Right angles, odd sizes
+  included, are exact, and `Turn(angle, 1)` gives the same pixels as `Turn(angle)` in both.
+- `ICON_OVERLAY`/`ICON_UNDERLAY` of a translucent source over a translucent or opaque
+  pixel round some channels one step differently from dd.exe (no single integer or float
+  formula tried fits every measured pixel; `iconproc` T37 keeps the offsets that agree).
+- An `/icon` added to `overlays` is held by reference, so a later `I.Blend()` (or any
+  icon proc, which change the icon in place as in dd.exe) also changes the overlay;
+  dd.exe converts it to an appearance when it is added. `atom.icon = I` takes a copy.
+- Generator values, like lists, objects and vectors, are never freed.
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and

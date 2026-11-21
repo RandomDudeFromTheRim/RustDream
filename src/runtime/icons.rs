@@ -966,6 +966,8 @@ impl Vm<'_> {
         args.push(target);
         args.extend_from_slice(argv);
         let arg = |i| args.get(i).copied().unwrap_or_else(Val::null);
+        // Every other /icon proc changes the icon in place and returns null
+        // (tests/probes_diff/iconproc T33-T35).
         let result = match name {
             "Width" => return Some(self.icon_size(target, Val::num(1.0))),
             "Height" => return Some(self.icon_size(target, Val::num(2.0))),
@@ -986,24 +988,19 @@ impl Vm<'_> {
                 ],
             ),
             "Blend" => self.icon_blend(target, arg(1), arg(2), arg(3), arg(4)),
-            // These /icon procs change the icon in place and return null, so every
-            // reference to this icon value sees the change.
-            "Flip" | "Turn" | "SwapColor" => {
-                let changed = match name {
-                    "Flip" => self.flip_icon(target, arg(1).as_f32() as i32),
-                    "Turn" => self.turn_icon_mode(f, target, arg(1), self.truthy(&arg(2))),
-                    _ => self.swap_icon_color(target, arg(1), arg(2)),
-                };
-                return Some(changed.map(|changed| {
-                    self.replace_icon(target, changed);
-                    Val::null()
-                }));
-            }
+            "Flip" => self.flip_icon(target, arg(1).as_f32() as i32),
+            "Turn" => self.turn_icon_mode(f, target, arg(1), self.truthy(&arg(2))),
+            "SwapColor" => self.swap_icon_color(target, arg(1), arg(2)),
+            "DrawBox" => self.draw_box(target, arg(1), [arg(2), arg(3), arg(4), arg(5)]),
+            "SetIntensity" => self.set_intensity(target, arg(1), arg(2), arg(3)),
             "Insert" => self.insert_icon(&args),
             "MapColors" => self.map_icon_colors(&args),
             _ => return None,
         };
-        Some(result)
+        Some(result.map(|changed| {
+            self.icon_in_place(target, changed);
+            Val::null()
+        }))
     }
 
     fn store_icon(&self, icon: Rc<Icon>) -> Val {
@@ -1304,6 +1301,70 @@ impl Vm<'_> {
         Ok(self.store_icon(result))
     }
 
+    /// icon.DrawBox(rgb, x1, y1, x2 = x1, y2 = y1): fill the rectangle (corners in
+    /// either order, 1,1 at the lower left, clipped to the icon) in every state,
+    /// direction and frame. The colour replaces the pixels, alpha included; null
+    /// clears them (DM reference; dd.exe, probe `iconops`).
+    pub(crate) fn draw_box(&self, value: Val, color: Val, corners: [Val; 4]) -> Result<Val, String> {
+        if self.zero_sized_icon(value) {
+            return Ok(value);
+        }
+        let paint: Pixel = match color.tag {
+            0x00 => [0; 4],
+            0x06 => {
+                let (rgb, alpha) = super::colors::parse(self.string_of(color.data).as_ref())
+                    .ok_or("bad icon operation")?;
+                let [_, r, g, b] = rgb.to_be_bytes();
+                [r, g, b, alpha.unwrap_or(255)]
+            }
+            _ => return Err("bad icon operation".into()),
+        };
+        let [x1, y1, x2, y2] = corners;
+        let (x1, y1) = (x1.as_f32() as i64, y1.as_f32() as i64);
+        let x2 = if x2.tag == 0 { x1 } else { x2.as_f32() as i64 };
+        let y2 = if y2.tag == 0 { y1 } else { y2.as_f32() as i64 };
+        let mut result = self.icon_pixels(value)?;
+        let icon = Rc::make_mut(&mut result);
+        let (width, height) = (icon.width as i64, icon.height as i64);
+        let (xa, xb) = (x1.min(x2).max(1), x1.max(x2).min(width));
+        let (ya, yb) = (y1.min(y2).max(1), y1.max(y2).min(height));
+        for state in &mut icon.states {
+            for tile in &mut state.tiles {
+                for y in ya..=yb {
+                    for x in xa..=xb {
+                        let index = ((height - y) * width + (x - 1)) as usize;
+                        if let Some(pixel) = tile.get_mut(index) {
+                            *pixel = paint;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self.store_icon(result))
+    }
+
+    /// icon.SetIntensity(r, g = r, b = r): scale each pixel's red, green and blue
+    /// (rounded, clamped to 255); alpha is kept (DM reference; dd.exe, probe `iconops`).
+    /// The built-in `/icon/proc/SetIntensity` passes -1 for an omitted g or b, which
+    /// means "same as r".
+    pub(crate) fn set_intensity(&self, value: Val, r: Val, g: Val, b: Val) -> Result<Val, String> {
+        if self.zero_sized_icon(value) {
+            return Ok(value);
+        }
+        let r = r.as_f32();
+        let factor = |v: Val| if v.tag == 0 || v.as_f32() < 0.0 { r } else { v.as_f32() };
+        let factors = [r, factor(g), factor(b)];
+        let mut result = self.icon_pixels(value)?;
+        for state in &mut Rc::make_mut(&mut result).states {
+            for pixel in state.tiles.iter_mut().flatten() {
+                for (component, k) in pixel.iter_mut().zip(factors) {
+                    *component = (f32::from(*component) * k).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        Ok(self.store_icon(result))
+    }
+
     pub(crate) fn crop_icon(&self, value: Val, [x1, y1, x2, y2]: [i32; 4]) -> Result<Val, String> {
         if self.zero_sized_icon(value) {
             return Ok(value);
@@ -1327,11 +1388,17 @@ impl Vm<'_> {
         Ok(self.store_icon(Rc::new(cropped)))
     }
 
-    /// `icon.Turn(angle)`: rotate every frame clockwise about its centre (dd.exe,
-    /// tests/probes_diff/iconops). A non-square icon is left unchanged. Right angles
-    /// permute pixels exactly; other angles take, for each destination pixel centre,
-    /// the source pixel under it rotated back, and leave it transparent when that
-    /// point falls more than half a pixel outside the icon.
+    /// `icon.Turn(angle)`: rotate every frame clockwise about its centre. A non-square
+    /// icon is left unchanged. Right angles permute pixels exactly (iconproc T1, T38).
+    ///
+    /// Other angles are not dd.exe's sampling, which is not a nearest-pixel inverse
+    /// rotation for any centre or rounding rule measured (tests/probes_icon/turnmap).
+    /// This takes, for each destination pixel centre, the source pixel under it rotated
+    /// back (`floor` of the offset from the centre, plus half a pixel on odd sizes), and
+    /// leaves it transparent when that point is more than half a pixel outside the icon.
+    /// Against the turnmap measurements about 4% of pixels differ (none at 10 or 135
+    /// degrees on 8x8, more at 30 and 45 degrees), so each such call prints a
+    /// `[rustyond]` diagnostic.
     pub(crate) fn turn_icon(&self, f: &Frame, value: Val, angle: f32) -> Result<Val, String> {
         if self.zero_sized_icon(value) {
             return Ok(value);
@@ -1344,7 +1411,7 @@ impl Vm<'_> {
         let turns = angle.rem_euclid(360.0);
         let right = (turns / 90.0).fract() == 0.0;
         if !right {
-            self.diagnose(f, format!("icon Turn({angle}) at a non-right angle can differ from dd.exe at a few edge pixels"));
+            self.diagnose(f, format!("icon Turn({angle}) at a non-right angle does not sample pixels as dd.exe does"));
         }
         let (c, s) = {
             let t = -f64::from(angle).to_radians();
@@ -1365,7 +1432,8 @@ impl Vm<'_> {
                 if rx.abs() > half + 0.5 || ry.abs() > half + 0.5 {
                     return [0; 4];
                 }
-                let clamp = |v: f64| ((v.floor() + (n / 2) as f64).max(0.0) as usize).min(n - 1);
+                let odd = if n % 2 == 1 { 0.5 } else { 0.0 };
+                let clamp = |v: f64| (((v + odd).floor() + (n / 2) as f64).max(0.0) as usize).min(n - 1);
                 (clamp(rx), clamp(ry))
             };
             tile[sy * n + sx]
@@ -1373,25 +1441,56 @@ impl Vm<'_> {
         Ok(self.store_icon(Rc::new(turned)))
     }
 
-    /// Make icon value `target` hold `source`'s pixels (in-place /icon procs).
-    fn replace_icon(&self, target: Val, source: Val) {
-        if target == source || target.tag != PIXELS || source.tag != PIXELS {
-            return;
-        }
-        let mut icons = self.icon_store.icons.borrow_mut();
-        if let Some(pixels) = icons.get(source.data as usize).cloned()
-            && let Some(slot) = icons.get_mut(target.data as usize)
-        {
-            *slot = pixels;
+    /// The `icon_store` slot an icon value holds its pixels in: a `PIXELS` value, or an
+    /// `/icon` object's inner pixels.
+    fn icon_slot(&self, value: Val) -> Option<u32> {
+        match value.tag {
+            PIXELS => Some(value.data),
+            0x29 => self
+                .objects
+                .borrow()
+                .get(value.data as usize)
+                .filter(|obj| self.class_paths.get(obj.class_id as usize).is_some_and(|path| path == "/icon"))
+                .and_then(|obj| object_field_from(obj, self.icon_field, &self.class_defaults, self.class_tags_rc.as_slice()))
+                .filter(|inner| inner.tag == PIXELS)
+                .map(|inner| inner.data),
+            _ => None,
         }
     }
 
-    /// `Turn(angle, antialias)`: /icon/proc/Turn runs TurnOrFlipIcon mode 5, or mode 9
-    /// when antialiasing is asked for.
-    pub(crate) fn turn_icon_mode(&self, f: &Frame, value: Val, angle: Val, antialias: bool) -> Result<Val, String> {
-        if antialias {
-            self.diagnose(f, "icon Turn() antialiasing is not implemented; turning without it".into());
+    /// The value an `/icon` proc leaves in the variable it was called on. dd.exe changes
+    /// the /icon itself, so every reference to it sees the new pixels and `A == B` stays
+    /// true (tests/probes_diff/iconproc T33-T35): `result`'s pixels go into `base`'s slot
+    /// and `base` is kept. A `base` with no slot of its own (a file, null) takes `result`.
+    pub(crate) fn icon_in_place(&self, base: Val, result: Val) -> Val {
+        let (Some(target), Some(source)) = (self.icon_slot(base), self.icon_slot(result)) else {
+            return result;
+        };
+        if target != source {
+            let mut icons = self.icon_store.icons.borrow_mut();
+            if let Some(pixels) = icons.get(source as usize).cloned()
+                && let Some(slot) = icons.get_mut(target as usize)
+            {
+                *slot = pixels;
+            }
         }
+        base
+    }
+
+    /// A separate copy of an icon value's (or /icon object's) pixels, for a holder that
+    /// must not follow later in-place changes (`atom.icon = I`, iconproc T36).
+    pub(crate) fn icon_snapshot(&self, value: Val) -> Val {
+        let Some(slot) = self.icon_slot(value) else {
+            return value;
+        };
+        let pixels = self.icon_store.icons.borrow().get(slot as usize).cloned();
+        pixels.map_or(value, |pixels| self.store_icon(pixels))
+    }
+
+    /// `Turn(angle, antialias)`: /icon/proc/Turn runs TurnOrFlipIcon mode 5, or mode 9
+    /// with antialias set. dd.exe 516 gives the same pixels either way
+    /// (tests/probes_icon/turnmap T11, T12), so the flag changes nothing here.
+    pub(crate) fn turn_icon_mode(&self, f: &Frame, value: Val, angle: Val, _antialias: bool) -> Result<Val, String> {
         self.turn_icon(f, value, angle.as_f32())
     }
 

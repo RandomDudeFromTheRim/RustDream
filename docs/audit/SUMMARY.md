@@ -92,8 +92,9 @@ codebases).
     `statpanel` is a stub (goon, bay, vg, cm, aurora). **M.**
 17. **Database**: `/database` (SQLite) and the legacy MySQL `_dm_db_*` built-ins (Bay, Aurora).
     **L.**
-18. Icon Blend-short/DrawBox/SetIntensity, `newlist()`, `text()`, `set background`. S/M each.
-    (generator(), icon Turn/Flip/SwapColor are implemented; see `world-builtins.md`.)
+18. `newlist()`, `text()`, `set background`. S/M each. (generator(), the icon procs and
+    in-place /icon semantics are implemented; generator arithmetic and icon Turn at
+    non-right angles remain, see `world-builtins.md`.)
 19. **Older DMBs** compiled by 514/515 don't load correctly (class-entry fields, world-settings
     block order). All 11 sampled codebases currently compile as 516. **M.**
 

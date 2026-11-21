@@ -76,11 +76,11 @@ Total = uses summed over all 11 codebases. "cb" = how many of the 11 use it.
 | item | DD behaviour | rustyond now | status | impact | size |
 |---|---|---|---|---|---|
 | `animate()` (6933 uses, 11 cb; ANIMATION_PARALLEL 839, ANIMATION_RELATIVE 526) | Queues an appearance animation that is sent to clients | `runtime/execute.rs:1535` pops its arguments and pushes null | missing | TG, client | L |
-| `generator()` and `/generator` (711 calls + 650 type refs, 11 cb) | Makes a generator datum for particles and `Rand()` | Implemented (`runtime/generator.rs`, probe `generator`); generator arithmetic and mixed-sign LINEAR/SQUARE remain | partial | TG | S |
+| `generator()` and `/generator` (711 calls + 650 type refs, 11 cb) | Makes a generator datum for particles and `Rand()` | Implemented (`runtime/generator.rs`, probe `generator`); generator arithmetic remains | partial | TG | S |
 | `particles` var and `/particles` (1609 + 1046 uses, 11 cb) | Particle sets drawn by the client | NETWORK-PROTOCOL.md says rustyond sends zero particle counts | missing | TG, client | L |
 | `vis_contents` (1665 uses, 1313 `+=`; vis_flags 573) | Sent to clients as visual children | Plain var (`main.rs:2558`). Nothing in `src/net` sends it | missing | TG, client | L |
 | `filters` (622; most-used filter types alpha 82, color 48, rays 43, drop_shadow 36, layer 32, outline 31) | Filter list sent on the appearance | `runtime/filters.rs` builds filter values. Nothing under `src/net` mentions filters | missing (wire) | TG, client | M |
-| `/icon.Turn()` / `.Flip()` (676 / 45 `.Turn(`, includes matrix.Turn) | Rotates or flips icon pixels | Implemented (probe `iconops`); non-right angles differ at a few edge pixels | partial | TG | S |
+| `/icon.Turn()` / `.Flip()` (676 / 45 `.Turn(`, includes matrix.Turn) | Rotates or flips icon pixels | Implemented (probe `iconproc`); non-right angles are not dd.exe's sampling (about 4% of pixels differ) | partial | TG | M |
 | `icon.Blend()` with a simple operand (1596 `.Blend(`) | Blends with a colour or icon | `IconBlendSimple` (0x0e0) unhandled. `IconBlend` (0x119) handled | partial | TG | M |
 | `icon.DrawBox()` (180, 11 cb; vg 70) | Draws a rectangle | `IconDrawBox` (0x105) unhandled (also in Known gaps) | missing | TG | S |
 | `icon.SwapColor()` (55), `icon.SetIntensity()` (29) | Pixel ops | SwapColor implemented (probe `iconops`); `IconIntensity` (0x0e1) unhandled | partial | TG | S |
