@@ -484,16 +484,6 @@ impl Lists<'_> {
         }
     }
 
-    /// Empty a list or alist, values and all.
-    pub(crate) fn clear(&self, id: u32) {
-        if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
-            items.clear();
-        }
-        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
-            *assoc = Assoc::default();
-        }
-    }
-
     /// A copy of the items in `range` (zero-based) with their values. Copying a whole
     /// alist keeps it an alist.
     pub(crate) fn copy(&self, id: u32, range: Option<std::ops::Range<usize>>) -> u32 {

@@ -416,7 +416,7 @@ pub struct SoundFields {
 /// `0x02` → x/y/z/falloff f32; `0x10` → wide channel u16. Markers combine.
 pub fn sound_play(s: &SoundFields) -> Vec<u8> {
     let mut marker = 0u8;
-    if s.pan != 0 || s.frequency != 1.0 || s.priority != 0 || s.status != 0 {
+    if s.pan != 0 || s.frequency != 0.0 || s.priority != 0 || s.status != 0 {
         marker |= 0x01;
     }
     if s.x != 0.0 || s.y != 0.0 || s.z != 0.0 || s.falloff != 0.0 {
