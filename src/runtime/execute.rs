@@ -1505,7 +1505,8 @@ impl<'a> Vm<'a> {
                 }
                 0x97 => {
                     let container = stack.pop().unwrap_or_else(Val::null);
-                    let kind = stack.pop().unwrap_or_else(Val::null);stack.push(self.locate_in(f, kind, container));
+                    let kind = stack.pop().unwrap_or_else(Val::null);
+                    stack.push(self.locate_in(f, kind, container, true));
                 }
                 0x128 => {
                     // Animate: not implemented; it consumed its argument list and pushed null.
@@ -2122,7 +2123,7 @@ impl<'a> Vm<'a> {
                 }
                 0x5b => {
                     let tp = stack.pop().unwrap_or(Val::null());
-                    stack.push(self.locate_in(f, tp, WORLD));
+                    stack.push(self.locate_in(f, tp, WORLD, false));
                 }
                 0x6c => {
                     // addtext(a, b, ...): concatenate every argument as text.
@@ -4755,25 +4756,35 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// Decode rustyond's own `ref(x)` text into a value. VV hrefs contain these
+    /// refs for both objects (0x29) and lists (0x28); a text ref names the value
+    /// directly, so it does not need to appear in `world.contents`.
+    fn text_ref_value(&self, f: &Frame, text: &str) -> Option<Val> {
+        let raw = text.strip_prefix("[0x")?.strip_suffix(']')?;
+        let raw = u32::from_str_radix(raw, 16).ok()?;
+        let value = Val { tag: (raw >> 24) as u8, data: raw & 0x00ff_ffff };
+        let exists = match value.tag {
+            0x29 => object_tag(f, value.data) != 0,
+            0x28 => value.data != u32::MAX && f.dmlists.borrow().get(value.data as usize).is_some(),
+            _ => false,
+        };
+        exists.then_some(value)
+    }
+
     /// Both `locate(x)` and `locate(x) in container` come here. DD gives string
     /// arguments the same ref/tag resolution in the two forms; the container form
     /// additionally restricts the result to values actually in that container.
-    fn locate_in(&self, f: &Frame, kind: Val, container: Val) -> Val {
+    fn locate_in(&self, f: &Frame, kind: Val, container: Val, restrict: bool) -> Val {
         if kind.tag != 0x06 {
             return self.locate_type(f, kind, container);
         }
         let text = self.string_of(kind.data);
-        if let Some(value) = text.strip_prefix("[0x").and_then(|s| s.strip_suffix(']'))
-            .and_then(|s| u32::from_str_radix(s, 16).ok())
-            && value >> 24 == 0x29
-        {
-            let id = value & 0x00ff_ffff;
-            if object_tag(f, id) == 0 {
-                return Val::null();
-            }
-            return self.find_in_container(f, container, |value| {
-                value.tag == 0x29 && value.data == id
-            });
+        if let Some(value) = self.text_ref_value(f, &text) {
+            return if restrict {
+                self.find_in_container(f, container, |candidate| *candidate == value)
+            } else {
+                value
+            };
         }
         let tag = text.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
             .unwrap_or(&text);
