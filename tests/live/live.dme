@@ -36,7 +36,7 @@
 	if (!loc)
 		loc = locate(8, 8, 1)
 	src << "LIVE: logged in as [key] at [x],[y]"
-	world.log << "LIVE: login [key] at [x],[y]"
+	world.log << "LIVE: login [key] at [x],[y] ckey=[ckey] cid=[client.computer_id] mob=[name]"
 
 /mob/player/Move()
 	. = ..()

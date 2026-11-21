@@ -1,5 +1,8 @@
 """Offline decoder for wire_relay.py captures (BYOND 516).
 
+Usage: python decode_capture.py <capture> [--hex N] [--dump DIR]
+(--hex N prints the first N body bytes in hex.)
+
 Derives the base key from the unencrypted 0x0001 handshake, decrypts the
 0x0001 reply under it to recover the nonce, then decrypts every later frame
 body under K_login.
@@ -47,7 +50,7 @@ def printable(data: bytes) -> str:
     return text
 
 
-def main(path, dump_dir=None):
+def main(path, dump_dir=None, hex_bytes=0):
     import os
 
     if dump_dir:
@@ -90,7 +93,8 @@ def main(path, dump_dir=None):
                 name = f"{index:05d}_{direction}_0x{typ:04x}{'' if plain is not None else '_raw'}.bin"
                 with open(os.path.join(dump_dir, name), "wb") as out:
                     out.write(body)
-            print(f"{direction} 0x{typ:04x} len={len(body)}{note} | {printable(body)}")
+            hexed = f" [{body[:hex_bytes].hex(' ')}]" if hex_bytes else ""
+            print(f"{direction} 0x{typ:04x} len={len(body)}{note}{hexed} | {printable(body)}")
     print("\n=== type counts ===")
     for typ, count in sorted(counts.items()):
         print(f"0x{typ:04x} {count}")
@@ -102,4 +106,9 @@ if __name__ == "__main__":
         at = sys.argv.index("--dump")
         dump = sys.argv[at + 1]
         del sys.argv[at : at + 2]
-    main(sys.argv[1], dump)
+    hex_bytes = 0
+    if "--hex" in sys.argv:
+        at = sys.argv.index("--hex")
+        hex_bytes = int(sys.argv[at + 1])
+        del sys.argv[at : at + 2]
+    main(sys.argv[1], dump, hex_bytes)
