@@ -52,7 +52,7 @@ appearances (Fugue `render/scene.cpp`).
 | luminosity | byte in mask bit 0x2 and bits 3-5 of the word | not sent | missing | rare | S |
 | transform | six floats of the atom's matrix (bit 0x20) | `transform_any` reads `a`..`f` on the atom, not on its matrix, and zero cells fail `hud_number`, so it is never sent (`wire.rs:640-647`) | wrong | TG, client | S |
 | filters | bit 0x800: count plus one record per filter | not sent (`AppearanceVars` has no filters) | missing | TG (HUD plane masters), client | L |
-| vis_flags | bit 0x2000 u16 | not sent | missing | TG | M |
+| vis_flags | bit 0x2000 u16 | sent from the live var (`src/net/appearance.rs`); writes clamp to 0..65535 and count as visual changes | done | TG | - |
 | TILE_MOVER payload | bit 0x4000 carries a u32 (the second flag word) | writes one byte, so the rest of the body misframes (`appearance.rs:95`) | wrong | SS13, client | S |
 | icon_w / icon_z | bit 0x8000, two u16 | not sent | missing | rare | S |
 | explicit zero values | a live `alpha = 0`, `pixel_x = 0`, `plane = 0` is what is drawn | `hud_number` drops zeros and falls back to a nonzero class default (`wire.rs:431-439,976-983,1642-1649`) | wrong | TG, client | M |
@@ -68,7 +68,7 @@ appearances (Fugue `render/scene.cpp`).
 | animate end state | "This change will take place immediately" (DM ref) | not applied, so DM code reading alpha/transform after animate sees the old values | missing | TG | M |
 | flick | `0x00c7` + `0x006c` for the atom | sent for screen atoms and held map records (`server.rs:1586`) | unverified | client | - |
 | images | client.images adds send `0x0033`, var changes `0x0035`, removal/deletion `0x0034`; override sets word bit 0x40000; image.loc attaches | none sent | missing | TG, client | L |
-| vis_contents | turf: `0x00d8`; movable: the inview visContents array | not sent | missing | TG (multi-z, emissives), client | L |
+| vis_contents | turf: `0x00d8`; movable: the inview visContents array | `0x00d8` for turf and held obj/mob holders with entries the client holds (`src/net/vis.rs`, `Server::flush_vis_contents`); nullspace/off-view entries, remote turf records, array 9 and images not sent (`docs/NETWORK-TODO.md`) | partial | TG (multi-z, emissives), client | L |
 | particles | inview particles array | not sent | missing | TG, client | L |
 | step/bounds arrays | inview step_x/step_y and bound_* arrays | only one zeroed pixel record on the initial frame (`wire.rs:2573-2580`) | missing | SS13 | M |
 | client.color | rides on the client's own appearance (client appearance, animate kind 5) | client appearance has no var tail (`wire.rs:1466-1476`) | missing | TG (client_colour), client | M |

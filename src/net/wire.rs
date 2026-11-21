@@ -984,6 +984,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             tile_mover,
             render_source: &render_source,
             render_target: &render_target,
+            vis_flags: number_any(self.vm, object_id, "vis_flags").map(|v| v as u16).filter(|&v| v != 0),
         };
         let verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"));
         appearance(&AppearanceParams {
@@ -1651,6 +1652,7 @@ pub fn map_appearance_body(
             .map(|v| (v as u32) & 0x800 != 0).unwrap_or(false),
         render_source: &render_source,
         render_target: &render_target,
+        vis_flags: number_any(vm, object_id, "vis_flags").map(|v| v as u16).filter(|&v| v != 0),
     };
     let has_vars = vars.alpha.is_some()
         || vars.invisibility.is_some()
@@ -1661,6 +1663,7 @@ pub fn map_appearance_body(
         || vars.blend_mode.is_some()
         || vars.plane.is_some()
         || vars.tile_mover
+        || vars.vis_flags.is_some()
         || !render_source.is_empty()
         || !render_target.is_empty();
     appearance(&AppearanceParams {
@@ -1886,7 +1889,7 @@ impl WireWorld {
         )
     }
 
-    fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
+    pub(crate) fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
         if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
         }

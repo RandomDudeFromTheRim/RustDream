@@ -1226,7 +1226,7 @@ fn is_visual_field(f: &Frame, id: u32) -> bool {
         "name", "icon", "icon_state", "dir", "layer", "color", "alpha",
         "invisibility", "pixel_x", "pixel_y", "pixel_w", "pixel_z",
         "glide_size", "plane", "blend_mode", "render_source", "render_target",
-        "appearance_flags", "verbs",
+        "appearance_flags", "verbs", "vis_flags",
     ];
     let Some(name) = f.strings.get(id as usize).map(String::as_str) else {
         return false;
@@ -1539,6 +1539,8 @@ pub(crate) struct ContentsIndex {
     members: HashMap<u32, Vec<u32>>,
     area_views: HashMap<u32, u32>,
     view_areas: HashMap<u32, u32>,
+    /// `vis_contents` / `vis_locs` relations (`super::vis`).
+    pub(crate) vis: super::vis::VisIndex,
 }
 
 impl ContentsIndex {

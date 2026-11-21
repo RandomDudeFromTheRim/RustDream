@@ -70,6 +70,25 @@ unverified.
   for screen atoms and for map records the client holds; `aux` is the record's
   generation key.
 
+### P1 — vis_contents records for atoms the client has not been sent
+
+`Server::flush_vis_contents` sends `0x00d8` (`src/net/vis.rs`, byte-checked against the
+stock captures in Fugue's `visanim-world`, `zas-world` and `dragout-world`) for turf
+holders in a client's map cache and for obj/mob holders it holds, whenever the VM's
+vis_contents change or a holder comes into view. Still missing, all seen in those
+captures:
+
+- an entry the client holds no record for is left out (a one-time `[rustyond]` line says
+  how many). dd.exe first sends such atoms as records of their own (`0x0026`, then
+  `0x0008` `pos` `ffff,ffff,ffff`): TG's nullspace effects and plane relays need this;
+- a turf entry outside the client's view: dd.exe also sends that turf's own `0x00d8`
+  record (its appearance), and the movables on it;
+- the per-record array 9 of `0x0008`/`0x0007` stays empty; dd.exe repeats the list there
+  when it first sends a holder's record;
+- image holders and image entries (wire type unknown), and screen-object holders (HUD
+  records are a separate path);
+- the `0x00f1` dd.exe sends for a holder turf just before its `0x00d8`.
+
 ### Captured constants still replayed
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are

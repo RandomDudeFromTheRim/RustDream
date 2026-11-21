@@ -2516,7 +2516,7 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
-                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) {
+                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some() {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
                     list_index_in_bounds(f, lst, idx)?;
@@ -4894,6 +4894,14 @@ impl<'a> Vm<'a> {
         }
         if is_typepath_list_default(f.cache.get()) && matches!(var, Var::CacheIndex) {
             return Err("cannot write to indexed value in this type of list".into());
+        }
+        match self.vis_assign(f, &var, value)? {
+            super::vis::VisWrite::Pass => {}
+            super::vis::VisWrite::Done => return Ok(()),
+            super::vis::VisWrite::Store(normalized) => {
+                set_var(f, var, normalized);
+                return Ok(());
+            }
         }
         // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
         let cache = f.cache.get();

@@ -974,6 +974,7 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
         }
     }
     server.flush_object_deltas();
+    server.flush_vis_contents(vm);
     server.clear_key_moves();
 }
 

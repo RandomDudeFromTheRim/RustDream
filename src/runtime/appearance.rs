@@ -167,6 +167,9 @@ impl<'a> Vm<'a> {
     /// null one is read.
     pub(crate) fn ensure_overlay_list(&self, f: &Frame, var: &Var) {
         let Var::Field(id) = *var else { return };
+        if self.ensure_vis_field(f, id) {
+            return;
+        }
         let (over, under, verbs, filters) = self.overlay_vars.get().unwrap_or_else(|| {
             let ids = (
                 self.alloc_string("overlays".to_owned()),

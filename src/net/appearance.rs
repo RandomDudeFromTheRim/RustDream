@@ -49,6 +49,8 @@ pub struct AppearanceVars<'a> {
     pub tile_mover: bool,
     pub render_source: &'a str,
     pub render_target: &'a str,
+    /// `vis_flags` (mask bit 0x2000, u16).
+    pub vis_flags: Option<u16>,
 }
 
 impl AppearanceVars<'_> {
@@ -64,6 +66,7 @@ impl AppearanceVars<'_> {
         if self.plane.is_some() { mask |= 0x0200 }
         if self.tile_mover { mask |= 0x4000 }
         if !self.render_source.is_empty() || !self.render_target.is_empty() { mask |= 0x1000 }
+        if self.vis_flags.is_some() { mask |= 0x2000 }
         mask
     }
 
@@ -92,6 +95,7 @@ impl AppearanceVars<'_> {
         if mask & 0x1000 != 0 {
             w.cstr(self.render_source).cstr(self.render_target);
         }
+        if let Some(flags) = self.vis_flags { w.u16le(flags); }
         if self.tile_mover { w.u8(1); }
     }
 }
@@ -254,5 +258,15 @@ mod tests {
             0x34, 0x12, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
         ]);
         assert_eq!(got.len(), world::APP_CLIENT.len() + 8);
+    }
+
+    #[test]
+    fn vis_flags_ride_after_render_targets() {
+        // Mask bits are written in order: 0x1000 render_source/target, then 0x2000
+        // vis_flags as a u16 (Fugue `dec_s2c_0026_appearance.cpp` varWidth).
+        let vars = AppearanceVars { render_target: "t", vis_flags: Some(0x81), ..Default::default() };
+        let mut w = Writer::new();
+        vars.write(&mut w);
+        assert_eq!(w.into_vec(), vec![0x80, 0x30, 0x00, 0x00, 0x00, b't', 0x00, 0x81, 0x00]);
     }
 }

@@ -99,7 +99,7 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | 0x0026 maptext | maptext + width/height (+x/y on 508+) | template's empty maptext | missing | TG | M |
 | 0x0026 other vars | mask bits 0x2, 0x80, 0x400 colour matrix, 0x800 filters, 0x2000, 0x8000 | only 0x1/0x4/0x8/0x10/0x20/0x40/0x100/0x200/0x1000/0x4000 (`appearance.rs:55`) | partial | TG | L |
 | object arrays 7-10 | bounds, step (step_x/y), vis_contents, particles per record | always zero counts (`wire.rs:3109`) | missing | TG | L |
-| 0x00d8 / 0x00f1 | Fugue: 0x00d8 refreshes a turf's appearance and vis_contents; 0x00f1 names remote turfs for a vis_contents | 0x00f1 is used for turf appearance changes (`messages.rs:23`) | unverified | client | M |
+| 0x00d8 / 0x00f1 | 0x00d8 carries turf (tag 1) and obj/mob (tag 2/3) vis_contents; stock captures also send 0x00f1 for the holder turfs first | 0x00d8 sent (`src/net/vis.rs`, byte tests from the visanim/zas/dragout captures); the preceding 0x00f1 is not | partial | client | S |
 | 0x000a usr.contents | add/remove/bind deltas of `usr.contents` (verbs and `in usr` arguments) | never sent | missing | TG | M |
 | 0x0012 / 0x0014 | map refresh when the window origin moves | re-sends 0x0061 only on a view resync | partial | client | M |
 | images 0x0033-0x0035 | create / delete (deferred, flushed per link) / modify for `client.images` | none | missing | TG | L |

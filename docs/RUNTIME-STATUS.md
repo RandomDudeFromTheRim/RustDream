@@ -71,6 +71,9 @@ VM:
   `/obj`, ...), not by inheritance.
 - `contents` of a mob, obj or turf is a snapshot: `+=`/`-=` through it don't move atoms.
   Area contents is live.
+- `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probe `viscontents`): a kept reference
+  to a deleted atom's `vis_contents` stays an empty list; dd.exe reads it as null. `L.type`
+  on any list reads as empty text (dd.exe: `/list`).
 - Object refs print as `[0x29…]`; dd.exe prints `[0x20…]`.
 - `world.movement_mode` isn't defined.
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
@@ -91,6 +94,9 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 
 - `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
+- vis_contents reaches clients only for entries the client already holds a record for
+  (map objs and mobs in its view) and turfs; images, nullspace or off-view atoms and the
+  appearances of remote turfs are not sent yet (`docs/NETWORK-TODO.md`).
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
   dd.exe gives a machine one stable key and, when a second connection uses a key, ends

@@ -78,7 +78,7 @@ Total = uses summed over all 11 codebases. "cb" = how many of the 11 use it.
 | `animate()` (6933 uses, 11 cb; ANIMATION_PARALLEL 839, ANIMATION_RELATIVE 526) | Queues an appearance animation that is sent to clients | `runtime/execute.rs:1535` pops its arguments and pushes null | missing | TG, client | L |
 | `generator()` and `/generator` (711 calls + 650 type refs, 11 cb) | Makes a generator datum for particles and `Rand()` | `MakeGenerator` (0x15e) has no arm, so the call raises "unimplemented opcode" | missing | TG | M |
 | `particles` var and `/particles` (1609 + 1046 uses, 11 cb) | Particle sets drawn by the client | NETWORK-PROTOCOL.md says rustyond sends zero particle counts | missing | TG, client | L |
-| `vis_contents` (1665 uses, 1313 `+=`; vis_flags 573) | Sent to clients as visual children | Plain var (`main.rs:2558`). Nothing in `src/net` sends it | missing | TG, client | L |
+| `vis_contents` (1665 uses, 1313 `+=`; vis_flags 573) | Sent to clients as visual children | Special lists in `src/runtime/vis.rs`; `0x00d8` for entries the client holds; nullspace entries not sent yet (`docs/NETWORK-TODO.md`) | partial | TG, client | M |
 | `filters` (622; most-used filter types alpha 82, color 48, rays 43, drop_shadow 36, layer 32, outline 31) | Filter list sent on the appearance | `runtime/filters.rs` builds filter values. Nothing under `src/net` mentions filters | missing (wire) | TG, client | M |
 | `/icon.Turn()` / `.Flip()` (676 / 45 `.Turn(`, includes matrix.Turn) | Rotates or flips icon pixels | `TurnOrFlipIcon` (0x0df) unhandled | missing | TG | M |
 | `icon.Blend()` with a simple operand (1596 `.Blend(`) | Blends with a colour or icon | `IconBlendSimple` (0x0e0) unhandled. `IconBlend` (0x119) handled | partial | TG | M |
