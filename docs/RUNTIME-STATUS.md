@@ -1,6 +1,137 @@
-# RUNTIME STATUS — 2026-11-19
+# RUNTIME STATUS — 2026-11-21
 
-## START HERE (current state, 2026-11-19)
+## START HERE (current state, 2026-11-21)
+
+**Update 2026-11-21 (review pass over `mofferslopfactory`, merged to main):** a review of
+the collaborators' branch found VM, network, state and tooling bugs; they are fixed on
+`fix/mofferslop-review` together with the branch itself. Highlights:
+- VM: `%%=`, `refcount()` (now walks reachable references; TG's GC check holds),
+  every `matrix()` form and post-multiplied transforms, savefile slot leaking into later
+  `<<`, `shell()` gated by `-trusted`/`-safe`/`-ultrasafe` (default safe, like dd.exe),
+  step/walk speed opcodes, pixel `bounds()`, real `filter()` objects, typepath var access,
+  `del()` running `Del()` and deleting datums, text2file/file2text CRLF translation,
+  built-in datum `type`/`vars`, rectangular `world.view` and `icon_size`, and
+  `map_format` (TG now reads SIDE_MAP; it read TOPDOWN before).
+- Network: no per-call world copies, all inview frames sent (not just 255 movables),
+  per-table refs, client input limited to refs the connection holds, per-client self
+  records, one appearance-id allocator, gated deltas. Worlds without a `/client` type
+  get a built-in client; `/mob/Login`'s default placement follows dd.exe (map-order
+  scan with `Move()`, only for mobs with a client).
+- State: the map journal is off unless serving and indexed (it was quadratic during a
+  headless boot), DMI export covers every state, direction keys go through
+  `/client/North..` and `/client/Move`, shrinking `maxx`/`maxy` deletes the cut turfs.
+- Live client: `tests/live` drives a stock DreamSeeker; on rustyond it now matches dd.exe
+  (map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb).
+  TG served to DreamSeeker shows the lobby, HUD, statpanel tabs and tgui chat; the Status
+  tab stays on "Loading…".
+
+Results on the merged branch: differential suite (fresh oracles)
+`checks=1324 PASS=1284 FAIL=0 N-A=40` (38 both-error rows, 2 controlflow DRIVER rows);
+`cargo test --release` 84/84; OpenDream corpus 327 (from 317, no regressions); icon and
+resource harnesses pass; headless TG boot reaches MC init at tick 609 in about 80 s,
+where the collaborators' original branch tip was still before MC at the 400 s wall limit.
+
+Known gaps left: `shell()` still blocks the whole VM; `walk*` never moves; `del(list)` is a
+no-op; `refcount` misses outer operand stacks and, on large worlds, counts heap
+references from a snapshot up to 20 walk-times old (real reference counting would make it
+exact and O(1)); matrix `Interpolate` on sheared and flipped
+matrices differs from dd.exe; DD's mob ref numbering and some appearance flag bits differ
+on the wire (nothing visible); rustyond logs clients in as `Guest`.
+
+**Update 2026-11-21 (live client work):** `--force-weird-route` now parks the
+`/datum/weird_route` launch until `/datum/controller/master/Initialize` has returned.
+Previously a login during MC boot tried to place the forced human before `SSmapping` had
+z levels and crashed on a null z level. The parked client/mob pair is drained from
+`launch_pending_routes()` once `vm.master_completed` is set; production logins still come
+from the wire, and `--local-force-login` remains a diagnostic-only synthetic login. The
+deferred path was validated with `--auto --listen 127.0.0.1:25567 --force-weird-route
+--local-force-login --ticks --boot-audit`: `SSmapping.z_list len=4` followed by
+`[force] launched weird_route object=1032605`, with no z-level crash.
+
+Mouse hover is now implemented: c2s `0x0002` subtype `0x08` is parsed as a `MouseCommand`,
+and `dispatch_mouse` keeps per-connection `HoverState` so an unchanged target produces
+`MouseMove`, a changed target produces `MouseExited` on the old atom followed by
+`MouseEntered` on the new one, and a null "over" clears the state after `MouseExited`.
+Client overrides are called when present; otherwise the atom proc is invoked directly.
+`tests/probes_diff/initialfield` (3/3 against dd.exe) covers `initial()` on scalar and
+list fields, including initializer-mutated lists; `cargo test --release` is green with the
+new `hover_input_layout` parser test. Live DreamSeeker validation is deliberately held
+until the boot memory curve is acceptable.
+
+**Performance triage (no-login `--ticks`, Voidcrew DMB):** the apparent re-entry of
+`SSmapping.Initialize` was ruled out with frame-chain tracing: the suspended chain resumes
+at the correct PCs and `preloadTemplates` is entered once. The RSS/field/list growth comes
+from the real one-time MC boot work — `CreateAtoms` (`/atom/New`, signals, components),
+lighting setup, icon smoothing and `SSair.setup_allturfs` — spread over ~1,350 ticks. A
+10-minute run reached `objects=901323 fields=8449587 lists=3255517`, RSS 2,593.7 MiB and
+366 CPU seconds. A 15-minute run finished with RSS 3,049 MiB, 546 CPU seconds and
+`objects=1042895 fields=10129708 lists=4600550 items=25192996` at tick 2171: growth
+continues through persistent subsystem work (`wardrobe/fire`, `master/Loop`) rather than
+plateauing, so DreamSeeker restart remains on hold. The live profile also showed that
+`mutable_appearance` (218k), `/turf/open/space/basic` (149k), lighting objects/corners
+(159k) and matrices (53k) dominate the retained object counts. No source fix has been
+applied to mask this growth.
+
+The built-in type probe is now 23/23: `t5` (`icon2base64()` via `savefile.ExportText()`)
+matches dd.exe after emitting BYOND's canonical base64 DMI wrapper, and `t21` now raises
+the same bare-typepath `Join()` runtime error as dd.exe. The harness also normalizes
+BYOND null to the empty string it produces in a text file, so the recorded result matches.
+
+Bare typepath reads of list-valued class vars now use the DMB list-prototype id as an
+empty non-list sentinel. Instances still get their real lists, while `initial()` and
+`T.var` reproduce dd.exe's empty render, `length() == 0`, non-list/non-null identity,
+and runtime errors on indexing and list procs. See `defaults2`, `defaults3`,
+`defaults4`, `typepathvars`, `livesem`, `argcast`, and `argcast2`.
+
+`shell()` now implements opcodes `0x98` (direct process start; null when the executable
+cannot start) and `0xd9` (the no-argument permission probe). `shellop` is 4/4 against
+dd.exe, and `instancelists` is 5/5 for real per-instance list defaults.
+
+Full differential suite after these changes: `checks=1137 PASS=1097 FAIL=0 N-A=39 OTHER=1`.
+The `OTHER` is the compile-only `assethash` probe. `cargo test --release` is green at
+68/68, including the DMB tail-layout and shared appid allocator regressions.
+
+The wire scene is now long-lived: the VM records `MapMutation`s for atom
+creation/deletion, movement and visual changes, and `flush_map_mutations` applies
+them as targeted deltas instead of replacing the world with a post-MC VM rescan.
+`WorldResized` rebases the existing map cache in place when TG expands
+`world.maxx/maxy/maxz`, preserving published appids and invalidating client view
+bounds; it does not take a fresh VM snapshot. The deltas are stock-shaped:
+`0x0026` plus `0x00f1` for turf/area visuals, `0x0008` for object add/remove, and
+compact `0x0008`/`0x0007`/`0x006a` for a teleport. All six minimal `mapupd_*`
+DMBs match stock post-login frames byte-for-byte in fresh DreamSeeker captures.
+
+Post-login appearance ids now come from one high-water allocator shared by screen
+atoms and map deltas. A minimal collision world that previously sent HUD appid `8`
+and dynamic turfs `6,8,9` now matches stock with HUD `8` and turfs `9,10,11`;
+unchanged HUD bodies stay cached across ticks so their ids do not churn. The same
+capture exposed a shifted DMB defaults tail that made `0x00c8` advertise a `768x0`
+tile size and crash DreamSeeker; `world_defaults` now searches a short backward
+window for the plausible `[tile_w, tile_h, map_format]` triple, and the repaired
+capture sends stock's `20 00 20 00 00 00`. TG wire validation is authorized and
+resuming.
+
+`tools/fullserver/` now provides a repeatable headless DD-vs-rustyond comparison on the
+same DMB, with normalized `file:line + message template` error sites, process cadence,
+and TG log harvesting. `normalize_errors.py` also parses TG `RUNTIME: runtime error:`
+reports, `Runtime in ...` reports, and rustyond `[crash] ... %//%["file",line]` reports;
+every site now carries a cause, owner, and next action, with grouped results in
+`root_causes.tsv`; ambiguous sites with no DD oracle are owned by `needs oracle`,
+not rustyond. `compare_fullserver.ps1 -NormalizeOnly -ExtraRustLog ... -ExtraDdLog ...`
+re-analyzes existing logs without starting engines. DD still crashes in
+`navmap_pathfinder.dll` before MC, so the oracle covers subsystem init; the wire lane
+remains a manual, optional follow-up.
+
+Association maps now have dedicated empty, one-entry, two-entry and tree states
+instead of allocating a `BTreeMap` node for every signal/component table. Object
+fields use the same idea: up to four are inline in `ObjSlot`, then they spill to a
+sorted vector. The compact association storage alone measured 2,455.9 MiB at
+600 seconds, down from 2,587.9 MiB in the earlier 600-second run; the combined
+field+association build finished at **2,396.4 MiB and 370.3 CPU seconds** over
+the same 600 seconds. Growth is slower but still not flat, so DreamSeeker remains
+on hold.
+
+## START HERE (archived state, 2026-11-19)
 
 **Goal:** /tg/station running on this runtime, with stock DreamSeeker connecting. The
 runtime must be **64-bit**; 32-bit builds are ruled out.
@@ -76,11 +207,12 @@ preferences, tgui and persistent-client state; no objects or fields are faked fo
   the object's real class ancestry, so `/datum/browser/New` converts the client to its
   bound mob as in BYOND.
   The modal's browse/winget traffic is targeted at the owning client only.
-- Generated own-login (`RUSTYOND_OWN_LOGIN=1`) now produces working stat-panel verbs. The
-  `0x0011` frames are built from this DMB's verb metadata, with the captured stock argument
-  descriptors keyed by the remapped proc id, and the generated `0x0026` appearance records
-  include those verb ids. `/client/verb/who` and `/client/verb/ooc` both dispatch from the
-  stat panel with the bound `/client` as `src` and the spawned mob as `usr`.
+- Login is generated from the DMB, RSC, skin and VM state; there is no captured-session
+  replay. The `0x003b` config body, `0x00ef` skin id, `0x008d` `client.script` and the
+  map/appearance/verb bursts are all derived at boot. `0x0011` frames are built from this
+  DMB's verb metadata and dispatch by proc id, and the generated `0x0026` appearance
+  records include those verb ids. `/client/verb/who` and `/client/verb/ooc` both dispatch
+  from the stat panel with the bound `/client` as `src` and the spawned mob as `usr`.
 - Generated clients use display key `Guest` and lowercase ckey `guest`; the lowercase ckey
   is required by TG's `is_banned_from()`/`warn_execute()` path. Without it, OOC opened an SQL
   error popup instead of posting chat.

@@ -193,9 +193,12 @@ pub(crate) fn disasm(words: &[u32]) -> Vec<String> {
                     }
                 }
                 OpKind::Opaque => {
+                    // Opaque operands are still one bytecode word. They used to stop the
+                    // disassembler at the first iterator/switch, hiding the rest of a proc.
+                    if i < words.len() {
+                        i += 1;
+                    }
                     args.push("<opaque>".into());
-                    ok = false;
-                    break;
                 }
             }
         }

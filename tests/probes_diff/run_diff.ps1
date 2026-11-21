@@ -227,6 +227,8 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
             }
             $result.Status = 'OK'
             $result.Value = $last.Groups[2].Value
+            # Null prints as 0 with tag 0x00; it stringifies to '' in dd.exe output.
+            if ($last.Value -match '-> 0 \(tag 0x00\)\s*$') { $result.Value = '' }
             $result.Detail = "seq procs=$($ProcIdxs -join ',') last=$($last.Groups[1].Value)"
             return $result
         }
@@ -239,6 +241,15 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
         $result.Status = 'OK'
         $result.Value = $m.Groups[1].Value
         $result.Detail = 'string'
+        return $result
+    }
+    # BYOND null stringifies to the empty string in a text file. The runtime
+    # prints its tag as 0 for null, so normalize that one case before comparing.
+    $m = [regex]::Match($out, '(?m)^EXEC ok result=0 \(tag 0x00\)\s*$')
+    if ($m.Success) {
+        $result.Status = 'OK'
+        $result.Value = ''
+        $result.Detail = 'null'
         return $result
     }
     $m = [regex]::Match($out, '(?m)^EXEC ok result=(.*) \(tag 0x[0-9a-fA-F]{2}\)\s*$')
@@ -432,10 +443,14 @@ foreach ($pd in $probeDirs) {
             }
         }
 
-        if ($oracleErrors.ContainsKey($key) -and ($status -eq 'FAIL' -or $status -eq 'ORACLE_MISSING' -or $status -eq 'OURS_ERR')) {
+        # Both engines raising an error is not comparable value-for-value, so it is
+        # N/A. dd.exe raising one while ours returns a value is a real divergence:
+        # it stays FAIL rather than hiding under N/A.
+        if ($oracleErrors.ContainsKey($key) -and ($status -eq 'ORACLE_MISSING' -or $status -eq 'OURS_ERR')) {
             $status = 'ORACLE_ERR'
             $note = ('real BYOND runtime error: ' + $oracleErrors[$key])
-            if ($oursValue) { $note += '; ours returned: ' + (Shorten $oursValue 50) }
+        } elseif ($oracleErrors.ContainsKey($key) -and $status -eq 'FAIL') {
+            $note = ('real BYOND runtime error: ' + $oracleErrors[$key] + '; ours raised none and returned: ' + (Shorten $oursValue 50))
         }
         if ($status -eq 'FAIL' -and ($driverKeys -contains $key)) {
             $status = 'DRIVER'

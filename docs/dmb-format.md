@@ -1578,18 +1578,21 @@ let profile516 = h.large && h.vgen >= 516 && h.rhs >= 516;
 
 2) RHS = 468 probe profile (small dmbs made by local `dm.exe` 516; header like
    `version 516 514 468 | large=false`):
-   - class entries are **38 bytes**:
-     `6 ids (12) + dir(1) + dmSpecialType(1) + text(2) + suffix(2) + flags(4)
-      + 5 ids (10) + layer(4) + overridingVarList(2)`.
-   - per-class override reference is the trailing **2-byte `overridingVarList`**,
-     NOT the large profile's u32 pair at +0x42/+0x46.
-   - our generic branch currently reads a `tail_ids` u32 array and **never assigns
-     `overrides`** -> `initial()` sees only the root default.
-   - KNOWN GAP: implement the 38-byte tail + override list decode in the generic
-     branch; verify with `probe/typekey/t2.dmb` (`abstractcheck=1`,
-     `initval=/datum/config_entry/str_list`), keep `run_probes` 16/16.
-   - the deprecated `parse_classes` scan hardcodes `var_list/overrides = 0xFFFF`;
-     it is NOT the live path - do not patch it again.
+   - class entries are **56 bytes**, plus four when `dmSpecialType == 0x0F`.
+     The old 38-byte Eden shape is only the front half; the live 516 tail is six
+     u16 ids at `+0x24 (+shift)`:
+     `var_table, initialized_vars, initializer, overrides, var_list, unused`.
+   - `+0x28` is the **generated initializer proc id**, not a direct-name var
+     table. Its code list creates list-valued defaults, so it must run before
+     `New()`. Treating it as a var table makes `dmb_defaults` decode opcodes as
+     field names.
+   - `+0x2A` is the per-type override list and `+0x2C` is the own-variable
+     default list: the narrow equivalents of the large profile's `+0x42` and
+     `+0x46`. Reading overrides from the old +0x36 slot lost subclass
+     assignments such as `x = 7`.
+   - `parse_class_small_516()` is the live path for these files and now fills
+     all four fields; the generic Eden-shaped branch is not used for this
+     profile.
 
 ## Value tags in dmb constants / var defaults
 

@@ -1,6 +1,29 @@
 //! Built-in procedures, lists, formatting, and JSON conversion.
 
+use super::icons::PIXELS;
 use super::state::*;
+
+/// Text as dd.exe writes it to disk (`text2file`, `file << x`): every `\n` becomes
+/// `\r\n`, other bytes (a lone `\r` too) are kept, and one `\r\n` ends the write.
+/// tests/probes_diff/textfilenl.
+pub(crate) fn disk_text(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 2);
+    for &byte in text.as_bytes() {
+        if byte == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// File bytes as `file2text` returns them: every `\r` is dropped, so CRLF and LF
+/// files read the same and a lone `\r` disappears.
+pub(crate) fn text_from_disk(bytes: &[u8]) -> String {
+    let kept: Vec<u8> = bytes.iter().copied().filter(|&b| b != b'\r').collect();
+    String::from_utf8_lossy(&kept).into_owned()
+}
 
 fn file_pattern_matches(mut pattern: &[u8], mut name: &[u8]) -> bool {
     let mut retry = None;
@@ -82,19 +105,26 @@ impl<'a> Vm<'a> {
         if v.tag == 0x06 {
             return !self.string_of(v.data).is_empty();
         }
+        // A deleted object's references read as null.
+        if v.tag == 0x29 {
+            return self.objects.borrow().get(v.data as usize).is_some_and(|slot| slot.class_id != DELETED_CLASS);
+        }
         v.truthy()
     }
 
     pub(crate) fn render_val(&self, v: &Val) -> String {
         match v.tag {
+            _ if is_typepath_list_default(*v) => String::new(),
             0x00 | super::appearance::APPEARANCE => String::new(),
             0x2A => format_val(v, self.strings),
             0x06 => self.string_of(v.data),
+            PIXELS => "/icon".to_string(),
             0x0c => self.icon_store.resource_name(v.data)
                 .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
             0x28 => "/list".to_string(),
             0x3b if v.data == 0 => "/client".to_string(),
+            0x24 if builtin_type_path(v.data).is_some() => builtin_type_path(v.data).unwrap_or_default().to_string(),
             0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
             0x2b => {
                 let vecs = self.vectors.borrow();
@@ -118,6 +148,11 @@ impl<'a> Vm<'a> {
                 .get(v.data as usize)
                 .cloned()
                 .unwrap_or_else(|| format!("type{}", v.tag)),
+            // An object renders as its `name` (or its `/client` key), not as its
+            // type path. Without this arm every object fell through to
+            // format_val and printed `type41` (tag 0x29 as decimal), which is
+            // what tgui showed in the info/doc panes.
+            0x29 => self.render_interpolation(*v, 1, 0),
             _ => format_val(v, self.strings),
         }
     }
@@ -128,6 +163,15 @@ impl<'a> Vm<'a> {
         }
         let objects = self.objects.borrow();
         let Some(object) = objects.get(value.data as usize) else { return String::new() };
+        // A built-in datum (`/sound`, `/savefile`, ...) has no DMB class, so its
+        // type path comes from the built-in registry. dd.exe prints the path.
+        if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
+            if builtin.path == super::filters::FILTER_PATH {
+                drop(objects);
+                return self.filter_text(value);
+            }
+            return builtin.path.clone();
+        }
         let class = object.class_id as usize;
         let path = self.class_paths.get(class).map_or("", String::as_str);
         // BYOND stringifies a `/client` as its display `key`, not its type path
@@ -138,10 +182,14 @@ impl<'a> Vm<'a> {
             .flatten()
             .filter(|key| key.tag != 0x00);
         let name = client_key
-            .as_ref()
-            .or_else(|| object.fields.get(&self.name_id));
+            .or_else(|| object_field_from(
+                object,
+                self.name_id,
+                &self.class_defaults,
+                self.class_tags_rc.as_slice(),
+            ));
         let Some(name) = name else { return path.to_owned() };
-        let text = self.render_val(name);
+        let text = self.render_val(&name);
         let atom = matches!(self.class_tags_rc.get(class), Some(0x08..=0x0B));
         if !atom || text.is_empty() {
             return text;
@@ -177,7 +225,7 @@ impl<'a> Vm<'a> {
             let path = self.resolve_path(&self.string_of(target.data));
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .map_err(|err| format!("output to {}: {err}", path.display()))?;
-            writeln!(file, "{text}").map_err(|err| format!("output to {}: {err}", path.display()))?;
+            file.write_all(&disk_text(text)).map_err(|err| format!("output to {}: {err}", path.display()))?;
         } else if let Some(clients) = self.wire_targets(&target) {
             // A client/mob/world target on the wire server: stock DD sends this
             // to the connection instead of a console.
@@ -201,6 +249,26 @@ impl<'a> Vm<'a> {
         String::new()
     }
 
+    /// A stable ref-counted view of an interned string. Unlike `string_of`, this
+    /// clones only an `Rc` pointer after the first lookup, so callers can hold the
+    /// text across mutations without copying the whole string.
+    pub(crate) fn string_rc(&self, id: u32) -> std::rc::Rc<String> {
+        if let Some(text) = self.string_cache.borrow().get(&id) {
+            return text.clone();
+        }
+        let owned = if let Some(text) = self.strings.get(id as usize) {
+            text.clone()
+        } else {
+            let base = self.strings.len() as u32;
+            self.dyn_strings.borrow().get(id.wrapping_sub(base) as usize)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let text = std::rc::Rc::new(owned);
+        self.string_cache.borrow_mut().insert(id, text.clone());
+        text
+    }
+
     pub(crate) fn alloc_string(&self, s: String) -> u32 {
         let mut map = self.intern.borrow_mut();
         if map.is_empty() {
@@ -221,6 +289,10 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn resolve_path(&self, rel: &str) -> std::path::PathBuf {
+        let direct = std::path::Path::new(rel);
+        if direct.is_absolute() {
+            return direct.to_path_buf();
+        }
         let mut p = std::path::PathBuf::from(&self.base_dir);
         for part in rel.split('/') {
             if part.is_empty() || part == "." {
@@ -238,6 +310,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn file_bytes(&self, file: Val) -> Option<std::borrow::Cow<'_, [u8]>> {
         match file.tag {
             0x0c => self.icon_store.resource(file.data),
+            PIXELS | 0x29 => self.icon_file_bytes(file).map(std::borrow::Cow::Owned),
             0x06 | 0x27 => std::fs::read(self.resolve_path(&self.string_of(file.data)))
                 .ok().map(std::borrow::Cow::Owned),
             _ => None,
@@ -467,9 +540,9 @@ impl<'a> Vm<'a> {
     /// `L |= x` on a list is BYOND's union: append the items not already present, with
     /// their values.
     pub(crate) fn dm_bor(&self, f: &Frame, a: Val, b: Val) -> Val {
-        if a.tag == 0x28 || a.tag == 0x00 {
+        if a.tag == 0x28 {
             let lists = f.lists();
-            let target = if a.tag == 0x28 { a.data } else { lists.create(Vec::new(), false) };
+            let target = a.data;
             let (more, values) = if b.tag == 0x28 {
                 (lists.items(b.data), lists.values_of(b.data))
             } else if b.tag != 0x00 {
@@ -545,6 +618,30 @@ impl<'a> Vm<'a> {
         argv: &[Val],
         f: &Frame,
     ) -> Option<Result<Val, String>> {
+        // Native icon values are not DMB objects, but DM still calls their
+        // built-in procs with ordinary method-call syntax in some contexts.
+        if let Some(result) = self.icon_method_call(target, cname, argv) {
+            return Some(result);
+        }
+        // A list method on a value that is not a list is a runtime error in
+        // dd.exe. This covers both the typepath-list sentinel and the
+        // `string_list(/datum/foo)` shape, where a bare typepath is passed to a
+        // `list/...` parameter without being wrapped.
+        let list_method = matches!(
+            cname,
+            "Join" | "Add" | "Remove" | "RemoveAll" | "Find" | "Copy" | "Cut" | "Insert"
+                | "Swap" | "Splice"
+        );
+        if list_method
+            && (is_typepath_list_default(target)
+                || matches!(target.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20))
+        {
+            return Some(Err(format!(
+                "Cannot execute {}.{}().",
+                self.render_val(&target),
+                cname
+            )));
+        }
         if cname == "length" || cname == "file" || cname == "file2text"
             || cname == "fexists" || cname == "text2file" || cname == "text2path"
             || cname == "fcopy" || cname == "fdel" || cname == "frename"
@@ -558,14 +655,19 @@ impl<'a> Vm<'a> {
                     } else {
                         format!("/{raw}")
                     };
-                    let mut out = Val::null();
-                    for (i, cp) in self.class_paths.iter().enumerate() {
-                        if *cp == full {
-                            let tag = class_type_tag(cp);
-                            out = Val { tag, data: i as u32 };
-                            break;
+                    let found = {
+                        let mut index = self.class_index.borrow_mut();
+                        if index.is_empty() {
+                            for (i, path) in self.class_paths.iter().enumerate() {
+                                index.entry(path.clone()).or_insert(i);
+                            }
                         }
-                    }
+                        index.get(&full).copied()
+                    };
+                    let mut out = found.map_or_else(Val::null, |i| Val {
+                        tag: class_type_tag(&self.class_paths[i]),
+                        data: i as u32,
+                    });
                     if out.tag == 0x00 {
                         if let Some(i) = self.proc_index.get(&full) {
                             out = Val { tag: 0x26, data: *i as u32 };
@@ -580,6 +682,14 @@ impl<'a> Vm<'a> {
                         f.area_contents_len(a0.data).unwrap_or_else(|| f.lists().len(a0.data))
                     } else if a0.tag == 0x06 {
                         self.string_of(a0.data).len()
+                    } else if matches!(a0.tag, 0x0c | 0x27) {
+                        self.file_bytes(a0).map_or(0, |bytes| {
+                            if a0.tag == 0x0c {
+                                self.icon_store.resource_len(a0.data).unwrap_or(bytes.len())
+                            } else {
+                                bytes.len()
+                            }
+                        })
                     } else {
                         0
                     };
@@ -601,11 +711,7 @@ impl<'a> Vm<'a> {
                         Ok(b) => b,
                         Err(_) => return Some(Ok(Val::null())),
                     };
-                    let mut s = String::from_utf8_lossy(&bytes).into_owned();
-                    if s.contains('\r') {
-                        s = s.replace("\r\n", "\n").replace('\r', "\n");
-                    }
-                    let id = self.alloc_string(s);
+                    let id = self.alloc_string(text_from_disk(&bytes));
                     return Some(Ok(Val { tag: 0x06, data: id }));
                 }
                 "fcopy" | "fdel" | "frename" => {
@@ -624,7 +730,10 @@ impl<'a> Vm<'a> {
                             .unwrap_or_default(),
                     );
                     let ok = match cname {
-                        "fcopy" => std::fs::copy(&src, &dst).is_ok(),
+                        "fcopy" => self
+                            .file_bytes(a0)
+                            .and_then(|bytes| std::fs::write(&dst, bytes).ok())
+                            .is_some(),
                         "fdel" => std::fs::remove_file(&src).is_ok(),
                         _ => std::fs::rename(&src, &dst).is_ok(),
                     };
@@ -648,11 +757,118 @@ impl<'a> Vm<'a> {
                         .create(true)
                         .append(true)
                         .open(&fp)
-                        .and_then(|mut fh| std::io::Write::write_all(&mut fh, text.as_bytes()))
+                        .and_then(|mut fh| std::io::Write::write_all(&mut fh, &disk_text(&text)))
                         .is_ok();
                     return Some(Ok(Val::num(if ok { 1.0 } else { 0.0 })));
                 }
                 _ => {}
+            }
+        }
+        // `sound(file, repeat, wait, channel, volume)` builds a `/sound` datum.
+        // Without this, `sound(...)` returned null and every caller that read a
+        // sound var (TG's achievement sounds) failed.
+        // `/world` configuration store. `GetConfig`/`SetConfig` keep a
+        // per-set map of parameters; TG reads `GetConfig("admin")` and
+        // `GetConfig("ban")` as the list of stored names, and clears entries
+        // with `SetConfig(set, name, null)`. Nothing persists between runs.
+        if matches!(cname, "GetConfig" | "SetConfig") {
+            let set = argv.first().map(|v| self.render_val(v)).unwrap_or_default();
+            match cname {
+                "GetConfig" => {
+                    // No parameter: the list of names in the set.
+                    let param = argv.get(1).map(|v| self.render_val(v));
+                    let empty = match param.as_deref() {
+                        None => true,
+                        Some("") => true,
+                        _ => false,
+                    };
+                    if empty {
+                        let names: Vec<Val> = self
+                            .config_sets
+                            .borrow()
+                            .get(&set)
+                            .map(|entries| {
+                                entries
+                                    .keys()
+                                    .filter_map(|k| {
+                                        let id = self.alloc_string(k.clone());
+                                        Some(Val { tag: 0x06, data: id })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let id = f.push_list(names);
+                        return Some(Ok(Val { tag: 0x28, data: id }));
+                    }
+                    let name = param.unwrap_or_default();
+                    let value = self
+                        .config_sets
+                        .borrow()
+                        .get(&set)
+                        .and_then(|entries| entries.get(&name).cloned())
+                        .unwrap_or_else(Val::null);
+                    return Some(Ok(value));
+                }
+                _ => {
+                    let name = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
+                    let value = argv.get(2).copied().unwrap_or_else(Val::null);
+                    let mut sets = self.config_sets.borrow_mut();
+                    let entries = sets.entry(set).or_default();
+                    if value.tag == 0x00 {
+                        entries.remove(&name);
+                    } else {
+                        entries.insert(name, value);
+                    }
+                    return Some(Ok(Val::null()));
+                }
+            }
+        }
+        // `Profile()` drives the built-in profiler. Profiling is not required to
+        // run a world, and returning null is the documented "no data yet"
+        // answer, so a command that only starts or clears profiling is exact.
+        if cname == "Profile" {
+            return Some(Ok(Val::null()));
+        }
+        // `/client` membership query. BYOND returns the days of membership left,
+        // or 0 for a non-member. A guest server has no hub identity, so every
+        // client is a non-member: 0 is the exact answer, not a stub.
+        if cname == "IsByondMember" {
+            return Some(Ok(Val::num(0.0)));
+        }
+        if cname == "sound" {
+            if self.debug.sound {
+                let d: Vec<String> = argv
+                    .iter()
+                    .map(|v| format!("tag=0x{:02x},data={}", v.tag, v.data))
+                    .collect();
+                eprintln!("[sound] argc={} {:?}", argv.len(), d);
+            }
+            return Some(Ok(self.builtin_datum_new("/sound", argv, f).unwrap_or_else(Val::null)));
+        }
+        // `/savefile` methods: a savefile has no DMB class, so these are reached
+        // through the built-in path. `ExportText` is BYOND's serialiser and is
+        // what TG's icon2base64() reads its base64 out of.
+        if target.tag == 0x29 && self.builtin_types.borrow().contains_key(&target.data) {
+            let is_savefile = self
+                .builtin_types
+                .borrow()
+                .get(&target.data)
+                .is_some_and(|t| t.path == "/savefile");
+            if is_savefile {
+                match cname {
+                    "ExportText" => {
+                        let key = argv
+                            .first()
+                            .map(|v| self.render_val(v))
+                            .unwrap_or_default();
+                        let value = self.savefile_read(target.data, &key);
+                        let text = self.export_text(&value);
+                        let id = self.alloc_string(text);
+                        return Some(Ok(Val { tag: 0x06, data: id }));
+                    }
+                    "Flush" | "Lock" | "Unlock" => return Some(Ok(Val::null())),
+                    _ => {}
+                }
             }
         }
         if cname == "ispath" || cname == "islist" || cname == "istype" || cname == "isnum"
@@ -666,7 +882,7 @@ impl<'a> Vm<'a> {
                 "islist" => v.tag == 0x28,
                 "isnum" => v.tag == 0x2A,
                 "istext" => v.tag == 0x06,
-                "isfile" => v.tag == 0x27,
+                "isfile" => matches!(v.tag, 0x0c | 0x27),
                 "ismob" => v.tag == 0x08,
                 "isobj" => v.tag == 0x09,
                 "isturf" => v.tag == 0x0A,
@@ -676,7 +892,39 @@ impl<'a> Vm<'a> {
                     // istype(value, type)
                     let ty = argv.get(1).copied().unwrap_or(Val::null());
                     let mut ok = false;
-                    if ty.tag == 0x3b {
+                    // A built-in datum (`/sound`, `/savefile`, ...) has no class
+                    // id, so compare the recorded type path directly, including
+                    // its ancestors (`/sound` is a `/datum`).
+                    if let Some(builtin) = (v.tag == 0x29)
+                        .then(|| f.objects.borrow().get(v.data as usize).is_some())
+                        .filter(|&exists| exists)
+                        .and_then(|_| self.builtin_types.borrow().get(&v.data).cloned())
+                    {
+                        let wanted = if ty.tag == 0x24 {
+                            Some(self.string_of(ty.data))
+                        } else if ty.tag == 0x06 {
+                            Some(self.string_of(ty.data))
+                        } else if ty.tag == 0x29 {
+                            None
+                        } else if type_tags.contains(&ty.tag) {
+                            self.class_paths.get(ty.data as usize).cloned()
+                        } else {
+                            None
+                        };
+                        if let Some(wanted) = wanted {
+                            ok = builtin.path == wanted
+                                || builtin.path.starts_with(&format!("{wanted}/"))
+                                || wanted == "/datum";
+                        }
+                        if !ok && type_tags.contains(&ty.tag) {
+                            let target = ty.data as usize;
+                            let is_datum_root = self
+                                .class_paths
+                                .get(target)
+                                .is_some_and(|p| p == "/datum");
+                            ok = is_datum_root;
+                        }
+                    } else if ty.tag == 0x3b {
                         // The built-in /client type path has no class id.
                         ok = ty.data == 0 && if v.tag == 0x29 {
                             f.objects.borrow().get(v.data as usize)
@@ -1027,6 +1275,312 @@ fn list_range(start: f32, end: f32, len: usize) -> Result<(usize, usize), String
     let s0 = start.max(1) as usize - 1;
     let e0 = if end == 0 { len } else { end as usize - 1 };
     Ok((s0, e0.max(s0)))
+}
+
+impl<'a> Vm<'a> {
+    /// Whether a value is a `/matrix` datum, from either the DMB class table or
+    /// the built-in type record used by `matrix()` and `new /matrix`.
+    fn is_matrix_value(&self, f: &Frame, v: Val) -> bool {
+        if v.tag != 0x29 {
+            return false;
+        }
+        if self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == "/matrix") {
+            return true;
+        }
+        let objects = f.objects.borrow();
+        objects.get(v.data as usize)
+            .and_then(|slot| self.class_paths.get(slot.class_id as usize))
+            .is_some_and(|path| path == "/matrix")
+    }
+
+    /// BYOND returns a fresh matrix when an atom's `transform` var is read, so
+    /// `A.transform.Scale(2)` mutates only the temporary and leaves `A` alone.
+    pub(crate) fn copy_matrix_value(&self, f: &Frame, v: Val) -> Option<Val> {
+        if v.tag != 0x29 {
+            return None;
+        }
+        let source = f.objects.borrow().get(v.data as usize)?.fields.clone();
+        let created = self.builtin_datum_new_named("/matrix", &[], &[], f)?;
+        let mut objects = f.objects.borrow_mut();
+        let slot = objects.get_mut(created.data as usize)?;
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let id = self.alloc_string(name.to_owned());
+            if let Some(value) = source.get(&id) {
+                slot.fields.insert(id, *value);
+            }
+        }
+        Some(created)
+    }
+
+    /// A matrix value's six components, or None for anything that isn't a matrix.
+    pub(crate) fn matrix_components(&self, f: &Frame, v: Val) -> Option<[f32; 6]> {
+        if !self.is_matrix_value(f, v) {
+            return None;
+        }
+        let objects = f.objects.borrow();
+        let slot = objects.get(v.data as usize)?;
+        let mut out = [0.0f32; 6];
+        for (i, name) in MATRIX_VARS.iter().enumerate() {
+            let id = self.alloc_string((*name).to_owned());
+            out[i] = slot.fields.get(&id).copied()
+                .or_else(|| class_default_value(
+                    self.class_defaults.as_slice(),
+                    self.class_tags_rc.as_slice(),
+                    slot.class_id,
+                    id,
+                ))
+                .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }))
+                .as_f32();
+        }
+        Some(out)
+    }
+
+    pub(crate) fn write_matrix(&self, f: &Frame, v: Val, m: [f32; 6]) {
+        let ids: Vec<u32> = MATRIX_VARS.iter().map(|n| self.alloc_string((*n).to_owned())).collect();
+        let mut objects = f.objects.borrow_mut();
+        if let Some(slot) = objects.get_mut(v.data as usize) {
+            for (i, id) in ids.into_iter().enumerate() {
+                slot.fields.insert(id, Val::num(m[i]));
+            }
+        }
+    }
+
+    pub(crate) fn new_matrix(&self, f: &Frame, m: [f32; 6]) -> Option<Val> {
+        let created = self.builtin_datum_new_named("/matrix", &[], &[], f)?;
+        self.write_matrix(f, created, m);
+        Some(created)
+    }
+
+    /// One `MATRIX_*` operation (`op` without `MATRIX_MODIFY`) applied to `m` with
+    /// its operands, as `matrix(M, ..., op)` and the /matrix procs run it. Every
+    /// transform applies after `m` (dd.exe: Scale(2) then Translate(10) is
+    /// 2|0|10|0|2|10).
+    pub(crate) fn matrix_op(&self, f: &Frame, m: [f32; 6], op: u32, args: &[Val]) -> Result<[f32; 6], String> {
+        const WRONG: &str = "Wrong number of arguments in matrix operation";
+        let num = |v: Val| v.as_f32();
+        let other = |i: usize| args.get(i).and_then(|v| self.matrix_components(f, *v));
+        let [a, b, c, d, e, ft] = m;
+        Ok(match (op, args.len()) {
+            (0, 1) => other(0).ok_or(WRONG)?,
+            (1, 1) => match other(0) {
+                Some(n) => matrix_multiply(m, n),
+                None => {
+                    let k = num(args[0]);
+                    [a * k, b * k, c * k, d * k, e * k, ft * k]
+                }
+            },
+            (2 | 3, 1) => {
+                let o = other(0).ok_or(WRONG)?;
+                let sign = if op == 2 { 1.0 } else { -1.0 };
+                std::array::from_fn(|i| m[i] + sign * o[i])
+            }
+            (4, 0) => matrix_invert(m),
+            (5, 1) => matrix_multiply(m, matrix_rotation(num(args[0]))),
+            (6, 1 | 2) => {
+                let x = num(args[0]);
+                let y = args.get(1).map_or(x, |v| num(*v));
+                [a * x, b * x, c * x, d * y, e * y, ft * y]
+            }
+            (7, 1 | 2) => {
+                let x = num(args[0]);
+                let y = args.get(1).map_or(x, |v| num(*v));
+                [a, b, c + x, d, e, ft + y]
+            }
+            (8, 2) => matrix_interpolate(m, other(0).ok_or(WRONG)?, num(args[1])),
+            _ => return Err(WRONG.into()),
+        })
+    }
+
+    /// `matrix(...)` (MatrixNew): no arguments is the identity, six numbers are the
+    /// components, `matrix(M)` copies, and a trailing `MATRIX_*` code applies that
+    /// operation to the leading matrix (or the identity). `MATRIX_MODIFY` (128)
+    /// changes the leading matrix in place and returns it.
+    pub(crate) fn matrix_new(&self, f: &Frame, args: &[Val]) -> Result<Val, String> {
+        let made = |m| self.new_matrix(f, m).ok_or_else(|| "cannot create /matrix".to_string());
+        let lead = args.first().and_then(|v| self.matrix_components(f, *v));
+        match (args.len(), lead) {
+            (0, _) => return made(MATRIX_IDENTITY),
+            (1, Some(m)) => return made(m),
+            (6, None) if args.iter().all(|v| v.tag != 0x29) => {
+                return made(std::array::from_fn(|i| args[i].as_f32()));
+            }
+            _ => {}
+        }
+        let code = args.last().map_or(0, |v| v.as_f32() as u32);
+        let (base, operands) = match lead {
+            Some(m) => (m, &args[1..args.len() - 1]),
+            None => (MATRIX_IDENTITY, &args[..args.len() - 1]),
+        };
+        let result = self.matrix_op(f, base, code & 127, operands)?;
+        if code & 128 != 0 && lead.is_some() {
+            self.write_matrix(f, args[0], result);
+            return Ok(args[0]);
+        }
+        made(result)
+    }
+
+    /// The `/matrix` procs the compiler emits as ordinary method calls. Every proc
+    /// except `Interpolate` changes `src` in place and returns it.
+    pub(crate) fn matrix_builtin(
+        &self,
+        f: &Frame,
+        src: Val,
+        name: &str,
+        argv: &[Val],
+    ) -> Option<Result<Val, String>> {
+        let m = self.matrix_components(f, src)?;
+        let op = match name {
+            "Multiply" => 1,
+            "Add" => 2,
+            "Subtract" => 3,
+            "Invert" => 4,
+            "Turn" => 5,
+            "Scale" => 6,
+            "Translate" => 7,
+            "Interpolate" => 8,
+            _ => return None,
+        };
+        // A trailing null is an omitted argument (Scale(2) is Scale(2, null)).
+        let mut args: Vec<Val> = argv.to_vec();
+        while args.last().is_some_and(|v| v.tag == 0x00) {
+            args.pop();
+        }
+        if matches!(op, 6 | 7) && args.is_empty() {
+            args.push(Val::num(if op == 6 { 1.0 } else { 0.0 }));
+        }
+        let result = match self.matrix_op(f, m, op, &args) {
+            Ok(result) => result,
+            Err(error) => return Some(Err(error)),
+        };
+        if op == 8 {
+            return self.new_matrix(f, result).map(Ok);
+        }
+        // Every atom's default `transform` points at one identity matrix. Copy
+        // it before a mutating proc so `atom.transform.Scale(x)` gives that atom
+        // its own matrix instead of rescaling the whole map.
+        if src.data == self.shared_transform.get() {
+            return self.new_matrix(f, result).map(Ok);
+        }
+        self.write_matrix(f, src, result);
+        Some(Ok(src))
+    }
+
+    /// `M * x`, `M / x`, `M + N`, `M - N` and `~M`. None when neither operand is
+    /// a matrix.
+    pub(crate) fn matrix_arith(&self, f: &Frame, symbol: &str, a: Val, b: Val) -> Option<Result<Val, String>> {
+        let (ma, mb) = (self.matrix_components(f, a), self.matrix_components(f, b));
+        if ma.is_none() && mb.is_none() {
+            return None;
+        }
+        let result = match (symbol, ma, mb) {
+            ("*", Some(m), Some(n)) => matrix_multiply(m, n),
+            ("*", Some(m), None) if b.tag == 0x2A => m.map(|x| x * b.as_f32()),
+            ("*", None, Some(m)) if a.tag == 0x2A => m.map(|x| x * a.as_f32()),
+            ("/", Some(m), Some(n)) => matrix_multiply(m, matrix_invert(n)),
+            ("/", Some(m), None) if b.tag == 0x2A => m.map(|x| x / b.as_f32()),
+            ("+", Some(m), Some(n)) => std::array::from_fn(|i| m[i] + n[i]),
+            ("-", Some(m), Some(n)) => std::array::from_fn(|i| m[i] - n[i]),
+            ("~", Some(m), _) => matrix_invert(m),
+            _ => {
+                return Some(Err(format!(
+                    "Undefined operation: {} {symbol} {}",
+                    self.operand_text(f, a),
+                    self.operand_text(f, b)
+                )));
+            }
+        };
+        Some(self.new_matrix(f, result).ok_or_else(|| "cannot create /matrix".to_string()))
+    }
+}
+
+const MATRIX_VARS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+pub(crate) const MATRIX_IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+/// `m` then `n`, where x' = a*x + b*y + c and y' = d*x + e*y + f.
+fn matrix_multiply(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, e, f] = m;
+    let [a2, b2, c2, d2, e2, f2] = n;
+    [
+        a2 * a + b2 * d,
+        a2 * b + b2 * e,
+        a2 * c + b2 * f + c2,
+        d2 * a + e2 * d,
+        d2 * b + e2 * e,
+        d2 * c + e2 * f + f2,
+    ]
+}
+
+/// The inverse; a singular matrix inverts to all zeros (dd.exe).
+fn matrix_invert(m: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, e, f] = m;
+    let det = a * e - b * d;
+    if det == 0.0 {
+        return [0.0; 6];
+    }
+    let (ia, ib, id, ie) = (e / det, -b / det, -d / det, a / det);
+    [ia, ib, -(ia * c + ib * f), id, ie, -(id * c + ie * f)]
+}
+
+/// A clockwise turn by `angle` degrees: matrix(90, MATRIX_ROTATE) is 0|1|0|-1|0|0.
+fn matrix_rotation(angle: f32) -> [f32; 6] {
+    let snap = |v: f32| if v.abs() < 1e-6 { 0.0 } else { v };
+    let r = angle.to_radians();
+    let (cos, sin) = (snap(r.cos()), snap(r.sin()));
+    [cos, sin, 0.0, -sin, cos, 0.0]
+}
+
+/// The 2x2 part as a turn applied after axis scales, `(degrees, sx, sy)`, when the
+/// matrix has that shape (orthogonal columns). A half turn counts as a flip
+/// (negated scales), as the reference says.
+fn matrix_turn_scale(m: [f32; 6]) -> Option<(f32, f32, f32)> {
+    let [a, b, _, d, e, _] = m;
+    if (a * b + d * e).abs() > 1e-4 * (1.0 + a.abs() + b.abs() + d.abs() + e.abs()) {
+        return None;
+    }
+    // Column (a, d) is the scaled x axis turned clockwise: a = sx*cos, d = -sx*sin.
+    let mut angle = (-d).atan2(a);
+    let mut sx = a.hypot(d);
+    if sx == 0.0 {
+        return None;
+    }
+    let mut sy = (a * e - b * d) / sx;
+    // A half turn is a flip of both axes, not a turn.
+    if (angle.abs() - std::f32::consts::PI).abs() < 1e-4 {
+        angle = 0.0;
+        sx = -sx;
+        sy = -sy;
+    }
+    Some((angle.to_degrees(), sx, sy))
+}
+
+/// Two turns 180 degrees or more apart: the second becomes a flipped turn on the
+/// first's side (dd.exe: 60 to -120 interpolates as 60 to a flipped 60, while 0 to
+/// -100 and 170 to 0 stay turns). Fitted to tests/probes_diff/matrixctor T13, T23
+/// and T24.
+fn matrix_align_turns(t1: f32, (t2, x2, y2): (f32, f32, f32)) -> (f32, f32, f32) {
+    if t2 - t1 >= 180.0 - 1e-3 {
+        (t2 - 180.0, -x2, -y2)
+    } else if t1 - t2 >= 180.0 - 1e-3 {
+        (t2 + 180.0, -x2, -y2)
+    } else {
+        (t2, x2, y2)
+    }
+}
+
+/// `Interpolate`: scales, then the turn, then translation (DM reference). Matrices
+/// that aren't a turn of axis scales interpolate component by component; dd.exe
+/// also decomposes sheared ones, which is not reproduced here.
+fn matrix_interpolate(m: [f32; 6], n: [f32; 6], t: f32) -> [f32; 6] {
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    let (Some((t1, x1, y1)), Some(second)) = (matrix_turn_scale(m), matrix_turn_scale(n)) else {
+        return std::array::from_fn(|i| lerp(m[i], n[i]));
+    };
+    let (t2, x2, y2) = matrix_align_turns(t1, second);
+    let turned = matrix_multiply(
+        [lerp(x1, x2), 0.0, 0.0, 0.0, lerp(y1, y2), 0.0],
+        matrix_rotation(lerp(t1, t2)),
+    );
+    [turned[0], turned[1], lerp(m[2], n[2]), turned[3], turned[4], lerp(m[5], n[5])]
 }
 
 /// BYOND's JSON output, which isn't always valid JSON (repeated keys, bare number keys),

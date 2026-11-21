@@ -1,0 +1,28 @@
+/mob/probe
+	icon = 'blank.dmi'
+	icon_state = "nothing"
+
+/proc/t1()
+	var/mob/probe/M = new
+	return "icon=[M.icon]|state=[M.icon_state]|null=[isnull(M.icon)]"
+
+/proc/t2()
+	var/mob/probe/M = new
+	var/icon/I = icon(M.icon, M.icon_state, 2)
+	return "I=[isnull(I)]|[I.Width()]x[I.Height()]"
+
+/proc/t3()
+	var/mob/probe/M = new
+	var/render_icon = M.icon || null
+	if(render_icon)
+		var/icon/final_icon = icon(icon(M.icon, M.icon_state, 2), "", 2)
+		return "final=[isnull(final_icon)]|[final_icon.Width()]x[final_icon.Height()]"
+	return "nullrender"
+
+/proc/t4()
+	var/mob/probe/M = new
+	var/icon/I = icon(M.icon)
+	return "whole=[isnull(I)]|[I.Width()]x[I.Height()]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_mobicondefault.txt")

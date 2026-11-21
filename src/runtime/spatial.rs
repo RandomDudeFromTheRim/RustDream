@@ -45,6 +45,7 @@ impl Vm<'_> {
             for id in removed.into_iter().filter(|&id| id != u32::MAX) {
                 self.delete_movable(f, id);
             }
+            f.world.note_mutation(MapMutation::WorldResized);
             return Ok(());
         }
 
@@ -57,11 +58,11 @@ impl Vm<'_> {
         }
         let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
         let create = |class_id, tag| {
-            let mut fields: HashMap<_, _> = self.class_defaults[class_id as usize].iter().copied().collect();
+            let mut fields: HashMap<_, _> = HashMap::new();
             fields.insert(self.type_field, Val { tag, data: class_id });
             let mut objects = f.objects.borrow_mut();
             let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id, fields });
+            objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
             id
         };
         let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
@@ -89,6 +90,7 @@ impl Vm<'_> {
             set_loc(f, id, Val::object(area));
         }
         self.boot_progress("z_allocated", true, None);
+        f.world.note_mutation(MapMutation::WorldResized);
         let initialize = |class, id| -> Result<(), String> {
             let obj = Val::object(id);
             self.run_initializers(class, obj, depth)?;
@@ -105,6 +107,140 @@ impl Vm<'_> {
             initialize(turf_class, id)?;
         }
         Ok(())
+    }
+
+    /// BYOND creates the new turfs as soon as `world.maxx`/`world.maxy` grows.
+    /// TG's map loader relies on that: `increase_max_x/y` immediately calls
+    /// `block()` over the expanded strip before it writes any map atoms into it.
+    pub(crate) fn resize_world_dim(
+        &self,
+        f: &Frame,
+        id: u32,
+        value: Val,
+        depth: usize,
+    ) -> Result<(), String> {
+        let n = value.as_f32();
+        if !n.is_finite() || n < 1.0 || n.fract() != 0.0 || n >= i32::MAX as f32 {
+            return Err(format!("invalid world dimension field {id}"));
+        }
+        let requested = n as i32;
+        let (old_w, old_h, old_d) = self.world.grid.borrow().dimensions;
+        let is_x = id == f.world.maxx_id;
+        let (new_w, new_h) = if is_x {
+            (requested, old_h)
+        } else {
+            (old_w, requested)
+        };
+        if new_w == old_w && new_h == old_h {
+            self.world.set(id, value);
+            return Ok(());
+        }
+        let new_size = (new_w as usize)
+            .checked_mul(new_h as usize)
+            .and_then(|plane| plane.checked_mul(old_d as usize))
+            .ok_or("map size overflow")?;
+
+        let turf_class = self.world.default_turf;
+        let area_class = self.world.default_area;
+        if f.class_tags.get(turf_class as usize) != Some(&0x0a)
+            || f.class_tags.get(area_class as usize) != Some(&0x0b)
+        {
+            return Err("world defaults do not identify a turf and area class".into());
+        }
+        let create = |class_id, tag| {
+            let mut fields: HashMap<_, _> = HashMap::new();
+            fields.insert(self.type_field, Val { tag, data: class_id });
+            let mut objects = f.objects.borrow_mut();
+            let id = objects.len() as u32;
+            objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
+            id
+        };
+        let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
+        let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
+
+        let old_turfs = self.world.grid.borrow().turfs.clone();
+        let mut new_turfs = vec![u32::MAX; new_size];
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        for z in 0..old_d as usize {
+            for y in 0..old_h as usize {
+                for x in 0..old_w as usize {
+                    let old = old_turfs[(z * old_h as usize + y) * old_w as usize + x];
+                    if x < new_w as usize && y < new_h as usize {
+                        new_turfs[(z * new_h as usize + y) * new_w as usize + x] = old;
+                    } else if old != u32::MAX {
+                        removed.push(old);
+                    }
+                }
+            }
+        }
+        for z in 0..old_d as usize {
+            for y in 0..new_h as usize {
+                for x in 0..new_w as usize {
+                    if x < old_w as usize && y < old_h as usize {
+                        continue;
+                    }
+                    let turf = create(turf_class, 0x0a);
+                    new_turfs[(z * new_h as usize + y) * new_w as usize + x] = turf;
+                    added.push((turf, x as i32 + 1, y as i32 + 1, z as i32 + 1));
+                }
+            }
+        }
+        {
+            let mut grid = self.world.grid.borrow_mut();
+            grid.turfs = new_turfs;
+            grid.dimensions = (new_w, new_h, old_d);
+            for turf in &removed {
+                grid.positions.remove(turf);
+            }
+            for (turf, x, y, z) in &added {
+                grid.positions.insert(*turf, (*x, *y, *z));
+            }
+            if existing_area.is_none() {
+                grid.positions.entry(area).or_insert((1, 1, 1));
+            }
+        }
+        for (turf, _, _, _) in &added {
+            set_loc(f, *turf, Val::object(area));
+        }
+        // dd.exe deletes the turfs past the new edge together with everything on
+        // them, as shrinking `maxz` does (probe: worldshrink).
+        for turf in removed {
+            self.delete_movable(f, turf);
+        }
+        self.world.set(id, value);
+        f.world.note_mutation(MapMutation::WorldResized);
+        let initialize = |class, id| -> Result<(), String> {
+            let obj = Val::object(id);
+            self.run_initializers(class, obj, depth)?;
+            if let Some(proc) = self.find_new_proc(class) {
+                self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
+                self.suspended.set(false);
+            }
+            Ok(())
+        };
+        if existing_area.is_none() {
+            initialize(area_class, area)?;
+        }
+        for (turf, _, _, _) in added {
+            initialize(turf_class, turf)?;
+        }
+        Ok(())
+    }
+
+    /// One-based map coordinates of a movable's location, matching `atom.x/y/z`.
+    pub(crate) fn object_coords(&self, id: u32) -> Option<Coords> {
+        let loc = self
+            .objects
+            .borrow()
+            .get(id as usize)?
+            .fields
+            .get(&self.loc_id_spatial)
+            .copied()?;
+        if loc.tag != 0x29 {
+            return None;
+        }
+        self.world.grid.borrow().positions.get(&loc.data).copied()
     }
 
     pub(crate) fn block_coords(&self, a: Coords, b: Coords) -> Vec<Val> {
@@ -135,8 +271,52 @@ impl Vm<'_> {
         Vec::new()
     }
 
-    pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
+    /// `del(x)` on an object: dd.exe runs its `Del()`, then the object is gone and
+    /// every reference to it reads as null (tests/probes_diff/delsem). Turfs, areas
+    /// and clients keep their own lifecycles.
+    pub(crate) fn delete_object(&self, f: &Frame, v: Val, depth: usize) -> Result<(), String> {
+        let Some(class) = f.objects.borrow().get(v.data as usize).map(|slot| slot.class_id) else {
+            return Ok(());
+        };
+        if class == DELETED_CLASS || self.class_is_client(class) {
+            return Ok(());
+        }
+        let kind = object_tag(f, v.data);
+        if matches!(kind, 0x0A | 0x0B) {
+            return Ok(());
+        }
+        if let Some(proc) = self.class_method(class as usize, "Del") {
+            // `del` does not wait for a Del() that sleeps.
+            let suspended = self.suspended.replace(false);
+            let result = self.call_frame(proc, Vec::new(), depth + 1, v, f);
+            self.suspended.set(suspended);
+            result?;
+        }
+        if f.objects.borrow().get(v.data as usize).is_none_or(|slot| slot.class_id == DELETED_CLASS) {
+            return Ok(());
+        }
+        if matches!(kind, 0x08 | 0x09) {
+            self.delete_movable(f, v.data);
+        } else {
+            self.forget_object(v.data);
+            let mut objects = f.objects.borrow_mut();
+            let slot = &mut objects[v.data as usize];
+            slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
+        }
+        Ok(())
+    }
+
+    /// Drops the side tables keyed by an object id that is being deleted.
+    pub(crate) fn forget_object(&self, id: u32) {
         self.regex_store.remove(id);
+        self.builtin_types.borrow_mut().remove(&id);
+        self.savefiles.borrow_mut().remove(&id);
+    }
+
+    pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
+        self.forget_object(id);
+        f.world.note_mutation(MapMutation::Deleted(id));
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
@@ -258,12 +438,12 @@ impl Vm<'_> {
         out
     }
 
-    fn atom_flag(&self, f: &Frame, id: u32, field: u32) -> bool {
+    pub(crate) fn atom_flag(&self, f: &Frame, id: u32, field: u32) -> bool {
         f.objects
             .borrow()
             .get(id as usize)
-            .and_then(|slot| slot.fields.get(&field))
-            .is_some_and(Val::truthy)
+            .and_then(|slot| object_field(f, slot, field))
+            .is_some_and(|v| v.truthy())
     }
 
     fn tile_visible(&self, f: &Frame, (cx, cy, z): Coords, (x, y, _): Coords) -> bool {

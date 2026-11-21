@@ -90,7 +90,9 @@ Fixed **88 bytes**, `+4` if `dmSpecialType == 0x0F`, `+24` if transform-flag byt
 
 ### 3b. Narrow / RHS=468 probe profile (small dmbs from dm.exe 516)
 
-Fixed **38 bytes**:
+Fixed **56 bytes**, plus four when `dmSpecialType == 0x0F` (`shift = 4`). The
+first 38 bytes follow the older Eden-shaped profile; the 516 tail is the part
+that matters for defaults:
 
 ```
 6 x id    (name, parent, objName, desc, icon, iconState)        12 bytes
@@ -99,13 +101,21 @@ u8 dmSpecialType                                                  1
 id text                                                           2
 id suffix                                                         2
 u32 flags                                                         4
-5 x id    (verbTable, procTable, initializer, initializedVars, varTable)  10
+5 x id    (verbTable, procTable, ?, initializedVars, ?)          10
 f32 layer                                                         4
-id overridingVarList                                              2
+id tail0       (+0x24+shift) var table / usually 0xFFFF             2
+id tail1       (+0x26+shift) initialized-vars list                 2
+id tail2       (+0x28+shift) generated initializer proc id         2
+id tail3       (+0x2A+shift) per-type overrides list               2
+id tail4       (+0x2C+shift) own-variable default pairs            2
+id tail5       (+0x2E+shift) unused, usually 0xFFFF                2
 ```
 
-Known gap in our runtime: we read a different tail here and never fill `overrides`,
-so `initial()` returns the root default for these files.
+`tail2` is a proc id whose generated code lives in the list table; it must run
+before `New()` to create list-valued defaults. Reading `tail2` as a direct-name
+var table makes `dmb_defaults` decode opcodes as field names. `tail3` and
+`tail4` are the narrow-profile equivalents of the large profile's `+0x42`
+overrides and `+0x46` var list.
 
 ## 4. Mob types
 

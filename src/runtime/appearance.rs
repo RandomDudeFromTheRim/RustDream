@@ -41,7 +41,7 @@ const MUTABLE_EXTRA_VARS: &[&str] = &["density", "dir", "screen_loc", "verbs"];
 
 #[derive(Default)]
 pub(crate) struct AppearanceStore {
-    pub(crate) entries: Vec<HashMap<u32, Val>>,
+    pub(crate) entries: Vec<Fields>,
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
 }
 
@@ -85,10 +85,7 @@ impl<'a> Vm<'a> {
             0x29 => {
                 let objects = f.objects.borrow();
                 let slot = objects.get(source.data as usize)?;
-                slot.fields.get(&id).copied().or_else(|| {
-                    self.class_defaults.get(slot.class_id as usize)?
-                        .iter().find_map(|&(k, v)| (k == id).then_some(v))
-                })
+                object_field_from(slot, id, &self.class_defaults, self.class_tags_rc.as_slice())
             }
             APPEARANCE => self.appearances.borrow().entries.get(source.data as usize)?.get(&id).copied(),
             _ => None,
@@ -138,7 +135,7 @@ impl<'a> Vm<'a> {
             return Val { tag: APPEARANCE, data: id };
         }
         let id = store.entries.len() as u32;
-        store.entries.push(fields.into_iter().collect());
+        store.entries.push(fields.into());
         store.index.insert(key, id);
         Val { tag: APPEARANCE, data: id }
     }
@@ -165,27 +162,31 @@ impl<'a> Vm<'a> {
         self.appearance_var.get()
     }
 
-    /// `overlays` / `underlays` / `verbs` on an atom or image-family object are always
-    /// lists in dd.exe. Create the empty list the first time a null one is read.
+    /// `overlays` / `underlays` / `verbs` / `filters` on an atom or image-family
+    /// object are always lists in dd.exe. Create the empty list the first time a
+    /// null one is read.
     pub(crate) fn ensure_overlay_list(&self, f: &Frame, var: &Var) {
         let Var::Field(id) = *var else { return };
-        let (over, under, verbs) = self.overlay_vars.get().unwrap_or_else(|| {
+        let (over, under, verbs, filters) = self.overlay_vars.get().unwrap_or_else(|| {
             let ids = (
                 self.alloc_string("overlays".to_owned()),
                 self.alloc_string("underlays".to_owned()),
                 self.alloc_string("verbs".to_owned()),
+                self.alloc_string("filters".to_owned()),
             );
             self.overlay_vars.set(Some(ids));
             ids
         });
-        if id != over && id != under && id != verbs {
+        if id != over && id != under && id != verbs && id != filters {
             return;
         }
         let Some(owner) = field_target(f) else { return };
         if !self.has_appearance_var(f, Val::object(owner as u32)) {
             return;
         }
-        let missing = f.objects.borrow().get(owner).is_some_and(|o| o.fields.get(&id).is_none_or(|v| v.tag == 0));
+        let missing = f.objects.borrow().get(owner)
+            .and_then(|o| object_field(f, o, id))
+            .is_none_or(|v| v.tag == 0);
         if missing {
             let list = f.push_list(Vec::new());
             if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
@@ -201,12 +202,20 @@ impl<'a> Vm<'a> {
         // (`A.verbs += X` leaves another instance's verbs alone), so hand out a
         // private copy the first time an object's still-shared list is read.
         let shared = f.objects.borrow().get(owner).and_then(|o| {
-            let own = o.fields.get(&id).copied().filter(|v| v.tag == 0x28)?;
-            let default = f.class_defaults.get(o.class_id as usize)?
-                .iter()
-                .find(|(key, _)| *key == id)
-                .map(|(_, value)| *value)?;
-            (own == default).then_some(own.data)
+            let default = class_default_value(
+                f.class_defaults.as_slice(),
+                f.class_tags.as_slice(),
+                o.class_id,
+                id,
+            )?;
+            if default.tag != 0x28 {
+                return None;
+            }
+            match o.fields.get(&id).copied() {
+                None => Some(default.data),
+                Some(own) if own == default => Some(own.data),
+                _ => None,
+            }
         });
         if let Some(shared) = shared {
             let items = f.dmlists.borrow().get(shared as usize).cloned().unwrap_or_default();
@@ -223,6 +232,172 @@ impl<'a> Vm<'a> {
         for (name, value) in [("dir", 2.0), ("plane", 0.0), ("alpha", 255.0)] {
             fields.entry(self.alloc_string(name.to_owned())).or_insert(Val::num(value));
         }
+    }
+
+    /// Build one of BYOND's built-in datum types.
+    ///
+    /// `/sound`, `/savefile`, `/generator`, `/regex`, `/matrix` and `/database`
+    /// are compiled by `dm.exe` as a type-path value rather than a DMB class, so
+    /// they are absent from the class table and `new` used to fail on them. They
+    /// are ordinary datums with vars, so this creates a real `ObjSlot` with the
+    /// documented defaults: every existing var read/write, `vars` and `type`
+    /// path works with no special cases elsewhere.
+    ///
+    /// `path` is either the type path (`/sound`, when the compiler pushes a
+    /// string) or the built-in id `0x24` carries (`"0"` for `/savefile`, and so
+    /// on); `builtin_path` normalises both.
+    ///
+    /// Returns `None` for a path this does not model, so the caller can report
+    /// an honest gap instead of inventing an object.
+    pub(crate) fn builtin_datum_new(
+        &self,
+        path: &str,
+        argv: &[Val],
+        f: &Frame,
+    ) -> Option<Val> {
+        self.builtin_datum_new_named(path, argv, &[], f)
+    }
+
+    /// As `builtin_datum_new`, plus named arguments from an assoc arglist
+    /// (`sound(f, volume = 40)`), which bind by parameter name.
+    pub(crate) fn builtin_datum_new_named(
+        &self,
+        path: &str,
+        argv: &[Val],
+        named: &[(String, Val)],
+        f: &Frame,
+    ) -> Option<Val> {
+        // Defaults from the DM reference for each built-in datum. `channel`,
+        // `wait` and `repeat` are null until set, which is what dd.exe reports.
+        let defaults: &[(&str, Val)] = match path {
+            "/sound" => &[
+                ("file", Val::null()),
+                ("repeat", Val::null()),
+                ("wait", Val::null()),
+                ("channel", Val::null()),
+                ("volume", Val::num(100.0)),
+                ("status", Val::num(0.0)),
+                ("pan", Val::num(0.0)),
+                ("priority", Val::num(0.0)),
+                ("x", Val::null()),
+                ("y", Val::null()),
+                ("z", Val::null()),
+                ("falloff", Val::null()),
+                ("environment", Val::null()),
+            ],
+            "/savefile" => &[],
+            "/generator" => &[],
+            "/regex" => &[],
+            // DM reference: the default matrix is the identity.
+            "/matrix" => &[
+                ("a", Val::num(1.0)),
+                ("b", Val::num(0.0)),
+                ("c", Val::num(0.0)),
+                ("d", Val::num(0.0)),
+                ("e", Val::num(1.0)),
+                ("f", Val::num(0.0)),
+            ],
+            "/database" => &[],
+            _ => return None,
+        };
+        let class_tag = match path {
+            "/sound" => 0x24u8,
+            "/savefile" => 0x24,
+            "/generator" => 0x24,
+            "/regex" => 0x24,
+            "/matrix" => 0x24,
+            "/database" => 0x24,
+            _ => return None,
+        };
+        let mut fields: HashMap<u32, Val> = HashMap::new();
+        for (name, value) in defaults {
+            fields.insert(self.alloc_string((*name).to_owned()), *value);
+        }
+        // `new /sound(path)` and `sound(path)` take the file first; the second
+        // positional argument is `repeat`, matching the DM reference.
+        let positional = if path == "/sound" { argv } else { &[] };
+        if let Some(&file) = positional.first().filter(|v| v.tag != 0x00) {
+            fields.insert(self.alloc_string("file".to_owned()), file);
+        }
+        if let Some(&repeat) = positional.get(1).filter(|v| v.tag != 0x00) {
+            fields.insert(self.alloc_string("repeat".to_owned()), repeat);
+        }
+        // `sound(file, repeat, wait, channel, volume)` continues positionally
+        // from the third slot; every later parameter has a name.
+        for (slot, name) in ["wait", "channel", "volume"].iter().enumerate() {
+            if let Some(&value) = positional.get(slot + 2).filter(|v| v.tag != 0x00) {
+                fields.insert(self.alloc_string((*name).to_owned()), value);
+            }
+        }
+        // `new /matrix(a, b, c, d, e, f)` and `new /matrix(M)`, as /matrix/New does.
+        if path == "/matrix" && !argv.is_empty() {
+            let source = match argv {
+                [m] => self.matrix_components(f, *m),
+                [..] if argv.len() == 6 => Some(std::array::from_fn(|i| argv[i].as_f32())),
+                _ => None,
+            };
+            if let Some(m) = source {
+                for (name, value) in ["a", "b", "c", "d", "e", "f"].iter().zip(m) {
+                    fields.insert(self.alloc_string((*name).to_owned()), Val::num(value));
+                }
+            }
+        }
+        // Named arguments win over position, as in DM.
+        for (name, value) in named {
+            fields.insert(self.alloc_string(name.clone()), *value);
+        }
+        let _ = class_tag;
+        let mut fields: Fields = fields.into();
+        let class_id = self.builtin_class(path, &mut fields);
+        let mut objects = f.objects.borrow_mut();
+        let id = objects.len() as u32;
+        objects.push(ObjSlot {
+            class_id,
+            fields,
+            created: alloc_creation_seq(&f.world),
+        });
+        drop(objects);
+        // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
+        self.register_builtin(id, path);
+        Some(Val::object(id))
+    }
+
+    /// The class a built-in datum (`/sound`, `/matrix`, ...) runs as, with its `type`
+    /// var set in `fields`. dm.exe emits these types in the class table, so the
+    /// class gives method dispatch (`/datum/proc/x()` on a sound, TG's
+    /// `/matrix/proc/get_x_shift()`) and `parent_type` (/datum). A table without
+    /// the type falls back to /datum.
+    pub(crate) fn builtin_class(&self, path: &str, fields: &mut Fields) -> u32 {
+        let own = self.class_paths.iter().position(|p| p == path);
+        if let Some(class) = own {
+            fields.insert(self.type_field, Val { tag: 0x20, data: class as u32 });
+        } else if let Some(id) = (0..64).find(|&id| builtin_type_path(id) == Some(path)) {
+            // /savefile is a built-in type id (0x24), not a class.
+            fields.insert(self.type_field, Val { tag: 0x24, data: id });
+        }
+        own.or_else(|| self.class_paths.iter().position(|p| p == "/datum")).unwrap_or(0) as u32
+    }
+
+    pub(crate) fn register_builtin(&self, id: u32, path: &str) {
+        self.builtin_types.borrow_mut().insert(id, BuiltinType { tag: 0x24, path: path.to_string() });
+    }
+
+    /// dd.exe's `vars` order for a built-in datum: its own built-in vars first, then
+    /// the vars a codebase declares on /datum, then `tag`, `type`, `parent_type` and
+    /// `vars` (tests/probes_diff/builtindatum). /savefile is not a /datum child.
+    pub(crate) fn builtin_vars_order(&self, path: &str) -> Option<(&'static [&'static str], bool)> {
+        Some(match path {
+            "/sound" => (&[
+                "x", "y", "z", "len", "file", "params", "status", "channel", "wait", "repeat",
+                "frequency", "pan", "volume", "priority", "falloff", "environment", "echo",
+                "transform", "offset", "pitch", "atom",
+            ], true),
+            "/matrix" => (&["a", "b", "c", "d", "e", "f"], true),
+            "/regex" => (&["name", "text", "group", "_binobj", "flags", "index", "next", "match"], true),
+            "/database" | "/generator" => (&["_binobj"], true),
+            "/savefile" => (&["cd", "name", "eof", "dir", "byond_version", "byond_build"], false),
+            _ => return None,
+        })
     }
 
     /// Whether `v` is something with an appearance var: an atom or an image-family object.

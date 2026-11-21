@@ -3,8 +3,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::bytecode::*;
+use crate::format::MobVision;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Val {
@@ -17,21 +19,133 @@ pub(crate) use super::lists::Assoc;
 pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
 pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
 pub(crate) const CONSOLE_LOG: Val = Val { tag: 0x27, data: u32::MAX };
+/// What dd.exe returns for a list-valued var read off a bare typepath: empty when
+/// rendered, `length()` 0, but not null, not a list, and not a typepath. Indexing
+/// and list procs on it are runtime errors. `data` is the DMB list-prototype id,
+/// so two different list defaults compare unequal.
+pub(crate) fn typepath_list_default(prototype: u32) -> Val {
+    Val { tag: 0x3E, data: prototype }
+}
+
+pub(crate) fn is_typepath_list_default(v: Val) -> bool {
+    v.tag == 0x3E
+}
+
+/// Debug switches read once at VM construction. Several of these used to be
+/// checked with `std::env::var` from inside the bytecode loop, which is far too
+/// expensive on Windows for a flag that almost never changes.
+#[derive(Default)]
+pub(crate) struct DebugFlags {
+    pub(crate) mi: bool,
+    pub(crate) new: bool,
+    pub(crate) callext: bool,
+    pub(crate) parent: bool,
+    pub(crate) len: bool,
+    pub(crate) stage: bool,
+    pub(crate) isin: bool,
+    pub(crate) assign: bool,
+    pub(crate) dynamic: bool,
+    pub(crate) sound: bool,
+    pub(crate) mem_log: bool,
+    pub(crate) profile: bool,
+}
+
+impl DebugFlags {
+    pub(crate) fn from_env() -> Self {
+        let flag = |name: &str| std::env::var_os(name).is_some();
+        Self {
+            mi: flag("DM_DEBUG_MI"),
+            new: flag("DM_DEBUG_NEW"),
+            callext: flag("DM_DEBUG_CALLEXT"),
+            parent: flag("DM_DEBUG_PARENT"),
+            len: flag("DM_DEBUG_LEN"),
+            stage: flag("DM_DEBUG_STAGE"),
+            isin: flag("DM_DEBUG_ISIN"),
+            assign: flag("DM_DEBUG_ASSIGN"),
+            dynamic: flag("DM_DEBUG_DYN"),
+            sound: flag("DM_DEBUG_SOUND"),
+            mem_log: flag("RUSTYOND_MEM_LOG"),
+            profile: flag("RUSTYOND_PROFILE"),
+        }
+    }
+}
+
+/// A visual/map change the network scene must apply without rebuilding the
+/// whole VM snapshot. Only high-level facts are recorded; appearance bodies and
+/// client-specific deltas are built later on the single VM/net thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MapMutation {
+    /// A potentially visible atom was instantiated.
+    Created(u32),
+    /// A potentially visible atom was destroyed.
+    Deleted(u32),
+    /// A movable changed container/turf. `from` is `None` for initial placement.
+    Moved { id: u32, from: Option<u32>, to: Option<u32> },
+    /// A visual var (icon, color, dir, ...) changed on an atom.
+    Visual(u32),
+    /// `world.maxx`/`maxy`/`maxz` changed.
+    WorldResized,
+}
+
+/// Dedupe key for the map journal: the mutation kind and the atom it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MutationKey {
+    Created(u32),
+    Deleted(u32),
+    Moved(u32),
+    Visual(u32),
+    WorldResized,
+}
+
+impl MutationKey {
+    fn of(mutation: &MapMutation) -> Self {
+        match *mutation {
+            MapMutation::Created(id) => Self::Created(id),
+            MapMutation::Deleted(id) => Self::Deleted(id),
+            MapMutation::Moved { id, .. } => Self::Moved(id),
+            MapMutation::Visual(id) => Self::Visual(id),
+            MapMutation::WorldResized => Self::WorldResized,
+        }
+    }
+}
 
 pub(crate) struct WorldState {
     pub(crate) grid: RefCell<MapGrid>,
+    /// VM-owned journal drained by the net layer after each VM quiescence.
+    pub(crate) mutations: RefCell<Vec<MapMutation>>,
+    /// Journal position of each recorded (kind, atom), for O(1) dedupe.
+    pub(crate) mutation_index: RefCell<HashMap<MutationKey, usize>>,
+    /// Set by the serve loop; nothing is recorded until something drains it.
+    pub(crate) journal_enabled: Cell<bool>,
     pub(crate) time: Cell<f64>,
     pub(crate) tick_lag: Cell<f32>,
+    /// Wall-clock start of the current tick, used to synthesize
+    /// `world.tick_usage` so DM's TICK_CHECK/CHECK_TICK macros sleep.
+    pub(crate) tick_started: Cell<Instant>,
     pub(crate) log: Cell<Val>,
     pub(crate) fields: HashMap<u32, Val>,
+    pub(crate) dynamic_fields: RefCell<HashMap<u32, Val>>,
     pub(crate) time_id: u32,
     pub(crate) timeofday_id: u32,
     pub(crate) tick_lag_id: u32,
+    pub(crate) tick_usage_id: u32,
     pub(crate) fps_id: u32,
     pub(crate) log_id: u32,
+    pub(crate) maxx_id: u32,
+    pub(crate) maxy_id: u32,
     pub(crate) maxz_id: u32,
     pub(crate) default_turf: u32,
     pub(crate) default_area: u32,
+    /// World defaults read from the DMB tail. These drive `0x00c8` and the
+    /// camera projection in `0x0007`/`0x0008`.
+    pub(crate) tile_w: u16,
+    pub(crate) tile_h: u16,
+    pub(crate) map_format: u16,
+    /// Next creation sequence number for freshly instantiated atoms. DMB map
+    /// cells consume the first numbers during load; replacing a turf with
+    /// `new /turf/...` allocates a new number even though it reuses the slot.
+    /// The wire layer needs this order to match stock appearance ids.
+    pub(crate) next_object_creation: Cell<u32>,
 }
 
 pub(crate) struct MapGrid {
@@ -41,6 +155,47 @@ pub(crate) struct MapGrid {
 }
 
 impl WorldState {
+    pub(crate) fn note_mutation(&self, mutation: MapMutation) {
+        // Only the serve loop drains the journal. A headless boot or round has no
+        // consumer, and recording there would grow without bound.
+        if !self.journal_enabled.get() {
+            return;
+        }
+        let mut mutations = self.mutations.borrow_mut();
+        let mut index = self.mutation_index.borrow_mut();
+        // The net layer took the journal since the last event: the index is stale.
+        if mutations.is_empty() {
+            index.clear();
+        }
+        // A tick can touch the same atom many times while a proc initialises it.
+        // One entry per (kind, atom) is enough, since spatial state is read live
+        // when the net layer drains the journal, and duplicate bodies would
+        // desync ids. Moves coalesce to the first origin and the latest
+        // destination, so `A->B, B->A, A->B` drains as `A->B`, not as a move
+        // back to A.
+        let key = MutationKey::of(&mutation);
+        if let Some(&slot) = index.get(&key) {
+            if let (
+                Some(MapMutation::Moved { to: old_to, .. }),
+                MapMutation::Moved { to, .. },
+            ) = (mutations.get_mut(slot), mutation)
+            {
+                *old_to = to;
+            }
+            return;
+        }
+        index.insert(key, mutations.len());
+        mutations.push(mutation);
+    }
+
+    /// Start recording map mutations for the net layer, discarding anything
+    /// noted before (the caller's snapshot already reflects it).
+    pub(crate) fn enable_journal(&self) {
+        self.journal_enabled.set(true);
+        self.mutations.borrow_mut().clear();
+        self.mutation_index.borrow_mut().clear();
+    }
+
     /// BYOND's `world.timeofday`: deciseconds since midnight. TG uses it for
     /// `REALTIMEOFDAY` (ban caches, cooldowns), so a constant zero makes those
     /// wait loops never expire.
@@ -53,19 +208,37 @@ impl WorldState {
         (secs * 10) as f32
     }
 
-    fn get(&self, id: u32) -> Val {
+    pub(crate) fn get(&self, id: u32) -> Val {
         match id {
             id if id == self.time_id => Val::num(self.time.get() as f32),
             id if id == self.timeofday_id => Val::num(Self::realtimeofday()),
             id if id == self.tick_lag_id => Val::num(self.tick_lag.get()),
+            id if id == self.tick_usage_id => {
+                // BYOND reports the fraction of this tick already spent as a
+                // percentage. `Master.current_ticklimit` is compared against it
+                // by TICK_CHECK/CHECK_TICK; a constant zero keeps long DM init
+                // loops from ever sleeping, so ticks never advance.
+                let lag_ms = (self.tick_lag.get() as f64 * 100.0).max(1.0);
+                let elapsed = self.tick_started.get().elapsed().as_secs_f64() * 1000.0;
+                // BYOND lets this exceed 100 when a tick overruns. TG's MC
+                // doubles its limit during init (~196%), so clamping here would
+                // make every TICK_CHECK in subsystem init never sleep.
+                Val::num((elapsed / lag_ms * 100.0) as f32)
+            }
             id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
             id if id == self.log_id => self.log.get(),
             id if id == self.maxz_id => Val::num(self.grid.borrow().dimensions.2 as f32),
-            _ => self.fields.get(&id).copied().unwrap_or_else(Val::null),
+            _ => self
+                .dynamic_fields
+                .borrow()
+                .get(&id)
+                .copied()
+                .or_else(|| self.fields.get(&id).copied())
+                .unwrap_or_else(Val::null),
         }
     }
 
-    fn set(&self, id: u32, val: Val) {
+    pub(crate) fn set(&self, id: u32, val: Val) {
         if id == self.log_id {
             self.log.set(if val.tag == 0x27 { val } else { CONSOLE_LOG });
         } else if val.as_f32().is_finite() && val.as_f32() > 0.0 {
@@ -75,6 +248,11 @@ impl WorldState {
                 self.tick_lag.set(10.0 / val.as_f32());
             }
         }
+        // Most world vars are ordinary fields. Keeping writes here makes
+        // runtime expansion of `world.maxx/maxy` visible to snapshots and to
+        // DM reads through `world`, `.vars`, etc. Special vars above override
+        // their stored value in `get`.
+        self.dynamic_fields.borrow_mut().insert(id, val);
     }
 }
 
@@ -170,6 +348,14 @@ pub(crate) struct Frame {
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
     pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
+    /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
+    /// read must return a non-list sentinel, not the first element.
+    pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
+    /// Compile-time defaults read structurally from each class's DMB
+    /// `initialized_vars` list. Unlike `class_defaults`, this is not applied to
+    /// runtime objects; the net layer uses it when a HUD object leaves a var at
+    /// its class default (for example `screen_loc` and `appearance_flags`).
+    pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) strings: Rc<Vec<String>>,
     pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
     pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
@@ -296,6 +482,49 @@ pub(crate) fn object_tag(f: &Frame, id: u32) -> u8 {
         .unwrap_or(0)
 }
 
+/// A class default, with the raw DMB type tag resolved to the runtime atom tag.
+/// `class_defaults` rows are built sorted by field id, so this is O(log n).
+pub(crate) fn class_default_value(
+    defaults: &[Vec<(u32, Val)>],
+    class_tags: &[u8],
+    class_id: u32,
+    field: u32,
+) -> Option<Val> {
+    let row = defaults.get(class_id as usize)?;
+    let index = row.binary_search_by_key(&field, |(id, _)| *id).ok()?;
+    let mut out = row[index].1;
+    if out.tag == 0x3E {
+        if let Some(&tag) = class_tags.get(out.data as usize) {
+            out.tag = tag;
+        }
+    }
+    Some(out)
+}
+
+/// True when a class default was a DMB list (tag 0x3E). Instances get the real
+/// list from their initializer; bare typepaths and `initial()` do not.
+pub(crate) fn class_list_default(f: &Frame, class_id: u32, field: u32) -> Option<Val> {
+    let fields = f.class_list_defaults.get(class_id as usize)?;
+    let index = fields.binary_search_by_key(&field, |(id, _)| *id).ok()?;
+    Some(typepath_list_default(fields[index].1))
+}
+
+/// Own field first, then inherited class default. A null own field is returned
+/// as-is: BYOND treats an explicit null as a value, not as "unset".
+pub(crate) fn object_field_from(
+    slot: &ObjSlot,
+    field: u32,
+    defaults: &[Vec<(u32, Val)>],
+    class_tags: &[u8],
+) -> Option<Val> {
+    slot.fields.get(&field).copied()
+        .or_else(|| class_default_value(defaults, class_tags, slot.class_id, field))
+}
+
+pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val> {
+    object_field_from(slot, field, f.class_defaults.as_slice(), f.class_tags.as_slice())
+}
+
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     if loc.tag == 0x29 {
         let mut ancestor = Some(loc.data);
@@ -310,16 +539,27 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     let previous = object_loc(f, id);
-    let mut objects = f.objects.borrow_mut();
-    if let Some(slot) = objects.get_mut(id as usize) {
-        slot.fields.insert(f.loc_id_spatial, loc);
-        let mut contents = f.contents.borrow_mut();
-        if let Some(previous) = previous {
-            contents.remove(previous, id);
+    let previous_data = previous;
+    let next_data = (loc.tag == 0x29).then_some(loc.data);
+    {
+        let mut objects = f.objects.borrow_mut();
+        if let Some(slot) = objects.get_mut(id as usize) {
+            slot.fields.insert(f.loc_id_spatial, loc);
+            let mut contents = f.contents.borrow_mut();
+            if let Some(previous) = previous {
+                contents.remove(previous, id);
+            }
+            if let Some(next) = next_data {
+                contents.insert(next, id);
+            }
         }
-        if loc.tag == 0x29 {
-            contents.insert(loc.data, id);
-        }
+    }
+    if previous_data != next_data && matches!(object_tag(f, id), 0x08 | 0x09) {
+        f.world.note_mutation(MapMutation::Moved {
+            id,
+            from: previous_data,
+            to: next_data,
+        });
     }
 }
 
@@ -327,7 +567,17 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
 /// declared vars in declaration order, then the built-in vars for the class's
 /// object-tree type. Reads/writes through the list alias the object's vars.
 pub(crate) fn make_vars_list(f: &Frame) -> Val {
+    make_vars_list_with(f, &[], true)
+}
+
+/// `make_vars_list` with `prefix` listed first (a built-in datum's own vars) and,
+/// when `class_vars` is false, without the class's declared vars (/savefile).
+pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -> Val {
     let cache = f.cache.get();
+    // A typepath has no vars list (dd.exe: `P.vars.len` is "Cannot read null.len").
+    if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+        return Val::null();
+    }
     let (proxy, cid) = if cache == WORLD || (cache.tag != 0x29 && f.src == WORLD) {
         (VarProxy::World, None)
     } else {
@@ -356,7 +606,12 @@ pub(crate) fn make_vars_list(f: &Frame) -> Val {
         }
         VarProxy::Obj(_) => {
             let cid = cid.unwrap_or(0);
-            if let Some(order) = f.class_var_order.get(cid) {
+            for id in prefix {
+                if seen.insert(*id) {
+                    keys.push(Val { tag: 0x06, data: *id });
+                }
+            }
+            if let Some(order) = f.class_var_order.get(cid).filter(|_| class_vars) {
                 for id in order {
                     if seen.insert(*id) {
                         keys.push(Val { tag: 0x06, data: *id });
@@ -427,7 +682,9 @@ pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
                 f.cache.set(old);
                 return v;
             }
-            if !vars_known(f, cid, name) {
+            // A built-in datum (/sound, /matrix, ...) keeps its own vars on the slot.
+            let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
+            if !stored && !vars_known(f, cid, name) {
                 return Val::null();
             }
             let old = f.cache.get();
@@ -447,7 +704,8 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 Some(slot) => slot.class_id as usize,
                 None => return,
             };
-            if name == f.vars_id || !vars_known(f, cid, name) {
+            let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
+            if name == f.vars_id || (!stored && !vars_known(f, cid, name)) {
                 return;
             }
             let old = f.cache.get();
@@ -650,6 +908,9 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     if let Some(defs) = f.class_defaults.get(cid) {
                         for (k, v) in defs {
                             if k == id {
+                                if let Some(sentinel) = class_list_default(f, cid as u32, *id) {
+                                    return sentinel;
+                                }
                                 let mut out = *v;
                                 if out.tag == 0x3E {
                                     if let Some(&tag) = f.class_tags.get(out.data as usize) {
@@ -668,6 +929,12 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
         Var::Null => Val::null(),
         Var::Field(id) => {
             let receiver = f.cache.get();
+            // A verb/type path value is its own `type`, just like an object's.
+            if receiver.tag == 0x26
+                && f.strings.get(*id as usize).is_some_and(|s| s == "type")
+            {
+                return receiver;
+            }
             if receiver.tag == VEC_TAG {
                 let vecs = f.vectors.borrow();
                 if let Some(vec) = vecs.get(receiver.data as usize) {
@@ -789,11 +1056,44 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     return Val::num(f.lists().len(lst.data) as f32);
                 }
             }
+            // `T.var` on a type path (and on a map atom encoded by class id rather
+            // than by an object slot) reads the class default in dd.exe. Without
+            // this, field_target() falls back to `src`, so TG's `mask.icon_state`
+            // loop silently reads the hairstyle datum's state instead of the
+            // /datum/hair_mask path's state.
+            if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+                if f.strings.get(*id as usize).is_some_and(|s| s == "type") {
+                    return receiver;
+                }
+                if let Some(sentinel) = class_list_default(f, receiver.data, *id) {
+                    return sentinel;
+                }
+                if let Some(value) = class_default_value(
+                    f.class_defaults.as_slice(),
+                    f.class_tags.as_slice(),
+                    receiver.data,
+                    *id,
+                ) {
+                    return value;
+                }
+                // Never src's value: a typepath's x/y/z are 0 and anything else
+                // without a class default (vars, loc, ...) is null (dd.exe,
+                // tests/probes_diff/typepathbuiltin).
+                if *id == f.x_id || *id == f.y_id || *id == f.z_id {
+                    return Val::num(0.0);
+                }
+                return Val::null();
+            }
             if let Some(o) = field_target(f) {
                 let objs = f.objects.borrow();
                 if let Some(slot) = objs.get(o) {
-                    if let Some(v) = slot.fields.get(id) {
-                        return *v;
+                    // Class defaults are consulted on read, so an instance does
+                    // not have to materialise every inherited default. Without
+                    // this, a TG world keeps ~174 field entries per object
+                    // (14.4M across 83k objects); with it, `slot.fields` holds
+                    // only what this instance actually changed.
+                    if let Some(v) = object_field(f, slot, *id) {
+                        return v;
                     }
                 }
             }
@@ -910,6 +1210,20 @@ pub(crate) fn set_mob_identity(
     }
 }
 
+/// Var ids that can change an atom's `0x0026` appearance or its map placement.
+fn is_visual_field(f: &Frame, id: u32) -> bool {
+    const NAMES: &[&str] = &[
+        "name", "icon", "icon_state", "dir", "layer", "color", "alpha",
+        "invisibility", "pixel_x", "pixel_y", "pixel_w", "pixel_z",
+        "glide_size", "plane", "blend_mode", "render_source", "render_target",
+        "appearance_flags", "verbs",
+    ];
+    let Some(name) = f.strings.get(id as usize).map(String::as_str) else {
+        return false;
+    };
+    NAMES.contains(&name)
+}
+
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
     match v {
         Var::SetCache(lhs, rhs) => {
@@ -996,9 +1310,17 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     );
                     return;
                 }
+                let old = f.objects.borrow().get(o).and_then(|slot| object_field(f, slot, id));
                 let mut objs = f.objects.borrow_mut();
                 if let Some(slot) = objs.get_mut(o) {
                     slot.fields.insert(id, val);
+                }
+                drop(objs);
+                if is_visual_field(f, id)
+                    && matches!(object_tag(f, o as u32), 0x08 | 0x09 | 0x0a | 0x0b)
+                    && old != Some(val)
+                {
+                    f.world.note_mutation(MapMutation::Visual(o as u32));
                 }
             }
         }
@@ -1038,13 +1360,172 @@ pub(crate) fn decode_value_val(words: &[u32], i: &mut usize) -> Val {
     }
 }
 
+/// Object fields are usually a handful of associative writes, so a hash table
+/// costs more in allocation and hashing than a sorted vector does. Keep the
+/// common small case inline; spill to a sorted vector for larger objects.
+const INLINE_FIELDS: usize = 4;
+
+#[derive(Clone, Debug)]
+pub(crate) enum Fields {
+    Inline {
+        ids: [u32; INLINE_FIELDS],
+        values: [Val; INLINE_FIELDS],
+        len: u8,
+    },
+    Dense(Vec<(u32, Val)>),
+}
+
+impl Default for Fields {
+    fn default() -> Self {
+        Fields::Inline { ids: [0; INLINE_FIELDS], values: [Val::null(); INLINE_FIELDS], len: 0 }
+    }
+}
+
+impl Fields {
+    fn inline_pos(ids: &[u32], len: usize, id: u32) -> Result<usize, usize> {
+        ids[..len].binary_search(&id)
+    }
+
+    /// `(field id, value)` pairs in id order.
+    pub(crate) fn entries(&self) -> Box<dyn Iterator<Item = (u32, Val)> + '_> {
+        match self {
+            Fields::Inline { ids, values, len } => {
+                Box::new(ids[..*len as usize].iter().copied().zip(values[..*len as usize].iter().copied()))
+            }
+            Fields::Dense(entries) => Box::new(entries.iter().copied()),
+        }
+    }
+
+    pub(crate) fn get(&self, id: &u32) -> Option<&Val> {
+        match self {
+            Fields::Inline { ids, values, len } => {
+                Self::inline_pos(ids, *len as usize, *id).ok().map(|i| &values[i])
+            }
+            Fields::Dense(entries) => {
+                entries.binary_search_by_key(id, |(key, _)| *key).ok().map(|i| &entries[i].1)
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: u32, value: Val) -> Option<Val> {
+        match self {
+            Fields::Inline { ids, values, len } => {
+                if let Ok(i) = Self::inline_pos(ids, *len as usize, id) {
+                    return Some(std::mem::replace(&mut values[i], value));
+                }
+                let used = *len as usize;
+                let at = Self::inline_pos(ids, used, id).unwrap_err();
+                if used < INLINE_FIELDS {
+                    for i in (at..used).rev() {
+                        ids[i + 1] = ids[i];
+                        values[i + 1] = values[i];
+                    }
+                    ids[at] = id;
+                    values[at] = value;
+                    *len = (used + 1) as u8;
+                    return None;
+                }
+            }
+            Fields::Dense(entries) => {
+                return match entries.binary_search_by_key(&id, |(key, _)| *key) {
+                    Ok(i) => Some(std::mem::replace(&mut entries[i].1, value)),
+                    Err(i) => {
+                        entries.insert(i, (id, value));
+                        None
+                    }
+                };
+            }
+        }
+        // The common case overflowed: keep every field in one sorted vector.
+        let Fields::Inline { ids, values, len } = self else { unreachable!() };
+        let mut entries: Vec<(u32, Val)> = (0..*len as usize).map(|i| (ids[i], values[i])).collect();
+        let at = entries.binary_search_by_key(&id, |(key, _)| *key).unwrap_err();
+        entries.insert(at, (id, value));
+        *self = Fields::Dense(entries);
+        None
+    }
+
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Fields::Inline { len, .. } => *len = 0,
+            Fields::Dense(entries) => entries.clear(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Fields::Inline { len, .. } => *len as usize,
+            Fields::Dense(entries) => entries.len(),
+        }
+    }
+}
+
+impl Fields {
+    fn from_entries(mut entries: Vec<(u32, Val)>) -> Self {
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        if entries.len() > INLINE_FIELDS {
+            return Fields::Dense(entries);
+        }
+        let len = entries.len();
+        let mut ids = [0u32; INLINE_FIELDS];
+        let mut values = [Val::null(); INLINE_FIELDS];
+        for (i, (id, value)) in entries.into_iter().enumerate() {
+            ids[i] = id;
+            values[i] = value;
+        }
+        Fields::Inline { ids, values, len: len as u8 }
+    }
+}
+
+impl From<Vec<(u32, Val)>> for Fields {
+    fn from(entries: Vec<(u32, Val)>) -> Self {
+        Self::from_entries(entries)
+    }
+}
+
+impl From<HashMap<u32, Val>> for Fields {
+    fn from(map: HashMap<u32, Val>) -> Self {
+        Self::from_entries(map.into_iter().collect())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ObjSlot {
     pub(crate) class_id: u32,
-    pub(crate) fields: HashMap<u32, Val>,
+    pub(crate) fields: Fields,
+    /// Monotonic creation order. Object ids stay stable when a turf is
+    /// replaced, so they cannot recover the order stock DD uses to allocate
+    /// appearance ids.
+    pub(crate) created: u32,
+}
+
+/// Allocate the next creation sequence number for a runtime object.
+pub(crate) fn alloc_creation_seq(world: &WorldState) -> u32 {
+    let seq = world.next_object_creation.get();
+    world.next_object_creation.set(seq.saturating_add(1));
+    seq
 }
 
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;
+
+/// ObjSlots hold regular DMB classes; `/sound` is a built-in datum with its own
+/// tag, so give it a class id outside the class table.
+pub(crate) const SOUND_CLASS_TAG: u32 = u32::MAX - 1;
+
+/// Class id of a `/client` in a world whose DMB never declares `/client` (no
+/// procs or vars on it). BYOND still gives every connection a client object;
+/// this id sits outside the class table like `DELETED_CLASS`, so lookups find
+/// no DM procs or defaults and fall through to the built-in client behaviour.
+pub(crate) const BUILTIN_CLIENT_CLASS: u32 = u32::MAX - 2;
+
+/// The identity of an object that came from a BYOND built-in type rather than a
+/// DMB class. Those types are compiled as a type-path value, so they have no
+/// class id; `tag` is the value tag (`0x24`) and `path` the type path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BuiltinType {
+    pub(crate) tag: u8,
+    pub(crate) path: String,
+}
 
 /// Direct contents of turfs, areas and movable containers in insertion order.
 #[derive(Default)]
@@ -1108,6 +1589,12 @@ pub(crate) struct ProcInfo {
     pub(crate) name: u32,
     pub(crate) desc: u32,
     pub(crate) verb_cat: u32,
+    /// Verbatim proc-header fields copied into the client's `0x0011` verb frame.
+    pub(crate) head: u8,
+    pub(crate) src: u8,
+    pub(crate) flags: u8,
+    pub(crate) flags_ext: u32,
+    pub(crate) ext_byte: u8,
 }
 
 /// Post-call behaviour of a suspended frame when the callee's value is delivered.
@@ -1211,7 +1698,19 @@ pub(crate) enum Outbound {
     },
     /// `alert(...)` (0x018): the client's button answer resumes the parked proc.
     AlertRequest { client: u32, id: u32, message: String, title: String, buttons: Vec<String> },
+    /// `target << sound(...)`: the client plays (or updates) a sound channel.
+    /// `resource_id` is the CRC of the sound file in the resource manifest.
+    Sound { clients: Vec<u32>, sound: SoundPlay },
+    /// `flick(icon, object)` (0x05c): temporarily play `state` on `object`.
+    /// `kind` is the wire atom kind of `object`; `clients` uses the same
+    /// broadcast/`/client` conventions as the other outbound actions.
+    Flick { clients: Vec<u32>, object: u32, kind: u8, state: String },
 }
+
+/// The fields `0x006d` carries. Mirrors Fugue's decoder:
+/// `[resID u32][repeat u8][wait u8][channel u8][volume u16]` then an optional
+/// marker block.
+pub(crate) use super::super::net::messages::SoundFields as SoundPlay;
 
 pub(crate) enum Outcome {
     Done(Val),
@@ -1227,7 +1726,11 @@ pub(crate) struct Vm<'a> {
     pub(crate) boot_audit: Option<RefCell<super::scheduler::BootAudit>>,
     pub(crate) var_names: &'a [u32],
     pub(crate) world: Rc<WorldState>,
+    /// DMB id width. Small-ID worlds reserve `0x86` atom bits on the wire;
+    /// large-ID worlds reserve `0x200` instead.
+    pub(crate) large_ids: bool,
     pub(crate) mob_classes: &'a [u32],
+    pub(crate) mob_vision: Rc<Vec<Option<MobVision>>>,
     pub(crate) lists: &'a [Vec<u32>],
     pub(crate) procs: &'a [ProcInfo],
     /// Interned string id of `len` (built-in list length var).
@@ -1242,6 +1745,9 @@ pub(crate) struct Vm<'a> {
     pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) string_raw: &'a [Vec<u8>],
     pub(crate) class_paths: &'a [String],
+    /// Built lazily by `text2path`. The old linear scan cost ~40 ms per tick
+    /// while TG built map-model caches, because the DM calls it thousands of times.
+    pub(crate) class_index: RefCell<HashMap<String, usize>>,
     pub(crate) class_parents: &'a [u32],
     pub(crate) proc_class: &'a [u32],
     pub(crate) proc_suffix: &'a [String],
@@ -1250,7 +1756,13 @@ pub(crate) struct Vm<'a> {
     pub(crate) type_order: &'a [usize],
     pub(crate) proc_paths: &'a [String],
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
+    pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
+    pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<Vec<TaskState>>,
+    /// Cached name → interned-id sets for the wire's structural field reads. The
+    /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
+    /// every screen atom, so rescanning the table per read dominates refreshes.
+    pub(crate) wire_field_ids: RefCell<HashMap<String, Vec<u32>>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
     /// Object ids whose `verbs` list was mutated and whose appearance therefore
@@ -1271,9 +1783,17 @@ pub(crate) struct Vm<'a> {
     pub(crate) rng: Cell<u64>,
     pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
     pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
+    /// Every DMB string-table id spelling each name (the table has duplicates),
+    /// built on first use so name lookups don't scan the whole table.
+    pub(crate) static_string_ids: std::cell::OnceCell<HashMap<String, Vec<u32>>>,
+    /// Stable reference-counted views of interned strings. Hot builtins such as
+    /// `/regex/proc/Find` used to clone the entire subject on every call; TG's
+    /// map parser calls it hundreds of times per tick with the same 190 KiB text.
+    pub(crate) string_cache: RefCell<HashMap<u32, Rc<String>>>,
     pub(crate) base_dir: String,
     pub(crate) cur_proc: Cell<usize>,
     pub(crate) call_stack: RefCell<Vec<usize>>,
+    pub(crate) debug: DebugFlags,
     pub(crate) lenient: bool,
     pub(crate) serve: bool,
     pub(crate) gv_newop_seen: Cell<u32>,
@@ -1306,14 +1826,40 @@ pub(crate) struct Vm<'a> {
     /// String id of the `appearance` var, resolved on first use.
     pub(crate) appearance_var: Cell<u32>,
     /// String ids of `overlays`, `underlays` and `verbs`, resolved on first use.
-    pub(crate) overlay_vars: Cell<Option<(u32, u32, u32)>>,
+    pub(crate) overlay_vars: Cell<Option<(u32, u32, u32, u32)>>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_completed: Cell<Option<u64>>,
     pub(crate) proc_calls: Cell<u32>,
     pub(crate) type_field: u32,
+    /// Objects built from a BYOND built-in type (`/sound`, `/savefile`,
+    /// `/generator`, ...) rather than a DMB class. They have no class id, so the
+    /// tag and type path for `istype`, `"[x]"` and `x.type` live here.
+    pub(crate) builtin_types: RefCell<HashMap<u32, BuiltinType>>,
+    /// The single default identity matrix shared by atom `transform` values.
+    /// Matrix procs mutate in place, so this object must be copied before any
+    /// write or one atom's `transform.Scale()` would change every atom.
+    pub(crate) shared_transform: Cell<u32>,
+    /// Interned string id of the atom `transform` var, whose value is copied on
+    /// read like BYOND's built-in matrix-valued vars.
+    pub(crate) transform_id: u32,
+    /// Keyed values held by a `/savefile` datum: object id -> key -> value.
+    /// A savefile is BYOND's serialisation store (`f["key"] << v`,
+    /// `v >> f["key"]`, `f.ExportText("key")`), and TG's `icon2base64()` relies
+    /// on the icon-into-savefile round trip.
+    pub(crate) savefiles: RefCell<HashMap<u32, HashMap<String, Val>>>,
+    /// The path each `/savefile` was created with.
+    pub(crate) savefile_paths: RefCell<HashMap<u32, String>>,
+    /// The most recent savefile `Index`, as `(object, key, frame address, stack
+    /// position of the pushed value)`. `Index` produces a plain value, so the
+    /// `<<`/`>>` that consumes that exact stack slot reads the binding from here.
+    pub(crate) last_savefile_slot: RefCell<Option<(u32, String, usize, usize)>>,
+    /// `world.SetConfig` storage: config set -> parameter -> value.
+    pub(crate) config_sets: RefCell<HashMap<String, HashMap<String, Val>>>,
     pub(crate) class_inits: Vec<u32>,
     pub(crate) parents_rc: Rc<Vec<u32>>,
+    /// Compiled appearance words from the DMB class table, for wire generation.
+    pub(crate) class_flags_rc: Rc<Vec<u32>>,
     pub(crate) class_tags_rc: Rc<Vec<u8>>,
     pub(crate) parent_type_id: u32,
     pub(crate) contents_id: u32,
@@ -1340,6 +1886,18 @@ pub(crate) struct Vm<'a> {
     pub(crate) missing: RefCell<std::collections::HashSet<u32>>,
 }
 
+/// The type path a `0x24` built-in type id names.
+///
+/// `dm.exe` emits these as a small integer instead of a string; a savefile is
+/// id 0 (verified by disassembling `new /savefile()`). The generator, regex,
+/// matrix and database datums are compiled as real DMB classes, so only ids seen
+/// in practice are mapped. An unknown id stays unmapped rather than guessing.
+pub(crate) fn builtin_type_path(id: u32) -> Option<&'static str> {
+    match id {
+        0 => Some("/savefile"),
+        _ => None,
+    }
+}
 pub(crate) fn class_type_tag(path: &str) -> u8 {
     if path.starts_with("/mob") {
         0x08
@@ -1455,6 +2013,7 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
 
 pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
     match v.tag {
+        _ if is_typepath_list_default(*v) => String::new(),
         0x00 => String::new(),
         0x2A => {
             let f = v.as_f32();

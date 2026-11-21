@@ -1,0 +1,22 @@
+/turf/a
+/turf/b
+
+/proc/string_list(list/values)
+	return values.Join("-")
+
+/proc/t1()
+	return "[string_list(list(/turf/a, /turf/b))]"
+
+/proc/t2()
+	return "[string_list(list("a", "b"))]"
+
+/proc/t3()
+	var/list/L = list(/turf/a)
+	return "[string_list(L)]"
+
+/proc/t4()
+	return "[string_list(list(/turf/a))]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_stringlist.txt")
+	world.log << "STRINGLIST_DONE"

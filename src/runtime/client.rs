@@ -23,7 +23,9 @@ impl<'a> Vm<'a> {
         let ids = self.string_ids(name);
         let objects = self.objects.borrow();
         let slot = objects.get(object.data as usize)?;
-        ids.into_iter().find_map(|id| slot.fields.get(&id).copied())
+        ids.into_iter().find_map(|id| {
+            object_field_from(slot, id, &self.class_defaults, self.class_tags_rc.as_slice())
+        })
     }
 
     /// The live object whose `tag` var is `tag`, or null. The name is resolved to
@@ -37,7 +39,7 @@ impl<'a> Vm<'a> {
                 continue;
             }
             // As `field_by_name`: the first populated binding is the object's tag.
-            let value = ids.iter().find_map(|field| slot.fields.get(field));
+            let value = ids.iter().find_map(|field| object_field(f, slot, *field));
             if value.is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag) {
                 return Val::object(id as u32);
             }
@@ -167,7 +169,95 @@ impl<'a> Vm<'a> {
                     }
                     return Some(self.call_as(proc, vec![href, href_list], depth + 1, hsrc, f.usr));
                 }
+                "Click" | "DblClick" | "MouseDown" | "MouseUp" => {
+                    // BYOND's default client mouse procs forward to the clicked
+                    // atom: client.Click(O,L,C,P) -> O.Click(L,C,P).
+                    let object = argv.first().copied().unwrap_or(Val::null());
+                    if object.tag != 0x29 {
+                        return Some(Ok(Val::null()));
+                    }
+                    let class = self.objects.borrow().get(object.data as usize).map(|slot| slot.class_id as usize);
+                    let Some(proc) = class.and_then(|class| self.class_method(class, name)) else {
+                        return Some(Ok(Val::null()));
+                    };
+                    return Some(self.call_as(proc, argv[1..].to_vec(), depth + 1, object, f.usr));
+                }
+                "North" | "South" | "East" | "West" | "Northeast" | "Northwest" | "Southeast"
+                | "Southwest" => {
+                    // The built-in direction procs call `src.Move()` one step
+                    // from the mob in that direction (the DM reference's default
+                    // action), so a `/client/Move` override still runs.
+                    let dir = super::walk::client_proc_dir(name)?;
+                    let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
+                        return Some(Ok(Val::num(0.0)));
+                    };
+                    let Some(target) = self.step_from_mob(mob, dir) else {
+                        return Some(Ok(Val::num(0.0)));
+                    };
+                    let args = vec![target, Val::num(f32::from(dir))];
+                    return Some(match self.class_method(class as usize, "Move") {
+                        Some(proc) => self.call_as(proc, args, depth + 1, src, f.usr),
+                        None => self
+                            .client_builtin("Move", src, &args, f, depth)
+                            .unwrap_or(Ok(Val::null())),
+                    });
+                }
+                "Move" => {
+                    // BYOND's built-in `/client/Move(new_loc, dir)` forwards to the
+                    // attached mob's `Move()`. TG's `/client/Move` override calls
+                    // `..()` after its movement checks, so without this parent the
+                    // whole keyLoop movement chain returns null and never moves.
+                    let new_loc = argv.first().copied().unwrap_or(Val::null());
+                    let dir = argv.get(1).copied().unwrap_or(Val::null());
+                    if new_loc.tag != 0x29 {
+                        return Some(Ok(Val::null()));
+                    }
+                    let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
+                        return Some(Ok(Val::null()));
+                    };
+                    return Some(self.call_hook(mob, "Move", vec![new_loc, dir], f, depth + 1));
+                }
                 "Logout" => return Some(Ok(Val::null())),
+                "MeasureText" => {
+                    // Maptext measurement is client-side in BYOND. The server
+                    // only needs a plausible size so TG can lay out chat and
+                    // balloon alerts; use a fixed default-font metric rather
+                    // than returning null and aborting the caller.
+                    let text = self.render_val(argv.first().unwrap_or(&Val::null()));
+                    let style = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
+                    let scale = style
+                        .split(';')
+                        .find_map(|part| part.trim().strip_prefix("font-size:"))
+                        .and_then(|size| size.trim_end_matches("px").trim().parse::<f32>().ok())
+                        .unwrap_or(16.0) / 16.0;
+                    let advance = |ch: char| -> f32 {
+                        (if ch.is_whitespace() { 4.0 } else { 8.0 }) * scale
+                    };
+                    let limit = argv.get(2).map_or(0.0, Val::as_f32);
+                    let mut lines = 1.0f32;
+                    let mut widest = 0.0f32;
+                    let mut line = 0.0f32;
+                    for ch in text.chars() {
+                        if ch == '\n' {
+                            widest = widest.max(line);
+                            lines += 1.0;
+                            line = 0.0;
+                        } else {
+                            line += advance(ch);
+                            if limit > 0.0 && line > limit {
+                                widest = widest.max(limit);
+                                lines += 1.0;
+                                line = advance(ch);
+                            }
+                        }
+                    }
+                    widest = widest.max(line);
+                    if limit > 0.0 {
+                        widest = widest.min(limit);
+                    }
+                    let result = format!("{}x{}", widest.round() as i32, (lines * 16.0 * scale).round() as i32);
+                    return Some(Ok(Val { tag: 0x06, data: self.alloc_string(result) }));
+                }
                 _ => return None,
             }
         }
@@ -175,11 +265,10 @@ impl<'a> Vm<'a> {
             if wire_log() {
                 eprintln!("[client] built-in mob Login object={}", src.data);
             }
-            // `/mob/Login`'s built-in parent points the stat panel at this mob
-            // and puts a locationless mob near (1,1,1).
+            // `/mob/Login`'s built-in parent places a locationless mob and
+            // points the stat panel at it (see `builtin_login_basics`).
             let client = self.field_by_name(src, "client").unwrap_or(Val::null());
-            self.builtin_login_basics(client, src, f);
-            return Some(Ok(Val::null()));
+            return Some(self.builtin_login_basics(client, src, f, depth).map(|()| Val::null()));
         }
         if name == "Logout" && self.class_is_mob(class) {
             let null = Val::null();
@@ -311,23 +400,43 @@ impl<'a> Vm<'a> {
         result
     }
 
-    /// The body of BYOND's built-in `/mob/Login`: `client.statobj = src`, and a
-    /// locationless mob is placed near (1,1,1).
-    fn builtin_login_basics(&self, client: Val, mob: Val, f: &Frame) {
-        if client.tag == 0x29 {
-            self.set_field_by_name(client, "statobj", mob);
+    /// The body of BYOND's built-in `/mob/Login`. Nothing happens for a mob with
+    /// no client. A locationless mob is placed "near (1,1,1)": the turfs are
+    /// scanned in map order (x fastest, then y, then z, across every z level),
+    /// dense turfs are skipped, and each candidate is tried with the mob's own
+    /// `Move()`, so Enter/Entered and dense contents apply. The scan stops once
+    /// a move succeeds or the mob has a location; if nothing takes the mob it
+    /// stays in nullspace. Then `client.statobj = src`.
+    fn builtin_login_basics(&self, client: Val, mob: Val, f: &Frame, depth: usize) -> Result<(), String> {
+        if client.tag != 0x29 {
+            return Ok(());
         }
-        if self.field_by_name(mob, "loc").is_none_or(|v| v.tag == 0x00)
-            && let Some(turf) = self.turf_at(1, 1, 1)
-        {
-            set_loc(f, mob.data, Val::object(turf));
+        let unplaced = |vm: &Self| vm.field_by_name(mob, "loc").is_none_or(|v| v.tag == 0x00);
+        if unplaced(self) {
+            let turfs: Vec<u32> = self.world.grid.borrow().turfs.clone();
+            for turf in turfs {
+                if turf == u32::MAX || self.atom_flag(f, turf, self.density_id) {
+                    continue;
+                }
+                let moved = self.call_hook(mob, "Move", vec![Val::object(turf)], f, depth)?;
+                if self.truthy(&moved) || !unplaced(self) {
+                    break;
+                }
+                if self.objects.borrow().get(mob.data as usize)
+                    .is_none_or(|slot| slot.class_id == super::state::DELETED_CLASS)
+                {
+                    return Ok(());
+                }
+            }
         }
+        self.set_field_by_name(client, "statobj", mob);
+        Ok(())
     }
 
     fn finish_mob_login(&self, client: Val, mob: Val, depth: usize, f: &Frame) -> Result<Val, String> {
         let class = self.objects.borrow().get(mob.data as usize).map(|slot| slot.class_id as usize);
         let Some(proc) = class.and_then(|class| self.class_method(class, "Login")) else {
-            self.builtin_login_basics(client, mob, f);
+            self.builtin_login_basics(client, mob, f, depth)?;
             return Ok(Val::null());
         };
         if wire_log() {
@@ -688,7 +797,10 @@ impl<'a> Vm<'a> {
 
     fn world_mob_class(&self) -> Option<u32> {
         for id in self.string_ids("mob") {
-            let Some(value) = self.world.fields.get(&id).copied() else { continue };
+            let value = self.world.get(id);
+            if value.tag == 0 {
+                continue;
+            }
             if wire_log() {
                 eprintln!("[client] world.mob candidate id={id} tag=0x{:02x} data={} path={:?}",
                     value.tag, value.data, self.class_paths.get(value.data as usize));
@@ -731,14 +843,21 @@ impl<'a> Vm<'a> {
     /// Allocate an object from DMB defaults, run its field initializers and its
     /// DM `New`, exactly as the VM's `new` opcode does for a mob.
     fn new_mob(&self, class: u32, depth: usize) -> Option<Result<Val, String>> {
-        let mut fields: HashMap<u32, Val> = self.class_defaults.get(class as usize)?.iter().copied().collect();
+        self.class_defaults.get(class as usize)?;
+        // Inherited defaults stay in `class_defaults` and are resolved on read;
+        // copying them per mob is the main source of RSS growth on TG.
+        let mut fields: HashMap<u32, Val> = HashMap::new();
         let tag = class_type_tag(self.class_paths.get(class as usize).map_or("", String::as_str));
         fields.insert(self.type_field, Val { tag, data: class });
         fields.insert(self.loc_id_spatial, Val::null());
         let id = {
             let mut objects = self.objects.borrow_mut();
             let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id: class, fields });
+            objects.push(ObjSlot {
+                class_id: class,
+                fields: fields.into(),
+                created: alloc_creation_seq(&self.world),
+            });
             id
         };
         let object = Val::object(id);
@@ -754,15 +873,23 @@ impl<'a> Vm<'a> {
     }
 
     fn string_ids(&self, name: &str) -> Vec<u32> {
-        let mut out: Vec<u32> = self.strings.iter().enumerate()
-            .filter(|(_, text)| text.as_str() == name)
-            .map(|(i, _)| i as u32)
-            .collect();
-        let dynamic = self.dyn_strings.borrow();
+        let index = self.static_string_ids.get_or_init(|| {
+            let mut index: HashMap<String, Vec<u32>> = HashMap::new();
+            for (i, text) in self.strings.iter().enumerate() {
+                index.entry(text.clone()).or_default().push(i as u32);
+            }
+            index
+        });
+        let mut out = index.get(name).cloned().unwrap_or_default();
+        // Runtime strings are interned (`alloc_string`), so a name has at most
+        // one dynamic id, and only when the DMB table doesn't spell it.
         let base = self.strings.len() as u32;
-        out.extend(dynamic.iter().enumerate()
-            .filter(|(_, text)| text.as_str() == name)
-            .map(|(i, _)| base + i as u32));
+        if out.is_empty()
+            && let Some(&id) = self.intern.borrow().get(name)
+            && id >= base
+        {
+            out.push(id);
+        }
         out
     }
 

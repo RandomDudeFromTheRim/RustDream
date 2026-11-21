@@ -20,46 +20,195 @@ use super::state::*;
 
 /// A value's position in BYOND's tree order. Two keys are the same key exactly when
 /// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct AKey {
     rank: u8,
     ord: u64,
 }
 
+/// Most BYOND association maps hold one or two entries (signal tables, component
+/// fields, icon smoothing caches). A `BTreeMap` allocates a whole node for even a
+/// single entry, which dominated the VM's boot-time RSS. Dedicated one- and
+/// two-entry variants keep the common cases compact and spill only when a list
+/// genuinely needs a tree.
+#[derive(Clone, Default, Debug)]
+enum AssocStorage {
+    #[default]
+    Empty,
+    Single { key: AKey, pair: (Val, Val) },
+    Pair { first: (AKey, (Val, Val)), second: (AKey, (Val, Val)) },
+    Large(BTreeMap<AKey, (Val, Val)>),
+}
+
 /// A list's associated values, in tree order: `AKey -> (key, value)`.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Assoc {
-    map: BTreeMap<AKey, (Val, Val)>,
+    storage: AssocStorage,
 }
 
 impl Assoc {
     pub(crate) fn get(&self, key: AKey) -> Option<Val> {
-        self.map.get(&key).map(|&(_, value)| value)
+        match &self.storage {
+            AssocStorage::Empty => None,
+            AssocStorage::Single { key: k, pair } => (*k == key).then_some(pair.1),
+            AssocStorage::Pair { first, second } => {
+                if first.0 == key {
+                    Some(first.1.1)
+                } else if second.0 == key {
+                    Some(second.1.1)
+                } else {
+                    None
+                }
+            }
+            AssocStorage::Large(map) => map.get(&key).map(|&(_, value)| value),
+        }
     }
 
     pub(crate) fn contains(&self, key: AKey) -> bool {
-        self.map.contains_key(&key)
+        self.get(key).is_some()
     }
 
     pub(crate) fn set(&mut self, akey: AKey, key: Val, value: Val) {
-        self.map.insert(akey, (key, value));
+        match &mut self.storage {
+            AssocStorage::Empty => {
+                self.storage = AssocStorage::Single { key: akey, pair: (key, value) };
+            }
+            AssocStorage::Single { key: k, pair } => {
+                if *k == akey {
+                    *pair = (key, value);
+                } else if akey < *k {
+                    self.storage = AssocStorage::Pair {
+                        first: (akey, (key, value)),
+                        second: (*k, *pair),
+                    };
+                } else {
+                    self.storage = AssocStorage::Pair {
+                        first: (*k, *pair),
+                        second: (akey, (key, value)),
+                    };
+                }
+            }
+            AssocStorage::Pair { first, second } => {
+                if first.0 == akey {
+                    first.1 = (key, value);
+                } else if second.0 == akey {
+                    second.1 = (key, value);
+                } else {
+                    let mut map = BTreeMap::new();
+                    map.insert(first.0, first.1);
+                    map.insert(second.0, second.1);
+                    map.insert(akey, (key, value));
+                    self.storage = AssocStorage::Large(map);
+                }
+            }
+            AssocStorage::Large(map) => {
+                map.insert(akey, (key, value));
+            }
+        }
     }
 
     pub(crate) fn remove(&mut self, key: AKey) -> Option<Val> {
-        self.map.remove(&key).map(|(_, value)| value)
+        let mut shrink = None;
+        let removed = match &mut self.storage {
+            AssocStorage::Empty => return None,
+            AssocStorage::Single { key: k, pair } => {
+                if *k != key {
+                    return None;
+                }
+                let removed = pair.1;
+                self.storage = AssocStorage::Empty;
+                return Some(removed);
+            }
+            AssocStorage::Pair { first, second } => {
+                let removed = if first.0 == key {
+                    first.1.1
+                } else if second.0 == key {
+                    second.1.1
+                } else {
+                    return None;
+                };
+                let remaining = if first.0 == key { *second } else { *first };
+                self.storage = AssocStorage::Single { key: remaining.0, pair: remaining.1 };
+                return Some(removed);
+            }
+            AssocStorage::Large(map) => {
+                let removed = map.remove(&key).map(|(_, value)| value)?;
+                if map.is_empty() {
+                    shrink = Some(AssocStorage::Empty);
+                } else if map.len() == 1
+                    && let Some((&k, &v)) = map.iter().next()
+                {
+                    shrink = Some(AssocStorage::Single { key: k, pair: v });
+                } else if map.len() == 2
+                    && let Some(((&k1, &v1), (&k2, &v2))) = map.iter().next().zip(map.iter().nth(1))
+                {
+                    shrink = Some(AssocStorage::Pair {
+                        first: (k1, v1),
+                        second: (k2, v2),
+                    });
+                }
+                removed
+            }
+        };
+        if let Some(storage) = shrink {
+            self.storage = storage;
+        }
+        Some(removed)
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.map.len()
+        match &self.storage {
+            AssocStorage::Empty => 0,
+            AssocStorage::Single { .. } => 1,
+            AssocStorage::Pair { .. } => 2,
+            AssocStorage::Large(map) => map.len(),
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        matches!(self.storage, AssocStorage::Empty)
     }
 
     /// `(key, value)` pairs in tree order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (Val, Val)> + '_ {
-        self.map.values().copied()
+    pub(crate) fn iter(&self) -> AssocIter<'_> {
+        match &self.storage {
+            AssocStorage::Empty => AssocIter::Empty,
+            AssocStorage::Single { pair, .. } => {
+                AssocIter::Small { pairs: std::slice::from_ref(pair), at: 0 }
+            }
+            AssocStorage::Pair { first, second } => {
+                AssocIter::Pair { pairs: [first.1, second.1], at: 0 }
+            }
+            AssocStorage::Large(map) => AssocIter::Large(map.values()),
+        }
+    }
+}
+
+pub(crate) enum AssocIter<'a> {
+    Empty,
+    Small { pairs: &'a [(Val, Val)], at: usize },
+    Pair { pairs: [(Val, Val); 2], at: usize },
+    Large(std::collections::btree_map::Values<'a, AKey, (Val, Val)>),
+}
+
+impl Iterator for AssocIter<'_> {
+    type Item = (Val, Val);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            AssocIter::Empty => None,
+            AssocIter::Small { pairs, at } => {
+                let pair = pairs.get(*at).copied();
+                *at += 1;
+                pair
+            }
+            AssocIter::Pair { pairs, at } => {
+                let pair = pairs.get(*at).copied();
+                *at += 1;
+                pair
+            }
+            AssocIter::Large(values) => values.next().copied(),
+        }
     }
 }
 

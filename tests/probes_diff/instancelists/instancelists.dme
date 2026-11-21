@@ -1,0 +1,46 @@
+/datum/material/iron
+
+/datum/ammo
+	var/cost = 7
+
+/obj/item/probe2
+	var/list/ammo_type = list(/datum/ammo)
+
+/obj/item/probe
+	var/list/ammo_type = list(/datum/material/iron)
+	var/list/empty_list = list()
+	var/list/assoc_list = list("a" = 1)
+
+/proc/t1()
+	var/obj/item/probe/P = new
+	return "join=[P.ammo_type.Join("-")]"
+
+/proc/t2()
+	var/obj/item/probe/P = new
+	var/list/L = P.ammo_type.Copy()
+	return "len=[L.len]"
+
+/proc/t3()
+	var/obj/item/probe/P = new
+	P.ammo_type.Add(/datum/material/iron)
+	return "len=[P.ammo_type.len]"
+
+/proc/t4()
+	var/obj/item/probe/P = new
+	return "assoc=[P.assoc_list["a"]]|empty=[length(P.empty_list)]"
+
+/proc/t5()
+	var/obj/item/probe/P = new
+	return "initial=[initial(P.ammo_type)]|scalar=[P.ammo_type == P.ammo_type]"
+
+/proc/t6()
+	var/obj/item/probe2/P = new
+	for (var/i in 1 to P.ammo_type.len)
+		var/shottype = P.ammo_type[i]
+		var/datum/ammo/shot = new shottype(P)
+		P.ammo_type[i] = shot
+	var/datum/ammo/shot = P.ammo_type[1]
+	return "null=[isnull(shot)]|cost=[shot.cost]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\n", "oracle_instancelists.txt")

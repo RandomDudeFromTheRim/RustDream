@@ -1,0 +1,28 @@
+/datum/material/iron
+
+/obj/item/probe
+	var/list/ammo_type = list(/datum/material/iron)
+	var/list/null_list
+	var/list/empty_list = list()
+	var/list/assoc_list = list("a" = 1)
+	var/select = 1
+	var/label = "hello"
+
+/proc/t1()
+	var/obj/item/probe/P = /obj/item/probe
+	return "ammo=[P.ammo_type]|null=[P.null_list]|empty=[P.empty_list]|assoc=[P.assoc_list]|sel=[P.select]|label=[P.label]"
+
+/proc/t2()
+	var/obj/item/probe/P = /obj/item/probe
+	return "ammo_len=[length(P.ammo_type)]|empty_len=[length(P.empty_list)]|assoc_len=[length(P.assoc_list)]"
+
+/proc/t3()
+	var/obj/item/probe/P = /obj/item/probe
+	return "ammo1=[P.ammo_type[1]]|assoca=[P.assoc_list["a"]]"
+
+/proc/t4()
+	var/obj/item/probe/P = /obj/item/probe
+	return "null=[isnull(P.ammo_type)]|istype=[istype(P.ammo_type, /list)]|isdatum=[istype(P.ammo_type, /datum)]|ispath=[ispath(P.ammo_type)]|istext=[istext(P.ammo_type)]|isnum=[isnum(P.ammo_type)]|eqnull=[P.ammo_type == null]|empty=[isnull(P.empty_list)]|list=[istype(P.empty_list, /list)]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_defaults3.txt")

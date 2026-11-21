@@ -1,7 +1,7 @@
 //! Suspended call chains and task scheduling.
 
 use super::state::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Default)]
 struct InitCalls {
@@ -102,6 +102,10 @@ impl Vm<'_> {
         self.in_error_handler.set(true);
         let result = self.call_as(proc, vec![value, Val::null()], 0, WORLD, Val::null());
         self.in_error_handler.set(false);
+        // A handler that sleeps keeps running on its own (its frame is already a
+        // queued task); the code that raised the error carries on at once instead
+        // of being chained behind it (dd.exe, tests/probes_diff/worlderror t5).
+        self.suspended.set(false);
         if let Err(e) = result {
             // dd.exe prints the original report when the handler itself fails; the
             // handler's own error is then reported through the normal path.
@@ -344,6 +348,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn advance_tick(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
+        self.world.tick_started.set(std::time::Instant::now());
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
     }
 
@@ -405,7 +410,7 @@ impl<'a> Vm<'a> {
             self.call_stack.borrow_mut().pop();
             self.trace.borrow_mut().pop();
             self.cur_proc.set(prev_proc);
-            if std::env::var("DM_DEBUG_MI").is_ok() {
+            if self.debug.mi {
                 if let Some(pp) = self.proc_paths.get(c.proc) {
                     if pp.ends_with("/datum/controller/master/Initialize") {
                         eprintln!(
@@ -472,6 +477,53 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// One line of live container sizes, for diagnosing memory growth.
+    /// Gated behind `RUSTYOND_MEM_LOG` so it costs nothing in normal runs.
+    pub(crate) fn log_memory(&self, label: &str) {
+        if !self.debug.mem_log {
+            return;
+        }
+        let objects = self.objects.borrow().len();
+        let fields: usize = self.objects.borrow().iter().map(|o| o.fields.len()).sum();
+        let lists = self.dmlists.borrow().len();
+        let list_items: usize = self.dmlists.borrow().iter().map(Vec::len).sum();
+        let assoc = self.assoc.borrow().len();
+        let dyn_strings = self.dyn_strings.borrow().len();
+        let (pending, pending_frames, pending_stack) = {
+            let p = self.pending.borrow();
+            (
+                p.len(),
+                p.iter().map(|t| t.frames.len()).sum::<usize>(),
+                p.iter().flat_map(|t| t.frames.iter()).map(|c| c.stack.len()).sum::<usize>(),
+            )
+        };
+        let errors = self.err_log.borrow().len();
+        // Which classes dominate, so a runaway allocation names itself instead
+        // of showing up only as a field count.
+        let mut by_class: HashMap<usize, usize> = HashMap::new();
+        for slot in self.objects.borrow().iter() {
+            *by_class.entry(slot.class_id as usize).or_insert(0) += 1;
+        }
+        let mut top: Vec<(usize, usize)> = by_class.into_iter().collect();
+        top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let top_text: String = top
+            .iter()
+            .take(5)
+            .map(|(class, count)| {
+                format!(
+                    "{}={count}",
+                    self.class_paths.get(*class).map_or("?", String::as_str)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[mem] {label} tick={} objects={objects} fields={fields} lists={lists} items={list_items} assoc={assoc} dynstrings={dyn_strings} pending={pending} frames={pending_frames} stackvals={pending_stack} errlog={errors} | {top_text}",
+            self.now.get()
+        );
+        self.dump_proc_profile();
+    }
+
     /// Remove and return every queued client message (net loop side).
     pub(crate) fn take_outbound(&self) -> Vec<Outbound> {
         std::mem::take(&mut *self.outbound.borrow_mut())
@@ -488,6 +540,11 @@ impl<'a> Vm<'a> {
     /// Remove and return the objects whose verbs changed since the last call.
     pub(crate) fn take_verb_updates(&self) -> Vec<u32> {
         std::mem::take(&mut *self.verb_updates.borrow_mut())
+    }
+
+    /// Remove and return map/appearance changes recorded since the last drain.
+    pub(crate) fn take_map_mutations(&self) -> Vec<MapMutation> {
+        std::mem::take(&mut *self.world.mutations.borrow_mut())
     }
 
     /// Deliver a client's `winget` answer: pushes the reply string onto the parked

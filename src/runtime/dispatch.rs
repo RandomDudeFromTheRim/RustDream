@@ -51,7 +51,8 @@ const NOOP_BUILTINS: &[(&str, &[&str])] = &[
         "MouseMove", "MouseUp", "MouseWheel", "Entered", "Exited", "Crossed", "Uncrossed", "Stat",
     ]),
     ("/atom/movable", &["Bump"]),
-    ("/world", &["Topic", "Tick"]),
+    // The default `/world/New` does nothing a DM program can observe.
+    ("/world", &["New", "Topic", "Tick", "Profile"]),
 ];
 
 fn table_has(table: &[(&str, &[&str])], class_path: &str, name: &str) -> bool {
@@ -113,8 +114,20 @@ impl<'a> Vm<'a> {
         if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
             return result;
         }
+        if let Some(result) = self.matrix_builtin(f, target, name, argv) {
+            return result;
+        }
         let Some((path, roots)) = self.call_type_paths(target) else {
-            self.diagnose(f, format!("call to {name}() on unsupported value {}", self.describe_arg(f, target)));
+            let description = self.describe_arg(f, target);
+            // A method call on a bare typepath is a runtime error in DM: the
+            // caller aborts and yields null, rather than the method silently
+            // returning null. This is the `string_list(/datum/foo)` shape.
+            if self.class_paths.get(target.data as usize).is_some()
+                && matches!(target.tag, 0x08..=0x0B | 0x20 | 0x24 | 0x3E)
+            {
+                return Err(format!("Cannot execute {description}.{name}().\n"));
+            }
+            self.diagnose(f, format!("call to {name}() on unsupported value {description}"));
             return Ok(Val::null());
         };
         if roots.iter().any(|root| table_has(NOOP_BUILTINS, root, name)) {
@@ -180,7 +193,8 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize, arglist: Option<Val>, receiver: Option<Val>) -> Result<Val, String> {
-        if std::env::var("DM_DEBUG_MI").is_ok() {
+        let _caller = super::refcount::ActiveFrame::enter(f);
+        if self.debug.mi {
             if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                 if pp.ends_with("/proc/init_subsystem") {
                     let a0 = f.argument(0);
@@ -244,6 +258,14 @@ impl<'a> Vm<'a> {
         let mut dyn_name: Option<String> = None;
         match var {
             Var::StaticProc(id) => {
+                // stddef.dm defines /matrix/proc/Scale and friends as thin wrappers
+                // over BYOND internals. Handle them before the DMB body so the
+                // matrix procs keep their documented in-place semantics.
+                if let Some(name) = &method
+                    && let Some(result) = self.matrix_builtin(f, target, name, &argv)
+                {
+                    return result;
+                }
                 // DM proc calls are virtual: the operand names the proc as resolved at
                 // compile time, but the runtime src class may override it.
                 let mut resolved = id as usize;
@@ -272,10 +294,23 @@ impl<'a> Vm<'a> {
             }
             Var::DynamicProc(name_id) | Var::Field(name_id) => {
                 let cname = self.string_of(name_id);
+                // A list method called on a bare typepath is a runtime error even
+                // when the receiver came through a `list/...` parameter. dd.exe
+                // never wraps the typepath, and there is no /list/proc to dispatch.
+                if matches!(cname.as_str(), "Join" | "Add" | "Remove" | "RemoveAll" | "Find"
+                    | "Copy" | "Cut" | "Insert" | "Swap" | "Splice")
+                    && matches!(target.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3E)
+                {
+                    return Err(format!(
+                        "Cannot execute {}.{}().",
+                        self.describe_arg(f, target),
+                        cname
+                    ));
+                }
                 // dmb stores the display name (spaces) while proc paths use underscores.
                 let cname_path = cname.replace(' ', "_");
                 dyn_name = Some(cname.clone());
-                if std::env::var("DM_DEBUG_DYN").is_ok() && self.sleep_seen.get() < 20 {
+                if self.debug.dynamic && self.sleep_seen.get() < 20 {
                     self.sleep_seen.set(self.sleep_seen.get() + 1);
                     eprintln!("[dyn] id={} name={:?} target_tag=0x{:x}", name_id, cname, target.tag);
                 }
@@ -331,6 +366,11 @@ impl<'a> Vm<'a> {
         Ok(r)
     }
 
+    /// `replacetext()` and its Ex/_char forms on plain text. Start and End are 1-based
+    /// positions in bytes (or characters for `_char`); End is exclusive, 0 means the
+    /// end of the text, and a negative Start or End counts back from it
+    /// (`replacetext("abcb", "b", "X", 1, -1)` is "aXcb"). An empty needle inserts the
+    /// replacement between units ("abc" -> "a-b-c"). tests/probes_diff/lowprio.
     pub(crate) fn replace_text_impl(
         &self,
         hay: &str,
@@ -339,54 +379,49 @@ impl<'a> Vm<'a> {
         start: i64,
         end: i64,
         ci: bool,
+        chars: bool,
     ) -> String {
-        if needle.is_empty() {
+        let bytes = hay.as_bytes();
+        // Byte offset of every unit boundary, the end included.
+        let bounds: Vec<usize> = if chars {
+            hay.char_indices().map(|(i, _)| i).chain(std::iter::once(bytes.len())).collect()
+        } else {
+            (0..=bytes.len()).collect()
+        };
+        let n = bounds.len() as i64 - 1;
+        let position = |p: i64, default: i64| -> i64 {
+            let p = if p == 0 { default } else if p < 0 { n + 1 + p } else { p };
+            p.clamp(1, n + 1)
+        };
+        let (lo, hi) = (position(start, 1), position(end, n + 1));
+        if lo >= hi {
             return hay.to_string();
         }
-        let hay_c: Vec<char> = hay.chars().collect();
-        let n = hay_c.len() as i64;
-        let hi = if end <= 0 { n } else { end.min(n) };
-        let needle_c: Vec<char> = needle.chars().collect();
-        let begin = if start <= 1 { 0 } else { (start - 1).min(n) };
-        let mut out = String::new();
-        let mut done = 0i64;
-        while done < begin {
-            out.push(hay_c[done as usize]);
-            done += 1;
-        }
-        let mut i = begin;
-        while i + needle_c.len() as i64 <= hi {
-            let mut hit = true;
-            for k in 0..needle_c.len() {
-                let a = hay_c[(i + k as i64) as usize];
-                let b = needle_c[k];
-                let eq = if ci {
-                    a.to_lowercase().collect::<String>() == b.to_lowercase().collect::<String>()
+        let (lo, hi) = (bounds[(lo - 1) as usize], bounds[(hi - 1) as usize]);
+        let needle = needle.as_bytes();
+        let fold = |b: u8| if ci { b.to_ascii_lowercase() } else { b };
+        let mut out: Vec<u8> = bytes[..lo].to_vec();
+        if needle.is_empty() {
+            for (k, w) in bounds.windows(2).filter(|w| w[0] >= lo && w[1] <= hi).enumerate() {
+                if k > 0 {
+                    out.extend_from_slice(repl.as_bytes());
+                }
+                out.extend_from_slice(&bytes[w[0]..w[1]]);
+            }
+        } else {
+            let mut i = lo;
+            while i < hi {
+                if i + needle.len() <= hi && needle.iter().enumerate().all(|(k, b)| fold(bytes[i + k]) == fold(*b)) {
+                    out.extend_from_slice(repl.as_bytes());
+                    i += needle.len();
                 } else {
-                    a == b
-                };
-                if !eq {
-                    hit = false;
-                    break;
+                    out.push(bytes[i]);
+                    i += 1;
                 }
             }
-            if hit {
-                while done < i {
-                    out.push(hay_c[done as usize]);
-                    done += 1;
-                }
-                out.push_str(repl);
-                i += needle_c.len() as i64;
-                done = i;
-            } else {
-                i += 1;
-            }
         }
-        while done < n {
-            out.push(hay_c[done as usize]);
-            done += 1;
-        }
-        out
+        out.extend_from_slice(&bytes[hi..]);
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     /// Runs generated class initializers before New().
@@ -432,6 +467,7 @@ impl<'a> Vm<'a> {
         src: Val,
         f: &Frame,
     ) -> Result<Val, String> {
+        let _caller = super::refcount::ActiveFrame::enter(f);
         self.call_as(idx, args, depth, src, f.usr)
     }
 
@@ -485,6 +521,8 @@ impl<'a> Vm<'a> {
             dmlists: self.dmlists.clone(),
             assoc: self.assoc.clone(),
             class_defaults: self.class_defaults.clone(),
+            class_list_defaults: self.class_list_defaults.clone(),
+            dmb_defaults: self.dmb_defaults.clone(),
             strings: self.strings_rc.clone(),
             dyn_strings: self.dyn_strings.clone(),
             intern: self.intern.clone(),
@@ -534,6 +572,10 @@ impl<'a> Vm<'a> {
                     self.audit_subsystem_init(idx, f.src, &f.args, Some(true));
                 }
                 self.audit_initializer_outcome(idx, "returned");
+                // `Master.Initialize()` may be spawned with `set waitfor = 0`: the
+                // frame is detached from its caller, but its own completion still
+                // means the MC is ready. Completion tracking is independent of
+                // whether the caller waits for this proc.
                 self.record_completion(idx);
                 Ok(v)
             }

@@ -1,21 +1,127 @@
-use super::state::{Frame, ObjSlot, Val, Vm};
+use super::state::{alloc_creation_seq, object_field_from, Frame, ObjSlot, Val, Vm};
 use crate::format::resources::Resources;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 
-const PIXELS: u8 = 0xFE;
+pub(crate) const PIXELS: u8 = 0xFE;
 const DYNAMIC_RESOURCE: u32 = 1 << 31;
 const DIRECTIONS: [i32; 8] = [2, 1, 4, 8, 6, 10, 5, 9];
 type Pixel = [u8; 4];
+
+/// BYOND's savefile serialisation of the canonical empty `/icon()` (a 32x32
+/// one-colour DMI). `icon2base64()` depends on the `filedata(...)` wrapper and
+/// on the exact base64 payload length, so use dd.exe's own bytes here.
+const EMPTY_ICON_BASE64: &str = "\
+iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAQMAAABJtOi3AAAAA1BMVEUAAACnej3aAAAAAXRSTlMA\n\
+QObYZgAAAEl6VFh0RGVzY3JpcHRpb24AAHicU1ZwcnX39FNw8fXkKkstKs7Mz1OwVTDRM+DiLM9M\n\
+KckAcoyNuDgzUjPTM0ogHGUFVz8XsAYA8dsPbUt93jsAAAAMSURBVAiZY2AY3AAAAKAAAeUbT64A\n\
+AAAASUVORK5CYII=\n";
+
+fn base64_lines(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut column = 0usize;
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let quad = [
+            ALPHABET[(b0 >> 2) as usize],
+            ALPHABET[((b0 & 3) << 4 | b1 >> 4) as usize],
+            ALPHABET[((b1 & 15) << 2 | b2 >> 6) as usize],
+            ALPHABET[(b2 & 63) as usize],
+        ];
+        for (i, c) in quad.into_iter().enumerate() {
+            if (chunk.len() == 1 && i >= 1) || (chunk.len() == 2 && i == 3) {
+                out.push('=');
+            } else {
+                out.push(c as char);
+            }
+        }
+        column += 4;
+        if column == 76 {
+            out.push('\n');
+            column = 0;
+        }
+    }
+    if column != 0 {
+        out.push('\n');
+    }
+    out
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for c in s.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            break;
+        }
+        let Some(value) = nibble(c) else {
+            continue;
+        };
+        acc = acc << 6 | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+fn zlib_bytes(data: &[u8], best: bool, byond_header: Option<[u8; 2]>) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), if best { Compression::best() } else { Compression::default() });
+    let _ = encoder.write_all(data);
+    let mut out = encoder.finish().unwrap_or_default();
+    if let Some(header) = byond_header
+        && out.len() >= 2
+    {
+        out[0] = header[0];
+        out[1] = header[1];
+    }
+    out
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(kind);
+    crc.update(data);
+    out.extend_from_slice(&crc.finalize().to_be_bytes());
+    out
+}
 
 #[derive(Clone)]
 pub(crate) struct Icon {
     width: usize,
     height: usize,
     states: Vec<State>,
+    /// Name of the DMI state this icon was selected from. The visible DMI uses
+    /// an unnamed state, but dd.exe's internal DDMI reference keeps the source
+    /// state name.
+    ref_state: Option<String>,
 }
 
 #[derive(Clone)]
@@ -25,6 +131,12 @@ struct State {
     directions: usize,
     frames: usize,
     tiles: Vec<Vec<Pixel>>,
+    /// Per-frame `delay` values as written in the DMI (only meaningful with
+    /// more than one frame).
+    delay: Option<String>,
+    /// Other per-state DMI keys (`loop`, `rewind`, `hotspot`, ...) kept verbatim
+    /// so an exported icon describes the same animation.
+    extra: Vec<(String, String)>,
 }
 
 impl State {
@@ -35,6 +147,8 @@ impl State {
             directions: 1,
             frames: 1,
             tiles: Vec::new(),
+            delay: None,
+            extra: Vec::new(),
         }
     }
 
@@ -58,12 +172,189 @@ impl State {
     }
 }
 
+impl Icon {
+    /// A valid DMI PNG for a decoded icon. Empty icons use dd.exe's canonical
+    /// bytes (see `EMPTY_ICON_BASE64`); other icons get a palette PNG plus the
+    /// DMI description block that BYOND's savefile serialiser expects.
+    fn dmi_png(&self) -> Option<Vec<u8>> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let mut meta = format!(
+            "# BEGIN DMI\nversion = 4.0\n\twidth = {}\n\theight = {}\n",
+            self.width, self.height
+        );
+        for state in &self.states {
+            meta.push_str(&format!(
+                "state = \"{}\"\n\tdirs = {}\n\tframes = {}\n",
+                state.name, state.directions, state.frames
+            ));
+            if state.frames > 1
+                && let Some(delay) = &state.delay
+            {
+                meta.push_str(&format!("\tdelay = {delay}\n"));
+            }
+            if state.moving {
+                meta.push_str("\tmovement = 1\n");
+            }
+            for (key, value) in &state.extra {
+                meta.push_str(&format!("\t{key} = {value}\n"));
+            }
+        }
+        meta.push_str("# END DMI\n");
+
+        // Every state's frames and directions go into one atlas, in DMI order
+        // (state by state, frame-major, then direction), on the smallest square
+        // grid of tiles that holds them all.
+        let tiles: Vec<&[Pixel]> = self
+            .states
+            .iter()
+            .flat_map(|state| state.tiles.iter().map(Vec::as_slice))
+            .collect();
+        let count = tiles.len().max(1);
+        let columns = (1..=count).find(|c| c * c >= count).unwrap_or(1);
+        let rows = count.div_ceil(columns);
+        let (sheet_width, sheet_height) = (columns * self.width, rows * self.height);
+        let pixel_at = |x: usize, y: usize| -> Pixel {
+            let tile = (y / self.height) * columns + x / self.width;
+            tiles
+                .get(tile)
+                .and_then(|t| t.get((y % self.height) * self.width + x % self.width))
+                .copied()
+                .unwrap_or([0, 0, 0, 0])
+        };
+
+        let mut palette: Vec<Pixel> = Vec::new();
+        let mut lookup: HashMap<Pixel, u8> = HashMap::new();
+        let mut indices = Vec::with_capacity(sheet_width * sheet_height);
+        let mut truecolor = false;
+        'scan: for y in 0..sheet_height {
+            for x in 0..sheet_width {
+                let px = pixel_at(x, y);
+                let i = match lookup.get(&px) {
+                    Some(&i) => i,
+                    None => {
+                        if palette.len() == 256 {
+                            truecolor = true;
+                            break 'scan;
+                        }
+                        palette.push(px);
+                        let i = (palette.len() - 1) as u8;
+                        lookup.insert(px, i);
+                        i
+                    }
+                };
+                indices.push(i);
+            }
+        }
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(sheet_width as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(sheet_height as u32).to_be_bytes());
+        let mut raw = Vec::new();
+        let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+        if truecolor {
+            // More than 256 distinct colours do not fit a palette: write RGBA.
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            for y in 0..sheet_height {
+                raw.push(0);
+                for x in 0..sheet_width {
+                    raw.extend_from_slice(&pixel_at(x, y));
+                }
+            }
+        } else {
+            let depth: u8 = match palette.len() {
+                0..=2 => 1,
+                3..=4 => 2,
+                5..=16 => 4,
+                _ => 8,
+            };
+            ihdr.extend_from_slice(&[depth, 3, 0, 0, 0]);
+            for row in indices.chunks(sheet_width) {
+                raw.push(0);
+                let mut byte = 0u8;
+                let mut bits = 0u8;
+                for &i in row {
+                    byte |= i << (8 - depth - bits);
+                    bits += depth;
+                    if bits == 8 {
+                        raw.push(byte);
+                        byte = 0;
+                        bits = 0;
+                    }
+                }
+                if bits != 0 {
+                    raw.push(byte);
+                }
+            }
+            let plte: Vec<u8> = palette.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let alphas: Vec<u8> = palette.iter().map(|p| p[3]).collect();
+            chunks.push((b"PLTE", plte));
+            chunks.push((b"tRNS", alphas));
+        }
+        let compressed_meta = zlib_bytes(meta.as_bytes(), true, Some([0x78, 0x9c]));
+        let mut ztxt = b"Description\0\0".to_vec();
+        ztxt.extend_from_slice(&compressed_meta);
+        chunks.push((b"zTXt", ztxt));
+        // dd.exe's image stream declares a 256-byte window (`08 99`). Our
+        // encoder uses a 32K window, so that header is only truthful when the
+        // input is short enough that no match can reach further back; larger
+        // images keep the encoder's own header so strict inflaters accept them.
+        let header = (raw.len() <= 256).then_some([0x08, 0x99]);
+        chunks.push((b"IDAT", zlib_bytes(&raw, false, header)));
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        for (kind, data) in &chunks {
+            out.extend_from_slice(&png_chunk(kind, data));
+        }
+        out.extend_from_slice(&png_chunk(b"IEND", &[]));
+        Some(out)
+    }
+
+    /// The bytes fcopy()/fcopy_rsc() see for a decoded icon. Zero-sized
+    /// `/icon()` values use dd.exe's canonical 182-byte DMI; other icons are
+    /// serialised as a palette DMI with BYOND's zlib header.
+    fn file_bytes(&self) -> Vec<u8> {
+        if self.width == 0 || self.height == 0 {
+            return base64_decode(EMPTY_ICON_BASE64);
+        }
+        self.dmi_png().unwrap_or_default()
+    }
+
+    /// The short DDMI operation string dd.exe stores for `fcopy_rsc(icon)`.
+    /// Its bytes are not the DMI: `length()` and `md5()` report this reference,
+    /// while `fcopy()` writes `file_bytes()`. The forms here are the ones dd.exe
+    /// produces for a zero-sized icon and for one decoded icon state; richer
+    /// operation pipelines need their own captured evidence.
+    fn ref_bytes(&self) -> Vec<u8> {
+        let mut payload = Vec::new();
+        if self.width == 0 || self.height == 0 {
+            payload.extend_from_slice(&[0x01, 0xff, 0xff, 0x00, 0x00, 0x01]);
+        } else {
+            payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x05]);
+            let name = self.ref_state.as_deref()
+                .or_else(|| self.states.first().map(|state| state.name.as_str()))
+                .unwrap_or_default();
+            payload.extend_from_slice(name.as_bytes());
+            payload.extend_from_slice(&[0x00, 0x40, 0xff, 0xff, 0xff]);
+        }
+        let mut out = b"DDMI".to_vec();
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+}
+
 pub(crate) struct IconStore<'a> {
     pub(crate) archive: PathBuf,
     pub(crate) dmb: &'a [u8],
     pub(crate) large: bool,
     pub(crate) resources: OnceCell<Result<Resources, String>>,
     pub(crate) dynamic: RefCell<Vec<(String, Vec<u8>)>>,
+    /// fcopy_rsc(icon) makes a resource whose visible bytes are the icon's DMI,
+    /// but whose length()/md5() are the short internal icon reference. Keep
+    /// that distinction here without changing the cache entries themselves.
+    pub(crate) resource_meta: RefCell<HashMap<u32, (usize, Vec<u8>)>>,
     pub(crate) icons: RefCell<Vec<Rc<Icon>>>,
 }
 
@@ -113,6 +404,20 @@ impl IconStore<'_> {
             data: data_id,
         }
     }
+
+    pub(crate) fn set_resource_meta(&self, id: u32, len: usize, hash: Vec<u8>) {
+        // The cache entry keeps the icon's visible DMI bytes. Only DM's
+        // length()/md5() view of the resource uses the short DDMI reference.
+        self.resource_meta.borrow_mut().insert(id, (len, hash));
+    }
+
+    pub(crate) fn resource_len(&self, id: u32) -> Option<usize> {
+        self.resource_meta.borrow().get(&id).map(|(len, _)| *len)
+    }
+
+    pub(crate) fn resource_hash(&self, id: u32) -> Option<Vec<u8>> {
+        self.resource_meta.borrow().get(&id).map(|(_, hash)| hash.clone())
+    }
 }
 
 fn dmi_states(metadata: &str) -> Result<(usize, usize, Vec<State>), String> {
@@ -151,7 +456,17 @@ fn dmi_states(metadata: &str) -> Result<(usize, usize, Vec<State>), String> {
                     .ok_or("DMI movement without state")?
                     .moving = number()? != 0
             }
-            _ => {}
+            "delay" => {
+                if let Some(state) = states.last_mut() {
+                    state.delay = Some(value.to_owned());
+                }
+            }
+            "version" => {}
+            other => {
+                if let Some(state) = states.last_mut() {
+                    state.extra.push((other.to_owned(), value.to_owned()));
+                }
+            }
         }
     }
     Ok((width, height, states))
@@ -222,6 +537,7 @@ impl Icon {
             width,
             height,
             states,
+            ref_state: None,
         })
     }
 
@@ -232,12 +548,19 @@ impl Icon {
     }
 
     fn select(&self, name: &str, moving: bool, dir: i32, frame: usize) -> Result<Self, String> {
-        let original = self
-            .state(name, moving)
-            .ok_or_else(|| format!("DMI state {name:?} not found"))?;
+        // dd.exe does not runtime when `icon(file, state)` names a state the DMI
+        // does not contain: it leaves the icon as the whole file. TG relies on
+        // this for mask states that only exist in some icon revisions.
+        let Some(original) = self.state(name, moving) else {
+            return Ok(self.clone());
+        };
         let mut state = State::new(String::new());
         state.frames = if frame == 0 { original.frames } else { 1 };
         state.directions = if dir == 0 { original.directions } else { 1 };
+        if state.frames > 1 {
+            state.delay = original.delay.clone();
+            state.extra = original.extra.clone();
+        }
         let direction = original.direction(dir).ok_or("invalid icon direction")?;
         for f in 0..state.frames {
             for d in 0..state.directions {
@@ -255,6 +578,7 @@ impl Icon {
             width: self.width,
             height: self.height,
             states: vec![state],
+            ref_state: Some(original.name.clone()),
         })
     }
 }
@@ -300,6 +624,7 @@ fn blend_pixel(dst: Pixel, src: Pixel, mode: u8) -> Pixel {
 impl Vm<'_> {
     pub(crate) fn is_icon(&self, value: Val) -> bool {
         match value.tag {
+            PIXELS => true,
             0x0c => self.icon_store.resource(value.data)
                 .is_some_and(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
             0x29 => self.objects.borrow().get(value.data as usize)
@@ -307,6 +632,156 @@ impl Vm<'_> {
                 .is_some_and(|path| path == "/icon"),
             _ => false,
         }
+    }
+
+    /// The DMI bytes represented by a native icon value or an `/icon` datum.
+    /// fcopy() and fcopy_rsc() both use these bytes; isfile() on the icon itself
+    /// stays false, matching dd.exe.
+    pub(crate) fn icon_file_bytes(&self, value: Val) -> Option<Vec<u8>> {
+        match value.tag {
+            PIXELS => self
+                .icon_store
+                .icons
+                .borrow()
+                .get(value.data as usize)
+                .map(|icon| icon.file_bytes()),
+            0x29 => {
+                let inner = self.objects.borrow().get(value.data as usize).and_then(|obj| {
+                    object_field_from(
+                        obj,
+                        self.icon_field,
+                        &self.class_defaults,
+                        self.class_tags_rc.as_slice(),
+                    )
+                });
+                if let Some(inner) = inner.filter(|inner| inner.tag == PIXELS) {
+                    return self.icon_file_bytes(inner);
+                }
+                self.zero_sized_icon(value).then(|| base64_decode(EMPTY_ICON_BASE64))
+            }
+            _ => None,
+        }
+    }
+
+    /// The short DDMI reference dd.exe returns from `fcopy_rsc(icon)`.
+    pub(crate) fn icon_ref_bytes(&self, value: Val) -> Option<Vec<u8>> {
+        match value.tag {
+            PIXELS => self.icon_store.icons.borrow()
+                .get(value.data as usize)
+                .map(|icon| icon.ref_bytes()),
+            0x29 => {
+                let inner = self.objects.borrow().get(value.data as usize).and_then(|obj| {
+                    object_field_from(
+                        obj,
+                        self.icon_field,
+                        &self.class_defaults,
+                        self.class_tags_rc.as_slice(),
+                    )
+                });
+                if let Some(inner) = inner.filter(|inner| inner.tag == PIXELS) {
+                    return self.icon_ref_bytes(inner);
+                }
+                self.zero_sized_icon(value).then(|| {
+                    let icon = Icon { width: 0, height: 0, states: Vec::new(), ref_state: None };
+                    icon.ref_bytes()
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `new /icon()` is an object with no decoded pixel value. DD keeps it as a
+    /// zero-sized icon: reads report 0 and every transform is a no-op that leaves
+    /// the object unchanged. Treating it as an errored pixel value makes TG's
+    /// `getFlatIcon()` return null and produces the `null.Scale()` cascade.
+    pub(crate) fn zero_sized_icon(&self, value: Val) -> bool {
+        if value.tag == PIXELS {
+            return self.icon_store.icons.borrow()
+                .get(value.data as usize)
+                .is_some_and(|icon| icon.width == 0 && icon.height == 0);
+        }
+        self.empty_icon_object(value)
+    }
+
+    fn empty_icon_object(&self, value: Val) -> bool {
+        if value.tag != 0x29 {
+            return false;
+        }
+        let has_pixels = self
+            .objects
+            .borrow()
+            .get(value.data as usize)
+            .and_then(|object| object_field_from(
+                object,
+                self.icon_field,
+                &self.class_defaults,
+                self.class_tags_rc.as_slice(),
+            ))
+            .is_some_and(|inner| inner.tag == PIXELS);
+        if has_pixels {
+            return false;
+        }
+        self.objects
+            .borrow()
+            .get(value.data as usize)
+            .and_then(|object| self.class_paths.get(object.class_id as usize))
+            .is_some_and(|path| path == "/icon")
+    }
+
+    fn empty_icon_export() -> String {
+        format!(
+            ". = object(\".0\")\n.0\n\ttype = /icon\n\ticon = filedata(\"name=;ext=.dmi;length=182;crc32=0x1aa01630;encoding=base64\",{{\"\n{}\"}})\n",
+            EMPTY_ICON_BASE64
+        )
+    }
+
+    /// `savefile.ExportText()` for an icon, in BYOND's `filedata(...)` syntax.
+    pub(crate) fn icon_export_text(&self, value: Val) -> Option<String> {
+        // `new /icon()` can be an object (tag 0x29) rather than a decoded icon
+        // value. The canonical empty icon has a fixed representation; check the
+        // object's class before using it so other datums are unaffected.
+        if value.tag == 0x29 {
+            let is_icon = self
+                .objects
+                .borrow()
+                .get(value.data as usize)
+                .and_then(|object| self.class_paths.get(object.class_id as usize))
+                .is_some_and(|path| path == "/icon");
+            if is_icon {
+                return Some(Self::empty_icon_export());
+            }
+        }
+        let (bytes, encoded) = if value.tag == 0x0c {
+            let bytes = self.icon_store.resource(value.data)?.into_owned();
+            let b64 = base64_lines(&bytes);
+            (bytes, b64)
+        } else if value.tag == PIXELS {
+            let icons = self.icon_store.icons.borrow();
+            let icon = icons.get(value.data as usize)?;
+            if icon.width == 0 || icon.height == 0
+                || (icon.width == 32 && icon.height == 32 && icon.states.is_empty())
+            {
+                return Some(Self::empty_icon_export());
+            }
+            let bytes = icon.file_bytes();
+            let b64 = base64_lines(&bytes);
+            (bytes, b64)
+        } else {
+            return None;
+        };
+        let crc = crc32fast::hash(&bytes);
+        if value.tag == 0x0c {
+            // A resource-cache entry serialises as a bare filedata block. Only
+            // a native /icon value gets the object wrapper.
+            return Some(format!(
+                ". = filedata(\"name=;ext=.dmi;length={};crc32=0x{crc:08x};encoding=base64\",{{\"\n{}\"}})\n",
+                bytes.len(), encoded
+            ));
+        }
+        Some(format!(
+            ". = object(\".0\")\n.0\n\ttype = /icon\n\ticon = filedata(\"name=;ext=.dmi;length={};crc32=0x{crc:08x};encoding=base64\",{{\"\n{}\"}})\n",
+            bytes.len(), encoded
+        ))
     }
 
     pub(crate) fn new_image(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<Val, String> {
@@ -354,10 +829,7 @@ impl Vm<'_> {
             .iter()
             .position(|path| path == "/image")
             .ok_or("DMB is missing its /image class")? as u32;
-        let mut fields: std::collections::HashMap<_, _> = self.class_defaults[class_id as usize]
-            .iter()
-            .copied()
-            .collect();
+        let mut fields: std::collections::HashMap<_, _> = std::collections::HashMap::new();
         fields.insert(
             self.type_field,
             Val {
@@ -390,11 +862,12 @@ impl Vm<'_> {
                     if index == 0 {
                         supplied = None;
                     }
-                    let inherited = donor.fields.get(&id).copied().or_else(|| {
-                        self.class_defaults[donor.class_id as usize]
-                            .iter()
-                            .find_map(|&(key, value)| (key == id).then_some(value))
-                    });
+                    let inherited = object_field_from(
+                        donor,
+                        id,
+                        &self.class_defaults,
+                        self.class_tags_rc.as_slice(),
+                    );
                     supplied = supplied.or(inherited);
                 }
                 fields.insert(id, supplied.unwrap_or(defaults[index]));
@@ -403,7 +876,7 @@ impl Vm<'_> {
         drop(objects);
         let mut objects = f.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields });
+        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
         Ok(Val::object(id))
     }
 
@@ -422,10 +895,17 @@ impl Vm<'_> {
                 .objects
                 .borrow()
                 .get(value.data as usize)
-                .and_then(|obj| obj.fields.get(&self.icon_field))
-                .copied();
+                .and_then(|obj| object_field_from(
+                    obj,
+                    self.icon_field,
+                    &self.class_defaults,
+                    self.class_tags_rc.as_slice(),
+                ));
             if let Some(inner) = inner.filter(|inner| inner.tag == PIXELS) {
                 return self.icon_pixels(inner);
+            }
+            if self.zero_sized_icon(value) {
+                return Ok(Rc::new(Icon { width: 0, height: 0, states: Vec::new(), ref_state: None }));
             }
         }
         Err(format!(
@@ -458,6 +938,58 @@ impl Vm<'_> {
         Ok(self.store_icon(icon))
     }
 
+    /// A freshly constructed `/icon()` with no source is a real zero-sized icon
+    /// value, not a datum-like object. The bytecode treats icon values as
+    /// `PIXELS` internally; returning an object here makes Width/Scale read a
+    /// null receiver.
+    pub(crate) fn new_empty_icon(&self) -> Val {
+        self.store_icon(Rc::new(Icon { width: 0, height: 0, states: Vec::new(), ref_state: None }))
+    }
+
+    /// Method-call form of the icon built-ins. Some DM call sites use the
+    /// dedicated opcodes (`Width`, `Scale`, ...), but a `var/icon` receiver can
+    /// also compile to an ordinary proc call. A native icon value has no DMB
+    /// class for that call to dispatch through, so handle it here.
+    pub(crate) fn icon_method_call(
+        &self,
+        target: Val,
+        name: &str,
+        argv: &[Val],
+    ) -> Option<Result<Val, String>> {
+        if target.tag != PIXELS {
+            return None;
+        }
+        let mut args = Vec::with_capacity(argv.len() + 1);
+        args.push(target);
+        args.extend_from_slice(argv);
+        let arg = |i| args.get(i).copied().unwrap_or_else(Val::null);
+        let result = match name {
+            "Width" => return Some(self.icon_size(target, Val::num(1.0))),
+            "Height" => return Some(self.icon_size(target, Val::num(2.0))),
+            "Scale" => self.scale_icon(target, arg(1).as_f32() as i32, arg(2).as_f32() as i32),
+            "Shift" => self.shift_icon(
+                target,
+                arg(1).as_f32() as i32,
+                arg(2).as_f32() as i32,
+                self.truthy(&arg(3)),
+            ),
+            "Crop" => self.crop_icon(
+                target,
+                [
+                    arg(1).as_f32() as i32,
+                    arg(2).as_f32() as i32,
+                    arg(3).as_f32() as i32,
+                    arg(4).as_f32() as i32,
+                ],
+            ),
+            "Blend" => self.icon_blend(target, arg(1), arg(2), arg(3), arg(4)),
+            "Insert" => self.insert_icon(&args),
+            "MapColors" => self.map_icon_colors(&args),
+            _ => return None,
+        };
+        Some(result)
+    }
+
     fn store_icon(&self, icon: Rc<Icon>) -> Val {
         let mut icons = self.icon_store.icons.borrow_mut();
         let id = icons.len() as u32;
@@ -479,6 +1011,9 @@ impl Vm<'_> {
         let mode = if mode.tag == 0 { 3.0 } else { mode.as_f32() };
         if !(0.0..=6.0).contains(&mode) || mode.fract() != 0.0 {
             return Err(format!("unsupported IconBlend mode {mode}"));
+        }
+        if self.zero_sized_icon(base) {
+            return Ok(base);
         }
         let mut result = self.icon_pixels(base)?;
         let base = Rc::make_mut(&mut result);
@@ -556,6 +1091,9 @@ impl Vm<'_> {
         amount: i32,
         wrap: bool,
     ) -> Result<Val, String> {
+        if self.zero_sized_icon(value) {
+            return Ok(value);
+        }
         let icon = self.icon_pixels(value)?;
         let (dx, dy, _) = super::state::dir_delta(direction);
         let dx = i64::from(dx) * i64::from(amount);
@@ -573,6 +1111,9 @@ impl Vm<'_> {
     }
 
     pub(crate) fn scale_icon(&self, value: Val, width: i32, height: i32) -> Result<Val, String> {
+        if self.zero_sized_icon(value) {
+            return Ok(value);
+        }
         if width <= 0 || height <= 0 {
             return Err("bad icon operation".into());
         }
@@ -608,6 +1149,9 @@ impl Vm<'_> {
 
     pub(crate) fn insert_icon(&self, args: &[Val]) -> Result<Val, String> {
         let arg = |i| args.get(i).copied().unwrap_or_else(Val::null);
+        if self.zero_sized_icon(arg(0)) {
+            return Ok(arg(0));
+        }
         let source = self.read_icon(arg(1))?;
         let name = if arg(2).tag == 0 {
             String::new()
@@ -684,6 +1228,9 @@ impl Vm<'_> {
 
     pub(crate) fn map_icon_colors(&self, args: &[Val]) -> Result<Val, String> {
         let (&base, values) = args.split_first().ok_or("bad icon operation")?;
+        if self.zero_sized_icon(base) {
+            return Ok(base);
+        }
         let mut matrix = [[0.0f32; 4]; 5];
         matrix[3][3] = 1.0;
         match values.len() {
@@ -745,6 +1292,9 @@ impl Vm<'_> {
     }
 
     pub(crate) fn crop_icon(&self, value: Val, [x1, y1, x2, y2]: [i32; 4]) -> Result<Val, String> {
+        if self.zero_sized_icon(value) {
+            return Ok(value);
+        }
         let icon = self.icon_pixels(value)?;
         let width = x1.abs_diff(x2) as usize + 1;
         let height = y1.abs_diff(y2) as usize + 1;
@@ -859,12 +1409,15 @@ fn transform_tiles(
             directions: state.directions,
             frames: state.frames,
             tiles,
+            delay: state.delay.clone(),
+            extra: state.extra.clone(),
         });
     }
     Ok(Icon {
         width,
         height,
         states,
+        ref_state: None,
     })
 }
 
@@ -883,4 +1436,68 @@ fn scale_samples(index: usize, source: usize, dest: usize) -> impl Iterator<Item
             end.min((sample + 1) * unit) - start.max(sample * unit),
         )
     })
+}
+
+#[cfg(test)]
+mod dmi_export_tests {
+    use super::*;
+
+    fn tile(seed: u32, width: usize, height: usize, colours: u32) -> Vec<Pixel> {
+        (0..(width * height) as u32)
+            .map(|i| {
+                let c = (i * 7 + seed * 13) % colours;
+                [(c & 0xff) as u8, ((c >> 8) & 0xff) as u8, (seed & 0xff) as u8, 255]
+            })
+            .collect()
+    }
+
+    fn round_trip(icon: &Icon) -> Icon {
+        let bytes = icon.dmi_png().expect("export");
+        Icon::decode(&bytes).expect("exported DMI decodes")
+    }
+
+    #[test]
+    fn every_state_frame_and_direction_survives_export() {
+        let (w, h) = (8, 8);
+        let mut walk = State::new("walk".into());
+        walk.directions = 4;
+        walk.frames = 2;
+        walk.delay = Some("1,2".into());
+        walk.extra.push(("loop".into(), "1".into()));
+        walk.tiles = (0..8).map(|i| tile(i, w, h, 40)).collect();
+        let mut idle = State::new("idle".into());
+        idle.tiles = vec![tile(99, w, h, 40)];
+        let icon = Icon { width: w, height: h, states: vec![walk, idle], ref_state: None };
+        let back = round_trip(&icon);
+        assert_eq!(back.states.len(), 2);
+        assert_eq!(back.states[0].name, "walk");
+        assert_eq!((back.states[0].directions, back.states[0].frames), (4, 2));
+        assert_eq!(back.states[0].delay.as_deref(), Some("1,2"));
+        assert_eq!(back.states[0].extra, vec![("loop".to_owned(), "1".to_owned())]);
+        for (a, b) in icon.states.iter().zip(&back.states) {
+            assert_eq!(a.tiles, b.tiles, "state {}", a.name);
+        }
+    }
+
+    #[test]
+    fn more_than_256_colours_exports_as_rgba() {
+        let (w, h) = (32, 32);
+        let mut state = State::new(String::new());
+        state.tiles = vec![tile(1, w, h, 1000)];
+        let icon = Icon { width: w, height: h, states: vec![state], ref_state: None };
+        let back = round_trip(&icon);
+        assert_eq!(back.states[0].tiles, icon.states[0].tiles);
+    }
+
+    #[test]
+    fn small_palette_icon_keeps_byond_stream_header() {
+        let (w, h) = (4, 4);
+        let mut state = State::new(String::new());
+        state.tiles = vec![tile(1, w, h, 2)];
+        let icon = Icon { width: w, height: h, states: vec![state], ref_state: None };
+        let bytes = icon.dmi_png().unwrap();
+        let idat = bytes.windows(4).position(|c| c == b"IDAT").unwrap();
+        assert_eq!(&bytes[idat + 4..idat + 6], &[0x08, 0x99]);
+        assert_eq!(round_trip(&icon).states[0].tiles, icon.states[0].tiles);
+    }
 }

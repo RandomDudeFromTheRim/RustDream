@@ -24,3 +24,6 @@
 
 # Probe inputs whose exact bytes (CRLF included) are what the probe measures.
 tests/probes_diff/files/tree/** -text
+
+# Probe fixtures whose CR bytes the textfilenl probe reads back.
+tests/probes_diff/textfilenl/crlf_mixed.txt -text

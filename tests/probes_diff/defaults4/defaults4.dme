@@ -1,0 +1,90 @@
+/datum/material/iron
+
+/obj/item/probe
+	var/list/ammo_type = list(/datum/material/iron)
+	var/list/null_list
+	var/list/empty_list = list()
+	var/list/assoc_list = list("a" = 1)
+	var/select = 1
+	var/label = "hello"
+
+/proc/c1()
+	var/obj/item/probe/P = /obj/item/probe
+	return "[P.ammo_type]"
+
+/proc/c2()
+	var/obj/item/probe/P = /obj/item/probe
+	return "len=[length(P.ammo_type)]"
+
+/proc/c3()
+	var/obj/item/probe/P = /obj/item/probe
+	return "len=[P.ammo_type.len]"
+
+/proc/c4()
+	var/obj/item/probe/P = /obj/item/probe
+	return "one=[P.ammo_type[1]]"
+
+/proc/c5()
+	var/obj/item/probe/P = /obj/item/probe
+	return "join=[P.ammo_type.Join("-")]"
+
+/proc/c6()
+	var/obj/item/probe/P = /obj/item/probe
+	var/list/L = P.ammo_type.Copy()
+	return "len=[L.len]"
+
+/proc/c7()
+	var/obj/item/probe/P = /obj/item/probe
+	P.ammo_type.Add(1)
+	return "len=[length(P.ammo_type)]"
+
+/proc/c8()
+	var/obj/item/probe/P = /obj/item/probe
+	return "eq_empty=[P.ammo_type == P.empty_list]"
+
+/proc/c9()
+	var/obj/item/probe/P = /obj/item/probe
+	return "eq_self=[P.ammo_type == P.ammo_type]"
+
+/proc/c10()
+	var/obj/item/probe/P = /obj/item/probe
+	return "isnull=[isnull(P.ammo_type)]"
+
+/proc/c11()
+	var/obj/item/probe/P = /obj/item/probe
+	return "islist=[islist(P.ammo_type)]"
+
+/proc/c12()
+	var/obj/item/probe/P = /obj/item/probe
+	return "ispath=[ispath(P.ammo_type)]"
+
+/proc/c13()
+	var/obj/item/probe/P = /obj/item/probe
+	return "truth=[P.ammo_type ? 1 : 0]"
+
+/proc/c14()
+	var/obj/item/probe/P = /obj/item/probe
+	var/n = 0
+	for(var/x in P.ammo_type)
+		n++
+	return "n=[n]"
+
+/proc/c15()
+	var/obj/item/probe/P = /obj/item/probe
+	P.ammo_type[1] = 2
+	return "one=[P.ammo_type[1]]"
+
+/proc/c16()
+	var/obj/item/probe/P = /obj/item/probe
+	return "initial=[initial(P.ammo_type)]"
+
+/proc/c17()
+	var/obj/item/probe/P = /obj/item/probe
+	return "null=[P.null_list]|isnull=[isnull(P.null_list)]|islist=[islist(P.null_list)]"
+
+/proc/c18()
+	var/obj/item/probe/P = /obj/item/probe
+	return "scalar=[P.select]|label=[P.label]|type=[P.type]"
+
+/world/New()
+	text2file("C1=[c1()]\nC2=[c2()]\nC3=[c3()]\nC4=[c4()]\nC5=[c5()]\nC6=[c6()]\nC7=[c7()]\nC8=[c8()]\nC9=[c9()]\nC10=[c10()]\nC11=[c11()]\nC12=[c12()]\nC13=[c13()]\nC14=[c14()]\nC15=[c15()]\nC16=[c16()]\nC17=[c17()]\nC18=[c18()]\n", "oracle_defaults4.txt")

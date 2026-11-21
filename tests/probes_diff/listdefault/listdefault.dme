@@ -1,0 +1,93 @@
+// Inherited list defaults, `initial()`, and list-valued proc arguments.
+//
+// TG declares lists on a parent and reads them on a child, e.g.
+// `/datum/stack_recipe { var/list/tool_behaviors = list() }` read through a
+// subtype, and `/obj/machinery/vending { var/list/products = list(...) }` read in
+// `build_inventory(list/productlist, ...)`. When that read yields a *typepath*
+// instead of a list, `values.Join("-")` reports an unsupported value and looks
+// like a missing builtin. This probe pins down where the list is lost.
+//
+// Every list here contains a typepath, because that is the element kind TG uses
+// and the kind that showed up in the error text.
+
+/area/listdefault
+	icon = null
+
+/turf/open/listdefault
+	icon = null
+
+/datum/item
+/datum/other
+
+// --- a list declared on a parent, read by a child -------------------------
+/datum/holder
+	var/list/entries = list(/datum/item)
+	var/list/empty_entries = list()
+	var/single = /datum/item
+
+/datum/holder/child
+
+/proc/t1()
+	// The child does not redeclare anything: both lists must be lists.
+	var/datum/holder/child/c = new
+	return "entries=[islist(c.entries)]|len=[length(c.entries)]|item=[c.entries[1]]|empty=[islist(c.empty_entries)]|elen=[length(c.empty_entries)]"
+
+/proc/t2()
+	// The same read through a value typed as the parent.
+	var/datum/holder/h = new /datum/holder/child
+	return "islist=[islist(h.entries)]|len=[length(h.entries)]|join=[islist(h.entries) ? h.entries.Join("-") : "NOTLIST"]"
+
+/proc/t3()
+	// `initial()` on the child must report the inherited default, not the element.
+	var/datum/holder/child/c = new
+	var/list/from_initial = initial(c.entries)
+	return "islist=[islist(from_initial)]|len=[islist(from_initial) ? length(from_initial) : -1]"
+
+// --- two-element and empty defaults --------------------------------------
+/datum/holder2
+	var/list/entries = list(/datum/item, /datum/other)
+
+/proc/t4()
+	var/datum/holder2/h = new
+	return "islist=[islist(h.entries)]|len=[length(h.entries)]|join=[islist(h.entries) ? h.entries.Join("-") : "NOTLIST"]"
+
+// --- a proc that takes the list the way TG does ---------------------------
+/proc/count_entries(list/values)
+	if(!islist(values))
+		return "NOTLIST:[values]"
+	return "islist=1|len=[length(values)]|join=[values.Join("-")]"
+
+/proc/t5()
+	var/datum/holder/h = new
+	return count_entries(h.entries)
+
+/proc/t6()
+	var/datum/holder/h = new
+	return count_entries(h.empty_entries)
+
+// --- an assoc default and a default that references another var ----------
+/datum/holder3
+	var/list/prices = list(/datum/item = 3, /datum/other = 7)
+
+/proc/t7()
+	var/datum/holder3/h = new
+	return "islist=[islist(h.prices)]|len=[length(h.prices)]|first=[islist(h.prices) ? h.prices[/datum/item] : -1]"
+
+// --- a mutation must not write back into the class default ---------------
+/proc/t8()
+	var/datum/holder/a = new
+	var/datum/holder/b = new
+	a.entries.Add(/datum/other)
+	return "a=[length(a.entries)]|b=[length(b.entries)]"
+
+/world/New()
+	var/out = ""
+	out += "t1=[t1()]\n"
+	out += "t2=[t2()]\n"
+	out += "t3=[t3()]\n"
+	out += "t4=[t4()]\n"
+	out += "t5=[t5()]\n"
+	out += "t6=[t6()]\n"
+	out += "t7=[t7()]\n"
+	out += "t8=[t8()]\n"
+	text2file(out, "oracle_listdefault.txt")

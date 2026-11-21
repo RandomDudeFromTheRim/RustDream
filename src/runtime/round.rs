@@ -37,8 +37,18 @@ impl Vm<'_> {
         let read_state = || {
             let objects = self.objects.borrow();
             let ticker = &objects[ticker];
-            let state = ticker.fields.get(&state).copied().unwrap_or_else(Val::null);
-            let done = ticker.fields.get(&setup_done).is_some_and(Val::truthy);
+            let state = object_field_from(
+                ticker,
+                state,
+                &self.class_defaults,
+                self.class_tags_rc.as_slice(),
+            ).unwrap_or_else(Val::null);
+            let done = object_field_from(
+                ticker,
+                setup_done,
+                &self.class_defaults,
+                self.class_tags_rc.as_slice(),
+            ).is_some_and(|v| v.truthy());
             (state.as_f32(), done)
         };
         println!(

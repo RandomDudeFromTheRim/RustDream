@@ -73,6 +73,12 @@
 	var/x = null
 	return "null=[x]|isnull=[isnull(x)]|empty=[length("")]"
 
+/proc/t25()
+	return "char=[replacetext_char("AbC-AbC", "abc", "X")]|charex=[replacetextEx_char("AbC-AbC", "abc", "X")]"
+
+/proc/t26()
+	return "start=[replacetext_char("ééx", "x", "Y", 3)]|end=[replacetext_char("xéé", "x", "Y", 1, 2)]"
+
 /world/New()
 	var/f = "oracle_strings.txt"
 	text2file("T1=[t1()]\n", f)
@@ -96,4 +102,6 @@
 	text2file("T22=[t22()]\n", f)
 	text2file("T23=[t23()]\n", f)
 	text2file("T24=[t24()]\n", f)
+	text2file("T25=[t25()]\n", f)
+	text2file("T26=[t26()]\n", f)
 	world.log << "STRINGS_DONE"

@@ -1,4 +1,4 @@
-use super::state::{Frame, ObjSlot, Val, Vm};
+use super::state::{alloc_creation_seq, object_field, Frame, ObjSlot, Val, Vm};
 use fancy_regex::{Captures, Regex, RegexBuilder};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -88,25 +88,19 @@ impl Vm<'_> {
             Some(src) if src.tag == 0x29 => src,
             Some(_) => return Err("invalid regex receiver".into()),
             None => {
-                let class_id = self
-                    .class_paths
-                    .iter()
-                    .position(|p| p == "/regex")
-                    .ok_or("missing /regex class")? as u32;
+                if !self.class_paths.iter().any(|p| p == "/regex") {
+                    return Err("missing /regex class".into());
+                }
+                // The same class and `type` setup as every other built-in datum.
+                let mut fields = super::state::Fields::default();
+                let class_id = self.builtin_class("/regex", &mut fields);
                 let mut objects = f.objects.borrow_mut();
                 let id = objects.len() as u32;
-                let mut fields: HashMap<_, _> = self.class_defaults[class_id as usize]
-                    .iter()
-                    .copied()
-                    .collect();
-                fields.insert(
-                    self.type_field,
-                    Val {
-                        tag: 0x20,
-                        data: class_id,
-                    },
-                );
-                objects.push(ObjSlot { class_id, fields });
+                objects.push(ObjSlot {
+                    class_id,
+                    fields,
+                    created: alloc_creation_seq(&f.world),
+                });
                 Val::object(id)
             }
         };
@@ -119,7 +113,10 @@ impl Vm<'_> {
             },
         );
         self.regex_store.set(f, obj, 0, self.regex_text(pattern));
-        for field in 1..5 {
+        // A fresh regex has null state, including `group`. Find() reuses the
+        // first group list it allocates so TG's map parser does not grow the
+        // list table on every match.
+        for field in [1, 2, 3, 4] {
             self.regex_store.set(f, obj, field, Val::null());
         }
         Ok(obj)
@@ -134,13 +131,21 @@ impl Vm<'_> {
         end: Val,
         chars: bool,
     ) -> Result<Val, String> {
-        let text = self.render_val(&hay);
+        // The same haystack is passed hundreds of times while TG parses a DMM.
+        // `render_val` clones the whole 190 KiB string on every call; a cached Rc
+        // turns that into a pointer copy and keeps the parser off the allocator.
+        let text = if hay.tag == 0x06 {
+            self.string_rc(hay.data)
+        } else {
+            std::rc::Rc::new(self.render_val(&hay))
+        };
+        let text = text.as_str();
         let mut states = self.regex_store.states.borrow_mut();
         let state = states.get_mut(&subject.data).ok_or("invalid regex")?;
-        let (mut start_byte, end_byte) = bounds(&text, start, end, chars);
+        let (mut start_byte, end_byte) = bounds(text, start, end, chars);
         if state.global
             && let Some((last, next)) = state.cursor
-            && (last == hay || self.render_val(&last) == text)
+            && (last == hay || (last.tag == 0x06 && self.string_rc(last.data).as_str() == text))
         {
             start_byte = start_byte.max(next);
         }
@@ -166,13 +171,13 @@ impl Vm<'_> {
             }
         };
         let next = if matched.start() == matched.end() {
-            advance(&text, matched.end())
+            advance(text, matched.end())
         } else {
             matched.end()
         };
         let index = Val::num((offset(matched.start()) + 1) as f32);
         let group = if captures.len() > 1 {
-            let entries = (1..captures.len())
+            let entries: Vec<Val> = (1..captures.len())
                 .map(|i| {
                     captures
                         .get(i)
@@ -180,9 +185,19 @@ impl Vm<'_> {
                         .map_or_else(Val::null, |capture| self.regex_text(capture.as_str()))
                 })
                 .collect();
-            Val {
-                tag: 0x28,
-                data: f.push_list(entries),
+            let existing = self.regex_store.fields[2]
+                .and_then(|id| {
+                    let objects = f.objects.borrow();
+                    object_field(f, objects.get(subject.data as usize)?, id)
+                })
+                .unwrap_or(Val::null());
+            if existing.tag == 0x28 {
+                if let Some(list) = f.dmlists.borrow_mut().get_mut(existing.data as usize) {
+                    *list = entries;
+                }
+                existing
+            } else {
+                Val { tag: 0x28, data: f.push_list(entries) }
             }
         } else {
             Val::null()
@@ -243,6 +258,8 @@ impl Vm<'_> {
             };
         }
         out.push_str(&text[copied..]);
+        // Replace() does not change the regex state. A fresh regex's group is
+        // null, while a regex that has run Find() keeps that match's state.
         Ok(self.regex_text(out))
     }
 }

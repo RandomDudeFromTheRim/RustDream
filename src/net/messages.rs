@@ -9,18 +9,30 @@ pub const S2C_HANDSHAKE: u16 = 0x0001;
 pub const S2C_WORLDSTATE: u16 = 0x0007;
 pub const S2C_INVIEW: u16 = 0x0008;
 pub const S2C_REFBIND: u16 = 0x0009;
+/// Obj-table appearance bind, the `0x0009` shape for the obj table.
+pub const S2C_OBJBIND: u16 = 0x0024;
+/// "Gone" answers to the atom-table poll: free these mob / obj ids.
+pub const S2C_MOB_GONE: u16 = 0x006e;
+pub const S2C_OBJ_GONE: u16 = 0x006f;
 pub const S2C_RESLIST: u16 = 0x000e;
 pub const S2C_CONFIG: u16 = 0x003b;
 pub const S2C_APPEARANCE: u16 = 0x0026;
+/// Plain `target << text` output: [value\n\0], with no skin control.
+pub const S2C_TEXT_OUTPUT: u16 = 0x0027;
 pub const S2C_TURFGRID: u16 = 0x0020;
+/// Targeted turf/area cell refresh: `[count][cells][looks RLE][regs RLE]`.
+pub const S2C_CELL_REFRESH: u16 = 0x00f1;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
+pub const S2C_FLICK_STATE: u16 = 0x006c;
 pub const S2C_DISCONNECT: u16 = 0x001e;
 pub const S2C_HUB_CHALLENGE: u16 = 0x001c;
 pub const S2C_INPUT_RESOLVED: u16 = 0x0039;
 pub const S2C_INPUT_CHOICES: u16 = 0x003f;
 pub const S2C_INPUT_PROMPT: u16 = 0x0062;
 pub const S2C_STAT_PANEL: u16 = 0x006a;
+/// `target << sound(...)`: play/update a sound on a client channel.
+pub const S2C_SOUND: u16 = 0x006d;
 pub const S2C_SELFREF: u16 = 0x0071;
 pub const S2C_BROWSE: u16 = 0x0084;
 pub const S2C_IDLE_PROBE: u16 = 0x008f;
@@ -32,11 +44,20 @@ pub const S2C_WINGET: u16 = 0x00a9;
 pub const S2C_SKIN_TEXT: u16 = 0x00af;
 pub const S2C_SKIN_RES: u16 = 0x00ef;
 pub const S2C_CLIENT_READY: u16 = 0x00cd;
+pub const S2C_FLICK_TARGET: u16 = 0x00c7;
+pub const S2C_HUD: u16 = 0x0076;
 pub const S2C_MEASURE_TEXT: u16 = 0x00fc;
 pub const S2C_BROWSE_RSC: u16 = 0x00fe;
 
 pub const C2S_HANDSHAKE: u16 = 0x0001;
 pub const C2S_INPUT: u16 = 0x0002;
+/// Atom-table poll: `[id u32]...` of mob ids / obj ids the client wants
+/// re-bound (Fugue `model/resync.h`).
+pub const C2S_POLL_MOBS: u16 = 0x000b;
+pub const C2S_POLL_OBJS: u16 = 0x003d;
+/// Client request for verb definitions it saw in an appearance but has not
+/// received yet. The body is a list of little-endian u32 proc ids.
+pub const C2S_VERB_REQUEST: u16 = 0x0010;
 pub const C2S_KEEPALIVE: u16 = 0x0016;
 pub const C2S_LOGIN: u16 = 0x001a;
 pub const C2S_CERT_ANSWER: u16 = 0x0036;
@@ -73,19 +94,112 @@ pub fn self_ref(value: u32) -> Vec<u8> {
     value.to_le_bytes().to_vec()
 }
 
-/// 0x003b: global config. The 42-byte body below is the one a stock 516.1667
-/// DreamDaemon emits for a minimal world; Fugue reads FormatFlags at [12:16].
-pub fn world_config(flags: u32) -> Vec<u8> {
-    let mut body = vec![
-        0x00, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
-        0x00, 0x21, 0x00, 0x00,
-        0x04, 0x02, 0xea, 0x01, 0x00, 0x00, 0x00,
-        b'C', b'o', b'm', b'm', b'a', b'n', b'd', b's', 0,
-        0xff, 0x83, 0x06, 0x00, 0x00,
-        0x04, 0x02, 0x00, 0x00,
-    ];
-    body[12..16].copy_from_slice(&flags.to_le_bytes());
-    body
+/// 0x00c7: the atom a `flick()` plays on. `aux` is the placement's key/version
+/// and `appid` its current appearance id, matching the atom's live `0x0076` or
+/// `0x0008` record.
+pub fn flick_target(kind: u8, ref_id: u32, aux: u16, appid: u32) -> Vec<u8> {
+    let mut w = Writer::with_capacity(11);
+    w.u8(kind).u32le(ref_id).u16le(aux).u32le(appid);
+    w.finish()
+}
+
+/// 0x006c: the icon state a `flick()` temporarily substitutes. The tail names
+/// the same atom record as the preceding `0x00c7`, plus the icon resource
+/// ordinal already bound to that appearance.
+pub fn flick_state(state: &str, kind: u8, ref_id: u32, icon: u32, aux: u16) -> Vec<u8> {
+    let mut w = Writer::with_capacity(state.len() + 12);
+    w.u8(0).cstr(state).u8(kind).u32le(ref_id).u32le(icon).u16le(aux);
+    w.finish()
+}
+
+/// BYOND build number carried by the 0x003b body (516.1667).
+pub const BYOND_BUILD: u32 = 1667;
+
+/// 0x003b: global config.
+///
+/// Layout: `[0:8]` per-flag bytes, `[8:12]` resource count, `[12:16]`
+/// FormatFlags (the DMB header flags), `[16:20]` the config word (`0x01ea`),
+/// `[20:23]` view flags, then the `/client` `default_verb_category` cstring,
+/// with byte 5 carrying `client.show_verb_panel` (DMB flag `0x0400` clears it),
+/// an optional is-null byte (only when that cstring is empty), the protocol
+/// marker `0xff`, the BYOND build and the client word.
+///
+/// `None` means the DM value is `null`; `Some("")` means an empty string. Stock
+/// DD distinguishes them with the extra byte before `0xff`. Fugue only decodes
+/// FormatFlags; the rest of the layout comes from `ServerSendClientFlags`.
+pub fn world_config(
+    flags: u32,
+    resource_count: u32,
+    build: u32,
+    default_verb_category: Option<&str>,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(48);
+    // DMB FormatFlags bit 0x0400 is `client.show_verb_panel = 0`; stock sends
+    // byte 5 as 0 in that case and 1 when the panel is shown.
+    let show_verb_panel = flags & 0x0400 == 0;
+    w.raw(&[
+        0x01, 0x01, 0x01, 0x01, 0x00,
+        if show_verb_panel { 1 } else { 0 },
+        0x00, 0x00,
+    ])
+        .u32le(resource_count)
+        .u32le(flags)
+        // Captured from stock 516.1667 and replayed: neither Fugue nor the
+        // RE notes decode these two words, and the DMB has no field that
+        // matches them, so they are not derived.
+        .u16le(0x0204)
+        .u16le(0x01ea)
+        .raw(&[0x01, 0x01, 0x00]);
+    let category = default_verb_category.unwrap_or("");
+    w.cstr(category);
+    if category.is_empty() {
+        w.u8(if default_verb_category.is_none() { 1 } else { 0 });
+    }
+    w.u8(0xff)
+        .u32le(build)
+        .raw(&[0x04, 0x02, 0x00, 0x00]);
+    w.into_vec()
+}
+
+/// 0x00c8: `[icon_w u16][icon_h u16][map_format u16]`. The map format is the
+/// raw DM constant, so `TILED_ICON_MAP` is `0x8000`.
+pub fn tile_size(tile_w: u16, tile_h: u16, map_format: u16) -> Vec<u8> {
+    let mut w = Writer::with_capacity(6);
+    w.u16le(tile_w).u16le(tile_h).u16le(map_format);
+    w.finish()
+}
+
+/// 32-character digest stock DD sends after `default` in `0x0072`. Captured
+/// from a stock session and replayed: what it hashes is unknown (Fugue reads
+/// only the leading world name), so it is not derived from the world.
+const WORLD_INFO_DIGEST: &[u8; 32] =
+    b"2f31c93010025e78848bc03c067da24f";
+
+/// 0x0072: world info. The leading cstring is the live `world.name`; the four
+/// bytes after the `SR` block are process-specific in stock DD and DreamSeeker
+/// ignores them, so a fixed value is sufficient.
+pub fn world_info(name: &str) -> Vec<u8> {
+    let mut w = Writer::with_capacity(name.len() + 77);
+    w.cstr(name);
+    w.cstr("SR");
+    w.raw(&[0; 9]);
+    // Process-specific word from a stock capture; replayed as is.
+    w.u32le(0x13d4_f712);
+    w.raw(&[0x01, 0x00, 0x00]);
+    w.cstr("default");
+    w.raw(&[0x04, 0x02, 0x00, 0x00]);
+    w.u32le(2);
+    w.u32le(1);
+    w.raw(WORLD_INFO_DIGEST);
+    w.u8(0);
+    w.raw(&[0x04, 0x02, 0x00, 0x00]);
+    w.into_vec()
+}
+
+/// Stock DD sends a zero skin/hub flag word when the world has no hub and 1
+/// when it does. The same rule applies to both 0x00ef and 0x00af.
+pub fn skin_hub_flags(hub: &str) -> u16 {
+    if hub.is_empty() { 0 } else { 1 }
 }
 
 /// 0x00ef: the world skin by resource id. 0xffffffff means no .dmf skin.
@@ -106,7 +220,15 @@ pub fn skin_text(dmf: &str, hub: &str, flags: Option<u16>) -> Vec<u8> {
     w.finish()
 }
 
-/// 0x00a7: [value\n\0][control\0]. DM url-encodes `value` before it reaches the wire.
+/// 0x0027: [value\n\0]. Direct `target << text` has no control string at all.
+pub fn output_text(value: &str) -> Vec<u8> {
+    let mut w = Writer::with_capacity(value.len() + 2);
+    w.raw(value.as_bytes()).u8(b'\n').u8(0);
+    w.finish()
+}
+
+/// 0x00a7: [value\n\0][control\0]. DM url-encodes `value` before it reaches the
+/// wire. This is the `output(msg, control)` / `target << output(...)` form.
 pub fn output(value: &str, control: &str) -> Vec<u8> {
     let mut w = Writer::with_capacity(value.len() + control.len() + 3);
     w.raw(value.as_bytes()).u8(b'\n').u8(0);
@@ -199,6 +321,70 @@ pub fn alert_request(id: u32, message: &str, title: &str, buttons: &[String]) ->
         w.cstr(button);
     }
     w.finish()
+}
+
+/// Sound flags, as `sound.status` uses them.
+pub const SOUND_MUTE: u8 = 1;
+pub const SOUND_PAUSED: u8 = 2;
+pub const SOUND_STREAM: u8 = 4;
+pub const SOUND_UPDATE: u8 = 16;
+
+/// The fields of one sound play, before encoding.
+#[derive(Clone, Copy, Debug)]
+pub struct SoundFields {
+    pub resource_id: u32,
+    pub repeat: u8,
+    pub wait: u8,
+    pub channel: u8,
+    /// `Some` when the caller used a wide (1..1024) channel.
+    pub channel_wide: Option<u16>,
+    pub volume: u16,
+    pub pan: i16,
+    pub frequency: f32,
+    pub priority: u8,
+    pub status: u8,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub falloff: f32,
+}
+
+/// s2c 0x006d. Layout per Fugue's `dec_s2c_006d_sound.cpp`:
+/// `[resID u32][repeat u8][wait u8][channel u8][volume u16]`, then a marker byte:
+/// `0x01` → pan u16, frequency f32, priority u8, status u8, environment i8;
+/// `0x02` → x/y/z/falloff f32; `0x10` → wide channel u16. Markers combine.
+pub fn sound_play(s: &SoundFields) -> Vec<u8> {
+    let mut marker = 0u8;
+    if s.pan != 0 || s.frequency != 1.0 || s.priority != 0 || s.status != 0 {
+        marker |= 0x01;
+    }
+    if s.x != 0.0 || s.y != 0.0 || s.z != 0.0 || s.falloff != 0.0 {
+        marker |= 0x02;
+    }
+    if s.channel_wide.is_some() {
+        marker |= 0x10;
+    }
+    let mut w = Writer::with_capacity(32);
+    w.u32le(s.resource_id)
+        .u8(s.repeat)
+        .u8(s.wait)
+        .u8(s.channel)
+        .u16le(s.volume)
+        .u8(marker);
+    if marker & 0x01 != 0 {
+        w.u16le(s.pan as u16)
+            .f32le(s.frequency)
+            .u8(s.priority)
+            .u8(s.status)
+            .u8(0); // environment: spatial, not reverb-only
+    }
+    if marker & 0x02 != 0 {
+        w.f32le(s.x).f32le(s.y).f32le(s.z).f32le(s.falloff);
+    }
+    if let Some(channel) = s.channel_wide {
+        w.u16le(channel);
+    }
+    w.into_vec()
 }
 
 /// A choice as stock DreamSeeker names it to the server in c2s 0x0063:
@@ -416,13 +602,100 @@ pub enum VerbArg {
 /// c2s 0x0002 unified input. The verb shape sent by stock DreamSeeker 516 is
 /// `[02 00][id u16][reserved u16][src kind u8][src ref u32][argc u8][args...]`;
 /// `id` is the DMB proc index advertised by the `0x0011` verb frames.
+/// One value in a c2s mouse command. Stock DreamSeeker encodes `location` as
+/// either an atom reference (tag 0) or a text string (tag 2, for secondary map
+/// controls and `screen_loc` names).
+#[derive(Clone, Debug)]
+pub enum MouseValue {
+    Atom { kind: u8, ref_id: u32, x: u16, y: u16 },
+    Number(f32),
+    Text(String),
+}
+
+/// A decoded c2s `0x0002` mouse command. Fugue's `proto/enc_c2s_0002_input.cpp`
+/// documents the core shape: `[sub][00 ff ff][over ref][argc][location][control]
+/// [params]`. DreamSeeker 516.1667 inserts two extra `00` bytes after the
+/// `ff ff` prefix (516.1684 captures do not); the padding variants are all
+/// accepted and must consume the whole body. Subtypes 3/4/5/6 are
+/// Click/DblClick/MouseUp/MouseDown and 8 is hover; subtype 7
+/// (drag/drop/wheel) has a different tail.
+#[derive(Clone, Debug)]
+pub struct MouseCommand {
+    pub sub: u8,
+    pub over: MouseValue,
+    pub location: MouseValue,
+    pub control: String,
+    pub params: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum InputCommand {
     Move { dir: u8 },
     Verb { id: u16, src_kind: u8, src_ref: u32, args: Vec<VerbArg> },
-    Mouse { sub: u8 },
+    Mouse(MouseCommand),
     Topic { href: String },
     Other { sub: u8 },
+}
+
+fn read_atom_ref(r: &mut Reader<'_>) -> Option<MouseValue> {
+    let kind = r.u8()?;
+    if kind == 3 {
+        Some(MouseValue::Atom { kind, ref_id: 0, x: r.u16le()?, y: r.u16le()? })
+    } else {
+        Some(MouseValue::Atom { kind, ref_id: r.u32le()?, x: 0, y: 0 })
+    }
+}
+
+fn read_mouse_value(r: &mut Reader<'_>) -> Option<MouseValue> {
+    match r.u8()? {
+        0 => read_atom_ref(r),
+        1 => Some(MouseValue::Number(f32::from_bits(r.u32le()?))),
+        2 => Some(MouseValue::Text(r.cstr_lossy()?)),
+        _ => None,
+    }
+}
+
+fn mouse_text(value: MouseValue) -> Option<String> {
+    match value {
+        MouseValue::Text(text) => Some(text),
+        // A null atom is how stock encodes an absent control/location.
+        MouseValue::Atom { kind: 0, .. } => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn parse_mouse_at(body: &[u8], sub: u8, padding: usize) -> Option<MouseCommand> {
+    let mut r = Reader::new(body);
+    if r.u8()? != sub || r.take(3)? != [0x00, 0xff, 0xff] {
+        return None;
+    }
+    // 516.1667 pads the prefix with two zero bytes before the `over` atom ref;
+    // 516.1684 (Fugue's captures) goes straight from `ff ff` to the ref.
+    for _ in 0..padding {
+        if r.u8()? != 0x00 {
+            return None;
+        }
+    }
+    let over = read_atom_ref(&mut r)?;
+    if r.u8()? != 3 {
+        return None;
+    }
+    let location = read_mouse_value(&mut r)?;
+    let control = mouse_text(read_mouse_value(&mut r)?)?;
+    let params = mouse_text(read_mouse_value(&mut r)?)?;
+    if !r.is_empty() {
+        return None;
+    }
+    Some(MouseCommand { sub, over, location, control, params })
+}
+
+fn parse_mouse(body: &[u8], sub: u8) -> Option<MouseCommand> {
+    for padding in [2, 1, 0] {
+        if let Some(command) = parse_mouse_at(body, sub, padding) {
+            return Some(command);
+        }
+    }
+    None
 }
 
 pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
@@ -451,7 +724,7 @@ pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
             }
             Some(InputCommand::Verb { id, src_kind, src_ref, args })
         }
-        3..=8 => Some(InputCommand::Mouse { sub }),
+        3..=6 | 8 => parse_mouse(body, sub).map(InputCommand::Mouse),
         _ => Some(InputCommand::Other { sub }),
     }
 }
@@ -464,6 +737,140 @@ mod tests {
     fn output_layout() {
         let b = output("hello", "mapwindow.map");
         assert_eq!(b, b"hello\n\0mapwindow.map\0");
+    }
+
+    #[test]
+    fn plain_output_layout() {
+        // Stock DD uses 0x0027 for direct `world << text`: no control cstring.
+        assert_eq!(output_text("hello"), b"hello\n\0");
+    }
+
+    #[test]
+    fn skin_frames_carry_hub_flags() {
+        // keymove: skin but no hub, stock ends both skin frames with flags 0.
+        assert_eq!(skin_hub_flags(""), 0);
+        assert_eq!(skin_resource(0xb5b7_a680, "", skin_hub_flags("")),
+                   vec![0x80, 0xa6, 0xb7, 0xb5, 0, 0, 0]);
+        assert_eq!(skin_text("abc", "", Some(skin_hub_flags(""))), b"abc\0\0\0\0");
+
+        // TG: hub present, stock ends both skin frames with flags 1.
+        assert_eq!(skin_hub_flags("Exadv1.spacestation13"), 1);
+        assert_eq!(skin_resource(0x5d600bed, "Exadv1.spacestation13", 1),
+                   [&[0xed, 0x0b, 0x60, 0x5d][..], b"Exadv1.spacestation13\0", &[1, 0][..]].concat());
+        assert_eq!(skin_text("abc", "hub", Some(1)), b"abc\0hub\0\x01\x00");
+    }
+
+    #[test]
+    fn flick_frames_match_captures() {
+        // Stock TG lobby button (FlickTarget then FlickState).
+        assert_eq!(
+            flick_target(2, 0x0eb3, 0x18c7, 0x1126),
+            vec![0x02, 0xb3, 0x0e, 0x00, 0x00, 0xc7, 0x18, 0x26, 0x11, 0x00, 0x00]
+        );
+        assert_eq!(
+            flick_state("character_setup_enabled", 2, 0x0eb3, 0x0e12, 0x18c7),
+            [
+                0x00, 0x63, 0x68, 0x61, 0x72, 0x61, 0x63, 0x74, 0x65, 0x72, 0x5f, 0x73, 0x65,
+                0x74, 0x75, 0x70, 0x5f, 0x65, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64, 0x00, 0x02,
+                0xb3, 0x0e, 0x00, 0x00, 0x12, 0x0e, 0x00, 0x00, 0xc7, 0x18,
+            ]
+        );
+        // Fugue's flickz-world obj capture (appid 3, aux 1, icon 0).
+        assert_eq!(
+            flick_target(2, 0, 1, 3),
+            vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            flick_state("f_oz1", 2, 0, 0, 1),
+            vec![0x00, 0x66, 0x5f, 0x6f, 0x7a, 0x31, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+        );
+    }
+
+    #[test]
+    fn world_config_layout() {
+        let b = world_config(0x61e6_050d, 5203, BYOND_BUILD, Some("Commands"));
+        assert_eq!(b.len(), 41);
+        assert_eq!(&b[0..8], &[1, 1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 5203);
+        assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 0x61e6_050d);
+        assert_eq!(&b[16..20], &[0x04, 0x02, 0xea, 0x01]);
+        assert_eq!(&b[20..23], &[0x01, 0x01, 0x00]);
+        assert_eq!(&b[23..32], b"Commands\0");
+        assert_eq!(b[32], 0xff);
+        assert_eq!(u32::from_le_bytes(b[33..37].try_into().unwrap()), 1667);
+        assert_eq!(&b[37..41], &[0x04, 0x02, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn world_config_carries_show_verb_panel() {
+        // Stock DMBs with the panel enabled use FormatFlags without 0x0400 and
+        // send byte 5 = 1. Setting `client.show_verb_panel = 0` adds 0x0400 and
+        // clears that byte.
+        let shown = world_config(0x0300, 0, BYOND_BUILD, Some("Commands"));
+        assert_eq!(shown[5], 1);
+        let hidden = world_config(0x0700, 0, BYOND_BUILD, Some("Commands"));
+        assert_eq!(hidden[5], 0);
+    }
+
+    #[test]
+    fn world_config_carries_default_verb_category() {
+        let b = world_config(0, 0, BYOND_BUILD, Some("Verbs"));
+        assert_eq!(&b[23..29], b"Verbs\0");
+        assert_eq!(b[29], 0xff);
+        assert_eq!(u32::from_le_bytes(b[30..34].try_into().unwrap()), 1667);
+
+        // Stock emits an extra 0 when the category is the empty string and 1
+        // when it is null, so DreamSeeker can hide the verb panel.
+        let empty = world_config(0, 0, BYOND_BUILD, Some(""));
+        assert_eq!(&empty[23..26], &[0, 0, 0xff]);
+        assert_eq!(empty.len(), 34);
+
+        let null = world_config(0, 0, BYOND_BUILD, None);
+        assert_eq!(&null[23..26], &[0, 1, 0xff]);
+        assert_eq!(null.len(), 34);
+    }
+
+    #[test]
+    fn tile_size_layout() {
+        assert_eq!(tile_size(32, 32, 0), vec![0x20, 0x00, 0x20, 0x00, 0x00, 0x00]);
+        assert_eq!(tile_size(64, 48, 0x8000), vec![0x40, 0x00, 0x30, 0x00, 0x00, 0x80]);
+    }
+
+    #[test]
+    fn world_info_uses_live_name() {
+        let b = world_info("Field Base");
+        assert_eq!(b.len(), 87);
+        assert_eq!(&b[..11], b"Field Base\0");
+        let tail = &b[11..];
+        assert_eq!(tail.len(), 76);
+        assert_eq!(&tail[..12], b"SR\0\0\0\0\0\0\0\0\0\0");
+        assert_eq!(u32::from_le_bytes(tail[12..16].try_into().unwrap()), 0x13d4_f712);
+        assert_eq!(&tail[19..27], b"default\0");
+        assert_eq!(&tail[27..31], &[0x04, 0x02, 0x00, 0x00]);
+        assert_eq!(u32::from_le_bytes(tail[31..35].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(tail[35..39].try_into().unwrap()), 1);
+        assert_eq!(&tail[39..71], WORLD_INFO_DIGEST);
+        assert_eq!(&tail[71..], &[0x00, 0x04, 0x02, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn world_config_matches_stock_tg_capture() {
+        // The 41-byte 0x003b body a stock 516.1667 DreamDaemon sent for TG:
+        // 5303 resources, FormatFlags 0x61e7252d, build 1667.
+        let b = world_config(0x61e7_252d, 5303, BYOND_BUILD, Some("Commands"));
+        assert_eq!(
+            b,
+            vec![
+                0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0xb7, 0x14, 0x00, 0x00,
+                0x2d, 0x25, 0xe7, 0x61,
+                0x04, 0x02, 0xea, 0x01, 0x01, 0x01, 0x00,
+                b'C', b'o', b'm', b'm', b'a', b'n', b'd', b's', 0,
+                0xff,
+                0x83, 0x06, 0x00, 0x00,
+                0x04, 0x02, 0x00, 0x00,
+            ]
+        );
     }
 
     #[test]
@@ -514,6 +921,94 @@ mod tests {
                 }
             }
             other => panic!("expected verb, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mouse_input_layout() {
+        // Stock 516 click on turf (14,25) from Fugue's secmapmouse capture.
+        let mut body = vec![0x03, 0x00, 0xff, 0xff, 0x03, 0x0d, 0x00, 0x18, 0x00, 0x03];
+        body.extend_from_slice(&[0x00, 0x03, 0x0d, 0x00, 0x18, 0x00]);
+        body.extend_from_slice(b"\x02main.map\0");
+        body.extend_from_slice(b"\x02icon-x=16;icon-y=16;left=1;button=left;screen-loc=9:16,7:16\0");
+        match parse_input(&body).unwrap() {
+            InputCommand::Mouse(mouse) => {
+                assert_eq!(mouse.sub, 3);
+                assert!(matches!(mouse.over, MouseValue::Atom { kind: 3, x: 13, y: 24, .. }));
+                assert!(matches!(mouse.location, MouseValue::Atom { kind: 3, x: 13, y: 24, .. }));
+                assert_eq!(mouse.control, "main.map");
+                assert_eq!(mouse.params, "icon-x=16;icon-y=16;left=1;button=left;screen-loc=9:16,7:16");
+            }
+            other => panic!("expected mouse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hover_input_layout() {
+        // Fugue's mousehover-world capture: entering obj ref 0 over turf (22,20).
+        let mut body = vec![
+            0x08, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x15, 0x00,
+            0x13, 0x00,
+        ];
+        body.extend_from_slice(b"\x02main.map\0");
+        body.extend_from_slice(
+            b"\x02icon-x=16;icon-y=16;screen-loc=9:16,7:16\0",
+        );
+        match parse_input(&body).unwrap() {
+            InputCommand::Mouse(mouse) => {
+                assert_eq!(mouse.sub, 8);
+                assert!(matches!(mouse.over, MouseValue::Atom { kind: 1, ref_id: 0, .. }));
+                assert!(matches!(mouse.location, MouseValue::Atom { kind: 3, x: 21, y: 19, .. }));
+                assert_eq!(mouse.control, "main.map");
+                assert_eq!(mouse.params, "icon-x=16;icon-y=16;screen-loc=9:16,7:16");
+            }
+            other => panic!("expected mouse, got {other:?}"),
+        }
+
+        // Pointer leaving the map: over, location and control are null atoms.
+        let leave = [
+            0x08, 0x00, 0xff, 0xff, 0x00, 0xff, 0xff, 0x00, 0x00, 0x03, 0x00, 0x00, 0xff, 0xff,
+            0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x02, 0x00,
+        ];
+        match parse_input(&leave).unwrap() {
+            InputCommand::Mouse(mouse) => {
+                assert_eq!(mouse.sub, 8);
+                assert!(matches!(mouse.over, MouseValue::Atom { kind: 0, .. }));
+                assert_eq!(mouse.control, "");
+                assert_eq!(mouse.params, "");
+            }
+            other => panic!("expected mouse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mouse_input_layout_516_1667() {
+        // Real stock TG click on HUD object 10709 ("View Changelog"), captured
+        // from DreamSeeker 516.1667. Its mouse bodies have two extra 00 bytes
+        // after the `00 ff ff` prefix compared with Fugue's 516.1684 captures.
+        let mut body = vec![
+            0x03, 0x00, 0xff, 0xff, 0x00, 0x00, 0x01, 0xd5, 0x29, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
+        ];
+        body.extend_from_slice(b"\x02mapwindow.map\0");
+        body.extend_from_slice(
+            b"\x02icon-x=16;icon-y=14;left=1;button=left;screen-loc=10:9,11:28\0",
+        );
+        match parse_input(&body).unwrap() {
+            InputCommand::Mouse(mouse) => {
+                assert_eq!(mouse.sub, 3);
+                assert!(matches!(
+                    mouse.over,
+                    MouseValue::Atom { kind: 1, ref_id: 0x29d5, .. }
+                ));
+                assert!(matches!(mouse.location, MouseValue::Atom { kind: 0, .. }));
+                assert_eq!(mouse.control, "mapwindow.map");
+                assert_eq!(
+                    mouse.params,
+                    "icon-x=16;icon-y=14;left=1;button=left;screen-loc=10:9,11:28"
+                );
+            }
+            other => panic!("expected mouse, got {other:?}"),
         }
     }
 

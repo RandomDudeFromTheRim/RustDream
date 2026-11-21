@@ -1,0 +1,209 @@
+// Built-in datum types and the primitives TG's boot failures hinge on.
+//
+// Every case is a primitive that produced a repeated runtime error on the TG
+// boot: `new /sound(...)`, `new /savefile(...)` (reported as the tag name
+// "type36"), `list(x).Join(...)`, and `.Copy()` / `.Cut()` on a list whose
+// element type confused dispatch. dd.exe is the oracle, so this records what
+// BYOND actually does, not what rustyond assumes.
+
+#define DEBUG
+
+#include "builtintypes.dmm"
+
+/area/builtintypes
+	icon = null
+
+/turf/open/builtintypes
+	icon = null
+
+/world/New()
+	var/out = ""
+	out += "t1=[t1()]\n"
+	out += "t2=[t2()]\n"
+	out += "t3=[t3()]\n"
+	out += "t4=[t4()]\n"
+	out += "t5=[t5()]\n"
+	out += "t6=[t6()]\n"
+	out += "t7=[t7()]\n"
+	out += "t8=[t8()]\n"
+	out += "t9=[t9()]\n"
+	out += "t10=[t10()]\n"
+	out += "t11=[t11()]\n"
+	out += "t12=[t12()]\n"
+	out += "t13=[t13()]\n"
+	out += "t14=[t14()]\n"
+	out += "t15=[t15()]\n"
+	out += "t16=[t16()]\n"
+	out += "t17=[t17()]\n"
+	out += "t18=[t18()]\n"
+	out += "t19=[t19()]\n"
+	out += "t20=[t20()]\n"
+	out += "t21=[t21()]\n"
+	out += "t22=[t22()]\n"
+	out += "t23=[t23()]\n"
+	text2file(out, "oracle_builtintypes.txt")
+
+// --- /sound is a built-in datum, not a DMB class -------------------------
+/proc/t1()
+	// new /sound() with no file, then with a path. The `file` var is deliberately
+	// not compared: the two probe .ogg files are placeholders that the compiler
+	// can collapse to one resource id, which makes the *name* ambiguous.
+	var/sound/s1 = new /sound()
+	var/sound/s2 = new /sound('sound/foo.ogg')
+	var/file_ok = istext(s2.file) && length(s2.file) > 0
+	return "s1=[s1 ? 1 : 0]|s2=[s2 ? 1 : 0]|hasfile=[file_ok]|vol=[s2.volume]|chan=[s2.channel]|status=[s2.status]|wait=[s2.wait]|rep=[s2.repeat]"
+
+/proc/t2()
+	// The sound() proc produces the same datum type.
+	// Named args are the DM reference's; dd.exe keeps file/repeat/volume/channel.
+	// `sound()` must also exist as a built-in proc, which is what this checks.
+	var/sound/s = sound('sound/bar.ogg', volume = 40, channel = 3, repeat = 1)
+	var/file_ok = istext(s.file) && length(s.file) > 0
+	return "istype_sound=[istype(s, /sound)]|repeat=[s.repeat]|volume=[s.volume]|channel=[s.channel]|hasfile=[file_ok]"
+
+/proc/t3()
+	// Vars written after construction.
+	var/sound/s = new /sound()
+	s.volume = 55
+	s.repeat = 1
+	s.channel = 101
+	s.status = SOUND_UPDATE
+	return "v=[s.volume]|r=[s.repeat]|c=[s.channel]|st=[s.status]"
+
+// --- /savefile (the "type36" failures) -----------------------------------
+/proc/t4()
+	// A savefile in a directory that already exists. The probe makes the
+	// directory and starts from no file, so a previous run cannot leak in.
+	text2file("", "tmp/keep.txt")
+	fdel("tmp/builtintypes_test.sav")
+	var/savefile/f = new /savefile("tmp/builtintypes_test.sav")
+	if(!f)
+		return "null"
+	f["dummy"] << 7
+	var/back
+	f["dummy"] >> back
+	return "exists=[f ? 1 : 0]|roundtrip=[back]"
+
+/proc/t5()
+	// icon2base64's shape: an icon written into a savefile and exported as text.
+	// Savefile storage works (t4); the *serialised icon* is the remaining gap,
+	// because BYOND writes a base64 DMI block and rustyond does not emit one yet.
+	var/icon/I = new /icon()
+	fdel("tmp/builtintypes_icon.sav")
+	var/savefile/f = new /savefile("tmp/builtintypes_icon.sav")
+	f["dummy"] << I
+	var/txt = f.ExportText("dummy")
+	return "icon=[I ? 1 : 0]|textlen=[length(txt)]|hasbrace=[findtext(txt, "{")]"
+
+/datum/foo
+/datum/bar
+
+// --- list() and the list methods ----------------------------------------
+/proc/one_of_type() 
+	return /datum/foo
+
+/proc/t6()
+	// A one-element list must stay a list, and Join must see it.
+	var/list/L = list("a")
+	return "islist=[islist(L)]|len=[length(L)]|join=[L.Join("-")]"
+
+/proc/t7()
+	// Join over a typepath element, which is the TG failure mode.
+	var/list/L = list(one_of_type())
+	return "islist=[islist(L)]|len=[length(L)]|join=[L.Join("-")]"
+
+/proc/t8()
+	// A list literal with one typepath, passed straight to a proc.
+	return "join=[list(one_of_type()).Join("-")]"
+
+/proc/t9()
+	// Copy and Cut on an ordinary list.
+	var/list/L = list(1, 2, 3, 4)
+	var/list/C = L.Copy(2, 3)
+	L.Cut(1, 2)
+	return "copy=[C.len]|copy1=[C[1]]|left=[L.len]|left1=[L[1]]"
+
+/proc/t10()
+	// The exact shape TG's vending code uses: Copy the whole list by value.
+	var/list/L = list("x" = 1, "y" = 2)
+	var/list/C = L.Copy()
+	C["z"] = 3
+	return "orig=[L.len]|copy=[C.len]|zv=[C["z"]]"
+
+/proc/t11()
+	// A null list element must not confuse Join.
+	var/list/L = list(null, "a", null)
+	return "len=[length(L)]|join=[L.Join("-")]"
+
+/proc/t12()
+	// A typepath written literally inside list(), the exact TG shape.
+	var/list/L = list(/datum/foo)
+	return "islist=[islist(L)]|len=[length(L)]|join=[L.Join("-")]"
+
+/proc/t13()
+	// Two literal typepaths, so a single-element special case cannot hide.
+	var/list/L = list(/datum/foo, /datum/bar)
+	return "islist=[islist(L)]|len=[length(L)]|join=[L.Join("|")]"
+
+/proc/t14()
+	// A literal typepath assigned to a typed list var, then joined.
+	var/list/paths = list(/datum/foo, /datum/bar)
+	var/joined = paths.Join("-")
+	return "join=[joined]"
+
+/proc/t15()
+	// new with a typepath variable (not a literal), which is how TG builds most
+	// datums, then a var read off the result.
+	var/tp = /datum/foo
+	var/datum/foo/f = new tp
+	return "ok=[f ? 1 : 0]|istype=[istype(f, /datum/foo)]"
+
+// The exact TG shape: a list literal handed to a proc whose parameter is typed
+// `list/values`, then Join called on the parameter.
+/proc/join_param(list/values)
+	return "islist=[islist(values)]|len=[length(values)]|join=[values.Join("-")]"
+
+/proc/t16()
+	return join_param(list(/datum/foo))
+
+/proc/t17()
+	return join_param(list(/datum/foo, /datum/bar))
+
+/proc/t18()
+	// An untyped parameter is the other common TG shape.
+	return join_untyped(list(/datum/foo))
+
+/proc/join_untyped(list/values)
+	return "islist=[islist(values)]|join=[values.Join("-")]"
+
+/proc/t19()
+	// A list variable passed straight through (no literal at the call site).
+	var/list/L = list(/datum/foo)
+	return join_param(L)
+
+/proc/t20()
+	// The real string_list() shape from TG: a list of one string constant.
+	var/list/L = list("slime")
+	var/id = L.Join("-")
+	return "id=[id]|cached=[L.Join("-") == "slime"]"
+
+// The actual TG failure: a caller passes a bare typepath where the parameter is
+// declared `list/values`. dd.exe is the oracle for what Join does with it.
+/proc/t21()
+	return string_list_shape(/datum/foo)
+
+/proc/t22()
+	return string_list_shape(list(/datum/foo))
+
+// Map the built-in datum type ids the compiler emits as `tag=0x24`.
+/proc/t23()
+	var/savefile/a = new /savefile()
+	var/b = new /generator()
+	var/c = new /regex()
+	var/d = new /matrix()
+	var/e = new /database()
+	return "savefile=[a ? 1 : 0]|gen=[b ? 1 : 0]|regex=[c ? 1 : 0]|matrix=[d ? 1 : 0]|database=[e ? 1 : 0]"
+
+/proc/string_list_shape(list/values)
+	var/string_id = values.Join("-")
+	return "islist=[islist(values)]|id=[string_id]"

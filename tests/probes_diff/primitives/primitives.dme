@@ -1,0 +1,151 @@
+// The two primitives behind the TG error buckets:
+//   * `||=` (assign-if-null), which `get_armor()` uses to lazily cache the armor
+//     datum: `return (armor ||= get_armor_by_type(armor_type))`. If `||=` never
+//     stores, `get_armor()` keeps returning null and every
+//     `get_armor().generate_new_with_multipliers(...)` call errors.
+//   * `locate(tag)` against a `tag` var, which `get_armor_by_type()` relies on:
+//     `var/armor = locate(replacetext("[armor_type]", "/", "-"))`.
+//
+// dd.exe is the oracle for both.
+
+/area/primitives
+	icon = null
+
+/turf/open/primitives
+	icon = null
+
+/turf/open/primitives/purple
+	icon = null
+
+/turf/closed/primitives
+	icon = null
+	density = 1
+
+/datum/armorish
+	var/kind = "base"
+
+/datum/armorish/none
+
+/datum/armorish/none/New()
+	kind = "none"
+	tag = "-datum-armorish-none"
+
+/datum/armorish/proc/multiplied(n)
+	return "mult:[n]"
+
+/proc/t1()
+	// `||=` on a null var must store and return the right-hand side.
+	var/holder = null
+	holder ||= "filled"
+	return "first=[holder]"
+
+/proc/t2()
+	// `||=` on a non-null var must keep the existing value.
+	var/holder = "kept"
+	holder ||= "replaced"
+	return "second=[holder]"
+
+/proc/t3()
+	// The exact get_armor() shape: a lazy cache on an object var.
+	var/datum/armorish/a = new
+	var/cached = a.vars["kind"] // touch vars so the read path is exercised
+	return "kind=[cached]"
+
+/proc/t4()
+	// locate() by tag, the get_armor_by_type() shape.
+	var/datum/armorish/none/n = new
+	var/datum/found = locate(n.tag)
+	return "tag=[n.tag]|found=[found ? 1 : 0]|same=[found == n]"
+
+/proc/t5()
+	// locate() by an explicit tag string for an object that was not just created.
+	var/datum/armorish/none/n = new
+	var/lookfor = replacetext("[n.type]", "/", "-")
+	var/datum/found = locate(lookfor)
+	return "look=[lookfor]|found=[found ? 1 : 0]"
+
+/proc/t6()
+	// `||=` on a proc-local that stays null must not error and must assign.
+	var/datum/armorish/armor = null
+	armor ||= new /datum/armorish/none
+	return "armor=[armor ? 1 : 0]|call=[armor.multiplied(3)]"
+
+/proc/t7()
+	// The full get_armor() pattern: field read, ||=, then a method call on it.
+	var/datum/armorish/self = new /datum/armorish/none
+	self.vars["kind"] = self.vars["kind"] || "fallback"
+	var/datum/armorish/got = self.vars["kind"]
+	return "self=[got]|method=[self.multiplied(4)]"
+
+// --- TG's real shape: an empty list, Add() a *typepath*, then Join/Copy/Cut ---
+// `place_on_top` does `var/list/new_baseturfs = list(); new_baseturfs.Add(baseturfs)`
+// then `ChangeTurf(..., new_baseturfs)`, and `baseturfs_string_list` calls
+// `values.Join("-")` on the result.
+/proc/t8()
+	var/list/L = list()
+	L.Add(/turf/open/primitives/purple)
+	return "islist=[islist(L)]|len=[length(L)]|join=[L.Join("-")]"
+
+/proc/t9()
+	var/list/L = list()
+	L.Add(/turf/open/primitives)
+	L.Add(/turf/open/primitives/purple)
+	return "len=[length(L)]|join=[L.Join("-")]"
+
+/proc/t10()
+	// Copy(), then Join(), then Cut() on the copy - ScrapeAway's shape.
+	var/list/L = list()
+	L.Add(/turf/open/primitives)
+	L.Add(/turf/closed/primitives)
+	var/list/C = L.Copy()
+	C.Cut(1, 1)
+	return "orig=[length(L)]|copy=[length(C)]|join=[C.Join("|")]"
+
+/proc/t11()
+	// Add a *list* to an empty list (place_on_top does `Add(baseturfs)` where the
+	// argument may itself be a list).
+	var/list/inner = list(/turf/open/primitives, /turf/closed/primitives)
+	var/list/L = list()
+	L.Add(inner)
+	return "len=[length(L)]|join=[L.Join("-")]"
+
+
+// --- `length()` on a non-list, which guards TG's baseturfs conversion ---
+// `load_on_top` does `if(!length(baseturfs)) baseturfs = list(baseturfs)` where
+// `baseturfs` is still a *typepath* (`var/list/baseturfs = /turf/baseturf_bottom`).
+/proc/t12()
+	// length() of a typepath must be 0, so the guard converts it.
+	var/list/L = /turf/open/primitives
+	return "istype=[islist(L)]|len=[length(L)]|converted=[!length(L)]"
+
+/proc/t13()
+	// After wrapping, it is a real list of one entry.
+	var/list/L = /turf/open/primitives
+	if(!length(L))
+		L = list(L)
+	return "islist=[islist(L)]|len=[length(L)]|first=[L[1]]"
+
+/proc/t14()
+	// The whole shape: typepath -> convert -> Add -> Join.
+	var/list/L = /turf/open/primitives
+	if(!length(L))
+		L = list(L)
+	L.Add(/turf/open/primitives/purple)
+	return "len=[length(L)]|join=[L.Join("-")]"
+/world/New()
+	var/out = ""
+	out += "t1=[t1()]\n"
+	out += "t2=[t2()]\n"
+	out += "t3=[t3()]\n"
+	out += "t4=[t4()]\n"
+	out += "t5=[t5()]\n"
+	out += "t6=[t6()]\n"
+	out += "t7=[t7()]\n"
+	out += "t8=[t8()]\n"
+	out += "t9=[t9()]\n"
+	out += "t10=[t10()]\n"
+	out += "t11=[t11()]\n"
+	out += "t12=[t12()]\n"
+	out += "t13=[t13()]\n"
+	out += "t14=[t14()]\n"
+	text2file(out, "oracle_primitives.txt")

@@ -1,0 +1,21 @@
+/datum/foo
+
+/proc/shape(list/values)
+	return "ispath=[ispath(values)]|istext=[istext(values)]|islist=[islist(values)]|render=[values]|type=[values.type]"
+
+/proc/shapejoin(list/values)
+	var/before = "render=[values]|ispath=[ispath(values)]|islist=[islist(values)]"
+	return "before=[before]|join=[values.Join("-")]"
+
+/proc/t1()
+	return shape(/datum/foo)
+
+/proc/t3()
+	return shapejoin(/datum/foo)
+
+/proc/t2()
+	var/list/p = /datum/foo
+	return "join=[p.Join("-")]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\n", "oracle_argcast2.txt")

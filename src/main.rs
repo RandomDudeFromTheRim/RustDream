@@ -2,6 +2,7 @@
 
 mod binary;
 mod bytecode;
+mod force_route;
 mod format;
 mod net;
 mod opcodes;
@@ -17,6 +18,7 @@ use binary::*;
 use bytecode::*;
 use format::*;
 use runtime::*;
+use force_route::{force_weird_route, launch_pending_routes, launch_weird_route};
 
 fn parse_listen_addr(s: &str) -> Option<std::net::SocketAddr> {
     let normalized = if s.starts_with(':') {
@@ -60,7 +62,7 @@ fn load_server_skin(path: &std::path::Path, args: &[String]) -> String {
     fs::read_to_string(dmf).unwrap_or_default()
 }
 
-fn load_server_resources(path: &std::path::Path, args: &[String]) -> (Vec<net::server::ResourceFile>, bool) {
+fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::server::ResourceFile> {
     use net::resource::{kind_for_name, parse_rsc, RscResource};
     use std::collections::{HashMap, HashSet};
 
@@ -144,41 +146,7 @@ fn load_server_resources(path: &std::path::Path, args: &[String]) -> (Vec<net::s
         }
     }
 
-    // DreamSeeker numbers appearance icon fields by the server's 0x000e
-    // manifest ordinal, not by DMB cache order. If this world contains every
-    // resource in the stock TG capture, rebuild the table in that exact order
-    // and let the login fixture append the later declarations. Worlds without
-    // a complete match keep the generic cache-ordered table.
-    let mut by_out_key: HashMap<(u32, u8), &net::server::ResourceFile> = HashMap::new();
-    for r in &out {
-        by_out_key.entry((r.id, r.kind)).or_insert(r);
-    }
-    let mut ordered: Vec<net::server::ResourceFile> = Vec::with_capacity(out.len());
-    let mut ordered_ids: HashSet<u32> = HashSet::new();
-    let mut stock_order = true;
-    net::tg_login::for_each_manifest_entry(|id, kind| {
-        if !stock_order {
-            return;
-        }
-        match by_out_key.get(&(id, kind)) {
-            Some(r) => {
-                if ordered_ids.insert(r.id) {
-                    ordered.push((*r).clone());
-                }
-            }
-            None => stock_order = false,
-        }
-    });
-    if stock_order {
-        for r in &out {
-            if !ordered_ids.contains(&r.id) {
-                ordered.push(r.clone());
-            }
-        }
-        out = ordered;
-    }
-
-    (out, stock_order)
+    out
 }
 
 fn parse_u32_arg(s: &str) -> Option<u32> {
@@ -192,7 +160,7 @@ fn parse_u32_arg(s: &str) -> Option<u32> {
 fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     let mob_id = vm.strings.iter().position(|s| s == "mob").map(|i| i as u32);
     let from_world = mob_id
-        .and_then(|id| vm.world.fields.get(&id).copied())
+        .map(|id| vm.world.get(id))
         .filter(|v| matches!(v.tag, 0x08 | 0x0b) && (v.data as usize) < vm.class_paths.len())
         .map(|v| v.data);
     let class_id = from_world.or_else(|| {
@@ -215,17 +183,17 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
         return Some(id);
     }
 
-    let mut fields: HashMap<u32, Val> = vm.class_defaults
-        .get(class_id as usize)?
-        .iter()
-        .copied()
-        .collect();
+    vm.class_defaults.get(class_id as usize)?;
+    // Inherited defaults are resolved from `class_defaults` on read; copying
+    // all ~174 fields into every instance is what made the TG world use
+    // gigabytes of RSS. Keep only the fields this instance actually sets.
+    let mut fields: HashMap<u32, Val> = HashMap::new();
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x08);
     fields.insert(vm.type_field, Val { tag, data: class_id });
     let id = {
         let mut objects = vm.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields });
+        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
         id
     };
     let object = Val::object(id);
@@ -240,21 +208,28 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     Some(id)
 }
 
+/// dd.exe reports a rectangular compile-time `world.view` or `world.icon_size`
+/// as `"WxH"` text. The DMB need not intern that text, so the world vars are set
+/// once the VM exists and can allocate it.
+fn intern_world_text(vm: &Vm<'_>, fields: &[(u32, String)]) {
+    for (field, text) in fields {
+        let id = vm.alloc_string(text.clone());
+        vm.world.set(*field, Val { tag: 0x06, data: id });
+    }
+}
+
 /// Create an object from its DMB class defaults and run its field initializers,
 /// without calling New. The engine uses this for the `/client` instance before
 /// invoking the DMB's real `/client/New`.
 fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
-    let mut fields: HashMap<u32, Val> = vm.class_defaults
-        .get(class_id as usize)?
-        .iter()
-        .copied()
-        .collect();
+    vm.class_defaults.get(class_id as usize)?;
+    let mut fields: HashMap<u32, Val> = HashMap::new();
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     fields.insert(vm.type_field, Val { tag, data: class_id });
     let id = {
         let mut objects = vm.objects.borrow_mut();
         let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields });
+        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
         id
     };
     if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
@@ -264,12 +239,31 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
     Some(id)
 }
 
+
 /// Start a real per-connection client. Only the fields BYOND itself supplies
 /// are written here; every TG datum and piece of GLOB bookkeeping is created by
 /// the unmodified `/client/New` in the DMB.
-fn start_client(vm: &Vm<'_>, login: &net::server::ClientLogin) -> Option<u32> {
-    let client_class = vm.class_paths.iter().position(|p| p == "/client")? as u32;
-    let client_id = make_object(vm, client_class)?;
+fn start_client(
+    vm: &Vm<'_>,
+    login: &net::server::ClientLogin,
+    force_route: bool,
+    launch_route: bool,
+) -> Option<u32> {
+    // A world that never declares `/client` has no class for it; BYOND still
+    // creates a built-in client, which this id stands for.
+    let client_class = vm.class_paths.iter().position(|p| p == "/client")
+        .map_or(runtime::BUILTIN_CLIENT_CLASS, |index| index as u32);
+    let client_id = if client_class == runtime::BUILTIN_CLIENT_CLASS {
+        let mut fields: HashMap<u32, Val> = HashMap::new();
+        // Tag 0x3B with data 0 is the built-in `/client` type path.
+        fields.insert(vm.type_field, Val { tag: 0x3b, data: 0 });
+        let mut objects = vm.objects.borrow_mut();
+        let id = objects.len() as u32;
+        objects.push(ObjSlot { class_id: client_class, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
+        id
+    } else {
+        make_object(vm, client_class)?
+    };
     let client = Val::object(client_id);
     vm.init_client_builtin_fields(client);
     let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
@@ -281,29 +275,86 @@ fn start_client(vm: &Vm<'_>, login: &net::server::ClientLogin) -> Option<u32> {
         ("key", text(&login.ckey)),
         ("connection", text("seeker")),
         ("address", text(&login.addr.ip().to_string())),
-        ("computer_id", text("3600859478")),
+        ("computer_id", text(&login.computer_id)),
         ("byond_version", Val::num(516.0)),
         ("byond_build", Val::num(login.build as f32)),
     ] {
         vm.set_field_by_name(client, name, value);
     }
     vm.vm_clients.borrow_mut().push(client_id);
+    let forced_mob = if force_route {
+        force_weird_route(vm, client, login)
+    } else {
+        None
+    };
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
     // so a reconnect can tell it is reusing an old mob.
     let usr = vm.login_mob_hint(client);
     let new_proc = vm.proc_index.get("/client/New")
         .or_else(|| vm.proc_index.get("/client/proc/New"))
         .copied()
-        .or_else(|| vm.find_new_proc(client_class))?;
-    match vm.call_as(new_proc, vec![Val::null()], 0, client, usr) {
+        .or_else(|| vm.find_new_proc(client_class));
+    // Without a DM `/client/New`, BYOND's built-in one still binds the mob and
+    // calls its `Login()`.
+    let result = match new_proc {
+        Some(proc) => vm.call_as(proc, vec![Val::null()], 0, client, usr),
+        None => {
+            let mut frame = vm.standalone_frame(client, 0);
+            frame.usr = usr;
+            vm.client_builtin("New", client, &[Val::null()], &frame, 0)
+                .unwrap_or(Ok(Val::null()))
+        }
+    };
+    match result {
         Ok(_) => eprintln!(
             "[net] /client/New started connection={} object={client_id}",
             login.connection
         ),
         Err(error) => eprintln!("[net] /client/New error: {error}"),
     }
+    if let Some(mob) = forced_mob {
+        if launch_route {
+            launch_weird_route(vm, client, mob);
+        } else {
+            eprintln!("[force] parked weird-route launch until MC completes");
+        }
+    }
     Some(client_id)
 }
+/// Resolve an atom a client named in input. Obj (kind 1) and mob (kind 2) refs
+/// go through the table refs this connection holds; a ref it was never sent
+/// resolves to null instead of being read as a raw VM object id, so a client
+/// cannot name arbitrary datums. Turf refs (kind 3) carry wire coordinates on
+/// the clicking mob's z.
+fn wire_atom_val(
+    vm: &Vm<'_>,
+    kind: u8,
+    ref_id: u32,
+    x: u16,
+    y: u16,
+    player: Val,
+    refs: &net::wire::WireRefMap,
+) -> Val {
+    if kind == 3 {
+        let z = vm.field_by_name(player, "z")
+            .filter(|v| v.tag == 0x2a)
+            .map(|v| v.as_f32().round() as i32)
+            .filter(|&z| z >= 1)
+            .unwrap_or(1);
+        return vm.turf_at(x as i32 + 1, y as i32 + 1, z)
+            .map(Val::object)
+            .unwrap_or(Val::null());
+    }
+    let Some(table) = net::ids::Table::for_input_kind(kind) else { return Val::null() };
+    match refs.get(&(table, ref_id)) {
+        Some(&object_id) if vm.objects.borrow().get(object_id as usize).is_some() => Val::object(object_id),
+        _ => Val::null(),
+    }
+}
+
+/// A verb's `src`: kinds `0x08`/`0x00` name the client, and a mob src that is
+/// the connection's own self ref is a client verb shown on the mob. Anything
+/// else must be an atom this connection holds.
 fn verb_ref_val(
     vm: &Vm<'_>,
     kind: u8,
@@ -311,21 +362,12 @@ fn verb_ref_val(
     self_ref: u32,
     client: Val,
     player: Val,
+    refs: &net::wire::WireRefMap,
 ) -> Val {
     if kind == 0x08 || kind == 0x00 || (kind == 0x02 && ref_id == self_ref) {
         return client;
     }
-    if kind == 0x02 && player.tag == 0x29 && ref_id == player.data {
-        return player;
-    }
-    let object = ref_id as usize;
-    if matches!(kind, 0x01 | 0x02 | 0x04) && vm.objects.borrow().get(object).is_some() {
-        Val::object(ref_id)
-    } else {
-        // Turf refs encode coordinates rather than an object id, and the wire
-        // snapshot has no reverse ref map yet.
-        Val::null()
-    }
+    wire_atom_val(vm, kind, ref_id, 0, 0, player, refs)
 }
 
 /// Read a string value from a `params2list` result by its key.
@@ -440,12 +482,156 @@ fn dispatch_topics(
     }
 }
 
+/// Run decoded arrow-key steps through the VM's real movement chain, then tell
+/// each client where its mob actually ended up.
+fn dispatch_moves(
+    vm: &Vm<'_>,
+    moves: Vec<net::server::MoveIntent>,
+    server: &mut net::server::Server,
+) {
+    for step in moves {
+        let Some(client_id) = server.vm_client_for(step.connection) else {
+            continue;
+        };
+        let client = Val::object(client_id);
+        let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) else {
+            continue;
+        };
+        match vm.walk_client_mob(client, mob, step.dir) {
+            Ok(Some((mob, turf))) => {
+                server.apply_moved_mob(vm, step.connection, mob.data, turf, step.dir);
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("[move] client={client_id} dir={} error: {error}", step.dir),
+        }
+    }
+}
+
+/// Keep the desktop's self/player identity in step with `client.mob`.
+///
+/// Login publishes one mob appearance from the boot snapshot. TG replaces that
+/// mob during setup (observer, human, ghost, respawn), and without a fresh
+/// `0x0026` + `0x0009` pair DreamSeeker keeps showing the lobby mob in right
+/// click menus, VV and admin href sources even though the viewport follows the
+/// new body.
+fn sync_player_identities(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
+) {
+    let Some(appid) = server.world().map(|world| world.player.appid) else {
+        return;
+    };
+    for (connection, client_id) in server.active_vm_clients() {
+        let client = Val::object(client_id);
+        let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
+            continue;
+        };
+        let dir = vm.field_by_name(mob, "dir")
+            .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
+        let Some(body) = net::wire::live_mob_appearance(vm, resources, mob.data, appid, dir) else {
+            continue;
+        };
+        server.set_player_identity(connection, mob.data, appid, &body);
+    }
+}
+
+/// The outermost turf holding `atom`, in wire coordinates. BYOND's eye sees
+/// from the turf a contained mob is inside (a locker, a mech, a body bag);
+/// `None` is nullspace.
+fn outermost_turf(vm: &Vm<'_>, atom: u32) -> Option<(u16, u16, u16)> {
+    let mut current = atom;
+    for _ in 0..64 {
+        match net::wire::live_object_kind(vm, current)? {
+            0x0a => {
+                let (x, y, z) = vm.world.grid.borrow().positions.get(&current).copied()?;
+                if x < 1 || y < 1 || z < 1 {
+                    return None;
+                }
+                return Some(((x - 1) as u16, (y - 1) as u16, (z - 1) as u16));
+            }
+            0x0b => return None,
+            _ => {
+                let loc = vm.field_by_name(Val::object(current), "loc").filter(|v| v.tag == 0x29)?;
+                current = loc.data;
+            }
+        }
+    }
+    None
+}
+
+/// `client.view` as a diameter. TG changes it at runtime (square/widescreen,
+/// zoom); `(0, 0)` keeps the DMB default.
+fn client_view_diameter(vm: &Vm<'_>, client: Val) -> (u16, u16) {
+    let Some(value) = vm.field_by_name(client, "view") else { return (0, 0) };
+    let clamp = |n: f32| -> u16 {
+        if !n.is_finite() || n < 1.0 { 0 } else { (n as u64).min(0x7fff) as u16 }
+    };
+    match value.tag {
+        0x06 | 0x0d => {
+            let text = vm.string_of(value.data).to_ascii_lowercase();
+            let (w, h) = text.split_once('x').unwrap_or((&text, &text));
+            (clamp(w.trim().parse::<f32>().unwrap_or(0.0)), clamp(h.trim().parse::<f32>().unwrap_or(0.0)))
+        }
+        0x2a => {
+            let n = clamp(value.as_f32());
+            (n, n)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Where a client's view should be: its own mob, the eye atom (`client.eye`,
+/// else the mob), and the outermost turf holding the eye. A mob in a container
+/// or in nullspace still has a target, so login never waits on it.
+fn client_view_target(vm: &Vm<'_>, client_id: u32) -> Option<net::view::ViewTarget> {
+    let client = Val::object(client_id);
+    let mob = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)?;
+    let eye = vm.field_by_name(client, "eye").filter(|v| v.tag == 0x29).unwrap_or(mob);
+    let pos = outermost_turf(vm, eye.data);
+    let dir = vm.field_by_name(mob, "dir").map_or(2, |v| v.as_f32() as u8);
+    Some(net::view::ViewTarget {
+        mob: mob.data,
+        eye: eye.data,
+        pos,
+        dir,
+        view: client_view_diameter(vm, client),
+    })
+}
+
+/// Follow each client's bound mob after VM work. Movement sends its own update;
+/// this catches spawn, teleport, z changes, admin jumps and mob swaps.
+fn sync_client_views(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
+) {
+    sync_player_identities(vm, server, resources);
+    for (connection, client_id) in server.active_vm_clients() {
+        if let Some(target) = client_view_target(vm, client_id) {
+            server.resync_view(vm, connection, target);
+        }
+    }
+}
+
+/// Regenerate each client's live `/client/screen` snapshot after VM work and
+/// send only the changed frames. Without this, stock DreamSeeker keeps the
+/// login HUD forever even when TG swaps icons, states or screen locations.
+fn refresh_client_huds(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
+) {
+    for (connection, client_id) in server.active_vm_clients() {
+        server.refresh_client_hud(vm, resources, connection, client_id);
+    }
+}
+
 fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbIvocation>,
     server: &net::server::Server,
     verb_proc_ids: &std::collections::HashSet<usize>,
-    verb_id_remap: &std::collections::HashMap<u16, usize>,
 ) {
     for verb in verbs {
         let Some(client_id) = server.vm_client_for(verb.connection) else {
@@ -455,27 +641,58 @@ fn dispatch_verbs(
         let client = Val::object(client_id);
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
-        // The client gets its verb list from the captured stock login burst, so
-        // the id it sends names a proc in that capture's DMB. Translate by
-        // verb name/category to this DMB's proc index before dispatch. A remap
-        // may legally point at a proc path registered through add_verb().
-        let mapped = verb_id_remap.get(&verb.id).copied();
-        let proc_id = mapped.unwrap_or(verb.id as usize);
+        // The client's verb list is generated from this DMB, so the id it sends
+        // is already the VM proc index.
+        let proc_id = verb.id as usize;
         let Some(path) = vm.proc_paths.get(proc_id).cloned() else {
             eprintln!("[verb] id={} outside DMB proc table", verb.id);
             continue;
         };
-        if mapped.is_none() && !verb_proc_ids.contains(&proc_id) {
+        if !verb_proc_ids.contains(&proc_id) {
             eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
             continue;
         }
-        let src = verb_ref_val(vm, verb.src_kind, verb.src_ref, verb.self_ref, client, player);
+        let mut src = verb_ref_val(
+            vm,
+            verb.src_kind,
+            verb.src_ref,
+            verb.self_ref,
+            client,
+            player,
+            &verb.refs,
+        );
+        // A mob verb sent with a `0x02` object src belongs to the client's
+        // current mob. The wire ref names the mob that owned the verb when the
+        // client cached it (often the lobby mob), so resolving it through the
+        // boot snapshot can run `src` against the wrong object. TG's respawn
+        // checks `stat` on `src`; the wrong object reports "must be dead".
+        let mob_verb = vm.proc_class.get(proc_id).copied()
+            .and_then(|class| vm.class_paths.get(class as usize))
+            .is_some_and(|path| path.starts_with("/mob"));
+        if mob_verb && verb.src_kind == 2 && player.tag == 0x29 {
+            src = player;
+        }
+        // An obj/mob src the connection was never sent resolves to null; stock
+        // only runs verbs on atoms the client can name.
+        if matches!(verb.src_kind, 0x01 | 0x02) && src.tag != 0x29 {
+            eprintln!(
+                "[verb] client={} id={} refused: unknown src ref {:#x} kind {}",
+                verb.client, verb.id, verb.src_ref, verb.src_kind
+            );
+            continue;
+        }
         let args = verb.args.iter().map(|arg| match arg {
             net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
             net::messages::VerbArg::Number(number) => Val::num(*number),
-            net::messages::VerbArg::Atom { kind, ref_id, .. } => {
-                verb_ref_val(vm, *kind, *ref_id, verb.self_ref, client, player)
-            }
+            net::messages::VerbArg::Atom { kind, ref_id, x, y } => wire_atom_val(
+                vm,
+                *kind,
+                *ref_id,
+                *x,
+                *y,
+                player,
+                &verb.refs,
+            ),
         }).collect();
         if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
             let ready = vm.field_by_name(client, "fully_created")
@@ -493,6 +710,222 @@ fn dispatch_verbs(
     }
 }
 
+fn mouse_value_val(
+    vm: &Vm<'_>,
+    value: net::messages::MouseValue,
+    self_ref: u32,
+    client: Val,
+    player: Val,
+    refs: &net::wire::WireRefMap,
+) -> Val {
+    match value {
+        net::messages::MouseValue::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text) },
+        net::messages::MouseValue::Number(number) => Val::num(number),
+        net::messages::MouseValue::Atom { kind, ref_id, x, y } => {
+            let _ = (self_ref, client);
+            wire_atom_val(vm, kind, ref_id, x, y, player, refs)
+        }
+    }
+}
+
+fn atom_mouse_proc(
+    vm: &Vm<'_>,
+    name: &str,
+    object: Val,
+    args: Vec<Val>,
+    usr: Val,
+) -> Result<Val, String> {
+    if object.tag != 0x29 {
+        return Ok(Val::null());
+    }
+    let class = vm.objects.borrow().get(object.data as usize).map(|slot| slot.class_id as usize);
+    let Some(proc) = class.and_then(|class| vm.class_method(class, name)) else {
+        return Ok(Val::null());
+    };
+    vm.call_as(proc, args, 0, object, usr)
+}
+
+/// The hover report (`c2s 0x0002` subtype 8) names one atom, but stock DD turns
+/// it into MouseEntered/MouseExited/MouseMove by comparing it with the previous
+/// report from the same connection. Keep both the wire identity and the resolved
+/// object so an exit can still name the old atom after an appearance refresh.
+#[derive(Clone, Debug)]
+struct HoverState {
+    over: net::messages::MouseValue,
+    object: Val,
+    control: String,
+}
+
+fn mouse_value_is_null(value: &net::messages::MouseValue) -> bool {
+    matches!(value, net::messages::MouseValue::Atom { kind: 0, .. })
+}
+
+fn same_mouse_value(
+    left: &net::messages::MouseValue,
+    right: &net::messages::MouseValue,
+) -> bool {
+    use net::messages::MouseValue;
+    match (left, right) {
+        (MouseValue::Atom { kind: lk, ref_id: lr, x: lx, y: ly },
+         MouseValue::Atom { kind: rk, ref_id: rr, x: rx, y: ry }) => {
+            lk == rk && lr == rr && lx == rx && ly == ry
+        }
+        (MouseValue::Number(l), MouseValue::Number(r)) => l.to_bits() == r.to_bits(),
+        (MouseValue::Text(l), MouseValue::Text(r)) => l == r,
+        _ => false,
+    }
+}
+
+/// Call the client mouse proc when the DMB defines one; its default action is
+/// the atom proc, which we invoke directly when there is no client override.
+fn call_mouse_proc(
+    vm: &Vm<'_>,
+    client_id: u32,
+    player: Val,
+    name: &str,
+    object: Val,
+    location: Val,
+    control: &str,
+    params: &str,
+) -> Result<Val, String> {
+    let client = Val::object(client_id);
+    let args = vec![
+        object.clone(),
+        location.clone(),
+        Val { tag: 0x06, data: vm.alloc_string(control.to_owned()) },
+        Val { tag: 0x06, data: vm.alloc_string(params.to_owned()) },
+    ];
+    let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+    if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
+        vm.call_as(proc, args, 0, client, player)
+    } else {
+        atom_mouse_proc(vm, name, object, args[1..].to_vec(), player)
+    }
+}
+
+fn report_mouse_result(
+    vm: &Vm<'_>,
+    client: Val,
+    client_id: u32,
+    name: &str,
+    result: &Result<Val, String>,
+) {
+    if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+        let ready = vm.field_by_name(client, "fully_created")
+            .map(|v| v.truthy())
+            .unwrap_or(false);
+        eprintln!("[mouse] client={client_id} {name} fully_created={ready} result={result:?}");
+    }
+    if let Err(error) = result {
+        eprintln!("[mouse] {name} error: {error}");
+    }
+}
+
+fn dispatch_mouse(
+    vm: &Vm<'_>,
+    mouse: Vec<net::server::MouseInvocation>,
+    server: &net::server::Server,
+    hover: &mut HashMap<u64, HoverState>,
+) {
+    for invocation in mouse {
+        let Some(client_id) = server.vm_client_for(invocation.connection) else {
+            hover.remove(&invocation.connection);
+            eprintln!("[mouse] connection={} has no VM client", invocation.connection);
+            continue;
+        };
+        let client = Val::object(client_id);
+        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+            .unwrap_or(Val::null());
+        let command = invocation.command;
+        let over = mouse_value_val(
+            vm,
+            command.over.clone(),
+            invocation.self_ref,
+            client,
+            player,
+            &invocation.refs,
+        );
+        let location = mouse_value_val(
+            vm,
+            command.location,
+            invocation.self_ref,
+            client,
+            player,
+            &invocation.refs,
+        );
+        let control = command.control;
+        let params = command.params;
+
+        if command.sub == 8 {
+            let previous = hover.get(&invocation.connection).cloned();
+            let same = previous.as_ref().is_some_and(|state| {
+                same_mouse_value(&state.over, &command.over) && state.control == control
+            });
+            if same {
+                let state = previous.as_ref().unwrap();
+                if !mouse_value_is_null(&command.over) {
+                    let result = call_mouse_proc(
+                        vm, client_id, player, "MouseMove", state.object.clone(),
+                        location, &control, &params,
+                    );
+                    report_mouse_result(vm, client, client_id, "MouseMove", &result);
+                }
+                if let Some(state) = hover.get_mut(&invocation.connection) {
+                    state.object = over;
+                }
+            } else {
+                if let Some(state) = previous {
+                    let result = call_mouse_proc(
+                        vm, client_id, player.clone(), "MouseExited", state.object,
+                        location.clone(), &control, &params,
+                    );
+                    report_mouse_result(vm, client, client_id, "MouseExited", &result);
+                }
+                if mouse_value_is_null(&command.over) {
+                    hover.remove(&invocation.connection);
+                } else {
+                    let result = call_mouse_proc(
+                        vm, client_id, player, "MouseEntered", over.clone(),
+                        location, &control, &params,
+                    );
+                    report_mouse_result(vm, client, client_id, "MouseEntered", &result);
+                    hover.insert(invocation.connection, HoverState {
+                        over: command.over,
+                        object: over,
+                        control,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let name = match command.sub {
+            3 => "Click",
+            4 => "DblClick",
+            5 => "MouseUp",
+            6 => "MouseDown",
+            other => {
+                if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+                    eprintln!("[mouse] unhandled subtype {other:#x}");
+                }
+                continue;
+            }
+        };
+        // A click naming an obj/mob this connection does not hold is dropped
+        // rather than delivered with a null or foreign object.
+        if let net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. } = command.over {
+            if over.tag != 0x29 {
+                eprintln!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}");
+                continue;
+            }
+        }
+        let result = call_mouse_proc(
+            vm, client_id, player, name, over, location, &control, &params,
+        );
+        report_mouse_result(vm, client, client_id, name, &result);
+    }
+}
+
 /// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
@@ -500,23 +933,48 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
     if updates.is_empty() {
         return;
     }
-    let mut appid = server.world().map_or(5, |w| w.next_appid());
     let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
     let mut prepared = Vec::new();
     for object in updates {
         let client = Val { tag: 0x29, data: object };
         let verbs = net::wire::live_verb_ids(vm, client);
-        let Some(body) = server.world().and_then(|w| w.client_appearance_with_verbs(&verbs, appid)) else {
+        let Some((appid, body)) = server.client_appearance(&verbs) else {
             continue;
         };
-        prepared.push((object, appid, body, verbs.len()));
-        appid += 1;
+        prepared.push((object, appid, body, verbs));
     }
-    for (object, appid, body, count) in prepared {
+    for (object, appid, body, verbs) in prepared {
+        let count = verbs.len();
+        // Stock DD sends each verb definition before the appearance that first
+        // advertises it. Reassert them here; otherwise the client resolves the
+        // command once from the login burst and then drops it after the
+        // clientbind rebinds the desktop to this appearance.
+        server.send_client_verb_definitions(object, &verbs);
         if server.send_client_appearance(object, appid, &body) && trace {
             eprintln!("[verb] refreshed client={object} appid={appid} verbs={count}");
         }
     }
+}
+
+/// Apply VM map/appearance mutations to the long-lived wire scene. This is the
+/// only path that patches geometry after boot; it never rescans the VM into a
+/// full `WireWorld`.
+fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
+    let mutations = vm.take_map_mutations();
+    if !mutations.is_empty() {
+        let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
+        for mutation in mutations {
+            if trace {
+                eprintln!("[journal] {mutation:?}");
+            }
+            // The server reads positions from the live VM, so initial placement,
+            // detachment and repeated moves all converge on the current state;
+            // an arrow-key move's own frames are skipped there, not here.
+            server.apply_map_mutation(vm, mutation);
+        }
+    }
+    server.flush_object_deltas();
+    server.clear_key_moves();
 }
 
 /// Deliver the VM's queued client messages (browse, winset, output, ...) to the
@@ -567,6 +1025,18 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                         preview(title), preview(message), buttons
                     );
                 }
+                Outbound::Sound { clients, sound } => {
+                    eprintln!(
+                        "[out] sound res={:#x} channel={} volume={} targets={clients:?}",
+                        sound.resource_id, sound.channel, sound.volume
+                    );
+                }
+                Outbound::Flick { clients, object, kind, state } => {
+                    eprintln!(
+                        "[out] flick kind={kind} object={object} state={} targets={clients:?}",
+                        preview(state)
+                    );
+                }
             }
         }
         deliver_outbound(server, action);
@@ -612,8 +1082,13 @@ fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
 fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
     match action {
         Outbound::Output { clients, text, control } => {
-            let body = net::messages::output(&text, control.as_deref().unwrap_or(""));
-            server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
+            if let Some(control) = control {
+                let body = net::messages::output(&text, &control);
+                server.send_to_clients(&clients, net::messages::S2C_OUTPUT, &body);
+            } else {
+                let body = net::messages::output_text(&text);
+                server.send_to_clients(&clients, net::messages::S2C_TEXT_OUTPUT, &body);
+            }
         }
         Outbound::WinOutput { clients, text, control } => {
             let body = net::messages::output(&text, &control);
@@ -653,13 +1128,87 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
         Outbound::AlertRequest { client, id, message, title, buttons } => {
             server.send_alert_request(client, id, &message, &title, &buttons);
         }
+        Outbound::Sound { clients, sound } => {
+            let body = net::messages::sound_play(&sound);
+            server.send_to_clients(&clients, net::messages::S2C_SOUND, &body);
+        }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
+        }
+        Outbound::Flick { clients, object, kind, state } => {
+            server.send_flick(&clients, object, kind, &state);
         }
     }
 }
 
-fn build_server_config(path: &str, args: &[String], listen: &str) -> Option<net::server::ServerConfig> {
+/// The 0x003b category field is a tri-state: an unset var has DM's built-in
+/// `"Commands"` default, while an explicit `null` and an explicit `""` are
+/// distinct (stock sends an extra is-null byte for both).
+#[derive(Clone, Debug, PartialEq)]
+enum ClientVerbCategory {
+    Default,
+    Null,
+    Text(String),
+}
+
+impl ClientVerbCategory {
+    fn for_wire(&self) -> Option<&str> {
+        match self {
+            Self::Default => Some("Commands"),
+            Self::Null => None,
+            Self::Text(text) => Some(text),
+        }
+    }
+}
+
+/// Read `/client/var/default_verb_category` from the class override list. DM
+/// writes it as a TypeValue triple: `[var name string id, type, value]`. With no
+/// override, stock DD uses DM's built-in `"Commands"` default.
+fn client_default_verb_category(
+    strings: &[String],
+    string_raw: &[Vec<u8>],
+    overrides: Option<&[u32]>,
+) -> ClientVerbCategory {
+    let Some(name_id) = strings.iter().position(|s| s == "default_verb_category") else {
+        return ClientVerbCategory::Default;
+    };
+    let Some(overrides) = overrides else {
+        return ClientVerbCategory::Default;
+    };
+    let mut i = 0usize;
+    while i < overrides.len() {
+        let var_id = overrides[i] as usize;
+        i += 1;
+        let value = decode_value_val(overrides, &mut i);
+        if var_id != name_id {
+            continue;
+        }
+        return match value.tag {
+            0x00 => ClientVerbCategory::Null,
+            0x06 | 0x0d => {
+                if value.data == 0xffff {
+                    ClientVerbCategory::Null
+                } else {
+                    let text = string_raw
+                        .get(value.data as usize)
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                        .or_else(|| strings.get(value.data as usize).cloned())
+                        .unwrap_or_default();
+                    ClientVerbCategory::Text(text)
+                }
+            }
+            _ => ClientVerbCategory::Default,
+        };
+    }
+    ClientVerbCategory::Default
+}
+
+fn build_server_config(
+    path: &str,
+    args: &[String],
+    listen: &str,
+    default_verb_category: ClientVerbCategory,
+) -> Option<net::server::ServerConfig> {
     let addr = match parse_listen_addr(listen) {
         Some(a) => a,
         None => {
@@ -680,14 +1229,32 @@ fn build_server_config(path: &str, args: &[String], listen: &str) -> Option<net:
         config.hub = h.to_string();
     }
     config.skin = load_server_skin(dmb_path, args);
-    let (resources, stock_manifest) = load_server_resources(dmb_path, args);
+    let resources = load_server_resources(dmb_path, args);
     if config.skin.is_empty() {
-        if let Some(skin) = resources.iter().find(|r| r.name.ends_with("skin.dmf")) {
+        if let Some(skin) = resources.iter().find(|r| r.name.ends_with(".dmf")) {
             config.skin = String::from_utf8_lossy(&skin.data).into_owned();
         }
     }
+    // The client resolves the skin resource by this id, so take it from the
+    // DMB's kind-0 `.dmf` cache entry rather than guessing from the archive.
+    config.skin_id = resources
+        .iter()
+        .find(|r| r.kind == 0 && r.name.ends_with(".dmf"))
+        .map_or(0xffff_ffff, |r| r.id);
+    // Default the protocol flags to the DMB header, which is what stock DD
+    // reports. `--world-flags` overrides it for probes.
+    if option_value(args, "--world-flags").is_none() {
+        if let Ok(dmb) = fs::read(dmb_path) {
+            config.world_flags = binary::parse_header(&dmb).flags;
+        }
+    }
+    config.config_body = net::messages::world_config(
+        config.world_flags,
+        resources.len() as u32,
+        net::messages::BYOND_BUILD,
+        default_verb_category.for_wire(),
+    );
     config.resources = resources;
-    config.stock_manifest = stock_manifest;
     config.motd = option_values(args, "--motd").into_iter().map(str::to_string).collect();
     Some(config)
 }
@@ -698,17 +1265,15 @@ fn cstr_append(out: &mut Vec<u8>, value: &str) {
 }
 
 /// Build stock `0x0011` verb frames from this DMB's `/verb/` proc metadata.
-/// Unlike the captured login fixture, the proc id in each frame is already the
-/// index the VM dispatches, so no name/category remap is needed at click time.
-/// Stock argument descriptors are copied from the captured frame that mapped to
-/// the same proc; DreamSeeker uses them to build the verb prompt and to include
-/// the typed arguments in the `0x0002` invocation.
+/// The proc id in each frame is the index the VM dispatches, so no name or
+/// category remap is needed at click time. DreamSeeker uses the argument
+/// descriptors to build the verb prompt and to include typed arguments in the
+/// `0x0002` invocation.
 fn build_verb_frames(
     proc_infos: &[runtime::ProcInfo],
     strings: &[String],
     lists: &[Vec<u32>],
     verb_proc_ids: &std::collections::HashSet<usize>,
-    captured_tails: &HashMap<usize, Vec<u8>>,
 ) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     for (index, info) in proc_infos.iter().enumerate() {
@@ -728,20 +1293,28 @@ fn build_verb_frames(
         cstr_append(&mut body, name);
         cstr_append(&mut body, desc);
         cstr_append(&mut body, category);
-        if let Some(tail) = captured_tails.get(&index) {
-            body.extend_from_slice(tail);
-        } else {
-            // `ProcInfo.args` is a list index, not a count. The argument
-            // descriptor list stores four words per parameter.
-            let argc = lists.get(info.args)
-                .map_or(0, |v| v.len() / 4)
-                .min(usize::from(u8::MAX));
-            body.extend_from_slice(&[0xff, 0x00, 0x04]);
-            body.push(argc as u8);
-            for _ in 0..argc {
-                // Stock text argument: typemask=4, filter=0x7d, kind=1.
-                body.extend_from_slice(&[0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
-            }
+        // `ProcInfo.args` is a list index, not a count. The argument
+        // descriptor list stores four words per parameter.
+        let argc = lists.get(info.args)
+            .map_or(0, |v| v.len() / 4)
+            .min(usize::from(u8::MAX));
+        // The proc header carries the verb flags verbatim. `keyDown` and other
+        // `set instant`/`set hidden` verbs set 0x80, which adds an extended flag
+        // word; DreamSeeker uses it to decide that the verb is callable without
+        // a popup argument prompt.
+        body.extend_from_slice(&[info.head, info.src, info.flags]);
+        if info.flags & 0x80 != 0 {
+            body.extend_from_slice(&info.flags_ext.to_le_bytes());
+            body.push(info.ext_byte);
+        }
+        body.push(argc as u8);
+        let args = lists.get(info.args).map_or(&[][..], Vec::as_slice);
+        for arg in args.chunks_exact(4).take(argc) {
+            // Each DMB argument descriptor is four words; the first is the
+            // client's type mask (`as text` = 4, `as num` = 8, atoms = 1/2/32).
+            // With no explicit `in` clause stock sends the default view filter.
+            body.extend_from_slice(&(arg[0] as u32).to_le_bytes());
+            body.extend_from_slice(&[0x7d, 0x01]);
         }
         frames.push(body);
     }
@@ -752,9 +1325,9 @@ fn build_verb_frames(
 mod verb_frame_tests {
     use super::build_verb_frames;
     use crate::runtime::ProcInfo;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
-    fn proc_info() -> ProcInfo {
+    fn key_down_info() -> ProcInfo {
         ProcInfo {
             code: 0,
             locals: 0,
@@ -762,38 +1335,96 @@ mod verb_frame_tests {
             args: 2,
             waitfor: false,
             name: 1,
-            desc: 3,
+            desc: 2,
             verb_cat: 3,
+            head: 0xff,
+            src: 0,
+            flags: 0x80,
+            flags_ext: 0x285,
+            ext_byte: 0,
         }
     }
 
     #[test]
-    fn generated_tail_uses_argument_list_length() {
-        let strings = vec![String::new(), "OOC".into(), String::new()];
-        let lists = vec![Vec::new(), Vec::new(), vec![0, 0, 0, 0]];
+    fn generated_key_down_matches_stock_descriptor() {
+        let strings = vec![
+            String::new(),
+            "keyDown".into(),
+            String::new(),
+            String::new(),
+        ];
+        // The five DMB argument descriptors from TG's `/client/verb/keyDown`.
+        let args = [
+            [4, 32001, 22808, 0],
+            [8, 32001, 22809, 0],
+            [8, 32001, 22810, 0],
+            [8, 32001, 22811, 0],
+            [8, 32001, 22812, 0],
+        ]
+        .concat();
+        let lists = vec![Vec::new(), Vec::new(), args];
         let ids: HashSet<usize> = [0].into_iter().collect();
-        let frames = build_verb_frames(&[proc_info()], &strings, &lists, &ids, &HashMap::new());
+        let frames = build_verb_frames(&[key_down_info()], &strings, &lists, &ids);
         assert_eq!(frames.len(), 1);
-        let body = &frames[0];
-        // [id u16][unknown u16] then name, desc and category cstrings.
-        let tail_at = body.iter().enumerate().skip(4)
-            .filter(|(_, b)| **b == 0)
-            .nth(2)
-            .map(|(i, _)| i + 1)
-            .expect("three cstrings");
-        assert_eq!(&body[tail_at..], &[0xff, 0x00, 0x04, 0x01, 0x04, 0x00, 0x00, 0x00, 0x7d, 0x01]);
+
+        let mut expected = vec![
+            0x00, 0x00, // proc id
+            0x00, 0x00, // reserved
+        ];
+        expected.extend_from_slice(b"keyDown\0\0\0");
+        expected.extend_from_slice(&[
+            0xff, 0x00, 0x80, // head, src, flags
+            0x85, 0x02, 0x00, 0x00, // flagsExt
+            0x00, // extByte
+            0x05, // argc
+            0x04, 0x00, 0x00, 0x00, 0x7d, 0x01, // `_key as text`
+            0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // mousepos_x
+            0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // mousepos_y
+            0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // sizex
+            0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // sizey
+        ]);
+        assert_eq!(frames[0], expected);
+    }
+}
+
+#[cfg(test)]
+mod client_category_tests {
+    use super::{client_default_verb_category, ClientVerbCategory};
+
+    fn strings() -> Vec<String> {
+        vec![
+            "default_verb_category".into(),
+            "Commands".into(),
+            "Verbs".into(),
+        ]
+    }
+
+    fn string_raw() -> Vec<Vec<u8>> {
+        vec![b"".to_vec(), b"Commands".to_vec(), b"Verbs".to_vec()]
+    }
+
+    fn lookup(tag: u32, data: u32) -> ClientVerbCategory {
+        let overrides = vec![0, tag, data];
+        client_default_verb_category(&strings(), &string_raw(), Some(&overrides))
     }
 
     #[test]
-    fn captured_tail_wins_for_mapped_proc() {
-        let strings = vec![String::new(), "OOC".into(), String::new()];
-        let lists = vec![Vec::new(), Vec::new(), vec![0, 0, 0, 0]];
-        let ids: HashSet<usize> = [0].into_iter().collect();
-        let captured = vec![0xff, 0x00, 0x04, 0x01, 0x04, 0x00, 0x00, 0x00, 0x7d, 0x01];
-        let mut tails = HashMap::new();
-        tails.insert(0, captured.clone());
-        let frames = build_verb_frames(&[proc_info()], &strings, &lists, &ids, &tails);
-        assert!(frames[0].ends_with(&captured));
+    fn reads_string_default_from_dmb() {
+        assert_eq!(
+            lookup(6, 2),
+            ClientVerbCategory::Text("Verbs".to_string())
+        );
+        assert_eq!(lookup(6, 0), ClientVerbCategory::Text(String::new()));
+    }
+
+    #[test]
+    fn distinguishes_null_from_unset() {
+        assert_eq!(lookup(0, 0), ClientVerbCategory::Null);
+        assert_eq!(lookup(6, 0xffff), ClientVerbCategory::Null);
+        assert_eq!(
+            client_default_verb_category(&strings(), &string_raw(), None),
+            ClientVerbCategory::Default
+        );
     }
 }
 
@@ -849,7 +1480,16 @@ fn run() {
                 .collect()
         })
         .unwrap_or_default();
-    let quiet = args.iter().any(|a| a == "--quiet");
+    runtime::security::configure(&args);
+    // A live server should not spend its first seconds printing the entire DMB
+    // disassembly. DMB inspection tools still get the dump unless `--quiet` or
+    // server mode asks for silence; `--verbose` overrides both.
+    let server_mode = args.iter().any(|a| a == "--listen");
+    let quiet = (args.iter().any(|a| a == "--quiet") || server_mode)
+        && !args.iter().any(|a| a == "--verbose");
+    // Diagnostic harness: give every connecting client a human mob and start the
+    // Voidcrew Weird Route on it, without needing an admin verb or a live round.
+    let force_weird_route = args.iter().any(|a| a == "--force-weird-route");
     // A wire server must boot the DMB: desktop frames come from the VM, never
     // from captured fixtures.
     let boot = args.iter().any(|a| a == "--boot") || listen.is_some();
@@ -1109,6 +1749,7 @@ fn run() {
     let globals: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
     let mut var_names: Vec<u32> = Vec::new();
     let objects: Rc<RefCell<Vec<ObjSlot>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut next_created = 1u32;
     let lists_h: Rc<RefCell<Vec<Vec<Val>>>> = Rc::new(RefCell::new(Vec::new()));
     let assoc_h: Rc<RefCell<Vec<Assoc>>> = Rc::new(RefCell::new(Vec::new()));
     let class_paths: Vec<String> = layout
@@ -1129,10 +1770,13 @@ fn run() {
             let mut n = 0;
             for (i, c) in l.class_list.iter().enumerate() {
                 let path = class_paths.get(i).cloned().unwrap_or_default();
-                if path.starts_with("/datum/foo") || (!path.is_empty() && path.starts_with("/datum/controller/subsystem") && n < 6) {
+                if path.starts_with("/datum/foo")
+                    || (!path.is_empty() && path.starts_with("/datum/controller/subsystem") && n < 6)
+                {
                     eprintln!(
-                        "[cls] idx={} path={} init={} ivars={} vtable={} var_list={} ov={}",
-                        i, path, c.initializer, c.initialized_vars, c.var_table, c.var_list, c.overrides
+                        "[cls] idx={} path={} init={} ivars={} vtable={} var_list={} ov={} wdef={}",
+                        i, path, c.initializer, c.initialized_vars, c.var_table, c.var_list, c.overrides,
+                        c.wire_defaults
                     );
                     n += 1;
                 }
@@ -1154,7 +1798,6 @@ fn run() {
         lists.push(v);
     }
     println!("lists={} lists_end=0x{:x}", list_count, lr.p);
-
     if procs_off == 0 {
         return;
     }
@@ -1166,18 +1809,19 @@ fn run() {
         let name = pr.id(h.large);
         let desc = pr.id(h.large);
         let verb_cat = pr.id(h.large);
-        let _src_param = pr.u8();
-        let _src_kind = pr.u8();
+        let head_byte = pr.u8();
+        let src = pr.u8();
         let flags = pr.u8();
-        if flags >= 0x80 {
-            let _ = pr.u32();
-            let _ = pr.u8();
+        let mut flags_ext = 0;
+        let mut ext_byte = 0;
+        if flags & 0x80 != 0 {
+            flags_ext = pr.u32();
+            ext_byte = pr.u8();
         }
         let code = pr.id(h.large);
         let locals = pr.id(h.large);
         let args_ = pr.id(h.large);
         let words = lists.get(code as usize).map(|v| v.as_slice()).unwrap_or(&[]);
-        let head: Vec<String> = words.iter().take(16).map(|w| format!("{w:x}")).collect();
         let rp = strings.get(path_id as usize).cloned().unwrap_or_default();
         let rn = strings.get(name as usize).cloned().unwrap_or_default();
         if !quiet {
@@ -1204,6 +1848,11 @@ fn run() {
             name,
             desc,
             verb_cat,
+            head: head_byte,
+            src,
+            flags,
+            flags_ext,
+            ext_byte,
         });
     }
     let procs_end = pr.p;
@@ -1260,11 +1909,24 @@ fn run() {
         strings.push(system_type_text.to_string());
         string_raw.push(system_type_text.as_bytes().to_vec());
     }
+    // Engine defaults for built-in atom vars that the DMB doesn't carry as class
+    // overrides. Appending keeps every compiled string id stable.
+    for text in ["neuter", "32,32"] {
+        if !strings.iter().any(|s| s == text) {
+            strings.push(text.to_string());
+            string_raw.push(text.as_bytes().to_vec());
+        }
+    }
     // Frames share the immutable string table and the dynamic-string interner, so
     // field-level built-ins (mob key/ckey) can canonicalize text without a Vm.
     let strings = Rc::new(strings);
 
     let mut defaults: Vec<Vec<(u32, Val)>> = Vec::new();
+    // DMB encodes a list-valued class default as tag 0x3E carrying the class id of
+    // its first element. Instances materialise the real list from the initializer;
+    // a bare typepath read (and `initial()`) must expose an empty non-list sentinel
+    // instead, matching dd.exe. Keep the field ids so the VM can tell the two apart.
+    let mut list_defaults: Vec<Vec<(u32, u32)>> = Vec::new();
     let id_of = |name: &str| {
         strings.iter().position(|s| s == name).map_or(0xFFFF, |i| i as u32)
     };
@@ -1279,6 +1941,28 @@ fn run() {
     let layer_id = id_of("layer");
     let type_field = id_of("type");
     let verbs_id = id_of("verbs");
+    // Built-in atom vars whose defaults come from the engine rather than the DMB.
+    let neutral_gender = Val { tag: 0x06, data: id_of("neuter") };
+    let default_bounds = Val { tag: 0x06, data: id_of("32,32") };
+    let engine_num_defaults: &[(&str, f32)] = &[
+        ("invisibility", 0.0),
+        ("pixel_x", 0.0),
+        ("pixel_y", 0.0),
+        ("pixel_z", 0.0),
+        ("mouse_opacity", 1.0),
+    ];
+    // Built-in vars that only `/atom/movable` declares; turfs and areas have none.
+    let movable_num_defaults: &[(&str, f32)] = &[
+        ("glide_size", 0.0),
+        ("step_size", 32.0),
+        ("step_x", 0.0),
+        ("step_y", 0.0),
+        ("bound_x", 0.0),
+        ("bound_y", 0.0),
+        ("bound_width", 32.0),
+        ("bound_height", 32.0),
+        ("animate_movement", 1.0),
+    ];
     // BYOND seeds each object's `verbs` list from the verb procs declared on its
     // type and ancestors. The DMB stores those on the class's verb table, which
     // the class layout does not expose, so rebuild the inherited lists from the
@@ -1306,6 +1990,7 @@ fn run() {
             }
             chain.reverse();
             let mut map: HashMap<u32, Val> = HashMap::new();
+            let mut list_fields: HashMap<u32, u32> = HashMap::new();
             for &ci in &chain {
                 let c = &l.class_list[ci];
                 if c.var_list != 0xFFFF {
@@ -1316,6 +2001,11 @@ fn run() {
                             if vi < var_names.len() {
                                 let fid = var_names[vi];
                                 let val = globals.borrow().get(vi).copied().unwrap_or(Val::null());
+                                if val.tag == 0x3E {
+                                    list_fields.insert(fid, val.data);
+                                } else {
+                                    list_fields.remove(&fid);
+                                }
                                 map.insert(fid, val);
                             }
                             k += 2;
@@ -1330,6 +2020,11 @@ fn run() {
                             k += 1;
                             let val = remap_mob_type(decode_value_val(ov, &mut k), &l.mob_classes);
                             if vid < var_names.len() {
+                                if val.tag == 0x3E {
+                                    list_fields.insert(var_names[vid], val.data);
+                                } else {
+                                    list_fields.remove(&var_names[vid]);
+                                }
                                 map.insert(var_names[vid], val);
                             }
                         }
@@ -1369,6 +2064,34 @@ fn run() {
                         map.entry(id).or_insert(Val::num(value));
                     }
                 }
+                // The remaining engine defaults for built-in atom vars. These live
+                // in the class-default table, so instances still don't materialise
+                // them and `initial()` sees the same values as a fresh object.
+                let is_area = class_paths
+                    .get(i)
+                    .is_some_and(|p| p == "/area" || p.starts_with("/area/"));
+                let is_movable = class_paths
+                    .get(i)
+                    .is_some_and(|p| matches!(class_type_tag(p), 0x08 | 0x09));
+                let movable_defaults: &[(&str, f32)] = if is_movable { movable_num_defaults } else { &[] };
+                for (name, value) in engine_num_defaults.iter().chain(movable_defaults) {
+                    let id = id_of(name);
+                    if id != 0xFFFF {
+                        map.entry(id).or_insert(Val::num(*value));
+                    }
+                }
+                for (id, value) in [
+                    (id_of("luminosity"), Val::num(if is_area { 1.0 } else { 0.0 })),
+                    (id_of("gender"), neutral_gender),
+                ] {
+                    if id != 0xFFFF {
+                        map.entry(id).or_insert(value);
+                    }
+                }
+                let bounds_id = id_of("bounds");
+                if is_movable && bounds_id != 0xFFFF {
+                    map.entry(bounds_id).or_insert(default_bounds);
+                }
                 if dir_id != 0xFFFF {
                     // The class entry's own dir; SOUTH (2) is the default.
                     let dir = match l.class_list[i].dir { 0 => 2, d => d };
@@ -1394,7 +2117,14 @@ fn run() {
                     map.insert(verbs_id, Val { tag: 0x28, data: list_id });
                 }
             }
-            defaults.push(map.into_iter().collect());
+            // Rows are sorted so the read path can binary-search a missing
+            // instance field instead of scanning every inherited default.
+            let mut row: Vec<(u32, Val)> = map.into_iter().collect();
+            row.sort_unstable_by_key(|(id, _)| *id);
+            let mut fields: Vec<(u32, u32)> = list_fields.into_iter().collect();
+            fields.sort_unstable_by_key(|(field, _)| *field);
+            list_defaults.push(fields);
+            defaults.push(row);
         }
     }
     for row in defaults.iter_mut() {
@@ -1449,6 +2179,18 @@ fn run() {
         }
     }
     let parents_rc: Rc<Vec<u32>> = Rc::new(class_parents.clone());
+    // DMB-compiled appearance words, used only by the desktop wire layer. The
+    // VM must not apply these as runtime defaults: TG's initializer chain can
+    // overwrite them, and doing that here broke world boot.
+    let class_flags_rc: Rc<Vec<u32>> = Rc::new(
+        layout
+            .as_ref()
+            .map(|l| l.class_list.iter().map(|c| c.flags).collect())
+            .unwrap_or_default(),
+    );
+    let mob_vision_rc: Rc<Vec<Option<MobVision>>> = Rc::new(
+        layout.as_ref().map(|l| l.mob_vision.clone()).unwrap_or_default(),
+    );
     let class_tags_rc: Rc<Vec<u8>> = Rc::new(
         class_paths
             .iter()
@@ -1477,10 +2219,88 @@ fn run() {
         .as_ref()
         .map(|l| l.class_list.iter().map(|c| c.initializer).collect())
         .unwrap_or_default();
-    let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
+    let mut defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(Vec::new());
+    // Structural DMB class defaults, kept separate from the runtime defaults
+    // above because changing those also changes map/object initialization. The
+    // net layer consults these when a HUD atom leaves a var at its class value.
+    let dmb_defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(if let Some(l) = &layout {
+        // `initialized_vars` and `overrides` index the global var table. The
+        // class-local `var_table` instead stores string ids directly; TG keeps
+        // screen vars such as plane, glide_size and screen_loc there even when
+        // the other two tables are empty.
+        let var_name_id = |vi: usize| -> Option<u32> {
+            var_names.get(vi).copied()
+                .filter(|&sid| (sid as usize) < strings.len())
+                .or_else(|| strings.get(vi).map(|_| vi as u32))
+        };
+        let parse_table = |list_id: u32, direct_names: bool, map: &mut HashMap<u32, Val>| {
+            if list_id == 0xFFFF || list_id == u32::MAX {
+                return;
+            }
+            let Some(vals) = lists.get(list_id as usize) else { return };
+            let mut k = 0usize;
+            while k + 1 < vals.len() {
+                let vi = vals[k] as usize;
+                k += 1;
+                let val = remap_mob_type(decode_value_val(vals, &mut k), &l.mob_classes);
+                let name = if direct_names {
+                    strings.get(vi).map(|_| vi as u32)
+                } else {
+                    var_name_id(vi)
+                };
+                if let Some(name) = name {
+                    map.insert(name, val);
+                }
+            }
+        };
+        (0..l.class_list.len())
+            .map(|i| {
+                let mut chain: Vec<usize> = Vec::new();
+                let mut ci = i;
+                for _ in 0..64 {
+                    chain.push(ci);
+                    let p = l.class_list[ci].parent;
+                    if p != 0xFFFF && (p as usize) < l.class_list.len() {
+                        ci = p as usize;
+                    } else {
+                        break;
+                    }
+                }
+                chain.reverse();
+                let mut map: HashMap<u32, Val> = HashMap::new();
+                for ci in chain {
+                    let c = &l.class_list[ci];
+                    // Parsed before the DM tables so an explicit class value wins
+                    // while a built-in wire value still survives when nothing
+                    // materialised it on the live instance.
+                    parse_table(c.wire_defaults, false, &mut map);
+                    parse_table(c.initialized_vars, false, &mut map);
+                    parse_table(c.var_table, true, &mut map);
+                    parse_table(c.overrides, false, &mut map);
+                    if c.icon != 0xFFFF {
+                        map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
+                    }
+                    if c.icon_state != 0xFFFF {
+                        map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                    }
+                    if c.layer.is_finite() {
+                        map.insert(layer_id, Val::num(c.layer));
+                    }
+                }
+                map.into_iter().collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    });
+
     if let Some(p) = &progress { p.report("map_load", true, || serde_json::Value::Null); }
     let mut grid_turfs: Vec<u32> = Vec::new();
     let mut mapped_areas = Vec::new();
+    // Every map-loaded atom needs its generated class initializers run before DM
+    // code sees it. That is how BYOND materialises mutable list-valued defaults
+    // (for example an energy gun's `ammo_type`) into real per-instance lists.
+    let mut mapped_instances = Vec::new();
     let mut turf_pos_map: std::collections::HashMap<u32, (i32, i32, i32)> =
         std::collections::HashMap::new();
     let mut world_dims: (i32, i32, i32) = (255, 255, 1);
@@ -1531,10 +2351,14 @@ fn run() {
                             *area_ids.entry(*a).or_insert_with(|| {
                                 first_area_class.get_or_insert(class_id);
                                 let id = o.len() as u32;
-                                let mut fields: HashMap<_, _> = defaults[class_id as usize].iter().copied().collect();
+                                // Defaults are resolved lazily on read; only
+                                // materialize the identity vars of a mapped atom.
+                                let mut fields: HashMap<_, _> = HashMap::new();
                                 fields.insert(type_field, Val { tag: 0x0B, data: class_id });
-                                o.push(ObjSlot { class_id, fields });
+                                o.push(ObjSlot { class_id, fields: fields.into(), created: next_created });
+                                next_created += 1;
                                 mapped_areas.push((id, class_id));
+                                mapped_instances.push((id, class_id));
                                 areas += 1;
                                 id
                             })
@@ -1549,16 +2373,13 @@ fn run() {
                                 }
                                 turf_id = o.len() as u32;
                                 let mut fields: HashMap<u32, Val> = HashMap::new();
-                                if let Some(d) = defaults.get(val as usize) {
-                                    for (k, v) in d {
-                                        fields.insert(*k, *v);
-                                    }
-                                }
                                 fields.insert(type_field, Val { tag: 0x0A, data: val });
                                 if area != u32::MAX {
                                     fields.insert(loc_id_spatial, Val::object(area));
                                 }
-                                o.push(ObjSlot { class_id: val, fields });
+                                o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
+                                next_created += 1;
+                                mapped_instances.push((turf_id, val));
                                 *turf_hist.entry(val).or_insert(0) += 1;
                                 turfs += 1;
                             }
@@ -1592,18 +2413,16 @@ fn run() {
                             first_extra_class = Some(val);
                         }
                         let mut fields: HashMap<u32, Val> = HashMap::new();
-                        if let Some(d) = defaults.get(val as usize) {
-                            for (k, v) in d {
-                                fields.insert(*k, *v);
-                            }
-                        }
                         fields.insert(type_field, Val { tag, data: val });
                         if let Some(tid) = cell_turf.get(pos).copied() {
                             if tid != u32::MAX {
                                 fields.insert(loc_id_spatial, Val::object(tid));
                             }
                         }
-                        o.push(ObjSlot { class_id: val, fields });
+                        let extra_id = o.len() as u32;
+                        o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
+                        next_created += 1;
+                        mapped_instances.push((extra_id, val));
                         extras += 1;
                         extra_cells.push(pos);
                     }
@@ -1639,6 +2458,48 @@ fn run() {
             );
         }
     }
+    // dd.exe supplies an identity matrix for every atom's engine-owned
+    // `transform` var; the DMB does not store it. One shared matrix datum is
+    // enough here: the matrix procs mutate in place and assigning
+    // `atom.transform` creates a fresh matrix, so instances need only the
+    // default on read. Create it after DMB instances so their object ids stay.
+    let matrix_ids: Vec<u32> = ["a", "b", "c", "d", "e", "f"].iter().map(|n| id_of(n)).collect();
+    let mut matrix_fields = HashMap::new();
+    for (id, value) in matrix_ids.iter().zip([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]) {
+        if *id != 0xFFFF {
+            matrix_fields.insert(*id, Val::num(value));
+        }
+    }
+    let identity_matrix = {
+        let mut o = objects.borrow_mut();
+        let id = o.len() as u32;
+        o.push(ObjSlot { class_id: 0, fields: matrix_fields.into(), created: next_created });
+        next_created += 1;
+        id
+    };
+    let mut builtin_types_seed = HashMap::new();
+    builtin_types_seed.insert(
+        identity_matrix,
+        BuiltinType { tag: 0x24, path: "/matrix".to_owned() },
+    );
+    let transform_id = id_of("transform");
+    if transform_id != 0xFFFF {
+        for (i, row) in defaults.iter_mut().enumerate() {
+            let appearance_default = class_paths.get(i).is_some_and(|p| {
+                matches!(class_type_tag(p), 0x08..=0x0B)
+                    || p == "/image" || p.starts_with("/image/")
+                    || p == "/mutable_appearance" || p.starts_with("/mutable_appearance/")
+            });
+            if !appearance_default {
+                continue;
+            }
+            if let Err(at) = row.binary_search_by_key(&transform_id, |(id, _)| *id) {
+                row.insert(at, (transform_id, Val::object(identity_matrix)));
+            }
+        }
+    }
+    defaults_rc = Rc::new(defaults.clone());
+    let list_defaults_rc: Rc<Vec<Vec<(u32, u32)>>> = Rc::new(list_defaults.clone());
     let class_index: HashMap<String, u32> = class_paths
         .iter()
         .enumerate()
@@ -1848,6 +2709,9 @@ fn run() {
     let world_name = layout.as_ref().map_or(0xFFFF, |l| l.world_name);
     let tick_lag = layout.as_ref().filter(|l| l.tick_millis != 0)
         .map_or(1.0, |l| l.tick_millis as f32 / 100.0);
+    let tile_w = layout.as_ref().map_or(32, |l| l.tile_w);
+    let tile_h = layout.as_ref().map_or(32, |l| l.tile_h);
+    let map_format = layout.as_ref().map_or(0, |l| l.map_format);
     // world.params is always a list in dd.exe (empty without launch parameters).
     let world_params = {
         let mut lists = lists_h.borrow_mut();
@@ -1878,31 +2742,74 @@ fn run() {
         eprintln!("[layout] mobtypes={} non-mob entries={} {:?}", mob_classes.len(), bad.len(),
             &bad[..bad.len().min(8)]);
     }
+    // `world.view` is a compile-time constant: the DMB stores the view span in
+    // its world header. dd.exe normalises a square "WxH" span to its tile radius
+    // ("15x15" -> 7), which is what DM reads back from `world.view`.
+    let view_id = id_of("view");
+    let world_view = layout.as_ref().map(|l| {
+        let (w, h) = l.view_size;
+        if w == h {
+            Val::num(((w - 1) / 2) as f32)
+        } else {
+            // DD reports a rectangular compile-time view as text; a square one
+            // is normalized to its tile radius.
+            // The VM sets the text once it exists (`intern_world_text`).
+            Val::null()
+        }
+    });
+    let icon_size_id = id_of("icon_size");
+    let mut world_text_fields: Vec<(u32, String)> = Vec::new();
+    if let Some(l) = layout.as_ref()
+        && l.view_size.0 != l.view_size.1
+    {
+        world_text_fields.push((view_id, format!("{}x{}", l.view_size.0, l.view_size.1)));
+    }
+    if tile_w != tile_h {
+        world_text_fields.push((icon_size_id, format!("{tile_w}x{tile_h}")));
+    }
+    let mut world_fields = HashMap::from([
+        (id_of("name"), Val { tag: 0x06, data: world_name }),
+        (id_of("maxx"), Val::num(world_dims.0 as f32)),
+        (id_of("maxy"), Val::num(world_dims.1 as f32)),
+        (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
+        (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
+        (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
+        (id_of("port"), Val::num(0.0)),
+        (id_of("host"), Val { tag: 0x06, data: id_of("") }),
+        (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
+        (id_of("params"), world_params),
+        (id_of("map_format"), Val::num(map_format as f32)),
+        (icon_size_id, Val::num(tile_w as f32)),
+    ]);
+    if let Some(v) = world_view {
+        world_fields.insert(view_id, v);
+    }
     let world = Rc::new(WorldState {
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
+        mutations: RefCell::new(Vec::new()),
+        mutation_index: RefCell::new(HashMap::new()),
+        journal_enabled: Cell::new(false),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
+        tick_started: Cell::new(std::time::Instant::now()),
         log: Cell::new(CONSOLE_LOG),
-        fields: HashMap::from([
-            (id_of("name"), Val { tag: 0x06, data: world_name }),
-            (id_of("maxx"), Val::num(world_dims.0 as f32)),
-            (id_of("maxy"), Val::num(world_dims.1 as f32)),
-            (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
-            (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
-            (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
-            (id_of("port"), Val::num(0.0)),
-            (id_of("host"), Val { tag: 0x06, data: id_of("") }),
-            (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
-            (id_of("params"), world_params),
-        ]),
+        dynamic_fields: RefCell::new(HashMap::new()),
+        fields: world_fields,
         time_id: id_of("time"),
         timeofday_id: id_of("timeofday"),
         tick_lag_id: id_of("tick_lag"),
+        tick_usage_id: id_of("tick_usage"),
         fps_id: id_of("fps"),
         log_id: id_of("log"),
+        maxx_id: id_of("maxx"),
+        maxy_id: id_of("maxy"),
         maxz_id: id_of("maxz"),
         default_turf: layout.as_ref().map_or(0xffff, |l| l.world_turf),
         default_area: layout.as_ref().map_or(0xffff, |l| l.world_area),
+        tile_w,
+        tile_h,
+        map_format,
+        next_object_creation: Cell::new(next_created),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -1921,64 +2828,6 @@ fn run() {
         })
         .map(|(i, _)| i)
         .collect();
-    // TG registers both `/.../verb/foo` paths and ordinary proc paths through
-    // add_verb(), so match the captured UI's name/category against DMB proc
-    // metadata instead of trusting the capture's proc indices. Prefer a real
-    // /verb/ path when two procs advertise the same name (for example "Point To").
-    let mut verb_by_key: HashMap<(String, String), usize> = HashMap::new();
-    let mut verb_by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, info) in proc_infos.iter().enumerate() {
-        let name = strings.get(info.name as usize).cloned().unwrap_or_default();
-        if name.is_empty() {
-            continue;
-        }
-        let category = strings.get(info.verb_cat as usize).cloned().unwrap_or_default();
-        let is_verb_path = verb_proc_ids.contains(&i);
-        let key = (name.clone(), category);
-        match verb_by_key.get(&key).copied() {
-            Some(old) if !is_verb_path || verb_proc_ids.contains(&old) => {}
-            _ => {
-                verb_by_key.insert(key, i);
-            }
-        }
-        let candidates = verb_by_name.entry(name).or_default();
-        if is_verb_path && candidates.iter().all(|&old| !verb_proc_ids.contains(&old)) {
-            candidates.clear();
-            candidates.push(i);
-        } else if !candidates.contains(&i) {
-            candidates.push(i);
-        }
-    }
-    let mut verb_id_remap: HashMap<u16, usize> = HashMap::new();
-    let mut captured_tails_by_proc: HashMap<usize, Vec<u8>> = HashMap::new();
-    let mut captured_verbs = 0usize;
-    let mut missing_verbs: Vec<String> = Vec::new();
-    net::tg_login::for_each_verb_frame(|id, name, category, tail| {
-        captured_verbs += 1;
-        let key = (name.to_string(), category.to_string());
-        let mapped = verb_by_key.get(&key).copied().or_else(|| {
-            let candidates = verb_by_name.get(name)?;
-            (candidates.len() == 1).then_some(candidates[0])
-        });
-        match mapped {
-            Some(proc) => {
-                verb_id_remap.insert(id, proc);
-                captured_tails_by_proc.entry(proc).or_insert_with(|| tail.to_vec());
-            }
-            None if missing_verbs.len() < 16 => {
-                missing_verbs.push(format!("{name} [{category}]"));
-            }
-            None => {}
-        }
-    });
-    if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
-        eprintln!(
-            "[verb-map] captured={captured_verbs} mapped={} unmapped={} missing={:?}",
-            verb_id_remap.len(),
-            captured_verbs.saturating_sub(verb_id_remap.len()),
-            missing_verbs
-        );
-    }
     let mut proc_index = HashMap::new();
     let previous_proc: Vec<_> = proc_paths.iter().enumerate().map(|(i, path)| {
         let previous = proc_index.insert(path.clone(), i);
@@ -2020,7 +2869,7 @@ fn run() {
             regex_store: RegexStore::new(strings.as_slice()),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
@@ -2028,7 +2877,9 @@ fn run() {
             boot_audit: (headless_round.is_some() || !queue_trace.is_empty() || args.iter().any(|a| a == "--boot-audit")).then(Default::default),
             var_names: &var_names,
             world: world.clone(),
+            large_ids: h.large,
             mob_classes,
+            mob_vision: mob_vision_rc.clone(),
             lists: &lists,
             procs: &proc_infos,
             len_id: strings
@@ -2055,6 +2906,7 @@ fn run() {
             opacity_id,
             view_size,
             parents_rc: parents_rc.clone(),
+            class_flags_rc: class_flags_rc.clone(),
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
             globals: globals.clone(),
@@ -2075,7 +2927,10 @@ fn run() {
             type_order: &type_order,
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
+            class_list_defaults: list_defaults_rc.clone(),
+            dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
+            wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
@@ -2087,9 +2942,13 @@ fn run() {
             rng: Cell::new(0x2545F4914F6CDD1D),
             dyn_strings: Rc::new(RefCell::new(Vec::new())),
             intern: Rc::new(RefCell::new(HashMap::new())),
+            static_string_ids: std::cell::OnceCell::new(),
+            string_cache: RefCell::new(HashMap::new()),
+            class_index: RefCell::new(HashMap::new()),
             base_dir: base_dir.clone(),
             cur_proc: Cell::new(usize::MAX),
             call_stack: RefCell::new(Vec::new()),
+            debug: DebugFlags::from_env(),
             lenient: false,
             serve: false,
             gv_newop_seen: Cell::new(0),
@@ -2112,12 +2971,20 @@ fn run() {
             master_completed: Cell::new(None),
             proc_calls: Cell::new(0),
             type_field,
+            builtin_types: RefCell::new(builtin_types_seed.clone()),
+            shared_transform: Cell::new(identity_matrix),
+            transform_id,
+            savefiles: RefCell::new(HashMap::new()),
+            savefile_paths: RefCell::new(HashMap::new()),
+            last_savefile_slot: RefCell::new(None),
+            config_sets: RefCell::new(HashMap::new()),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
             missing: RefCell::new(std::collections::HashSet::new()),
         };
+        intern_world_text(&vm, &world_text_fields);
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
@@ -2139,12 +3006,15 @@ fn run() {
             } else {
                 println!("BOOT no /world/Genesis proc");
             }
+            vm.boot_progress("mapped_atom_initializers", true, None);
+            for &(id, class_id) in &mapped_instances {
+                if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
+                    eprintln!("BOOT mapped atom initializer error: {error}");
+                }
+            }
             vm.boot_progress("mapped_area_constructors", true, None);
             for &(id, class_id) in &mapped_areas {
                 let area = Val::object(id);
-                if let Err(error) = vm.run_initializers(class_id, area, 0) {
-                    eprintln!("BOOT mapped area initializer error: {error}");
-                }
                 if let Some(new) = vm.find_new_proc(class_id) {
                     if let Err(error) = vm.call(new, Vec::new(), 0, area) {
                         eprintln!("BOOT mapped area New error: {error}");
@@ -2168,7 +3038,8 @@ fn run() {
             if let Some(listen) = listen.as_deref() {
                 // The wire snapshot still needs one representative mob, but
                 // login now creates a separate real client and mob in the VM.
-                if let Some(player_id) = ensure_listen_player(&vm) {
+                let preview_mob = ensure_listen_player(&vm);
+                if let Some(player_id) = preview_mob {
                     vm.drain();
                     let class_path = vm.objects.borrow()
                         .get(player_id as usize)
@@ -2179,24 +3050,56 @@ fn run() {
                 } else {
                     eprintln!("[net] no /mob class found for VM snapshot");
                 }
-                let Some(mut config) = build_server_config(path, &args, listen) else { return };
-                config.own_login = std::env::var_os("RUSTYOND_OWN_LOGIN").is_some();
-                if config.own_login {
-                    config.verb_frames = build_verb_frames(
-                        &proc_infos,
-                        strings.as_slice(),
-                        &lists,
-                        &verb_proc_ids,
-                        &captured_tails_by_proc,
-                    );
-                    eprintln!(
-                        "[net] own login: skin={} bytes, verb frames={}",
-                        config.skin.len(),
-                        config.verb_frames.len()
-                    );
+                let client_class = class_paths.iter().position(|path| path == "/client");
+                let override_list = client_class
+                    .and_then(|index| layout.as_ref()?.class_list.get(index))
+                    .map(|class| class.overrides)
+                    .filter(|&id| id != 0xFFFF);
+                let default_verb_category = client_default_verb_category(
+                    &strings,
+                    &string_raw,
+                    override_list.and_then(|id| lists.get(id as usize).map(Vec::as_slice)),
+                );
+                let Some(mut config) = build_server_config(path, &args, listen, default_verb_category)
+                else { return };
+                config.verb_frames = build_verb_frames(
+                    &proc_infos,
+                    strings.as_slice(),
+                    &lists,
+                    &verb_proc_ids,
+                );
+                let all_proc_ids: std::collections::HashSet<usize> = (0..proc_infos.len()).collect();
+                config.verb_definitions = build_verb_frames(
+                    &proc_infos,
+                    strings.as_slice(),
+                    &lists,
+                    &all_proc_ids,
+                ).into_iter().filter_map(|frame| {
+                    let id = u16::from_le_bytes([frame[0], frame[1]]);
+                    Some((id, frame))
+                }).collect();
+                // The world-defaults tail holds the string id of the compiled
+                // `/client/script`; the text itself lives in the DMB string
+                // table. Stock DD sends it with a cstring + `\0\n\0` tail.
+                let script_id = layout.as_ref().and_then(|l| l.client_script);
+                let mut script = script_id
+                    .and_then(|id| string_raw.get(id as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                if !script.is_empty() {
+                    script.extend_from_slice(b"\0\n\0");
                 }
+                config.client_script = script;
+                eprintln!(
+                    "[net] generated login: skin={} bytes, script id={:?}, script={} bytes, verb frames={}",
+                    config.skin.len(),
+                    script_id,
+                    config.client_script.len(),
+                    config.verb_frames.len()
+                );
                 let addr = config.listen;
-                let snapshot = net::wire::from_vm(&vm, &config.resources);
+                let wire_resources = config.resources.clone();
+                let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
                     snapshot.width, snapshot.height, snapshot.depth,
@@ -2211,20 +3114,51 @@ fn run() {
                     }
                 };
                 server.set_world(snapshot);
+                // World creation and boot defaults are already represented by
+                // the snapshot; only later VM work belongs to the journal.
+                vm.world.enable_journal();
                 // A client proc error is reported like a normal runtime error,
                 // not used to tear down the server.
                 vm.serve = true;
                 eprintln!("[net] listening on {addr}");
                 // A full DM tick on tgstation is far slower than a network poll
-                // and would starve the handshake/world burst. The desktop wire
-                // snapshot is static after boot; ticks are opt-in for worlds
-                // that explicitly need them.
+                // and would starve the handshake/world burst, so ticks are
+                // opt-in. The first snapshot is taken before MC initialization,
+                // when TG has only its static 17x30 DMB grid; later
+                // `world.maxx/maxy/maxz` changes are journaled and rebase that
+                // same wire scene in place.
                 let drive_vm_ticks = args.iter().any(|a| a == "--ticks");
+                // Diagnostic harness: create one synthetic forced client after MC
+                // completes, so the Weird Route can be checked without a live
+                // DreamSeeker. Production logins still come from the wire.
+                let local_force_login =
+                    args.iter().any(|a| a == "--local-force-login") && force_weird_route;
+                let mut local_login_done = false;
+                let mut pending_force_routes: Vec<(Val, Val)> = Vec::new();
+                let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
                 loop {
                     if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
                         eprintln!("[net] server error: {e}");
                         break;
+                    }
+                    // One VM tick per `world.tick_lag` (deciseconds), read each
+                    // time because DM code may change `world.fps` at runtime.
+                    let tick_interval = std::time::Duration::from_secs_f64(
+                        (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
+                    );
+                    if drive_vm_ticks && last_tick.elapsed() >= tick_interval {
+                        vm.drain();
+                        vm.advance_tick();
+                        vm.drain();
+                        launch_pending_routes(&vm, &mut pending_force_routes);
+                        vm.log_memory("serve-tick");
+                        flush_map_mutations(&mut server, &vm);
+                        sync_client_views(&vm, &mut server, &wire_resources);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
+                        last_tick = std::time::Instant::now();
                     }
                     // A dropped connection runs the DMB's `/client/Del` and the
                     // built-in detach, which calls `mob.Logout()` and leaves the
@@ -2235,20 +3169,63 @@ fn run() {
                             vm.client_gone(client);
                         }
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
+                    }
+                    if local_force_login && !local_login_done && vm.master_completed.get().is_some() {
+                        local_login_done = true;
+                        eprintln!("[force] diagnostic local login after master_completed");
+                        let login = net::server::ClientLogin {
+                            connection: u64::MAX,
+                            index: usize::MAX,
+                            ckey: "Guest".to_owned(),
+                            addr: "127.0.0.1:0".parse().unwrap(),
+                            build: 516,
+                            computer_id: "0".to_owned(),
+                        };
+                        let _ = start_client(&vm, &login, true, true);
+                        vm.drain();
+                        flush_map_mutations(&mut server, &vm);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
                     }
                     // Each login gets its own `/client` and its own mob. Bind the
                     // object before running New so winset/winget output reaches
                     // the connection that asked for it.
                     for login in server.take_logins() {
-                        if let Some(client_id) = start_client(&vm, &login) {
+                        let route_ready = vm.master_completed.get().is_some();
+                        if let Some(client_id) = start_client(&vm, &login, force_weird_route, route_ready) {
+                            if force_weird_route && !route_ready {
+                                let client = Val::object(client_id);
+                                if let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
+                                    pending_force_routes.push((client, mob));
+                                }
+                            }
+                            // Generate the HUD before releasing the world burst:
+                            // `set_vm_player` can send it immediately. Its ids
+                            // must continue the current world snapshot.
+                            server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
+                            // Stock DD centres the viewport on the client's own
+                            // mob, not on the snapshot's pre-login placeholder.
+                            // `bind_vm_mob` (below) records that position and
+                            // releases a world burst held back until now.
                             if !server.bind_vm_client(login.connection, client_id) {
                                 eprintln!("[net] connection={} gone before client bind", login.connection);
+                            } else if let Some(target) = client_view_target(&vm, client_id) {
+                                // A mob in a container binds to the outermost
+                                // turf and one in nullspace to the fallback view,
+                                // so the burst is never held back forever.
+                                server.bind_vm_mob(&vm, login.connection, target);
                             }
+                            // The world burst just bound the boot snapshot's
+                            // placeholder player. Override it immediately with
+                            // the VM mob that actually owns this client.
+                            sync_player_identities(&vm, &mut server, &wire_resources);
                         } else {
                             eprintln!("[net] no /client class for connection={}", login.connection);
                         }
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -2259,11 +3236,36 @@ fn run() {
                         for (req, value) in replies {
                             vm.resolve_winget(req, &value);
                         }
+                        flush_map_mutations(&mut server, &vm);
+                        sync_client_views(&vm, &mut server, &wire_resources);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
+                    }
+                    let moves = server.take_moves();
+                    if !moves.is_empty() {
+                        dispatch_moves(&vm, moves, &mut server);
+                        vm.drain();
+                        flush_map_mutations(&mut server, &vm);
+                        sync_client_views(&vm, &mut server, &wire_resources);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
                     }
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
-                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids, &verb_id_remap);
+                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
+                        flush_map_mutations(&mut server, &vm);
+                        sync_client_views(&vm, &mut server, &wire_resources);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
+                    }
+                    let mouse = server.take_mouse();
+                    if !mouse.is_empty() {
+                        dispatch_mouse(&vm, mouse, &server, &mut hover_state);
+                        vm.drain();
+                        flush_map_mutations(&mut server, &vm);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -2271,16 +3273,11 @@ fn run() {
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
+                        sync_client_views(&vm, &mut server, &wire_resources);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
-                    }
-                    if drive_vm_ticks && last_tick.elapsed() >= std::time::Duration::from_millis(100) {
-                        vm.drain();
-                        vm.advance_tick();
-                        vm.drain();
-                        flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
-                        last_tick = std::time::Instant::now();
                     }
                 }
                 return;
@@ -2291,6 +3288,7 @@ fn run() {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
                         vm.drain();
                         vm.advance_tick();
+                        vm.log_memory("boot-tick");
                     }
                     if let Some(tick) = vm.master_completed.get() {
                         vm.boot_progress("master_ready", true, None);
@@ -2393,7 +3391,7 @@ fn run() {
             regex_store: RegexStore::new(strings.as_slice()),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
@@ -2401,7 +3399,9 @@ fn run() {
             boot_audit: None,
             var_names: &var_names,
             world,
+            large_ids: h.large,
             mob_classes,
+            mob_vision: mob_vision_rc.clone(),
             lists: &lists,
             procs: &proc_infos,
             len_id: strings
@@ -2428,6 +3428,7 @@ fn run() {
             opacity_id,
             view_size,
             parents_rc: parents_rc.clone(),
+            class_flags_rc: class_flags_rc.clone(),
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
             globals: globals.clone(),
@@ -2448,7 +3449,10 @@ fn run() {
             type_order: &type_order,
             proc_paths: &proc_paths,
             class_defaults: defaults_rc.clone(),
+            class_list_defaults: list_defaults_rc.clone(),
+            dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(Vec::new()),
+            wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
@@ -2460,9 +3464,13 @@ fn run() {
             rng: Cell::new(0x2545F4914F6CDD1D),
             dyn_strings: Rc::new(RefCell::new(Vec::new())),
             intern: Rc::new(RefCell::new(HashMap::new())),
+            static_string_ids: std::cell::OnceCell::new(),
+            string_cache: RefCell::new(HashMap::new()),
+            class_index: RefCell::new(HashMap::new()),
             base_dir: base_dir.clone(),
             cur_proc: Cell::new(usize::MAX),
             call_stack: RefCell::new(Vec::new()),
+            debug: DebugFlags::from_env(),
             lenient: false,
             serve: false,
             gv_newop_seen: Cell::new(0),
@@ -2485,12 +3493,20 @@ fn run() {
             master_completed: Cell::new(None),
             proc_calls: Cell::new(0),
             type_field,
+            builtin_types: RefCell::new(builtin_types_seed.clone()),
+            shared_transform: Cell::new(identity_matrix),
+            transform_id,
+            savefiles: RefCell::new(HashMap::new()),
+            savefile_paths: RefCell::new(HashMap::new()),
+            last_savefile_slot: RefCell::new(None),
+            config_sets: RefCell::new(HashMap::new()),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
             missing: RefCell::new(std::collections::HashSet::new()),
         };
+        intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
         }

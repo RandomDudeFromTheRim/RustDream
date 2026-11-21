@@ -10,7 +10,7 @@
 
 use super::bytes::{Reader, Writer};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AppearanceParams<'a> {
     pub template: &'a [u8],
     pub id: u32,
@@ -22,6 +22,78 @@ pub struct AppearanceParams<'a> {
     pub layer: Option<f32>,
     /// Verb proc ids advertised in the appearance's narrow verb list.
     pub verbs: &'a [u16],
+    /// Override the template's atom-type flags, used by HUD appearances.
+    pub aflags: Option<u32>,
+    /// Override the template's empty `screen_loc` for HUD appearances.
+    pub screen_loc: Option<&'a str>,
+    /// Non-default appearance vars encoded after `screen_loc`.
+    pub vars: Option<&'a AppearanceVars<'a>>,
+}
+
+/// The variable-tail payload of a `0x0026` appearance. Fugue's decoder names
+/// the widths, and stock captures pin the meaning of the bits we emit here.
+#[derive(Clone, Debug, Default)]
+pub struct AppearanceVars<'a> {
+    pub alpha: Option<u8>,
+    pub invisibility: Option<u8>,
+    /// `pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`.
+    pub pixel: Option<[i16; 4]>,
+    pub glide_size: Option<f32>,
+    /// The six DM matrix components, in wire order.
+    pub transform: Option<[f32; 6]>,
+    /// RGBA bytes.
+    pub color: Option<[u8; 4]>,
+    pub blend_mode: Option<u8>,
+    pub plane: Option<i16>,
+    /// `TILE_MOVER` is carried as its own variable-tail bit, not in `aflags`.
+    pub tile_mover: bool,
+    pub render_source: &'a str,
+    pub render_target: &'a str,
+}
+
+impl AppearanceVars<'_> {
+    fn mask(&self) -> u32 {
+        let mut mask = 0u32;
+        if self.alpha.is_some() { mask |= 0x0001 }
+        if self.invisibility.is_some() { mask |= 0x0004 }
+        if self.pixel.is_some() { mask |= 0x0008 }
+        if self.glide_size.is_some() { mask |= 0x0010 }
+        if self.transform.is_some() { mask |= 0x0020 }
+        if self.color.is_some() { mask |= 0x0040 }
+        if self.blend_mode.is_some() { mask |= 0x0100 }
+        if self.plane.is_some() { mask |= 0x0200 }
+        if self.tile_mover { mask |= 0x4000 }
+        if !self.render_source.is_empty() || !self.render_target.is_empty() { mask |= 0x1000 }
+        mask
+    }
+
+    fn write(&self, w: &mut Writer) {
+        let mask = self.mask();
+        // The first mask byte doubles as the width marker: any mask above 0x7f
+        // is written as a u32 with 0x80 set, which the client reads back in
+        // place. Bit 0x80 is only that marker, not a payload of its own.
+        if mask > 0x7f {
+            w.u32le(mask | 0x80);
+        } else {
+            w.u8(mask as u8);
+        }
+        if let Some(alpha) = self.alpha { w.u8(alpha); }
+        if let Some(invisibility) = self.invisibility { w.u8(invisibility); }
+        if let Some(pixel) = self.pixel {
+            for value in pixel { w.u16le(value as u16); }
+        }
+        if let Some(glide) = self.glide_size { w.u32le(glide.to_bits()); }
+        if let Some(transform) = self.transform {
+            for value in transform { w.u32le(value.to_bits()); }
+        }
+        if let Some(color) = self.color { w.raw(&color); }
+        if let Some(blend) = self.blend_mode { w.u8(blend); }
+        if let Some(plane) = self.plane { w.u16le(plane as u16); }
+        if mask & 0x1000 != 0 {
+            w.cstr(self.render_source).cstr(self.render_target);
+        }
+        if self.tile_mover { w.u8(1); }
+    }
 }
 
 fn head_and_tail(template: &[u8]) -> Option<(&[u8], u8)> {
@@ -47,8 +119,11 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     // the template so the stock renderer treats the atom the same way.
     tail[9] = p.dir;
 
-    // The layer is the last f32 before a small type-specific trailer. Areas
-    // carry three trailing bytes; every other captured kind carries two.
+    // Tail offsets: 9 is the direction, 10..14 the atom-type flags, 21..23 the
+    // verb count. The layer is the last f32 before `screen_loc` and the var mask.
+    if let Some(aflags) = p.aflags {
+        tail[10..14].copy_from_slice(&aflags.to_le_bytes());
+    }
     let trailer = if tail.ends_with(&[0x00, 0x02, 0x01]) { 3 } else { 2 };
     let layer_at = tail.len().checked_sub(4 + trailer)?;
     if let Some(layer) = p.layer {
@@ -74,14 +149,32 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     for &verb in p.verbs {
         w.u32le(u32::from(verb));
     }
-    w.raw(&tail[23..]);
+    if p.screen_loc.is_some() || p.vars.is_some() {
+        let empty = AppearanceVars::default();
+        let vars = p.vars.unwrap_or(&empty);
+        w.raw(&tail[23..layer_at + 4]);
+        w.cstr(p.screen_loc.unwrap_or(""));
+        vars.write(&mut w);
+    } else {
+        w.raw(&tail[23..]);
+    }
     Some(w.into_vec())
 }
 
-/// Short label stock DS puts after icon_state: the icon state's first byte, or
-/// the atom name's first byte when the atom has no icon state.
-pub fn short_label(icon_state: &str, name: &str) -> String {
-    let source = if icon_state.is_empty() { name } else { icon_state };
+/// Short label stock DS puts after `icon_state`.
+///
+/// Mob records use the icon state when it exists; turf, area and obj records
+/// use the atom's name. This is why a turf named `alpha` with `icon_state =
+/// "floor"` is labelled `a`, while a mob named `Astelyth` with `icon_state =
+/// "player"` is labelled `p`.
+pub fn short_label(kind: u8, icon_state: &str, name: &str) -> String {
+    let source = if kind == 0x08 && !icon_state.is_empty() {
+        icon_state
+    } else if !name.is_empty() {
+        name
+    } else {
+        icon_state
+    };
     source.chars().next().map(|c| c.to_string()).unwrap_or_default()
 }
 
@@ -93,6 +186,7 @@ mod tests {
     fn check(template: &[u8], id: u32, name: &str, icon: u32, state: &str, short: &str, dir: u8, layer: f32) {
         let got = appearance(&AppearanceParams {
             template, id, name, icon, icon_state: state, short, dir, layer: Some(layer), verbs: &[],
+            ..Default::default()
         }).unwrap();
         assert_eq!(got.as_slice(), template, "id {id} name {name:?}");
     }
@@ -115,9 +209,29 @@ mod tests {
     }
 
     #[test]
+    fn hud_appearance_carries_screen_loc() {
+        let got = appearance(&AppearanceParams {
+            template: world::APP_OBSTACLE,
+            id: 8,
+            name: "test",
+            icon: 0,
+            icon_state: "floor",
+            short: "f",
+            dir: 2,
+            layer: Some(20.0),
+            aflags: Some(0x204),
+            screen_loc: Some("1,1"),
+            ..Default::default()
+        }).unwrap();
+        assert!(got.ends_with(&[0x00, 0x00, 0xa0, 0x41, b'1', b',', b'1', 0x00, 0x00]));
+    }
+
+    #[test]
     fn short_label_matches_stock() {
-        assert_eq!(short_label("player", "Astelyth"), "p");
-        assert_eq!(short_label("", "client"), "c");
+        assert_eq!(short_label(0x08, "player", "Astelyth"), "p");
+        assert_eq!(short_label(0x08, "", "client"), "c");
+        assert_eq!(short_label(0x0a, "floor", "alpha"), "a");
+        assert_eq!(short_label(0x0b, "", "area"), "a");
     }
 
     #[test]
@@ -132,6 +246,7 @@ mod tests {
             dir: 2,
             layer: Some(0.0),
             verbs: &[0x1234, 0x5678],
+            ..Default::default()
         }).unwrap();
         // The tail starts at byte 19 in APP_CLIENT, so the verb count is at 40.
         assert_eq!(&got[40..42], &2u16.to_le_bytes());
