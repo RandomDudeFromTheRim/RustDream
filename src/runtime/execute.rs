@@ -2609,8 +2609,26 @@ impl<'a> Vm<'a> {
                         v.tag == 0x28
                     } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
                         self.is_object_type(f, v, ty)
+                    } else if ty.tag == 0x29 {
+                        // DM allows an object instance as `Type`: it means that
+                        // object's class, not "any non-null value". TG relies on
+                        // this for isappearance(), whose second argument is the
+                        // magic /image instance.
+                        let expected = f.objects.borrow().get(ty.data as usize)
+                            .map(|o| Val { tag: 0x20, data: o.class_id as u32 })
+                            .unwrap_or_else(Val::null);
+                        self.is_object_type(f, v, expected)
+                    } else if ty.tag == super::appearance::APPEARANCE {
+                        // An appearance used as `Type` matches /image values in
+                        // dd.exe (isappearance()'s magic image detector).
+                        let image = self.class_paths.iter().position(|p| p == "/image")
+                            .map(|id| Val { tag: 0x20, data: id as u32 })
+                            .unwrap_or_else(Val::null);
+                        self.is_object_type(f, v, image)
                     } else {
-                        v.tag != 0
+                        // A null or non-type `Type` never matches. BYOND's
+                        // istype(mob, null) is 0, not "any non-null value".
+                        false
                     };
                     if self.debug.stage && self.gv_newop_seen.get() < 200 && pc - 1 > 1200 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
@@ -4275,7 +4293,8 @@ impl<'a> Vm<'a> {
             .unwrap_or_else(Val::null)
     }
 
-    fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
+    pub(crate) fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
+        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             return false;
         }
         // A built-in datum (`/sound`, `/savefile`, ...) has no class id; its
