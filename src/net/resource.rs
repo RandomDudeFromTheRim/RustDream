@@ -20,6 +20,7 @@ pub fn res_id(data: &[u8]) -> u32 {
 }
 
 /// Thomas Wang 32-bit integer hash (the resource payload cipher's feedback).
+#[cfg(test)]
 pub fn wang_hash32(mut k: u32) -> u32 {
     k = k.wrapping_add(0x7ed55d16).wrapping_add(k << 12);
     k = (k ^ 0xc761c23c) ^ (k >> 19);
@@ -31,6 +32,7 @@ pub fn wang_hash32(mut k: u32) -> u32 {
 
 /// Length-preserving resource payload cipher. Both directions feed the CIPHERTEXT
 /// byte back into the state, so encode/decode differ only in which buffer is XORed.
+#[cfg(test)]
 pub fn encode_resource(src: &[u8], id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
     let mut s = id;
@@ -42,6 +44,7 @@ pub fn encode_resource(src: &[u8], id: u32) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub fn decode_resource(wire: &[u8], id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(wire.len());
     let mut s = id;
@@ -118,15 +121,6 @@ pub fn build_bundle(files: &[BundleFile]) -> Vec<u8> {
     gzip_stored(&plain)
 }
 
-/// 0x009f OFFER (packet 0). `total` counts packets including the offer.
-pub fn make_offer(rid: u32, total: u32, size: u32, kind: u8, name: &str, params: &str) -> Vec<u8> {
-    let mut w = Writer::with_capacity(34 + name.len() + params.len());
-    w.u32le(rid).u32le(0xffff_ffff).u32le(0).u32le(total);
-    w.u8(1).u32le(size).u8(kind);
-    w.cstr(name).cstr(params);
-    w.finish()
-}
-
 /// 0x009f DATA packet (packet >= 1), with the already-enciphered payload.
 pub fn make_data(rid: u32, pkt: u32, total: u32, offset: u32, payload: &[u8]) -> Vec<u8> {
     let mut w = Writer::with_capacity(20 + payload.len());
@@ -136,6 +130,7 @@ pub fn make_data(rid: u32, pkt: u32, total: u32, offset: u32, payload: &[u8]) ->
 }
 
 /// c2s pull for the next packet of a `load_rsc` bundle.
+#[cfg(test)]
 pub fn make_pull(rid: u32, next_pkt: u32) -> Vec<u8> {
     let mut w = Writer::with_capacity(13);
     w.u32le(rid).u32le(0xffff_ffff).u8(0).u32le(next_pkt);

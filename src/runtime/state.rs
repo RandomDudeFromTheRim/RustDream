@@ -366,11 +366,6 @@ pub(crate) struct Frame {
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
     pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
-    /// Compile-time defaults read structurally from each class's DMB
-    /// `initialized_vars` list. Unlike `class_defaults`, this is not applied to
-    /// runtime objects; the net layer uses it when a HUD object leaves a var at
-    /// its class default (for example `screen_loc` and `appearance_flags`).
-    pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) strings: Rc<Vec<String>>,
     pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
     pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
@@ -1523,10 +1518,6 @@ pub(crate) fn alloc_creation_seq(world: &WorldState) -> u32 {
 
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 
-/// ObjSlots hold regular DMB classes; `/sound` is a built-in datum with its own
-/// tag, so give it a class id outside the class table.
-pub(crate) const SOUND_CLASS_TAG: u32 = u32::MAX - 1;
-
 /// Class id of a `/client` in a world whose DMB never declares `/client` (no
 /// procs or vars on it). BYOND still gives every connection a client object;
 /// this id sits outside the class table like `DELETED_CLASS`, so lookups find
@@ -1863,8 +1854,6 @@ pub(crate) struct Vm<'a> {
     /// `v >> f["key"]`, `f.ExportText("key")`), and TG's `icon2base64()` relies
     /// on the icon-into-savefile round trip.
     pub(crate) savefiles: RefCell<HashMap<u32, HashMap<String, Val>>>,
-    /// The path each `/savefile` was created with.
-    pub(crate) savefile_paths: RefCell<HashMap<u32, String>>,
     /// The most recent savefile `Index`, as `(object, key, frame address, stack
     /// position of the pushed value)`. `Index` produces a plain value, so the
     /// `<<`/`>>` that consumes that exact stack slot reads the binding from here.
@@ -1898,7 +1887,6 @@ pub(crate) struct Vm<'a> {
     pub(crate) created_cfg: Cell<u32>,
     pub(crate) typekey_sets: Cell<u32>,
     pub(crate) err_log: RefCell<Vec<String>>,
-    pub(crate) missing: RefCell<std::collections::HashSet<u32>>,
 }
 
 /// The type path a `0x24` built-in type id names.
@@ -1945,44 +1933,6 @@ fn flush_literal(literal: &mut Vec<u8>, out: &mut String) {
         out.push_str(&String::from_utf8_lossy(literal));
         literal.clear();
     }
-}
-
-pub(crate) fn dm_format(pat: &[u8], args: &[Val], strings: &[String]) -> String {
-    let mut out = String::new();
-    let mut literal = Vec::new();
-    let mut ai = 0usize;
-    let mut i = 0usize;
-    while i < pat.len() {
-        let b = pat[i];
-        if b == 0xFF {
-            flush_literal(&mut literal, &mut out);
-            i += 1;
-            if i >= pat.len() {
-                break;
-            }
-            let code = pat[i];
-            i += 1;
-            match code {
-                1..=4 => {
-                    if let Some(v) = args.get(ai) {
-                        ai += 1;
-                        out.push_str(&format_val(v, strings));
-                    }
-                }
-                5 => out.push('\t'),
-                _ => {}
-            }
-            continue;
-        }
-        if b < 32 && b != 9 && b != 10 && b != 13 {
-            i += 1;
-            continue;
-        }
-        literal.push(b);
-        i += 1;
-    }
-    flush_literal(&mut literal, &mut out);
-    out
 }
 
 pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u8) -> String) -> String {

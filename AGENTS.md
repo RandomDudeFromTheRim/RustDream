@@ -67,9 +67,14 @@ baseline builds, edit specs, profiler) and every runtime debug switch.
 - Call the harness from Bash as
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 ...`.
   Exit code 1 means a check failed (read the `FAILURES:` list), not that the harness broke.
+- The Bash tool turns every `\\` in a command into `\` before the shell sees it, even
+  inside single quotes and quoted heredocs (`<<'EOF'`); a lone `\`, quotes, backticks and `$`
+  pass through unchanged. To get `\\` to the shell, type `\\\\`. When backslashes stack
+  (a Windows path inside JSON or a Python string), the count is easy to get wrong: put the text
+  in a file with the Write tool, which needs only the file format's own escaping.
 - For multi-file or multi-line edits, write a JSON spec and run
   `python -I tools/scripts/replace.py spec.json` (all or nothing, line endings kept) instead
-  of an inline Python heredoc: the Bash tool mangles `\\` and nested quotes in heredocs.
+  of an inline Python heredoc.
 - After editing a file with a script, re-read it before using the Edit tool on it; the Edit
   tool refuses a file changed behind its back.
 - Wait for conditions, not times: `seeker.ps1 -Action waitlog`, `serve.py start` (returns

@@ -13,7 +13,7 @@ use super::cipher::{decrypt_body, encrypt_body};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::messages::*;
-use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
+use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bundle, BundleFile};
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
@@ -57,7 +57,8 @@ const BURST_WAIT: Duration = Duration::from_secs(10);
 const PENDING_UI_CAP: usize = 16 * 1024 * 1024;
 
 fn wire_log_enabled() -> bool {
-    std::env::var_os("RUSTYOND_WIRE_LOG").is_some()
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTYOND_WIRE_LOG").is_some())
 }
 
 fn hex_dump(b: &[u8]) -> String {
@@ -83,17 +84,6 @@ fn appearance_icon(body: &[u8]) -> u32 {
 fn topic_href(body: &[u8]) -> String {
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
     String::from_utf8_lossy(&body[..end]).into_owned()
-}
-
-/// Read one query value from a `0x0081` topic href. Only used by the optional
-/// captured-fixture fallback; real topic dispatch decodes in the VM.
-fn topic_param<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-    let href = body[..end].strip_prefix(b"?").unwrap_or(&body[..end]);
-    let mut part_iter = href.split(|&b| b == b'&').skip_while(|part| {
-        part.len() <= key.len() || &part[..key.len()] != key || part[key.len()] != b'='
-    });
-    part_iter.next().map(|part| &part[key.len() + 1..])
 }
 
 /// The 0x001a body starts with the client's cstring key. An unauthenticated
@@ -155,7 +145,7 @@ impl ResourceFile {
 
 /// A decoded status-panel/command-bar verb click waiting for the VM tick.
 #[derive(Clone, Debug)]
-pub struct VerbIvocation {
+pub struct VerbInvocation {
     pub client: usize,
     /// Stable connection id, so a VM client can be found even if the connection
     /// vector has shifted since the click was decoded.
@@ -172,8 +162,7 @@ pub struct VerbIvocation {
 /// A decoded c2s mouse command waiting for the VM's `/client` mouse proc.
 #[derive(Clone, Debug)]
 pub struct MouseInvocation {
-    pub client: usize,
-    /// Stable connection id, for the same reason as `VerbIvocation`.
+    /// Stable connection id, for the same reason as `VerbInvocation`.
     pub connection: u64,
     pub self_ref: u32,
     pub command: MouseCommand,
@@ -184,8 +173,7 @@ pub struct MouseInvocation {
 /// A decoded c2s `0x0081` topic href waiting for `/client/Topic` dispatch.
 #[derive(Clone, Debug)]
 pub struct TopicInvocation {
-    pub client: usize,
-    /// Stable connection id, for the same reason as `VerbIvocation`.
+    /// Stable connection id, for the same reason as `VerbInvocation`.
     pub connection: u64,
     pub href: String,
 }
@@ -194,7 +182,6 @@ pub struct TopicInvocation {
 /// `Move()` chain; the server only serializes the resulting position.
 #[derive(Clone, Debug)]
 pub struct MoveIntent {
-    pub client: usize,
     pub connection: u64,
     pub dir: u8,
 }
@@ -211,7 +198,6 @@ struct PromptRegistration {
 #[derive(Clone, Debug)]
 pub struct ClientLogin {
     pub connection: u64,
-    pub index: usize,
     pub ckey: String,
     pub addr: SocketAddr,
     pub build: u32,
@@ -230,8 +216,7 @@ pub struct ServerConfig {
     pub hub: String,
     /// The world's resource availability list. Ordinals are indices in this vec.
     pub resources: Vec<ResourceFile>,
-    /// Full `0x003b` body for this world. `broadcast_config` patches its
-    /// FormatFlags word when the world changes its mouse subscriptions.
+    /// Full `0x003b` body for this world.
     pub config_body: Vec<u8>,
     /// Resource id of the world's `.dmf` skin, or `0xffff_ffff` when it has none.
     pub skin_id: u32,
@@ -310,7 +295,6 @@ struct Client {
     keepalive: u16,
     last_keepalive: Instant,
     connected: Instant,
-    peer_log: Vec<String>,
     player_x: u16,
     player_y: u16,
     player_z: u16,
@@ -406,7 +390,6 @@ impl Client {
             keepalive: 0,
             last_keepalive: Instant::now(),
             connected: Instant::now(),
-            peer_log: Vec::new(),
             player_x: world::START_X,
             player_y: world::START_Y,
             player_z: 0,
@@ -433,10 +416,10 @@ impl Client {
         }
     }
 
-    fn log(&mut self, s: impl Into<String>) {
-        let s = s.into();
-        if self.peer_log.len() < 64 {
-            self.peer_log.push(s);
+    /// A client event, printed with `RUSTYOND_WIRE_LOG`.
+    fn log(&self, s: impl Into<String>) {
+        if wire_log_enabled() {
+            eprintln!("[net] {}: {}", self.addr, s.into());
         }
     }
 
@@ -687,18 +670,14 @@ impl Client {
     }
 }
 
-/// Called on the server thread for every plaintext c2s frame after login.
-pub type FrameHook = dyn FnMut(usize, u16, &[u8]);
-
 pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
     clients: Vec<Client>,
-    hook: Option<Box<FrameHook>>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
     world: Option<WireWorld>,
-    verbs: Vec<VerbIvocation>,
+    verbs: Vec<VerbInvocation>,
     /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
     moves: Vec<MoveIntent>,
     /// Decoded mouse commands waiting for the VM's `/client` mouse procs.
@@ -783,7 +762,7 @@ impl Server {
         let listener = TcpListener::bind(config.listen)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
-            listener, config: Arc::new(config), clients: Vec::new(), hook: None, world: None,
+            listener, config: Arc::new(config), clients: Vec::new(), world: None,
             verbs: Vec::new(), moves: Vec::new(), mouse: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
@@ -850,25 +829,18 @@ impl Server {
         Some((id, body))
     }
 
-    pub fn config(&self) -> &ServerConfig {
-        &self.config
-    }
-
     pub fn world(&self) -> Option<&WireWorld> {
         self.world.as_ref()
     }
 
     /// Bound address, useful when `config.listen` uses port 0.
+    #[cfg(test)]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
 
-    pub fn set_frame_hook(&mut self, hook: Box<FrameHook>) {
-        self.hook = Some(hook);
-    }
-
     /// Verbs decoded since the previous poll, for the main thread to dispatch.
-    pub fn take_verbs(&mut self) -> Vec<VerbIvocation> {
+    pub fn take_verbs(&mut self) -> Vec<VerbInvocation> {
         std::mem::take(&mut self.verbs)
     }
 
@@ -1815,14 +1787,6 @@ impl Server {
         }
     }
 
-    pub fn client_count(&self) -> usize {
-        self.clients.len()
-    }
-
-    pub fn client_addr(&self, i: usize) -> Option<SocketAddr> {
-        self.clients.get(i).map(|c| c.addr)
-    }
-
     /// One pass: accept new clients, read and handle frames, send keepalives, flush.
     pub fn poll(&mut self, timeout: Duration) -> io::Result<()> {
         let mut had_work = false;
@@ -1869,10 +1833,7 @@ impl Server {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        if wire_log_enabled() {
-                            eprintln!("[net] !! {} read error: {e}", client.addr);
-                        }
-                        client.log(format!("read error: {e}"));
+                        client.log(format!("!! read error: {e}"));
                         if !closed.contains(&i) {
                             closed.push(i);
                         }
@@ -1891,10 +1852,7 @@ impl Server {
                     Ok(Some(item)) => frames[i].push(item),
                     Ok(None) => break,
                     Err(e) => {
-                        if wire_log_enabled() {
-                            eprintln!("[net] !! {} framing error: {e}", client.addr);
-                        }
-                        client.log(format!("framing error: {e}"));
+                        client.log(format!("!! framing error: {e}"));
                         drop_frames.push(i);
                         if !closed.contains(&i) {
                             closed.push(i);
@@ -1911,10 +1869,7 @@ impl Server {
             for (seq, f) in fs {
                 let err = self.handle_frame(i, seq, f);
                 if let Err(e) = err {
-                    if wire_log_enabled() {
-                        eprintln!("[net] !! {} handle error: {e}", self.clients[i].addr);
-                    }
-                    self.clients[i].log(e);
+                    self.clients[i].log(format!("!! handle error: {e}"));
                     if !closed.contains(&i) {
                         closed.push(i);
                     }
@@ -1984,10 +1939,7 @@ impl Server {
                 }
             }
             if let Err(e) = client.flush() {
-                if wire_log_enabled() {
-                    eprintln!("[net] !! {} write error: {e}", client.addr);
-                }
-                client.log(format!("write error: {e}"));
+                client.log(format!("!! write error: {e}"));
                 if !closed.contains(&i) {
                     closed.push(i);
                 }
@@ -2006,13 +1958,6 @@ impl Server {
             std::thread::sleep(timeout.min(Duration::from_millis(20)));
         }
         Ok(())
-    }
-
-    pub fn run_forever(&mut self, mut tick: impl FnMut(&mut Server)) -> io::Result<()> {
-        loop {
-            self.poll(Duration::from_millis(20))?;
-            tick(self);
-        }
     }
 
     fn handle_frame(&mut self, idx: usize, seq: u16, f: Frame) -> Result<(), String> {
@@ -2045,9 +1990,6 @@ impl Server {
         }
 
         self.on_command(idx, typ, &plain);
-        if let Some(hook) = self.hook.as_mut() {
-            hook(idx, typ, &plain);
-        }
         Ok(())
     }
 
@@ -2113,7 +2055,6 @@ impl Server {
         let c = &self.clients[idx];
         self.logins.push(ClientLogin {
             connection: c.conn_id,
-            index: idx,
             ckey: c.ckey.clone(),
             addr: c.addr,
             build: c.build,
@@ -2370,7 +2311,7 @@ impl Server {
     /// `apply_moved_mob` serializes whatever the DM world actually did.
     fn move_player(&mut self, idx: usize, dir: u8) {
         let connection = self.clients[idx].conn_id;
-        self.moves.push(MoveIntent { client: idx, connection, dir });
+        self.moves.push(MoveIntent { connection, dir });
     }
 
     /// Serialize a VM-confirmed mob move to the owning connection. `turf` is the
@@ -2554,7 +2495,7 @@ impl Server {
             C2S_TOPIC => {
                 let href = topic_href(body);
                 let connection = self.clients[idx].conn_id;
-                self.topics.push(TopicInvocation { client: idx, connection, href: href.clone() });
+                self.topics.push(TopicInvocation { connection, href: href.clone() });
                 self.clients[idx].log(format!("topic {href:?}"));
             }
             0x00a9 => {
@@ -2684,7 +2625,6 @@ impl Server {
                         InputCommand::Move { dir } => self.move_player(idx, dir),
                         InputCommand::Mouse(command) => {
                             self.mouse.push(MouseInvocation {
-                                client: idx,
                                 connection: self.clients[idx].conn_id,
                                 self_ref: self.clients[idx].self_rec.reference,
                                 command,
@@ -2697,7 +2637,7 @@ impl Server {
                                 "verb id={id} src_kind={src_kind} src_ref={src_ref} self={}",
                                 src_ref == self_ref
                             ));
-                            self.verbs.push(VerbIvocation {
+                            self.verbs.push(VerbInvocation {
                                 client: idx,
                                 connection: self.clients[idx].conn_id,
                                 id,
@@ -2776,79 +2716,6 @@ impl Server {
 
     // ---- broadcast helpers -------------------------------------------------
 
-    pub fn broadcast_output(&mut self, value: &str, control: &str) {
-        let body = output(value, control);
-        for c in &mut self.clients {
-            if c.phase == Phase::Active {
-                c.send(S2C_OUTPUT, &body);
-            }
-        }
-    }
-
-    pub fn broadcast_winset(&mut self, control: &str, props: &str) {
-        let body = winset(control, props);
-        for c in &mut self.clients {
-            if c.phase == Phase::Active {
-                c.send(S2C_WINSET, &body);
-            }
-        }
-    }
-
-    pub fn broadcast_browse(&mut self, html: &str, params: &str) {
-        let body = browse(html, params, false);
-        for c in &mut self.clients {
-            if c.phase == Phase::Active {
-                c.send(S2C_BROWSE, &body);
-            }
-        }
-    }
-
-    pub fn broadcast_config(&mut self, flags: u32) {
-        // Reuse the world's own 0x003b body so every field except FormatFlags
-        // stays in sync with init.
-        let mut body = self.config.config_body.clone();
-        if body.len() >= 16 {
-            body[12..16].copy_from_slice(&flags.to_le_bytes());
-        }
-        for c in &mut self.clients {
-            if c.phase == Phase::Active {
-                c.send(S2C_CONFIG, &body);
-            }
-        }
-    }
-
-    /// Send a whole-file resource push (0x009f offer + packets) with an optional
-    /// "##action=..." directive in the offer params.
-    pub fn push_resource(&mut self, file: &ResourceFile, params: &str) {
-        let payload = file.data.clone();
-        let total = 1 + ((payload.len() + RES_CHUNK - 1) / RES_CHUNK) as u32;
-        let offer = make_offer(file.id, total, payload.len() as u32, file.kind, &file.name, params);
-        for c in &mut self.clients {
-            if c.phase != Phase::Active {
-                continue;
-            }
-            c.send(S2C_RESOURCE, &offer);
-            c.transfers.insert(file.id, Transfer { total, payload: payload.clone() });
-        }
-    }
-
-    /// Send a world reboot / session-end frame to every client.
-    pub fn broadcast_session_end(&mut self, reason: u16, version: u32) {
-        let body = session_end(reason, version);
-        for c in &mut self.clients {
-            c.send(S2C_SESSION_END, &body);
-        }
-    }
-
-    pub fn broadcast_reboot(&mut self) {
-        for c in &mut self.clients {
-            c.send(S2C_DISCONNECT, &[]);
-        }
-    }
-
-    pub fn peer_log(&self, idx: usize) -> &[String] {
-        self.clients.get(idx).map(|c| c.peer_log.as_slice()).unwrap_or(&[])
-    }
 }
 
 #[cfg(test)]
@@ -2943,10 +2810,7 @@ mod tests {
                 proto: 516,
                 field2: 276,
                 field3: 0x1122_3344,
-                tail: 0x4000,
-                extended: true,
                 extra1: (0x0694 << 16) | 7,
-                extra2: 0,
             };
             let base = session_key(&hs);
             stream.write_all(&encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap()).unwrap();
@@ -3082,10 +2946,7 @@ mod tests {
             proto: 516,
             field2: 276,
             field3: 0x1122_3344,
-            tail: 0x4000,
-            extended: true,
             extra1: (0x0694 << 16) | 7,
-            extra2: 0,
         };
         let base = session_key(&hs);
         stream.write_all(&encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap()).unwrap();

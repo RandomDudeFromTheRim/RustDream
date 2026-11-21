@@ -4,7 +4,6 @@
 
 use super::bytes::{le32, Reader, Writer};
 
-pub const S2C_SESSION_END: u16 = 0x0000;
 pub const S2C_HANDSHAKE: u16 = 0x0001;
 pub const S2C_WORLDSTATE: u16 = 0x0007;
 pub const S2C_INVIEW: u16 = 0x0008;
@@ -26,7 +25,6 @@ pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
 pub const S2C_FLICK_STATE: u16 = 0x006c;
 pub const S2C_DISCONNECT: u16 = 0x001e;
-pub const S2C_HUB_CHALLENGE: u16 = 0x001c;
 pub const S2C_INPUT_RESOLVED: u16 = 0x0039;
 pub const S2C_INPUT_CHOICES: u16 = 0x003f;
 pub const S2C_INPUT_PROMPT: u16 = 0x0062;
@@ -35,7 +33,6 @@ pub const S2C_STAT_PANEL: u16 = 0x006a;
 pub const S2C_SOUND: u16 = 0x006d;
 pub const S2C_SELFREF: u16 = 0x0071;
 pub const S2C_BROWSE: u16 = 0x0084;
-pub const S2C_IDLE_PROBE: u16 = 0x008f;
 pub const S2C_ALERT: u16 = 0x0092;
 pub const S2C_RESOURCE: u16 = 0x009f;
 pub const S2C_OUTPUT: u16 = 0x00a7;
@@ -73,13 +70,6 @@ pub const C2S_PRODUCED: u16 = 0x00b7;
 // s2c builders
 // ---------------------------------------------------------------------------
 
-/// 0x0000: [reason u16][requiredVersion u32].
-pub fn session_end(reason: u16, required_version: u32) -> Vec<u8> {
-    let mut w = Writer::with_capacity(6);
-    w.u16le(reason).u32le(required_version);
-    w.finish()
-}
-
 /// 0x000e: concatenated [id u32 LE][kind u8], no header.
 pub fn res_list(entries: &[(u32, u8)]) -> Vec<u8> {
     let mut w = Writer::with_capacity(entries.len() * 5);
@@ -87,11 +77,6 @@ pub fn res_list(entries: &[(u32, u8)]) -> Vec<u8> {
         w.u32le(id).u8(kind);
     }
     w.finish()
-}
-
-/// 0x0071: bare u32, the client's own mob ref.
-pub fn self_ref(value: u32) -> Vec<u8> {
-    value.to_le_bytes().to_vec()
 }
 
 /// 0x00c7: the atom a `flick()` plays on. `aux` is the placement's key/version
@@ -293,6 +278,7 @@ pub fn winget_query(control: &str, prop: &str, reqid: u32, flag: u8) -> Vec<u8> 
 }
 
 /// Reply to a c2s 0x00a9: [value\0][reqid u32 LE], backslashes doubled.
+#[cfg(test)]
 pub fn winget_reply(value: &str, reqid: u32) -> Vec<u8> {
     let mut w = Writer::new();
     for c in value.chars() {
@@ -322,12 +308,6 @@ pub fn alert_request(id: u32, message: &str, title: &str, buttons: &[String]) ->
     }
     w.finish()
 }
-
-/// Sound flags, as `sound.status` uses them.
-pub const SOUND_MUTE: u8 = 1;
-pub const SOUND_PAUSED: u8 = 2;
-pub const SOUND_STREAM: u8 = 4;
-pub const SOUND_UPDATE: u8 = 16;
 
 /// The fields of one sound play, before encoding.
 #[derive(Clone, Copy, Debug)]
@@ -456,7 +436,6 @@ pub fn parse_resource_pull(body: &[u8]) -> Option<ResourcePull> {
 #[derive(Clone, Debug)]
 pub struct MeasureTextRequest {
     pub text: String,
-    pub style: String,
     pub width: u16,
     pub id: u32,
 }
@@ -464,13 +443,14 @@ pub struct MeasureTextRequest {
 pub fn parse_measure_text(body: &[u8]) -> Option<MeasureTextRequest> {
     let mut r = Reader::new(body);
     let text = r.cstr_lossy()?;
-    let style = r.cstr_lossy()?;
+    r.cstr_lossy()?; // style
     let width = r.u16le()?;
     let id = r.u32le()?;
-    Some(MeasureTextRequest { text, style, width, id })
+    Some(MeasureTextRequest { text, width, id })
 }
 
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub struct WingetRequest {
     pub control: String,
     pub prop: String,
@@ -478,6 +458,7 @@ pub struct WingetRequest {
     pub flag: u8,
 }
 
+#[cfg(test)]
 pub fn parse_winget(body: &[u8]) -> Option<WingetRequest> {
     let mut r = Reader::new(body);
     let control = r.cstr_lossy()?;
@@ -633,8 +614,7 @@ pub enum InputCommand {
     Move { dir: u8 },
     Verb { id: u16, src_kind: u8, src_ref: u32, args: Vec<VerbArg> },
     Mouse(MouseCommand),
-    Topic { href: String },
-    Other { sub: u8 },
+    Other,
 }
 
 fn read_atom_ref(r: &mut Reader<'_>) -> Option<MouseValue> {
@@ -725,7 +705,7 @@ pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
             Some(InputCommand::Verb { id, src_kind, src_ref, args })
         }
         3..=6 | 8 => parse_mouse(body, sub).map(InputCommand::Mouse),
-        _ => Some(InputCommand::Other { sub }),
+        _ => Some(InputCommand::Other),
     }
 }
 

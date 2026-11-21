@@ -24,7 +24,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $root 'tests\byond.ps1')
-if (-not $Dmb) { $Dmb = Join-Path $root '..\tgstation\tgstation.dmb' }
+if (-not $Dmb) { $Dmb = Join-Path (Get-SiblingRepo 'tgstation') 'tgstation.dmb' }
 if (-not $OutRoot) { $OutRoot = Join-Path ([IO.Path]::GetTempPath()) 'rustyond-fullserver' }
 if (-not $DdBin) { $DdBin = Join-Path (Get-ByondBin) 'dd.exe' }
 if (-not $RustBin) { $RustBin = Join-Path $root 'target\release\byond-dmb.exe' }
