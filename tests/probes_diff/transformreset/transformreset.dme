@@ -1,0 +1,18 @@
+/proc/transform_reset()
+	var/obj/O = new
+	var/zero = 0
+	O.transform = matrix(2,0,4,0,3,7)
+	O.transform = zero
+	var/matrix/M = O.transform
+	return "[istype(M)]|[M?.a]|[M?.d]|[M?.e]"
+
+/proc/transform_null()
+	var/obj/O = new
+	O.transform = matrix(2,0,4,0,3,7)
+	O.transform = null
+	var/matrix/M = O.transform
+	return "[istype(M)]|[M?.a]|[M?.d]|[M?.e]"
+
+/world/New()
+	text2file("transform_reset=[transform_reset()]\ntransform_null=[transform_null()]", "oracle_transformreset.txt")
+	shutdown()

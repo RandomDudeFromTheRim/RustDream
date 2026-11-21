@@ -4919,10 +4919,14 @@ impl<'a> Vm<'a> {
         let value = if matches!(var, Var::Field(id) if id == self.transform_id)
             && let Some(owner) = field_target(f)
             && self.has_appearance_var(f, Val::object(owner as u32))
-            && let Some(m) = self.matrix_components(f, value)
-            && let Some(copy) = self.new_matrix(f, m)
         {
-            copy
+            if value.tag == 0 || (value.tag == 0x2a && value.as_f32() == 0.0) {
+                Val::object(self.shared_transform.get())
+            } else {
+                self.matrix_components(f, value)
+                    .and_then(|matrix| self.new_matrix(f, matrix))
+                    .unwrap_or(value)
+            }
         } else {
             value
         };
@@ -5048,7 +5052,14 @@ impl<'a> Vm<'a> {
             }
         }
         let is_transform = matches!(var, Var::Field(id) if *id == self.transform_id);
-        let out = get_var(f, var);
+        let mut out = get_var(f, var);
+        if is_transform
+            && (out.tag == 0 || (out.tag == 0x2a && out.as_f32() == 0.0))
+            && let Some(owner) = field_target(f)
+            && self.has_appearance_var(f, Val::object(owner as u32))
+        {
+            out = Val::object(self.shared_transform.get());
+        }
         if is_transform && out.tag == 0x29 && out.data == self.shared_transform.get()
             && let Some(copy) = self.copy_matrix_value(f, out)
         {

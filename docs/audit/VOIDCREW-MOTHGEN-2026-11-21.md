@@ -64,6 +64,12 @@ translator now escapes that bracket. The exact game pattern, a bracket
 at the start of a class, and the POSIX-looking spelling are covered by
 the DreamDaemon `regexclass` probe.
 
+DreamDaemon also resets an atom's transform to an identity matrix when
+assigned zero or null. Rust formerly exposed the scalar or null to
+subsequent reads, including calls like the reported `0.Turn()`. The
+`transformreset` probe checks both resets. A full game run still needs
+to verify the grown-item call site.
+
 The aquarium failure reproduces without the game. Fresh objects have
 empty `vis_contents` and `vis_locs` lists in DreamDaemon. Adding an object
 to one list updates the reciprocal list. Assigning null clears both
