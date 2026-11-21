@@ -422,6 +422,16 @@ impl Lists<'_> {
         self.forget(id, &removed);
     }
 
+    /// Empty a `/list` or `/alist`, items and values alike (`L.len = 0`).
+    pub(crate) fn clear(&self, id: u32) {
+        if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
+            items.clear();
+        }
+        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
+            *assoc = Assoc::default();
+        }
+    }
+
     /// `L.len = n` on a `/list`.
     pub(crate) fn resize(&self, id: u32, len: usize) {
         let current = self.items.borrow().get(id as usize).map_or(0, Vec::len);

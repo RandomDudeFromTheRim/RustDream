@@ -60,6 +60,7 @@ impl Vm<'_> {
         let start = self.now.get();
         for _ in 0..timeout {
             self.drain();
+            self.world_tick();
             // GAME_STATE_PLAYING and setup_done are both written by ticker.setup().
             if read_state() == (3.0, true) {
                 println!(
@@ -70,6 +71,7 @@ impl Vm<'_> {
                 for _ in 0..simulate {
                     self.advance_tick();
                     self.drain();
+                    self.world_tick();
                     if read_state() != (3.0, true) {
                         return Err(format!(
                             "ticker left playing state at tick {}: {:?}",

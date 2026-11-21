@@ -1,0 +1,3 @@
+#define PROBE "atomlists"
+#include "atomlists.dm"
+#include "../_shared/oracle.dm"

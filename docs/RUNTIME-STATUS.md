@@ -19,9 +19,9 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
+| `cargo test --release` | 86 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1361 PASS=1321 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=334` of 509 tests run (132 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
@@ -67,29 +67,37 @@ VM:
 - `json_encode` prints floats at shortest round-trip precision; dd.exe uses 6 significant
   figures.
 - Opcode `0x105` (IconDrawBox) is unimplemented.
-- `class_type_tag` (`src/runtime/state.rs`) classifies types by path prefix (`/mob`,
-  `/obj`, ...), not by inheritance.
-- `contents` of a mob, obj or turf is a snapshot: `+=`/`-=` through it don't move atoms.
-  Area contents is live.
+- `class_type_tag` (`src/runtime/state.rs`) classifies types by their root path segment
+  (`/mob`, `/obj`, ...), not by inheritance, so `parent_type = /obj` on a `/datum/x`
+  leaves it a datum.
+- Reading `contents` of a mob, obj or turf gives a snapshot. `+=`, `-=` and `=` move atoms
+  as in dd.exe, and `contents.Add()`/`Remove()` don't. dd.exe's list is live (a saved
+  `L = A.contents` follows later moves). Area contents is live.
+- `vis_locs` is computed by scanning every atom's `vis_contents`, and deleting an atom
+  doesn't take it out of other atoms' `vis_contents`.
+- Reading `world.cache_lifespan` should raise "Cannot read from world.cache_lifespan."; it
+  reads null.
+- Writing `type` through a plain datum's `vars` raises a different error in dd.exe
+  ("Undefined variable /T/var/type"); rustyond allows it.
 - Object refs print as `[0x29…]`; dd.exe prints `[0x20…]`.
-- `world.movement_mode` isn't defined.
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
 - byondapi (`call_ext("byond:…")`) isn't implemented.
-- `world.timeofday` advances in whole seconds; dd.exe's is finer.
 - The `findtext` family ignores negative `Start`/`End`.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
-  are dropped (a probe needs a DMB with header `rhs >= 516`); slide/glide results assume a
+  are dropped (a probe needs a DMB with header `rhs >= 516`); glide results assume a
   32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
 - Numeric HTML entities decode as Windows-1252; dd.exe uses the machine's ANSI code page,
   so on a non-1252 machine the two `textmath` HTML checks fail.
 
 Network (details and priorities in `docs/NETWORK-TODO.md`):
 
-- `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
+- `/world/IsBanned` isn't called at login, and the connect topic isn't passed to
+  `/client/New`.
+- The `/sound` `environment` var isn't sent (the wire message has no field for it yet).
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.

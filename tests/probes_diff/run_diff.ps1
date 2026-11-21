@@ -78,6 +78,10 @@ $seqSpecs = @{
         'tr3' = @('sp_go')
         'tr4' = @('sp_go', 'sp_get')
     }
+    'lifecycle2' = @{
+        't2' = @('lc_del_start', 'lc_del_read')
+        't3' = @('lc_tick_start', 'lc_tick_read')
+    }
     'worldstate' = @{
         'sleep_time' = @('measure', 'read_measurement', 'read_measurement', 'read_measurement')
     }

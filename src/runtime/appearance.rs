@@ -162,22 +162,28 @@ impl<'a> Vm<'a> {
         self.appearance_var.get()
     }
 
+    /// String ids of overlays, underlays, verbs, filters, vis_contents, vis_locs,
+    /// group and locs, interned once.
+    pub(crate) fn special_list_ids(&self) -> [u32; 8] {
+        self.overlay_vars.get().unwrap_or_else(|| {
+            let ids = ["overlays", "underlays", "verbs", "filters", "vis_contents", "vis_locs", "group", "locs"]
+                .map(|name| self.alloc_string(name.to_owned()));
+            self.overlay_vars.set(Some(ids));
+            ids
+        })
+    }
+
     /// `overlays` / `underlays` / `verbs` / `filters` on an atom or image-family
     /// object are always lists in dd.exe. Create the empty list the first time a
     /// null one is read.
     pub(crate) fn ensure_overlay_list(&self, f: &Frame, var: &Var) {
         let Var::Field(id) = *var else { return };
-        let (over, under, verbs, filters) = self.overlay_vars.get().unwrap_or_else(|| {
-            let ids = (
-                self.alloc_string("overlays".to_owned()),
-                self.alloc_string("underlays".to_owned()),
-                self.alloc_string("verbs".to_owned()),
-                self.alloc_string("filters".to_owned()),
-            );
-            self.overlay_vars.set(Some(ids));
-            ids
-        });
+        let ids = self.special_list_ids();
+        let [over, under, verbs, filters, ..] = ids;
         if id != over && id != under && id != verbs && id != filters {
+            if ids[4..].contains(&id) {
+                self.ensure_special_list(f, id);
+            }
             return;
         }
         let Some(owner) = field_target(f) else { return };
@@ -224,6 +230,160 @@ impl<'a> Vm<'a> {
                 slot.fields.insert(id, Val { tag: 0x28, data: list });
             }
         }
+    }
+
+    /// The other built-in list vars, read through `ensure_overlay_list`
+    /// (dd.exe, tests/probes_diff/atomlists and builtinwrites T7):
+    /// `vis_contents` (atoms and images) and mob `group` start as empty lists;
+    /// `vis_locs` and movable `locs` are computed snapshots.
+    fn ensure_special_list(&self, f: &Frame, id: u32) {
+        let ids = self.special_list_ids();
+        let name = match ids[4..].iter().position(|&known| known == id) {
+            Some(0) => "vis_contents",
+            Some(1) => "vis_locs",
+            Some(2) => "group",
+            Some(3) => "locs",
+            _ => return,
+        };
+        let Some(owner) = field_target(f) else { return };
+        let tag = object_tag(f, owner as u32);
+        let items = match name {
+            "vis_contents" | "group" => {
+                let applies = if name == "group" {
+                    tag == 0x08
+                } else {
+                    tag != 0x0B && self.has_appearance_var(f, Val::object(owner as u32))
+                };
+                let missing = f.objects.borrow().get(owner)
+                    .and_then(|o| object_field(f, o, id))
+                    .is_none_or(|v| v.tag != 0x28);
+                if !applies || !missing {
+                    return;
+                }
+                Vec::new()
+            }
+            "vis_locs" if matches!(tag, 0x08..=0x0A) || self.has_appearance_var(f, Val::object(owner as u32)) => {
+                self.vis_locs_of(f, owner as u32)
+            }
+            "locs" if matches!(tag, 0x08 | 0x09) => self.locs_of(f, owner as u32),
+            _ => return,
+        };
+        let list = f.push_list(items);
+        if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
+            slot.fields.insert(id, Val { tag: 0x28, data: list });
+        }
+    }
+
+    /// Each live atom's non-empty `vis_contents` list, as (owner, list id), in
+    /// owner order. Every store into `vis_contents` (`=`, `+=`, `|=`, ...) goes
+    /// through `assign_vis_contents`, which registers the list in `Vm::vis_lists`,
+    /// so this never scans the object table. Empty and dead entries are dropped;
+    /// a later store registers the list again. (A list filled only through
+    /// `vis_contents.Add()` is not seen.)
+    fn vis_contents_lists(&self, f: &Frame) -> Vec<(u32, u32)> {
+        let id = self.special_list_ids()[4];
+        let objects = f.objects.borrow();
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        self.vis_lists.borrow_mut().lists.retain(|&owner, &mut list| {
+            let current = objects.get(owner as usize)
+                .filter(|slot| slot.class_id != super::state::DELETED_CLASS)
+                .and_then(|slot| slot.fields.get(&id).copied());
+            let live = current == Some(Val { tag: 0x28, data: list }) && f.lists().len(list) > 0;
+            if live {
+                out.push((owner, list));
+            }
+            live
+        });
+        out.sort_unstable();
+        out
+    }
+
+    /// Record that `owner` keeps its `vis_contents` in `list`, holding `items`.
+    pub(crate) fn register_vis_list(&self, owner: u32, list: u32, items: &[Val]) {
+        let mut vis = self.vis_lists.borrow_mut();
+        vis.lists.insert(owner, list);
+        vis.members.extend(items.iter().filter(|v| v.tag == 0x29).map(|v| v.data));
+    }
+
+    fn was_vis_member(&self, atom: u32) -> bool {
+        self.vis_lists.borrow().members.contains(&atom)
+    }
+
+    /// `A.vis_locs`: every atom whose `vis_contents` holds A.
+    fn vis_locs_of(&self, f: &Frame, atom: u32) -> Vec<Val> {
+        if !self.was_vis_member(atom) {
+            return Vec::new();
+        }
+        let target = Val::object(atom);
+        self.vis_contents_lists(f).into_iter()
+            .filter(|&(_, list)| f.lists().contains(list, target))
+            .map(|(owner, _)| Val::object(owner))
+            .collect()
+    }
+
+    /// `A.vis_locs = null` takes A out of every `vis_contents`.
+    pub(crate) fn clear_vis_locs(&self, f: &Frame, atom: u32) {
+        if !self.was_vis_member(atom) {
+            return;
+        }
+        let target = Val::object(atom);
+        for (owner, list) in self.vis_contents_lists(f) {
+            if f.lists().contains(list, target) {
+                let items: Vec<Val> = f.lists().items(list).into_iter().filter(|v| *v != target).collect();
+                f.lists().replace_items(list, items);
+                f.world.note_mutation(MapMutation::Visual(owner));
+            }
+        }
+    }
+
+    /// The items a `vis_contents` list keeps from `items`: atoms (and images),
+    /// once each, in order (dd.exe ignores anything else without an error).
+    pub(crate) fn vis_contents_items(&self, f: &Frame, items: Vec<Val>) -> Vec<Val> {
+        let mut out: Vec<Val> = Vec::with_capacity(items.len());
+        for v in items {
+            if self.has_appearance_var(f, v) && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// A movable's `locs`: the turfs its bounding box covers on the map, its loc
+    /// alone inside a container, nothing in nullspace (dd.exe, atomlists T7).
+    fn locs_of(&self, f: &Frame, atom: u32) -> Vec<Val> {
+        let Some(loc) = object_loc(f, atom) else { return Vec::new() };
+        if object_tag(f, loc) != 0x0A {
+            return vec![Val::object(loc)];
+        }
+        let Some((tx, ty, tz)) = f.world.grid.borrow().positions.get(&loc).copied() else {
+            return vec![Val::object(loc)];
+        };
+        let num = |name: &str, default: f32| {
+            let id = self.alloc_string(name.to_owned());
+            f.objects.borrow().get(atom as usize)
+                .and_then(|slot| object_field(f, slot, id))
+                .filter(|v| v.tag == 0x2A)
+                .map_or(default, |v| v.as_f32())
+        };
+        let (tw, th) = (i32::from(f.world.tile_w).max(1), i32::from(f.world.tile_h).max(1));
+        let x0 = (tx - 1) * tw + num("step_x", 0.0) as i32 + num("bound_x", 0.0) as i32;
+        let y0 = (ty - 1) * th + num("step_y", 0.0) as i32 + num("bound_y", 0.0) as i32;
+        let x1 = x0 + (num("bound_width", tw as f32) as i32).max(1) - 1;
+        let y1 = y0 + (num("bound_height", th as f32) as i32).max(1) - 1;
+        let (maxx, maxy, _) = f.world.grid.borrow().dimensions;
+        let tile = |p: i32, size: i32| p.div_euclid(size) + 1;
+        let mut out = Vec::new();
+        for y in tile(y0, th).max(1)..=tile(y1, th).min(maxy) {
+            for x in tile(x0, tw).max(1)..=tile(x1, tw).min(maxx) {
+                if let Some(turf) = self.turf_at(x, y, tz) {
+                    out.push(Val::object(turf));
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(Val::object(loc));
+        }
+        out
     }
 
     /// Built-in defaults for a new image-family object that its class table lacks

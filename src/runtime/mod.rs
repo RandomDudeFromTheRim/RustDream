@@ -2,6 +2,7 @@
 
 mod appearance;
 mod arith;
+mod builtin_vars;
 mod builtins;
 mod client;
 mod colors;
@@ -27,7 +28,7 @@ mod walk;
 
 pub(crate) use state::*;
 pub(crate) use lists::Assoc;
-pub(crate) use execute::params_decode;
+pub(crate) use execute::{local_utc_offset_hours, params_decode};
 pub(crate) use text::ckey;
 pub(crate) use icons::IconStore;
 pub(crate) use regex::RegexStore;

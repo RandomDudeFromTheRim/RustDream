@@ -15,7 +15,7 @@ state and suite results).
 | `0x0061` / `0x0020` framing | byte-for-byte vs captures; `0x0020` cells are area **indices** |
 | `0x0008`/`0x0007` record frames above 255, mob routing | `object_frames_split_above_255_and_route_mobs_to_0007`, `initial_inview_sends_every_frame` (unit tests, not a capture) |
 | Two clients: own self refs, mob deltas, retraction, input refs | `two_clients_get_their_own_self_records_and_see_each_other` (in-process mock clients) |
-| Engine built-in defaults (`world.view`, `glide_size`, `step_size`, `bounds`, `gender`, ...) and `splittext` on empty input | `tests/probes_diff/vmdefaults` 5/5 vs dd.exe |
+| Engine built-in defaults (`world.view`, `glide_size`, `step_size`, `bounds`, `gender`, ...), `new` on a verb typepath (returns the path and adds it to `loc.verbs`) and `splittext` on empty input | `tests/probes_diff/vmdefaults` 5/5 vs dd.exe |
 | Live DreamSeeker on a small world | `tests/live`: same picture and behaviour as on dd.exe |
 
 `moveprobe` includes its `.dmm`: without a map every `locate()` is null and
@@ -23,19 +23,6 @@ state and suite results).
 on `m.loc == expected` alone.
 
 ## Known gaps, in priority order
-
-### P1 — `new` on a verb typepath is unsupported
-
-`/client/proc/initialize_menus` does `new child(src)` for every menu entry,
-where `child` is a verb path (constant tag `0x26`). dd.exe appends the verb path
-to the location's `verbs` list and returns the path:
-
-```
-new /datum/vtest/verb/ping(mob) -> /datum/vtest/verb/ping, mob.verbs.len == 1
-```
-
-We diagnose `new on unsupported type value ...` and return null, so the
-Preferences menu verbs are never registered.
 
 ### P1 — verb invocation source for mob verbs
 
