@@ -28,6 +28,77 @@ pub struct AppearanceParams<'a> {
     pub screen_loc: Option<&'a str>,
     /// Non-default appearance vars encoded after `screen_loc`.
     pub vars: Option<&'a AppearanceVars<'a>>,
+    /// `(appid, layer)` of each overlay, in the atom's list order. The record
+    /// sorts them by layer itself; every one must reach the client first. A null
+    /// entry is `(0xffff, NaN)`.
+    pub overlays: &'a [(u32, f32)],
+    /// `(appid, layer)` of each underlay, in the atom's list order.
+    pub underlays: &'a [(u32, f32)],
+}
+
+/// One overlay or underlay id list as DD writes it: a u16 count, then a u32 per
+/// appearance in ascending layer order. DD bubble-sorts a copy of the list,
+/// swapping only on a strictly lower layer, so equal layers keep their order;
+/// the underlay copy is taken back to front before sorting.
+fn put_layered(w: &mut Writer, items: &[(u32, f32)], reversed: bool) {
+    let mut ids: Vec<(u32, f32)> = items.to_vec();
+    if reversed {
+        ids.reverse();
+    }
+    // DD's pass runs from the end and swaps a pair only when both entries are
+    // real appearances (a NaN layer marks a null entry) and the later one is on a
+    // strictly lower layer, repeating until nothing moves.
+    loop {
+        let mut moved = false;
+        for i in (1..ids.len()).rev() {
+            if ids[i].1 < ids[i - 1].1 {
+                ids.swap(i, i - 1);
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    w.u16le(ids.len() as u16);
+    for (id, _) in ids {
+        w.u32le(id);
+    }
+}
+
+/// The appearance ids a built `0x0026` body names in its overlay and underlay
+/// lists. A client must have every one before the record itself.
+pub fn referenced_appids(body: &[u8]) -> Vec<u32> {
+    fn parse(body: &[u8]) -> Option<Vec<u32>> {
+        let mut r = Reader::new(body);
+        r.u32le()?; // appid
+        r.cstr()?; // name
+        r.cstr()?; // suffix
+        r.u32le()?; // icon
+        r.cstr()?; // icon_state
+        r.cstr()?; // text
+        r.cstr()?; // maptext
+        r.take(8)?; // maptext width, height, x, y
+        r.u8()?; // dir
+        r.u32le()?; // appearance word
+        for _ in 0..3 {
+            if r.u8()? == 2 {
+                r.u32le()?;
+            }
+        }
+        r.u32le()?;
+        let verbs = r.u16le()? as usize;
+        r.take(verbs * 4)?;
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let n = r.u16le()?;
+            for _ in 0..n {
+                out.push(r.u32le()?);
+            }
+        }
+        Some(out)
+    }
+    parse(body).unwrap_or_default()
 }
 
 /// The variable-tail payload of a `0x0026` appearance. Fugue's decoder names
@@ -139,6 +210,12 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     if tail.len() < 23 || p.verbs.len() > usize::from(u16::MAX) {
         return None;
     }
+    // Every captured template has empty overlay and underlay lists (two zero
+    // counts) between the verbs and the layer.
+    let layered = !p.overlays.is_empty() || !p.underlays.is_empty();
+    if layered && tail.get(23..layer_at) != Some(&[0u8; 4][..]) {
+        return None;
+    }
     let mut w = Writer::with_capacity(
         p.name.len() + p.icon_state.len() + p.short.len() + tail.len() + p.verbs.len() * 4 + 2,
     );
@@ -149,14 +226,21 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     for &verb in p.verbs {
         w.u32le(u32::from(verb));
     }
+    let rest = if layered {
+        put_layered(&mut w, p.overlays, false);
+        put_layered(&mut w, p.underlays, true);
+        layer_at
+    } else {
+        23
+    };
     if p.screen_loc.is_some() || p.vars.is_some() {
         let empty = AppearanceVars::default();
         let vars = p.vars.unwrap_or(&empty);
-        w.raw(&tail[23..layer_at + 4]);
+        w.raw(&tail[rest..layer_at + 4]);
         w.cstr(p.screen_loc.unwrap_or(""));
         vars.write(&mut w);
     } else {
-        w.raw(&tail[23..]);
+        w.raw(&tail[rest..]);
     }
     Some(w.into_vec())
 }
@@ -254,5 +338,43 @@ mod tests {
             0x34, 0x12, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
         ]);
         assert_eq!(got.len(), world::APP_CLIENT.len() + 8);
+    }
+
+    #[test]
+    fn overlays_are_layer_sorted_and_parsed_back() {
+        let overlays = [(20, 5.0), (21, -1.0), (22, 5.0), (23, -2.0)];
+        let underlays = [(30, 1.0), (31, 1.0), (32, 0.5)];
+        let got = appearance(&AppearanceParams {
+            template: world::APP_OBSTACLE,
+            id: 9,
+            name: "player",
+            icon: 1,
+            icon_state: "player",
+            short: "p",
+            dir: 2,
+            layer: Some(3.0),
+            verbs: &[7],
+            overlays: &overlays,
+            underlays: &underlays,
+            ..Default::default()
+        }).unwrap();
+        // Stable by layer; underlays are taken back to front first.
+        assert_eq!(referenced_appids(&got), vec![23, 21, 20, 22, 32, 31, 30]);
+        let plain = appearance(&AppearanceParams {
+            template: world::APP_OBSTACLE,
+            id: 9,
+            name: "player",
+            icon: 1,
+            icon_state: "player",
+            short: "p",
+            dir: 2,
+            layer: Some(3.0),
+            verbs: &[7],
+            ..Default::default()
+        }).unwrap();
+        assert!(referenced_appids(&plain).is_empty());
+        assert_eq!(got.len(), plain.len() + 7 * 4);
+        // The layer, screen_loc and var mask follow the lists unchanged.
+        assert!(got.ends_with(&plain[plain.len() - 6..]));
     }
 }

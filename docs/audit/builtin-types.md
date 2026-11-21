@@ -26,7 +26,7 @@ are `unverified` or listed under open questions.
 
 | item | DD behaviour (own words, short) | rustyond now (file:line) | status | impact | size |
 |---|---|---|---|---|---|
-| overlays / underlays list kind | Special list: entries are converted to appearances when added (obj, type, icon, text all snapshot); `A.overlays = L` copies L's items into A's own list | Plain list holding the raw values; `=` stores the caller's list itself, so later edits to L alias (`state.rs:1305` set_var, `appearance.rs:168`) | wrong | TG, client | L |
+| overlays / underlays list kind | Special list: entries are converted to appearances when added (obj, type, icon, text all snapshot); `A.overlays = L` copies L's items into A's own list; a mutable appearance's lists are plain | as DD: the atom's list is registered with its owner, `+=`/`|=`/`-=`/`Add`/`Insert`/`Remove`/`RemoveAll` convert, `=` copies (`runtime/appearance.rs`) | done | TG, client | - |
 | contents of obj/mob/turf | Live special list: `+=` moves the atom in, `-=` moves it out, `contents = L` replaces | Snapshot list built per read (`state.rs:990`); `+=`/`-=`/`=` are silent no-ops (only area `+=` turf is handled, `execute.rs:3346`) | partial (known gap) | TG | M |
 | vis_contents / vis_locs | Empty special lists on turf/obj/mob; vis_locs is kept as the inverse of everyone's vis_contents; `=` copies | Not modelled: read is null (no default, not in `ensure_overlay_list`), so `vis_contents += x` stores x itself; vis_locs never filled | missing | TG (269 uses), client | M |
 | client.images | Empty list by default | Only `verbs` and `screen` are created (`client.rs:87`); `client.images += I` makes images = I, the next `+=` misbehaves | missing | TG (191 uses) | S |
@@ -154,8 +154,9 @@ which engine code also uses to seed client/world fields.
 - Obj/mob writes of `x`, `y`, `z` (out of bounds? 0?), `loc = 5`, `dir = 0`/`dir = 3`,
   `screen_loc = 5`, `verbs = null`: all go through `FUN_10173660`, which isn't in the
   corpus.
-- Assigning a non-list to `overlays`, `contents`, `vis_contents`, `client.screen`
-  (`Interp_AssignListVar` not read): does `overlays = "state"` replace with one entry?
+- Assigning a non-list to `contents`, `vis_contents`, `client.screen`
+  (`Interp_AssignListVar` not read). (`overlays = "state"` empties the list:
+  `tests/probes_diff/overlays` T44.)
 - Exact error text for an unknown var on a list (`L.foo`) and on a vector: is the prefix
   `list`, `/list` or `alist`?
 - `initial(A.x)`, `initial(A.loc)`, `initial(A.contents)`, `initial(A.locs)` on atoms.

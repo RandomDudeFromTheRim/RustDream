@@ -1326,6 +1326,9 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     slot.fields.insert(id, val);
                 }
                 drop(objs);
+                if f.strings.get(id as usize).is_some_and(|s| s == "dir") {
+                    super::appearance::note_dir_write(o as u32, object_tag(f, o as u32), old, val);
+                }
                 if is_visual_field(f, id)
                     && matches!(object_tag(f, o as u32), 0x08 | 0x09 | 0x0a | 0x0b)
                     && old != Some(val)

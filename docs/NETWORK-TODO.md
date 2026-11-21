@@ -70,6 +70,15 @@ unverified.
   for screen atoms and for map records the client holds; `aux` is the record's
   generation key.
 
+### P2 — overlays on screen objects and the live mob
+
+Map atoms send their overlay and underlay lists in `0x0026` (see "Appearance ids"
+below). The HUD builder (`hud_appearance_body`) and `live_mob_appearance` still write
+empty lists, so TG's HUD buttons and the player's own worn items are drawn without
+overlays. Both need the overlay bodies built first and given lower ids than the parent
+(the HUD burst sends bodies in id order), and the HUD rebuild must reuse the previous
+build's overlay ids so an unchanged screen object keeps its appid.
+
 ### Captured constants still replayed
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are
@@ -147,6 +156,15 @@ as stock's first post-login id does and skips reserved ids; HUD runs start at th
 high-water mark. Map bodies are interned (identical bodies share an id) and
 reference counted; an id with no users is recycled, and every connection is made
 to receive its new body before a frame names it.
+
+Overlays and underlays: building a map atom's body first builds the body of each
+appearance in its `overlays`/`underlays` (recursively) and interns it the same way;
+the parent body names those ids, layer-sorted the way DD sorts them, and
+`ensure_appid` sends every id a body names (`appearance::referenced_appids`) before
+the body. The boot snapshot does the same with one id per distinct overlay body.
+Known difference: each rebuild acquires its overlay ids again and nothing releases
+them, so overlay ids are never recycled (no id is wasted: an identical body reuses
+its id).
 
 ### Login
 

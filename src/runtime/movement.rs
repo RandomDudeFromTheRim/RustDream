@@ -152,9 +152,11 @@ impl<'a> Vm<'a> {
         let dir = dir.as_f32();
         if dir != 0.0 {
             let dir_id = self.alloc_string("dir".to_owned());
+            let old = f.objects.borrow().get(src.data as usize).and_then(|slot| object_field(f, slot, dir_id));
             if let Some(slot) = f.objects.borrow_mut().get_mut(src.data as usize) {
                 slot.fields.insert(dir_id, Val::num(dir));
             }
+            super::appearance::note_dir_write(src.data, object_tag(f, src.data), old, Val::num(dir));
         }
         if new_loc.tag != 0x29 {
             return Ok(Val::num(0.0));
