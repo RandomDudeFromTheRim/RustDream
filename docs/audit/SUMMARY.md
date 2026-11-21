@@ -107,8 +107,11 @@ once the rest is at parity.
 
 Collected in each area file. The ones that block large items:
 
-- Does dd.exe omit atoms a client can't see (invisible, dark, out of view) or send them and let
-  DreamSeeker hide them? Decides how item 4 is built.
+- The exact culling rule. The user's understanding: dd.exe culls everything the client can't
+  see, so dark tiles, tiles out of line of sight and tiles out of view range reach the client
+  as darkness with no data. That is what makes SS13 resistant to information cheats, so
+  rustyond must never send what dd.exe culls. The exact rule (what counts as dark, how
+  invisibility and sight flags enter) still has to be pinned down for item 4.
 - The exact `view()` line-of-sight and lighting rule.
 - The savefile on-disk layout and ExportText escapes (the decompiled savefile code was only
   partly read).
