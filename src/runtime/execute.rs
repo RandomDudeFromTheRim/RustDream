@@ -5,6 +5,58 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use crate::opcodes::{opcode, OpKind};
 
+/// Split a `shell()` command into an executable and arguments. dd.exe starts
+/// the executable directly, so a missing program returns null instead of a
+/// shell's exit status. Quoted executables/arguments stay single tokens.
+fn split_shell_command(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in text.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        match ch {
+            '\\' if quote != Some('\'') => {
+                escaped = true;
+                started = true;
+            }
+            '"' | '\'' => {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                } else {
+                    current.push(ch);
+                }
+                started = true;
+            }
+            c if c.is_whitespace() && quote.is_none() => {
+                if started {
+                    out.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if started {
+        out.push(current);
+    }
+    out
+}
+
 std::thread_local! {
     /// Inclusive wall time per DM proc, enabled by `RUSTYOND_PROFILE`.
     static PROC_PROFILE: RefCell<HashMap<usize, (u64, f64)>> = RefCell::new(HashMap::new());
@@ -1557,6 +1609,28 @@ impl<'a> Vm<'a> {
                     let text = self.render_val(&value);
                     let out = super::text::url_decode(&text);
                     stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
+                }
+                0x98 => {
+                    // shell(): null when the process could not be started,
+                    // otherwise the child's exit code. dd.exe starts the
+                    // executable directly; TG passes `cmd /c` explicitly.
+                    let command = stack.pop().unwrap_or_else(Val::null);
+                    let text = self.render_val(&command);
+                    let parts = split_shell_command(&text);
+                    let Some(program) = parts.first().cloned() else {
+                        stack.push(Val::null());
+                        continue;
+                    };
+                    let code = std::process::Command::new(program)
+                        .args(&parts[1..])
+                        .status()
+                        .ok()
+                        .and_then(|status| status.code());
+                    stack.push(code.map_or_else(Val::null, |code| Val::num(code as f32)));
+                }
+                0xd9 => {
+                    // shell() with no arguments: DD in trusted mode allows it.
+                    stack.push(Val::num(1.0));
                 }
                 0x99 => {
                     let file = stack.pop().unwrap_or(Val::null());

@@ -20,6 +20,15 @@ Useful overrides:
     -UntilMc 3000 -ServeTicks 600 -BootWallLimit 1200
 ```
 
+To re-analyze logs from a live server or a previous run without starting either
+engine:
+
+```powershell
+... -NormalizeOnly `
+    -ExtraRustLog 'C:\Temp\opencode\normal_server_stderr.log','G:\Voidcrew-mothgen\data\logs\2026\11\21\round-07.02.06\runtime.log' `
+    -ExtraDdLog 'C:\Temp\dd\stderr.txt'
+```
+
 The script refuses to start if either requested port is already listening.
 
 ## Commands used
@@ -39,12 +48,19 @@ are preserved separately for each engine.
 ## Lanes
 
 1. **Boot/runtime errors (always on).** `tools/fullserver/normalize_errors.py`
-   reads rustyond's `ERROR-SITE {...}` JSON and dd.exe's classic
-   `runtime error:` reports. Both are keyed by `file:line | message template`,
-   where numbers, quoted strings, and type paths are placeholders. Output:
-   - `report/error_sites.tsv` — shared / DD-only / rust-only sites and counts
+   reads rustyond's `ERROR-SITE {...}` JSON and raw runtime reports, dd.exe's
+   classic `runtime error:` reports, TG's `[timestamp] RUNTIME: runtime error:`
+   lines, `Runtime in code/..., line N: ...` lines, and rustyond's
+   `[crash] ... %//%["file",line]` reports. All are keyed by
+   `file:line | message template`, where numbers, quoted strings, and type paths
+   are placeholders. Each site is assigned a cause, an owner, and an action.
+   Definite rustyond gaps stay owned by rustyond; ambiguous sites with no DD
+   oracle in the run are marked `needs oracle` rather than blamed on rustyond.
+   Output:
+   - `report/error_sites.tsv` — sites, counts, cause, owner, and action
+   - `report/root_causes.tsv` — grouped causes with top site and owner
    - `report/error_summary.json` — totals and DD crash markers
-   - `report/summary.md` — short human-readable top sites
+   - `report/summary.md` — human-readable causes and top sites
 2. **Cadence.** `report/cadence_process.tsv` records each engine's wall time and
    exit status. `report/cadence_logs.tsv` extracts `... in Ns!` timing lines from
    the harvested logs. Compare these for map load, atoms init, and MC readiness.

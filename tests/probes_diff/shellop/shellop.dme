@@ -1,0 +1,18 @@
+/proc/t1()
+	var/r = shell("cmd /c exit /b 0")
+	return "r=[r]|null=[isnull(r)]"
+
+/proc/t2()
+	var/r = shell("cmd /c exit /b 7")
+	return "r=[r]"
+
+/proc/t3()
+	var/r = shell("definitely_not_a_real_command_xyz")
+	return "null=[isnull(r)]|r=[r]"
+
+/proc/t4()
+	var/r = shell()
+	return "r=[r]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_shellop.txt")

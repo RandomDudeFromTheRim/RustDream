@@ -13,7 +13,10 @@ param(
     [int]$ServeTicks = 600,
     [int]$BootWallLimit = 1200,
     [switch]$SkipDd,
-    [switch]$SkipRust
+    [switch]$SkipRust,
+    [string[]]$ExtraRustLog = @(),
+    [string[]]$ExtraDdLog = @(),
+    [switch]$NormalizeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -117,34 +120,38 @@ function Copy-RecentLogs {
 
 $ddMeta = $null
 $rustMeta = $null
-if (-not $SkipDd) {
-    Write-Host 'RUN dd.exe (headless oracle)'
-    $ddOut = Join-Path $runDir 'dd\stdout.txt'
-    $ddErr = Join-Path $runDir 'dd\stderr.txt'
-    $ddArgs = @("`"$Dmb`"", "$DdPort", '-trusted', '-invisible', '-logself', '-quiet', '-map-threads', '1')
-    $ddStart = Get-Date
-    $ddMeta = Invoke-Engine -Name 'dd' -Exe $DdBin -EngineArgs $ddArgs -OutFile $ddOut -ErrFile $ddErr -TimeoutSec $DdTimeoutSec
-    $ddLogs = Copy-RecentLogs -Destination (Join-Path $runDir 'dd\tg_logs') -Since $ddStart
-    $ddMeta.log_files = $ddLogs
-    $ddMeta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $runDir 'dd\meta.json') -Encoding utf8
-    Write-Host "  harvested $ddLogs TG log file(s)"
-}
+if ($NormalizeOnly) {
+    Write-Host 'NORMALIZE-ONLY (no engines started)'
+} else {
+    if (-not $SkipDd) {
+        Write-Host 'RUN dd.exe (headless oracle)'
+        $ddOut = Join-Path $runDir 'dd\stdout.txt'
+        $ddErr = Join-Path $runDir 'dd\stderr.txt'
+        $ddArgs = @("`"$Dmb`"", "$DdPort", '-trusted', '-invisible', '-logself', '-quiet', '-map-threads', '1')
+        $ddStart = Get-Date
+        $ddMeta = Invoke-Engine -Name 'dd' -Exe $DdBin -EngineArgs $ddArgs -OutFile $ddOut -ErrFile $ddErr -TimeoutSec $DdTimeoutSec
+        $ddLogs = Copy-RecentLogs -Destination (Join-Path $runDir 'dd\tg_logs') -Since $ddStart
+        $ddMeta.log_files = $ddLogs
+        $ddMeta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $runDir 'dd\meta.json') -Encoding utf8
+        Write-Host "  harvested $ddLogs TG log file(s)"
+    }
 
-if (-not $SkipRust) {
-    Write-Host 'RUN rustyond (headless parity)'
-    $rustOut = Join-Path $runDir 'rust\stdout.txt'
-    $rustErr = Join-Path $runDir 'rust\stderr.txt'
-    $rustArgs = @(
-        "`"$Dmb`"", '--auto', '--boot', '--until-mc', "$UntilMc", '--serve', "$ServeTicks",
-        '--quiet', '--boot-wall-limit', "$BootWallLimit", '--error-sites',
-        '--listen', "127.0.0.1:$RustPort"
-    )
-    $rustStart = Get-Date
-    $rustMeta = Invoke-Engine -Name 'rust' -Exe $RustBin -EngineArgs $rustArgs -OutFile $rustOut -ErrFile $rustErr -TimeoutSec $RustTimeoutSec
-    $rustLogs = Copy-RecentLogs -Destination (Join-Path $runDir 'rust\tg_logs') -Since $rustStart
-    $rustMeta.log_files = $rustLogs
-    $rustMeta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $runDir 'rust\meta.json') -Encoding utf8
-    Write-Host "  harvested $rustLogs TG log file(s)"
+    if (-not $SkipRust) {
+        Write-Host 'RUN rustyond (headless parity)'
+        $rustOut = Join-Path $runDir 'rust\stdout.txt'
+        $rustErr = Join-Path $runDir 'rust\stderr.txt'
+        $rustArgs = @(
+            "`"$Dmb`"", '--auto', '--boot', '--until-mc', "$UntilMc", '--serve', "$ServeTicks",
+            '--quiet', '--boot-wall-limit', "$BootWallLimit", '--error-sites',
+            '--listen', "127.0.0.1:$RustPort"
+        )
+        $rustStart = Get-Date
+        $rustMeta = Invoke-Engine -Name 'rust' -Exe $RustBin -EngineArgs $rustArgs -OutFile $rustOut -ErrFile $rustErr -TimeoutSec $RustTimeoutSec
+        $rustLogs = Copy-RecentLogs -Destination (Join-Path $runDir 'rust\tg_logs') -Since $rustStart
+        $rustMeta.log_files = $rustLogs
+        $rustMeta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $runDir 'rust\meta.json') -Encoding utf8
+        Write-Host "  harvested $rustLogs TG log file(s)"
+    }
 }
 
 $normalizer = Join-Path $PSScriptRoot 'normalize_errors.py'
@@ -166,6 +173,9 @@ foreach ($engine in @('rust', 'dd')) {
         if ($engine -eq 'rust') { $rustFiles = $target } else { $ddFiles = $target }
     }
 }
+# -File passes comma-separated array values as one string on PowerShell 5.1.
+$rustFiles += @($ExtraRustLog | ForEach-Object { $_ -split ',' } | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+$ddFiles += @($ExtraDdLog | ForEach-Object { $_ -split ',' } | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
 $rustFiles = @($rustFiles | Where-Object { Test-Path -LiteralPath $_ })
 $ddFiles = @($ddFiles | Where-Object { Test-Path -LiteralPath $_ })
 python $normalizer --rust $rustFiles --dd $ddFiles --out (Join-Path $runDir 'report')

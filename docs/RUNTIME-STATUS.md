@@ -47,14 +47,24 @@ empty non-list sentinel. Instances still get their real lists, while `initial()`
 and runtime errors on indexing and list procs. See `defaults2`, `defaults3`,
 `defaults4`, `typepathvars`, `livesem`, `argcast`, and `argcast2`.
 
-Full differential suite after these changes: `checks=1124 PASS=1084 FAIL=0 N-A=39 OTHER=1`.
+`shell()` now implements opcodes `0x98` (direct process start; null when the executable
+cannot start) and `0xd9` (the no-argument permission probe). `shellop` is 4/4 against
+dd.exe, and `instancelists` is 5/5 for real per-instance list defaults.
+
+Full differential suite after these changes: `checks=1133 PASS=1093 FAIL=0 N-A=39 OTHER=1`.
 The `OTHER` is the compile-only `assethash` probe. `cargo test --release` is green at
 63/63.
 
 `tools/fullserver/` now provides a repeatable headless DD-vs-rustyond comparison on the
 same DMB, with normalized `file:line + message template` error sites, process cadence,
-and TG log harvesting. DD still crashes in `navmap_pathfinder.dll` before MC, so the
-oracle covers subsystem init; the wire lane remains a manual, optional follow-up.
+and TG log harvesting. `normalize_errors.py` also parses TG `RUNTIME: runtime error:`
+reports, `Runtime in ...` reports, and rustyond `[crash] ... %//%["file",line]` reports;
+every site now carries a cause, owner, and next action, with grouped results in
+`root_causes.tsv`; ambiguous sites with no DD oracle are owned by `needs oracle`,
+not rustyond. `compare_fullserver.ps1 -NormalizeOnly -ExtraRustLog ... -ExtraDdLog ...`
+re-analyzes existing logs without starting engines. DD still crashes in
+`navmap_pathfinder.dll` before MC, so the oracle covers subsystem init; the wire lane
+remains a manual, optional follow-up.
 
 Association maps now have dedicated empty, one-entry, two-entry and tree states
 instead of allocating a `BTreeMap` node for every signal/component table. Object
