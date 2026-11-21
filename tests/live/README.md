@@ -29,6 +29,7 @@ visible on screen):
 .\seeker.ps1 -Action start -Port 26002          # launch DreamSeeker
 .\seeker.ps1 -Action shot -Out $env:TEMP\live.png
 .\seeker.ps1 -Action keys -Keys up,up,right      # arrow keys
+.\seeker.ps1 -Action text -Text Where           # type a command and press Enter
 .\seeker.ps1 -Action close                       # close the game window and its process
 ```
 

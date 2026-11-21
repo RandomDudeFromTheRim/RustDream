@@ -1,11 +1,12 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('start', 'shot', 'keys', 'stop', 'list', 'close')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('start', 'shot', 'keys', 'text', 'stop', 'list', 'close')][string]$Action,
     [int]$Port,
     [int]$ProcId,
     [string]$Out,
     [string[]]$Keys = @(),
     [int]$HoldMs = 120,
-    [string]$Title = 'Live Test'
+    [string]$Title = 'Live Test',
+    [string]$Text = ''
 )
 # Drive a stock DreamSeeker for the live smoke test: start it against a port,
 # screenshot its main window, send key presses to it, stop it.
@@ -100,6 +101,16 @@ switch ($Action) {
             Start-Sleep -Milliseconds 400
         }
         "sent $($Keys -join ',')"
+    }
+    'text' {
+        # Type a command into DreamSeeker's input bar and press Enter.
+        $win = Main-Window $ProcId
+        if (-not $win) { throw "no visible window for pid $ProcId" }
+        [void][W]::SetForegroundWindow($win.Handle)
+        Start-Sleep -Milliseconds 300
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.SendKeys]::SendWait($Text + '{ENTER}')
+        "typed '$Text'"
     }
     'close' {
         # Close the game window (WM_CLOSE). DreamSeeker keeps its process alive
