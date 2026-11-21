@@ -36,19 +36,25 @@ plateauing, so DreamSeeker restart remains on hold. The live profile also showed
 (159k) and matrices (53k) dominate the retained object counts. No source fix has been
 applied to mask this growth.
 
-The built-in type probe is now 22/23: `t5` (`icon2base64()` via `savefile.ExportText()`)
-matches dd.exe after emitting BYOND's canonical base64 DMI wrapper. `t21` remains the
-known harness mismatch where a bare typepath passed to `Join()` raises a runtime error;
-dd.exe's recorded result is an empty string while `--exec` renders rustyond's null as `0`.
-The error itself is already produced correctly (`Cannot execute /datum/foo
-(/datum/foo).Join().`); the raw-value rendering is not emulated.
+The built-in type probe is now 23/23: `t5` (`icon2base64()` via `savefile.ExportText()`)
+matches dd.exe after emitting BYOND's canonical base64 DMI wrapper, and `t21` now raises
+the same bare-typepath `Join()` runtime error as dd.exe. The harness also normalizes
+BYOND null to the empty string it produces in a text file, so the recorded result matches.
 
-Full differential suite after these changes: `checks=1031 PASS=1000 FAIL=1 N-A=29`.
-The only failure is `builtintypes/t21` (the harness mismatch above).
-`namefilter/T1` now passes because `copytext_char` handles negative bounds like
-dd.exe, and the `regex` suite is 10/10 because a fresh regex initializes `group`
-to null and `Replace()` leaves match state untouched. `cargo test --release` is
-green at 63/63.
+Bare typepath reads of list-valued class vars now use the DMB list-prototype id as an
+empty non-list sentinel. Instances still get their real lists, while `initial()` and
+`T.var` reproduce dd.exe's empty render, `length() == 0`, non-list/non-null identity,
+and runtime errors on indexing and list procs. See `defaults2`, `defaults3`,
+`defaults4`, `typepathvars`, `livesem`, `argcast`, and `argcast2`.
+
+Full differential suite after these changes: `checks=1124 PASS=1084 FAIL=0 N-A=39 OTHER=1`.
+The `OTHER` is the compile-only `assethash` probe. `cargo test --release` is green at
+63/63.
+
+`tools/fullserver/` now provides a repeatable headless DD-vs-rustyond comparison on the
+same DMB, with normalized `file:line + message template` error sites, process cadence,
+and TG log harvesting. DD still crashes in `navmap_pathfinder.dll` before MC, so the
+oracle covers subsystem init; the wire lane remains a manual, optional follow-up.
 
 Association maps now have dedicated empty, one-entry, two-entry and tree states
 instead of allocating a `BTreeMap` node for every signal/component table. Object
