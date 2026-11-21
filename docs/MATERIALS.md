@@ -34,5 +34,4 @@ behaviour, don't copy), and rust-g (MIT; the native library tg loads).
 | `docs/FAITHFULNESS.md` | Evidence rules for VM changes |
 | `docs/NETWORK-PROTOCOL.md`, `docs/NETWORK-TODO.md` | Wire grammar; what the network layer verifies and still lacks |
 | `docs/dmasm-spec.md` | Opcode stack and operand reference (large; grep it) |
-| `docs/dmb-format.md`, `docs/dmb-layout-reference.md` | DMB binary format |
-| `docs/audit/` | Dated snapshots: opcode/built-in coverage scans, the OpenDream corpus and TG boot catalogues |
+| `docs/dmb-format.md` | DMB binary format |
