@@ -69,7 +69,24 @@ VM:
   number keys and the `{"__number__":...}` form, decodes trailing text ("[1,2] x") as
   null, and words its parse errors differently ("Unknown value at x (character 1)").
   Only the empty-input error matches. The `json_decode(text, flags)` flags are ignored.
-- Opcode `0x105` (IconDrawBox) is unimplemented.
+- view()/viewers() line of sight (`src/runtime/vision.rs`) is fitted to dd.exe probe
+  layouts; a few corners of multi-wall layouts still differ (a wall end beside a
+  three-tile pillar, `viewrules` blockers 12,9;12,10;11,11, and a wall with a corner).
+  Light sources farther away than the brightest one near the view are not counted.
+- Compiled overrides of built-in atom vars kept in a DMB class's override list by
+  built-in var number (`luminosity`, `invisibility`, `see_in_dark` outside the mob type
+  table, ...) read as the engine default: `/obj/x luminosity = 3` reads 0 and an area's
+  `luminosity = 0` reads 1. Run-time assignments work. A plain `/mob` reads
+  `see_in_dark`/`see_invisible`/`sight` as null (dd.exe: 2/0/0); view() uses the right
+  defaults.
+- `bound_width`/`bound_height` read 32 whatever `world.icon_size` is (bounds() uses the
+  icon size).
+- A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists
+  objs before mobs (view()/range() already do).
+- `"\ref[x]"` in a text expression renders empty; `ref(x)` works.
+- Pointers (`&x`, `*p`) are not implemented, so `ispointer()` is always 0.
+- `del(null)` compiles to an assignment to `null`, which dd.exe rejects with
+  "writing to read-only variable"; rustyond accepts it.
 - `class_type_tag` (`src/runtime/state.rs`) classifies types by path prefix (`/mob`,
   `/obj`, ...), not by inheritance.
 - `contents` of a mob, obj or turf is a snapshot: `+=`/`-=` through it don't move atoms.

@@ -1,0 +1,3 @@
+#define PROBE "boundsicon"
+#include "boundsicon.dm"
+#include "../_shared/oracle.dm"

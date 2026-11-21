@@ -1,0 +1,3 @@
+#define PROBE "worldfix"
+#include "worldfix.dm"
+#include "../_shared/oracle.dm"
