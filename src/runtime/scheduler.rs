@@ -350,6 +350,7 @@ impl<'a> Vm<'a> {
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
         self.world.tick_started.set(std::time::Instant::now());
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
+        self.maybe_dump_proc_profile();
     }
 
     pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {

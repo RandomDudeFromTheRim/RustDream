@@ -215,6 +215,35 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// With `RUSTYOND_PROFILE` set, print the profile every
+    /// `RUSTYOND_PROFILE_EVERY` seconds (default 30) while the VM runs, so a slow
+    /// or stalled run can be read as it happens rather than after it ends.
+    pub(crate) fn maybe_dump_proc_profile(&self) {
+        if !self.debug.profile {
+            return;
+        }
+        thread_local! {
+            static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        }
+        let every = std::env::var("RUSTYOND_PROFILE_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(30u64);
+        let now = std::time::Instant::now();
+        let due = LAST.with(|last| match last.get() {
+            None => {
+                last.set(Some(now));
+                false
+            }
+            Some(t) if now.duration_since(t).as_secs() >= every => {
+                last.set(Some(now));
+                true
+            }
+            Some(_) => false,
+        });
+        if due {
+            eprintln!("[prof] --- last {every} s, tick {} ---", self.now.get());
+            self.dump_proc_profile();
+        }
+    }
+
     /// Print and clear the inclusive per-proc timings collected since the last call.
     pub(crate) fn dump_proc_profile(&self) {
         if !self.debug.profile { return; }

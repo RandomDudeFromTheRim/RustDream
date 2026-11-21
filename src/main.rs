@@ -3294,6 +3294,7 @@ fn run() {
                     if let Some(tick) = vm.master_completed.get() {
                         vm.boot_progress("master_ready", true, None);
                         println!("MC initialized at tick {tick}, wall_seconds={:.3}", started.elapsed().as_secs_f64());
+                        vm.dump_proc_profile();
                     } else {
                         println!("MC initialization timeout at tick {}, wall_seconds={:.3}",
                             vm.now.get(), started.elapsed().as_secs_f64());
