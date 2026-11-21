@@ -27,4 +27,71 @@
 	return "hasvol=[("volume" in S.vars)]|hasprobe=[("probe_var" in S.vars)]|tag=[isnull(S.tag)]"
 
 /world/New()
-	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_builtindatum.txt")
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\nT11=[t11()]\nT12=[t12()]\nT13=[t13()]\nT14=[t14()]\n", "oracle_builtindatum.txt")
+
+// Type, parent_type and vars for the other built-in datums.
+/proc/t5()
+	var/savefile/F = new
+	var/regex/R = regex("b")
+	var/matrix/M = matrix()
+	var/database/D = new
+	var/generator/G = generator("num", 0, 1)
+	return "[F.type]|[F.parent_type]|[R.type]|[R.parent_type]|[M.type]|[M.parent_type]|[D.type]|[D.parent_type]|[G.type]|[G.parent_type]"
+
+/proc/t6()
+	var/savefile/F = new
+	var/regex/R = regex("b")
+	var/matrix/M = matrix()
+	var/database/D = new
+	var/generator/G = generator("num", 0, 1)
+	return "[("cd" in F.vars)]|[("name" in R.vars)]|[("a" in M.vars)]|[("probe_var" in D.vars)]|[("type" in G.vars)]|[istype(S2(), /datum)]"
+
+/proc/S2()
+	return sound(null)
+
+/proc/t7()
+	var/sound/S = sound(null)
+	var/list/names = list()
+	for (var/v in S.vars)
+		names += v
+	return names.Join(",")
+
+/proc/t8()
+	var/matrix/M = matrix()
+	var/list/names = list()
+	for (var/v in M.vars)
+		names += v
+	return names.Join(",")
+
+/datum/bd_child
+
+/proc/t9()
+	var/datum/bd_child/c = new
+	var/obj/o = new
+	var/datum/d = new
+	return "[c.parent_type]|[o.parent_type]|[d.parent_type]|[d.type]"
+
+/proc/varnames(datum/D)
+	var/list/names = list()
+	for (var/v in D.vars)
+		names += v
+	return names.Join(",")
+
+/proc/t10()
+	var/savefile/F = new
+	return varnames(F)
+
+/proc/t11()
+	return varnames(regex("x"))
+
+/proc/t12()
+	var/database/D = new
+	return varnames(D)
+
+/proc/t13()
+	return varnames(generator("num", 0, 1))
+
+/proc/t14()
+	var/sound/S = sound(null)
+	S.volume = 40
+	return "[S.vars["volume"]]|[S.vars.len]|[S.vars["type"]]"

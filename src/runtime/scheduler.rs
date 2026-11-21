@@ -102,6 +102,10 @@ impl Vm<'_> {
         self.in_error_handler.set(true);
         let result = self.call_as(proc, vec![value, Val::null()], 0, WORLD, Val::null());
         self.in_error_handler.set(false);
+        // A handler that sleeps keeps running on its own (its frame is already a
+        // queued task); the code that raised the error carries on at once instead
+        // of being chained behind it (dd.exe, tests/probes_diff/worlderror t5).
+        self.suspended.set(false);
         if let Err(e) = result {
             // dd.exe prints the original report when the handler itself fails; the
             // handler's own error is then reported through the normal path.

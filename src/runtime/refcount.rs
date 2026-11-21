@@ -1,0 +1,277 @@
+//! `refcount(x)`: how many references BYOND holds to a value, not counting the one
+//! `refcount()` itself pushed.
+//!
+//! The VM does not reference-count, so the count is rebuilt by walking what dd.exe
+//! would still hold: globals, the running frame (locals, args, src, usr, `.`, the
+//! cache register, the operand stack and the last augmented-assignment operand), the
+//! frames suspended in calls further up the chain (through `ActiveFrame`), sleeping
+//! tasks, and every list and object reachable from those or from the map. Lists and
+//! datums nothing reaches any more are garbage in dd.exe, so their contents don't
+//! count, even though this VM never frees their slots.
+//!
+//! Rules measured against dd.exe (tests/probes_diff/refcount):
+//! - a list item counts once per occurrence; an associated key counts twice (vector
+//!   and tree) and its value once; an `/alist` entry counts its key and value once;
+//! - an object var counts, `loc` included (an item inside `box` is a reference to
+//!   `box`); being in a `loc`'s contents counts one more for the item itself;
+//! - an area has one built-in reference; turfs, the world, numbers, text and type
+//!   paths are always 0.
+//!
+//! Not modelled: operand stacks of outer frames, and frames whose caller entered them
+//! from Rust rather than through `call_frame`/`invoke`.
+//!
+//! A full walk is linear in the heap. Small worlds walk on every call; a large world
+//! (/tg/station) walks the heap once per tick and reuses that count for the rest of
+//! the tick, with the running frame always counted fresh.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use super::state::*;
+
+thread_local! {
+    /// Caller frames of the calls in progress, innermost last.
+    static ACTIVE: RefCell<Vec<*const Frame>> = const { RefCell::new(Vec::new()) };
+    /// `(tick, heap identity, counts)` for the large-world path.
+    static SNAPSHOT: RefCell<Option<(u64, usize, HashMap<u64, u32>)>> = const { RefCell::new(None) };
+}
+
+/// Heaps at or above this many objects plus lists use the per-tick snapshot.
+const SNAPSHOT_THRESHOLD: usize = 200_000;
+
+/// Registers a caller frame for the duration of a call made from it. The frame is
+/// borrowed shared for the guard's whole lifetime, so reading it from a nested
+/// `refcount()` is sound.
+pub(crate) struct ActiveFrame<'a> {
+    _frame: std::marker::PhantomData<&'a Frame>,
+}
+
+impl<'a> ActiveFrame<'a> {
+    pub(crate) fn enter(frame: &'a Frame) -> Self {
+        ACTIVE.with(|a| a.borrow_mut().push(frame as *const Frame));
+        ActiveFrame { _frame: std::marker::PhantomData }
+    }
+}
+
+impl Drop for ActiveFrame<'_> {
+    fn drop(&mut self) {
+        ACTIVE.with(|a| {
+            a.borrow_mut().pop();
+        });
+    }
+}
+
+fn key(v: Val) -> u64 {
+    (u64::from(v.tag) << 32) | u64::from(v.data)
+}
+
+/// Values a frame holds directly.
+fn frame_values(f: &Frame, out: &mut Vec<Val>) {
+    out.extend(f.locals.iter().copied());
+    out.extend(f.args.iter().copied());
+    out.extend([f.src, f.usr, f.dot, f.cache.get()]);
+}
+
+/// Something that reaches heap containers from outside the heap.
+struct Walk<'v, 'a> {
+    vm: &'v Vm<'a>,
+    seen_objects: Vec<bool>,
+    seen_lists: Vec<bool>,
+    work: Vec<Val>,
+}
+
+impl Walk<'_, '_> {
+    fn reach(&mut self, v: Val) {
+        match v.tag {
+            0x29 => {
+                if let Some(seen) = self.seen_objects.get_mut(v.data as usize) && !*seen {
+                    *seen = true;
+                    self.work.push(v);
+                }
+            }
+            0x28 => {
+                if let Some(seen) = self.seen_lists.get_mut(v.data as usize) && !*seen {
+                    *seen = true;
+                    self.work.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Walks everything reachable and calls `count` once per reference held by a
+    /// reachable container.
+    fn run(&mut self, mut count: impl FnMut(Val)) {
+        let vm = self.vm;
+        let objects = vm.objects.borrow();
+        let lists = vm.dmlists.borrow();
+        let assoc = vm.assoc.borrow();
+        let contents = vm.contents.borrow();
+        let tags = &vm.class_tags_rc;
+        let loc_id = vm.loc_id_spatial;
+        let mut held = Vec::new();
+        while let Some(v) = self.work.pop() {
+            held.clear();
+            if v.tag == 0x29 {
+                let Some(slot) = objects.get(v.data as usize) else { continue };
+                if slot.class_id == DELETED_CLASS {
+                    continue;
+                }
+                let kind = tags.get(slot.class_id as usize).copied().unwrap_or(0);
+                for (id, value) in slot.fields.entries() {
+                    // A turf's `loc` is its area, which keeps one fixed count.
+                    if id == loc_id && kind == 0x0A {
+                        continue;
+                    }
+                    held.push(value);
+                }
+                if matches!(kind, 0x08 | 0x09)
+                    && slot.fields.get(&loc_id).is_some_and(|loc| loc.tag == 0x29)
+                {
+                    // The item's entry in its loc's contents.
+                    count(v);
+                }
+                if kind == 0x0B {
+                    count(v);
+                }
+                for &member in contents.get(v.data) {
+                    self.reach(Val { tag: 0x29, data: member });
+                }
+            } else {
+                let id = v.data as usize;
+                if let Some(items) = lists.get(id) {
+                    held.extend(items.iter().copied());
+                }
+                if let Some(tree) = assoc.get(id) {
+                    for (k, value) in tree.iter() {
+                        held.push(k);
+                        held.push(value);
+                    }
+                }
+            }
+            for &value in &held {
+                count(value);
+                self.reach(value);
+            }
+        }
+    }
+}
+
+impl Vm<'_> {
+    fn heap_size(&self) -> usize {
+        self.objects.borrow().len() + self.dmlists.borrow().len()
+    }
+
+    /// Values held outside the heap: globals, frames up the chain and sleeping tasks.
+    fn root_values(&self, out: &mut Vec<Val>) {
+        out.extend(self.globals.borrow().iter().copied());
+        ACTIVE.with(|a| {
+            let mut frames: Vec<*const Frame> = a.borrow().clone();
+            frames.sort();
+            frames.dedup();
+            for frame in frames {
+                // SAFETY: every pointer belongs to a live `ActiveFrame` guard, which
+                // holds a shared borrow of the frame until it is popped.
+                frame_values(unsafe { &*frame }, out);
+            }
+        });
+        for task in self.pending.borrow().iter() {
+            for cont in &task.frames {
+                frame_values(&cont.f, out);
+                out.extend(cont.stack.iter().copied());
+            }
+        }
+    }
+
+    fn walk(&self) -> Walk<'_, '_> {
+        let mut walk = Walk {
+            vm: self,
+            seen_objects: vec![false; self.objects.borrow().len()],
+            seen_lists: vec![false; self.dmlists.borrow().len()],
+            work: Vec::new(),
+        };
+        // The map keeps its turfs and areas, and through their contents everything
+        // placed on it; connected clients keep their mobs.
+        let objects = self.objects.borrow();
+        for (id, slot) in objects.iter().enumerate() {
+            let kind = self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
+            if slot.class_id != DELETED_CLASS && matches!(kind, 0x0A | 0x0B) {
+                walk.reach(Val { tag: 0x29, data: id as u32 });
+            }
+        }
+        drop(objects);
+        for &client in self.vm_clients.borrow().iter() {
+            walk.reach(Val { tag: 0x29, data: client });
+        }
+        walk
+    }
+
+    /// `refcount(target)` evaluated in frame `f` with operand stack `stack` (the
+    /// argument already popped) and `aug` the frame's last augmented operand.
+    pub(crate) fn refcount(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
+        let counted = match target.tag {
+            0x28 => target.data != u32::MAX,
+            0x29 => {
+                let kind = self.objects.borrow().get(target.data as usize).map(|slot| {
+                    if slot.class_id == DELETED_CLASS {
+                        0
+                    } else {
+                        self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0x20)
+                    }
+                });
+                kind.is_some_and(|kind| kind != 0 && kind != 0x0A)
+            }
+            _ => false,
+        };
+        if !counted {
+            return 0;
+        }
+        let mut direct = Vec::new();
+        frame_values(f, &mut direct);
+        direct.extend(stack.iter().copied());
+        direct.push(aug);
+        let wanted = key(target);
+        let local = direct.iter().filter(|v| key(**v) == wanted).count() as u32;
+
+        let mut roots = Vec::new();
+        self.root_values(&mut roots);
+        let outer = roots.iter().filter(|v| key(**v) == wanted).count() as u32;
+
+        let heap_id = std::rc::Rc::as_ptr(&self.objects) as usize;
+        if self.heap_size() >= SNAPSHOT_THRESHOLD {
+            let now = self.now.get();
+            let cached = SNAPSHOT.with(|s| {
+                s.borrow().as_ref().and_then(|(tick, heap, counts)| {
+                    (*tick == now && *heap == heap_id).then(|| counts.get(&wanted).copied().unwrap_or(0))
+                })
+            });
+            let heap = cached.unwrap_or_else(|| {
+                let mut walk = self.walk();
+                for &v in roots.iter().chain(direct.iter()) {
+                    walk.reach(v);
+                }
+                let mut counts: HashMap<u64, u32> = HashMap::new();
+                walk.run(|v| {
+                    if matches!(v.tag, 0x28 | 0x29) {
+                        *counts.entry(key(v)).or_default() += 1;
+                    }
+                });
+                let n = counts.get(&wanted).copied().unwrap_or(0);
+                SNAPSHOT.with(|s| *s.borrow_mut() = Some((now, heap_id, counts)));
+                n
+            });
+            return local + outer + heap;
+        }
+        let mut walk = self.walk();
+        for &v in roots.iter().chain(direct.iter()) {
+            walk.reach(v);
+        }
+        let mut heap = 0u32;
+        walk.run(|v| {
+            if key(v) == wanted {
+                heap += 1;
+            }
+        });
+        local + outer + heap
+    }
+}

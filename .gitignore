@@ -47,3 +47,4 @@ __pycache__/
 /tests/live/live.dmi
 /tests/live/*.png
 /tests/live/*.txt
+/tests/probes_diff/textfilenl/nl_*.txt

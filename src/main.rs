@@ -1480,6 +1480,7 @@ fn run() {
                 .collect()
         })
         .unwrap_or_default();
+    runtime::security::configure(&args);
     // A live server should not spend its first seconds printing the entire DMB
     // disassembly. DMB inspection tools still get the dump unless `--quiet` or
     // server mode asks for silence; `--verbose` overrides both.

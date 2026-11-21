@@ -271,8 +271,51 @@ impl Vm<'_> {
         Vec::new()
     }
 
-    pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
+    /// `del(x)` on an object: dd.exe runs its `Del()`, then the object is gone and
+    /// every reference to it reads as null (tests/probes_diff/delsem). Turfs, areas
+    /// and clients keep their own lifecycles.
+    pub(crate) fn delete_object(&self, f: &Frame, v: Val, depth: usize) -> Result<(), String> {
+        let Some(class) = f.objects.borrow().get(v.data as usize).map(|slot| slot.class_id) else {
+            return Ok(());
+        };
+        if class == DELETED_CLASS || self.class_is_client(class) {
+            return Ok(());
+        }
+        let kind = object_tag(f, v.data);
+        if matches!(kind, 0x0A | 0x0B) {
+            return Ok(());
+        }
+        if let Some(proc) = self.class_method(class as usize, "Del") {
+            // `del` does not wait for a Del() that sleeps.
+            let suspended = self.suspended.replace(false);
+            let result = self.call_frame(proc, Vec::new(), depth + 1, v, f);
+            self.suspended.set(suspended);
+            result?;
+        }
+        if f.objects.borrow().get(v.data as usize).is_none_or(|slot| slot.class_id == DELETED_CLASS) {
+            return Ok(());
+        }
+        if matches!(kind, 0x08 | 0x09) {
+            self.delete_movable(f, v.data);
+        } else {
+            self.forget_object(v.data);
+            let mut objects = f.objects.borrow_mut();
+            let slot = &mut objects[v.data as usize];
+            slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
+        }
+        Ok(())
+    }
+
+    /// Drops the side tables keyed by an object id that is being deleted.
+    pub(crate) fn forget_object(&self, id: u32) {
         self.regex_store.remove(id);
+        self.builtin_types.borrow_mut().remove(&id);
+        self.savefiles.borrow_mut().remove(&id);
+    }
+
+    pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
+        self.forget_object(id);
         f.world.note_mutation(MapMutation::Deleted(id));
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {

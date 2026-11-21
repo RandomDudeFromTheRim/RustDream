@@ -315,48 +315,89 @@ impl<'a> Vm<'a> {
         }
         // `new /sound(path)` and `sound(path)` take the file first; the second
         // positional argument is `repeat`, matching the DM reference.
-        if let Some(&file) = argv.first().filter(|v| v.tag != 0x00) {
+        let positional = if path == "/sound" { argv } else { &[] };
+        if let Some(&file) = positional.first().filter(|v| v.tag != 0x00) {
             fields.insert(self.alloc_string("file".to_owned()), file);
         }
-        if let Some(&repeat) = argv.get(1).filter(|v| v.tag != 0x00) {
+        if let Some(&repeat) = positional.get(1).filter(|v| v.tag != 0x00) {
             fields.insert(self.alloc_string("repeat".to_owned()), repeat);
         }
         // `sound(file, repeat, wait, channel, volume)` continues positionally
         // from the third slot; every later parameter has a name.
         for (slot, name) in ["wait", "channel", "volume"].iter().enumerate() {
-            if let Some(&value) = argv.get(slot + 2).filter(|v| v.tag != 0x00) {
+            if let Some(&value) = positional.get(slot + 2).filter(|v| v.tag != 0x00) {
                 fields.insert(self.alloc_string((*name).to_owned()), value);
+            }
+        }
+        // `new /matrix(a, b, c, d, e, f)` and `new /matrix(M)`, as /matrix/New does.
+        if path == "/matrix" && !argv.is_empty() {
+            let source = match argv {
+                [m] => self.matrix_components(f, *m),
+                [..] if argv.len() == 6 => Some(std::array::from_fn(|i| argv[i].as_f32())),
+                _ => None,
+            };
+            if let Some(m) = source {
+                for (name, value) in ["a", "b", "c", "d", "e", "f"].iter().zip(m) {
+                    fields.insert(self.alloc_string((*name).to_owned()), Val::num(value));
+                }
             }
         }
         // Named arguments win over position, as in DM.
         for (name, value) in named {
             fields.insert(self.alloc_string(name.clone()), *value);
         }
-        let type_field = self.type_field;
-        // A built-in type path is not normally a DMB class, but a codebase can
-        // still define procs on it (`/matrix/proc/get_x_shift()` in TG). When
-        // that class exists, use it so ordinary method dispatch finds those
-        // procs; the built-in type record still supplies the type path/tag.
-        let class_id = if path == "/matrix" {
-            self.class_paths.iter().position(|p| p == path).unwrap_or(0) as u32
-        } else {
-            0
-        };
+        let _ = class_tag;
+        let mut fields: Fields = fields.into();
+        let class_id = self.builtin_class(path, &mut fields);
         let mut objects = f.objects.borrow_mut();
         let id = objects.len() as u32;
         objects.push(ObjSlot {
             class_id,
-            fields: fields.into(),
+            fields,
             created: alloc_creation_seq(&f.world),
         });
         drop(objects);
         // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
-        self.builtin_types.borrow_mut().insert(id, BuiltinType {
-            tag: class_tag,
-            path: path.to_string(),
-        });
-        let _ = type_field;
+        self.register_builtin(id, path);
         Some(Val::object(id))
+    }
+
+    /// The class a built-in datum (`/sound`, `/matrix`, ...) runs as, with its `type`
+    /// var set in `fields`. dm.exe emits these types in the class table, so the
+    /// class gives method dispatch (`/datum/proc/x()` on a sound, TG's
+    /// `/matrix/proc/get_x_shift()`) and `parent_type` (/datum). A table without
+    /// the type falls back to /datum.
+    pub(crate) fn builtin_class(&self, path: &str, fields: &mut Fields) -> u32 {
+        let own = self.class_paths.iter().position(|p| p == path);
+        if let Some(class) = own {
+            fields.insert(self.type_field, Val { tag: 0x20, data: class as u32 });
+        } else if let Some(id) = (0..64).find(|&id| builtin_type_path(id) == Some(path)) {
+            // /savefile is a built-in type id (0x24), not a class.
+            fields.insert(self.type_field, Val { tag: 0x24, data: id });
+        }
+        own.or_else(|| self.class_paths.iter().position(|p| p == "/datum")).unwrap_or(0) as u32
+    }
+
+    pub(crate) fn register_builtin(&self, id: u32, path: &str) {
+        self.builtin_types.borrow_mut().insert(id, BuiltinType { tag: 0x24, path: path.to_string() });
+    }
+
+    /// dd.exe's `vars` order for a built-in datum: its own built-in vars first, then
+    /// the vars a codebase declares on /datum, then `tag`, `type`, `parent_type` and
+    /// `vars` (tests/probes_diff/builtindatum). /savefile is not a /datum child.
+    pub(crate) fn builtin_vars_order(&self, path: &str) -> Option<(&'static [&'static str], bool)> {
+        Some(match path {
+            "/sound" => (&[
+                "x", "y", "z", "len", "file", "params", "status", "channel", "wait", "repeat",
+                "frequency", "pan", "volume", "priority", "falloff", "environment", "echo",
+                "transform", "offset", "pitch", "atom",
+            ], true),
+            "/matrix" => (&["a", "b", "c", "d", "e", "f"], true),
+            "/regex" => (&["name", "text", "group", "_binobj", "flags", "index", "next", "match"], true),
+            "/database" | "/generator" => (&["_binobj"], true),
+            "/savefile" => (&["cd", "name", "eof", "dir", "byond_version", "byond_build"], false),
+            _ => return None,
+        })
     }
 
     /// Whether `v` is something with an appearance var: an atom or an image-family object.

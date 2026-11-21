@@ -88,24 +88,17 @@ impl Vm<'_> {
             Some(src) if src.tag == 0x29 => src,
             Some(_) => return Err("invalid regex receiver".into()),
             None => {
-                let class_id = self
-                    .class_paths
-                    .iter()
-                    .position(|p| p == "/regex")
-                    .ok_or("missing /regex class")? as u32;
+                if !self.class_paths.iter().any(|p| p == "/regex") {
+                    return Err("missing /regex class".into());
+                }
+                // The same class and `type` setup as every other built-in datum.
+                let mut fields = super::state::Fields::default();
+                let class_id = self.builtin_class("/regex", &mut fields);
                 let mut objects = f.objects.borrow_mut();
                 let id = objects.len() as u32;
-                let mut fields: HashMap<_, _> = HashMap::new();
-                fields.insert(
-                    self.type_field,
-                    Val {
-                        tag: 0x20,
-                        data: class_id,
-                    },
-                );
                 objects.push(ObjSlot {
                     class_id,
-                    fields: fields.into(),
+                    fields,
                     created: alloc_creation_seq(&f.world),
                 });
                 Val::object(id)

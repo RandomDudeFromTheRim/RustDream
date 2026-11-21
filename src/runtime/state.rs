@@ -567,7 +567,17 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
 /// declared vars in declaration order, then the built-in vars for the class's
 /// object-tree type. Reads/writes through the list alias the object's vars.
 pub(crate) fn make_vars_list(f: &Frame) -> Val {
+    make_vars_list_with(f, &[], true)
+}
+
+/// `make_vars_list` with `prefix` listed first (a built-in datum's own vars) and,
+/// when `class_vars` is false, without the class's declared vars (/savefile).
+pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -> Val {
     let cache = f.cache.get();
+    // A typepath has no vars list (dd.exe: `P.vars.len` is "Cannot read null.len").
+    if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+        return Val::null();
+    }
     let (proxy, cid) = if cache == WORLD || (cache.tag != 0x29 && f.src == WORLD) {
         (VarProxy::World, None)
     } else {
@@ -596,7 +606,12 @@ pub(crate) fn make_vars_list(f: &Frame) -> Val {
         }
         VarProxy::Obj(_) => {
             let cid = cid.unwrap_or(0);
-            if let Some(order) = f.class_var_order.get(cid) {
+            for id in prefix {
+                if seen.insert(*id) {
+                    keys.push(Val { tag: 0x06, data: *id });
+                }
+            }
+            if let Some(order) = f.class_var_order.get(cid).filter(|_| class_vars) {
                 for id in order {
                     if seen.insert(*id) {
                         keys.push(Val { tag: 0x06, data: *id });
@@ -667,7 +682,9 @@ pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
                 f.cache.set(old);
                 return v;
             }
-            if !vars_known(f, cid, name) {
+            // A built-in datum (/sound, /matrix, ...) keeps its own vars on the slot.
+            let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
+            if !stored && !vars_known(f, cid, name) {
                 return Val::null();
             }
             let old = f.cache.get();
@@ -687,7 +704,8 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 Some(slot) => slot.class_id as usize,
                 None => return,
             };
-            if name == f.vars_id || !vars_known(f, cid, name) {
+            let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
+            if name == f.vars_id || (!stored && !vars_known(f, cid, name)) {
                 return;
             }
             let old = f.cache.get();
@@ -1058,6 +1076,13 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                 ) {
                     return value;
                 }
+                // Never src's value: a typepath's x/y/z are 0 and anything else
+                // without a class default (vars, loc, ...) is null (dd.exe,
+                // tests/probes_diff/typepathbuiltin).
+                if *id == f.x_id || *id == f.y_id || *id == f.z_id {
+                    return Val::num(0.0);
+                }
+                return Val::null();
             }
             if let Some(o) = field_target(f) {
                 let objs = f.objects.borrow();
@@ -1359,6 +1384,16 @@ impl Default for Fields {
 impl Fields {
     fn inline_pos(ids: &[u32], len: usize, id: u32) -> Result<usize, usize> {
         ids[..len].binary_search(&id)
+    }
+
+    /// `(field id, value)` pairs in id order.
+    pub(crate) fn entries(&self) -> Box<dyn Iterator<Item = (u32, Val)> + '_> {
+        match self {
+            Fields::Inline { ids, values, len } => {
+                Box::new(ids[..*len as usize].iter().copied().zip(values[..*len as usize].iter().copied()))
+            }
+            Fields::Dense(entries) => Box::new(entries.iter().copied()),
+        }
     }
 
     pub(crate) fn get(&self, id: &u32) -> Option<&Val> {
@@ -1815,10 +1850,10 @@ pub(crate) struct Vm<'a> {
     pub(crate) savefiles: RefCell<HashMap<u32, HashMap<String, Val>>>,
     /// The path each `/savefile` was created with.
     pub(crate) savefile_paths: RefCell<HashMap<u32, String>>,
-    /// The most recent savefile subscript, as `(object, key)`. `Index` produces
-    /// a plain value, so the following `<<`/`>>`/`ExportText` reads the slot
-    /// from here.
-    pub(crate) last_savefile_slot: RefCell<Option<(u32, String)>>,
+    /// The most recent savefile `Index`, as `(object, key, frame address, stack
+    /// position of the pushed value)`. `Index` produces a plain value, so the
+    /// `<<`/`>>` that consumes that exact stack slot reads the binding from here.
+    pub(crate) last_savefile_slot: RefCell<Option<(u32, String, usize, usize)>>,
     /// `world.SetConfig` storage: config set -> parameter -> value.
     pub(crate) config_sets: RefCell<HashMap<String, HashMap<String, Val>>>,
     pub(crate) class_inits: Vec<u32>,
