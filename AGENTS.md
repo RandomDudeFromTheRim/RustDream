@@ -35,28 +35,47 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.p
   take about 50 s; `-ReuseOracle` about 25 s. `-Probe a,b` limits the run, `-Quiet` prints
   only the summary and failures, and every run ends with a `FAILURES:` list. It exits 1 when
   any check fails, including a probe that doesn't compile.
-- Before calling network or login work done, also run a /tg/station headless boot
-  (`tgstation.dmb --auto --boot --until-mc 3000 --quiet`, about 80 s to MC init) and, when
-  nobody is using the machine, the live client kit in `tests/live` (it takes the desktop's
-  focus; see its README).
+- Before calling network or login work done, also run a /tg/station boot with
+  `python tools/scripts/watch_boot.py` (about 80 s to MC init; it stops itself on a stall)
+  and the live client kit in `tests/live` (hidden desktop; safe while the user works).
+
+`docs/DEBUGGING.md` lists the shared tools (probe scaffold, boot watcher, server runner,
+baseline builds, edit specs, profiler) and every runtime debug switch.
+
+### How we work
+
+- **Make it a tool.** When a workaround, script or debug print would be needed again,
+  commit it as a shared tool (`tools/`, `tests/`, an env-gated switch) instead of using it
+  once and deleting it. When a tool fights you, fix the tool rather than writing a rule to
+  avoid it.
+- **Watch long runs.** Anything that may take minutes prints progress; watch it, and stop
+  and fix a run that is slower than expected instead of waiting for a timeout and throwing
+  the result away. `watch_boot.py` shows an ETA from the last run and stops on stalls.
+- **Batch changes.** Make the related edits, then build and test once. Use the fast build
+  and `-Probe`/`-ReuseOracle` while iterating, and the full suite once at the end.
+- **Never take the user's input.** The machine is in use while agents work: no focus
+  changes, visible windows (consoles included), cursor or keyboard input, or screen
+  captures. GUI tests run on a hidden desktop (`tests/live/DesktopDriver.cs`); child
+  processes start with no window (`tools/scripts/winproc.py`); `tests/live/window_watch.ps1`
+  verifies a tool shows nothing. If a test truly needs the real screen, ask first.
 
 ### Running things from an agent's tools (Windows)
 
-These cost the most retries in past sessions:
-
-- Run `cargo` from Bash. Windows PowerShell 5.1 reports exit code 1 when a native program
-  writes to stderr, and cargo writes progress there, so a successful build looks failed.
+- Under Windows PowerShell 5.1, run cargo as `.\tools\cargo.ps1 <args>`: plain `cargo`
+  reports exit code 1 there because 5.1 treats its stderr progress as errors. From Bash,
+  plain `cargo` is fine.
 - Call the harness from Bash as
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 ...`.
   Exit code 1 means a check failed (read the `FAILURES:` list), not that the harness broke.
-- Don't put multi-line Python with Windows paths or nested quotes into a Bash heredoc:
-  backslashes and quotes break. Write the script to a file and run the file.
-- Don't mix shell edits (`sed`, a Python rewrite) and the Edit tool on the same file without
-  re-reading it in between; the Edit tool refuses a file changed behind its back.
-- Don't wait with fixed sleeps; poll for the condition (a log line, a port, a window).
-  `tests/live/seeker.ps1` has `start` (waits for the port and window) and `waitlog`.
-- Start servers hidden and time-limited (`timeout 300 ...` from Bash, in the background), and
-  stop what you started. Never kill every `dreamseeker.exe`; one may be the user's pager.
+- For multi-file or multi-line edits, write a JSON spec and run
+  `python -I tools/scripts/replace.py spec.json` (all or nothing, line endings kept) instead
+  of an inline Python heredoc: the Bash tool mangles `\\` and nested quotes in heredocs.
+- After editing a file with a script, re-read it before using the Edit tool on it; the Edit
+  tool refuses a file changed behind its back.
+- Wait for conditions, not times: `seeker.ps1 -Action waitlog`, `serve.py start` (returns
+  when the port listens), `watch_boot.py`.
+- Start servers with `tools/scripts/serve.py` (no window, pidfile, watchdog) and stop them
+  with `serve.py stop`; it never touches processes it didn't start.
 
 ## Test output is generated, never committed
 
