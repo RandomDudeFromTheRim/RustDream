@@ -2034,17 +2034,24 @@ impl WireWorld {
     }
 
     /// `0x006a` statpanel naming the client's own mob, as dd.exe sends it in
-    /// the login burst: flags `0x09` (sections 1 and 8), token 1, then a kind-3
-    /// value `[ref u32][key u16][appid u32]` for the mob (Fugue's statpanel
-    /// grammar), no rows and no clears. The section-8 value (kind 1, words
-    /// `0x10`, `0`) is copied from that capture; what it names is not decoded.
-    pub fn stat_panel_body(me: SelfRec, appid: u32) -> Vec<u8> {
+    /// the login burst: flags `0x09` (section 1, the statobj, and section 8,
+    /// the statobj's loc), token 1, then a kind-3 value
+    /// `[ref u32][key u16][appid u32]` for the mob and a kind-1 turf value
+    /// `[cell u32][appid u32]` for its loc, no rows and no clears.
+    pub fn stat_panel_body(me: SelfRec, appid: u32, loc: (u32, u32)) -> Vec<u8> {
         let mut w = Writer::with_capacity(26);
         w.u8(0x09).u8(0x01);
         w.u8(0x03).u32le(me.reference).u16le(me.key).u32le(appid);
-        w.u8(0x01).u32le(0x10).u32le(0);
+        w.u8(0x01).u32le(loc.0).u32le(loc.1);
         w.u16le(0).u16le(0);
         w.into_vec()
+    }
+
+    /// A turf as a stat-panel value: its flat cell (the turf id; the index
+    /// `turf_appids` uses) and its appearance.
+    pub fn turf_stat_ref(&self, x: u16, y: u16, z: u16) -> (u32, u32) {
+        let index = grid_index(x as usize, y as usize, z as usize, self.width as usize, self.height as usize);
+        (index as u32, self.turf_appid(x, y, z))
     }
 
     /// `0x0071`: the client's own mob-table ref.
@@ -2319,12 +2326,6 @@ impl WireWorld {
             w.u8(0);
         }
         w.into_vec()
-    }
-
-    /// The `0x006a` stat-panel frame stock sends after a teleport. Taken from a
-    /// capture and replayed literally; its fields are not decoded.
-    pub fn teleport_stat_body() -> Vec<u8> {
-        vec![8, 1, 1, 0x88, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     }
 
     /// Generate one client's HUD snapshot in this world's id space. Screen atoms

@@ -72,15 +72,20 @@ unverified.
 
 ### P1 — stat panels
 
-- `0x006a` stat-cycle frames (tabs, selected tab, rows, clears; statobj after a DM
-  `client.statobj` write) and c2s `0x006b` tab selects follow the decompiled server
-  (`runtime/statpanel.rs`, `Server::send_stat_frame`) but are not yet compared with a
-  live DreamSeeker.
-- The statobj `loc` section (flag 8) is never built from the cycle; the login burst and
-  teleport still replay captured frames with a fixed turf.
-- A row naming an atom this connection does not hold (inventory items off the map) is
-  sent as null; dd.exe sends the atom's record first. c2s `0x006a`/`0x0078` (the client
-  changing or resetting statobj) are not handled.
+- `0x006a` stat-cycle frames (statobj, tabs, selected tab, statobj loc, rows, clears) and
+  c2s `0x006b` tab selects follow the decompiled server (`runtime/statpanel.rs`,
+  `Server::send_stat_frame`; functions listed at the top of `statpanel.rs`). PLAUSIBLE:
+  nothing compares them with dd.exe yet. The check needs a harness that injects c2s
+  `0x006b` and records `0x006a` from both servers for one `Stat()`.
+- Moves and teleports no longer send their own `0x006a`. The new loc goes out in the next
+  cycle's frame (section 8), as in dd.exe, where the cycle-end builder is the only sender.
+- A row naming an atom that is not on this connection's map (inventory items) is sent as
+  null; dd.exe sends the atom's record first. Areas, icons and resources are also null.
+  Rows that name atoms are re-sent only when the value changes; dd.exe also re-sends
+  when the atom's appearance changes.
+- Clicking a stat row (c2s `0x0002` with the panel as location, turf rows as `[07][id]`)
+  is not resolved. c2s `0x006a`/`0x0078` (the client changing statobj, or setting it to
+  its loc) are not handled.
 
 ### Captured constants still replayed
 

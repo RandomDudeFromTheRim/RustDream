@@ -20,6 +20,16 @@
 //!   once; then a frame goes out with the changed sections, the dirty lines
 //!   (with their ordinals) and the ordinals of lines nothing touched (removed,
 //!   last first).
+//! - Each frame also carries the statobj's `loc` when it differs from the one
+//!   last sent (section 8). DD sends `0x006a` only from the end of a cycle, so
+//!   this is how a moving player's client learns its new loc.
+//! - Cycles run only for links that are fully connected (DD skips links not
+//!   in the logged-in state or backlogged).
+//!
+//! Read from DD's per-tick link update, cycle start/end, stat line set and
+//! frame builder (byondcore 516.1667 FUN_101daf70, FUN_101e8250, FUN_101e8fb0,
+//! FUN_101cb830, FUN_101c7670, FUN_101da3c0, value encoder FUN_101d8480,
+//! `0x006b` handler FUN_101d4f60). No dd.exe oracle compares these frames yet.
 //!
 //! The wire encoding of atoms needs the connection's ids, so frames carry a
 //! `StatValue` and the net server encodes it (`Server::send_stat_frame`).
@@ -67,11 +77,14 @@ pub(crate) struct StatFrame {
     pub(crate) tabs: Option<Vec<String>>,
     /// Section 4: the viewed tab's index (the tab count for "verbs").
     pub(crate) selected: Option<u16>,
+    /// Section 8: the statobj's loc, when it changed.
+    pub(crate) loc: Option<StatValue>,
     pub(crate) rows: Vec<(String, StatValue, u16)>,
     pub(crate) clears: Vec<u16>,
     /// DD leaves the clear count at 0 (and prints "Garbage in the server stat
     /// list") when lines are cleared in a frame that also carries section 1;
-    /// the ordinals still follow.
+    /// the ordinals still follow (FUN_101da3c0). A statobj change empties the
+    /// lines, so neither DD nor rustyond reaches this in practice.
     pub(crate) clears_uncounted: bool,
 }
 
@@ -104,8 +117,8 @@ pub(crate) struct StatLink {
     token: u8,
     /// Set by a `client.statpanel` write: run a cycle on the next tick.
     pub(crate) requested: bool,
-    /// The outermost frame of a Stat that slept: `(proc, src)`.
-    pub(crate) sleeping: Option<(usize, Val)>,
+    /// The statobj's loc as the client last saw it (section 8).
+    loc: Val,
 }
 
 impl StatLink {
@@ -128,8 +141,24 @@ impl StatLink {
             statobj,
             token: 1,
             requested: false,
-            sleeping: None,
+            loc: Val::null(),
         }
+    }
+
+    /// The loc the client already has (the login burst names it).
+    pub(crate) fn set_sent_loc(&mut self, loc: Val) {
+        self.loc = loc;
+    }
+
+    /// A frame was not delivered: everything it carried goes out again.
+    pub(crate) fn resync(&mut self) {
+        self.tabs_changed = true;
+        self.resend = true;
+        self.loc = Val::null();
+        for line in &mut self.lines {
+            line.dirty = true;
+        }
+        self.requested = true;
     }
 
     pub(crate) fn viewed(&self) -> Option<&str> {
@@ -223,7 +252,6 @@ impl StatLink {
 
     pub(crate) fn end_cycle(&mut self) -> CycleEnd {
         self.in_stat = false;
-        self.sleeping = None;
         if self.panel_cursor < self.panels.len() {
             self.tabs_changed = true;
             self.panels.truncate(self.panel_cursor);
@@ -302,7 +330,8 @@ impl StatLink {
 
     /// Build the frame for the end of a cycle, or None when nothing changed.
     /// `encode` turns a stored value into its frame form.
-    pub(crate) fn take_frame(&mut self, mut encode: impl FnMut(Val) -> StatValue) -> Option<StatFrame> {
+    /// `loc` is the statobj's current loc.
+    pub(crate) fn take_frame(&mut self, mut encode: impl FnMut(Val) -> StatValue, loc: Val) -> Option<StatFrame> {
         let mut flags = u8::from(self.statobj_changed) | if self.tabs_changed { 2 } else { 0 };
         if self.resend {
             if !self.statobj_changed || self.viewed.is_some() {
@@ -310,6 +339,11 @@ impl StatLink {
             } else {
                 self.resend = false;
             }
+        }
+        let loc_changed = loc != self.loc;
+        if loc_changed {
+            flags |= 8;
+            self.loc = loc;
         }
         let token = self.token;
         if self.token == 0 {
@@ -328,6 +362,7 @@ impl StatLink {
             let at = self.panels.iter().position(|p| *p == self.viewed).unwrap_or(self.panels.len());
             at as u16
         });
+        let loc = loc_changed.then(|| encode(loc));
         let mut rows = Vec::new();
         for (i, line) in self.lines.iter_mut().enumerate() {
             if line.dirty {
@@ -353,6 +388,7 @@ impl StatLink {
             statobj,
             tabs,
             selected,
+            loc,
             rows,
             clears_uncounted: !clears.is_empty() && flags & 1 != 0,
             clears,
@@ -366,6 +402,9 @@ pub(crate) struct StatLinks {
     pub(crate) links: HashMap<u32, StatLink>,
     /// DD's network tick counter (a byte that wraps).
     pub(crate) tick: u8,
+    /// The VM clients whose connections can take stat frames (DD runs cycles
+    /// only for links in the logged-in state that are not backlogged).
+    pub(crate) ready: Vec<u32>,
 }
 
 impl StatLinks {
@@ -382,7 +421,10 @@ impl<'a> Vm<'a> {
         if !stat.links.contains_key(&client) {
             let index = stat.free_index();
             let statobj = self.field_by_name(Val::object(client), "statobj").unwrap_or(Val::null());
-            stat.links.insert(client, StatLink::new(index, statobj));
+            let mut link = StatLink::new(index, statobj);
+            // The login burst named the statobj and its loc.
+            link.set_sent_loc(self.stat_loc_of(statobj));
+            stat.links.insert(client, link);
         }
         f(stat.links.get_mut(&client).expect("stat link"))
     }
@@ -458,6 +500,11 @@ impl<'a> Vm<'a> {
             }
             return Ok(());
         }
+        // DD compares the stored value by type and id (lists and atoms by
+        // reference) plus the atom's appearance id (FUN_101cb830). Text is
+        // compared by content here because rustyond does not intern every text.
+        // [rustyond] gap: the appearance part is not compared, so a row whose
+        // atom only changed its look is not re-sent.
         let strings = |v: Val| (v.tag == 0x06).then(|| self.string_of(v.data));
         self.with_stat_link(client, |l| {
             l.set_line(name, value, |a, b| a == b || (strings(a).is_some() && strings(a) == strings(b)))
@@ -480,13 +527,29 @@ impl<'a> Vm<'a> {
                     0x08 => StatValue::Movable { object: v.data, kind: 3 },
                     0x09 => StatValue::Movable { object: v.data, kind: 2 },
                     0x0a => self.stat_turf_cell(v.data).map_or(StatValue::Null, |cell| StatValue::Turf { cell }),
-                    // Areas, datums (whose to-text proc DD would call), icons and
-                    // resources: not encoded yet (docs/RUNTIME-STATUS.md).
+                    // A datum goes out as its text (FUN_101d8480).
+                    0x20 if self.stat_is_datum(v.data) => StatValue::Text(self.render_val(&v)),
+                    // [rustyond] gap: areas (`[04][ref][appid]`), icons and
+                    // resources (`[0c][id]`) go out as null.
                     _ => StatValue::Null,
                 }
             }
             _ => StatValue::Null,
         }
+    }
+
+    /// A plain datum (not a client, image or other built-in kind DD encodes as null).
+    fn stat_is_datum(&self, object: u32) -> bool {
+        let class = self.objects.borrow().get(object as usize).map(|slot| slot.class_id as usize);
+        class.and_then(|c| self.class_paths.get(c)).is_some_and(|path| path == "/datum" || path.starts_with("/datum/"))
+    }
+
+    /// The statobj's loc, as section 8 compares it.
+    fn stat_loc_of(&self, statobj: Val) -> Val {
+        if statobj.tag != 0x29 {
+            return Val::null();
+        }
+        self.field_by_name(statobj, "loc").filter(|v| v.tag == 0x29).unwrap_or(Val::null())
     }
 
     fn stat_turf_cell(&self, turf: u32) -> Option<u32> {
@@ -505,11 +568,15 @@ impl<'a> Vm<'a> {
             u32::from(tick)
         };
         let clients: Vec<u32> = self.vm_clients.borrow().clone();
-        {
+        let ready = {
             let mut stat = self.stat.borrow_mut();
             stat.links.retain(|id, _| clients.contains(id));
-        }
+            stat.ready.clone()
+        };
         for client in clients {
+            if !ready.contains(&client) {
+                continue;
+            }
             let logged_in = self.field_by_name(Val::object(client), "mob").is_some_and(|m| m.tag == 0x29);
             if !logged_in {
                 continue;
@@ -543,7 +610,9 @@ impl<'a> Vm<'a> {
         };
         let _ = self.call_as(proc, Vec::new(), 0, src, usr);
         if self.suspended.get() {
-            self.with_stat_link(client, |l| l.sleeping = Some((proc, src)));
+            // Stat slept: its chain carries the client, and the cycle ends when
+            // that chain returns.
+            self.tag_stat_chain(client);
         } else {
             self.finish_stat_cycle(client);
         }
@@ -564,14 +633,30 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// A resumed call chain finished; if it was a sleeping Stat, end its cycle.
-    pub(crate) fn stat_chain_done(&self, proc: usize, src: Val) {
-        let client = {
-            let stat = self.stat.borrow();
-            stat.links.iter().find(|(_, l)| l.sleeping == Some((proc, src))).map(|(id, _)| *id)
-        };
-        if let Some(client) = client {
+    /// Mark the newest suspended chain (a Stat that just slept, or slept again)
+    /// as `client`'s stat cycle.
+    pub(crate) fn tag_stat_chain(&self, client: u32) {
+        if let Some(outer) = self.pending.borrow_mut().last_mut().and_then(|t| t.frames.last_mut()) {
+            outer.stat_cycle = Some(client);
+        }
+    }
+
+    /// `client`'s sleeping Stat returned: end its cycle.
+    pub(crate) fn stat_chain_done(&self, client: u32) {
+        if self.stat.borrow().links.get(&client).is_some_and(|l| l.in_stat) {
             self.finish_stat_cycle(client);
+        }
+    }
+
+    /// The connections that can take stat frames now (set each tick).
+    pub(crate) fn set_stat_ready(&self, ready: Vec<u32>) {
+        self.stat.borrow_mut().ready = ready;
+    }
+
+    /// The net layer could not deliver a frame: send its contents again.
+    pub(crate) fn stat_frame_undelivered(&self, client: u32) {
+        if let Some(link) = self.stat.borrow_mut().links.get_mut(&client) {
+            link.resync();
         }
     }
 
@@ -583,8 +668,13 @@ impl<'a> Vm<'a> {
             }
             CycleEnd::Send => {
                 self.sync_statpanel_field(client);
-                let frame = self.with_stat_link(client, |l| l.take_frame(|v| self.stat_value(v, 0)));
+                let statobj = self.with_stat_link(client, |l| l.statobj);
+                let loc = self.stat_loc_of(statobj);
+                let frame = self.with_stat_link(client, |l| l.take_frame(|v| self.stat_value(v, 0), loc));
                 if let Some(frame) = frame {
+                    if frame.clears_uncounted {
+                        eprintln!("Garbage in the server stat list ({})", frame.clears.len());
+                    }
                     self.outbound.borrow_mut().push(Outbound::StatPanel { client, frame });
                 }
             }
@@ -628,11 +718,17 @@ impl<'a> Vm<'a> {
     /// names the mob, so the statobj section is not repeated.
     pub(crate) fn stat_statobj_reset(&self, client: Val, statobj: Val) {
         if client.tag == 0x29 && self.stat.borrow().links.contains_key(&client.data) {
-            self.with_stat_link(client.data, |l| l.set_statobj(statobj, false));
+            let loc = self.stat_loc_of(statobj);
+            self.with_stat_link(client.data, |l| {
+                l.set_statobj(statobj, false);
+                l.set_sent_loc(loc);
+            });
         }
     }
 
-    /// The client picked a tab: run a cycle at once for the new panel.
+    /// The client picked a tab: run a cycle at once for the new panel. DD's
+    /// `0x006b` handler starts Stat itself rather than waiting for the tick
+    /// (FUN_101d4f60); a cycle still running is not restarted.
     pub(crate) fn stat_tab_selected(&self, client: u32, index: u16, token: u8, name: Option<&str>) {
         self.with_stat_link(client, |l| l.select_tab(index, token, name));
         self.sync_statpanel_field(client);
@@ -660,7 +756,7 @@ mod tests {
         assert!(link.begin_cycle());
         body(link);
         assert_eq!(link.end_cycle(), CycleEnd::Send);
-        link.take_frame(num)
+        link.take_frame(num, Val::null())
     }
 
     #[test]
@@ -671,7 +767,7 @@ mod tests {
         assert!(link.begin_cycle());
         link.set_default_panel(Some("Status".into()));
         assert_eq!(link.end_cycle(), CycleEnd::Send);
-        let frame = link.take_frame(num).expect("frame");
+        let frame = link.take_frame(num, Val::null()).expect("frame");
         assert_eq!(frame.flags, 2 | 4);
         assert_eq!(frame.token, 1);
         assert_eq!(frame.tabs, Some(vec!["Status".to_string()]));
@@ -740,7 +836,7 @@ mod tests {
         assert!(link.begin_cycle());
         link.set_default_panel(Some("A".into()));
         assert_eq!(link.end_cycle(), CycleEnd::Send);
-        let frame = link.take_frame(num).expect("frame");
+        let frame = link.take_frame(num, Val::null()).expect("frame");
         assert_eq!(frame.token, 7);
         assert_eq!(frame.tabs, Some(vec!["A".to_string()]));
         assert_eq!(frame.selected, Some(0));
@@ -770,6 +866,41 @@ mod tests {
         assert!(!link.begin_cycle());
         link.end_cycle();
         assert!(link.begin_cycle());
+    }
+
+    #[test]
+    fn a_loc_change_goes_out_once_as_section_8() {
+        let mut link = StatLink::new(0, Val::object(1));
+        link.set_sent_loc(Val::object(5));
+        assert!(link.begin_cycle());
+        link.end_cycle();
+        assert!(link.take_frame(num, Val::object(5)).is_none());
+        assert!(link.begin_cycle());
+        link.end_cycle();
+        let frame = link.take_frame(num, Val::object(6)).expect("frame");
+        assert_eq!(frame.flags, 8);
+        assert_eq!(frame.token, 1);
+        assert_eq!(frame.loc, Some(StatValue::Num(6.0)));
+        assert!(link.begin_cycle());
+        link.end_cycle();
+        assert!(link.take_frame(num, Val::object(6)).is_none());
+    }
+
+    #[test]
+    fn an_undelivered_frame_is_sent_again() {
+        let mut link = StatLink::new(0, Val::null());
+        let body = |l: &mut StatLink| {
+            l.set_default_panel(Some("A".into()));
+            l.set_line(Some("x".into()), Val::num(1.0), eq);
+        };
+        assert_eq!(cycle(&mut link, body).expect("first frame").rows.len(), 1);
+        assert!(cycle(&mut link, body).is_none());
+        link.resync();
+        assert!(link.requested);
+        let frame = cycle(&mut link, body).expect("frame");
+        assert_eq!(frame.flags, 2 | 4);
+        assert_eq!(frame.tabs, Some(vec!["A".to_string()]));
+        assert_eq!(frame.rows.len(), 1);
     }
 
     #[test]

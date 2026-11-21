@@ -1045,7 +1045,7 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 }
             }
         }
-        deliver_outbound(server, action);
+        deliver_outbound(server, vm, action);
     }
     // A prompt answer can resume a proc that immediately queues more output or
     // another prompt, so drain/send until both queues are quiet.
@@ -1064,7 +1064,7 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
         for action in vm.take_outbound() {
             // Recursive delivery: the common case is a resumed proc with no new
             // frames; calling once more keeps this function the single send path.
-            deliver_outbound(server, action);
+            deliver_outbound(server, vm, action);
         }
     }
 }
@@ -1082,7 +1082,7 @@ fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
 
 /// Put one queued VM action on the wire. Kept separate so resumed prompt procs
 /// can reuse the same path without duplicating the resource bookkeeping.
-fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
+fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbound) {
     match action {
         Outbound::Output { clients, text, control } => {
             if let Some(control) = control {
@@ -1132,7 +1132,9 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
             server.send_flick(&clients, object, kind, &state);
         }
         Outbound::StatPanel { client, frame } => {
-            server.send_stat_frame(client, &frame);
+            if !server.send_stat_frame(client, &frame) {
+                vm.stat_frame_undelivered(client);
+            }
         }
     }
 }
@@ -3151,7 +3153,9 @@ fn run() {
                         vm.drain();
                         vm.advance_tick();
                         vm.drain();
-                        // DD's per-tick client update runs the due `client/Stat` cycles.
+                        // DD's per-tick client update runs the due `client/Stat`
+                        // cycles, for links that are fully connected.
+                        vm.set_stat_ready(server.stat_ready_clients());
                         vm.run_stat_cycles();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");

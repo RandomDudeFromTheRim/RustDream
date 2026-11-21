@@ -1148,7 +1148,7 @@ impl<'a> Vm<'a> {
                             stack: stack.clone(),
                             f: f.clone(),
                             proc: self.cur_proc.get(),
-                            action: ResumeAction::None,
+                            action: ResumeAction::None, stat_cycle: None,
                         }],
                         wake,
                         winget: None,
@@ -1182,7 +1182,7 @@ impl<'a> Vm<'a> {
                                 stack: Vec::new(),
                                 f: spawned,
                                 proc: self.cur_proc.get(),
-                                action: ResumeAction::None,
+                                action: ResumeAction::None, stat_cycle: None,
                             }],
                             wake: self.now.get().saturating_add(ticks),
                             winget: None,
@@ -4058,7 +4058,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4097,7 +4097,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4136,7 +4136,7 @@ impl<'a> Vm<'a> {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
                                     stack: stack.clone(), f: f.clone(),
-                                    proc: self.cur_proc.get(), action: ResumeAction::None,
+                                    proc: self.cur_proc.get(), action: ResumeAction::None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX, winget: None,
                                 prompt: Some(PromptWait {
@@ -4200,7 +4200,7 @@ impl<'a> Vm<'a> {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
                                         stack: stack.clone(), f: f.clone(),
-                                        proc: self.cur_proc.get(), action: ResumeAction::None,
+                                        proc: self.cur_proc.get(), action: ResumeAction::None, stat_cycle: None,
                                     }],
                                     wake: u64::MAX, winget: None,
                                     prompt: Some(PromptWait {

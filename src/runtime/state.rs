@@ -1630,6 +1630,9 @@ pub(crate) struct Cont {
     pub(crate) f: Frame,
     pub(crate) proc: usize,
     pub(crate) action: ResumeAction,
+    /// On the outermost frame of a sleeping `client/Stat` call: the client whose
+    /// stat cycle ends when this chain returns (DD's Stat completion callback).
+    pub(crate) stat_cycle: Option<u32>,
 }
 
 /// The DM value an `input()`/`alert()` answer resolves to. Wire kinds 2/1/0

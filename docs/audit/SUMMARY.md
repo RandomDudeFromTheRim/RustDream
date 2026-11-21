@@ -88,8 +88,8 @@ codebases).
 
 15. **byondapi** (`call_ext("byond:…")`): hard blocker for Paradise (atmos, DB, HTTP) and
     Aurora (map loading); optional for tg (dreamluau, pathfinder). **L.**
-16. **Legacy stat panels**: implemented except the statobj loc section and values the
-    client does not hold (inventory atoms off the map); not yet checked live (goon, bay, vg,
+16. **Legacy stat panels**: implemented from the decompiled server, with no oracle check
+    yet. Values for atoms off the client's map (inventory) are sent as null (goon, bay, vg,
     cm, aurora). **S.**
 17. **Database**: `/database` (SQLite) and the legacy MySQL `_dm_db_*` built-ins (Bay, Aurora).
     **L.**

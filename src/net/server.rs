@@ -801,16 +801,20 @@ fn put_stat_value(c: &mut Client, world: Option<&WireWorld>, w: &mut Writer, v: 
                     w.u8(kind).u32le(reference).u16le(key).u32le(appid);
                 }
                 None => {
-                    // DD would send the atom's record first; rustyond has no
-                    // wire ref for an atom this connection does not hold.
-                    if wire_log_enabled() {
-                        c.log(format!("[rustyond] stat value object={object} not held by this client; sent as null"));
+                    // DD adds the atom to the link's object bag so its record
+                    // goes out (FUN_101d8480); rustyond has no record path for an
+                    // atom off this connection's map, so the row is null.
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("[rustyond] stat value object={object} is not on this client's map; sent as null (DD sends its record)");
                     }
                     w.u8(0);
                 }
             }
         }
         StatValue::List(items) => {
+            // DD back-patches the item count as a u16 after writing every item,
+            // so a list past 65535 items wraps the count (FUN_101d8480).
             w.u8(0x0f).u16le(items.len() as u16);
             for item in items {
                 put_stat_value(c, world, w, item);
@@ -834,6 +838,9 @@ fn stat_frame_body(c: &mut Client, world: Option<&WireWorld>, frame: &crate::run
     }
     if let Some(selected) = frame.selected {
         w.u16le(selected);
+    }
+    if let Some(loc) = &frame.loc {
+        put_stat_value(c, world, &mut w, loc);
     }
     w.u16le(frame.rows.len() as u16);
     for (name, value, ordinal) in &frame.rows {
@@ -973,15 +980,23 @@ impl Server {
         std::mem::take(&mut self.stat_tabs)
     }
 
-    /// Send the `0x006a` frame of a finished stat cycle to that client.
-    pub fn send_stat_frame(&mut self, client: u32, frame: &crate::runtime::statpanel::StatFrame) {
+    /// Send the `0x006a` frame of a finished stat cycle to that client. False
+    /// when no connection can take it, so the VM sends its contents again.
+    pub fn send_stat_frame(&mut self, client: u32, frame: &crate::runtime::statpanel::StatFrame) -> bool {
         let world = self.world.as_ref();
-        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return false };
         if !c.sent_refresh {
-            return;
+            return false;
         }
         let body = stat_frame_body(c, world, frame);
         c.send(S2C_STAT_PANEL, &body);
+        true
+    }
+
+    /// The VM clients whose connections have had the world burst and so can
+    /// take stat frames (DD's logged-in link state).
+    pub fn stat_ready_clients(&self) -> Vec<u32> {
+        self.clients.iter().filter(|c| c.sent_refresh).filter_map(|c| c.vm_client).collect()
     }
 
     /// `input()`/`alert()` answers decoded since the previous poll.
@@ -1668,7 +1683,6 @@ impl Server {
         // Inside a container the view sync follows the outermost turf instead.
         let Some((x, y, z)) = vm_movable_wire_coords(vm, id) else { return };
         let preamble = WireWorld::teleport_preamble_body();
-        let stat = WireWorld::teleport_stat_body();
         for c in &mut self.clients {
             if !c.sent_refresh || c.self_mob != Some(id) {
                 continue;
@@ -1684,7 +1698,6 @@ impl Server {
             }
             c.send(S2C_INVIEW, &preamble);
             c.send(S2C_WORLDSTATE, &worldstate);
-            c.send(S2C_STAT_PANEL, &stat);
             if let Some(view) = c.view.clone() {
                 // The compact frames already moved the camera; do not let the
                 // generic view sync send a second full viewport refresh.
@@ -2405,7 +2418,7 @@ impl Server {
         // Other mobs live in the mob table, which only `0x0007` addresses; send
         // them once the client's own eye frame has gone out.
         c.send_frames(mob_frames);
-        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, player_appid));
+        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, player_appid, snapshot.turf_stat_ref(x, y, z)));
         // One line per connection: the point from which the client has the map,
         // which tests wait for before sending input (tests/live).
         eprintln!("[net] world burst sent to {}", c.addr);
@@ -2513,8 +2526,8 @@ impl Server {
             &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me),
         );
         c.sync_objects(snapshot, None);
-        let stat_appid = c.identity_appid.unwrap_or(appid);
-        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, stat_appid));
+        // The stat panel learns the new loc from the next stat cycle's frame
+        // (section 8): DD sends `0x006a` only at the end of a cycle.
         if let Some(view) = c.view.clone() {
             c.view_sent = Some(view);
         }
@@ -2921,11 +2934,12 @@ mod tests {
         let obj = WireObject { object_id: 501, appid: 0xffff, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference: 9, key: 1 };
         c.hold(Table::Obj, &obj);
         let frame = StatFrame {
-            flags: 2 | 4,
+            flags: 2 | 4 | 8,
             token: 3,
             statobj: None,
             tabs: Some(vec!["Status".into(), "Inventory".into()]),
             selected: Some(1),
+            loc: Some(StatValue::Turf { cell: 0x188 }),
             rows: vec![
                 ("Health".into(), StatValue::Num(1.0), 0),
                 ("".into(), StatValue::Movable { object: 501, kind: 2 }, 1),
@@ -2937,9 +2951,13 @@ mod tests {
             clears_uncounted: false,
         };
         let body = stat_frame_body(&mut c, None, &frame);
-        let mut want = vec![6, 3, 2, 0];
+        let mut want = vec![0x0e, 3, 2, 0];
         want.extend_from_slice(b"Status\0Inventory\0");
-        want.extend_from_slice(&[1, 0, 5, 0]);
+        // Selected index, then the section-8 loc (a turf; appid 0 with no world),
+        // laid out like the frame stock sends after a teleport.
+        want.extend_from_slice(&[1, 0]);
+        want.extend_from_slice(&[1, 0x88, 1, 0, 0, 0, 0, 0, 0]);
+        want.extend_from_slice(&[5, 0]);
         want.extend_from_slice(b"Health\0");
         want.extend_from_slice(&[0x2a, 0, 0, 0x80, 0x3f, 0, 0]);
         want.extend_from_slice(b"\0");

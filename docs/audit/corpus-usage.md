@@ -84,7 +84,7 @@ Total = uses summed over all 11 codebases. "cb" = how many of the 11 use it.
 | `icon.Blend()` with a simple operand (1596 `.Blend(`) | Blends with a colour or icon | `IconBlendSimple` (0x0e0) unhandled. `IconBlend` (0x119) handled | partial | TG | M |
 | `icon.DrawBox()` (180, 11 cb; vg 70) | Draws a rectangle | `IconDrawBox` (0x105) unhandled (also in Known gaps) | missing | TG | S |
 | `icon.SwapColor()` (55), `icon.SetIntensity()` (29) | Pixel ops | `IconSwapColor` (0x0e2) and `IconIntensity` (0x0e1) unhandled | missing | TG | S |
-| `stat()` (261: vg 99, bay 81, goon 67, aurora 10, cm 4); `client/Stat()` and `atom/Stat()` overrides (62); `statpanel()` (59: vg 34, bay 21, goon 4) | The legacy stat panel: DD calls `client.Stat()` every 8th tick and `stat()` fills the panel | Implemented (`runtime/statpanel.rs`); atoms the client does not hold are sent as null | partial | SS13, client | S |
+| `stat()` (261: vg 99, bay 81, goon 67, aurora 10, cm 4); `client/Stat()` and `atom/Stat()` overrides (62); `statpanel()` (59: vg 34, bay 21, goon 4) | The legacy stat panel: DD calls `client.Stat()` every 8th tick and `stat()` fills the panel | Implemented from the decompiled server (`runtime/statpanel.rs`), no oracle check yet; atoms off the client's map are sent as null | partial | SS13, client | S |
 | `link()` (172, 11 cb) | Opens a URL in the client's browser | `Link` (0x007) unhandled | missing | TG, client | S |
 | `text2ascii()` with a char position (301 calls) | Returns a code point | `Text2AsciiChar` (0x14c) unhandled. `Text2Ascii` (0x0db) handled | partial | TG | S |
 | `newlist()` (174: vg 133, paradise 31) | Builds a list of new objects | `NewListTarget` (0x058) unhandled. The plain form is handled | partial | SS13 | S |
