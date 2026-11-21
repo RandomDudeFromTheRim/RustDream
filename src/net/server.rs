@@ -16,8 +16,8 @@ use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offer, build_bundle, BundleFile};
 use super::view::ClientView;
 use super::wire::{
-    eye_state_for_vm, live_object_kind, map_appearance_body, wire_ref_map, EyeState, WireHud,
-    WireHudDiff, WireObject, WireRefMap, WireWorld,
+    eye_state_for_vm, live_object_kind, map_appearance_body, wire_ref_map, EyeState, Viewport,
+    WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
 use super::world;
 use crate::runtime::{MapMutation, Vm};
@@ -510,7 +510,13 @@ impl Server {
                 client.player_dir = world.player.dir;
                 client.view = Some(ClientView::new(&world));
             } else if let Some(view) = client.view.as_mut() {
-                view.set_world_dimensions(&world);
+                // Keep the live viewport negotiated from `client.view`. A fresh
+                // snapshot is built from the DMB's compile-time view size and
+                // would otherwise undo TG's runtime square/widescreen/zoom
+                // changes. New connections still take `ClientView::new` below.
+                if view.view_w == 0 || view.view_h == 0 {
+                    view.set_world_dimensions(&world);
+                }
                 // The replacement snapshot has different appids and map data.
                 // Force the next view sync to republish it instead of treating
                 // the old coordinates as already sent. Appids can be reused for
@@ -773,9 +779,21 @@ impl Server {
             .collect()
     }
 
+    fn viewport_for(&self, idx: usize, snapshot: Option<&WireWorld>, radius: (u16, u16)) -> Viewport {
+        if radius.0 > 0 && radius.1 > 0 {
+            Viewport::from_view(radius.0, radius.1)
+        } else {
+            self.clients[idx].view.as_ref()
+                .filter(|view| view.view_w > 0 && view.view_h > 0)
+                .map(|view| view.viewport())
+                .or_else(|| snapshot.map(|world| world.viewport()))
+                .unwrap_or_else(|| Viewport::from_view(15, 15))
+        }
+    }
+
     /// Bring one client's view in line with its bound mob. Movement already
-    /// updates the view, so this only sends a refresh when the mob, position or
-    /// z changed underneath the client (spawn, teleport, admin jump, z change).
+    /// updates the view, so this only sends a refresh when the mob, position,
+    /// z or `client.view` changed underneath the client.
     pub fn resync_view(
         &mut self,
         vm: &Vm<'_>,
@@ -785,17 +803,22 @@ impl Server {
         y: u16,
         z: u16,
         dir: u8,
+        radius: (u16, u16),
     ) -> bool {
         let Some(snapshot) = self.world.clone() else {
             return false;
         };
-        let Some(c) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+            return false;
+        };
+        let viewport = self.viewport_for(idx, Some(&snapshot), radius);
+        let Some(c) = self.clients.get_mut(idx) else {
             return false;
         };
         // The snapshot caches appearance bodies around one estimated player,
         // which is not necessarily where this client's eye is. Publish any body
         // this viewport references before the grids that name its appid.
-        let mut needed = snapshot.view_appids(x, y, z);
+        let mut needed = snapshot.view_appids_with(x, y, z, viewport);
         needed.insert(snapshot.player.appid);
         needed.insert(snapshot.client_appid);
         let missing: Vec<(u32, Vec<u8>)> = snapshot.appearances.iter()
@@ -810,16 +833,19 @@ impl Server {
         c.player_y = y;
         c.player_z = z;
         c.player_dir = dir;
-        let view = c.view.get_or_insert_with(|| ClientView::new(&snapshot));
+        let view = c.view.get_or_insert_with(|| ClientView::from_viewport(mob, x, y, z, dir, viewport));
         view.focus_mob(mob);
         if let Some(eye) = eye_state_for_vm(vm, mob, snapshot.view_mode) {
             view.eye_state = eye;
         }
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
         view.dir = dir;
+        view.set_viewport(viewport);
         // Compare against what was *sent*, not against an older desired state:
         // binding a real mob over the lobby snapshot changes the target without
         // the previous comparison noticing.
+        let bounds_changed = c.view_sent.as_ref()
+            .map_or(false, |sent| sent.viewport() != viewport);
         if c.view_sent.as_ref() == Some(view) || !c.sent_refresh {
             return true;
         }
@@ -828,18 +854,21 @@ impl Server {
         // The client is already in the world; send the new viewport rather than
         // waiting for it to move again. A direction-only change still needs the
         // world state so the sprite turns.
-        c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, z));
-        c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, z));
-        c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
+        if bounds_changed {
+            c.send(0x003e, &snapshot.bounds_body_with(true, viewport));
+        }
+        c.send(S2C_MAPGRID, &snapshot.map_grid_body_with(x, y, z, viewport));
+        c.send(S2C_TURFGRID, &snapshot.turf_grid_body_with(x, y, z, viewport));
+        c.send(S2C_INVIEW, &snapshot.inview_body_with(x, y, z, viewport));
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_body_with_eye(x, y, z, dir, false, &eye),
+            &snapshot.worldstate_body_with_eye(x, y, z, dir, false, viewport, &eye),
         );
         c.view_sent = Some(sent);
         if wire_log_enabled() {
-            c.log(format!("resync view mob={mob} to ({x},{y},{z})"));
+            c.log(format!("resync view mob={mob} to ({x},{y},{z}) viewport={}x{}", viewport.view_w, viewport.view_h));
         }
-        Self::retract_offview(c, &snapshot, x, y, z);
+        Self::retract_offview(c, &snapshot, x, y, z, viewport);
         true
     }
 
@@ -850,8 +879,8 @@ impl Server {
     /// leaves the viewport stays drawn where it was. Stock DD retracts it with
     /// an OffView `pos` (see `WireWorld::offview_body`), keeping the record so
     /// a later re-entry is a move rather than a new atom.
-    fn retract_offview(c: &mut Client, snapshot: &WireWorld, x: u16, y: u16, z: u16) {
-        let visible = snapshot.visible_ids(x, y, z);
+    fn retract_offview(c: &mut Client, snapshot: &WireWorld, x: u16, y: u16, z: u16, viewport: Viewport) {
+        let visible = snapshot.visible_ids_with(x, y, z, viewport);
         let gone: Vec<u32> = c
             .view_objects
             .iter()
@@ -881,12 +910,14 @@ impl Server {
         y: u16,
         z: u16,
         dir: u8,
+        radius: (u16, u16),
     ) -> bool {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
         let eye = self.world.as_ref()
             .and_then(|world| eye_state_for_vm(vm, mob, world.view_mode));
+        let viewport = self.viewport_for(idx, self.world.as_ref(), radius);
         {
             let client = &mut self.clients[idx];
             client.player_x = x;
@@ -895,14 +926,7 @@ impl Server {
             client.player_dir = dir;
             client.player_ready = true;
             let view = client.view.get_or_insert_with(|| {
-                self.world.as_ref().map_or_else(
-                    || ClientView {
-                        mob, eye: mob, x, y, z, dir,
-                        eye_state: EyeState::default(),
-                        view_w: 0, view_h: 0, win_w: 0, win_h: 0,
-                    },
-                    |world| ClientView::new(world),
-                )
+                ClientView::from_viewport(mob, x, y, z, dir, viewport)
             });
             view.focus_mob(mob);
             if let Some(eye) = eye {
@@ -910,6 +934,7 @@ impl Server {
             }
             view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
             view.dir = dir;
+            view.set_viewport(viewport);
             // Binding usually follows the lobby snapshot, which was sent for a
             // different position. Invalidate the "what the client received" record
             // so the next sync actually refreshes the map.
@@ -995,12 +1020,17 @@ impl Server {
         if !world.resize_from_vm(vm) {
             return;
         }
-        let bounds = world.bounds_body(true);
         for client in &mut self.clients {
             if client.phase != Phase::Active {
                 continue;
             }
-            client.send(0x003e, &bounds);
+            // Keep the runtime-negotiated viewport: a full snapshot resize must
+            // not put the DMB's compile-time view dimensions back on the wire.
+            let viewport = client.view.as_ref()
+                .filter(|view| view.view_w > 0 && view.view_h > 0)
+                .map(|view| view.viewport())
+                .unwrap_or_else(|| world.viewport());
+            client.send(0x003e, &world.bounds_body_with(true, viewport));
             // The map cache origin depends on world dimensions, so an already
             // connected client cannot reuse its last viewport refresh.
             client.view_sent = None;
@@ -1752,6 +1782,7 @@ impl Server {
             let c = &self.clients[idx];
             (c.player_x, c.player_y, c.player_z, c.player_dir)
         };
+        let viewport = self.viewport_for(idx, Some(&snapshot), (0, 0));
         let player_appid = snapshot.player.appid;
         let client_appid = snapshot.client_appid;
         let area_appids: std::collections::HashSet<u32> = snapshot.area_appids.iter()
@@ -1760,7 +1791,7 @@ impl Server {
         let turf_appids: std::collections::HashSet<u32> = snapshot.turf_appids.iter()
             .copied()
             .collect();
-        let visible_appids = snapshot.view_appids(x, y, z);
+        let visible_appids = snapshot.view_appids_with(x, y, z, viewport);
         let mut map_bodies: Vec<(u32, Vec<u8>)> = snapshot.appearances.iter()
             .filter(|(id, _)| {
                 visible_appids.contains(id)
@@ -1805,7 +1836,7 @@ impl Server {
                 kind: p.kind,
             }).collect())
             .unwrap_or_default();
-        let mut inview_items = snapshot.visible_objects(x, y, z);
+        let mut inview_items = snapshot.visible_objects_with(x, y, z, viewport);
         inview_items.extend(hud_objects.iter());
         let display_key = self.clients[idx].display_key.clone();
 
@@ -1825,7 +1856,7 @@ impl Server {
         // never starts its repaint timer.
         c.send(0x0037, INIT_TIMING_50_50);
         c.send(0x00c8, &tile_size(snapshot.tile_w, snapshot.tile_h, snapshot.map_format));
-        c.send(0x003e, &snapshot.bounds_body(false));
+        c.send(0x003e, &snapshot.bounds_body_with(false, viewport));
         if script.is_empty() {
             c.send(0x008d, world::INIT_EMPTY_8D);
         } else {
@@ -1867,32 +1898,35 @@ impl Server {
                 c.hud_sent = true;
             }
         }
-        c.send(0x003e, &snapshot.bounds_body(true));
+        c.send(0x003e, &snapshot.bounds_body_with(true, viewport));
         for (id, body) in &turf_bodies {
             c.send(S2C_APPEARANCE, body);
             c.sent_appids.insert(*id);
         }
-        c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, z));
+        c.send(S2C_MAPGRID, &snapshot.map_grid_body_with(x, y, z, viewport));
         for (id, body) in &area_bodies {
             c.send(S2C_APPEARANCE, body);
             c.sent_appids.insert(*id);
         }
-        c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, z));
+        c.send(S2C_TURFGRID, &snapshot.turf_grid_body_with(x, y, z, viewport));
         for (id, body) in &obj_bodies {
             c.send(S2C_APPEARANCE, body);
             c.sent_appids.insert(*id);
         }
-        c.send(S2C_INVIEW, &snapshot.initial_inview_body_for(&inview_items));
+        c.send(S2C_INVIEW, &snapshot.initial_inview_body_for_with(&inview_items, viewport));
         let eye = c.view.as_ref().map(|view| view.eye_state)
             .unwrap_or_else(|| snapshot.eye_state());
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_body_with_eye(x, y, z, dir, true, &eye),
+            &snapshot.worldstate_body_with_eye(x, y, z, dir, true, viewport, &eye),
         );
         c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
         c.last_keepalive = Instant::now();
-        c.view_objects = snapshot.visible_ids(x, y, z);
-        c.view_sent = Some(c.view.clone().unwrap_or_else(|| ClientView::new(&snapshot)));
+        c.view_objects = snapshot.visible_ids_with(x, y, z, viewport);
+        let sent = c.view.get_or_insert_with(|| ClientView::from_viewport(0, x, y, z, dir, viewport));
+        sent.focus_mob(if sent.mob == 0 { snapshot.player.object_id } else { sent.mob });
+        sent.set_viewport(viewport);
+        c.view_sent = Some(sent.clone());
         if wire_log_enabled() {
             c.log(format!(
                 "world burst: {}x{} spawn=({x},{y}) {} appearances, {} verbs",
@@ -1961,15 +1995,19 @@ impl Server {
         if let Some(body) = snapshot.appearance_body(appid) {
             c.send(S2C_APPEARANCE, body);
         }
+        let viewport = c.view.as_ref()
+            .filter(|view| view.view_w > 0 && view.view_h > 0)
+            .map(|view| view.viewport())
+            .unwrap_or_else(|| snapshot.viewport());
         let eye = c.view.as_ref().map(|view| view.eye_state)
             .unwrap_or_else(|| snapshot.eye_state());
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_body_with_eye(x, y, z, dir, false, &eye),
+            &snapshot.worldstate_body_with_eye(x, y, z, dir, false, viewport, &eye),
         );
-        c.send(S2C_INVIEW, &snapshot.inview_body(x, y, z));
+        c.send(S2C_INVIEW, &snapshot.inview_body_with(x, y, z, viewport));
         c.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
-        Self::retract_offview(c, &snapshot, x, y, z);
+        Self::retract_offview(c, &snapshot, x, y, z, viewport);
         if let Some(view) = c.view.clone() {
             c.view_sent = Some(view);
         }

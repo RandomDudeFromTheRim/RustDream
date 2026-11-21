@@ -55,6 +55,37 @@ pub struct WireObject {
     pub key: u16,
 }
 
+/// Viewport geometry for one client. The DMB supplies the boot defaults, but
+/// TG changes `client.view` at runtime (square/widescreen and zoom), so the wire
+/// bodies that depend on view size take this explicitly instead of reading the
+/// snapshot's baked-in dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub view_w: u16,
+    pub view_h: u16,
+    pub win_w: u16,
+    pub win_h: u16,
+}
+
+impl Viewport {
+    /// Stock derives the wire extents from the client's view diameter: the
+    /// displayed view adds two tiles and the window adds ten.
+    pub fn from_view(view_w: u16, view_h: u16) -> Self {
+        Self {
+            view_w: view_w.saturating_add(2),
+            view_h: view_h.saturating_add(2),
+            win_w: view_w.saturating_add(10),
+            win_h: view_h.saturating_add(10),
+        }
+    }
+
+    /// Expanded window sent in the second `0x003e`, which is also the footprint
+    /// armed by the following `0x0061`.
+    fn cache(&self) -> (u16, u16) {
+        (self.win_w.saturating_add(2), self.win_h.saturating_add(2))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WireWorld {
     pub width: u16,
@@ -1160,11 +1191,14 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     // The DMB stores the client's odd view diameter (world.view * 2 + 1).
     // Stock DD's bounds frame adds two tiles for the inner view and ten for
     // the initial window, then expands both by two after resource refresh.
-    let client_view = vm.view_size.0.max(1).min(0x7fff) as u16;
-    let view_w = client_view.saturating_add(2);
-    let view_h = client_view.saturating_add(2);
-    let win_w = client_view.saturating_add(10);
-    let win_h = client_view.saturating_add(10);
+    let clamp_view = |n: i32| n.max(1).min(0x7fff) as u16;
+    let client_view_w = clamp_view(vm.view_size.0);
+    let client_view_h = clamp_view(vm.view_size.1);
+    let viewport = Viewport::from_view(client_view_w, client_view_h);
+    let view_w = viewport.view_w;
+    let view_h = viewport.view_h;
+    let win_w = viewport.win_w;
+    let win_h = viewport.win_h;
     let world_name = field_id(vm, "name")
         .map(|id| text_of(vm, Some(vm.world.get(id))))
         .filter(|name| !name.is_empty())
@@ -1265,20 +1299,21 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         kind: 0x08,
     });
 
-    // 0x0061 arms a square cache centred on the player and clamped to the
-    // world. Its footprint defines which atoms get an appearance body; atoms
-    // outside it still reserve a creation-ordered appid.
-    let span = view_w.saturating_add(10);
-    let half = span / 2;
-    let origin_x = player.x.saturating_sub(half).min(width.saturating_sub(span));
-    let origin_y = player.y.saturating_sub(half).min(height.saturating_sub(span));
+    // 0x0061 arms a cache centred on the player and clamped to the world. Its
+    // footprint defines which atoms get an appearance body; atoms outside it
+    // still reserve a creation-ordered appid.
+    let (cache_w, cache_h) = viewport.cache();
+    let half_x = cache_w / 2;
+    let half_y = cache_h / 2;
+    let origin_x = player.x.saturating_sub(half_x).min(width.saturating_sub(cache_w));
+    let origin_y = player.y.saturating_sub(half_y).min(height.saturating_sub(cache_h));
     let mut visible_objects = std::collections::HashSet::new();
     let mut default_turf_used = false;
     let mut default_area_used = false;
     {
         let contents = vm.contents.borrow();
-        for gy in 0..span {
-            for gx in 0..span {
+        for gy in 0..cache_h {
+            for gx in 0..cache_w {
                 let wx = origin_x as i32 + gx as i32;
                 let wy = origin_y as i32 + gy as i32;
                 if wx < 0 || wy < 0 || wx >= width as i32 || wy >= height as i32 {
@@ -1850,21 +1885,28 @@ pub fn live_mob_appearance(
 }
 
 impl WireWorld {
+    pub fn viewport(&self) -> Viewport {
+        Viewport { view_w: self.view_w, view_h: self.view_h, win_w: self.win_w, win_h: self.win_h }
+    }
+
     /// 0x003e map/view bounds. `second` is the post-refresh expansion stock DD
     /// sends after the client has loaded its resources.
     pub fn bounds_body(&self, second: bool) -> Vec<u8> {
+        self.bounds_body_with(second, self.viewport())
+    }
+
+    pub fn bounds_body_with(&self, second: bool, view: Viewport) -> Vec<u8> {
         let marker = if second { 2 } else { 1 };
         let extra = if second { 2u16 } else { 0u16 };
-        let client_view = self.view_w.saturating_sub(2);
         let mut w = Writer::with_capacity(24);
         w.u16le(self.width)
             .u16le(self.height)
-            .u16le(self.win_w.saturating_add(extra))
-            .u16le(self.win_h.saturating_add(extra))
-            .u16le(self.view_w.saturating_add(extra))
-            .u16le(self.view_h.saturating_add(extra))
-            .u16le(client_view)
-            .u16le(client_view)
+            .u16le(view.win_w.saturating_add(extra))
+            .u16le(view.win_h.saturating_add(extra))
+            .u16le(view.view_w.saturating_add(extra))
+            .u16le(view.view_h.saturating_add(extra))
+            .u16le(view.view_w.saturating_sub(2))
+            .u16le(view.view_h.saturating_sub(2))
             .u16le(marker)
             .u16le(marker)
             .u16le(marker)
@@ -1873,18 +1915,16 @@ impl WireWorld {
     }
 
     /// Side of the square map cache Stock DD sends in `0x0061`/`0x0020`.
-    /// The first `0x003e` advertises `view + 8`; the expanded one after the
-    /// resource refresh adds two more tiles. The cache always uses the
-    /// expanded size, even though both bounds frames are sent to the client.
+    /// Kept for the capture tests; live bodies use the rectangular `Viewport`.
     fn map_span(&self) -> u16 {
         self.view_w.saturating_add(10)
     }
 
-    fn footprint(&self, origin_x: u16, origin_y: u16) -> Vec<(u16, u16)> {
-        let span = self.map_span();
-        let mut cells = Vec::with_capacity(span as usize * span as usize);
-        for y in 0..span {
-            for x in 0..span {
+    fn footprint(&self, origin_x: u16, origin_y: u16, view: Viewport) -> Vec<(u16, u16)> {
+        let (cache_w, cache_h) = view.cache();
+        let mut cells = Vec::with_capacity(cache_w as usize * cache_h as usize);
+        for y in 0..cache_h {
+            for x in 0..cache_w {
                 let wx = origin_x as i32 + x as i32;
                 let wy = origin_y as i32 + y as i32;
                 if wx >= 0 && wy >= 0 && wx < self.width as i32 && wy < self.height as i32 {
@@ -1895,16 +1935,13 @@ impl WireWorld {
         cells
     }
 
-    /// Top-left of the square map cache. Stock DD centres the expanded cache on
-    /// the player with `span / 2`, then clamps it to the world edges.
-    fn origin(&self, x: u16, y: u16) -> (u16, u16) {
-        let span = self.map_span();
-        let half = span / 2;
-        let max_x = self.width.saturating_sub(span);
-        let max_y = self.height.saturating_sub(span);
+    /// Top-left of the map cache. Stock DD centres the expanded cache on the
+    /// player with half its width/height, then clamps it to the world edges.
+    fn origin(&self, x: u16, y: u16, view: Viewport) -> (u16, u16) {
+        let (cache_w, cache_h) = view.cache();
         (
-            x.saturating_sub(half).min(max_x),
-            y.saturating_sub(half).min(max_y),
+            x.saturating_sub(cache_w / 2).min(self.width.saturating_sub(cache_w)),
+            y.saturating_sub(cache_h / 2).min(self.height.saturating_sub(cache_h)),
         )
     }
 
@@ -1921,8 +1958,12 @@ impl WireWorld {
 
     /// 0x0061: y-outer/x-inner RLE of turf appearance ids.
     pub fn map_grid_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
-        let (ox, oy) = self.origin(x, y);
-        let cells = self.footprint(ox, oy);
+        self.map_grid_body_with(x, y, z, self.viewport())
+    }
+
+    pub fn map_grid_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
+        let (ox, oy) = self.origin(x, y, view);
+        let cells = self.footprint(ox, oy, view);
         let mut w = Writer::with_capacity(cells.len() * 5 + 8);
         w.u16le(ox).u16le(oy).u16le(z);
         let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.turf_appid(cx, cy, z)).collect();
@@ -1932,8 +1973,12 @@ impl WireWorld {
 
     /// 0x0020: terrain overlay indices plus area appearance bindings.
     pub fn turf_grid_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
-        let (ox, oy) = self.origin(x, y);
-        let cells = self.footprint(ox, oy);
+        self.turf_grid_body_with(x, y, z, self.viewport())
+    }
+
+    pub fn turf_grid_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
+        let (ox, oy) = self.origin(x, y, view);
+        let cells = self.footprint(ox, oy, view);
         let mut w = Writer::with_capacity(cells.len() * 5 + 16);
         // Unlike 0x0061, 0x0020 has no origin or layer header. The footprint
         // armed by the preceding 0x0061 is implicit; the first word here is the
@@ -1963,12 +2008,17 @@ impl WireWorld {
 
     /// The record id of every object the client would hold at `(x, y, z)`.
     pub fn visible_ids(&self, x: u16, y: u16, z: u16) -> Vec<u32> {
-        let (ox, oy) = self.origin(x, y);
+        self.visible_ids_with(x, y, z, self.viewport())
+    }
+
+    pub fn visible_ids_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u32> {
+        let (ox, oy) = self.origin(x, y, view);
+        let (cache_w, cache_h) = view.cache();
         self.objects.iter()
             .filter(|o| {
                 let dx = o.x as i32 - ox as i32;
                 let dy = o.y as i32 - oy as i32;
-                dx >= 0 && dy >= 0 && dx < self.win_w as i32 && dy < self.win_h as i32 && o.z == z
+                dx >= 0 && dy >= 0 && dx < cache_w as i32 && dy < cache_h as i32 && o.z == z
             })
             .map(|o| o.reference)
             .collect()
@@ -1979,9 +2029,13 @@ impl WireWorld {
     /// `appearances` now contains every visual key in the snapshot, but a login
     /// or viewport refresh must only publish the subset this client can see.
     pub fn view_appids(&self, x: u16, y: u16, z: u16) -> HashSet<u32> {
-        let (ox, oy) = self.origin(x, y);
+        self.view_appids_with(x, y, z, self.viewport())
+    }
+
+    pub fn view_appids_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> HashSet<u32> {
+        let (ox, oy) = self.origin(x, y, view);
         let mut ids = HashSet::new();
-        for (cx, cy) in self.footprint(ox, oy) {
+        for (cx, cy) in self.footprint(ox, oy, view) {
             ids.insert(self.turf_appid(cx, cy, z));
             let area = self.area_index(cx, cy, z);
             if area != 0 && area != 0xffff {
@@ -1990,7 +2044,7 @@ impl WireWorld {
                 }
             }
         }
-        for object in self.visible_objects(x, y, z) {
+        for object in self.visible_objects_with(x, y, z, view) {
             ids.insert(object.appid);
         }
         ids.remove(&0xffff);
@@ -2337,16 +2391,16 @@ impl WireWorld {
 
     /// Whether the camera can move over the map. Vision bounds still follow
     /// this even when the inview camera extras are suppressed by map format.
-    fn scrolls(&self) -> bool {
-        self.width >= self.view_w && self.height >= self.view_h
+    fn scrolls(&self, view: Viewport) -> bool {
+        self.width >= view.view_w && self.height >= view.view_h
     }
 
-    /// Left/top origin of the viewport extras in an initial `0x0007`. Stock
-    /// omits an extra when the unclamped origin is at the world edge, instead of
-    /// sending a zero field.
-    fn view_origin(&self, x: u16, y: u16) -> (i32, i32) {
-        let width = i32::from(self.view_w) + 2;
-        let height = i32::from(self.view_h) + 2;
+    /// Unclamped left/top origin of the viewport extras in an initial `0x0007`.
+    /// Stock omits an extra when this origin is at the world edge instead of
+    /// sending a zero field, but still clamps the value it writes.
+    fn view_origin(&self, x: u16, y: u16, view: Viewport) -> (i32, i32) {
+        let width = i32::from(view.view_w) + 2;
+        let height = i32::from(view.view_h) + 2;
         (
             i32::from(x) - (width - 1) / 2,
             i32::from(y) - (height - 1) / 2,
@@ -2356,11 +2410,11 @@ impl WireWorld {
     /// Initial `0x0007` flags. Isometric maps and maps that fit the viewport
     /// suppress both camera extras; scrolling maps send only the axes whose
     /// viewport origin is past the world edge.
-    fn initial_worldstate_flags(&self, x: u16, y: u16) -> u8 {
-        if self.map_format == MAP_ISOMETRIC || !self.scrolls() {
+    fn initial_worldstate_flags(&self, x: u16, y: u16, view: Viewport) -> u8 {
+        if self.map_format == MAP_ISOMETRIC || !self.scrolls(view) {
             return 0xe7;
         }
-        let (ox, oy) = self.view_origin(x, y);
+        let (ox, oy) = self.view_origin(x, y, view);
         let mut flags = 0xe7;
         if ox > 0 { flags |= 0x08; }
         if oy > 0 { flags |= 0x10; }
@@ -2370,9 +2424,11 @@ impl WireWorld {
     /// Half-extent of the client view after it has been clamped to a map that
     /// is smaller than the view. These are the values stock DD puts in the
     /// first eight bytes of the initial `0x0007` frame.
-    fn half_view(&self) -> (u16, u16) {
-        let half = self.view_w.saturating_sub(2) / 2;
-        (half.min(self.width / 2), half.min(self.height / 2))
+    fn half_view(&self, view: Viewport) -> (u16, u16) {
+        (
+            (view.view_w.saturating_sub(2) / 2).min(self.width / 2),
+            (view.view_h.saturating_sub(2) / 2).min(self.height / 2),
+        )
     }
 
     /// 0x0007 world state. Written from typed fields (Fugue's grammar) rather
@@ -2381,11 +2437,24 @@ impl WireWorld {
     /// The initial frame carries the full eye/vision block; a movement frame
     /// carries only the changed axis plus the player's object record.
     pub fn worldstate_body(&self, x: u16, y: u16, z: u16, dir: u8, initial: bool) -> Vec<u8> {
-        self.worldstate_body_with_eye(x, y, z, dir, initial, &self.eye_state())
+        self.worldstate_body_with_eye(x, y, z, dir, initial, self.viewport(), &self.eye_state())
     }
 
-    /// As `worldstate_body`, but with the eye/vision of the client's bound mob
-    /// rather than the boot snapshot's preview mob.
+    /// As `worldstate_body`, but for a runtime-negotiated viewport.
+    pub fn worldstate_body_with(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        dir: u8,
+        initial: bool,
+        view: Viewport,
+    ) -> Vec<u8> {
+        self.worldstate_body_with_eye(x, y, z, dir, initial, view, &self.eye_state())
+    }
+
+    /// As `worldstate_body_with`, but with the eye/vision of the client's bound
+    /// mob rather than the boot snapshot's preview mob.
     pub fn worldstate_body_with_eye(
         &self,
         x: u16,
@@ -2393,17 +2462,18 @@ impl WireWorld {
         z: u16,
         dir: u8,
         initial: bool,
+        view: Viewport,
         eye: &EyeState,
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_state(x, y, z, dir, initial, self.eye_position(x, y), eye)
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye)
     }
 
     /// The eye's position as `0x0007` reports it. A map too small to scroll
     /// reports the centre of the view; a larger one reports the tile.
-    fn eye_position(&self, x: u16, y: u16) -> (u16, u16) {
-        let (half_x, half_y) = self.half_view();
-        let eye_x = if self.width < self.view_w { half_x } else { x };
-        let eye_y = if self.height < self.view_h { half_y } else { y };
+    fn eye_position(&self, x: u16, y: u16, view: Viewport) -> (u16, u16) {
+        let (half_x, half_y) = self.half_view(view);
+        let eye_x = if self.width < view.view_w { half_x } else { x };
+        let eye_y = if self.height < view.view_h { half_y } else { y };
         (eye_x, eye_y)
     }
 
@@ -2434,10 +2504,11 @@ impl WireWorld {
         initial: bool,
         eye: (u16, u16),
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_state(x, y, z, dir, initial, eye, &self.eye_state())
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &self.eye_state())
     }
 
-    fn worldstate_body_at_with_state(
+    /// As `worldstate_body_at`, for a runtime-negotiated viewport.
+    pub fn worldstate_body_at_with(
         &self,
         x: u16,
         y: u16,
@@ -2445,6 +2516,21 @@ impl WireWorld {
         dir: u8,
         initial: bool,
         eye: (u16, u16),
+        view: Viewport,
+    ) -> Vec<u8> {
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, view, &self.eye_state())
+    }
+
+    /// As `worldstate_body_at_with`, but with the bound mob's eye/vision state.
+    fn worldstate_body_at_with_eye(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        dir: u8,
+        initial: bool,
+        eye: (u16, u16),
+        view: Viewport,
         state: &EyeState,
     ) -> Vec<u8> {
         // The initial frame carries the player's base appearance (7), while a
@@ -2454,9 +2540,9 @@ impl WireWorld {
         // Flag bits: 0x02 X axis, 0x04 Y axis, 0x06 eye block, 0x20 sight,
         // 0x40 DM value, 0x80 vision sub-block. The initial frame also carries
         // 0x08/0x10 (the view's origin tile) for a scrolling non-isometric map.
-        let scrolls = self.scrolls();
+        let scrolls = self.scrolls(view);
         let flags: u8 = if initial {
-            self.initial_worldstate_flags(x, y)
+            self.initial_worldstate_flags(x, y, view)
         } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 {
             0x05
         } else {
@@ -2480,10 +2566,17 @@ impl WireWorld {
             w.u16le(x).u16le(y);
         }
         if flags & 0x08 != 0 {
-            w.u16le(self.view_origin(x, y).0.max(0) as u16);
+            // Stock centres the displayed view on the eye and clamps the origin
+            // at the world edge, just like the larger map cache in 0x0061.
+            let (ox, _) = self.view_origin(x, y, view);
+            let width = view.view_w.saturating_add(2);
+            w.u16le((ox.max(0) as u16).min(self.width.saturating_sub(width)));
         }
         if flags & 0x10 != 0 {
-            w.u16le(self.view_origin(x, y).1.max(0) as u16);
+            let (_, oy) = self.view_origin(x, y, view);
+            let height = view.view_h.saturating_add(2);
+            w.u16le((oy.max(0) as u16).min(self.height.saturating_sub(height)));
+
         }
         if flags & 0x20 != 0 {
             w.u8(state.sight);
@@ -2537,7 +2630,11 @@ impl WireWorld {
     /// ids allocated at snapshot time; the frame is split so each array stays
     /// within its u8 count.
     pub fn inview_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
-        let items = self.visible_objects(x, y, z);
+        self.inview_body_with(x, y, z, self.viewport())
+    }
+
+    pub fn inview_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
+        let items = self.visible_objects_with(x, y, z, view);
         self.inview_frames(&items).into_iter().next().unwrap_or_default()
     }
 
@@ -2546,18 +2643,26 @@ impl WireWorld {
     /// movement frames use the shorter form. An empty boot frame still carries
     /// those declarations followed by eleven zero bytes.
     pub fn initial_inview_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
-        let items = self.visible_objects(x, y, z);
-        self.initial_inview_body_for(&items)
+        self.initial_inview_body_with(x, y, z, self.viewport())
+    }
+
+    pub fn initial_inview_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
+        let items = self.visible_objects_with(x, y, z, view);
+        self.initial_inview_body_for_with(&items, view)
     }
 
     /// As `initial_inview_body`, with an explicit item list. Boot HUD atoms are
     /// appended to the map movables here so one frame declares both.
     pub fn initial_inview_body_for(&self, items: &[&WireObject]) -> Vec<u8> {
+        self.initial_inview_body_for_with(items, self.viewport())
+    }
+
+    pub fn initial_inview_body_for_with(&self, items: &[&WireObject], view: Viewport) -> Vec<u8> {
         let body = self.inview_frames(items).into_iter().next().unwrap_or_default();
         // Stock's header depends on the camera and map format. A world that
         // fits the view and an isometric world use the short form; other
         // scrolling projections declare the camera extras.
-        let mut out = if !self.scrolls() || self.map_format == MAP_ISOMETRIC {
+        let mut out = if !self.scrolls(view) || self.map_format == MAP_ISOMETRIC {
             vec![0x01]
         } else {
             // Minimal captures show the same camera-extras header with and
@@ -2589,12 +2694,17 @@ impl WireWorld {
     }
 
     pub fn visible_objects(&self, x: u16, y: u16, z: u16) -> Vec<&WireObject> {
-        let (ox, oy) = self.origin(x, y);
+        self.visible_objects_with(x, y, z, self.viewport())
+    }
+
+    pub fn visible_objects_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<&WireObject> {
+        let (ox, oy) = self.origin(x, y, view);
+        let (cache_w, cache_h) = view.cache();
         self.objects.iter()
             .filter(|o| {
                 let dx = o.x as i32 - ox as i32;
                 let dy = o.y as i32 - oy as i32;
-                dx >= 0 && dy >= 0 && dx < self.win_w as i32 && dy < self.win_h as i32 && o.z == z
+                dx >= 0 && dy >= 0 && dx < cache_w as i32 && dy < cache_h as i32 && o.z == z
             })
             .collect()
     }
@@ -2832,8 +2942,9 @@ mod tests {
             appearances: Vec::new(),
             ..capture_defaults()
         };
-        assert_eq!(world.origin(4, 5), (0, 0));
-        assert_eq!(world.footprint(0, 0).len(), 144);
+        let view = world.viewport();
+        assert_eq!(world.origin(4, 5, view), (0, 0));
+        assert_eq!(world.footprint(0, 0, view).len(), 144);
     }
 
     #[test]
@@ -2856,15 +2967,17 @@ mod tests {
             appearances: Vec::new(),
             ..capture_defaults()
         };
+        let view = world.viewport();
         assert_eq!(world.map_span(), 27);
-        assert_eq!(world.origin(7, 22), (0, 5));
-        assert_eq!(world.footprint(0, 5).len(), 25 * 27);
+        assert_eq!(world.origin(7, 22, view), (0, 5));
+        assert_eq!(world.footprint(0, 5, view).len(), 25 * 27);
 
         // The eye is close enough to the left edge that the x origin clamps to
         // zero; stock omits that extra instead of sending a zero field.
         let state = world.worldstate_body(7, 22, 0, DIR_SOUTH, true);
         assert_eq!(state[0], 0xf7);
         assert_eq!(state[31..33], [13, 0]);
+
     }
 
     #[test]

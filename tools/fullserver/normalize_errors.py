@@ -6,7 +6,7 @@ Accepted inputs:
 * rustyond's one-JSON-object-per-site `ERROR-SITE {...}` lines
 * DreamDaemon's classic `runtime error:` stderr reports
 * TG's `[timestamp] RUNTIME: runtime error: ...` runtime.log reports
-* `Runtime in code/..., line N: ...` reports
+* `Runtime in code/..., line N: ...` and `Runtime in code/...,N: ...` reports
 * rustyond's `[crash] ... %//%["file",line]%//%` reports
 
 Every site is keyed as `normalized_file:line|message_template`. Numbers, quoted
@@ -36,7 +36,7 @@ RUNTIME_ERROR_RE = re.compile(
     r"^(?:\[[^\]]+\]\s*)?(?:RUNTIME:\s*)?runtime error:\s*(.*)$", re.I
 )
 RUNTIME_IN_RE = re.compile(
-    r"^(?:\[[^\]]+\]\s*)?Runtime in (?P<file>.+?),\s*line\s*(?P<line>\d+):\s*(?P<message>.*)$",
+    r"^(?:\[[^\]]+\]\s*)?Runtime in (?P<file>.+?),\s*(?:line\s*)?(?P<line>\d+):\s*(?P<message>.*)$",
     re.I,
 )
 DD_SOURCE_RE = re.compile(r"\s*(?:-\s*)?source file:\s*(.+?),\s*(\d+)\s*$", re.I)

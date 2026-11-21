@@ -1,5 +1,6 @@
 //! Built-in procedures, lists, formatting, and JSON conversion.
 
+use super::icons::PIXELS;
 use super::state::*;
 
 fn file_pattern_matches(mut pattern: &[u8], mut name: &[u8]) -> bool {
@@ -91,6 +92,7 @@ impl<'a> Vm<'a> {
             0x00 | super::appearance::APPEARANCE => String::new(),
             0x2A => format_val(v, self.strings),
             0x06 => self.string_of(v.data),
+            PIXELS => "/icon".to_string(),
             0x0c => self.icon_store.resource_name(v.data)
                 .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
@@ -256,6 +258,10 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn resolve_path(&self, rel: &str) -> std::path::PathBuf {
+        let direct = std::path::Path::new(rel);
+        if direct.is_absolute() {
+            return direct.to_path_buf();
+        }
         let mut p = std::path::PathBuf::from(&self.base_dir);
         for part in rel.split('/') {
             if part.is_empty() || part == "." {
@@ -273,6 +279,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn file_bytes(&self, file: Val) -> Option<std::borrow::Cow<'_, [u8]>> {
         match file.tag {
             0x0c => self.icon_store.resource(file.data),
+            PIXELS | 0x29 => self.icon_file_bytes(file).map(std::borrow::Cow::Owned),
             0x06 | 0x27 => std::fs::read(self.resolve_path(&self.string_of(file.data)))
                 .ok().map(std::borrow::Cow::Owned),
             _ => None,
@@ -580,6 +587,11 @@ impl<'a> Vm<'a> {
         argv: &[Val],
         f: &Frame,
     ) -> Option<Result<Val, String>> {
+        // Native icon values are not DMB objects, but DM still calls their
+        // built-in procs with ordinary method-call syntax in some contexts.
+        if let Some(result) = self.icon_method_call(target, cname, argv) {
+            return Some(result);
+        }
         // A list method on a value that is not a list is a runtime error in
         // dd.exe. This covers both the typepath-list sentinel and the
         // `string_list(/datum/foo)` shape, where a bare typepath is passed to a
@@ -639,6 +651,14 @@ impl<'a> Vm<'a> {
                         f.area_contents_len(a0.data).unwrap_or_else(|| f.lists().len(a0.data))
                     } else if a0.tag == 0x06 {
                         self.string_of(a0.data).len()
+                    } else if matches!(a0.tag, 0x0c | 0x27) {
+                        self.file_bytes(a0).map_or(0, |bytes| {
+                            if a0.tag == 0x0c {
+                                self.icon_store.resource_len(a0.data).unwrap_or(bytes.len())
+                            } else {
+                                bytes.len()
+                            }
+                        })
                     } else {
                         0
                     };
@@ -683,7 +703,10 @@ impl<'a> Vm<'a> {
                             .unwrap_or_default(),
                     );
                     let ok = match cname {
-                        "fcopy" => std::fs::copy(&src, &dst).is_ok(),
+                        "fcopy" => self
+                            .file_bytes(a0)
+                            .and_then(|bytes| std::fs::write(&dst, bytes).ok())
+                            .is_some(),
                         "fdel" => std::fs::remove_file(&src).is_ok(),
                         _ => std::fs::rename(&src, &dst).is_ok(),
                     };
@@ -832,7 +855,7 @@ impl<'a> Vm<'a> {
                 "islist" => v.tag == 0x28,
                 "isnum" => v.tag == 0x2A,
                 "istext" => v.tag == 0x06,
-                "isfile" => v.tag == 0x27,
+                "isfile" => matches!(v.tag, 0x0c | 0x27),
                 "ismob" => v.tag == 0x08,
                 "isobj" => v.tag == 0x09,
                 "isturf" => v.tag == 0x0A,

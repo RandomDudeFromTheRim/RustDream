@@ -1,0 +1,99 @@
+/proc/t1()
+	var/icon/I = new /icon()
+	return "isfile=[isfile(I)]"
+
+/proc/t2()
+	var/icon/I = icon('blank.dmi', "nothing")
+	return "isfile=[isfile(I)]"
+
+/proc/t3()
+	var/icon/I = new /icon()
+	var/ok = fcopy(I, "iconfile_empty.dmi")
+	var/n = fexists("iconfile_empty.dmi") ? length(file("iconfile_empty.dmi")) : -1
+	fdel("iconfile_empty.dmi")
+	return "ok=[ok]|n=[n]"
+
+/proc/t4()
+	var/icon/I = icon('blank.dmi', "nothing")
+	var/ok = fcopy(I, "iconfile_pixels.dmi")
+	var/n = fexists("iconfile_pixels.dmi") ? length(file("iconfile_pixels.dmi")) : -1
+	fdel("iconfile_pixels.dmi")
+	return "ok=[ok]|n=[n]"
+
+/proc/t5()
+	var/icon/I = new /icon()
+	var/f = fcopy_rsc(I)
+	return "isfile=[isfile(f)]|len=[length(f)]"
+
+/proc/t6()
+	var/icon/I = icon('blank.dmi', "nothing")
+	var/f = fcopy_rsc(I)
+	return "isfile=[isfile(f)]|len=[length(f)]"
+
+/proc/t7()
+	var/icon/I = new /icon()
+	return "[fcopy_rsc(I)]"
+
+/proc/t8()
+	var/icon/I = icon('blank.dmi', "nothing")
+	return "[fcopy_rsc(I)]"
+
+/proc/t9()
+	var/icon/I = new /icon()
+	return "isicon=[isicon(I)]|text=[I]"
+
+/proc/t10()
+	var/icon/I = icon('blank.dmi', "nothing")
+	return "isicon=[isicon(I)]|text=[I]"
+
+/proc/t11()
+	var/f = fcopy_rsc('blank.dmi')
+	return "text=[f]|isfile=[isfile(f)]|len=[length(f)]"
+
+/proc/t12()
+	var/f = file("blank.dmi")
+	return "text=[f]|isfile=[isfile(f)]|len=[length(f)]"
+
+/proc/t13()
+	var/icon/I = new /icon()
+	var/f = fcopy_rsc(I)
+	return "md5=[md5(f)]"
+
+/proc/t14()
+	var/icon/I = icon('blank.dmi', "nothing")
+	var/f = fcopy_rsc(I)
+	return "md5=[md5(f)]"
+
+/proc/t15()
+	var/icon/I = new /icon()
+	var/f = fcopy_rsc(I)
+	var/ok = fcopy(f, "iconfile_rsc_empty.bin")
+	return "ok=[ok]|n=[length(file("iconfile_rsc_empty.bin"))]"
+
+/proc/t16()
+	var/icon/I = icon('blank.dmi', "nothing")
+	var/f = fcopy_rsc(I)
+	var/ok = fcopy(f, "iconfile_rsc_pixels.bin")
+	return "ok=[ok]|n=[length(file("iconfile_rsc_pixels.bin"))]"
+
+/proc/t17()
+	var/icon/I = new /icon()
+	var/f = fcopy_rsc(I)
+	var/savefile/S = new /savefile("iconfile_empty.sav")
+	S["x"] << f
+	var/t = S.ExportText("x")
+	text2file(t, "iconfile_empty_export.txt")
+	return "len=[length(t)]"
+
+/proc/t18()
+	var/icon/I = icon('blank.dmi', "nothing")
+	var/f = fcopy_rsc(I)
+	var/savefile/S = new /savefile("iconfile_pixels.sav")
+	S["x"] << f
+	var/t = S.ExportText("x")
+	text2file(t, "iconfile_pixels_export.txt")
+	return "len=[length(t)]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\nT11=[t11()]\nT12=[t12()]\nT13=[t13()]\nT14=[t14()]\nT15=[t15()]\nT16=[t16()]\nT17=[t17()]\nT18=[t18()]\n", "oracle_iconfile.txt")
+	world.log << "ICONFILE_DONE"

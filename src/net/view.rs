@@ -6,7 +6,7 @@
 //! avoids baking the lobby fixture's coordinates into movement and refresh
 //! packets.
 
-use super::wire::{EyeState, WireWorld};
+use super::wire::{EyeState, Viewport, WireWorld};
 
 /// What one connection currently believes about its place in the map.
 ///
@@ -37,18 +37,40 @@ pub struct ClientView {
 
 impl ClientView {
     pub fn new(world: &WireWorld) -> Self {
+        let mut view = Self::from_viewport(
+            world.player.object_id,
+            world.player.x,
+            world.player.y,
+            world.player.z,
+            world.player.dir,
+            world.viewport(),
+        );
+        view.eye_state = world.eye_state();
+        view
+    }
+
+    pub fn from_viewport(mob: u32, x: u16, y: u16, z: u16, dir: u8, viewport: Viewport) -> Self {
         Self {
-            mob: world.player.object_id,
-            eye: world.player.object_id,
-            x: world.player.x,
-            y: world.player.y,
-            z: world.player.z,
-            dir: world.player.dir,
-            eye_state: world.eye_state(),
-            view_w: world.view_w,
-            view_h: world.view_h,
-            win_w: world.win_w,
-            win_h: world.win_h,
+            mob,
+            eye: mob,
+            x,
+            y,
+            z,
+            dir,
+            eye_state: EyeState::default(),
+            view_w: viewport.view_w,
+            view_h: viewport.view_h,
+            win_w: viewport.win_w,
+            win_h: viewport.win_h,
+        }
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        Viewport {
+            view_w: self.view_w,
+            view_h: self.view_h,
+            win_w: self.win_w,
+            win_h: self.win_h,
         }
     }
 
@@ -67,10 +89,14 @@ impl ClientView {
     /// Adopt a replacement snapshot's view/window dimensions without losing the
     /// mob and coordinates this client is already focused on.
     pub fn set_world_dimensions(&mut self, world: &WireWorld) {
-        self.view_w = world.view_w;
-        self.view_h = world.view_h;
-        self.win_w = world.win_w;
-        self.win_h = world.win_h;
+        self.set_viewport(world.viewport());
+    }
+
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.view_w = viewport.view_w;
+        self.view_h = viewport.view_h;
+        self.win_w = viewport.win_w;
+        self.win_h = viewport.win_h;
     }
 }
 

@@ -1,0 +1,70 @@
+/proc/t1()
+	var/icon/template = icon('blank.dmi', "nothing")
+	var/icon/copy = icon(template)
+	return "null=[isnull(copy)]|w=[isnull(copy) ? 0 : copy.Width()]"
+
+/proc/t2()
+	var/icon/I = new /icon()
+	return "null=[isnull(I)]|w=[isnull(I) ? 0 : I.Width()]"
+
+/proc/t3()
+	var/icon/I = new /icon()
+	if (!isnull(I))
+		I.Scale(64, 64)
+	return "null=[isnull(I)]|w=[isnull(I) ? 0 : I.Width()]"
+
+/proc/t4()
+	var/icon/I = icon('blank.dmi', "nothing")
+	var/icon/J = icon(I)
+	if (!isnull(J))
+		J.Shift(2, 0)
+		J.Scale(64, 64)
+		J.Crop(1, 1, 16, 16)
+	return "null=[isnull(J)]|w=[isnull(J) ? 0 : J.Width()]"
+
+/proc/t5()
+	var/static/icon/template = icon('blank.dmi', "nothing")
+	var/icon/flat = icon(template)
+	if (!isnull(flat))
+		flat.Blend(icon('blank.dmi', "nothing"), 0)
+	return "null=[isnull(flat)]|w=[isnull(flat) ? 0 : flat.Width()]"
+
+/proc/t6()
+	var/icon/I = icon('blank.dmi', "definitely_missing")
+	if (!isnull(I))
+		I.Scale(64, 64)
+	return "null=[isnull(I)]|w=[isnull(I) ? 0 : I.Width()]"
+
+/proc/t7()
+	var/icon/I = new /icon()
+	I.Shift(2, 0)
+	return "w=[isnull(I) ? 0 : I.Width()]"
+
+/proc/t8()
+	var/icon/I = new /icon()
+	I.Crop(1, 1, 16, 16)
+	return "w=[isnull(I) ? 0 : I.Width()]"
+
+/proc/t9()
+	var/icon/I = new /icon()
+	I.Blend(icon('blank.dmi', "nothing"), 0)
+	return "w=[isnull(I) ? 0 : I.Width()]"
+
+/proc/t10()
+	var/icon/I = new /icon()
+	var/icon/J = I.Scale(64, 64)
+	return "jw=[isnull(J) ? 0 : J.Width()]"
+
+/proc/t11()
+	var/icon/I = new /icon()
+	I.Insert(icon('blank.dmi', "nothing"))
+	return "w=[isnull(I) ? 0 : I.Width()]"
+
+/proc/t12()
+	var/icon/I = new /icon()
+	I.MapColors(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)
+	return "w=[isnull(I) ? 0 : I.Width()]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\nT11=[t11()]\nT12=[t12()]\n", "oracle_iconflat.txt")
+	world.log << "ICONFLAT_DONE"

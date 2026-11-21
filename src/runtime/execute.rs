@@ -1,5 +1,6 @@
 //! Bytecode instruction execution.
 
+use super::icons::PIXELS;
 use super::state::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -453,6 +454,22 @@ impl<'a> Vm<'a> {
                         }
                         continue;
                     }
+                    // A zero-argument `new /icon()` is a zero-sized icon value.
+                    // The compiler emits it either as the string path `/icon` or
+                    // as the DMB's class id, so recognize both forms. `icon(file,
+                    // state)` also uses `new /icon`, but it carries source/state
+                    // arguments and must keep the normal constructor path.
+                    let is_icon_path = (tp.tag == 0x06 && self.string_of(tp.data) == "/icon")
+                        || (matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F)
+                            && self.class_paths.get(tp.data as usize).is_some_and(|path| path == "/icon"));
+                    if is_icon_path
+                        && named.is_empty()
+                        && arglist.is_none()
+                        && (nargs.is_empty() || nargs.iter().all(|value| value.tag == 0))
+                    {
+                        stack.push(self.new_empty_icon());
+                        continue;
+                    }
                     let class_id = if tp.tag == 0x06 && self.string_of(tp.data) == "/icon" {
                         self.class_paths.iter().position(|path| path == "/icon")
                             .ok_or("DMB is missing its /icon class")? as u32
@@ -640,7 +657,10 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let digest = match v.tag {
                         0x06 => Some(Self::md5_text(self.string_of(v.data).as_bytes())),
-                        0x0c | 0x27 => self.file_bytes(v).map(|bytes| Self::md5_text(&bytes)),
+                        0x0c => self.icon_store.resource_hash(v.data)
+                            .or_else(|| self.file_bytes(v).map(|bytes| bytes.into_owned()))
+                            .map(|bytes| Self::md5_text(&bytes)),
+                        0x27 | PIXELS => self.file_bytes(v).map(|bytes| Self::md5_text(&bytes)),
                         _ => None,
                     };
                     stack.push(digest.map_or_else(Val::null, |text| Val { tag: 0x06, data: self.alloc_string(text) }));
@@ -1548,7 +1568,10 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let digest = match v.tag {
                         0x06 => Some(Self::sha1_text(self.string_of(v.data).as_bytes())),
-                        0x0c | 0x27 => self.file_bytes(v).map(|bytes| Self::sha1_text(&bytes)),
+                        0x0c => self.icon_store.resource_hash(v.data)
+                            .or_else(|| self.file_bytes(v).map(|bytes| bytes.into_owned()))
+                            .map(|bytes| Self::sha1_text(&bytes)),
+                        0x27 | PIXELS => self.file_bytes(v).map(|bytes| Self::sha1_text(&bytes)),
                         _ => None,
                     };
                     stack.push(digest.map_or_else(Val::null, |text| Val { tag: 0x06, data: self.alloc_string(text) }));
@@ -2255,6 +2278,13 @@ impl<'a> Vm<'a> {
                             .string_raw
                             .get(v.data as usize)
                             .map_or_else(|| self.string_of(v.data).len(), Vec::len),
+                        0x0c | 0x27 => self.file_bytes(v).map_or(0, |bytes| {
+                            if v.tag == 0x0c {
+                                self.icon_store.resource_len(v.data).unwrap_or(bytes.len())
+                            } else {
+                                bytes.len()
+                            }
+                        }),
                         _ => 0,
                     };
                     stack.push(Val::num(n as f32));
@@ -3019,6 +3049,20 @@ impl<'a> Vm<'a> {
                         self.file_bytes(value).map(|bytes| {
                             self.icon_store.cache_resource(self.render_val(&value), bytes.into_owned())
                         }).unwrap_or_else(Val::null)
+                    } else if matches!(value.tag, PIXELS | 0x29) {
+                        // fcopy_rsc(icon) makes a cache entry that stringifies to
+                        // "" and whose fcopy()/savefile bytes are the icon's DMI.
+                        // length()/md5() instead report dd.exe's short DDMI
+                        // operation string, recorded in resource_meta.
+                        match (self.icon_file_bytes(value), self.icon_ref_bytes(value)) {
+                            (Some(bytes), Some(reference)) => {
+                                let logical_len = reference.len();
+                                let resource = self.icon_store.cache_resource(String::new(), bytes);
+                                self.icon_store.set_resource_meta(resource.data, logical_len, reference);
+                                resource
+                            }
+                            _ => Val::null(),
+                        }
                     } else {
                         value
                     };

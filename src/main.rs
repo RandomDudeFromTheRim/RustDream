@@ -695,8 +695,8 @@ fn sync_client_views(
 ) {
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
-        if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
-            server.resync_view(vm, connection, mob, x, y, z, dir);
+        if let Some((mob, x, y, z, dir, view_w, view_h)) = vm.client_view_target(client_id) {
+            server.resync_view(vm, connection, mob, x, y, z, dir, (view_w, view_h));
         }
     }
 }
@@ -2826,9 +2826,19 @@ fn run() {
     // its world header. dd.exe normalises a square "WxH" span to its tile radius
     // ("15x15" -> 7), which is what DM reads back from `world.view`.
     let view_id = id_of("view");
-    let world_view = layout
-        .as_ref()
-        .map(|l| Val::num(((l.view_size.0 - 1) / 2) as f32));
+    let world_view = layout.as_ref().map(|l| {
+        let (w, h) = l.view_size;
+        if w == h {
+            Val::num(((w - 1) / 2) as f32)
+        } else {
+            // DD reports a rectangular compile-time view as text; a square one
+            // is normalized to its tile radius.
+            let text = format!("{w}x{h}");
+            strings.iter().position(|s| s == &text)
+                .map(|id| Val { tag: 0x06, data: id as u32 })
+                .unwrap_or_else(|| Val::num(((w.max(h) - 1) / 2) as f32))
+        }
+    });
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
         (id_of("maxx"), Val::num(world_dims.0 as f32)),
@@ -2929,7 +2939,7 @@ fn run() {
             regex_store: RegexStore::new(strings.as_slice()),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
@@ -3265,8 +3275,8 @@ fn run() {
                             // releases a world burst held back until now.
                             if !server.bind_vm_client(login.connection, client_id) {
                                 eprintln!("[net] connection={} gone before client bind", login.connection);
-                            } else if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
-                                server.bind_vm_mob(&vm, login.connection, mob, x, y, z, dir);
+                            } else if let Some((mob, x, y, z, dir, view_w, view_h)) = vm.client_view_target(client_id) {
+                                server.bind_vm_mob(&vm, login.connection, mob, x, y, z, dir, (view_w, view_h));
                             }
                             // The world burst just bound the boot snapshot's
                             // placeholder player. Override it immediately with
@@ -3455,7 +3465,7 @@ fn run() {
             regex_store: RegexStore::new(strings.as_slice()),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
