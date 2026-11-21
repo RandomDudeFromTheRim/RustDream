@@ -37,3 +37,4 @@ __pycache__/
 /tests/probes_icon/resources/oracle_resource.txt
 
 tests/probes_diff/*/tmp_probe_save.sav
+/tests/probes_diff/textfilenl/nl_*.txt

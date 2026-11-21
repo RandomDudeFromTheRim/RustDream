@@ -3,6 +3,28 @@
 use super::icons::PIXELS;
 use super::state::*;
 
+/// Text as dd.exe writes it to disk (`text2file`, `file << x`): every `\n` becomes
+/// `\r\n`, other bytes (a lone `\r` too) are kept, and one `\r\n` ends the write.
+/// tests/probes_diff/textfilenl.
+pub(crate) fn disk_text(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 2);
+    for &byte in text.as_bytes() {
+        if byte == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// File bytes as `file2text` returns them: every `\r` is dropped, so CRLF and LF
+/// files read the same and a lone `\r` disappears.
+pub(crate) fn text_from_disk(bytes: &[u8]) -> String {
+    let kept: Vec<u8> = bytes.iter().copied().filter(|&b| b != b'\r').collect();
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
 fn file_pattern_matches(mut pattern: &[u8], mut name: &[u8]) -> bool {
     let mut retry = None;
     while let Some((&byte, rest)) = name.split_first() {
@@ -194,7 +216,7 @@ impl<'a> Vm<'a> {
             let path = self.resolve_path(&self.string_of(target.data));
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .map_err(|err| format!("output to {}: {err}", path.display()))?;
-            writeln!(file, "{text}").map_err(|err| format!("output to {}: {err}", path.display()))?;
+            file.write_all(&disk_text(text)).map_err(|err| format!("output to {}: {err}", path.display()))?;
         } else if let Some(clients) = self.wire_targets(&target) {
             // A client/mob/world target on the wire server: stock DD sends this
             // to the connection instead of a console.
@@ -680,11 +702,7 @@ impl<'a> Vm<'a> {
                         Ok(b) => b,
                         Err(_) => return Some(Ok(Val::null())),
                     };
-                    let mut s = String::from_utf8_lossy(&bytes).into_owned();
-                    if s.contains('\r') {
-                        s = s.replace("\r\n", "\n").replace('\r', "\n");
-                    }
-                    let id = self.alloc_string(s);
+                    let id = self.alloc_string(text_from_disk(&bytes));
                     return Some(Ok(Val { tag: 0x06, data: id }));
                 }
                 "fcopy" | "fdel" | "frename" => {
@@ -730,7 +748,7 @@ impl<'a> Vm<'a> {
                         .create(true)
                         .append(true)
                         .open(&fp)
-                        .and_then(|mut fh| std::io::Write::write_all(&mut fh, text.as_bytes()))
+                        .and_then(|mut fh| std::io::Write::write_all(&mut fh, &disk_text(&text)))
                         .is_ok();
                     return Some(Ok(Val::num(if ok { 1.0 } else { 0.0 })));
                 }

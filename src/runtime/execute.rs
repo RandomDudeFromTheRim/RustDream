@@ -1694,9 +1694,12 @@ impl<'a> Vm<'a> {
                     } else {
                         format!("{}/{}", self.base_dir, path)
                     };
-                    let mut prev = std::fs::read_to_string(&full).unwrap_or_default();
-                    prev.push_str(&t);
-                    let written = std::fs::write(&full, prev);
+                    // dd.exe appends with CRLF line ends and a trailing CRLF.
+                    let written = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&full)
+                        .and_then(|mut fh| std::io::Write::write_all(&mut fh, &super::builtins::disk_text(&t)));
                     if self.boot_progress.is_some() && let Err(error) = &written {
                         eprintln!("BOOT-IO text2file {full:?}: {error}");
                     }
@@ -2713,7 +2716,7 @@ impl<'a> Vm<'a> {
                 0x9a => {
                     let name = stack.pop().unwrap_or(Val::null());
                     let text = self.file_bytes(name)
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .map(|bytes| super::builtins::text_from_disk(&bytes))
                         .unwrap_or_default();
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
