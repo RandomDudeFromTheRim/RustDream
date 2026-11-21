@@ -466,7 +466,9 @@ impl<'a> Vm<'a> {
         if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
             self.mark_verbs_dirty(owner);
         }
-        self.savefile_dir_changed(id);
+        if let Err(why) = self.savefile_dir_changed(id) {
+            eprintln!("[rustyond] savefile dir edit not applied: {why}");
+        }
     }
 
     /// `list += value` mutates the list in place in BYOND (aliases see the change). A list
@@ -736,7 +738,10 @@ impl<'a> Vm<'a> {
                             .file_bytes(a0)
                             .and_then(|bytes| std::fs::write(&dst, bytes).ok())
                             .is_some(),
-                        "fdel" => std::fs::remove_file(&src).is_ok(),
+                        "fdel" => {
+                            self.savefile_fdel(f, &src);
+                            std::fs::remove_file(&src).is_ok()
+                        }
                         _ => std::fs::rename(&src, &dst).is_ok(),
                     };
                     return Some(Ok(Val::num(if ok { 1.0 } else { 0.0 })));
@@ -971,7 +976,9 @@ impl<'a> Vm<'a> {
             );
             if known {
                 let result = self.list_method(cname, target.data, argv, f);
-                self.savefile_dir_changed(target.data);
+                if let Err(why) = self.savefile_dir_changed(target.data) {
+                    return Some(Err(why));
+                }
                 return Some(result);
             }
         }

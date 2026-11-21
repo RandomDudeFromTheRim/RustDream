@@ -3,14 +3,15 @@
 //! `ExportText`/`ImportText`/`Flush`/`Lock`/`Unlock`, and objects through
 //! `Write()`/`Read()`. The tree and the file format are in `savefile.rs`.
 //!
-//! Every change is written through to disk, so a file is always what dd.exe
-//! would read back; two handles on one path share the tree, as dd.exe shares
-//! one open instance.
+//! Changes reach the disk when the outermost `<<` (or `ImportText`, `cd` with
+//! data, `Flush`) ends, so a file is always what dd.exe would read back; two
+//! handles on one path share the tree, as dd.exe shares one open instance,
+//! and `fdel` of an open file deletes the savefiles open on it (dd.exe).
 
-use super::savefile::{self as fmt, Resource, Tree, Value};
+use super::savefile::{self as fmt, Damaged, Resource, Tree, Value};
 use super::state::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -18,9 +19,20 @@ use std::rc::Rc;
 pub(crate) struct SaveFile {
     pub(crate) tree: Tree,
     path: Option<PathBuf>,
+    /// The name it was opened by, for messages.
+    shown: String,
     /// Length and modification time of the file as last read or written, so a
     /// later `new /savefile` on the same path notices outside changes.
     stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    /// The file on disk was damaged. dd.exe decides what to do on the first
+    /// use of the file: recover it (back it up and go on with what could be
+    /// read) or treat it as read-only (`resolve_damage`).
+    damaged: Option<(Damaged, u64)>,
+    /// `<<` and `dir` edits raise "savefile is read-only" (a damaged file that
+    /// was not recovered). `ImportText` and `eof = -1` still write (dd.exe).
+    read_only: bool,
+    /// Changed since last written; written when the outermost operation ends.
+    dirty: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,11 +73,35 @@ struct Handle {
 /// One top-level `<<` or `>>`: the objects it has written (by object id) or
 /// read (by directory), so repeated references share one directory or object
 /// and cycles end (DM reference, savefile `<<`).
+///
+/// Lists are shared the same way: the first time a list is written its
+/// buffer offset is noted, and later references in the same operation are
+/// `ListRef`s to it (tests/probes_diff/savefilecycle). Alists are not.
 #[derive(Default)]
 struct Op {
     depth: u32,
     written: HashMap<u32, Vec<String>>,
     read: HashMap<Vec<String>, Val>,
+    /// List id -> (directory, offset of its tag in that buffer).
+    lists: HashMap<u32, (Vec<String>, u32)>,
+    /// (directory, offset) -> the list read from there.
+    read_lists: HashMap<(Vec<String>, u32), Val>,
+}
+
+/// One value being turned into its buffer encoding.
+#[derive(Default)]
+struct Walk {
+    /// Objects met, to write into their `.N` directories afterwards.
+    deferred: Vec<(Val, Vec<String>)>,
+    /// Lists already in this value.
+    pending: HashSet<u32>,
+}
+
+/// What a use of a savefile does, for `resolve_damage`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
 }
 
 /// A handle's `dir` list: it shows the children of the current directory, and
@@ -80,6 +116,8 @@ struct DirView {
 #[derive(Default)]
 pub(crate) struct SavefileStore {
     handles: HashMap<u32, Handle>,
+    /// Open files by path key, shared by every handle on that path.
+    files: HashMap<String, Rc<RefCell<SaveFile>>>,
     ops: HashMap<u32, Op>,
     /// `F.dir` lists: list id -> the view it shows.
     dir_lists: HashMap<u32, DirView>,
@@ -92,12 +130,54 @@ impl SavefileStore {
         SavefileStore { dmb_compat, ..Self::default() }
     }
 
-    /// The savefile object was deleted.
+    /// The savefile object was deleted. The file's tree goes once no handle
+    /// uses it.
     pub(crate) fn remove(&mut self, id: &u32) {
-        self.handles.remove(id);
+        if let Some(h) = self.handles.remove(id)
+            && let Some(key) = h.key
+        {
+            drop(h.file);
+            if self.files.get(&key).is_some_and(|f| Rc::strong_count(f) == 1) {
+                self.files.remove(&key);
+            }
+        }
         self.ops.remove(id);
         self.dir_lists.retain(|_, view| view.sf != *id);
     }
+
+    /// Savefile objects open on this path key.
+    fn open_on(&self, key: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.handles.iter().filter(|(_, h)| h.key.as_deref() == Some(key)).map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+/// The key two handles on one file share.
+fn path_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().to_lowercase().replace('\\', "/")
+}
+
+/// Whether `data` is a PNG carrying BYOND's icon metadata (a `Description`
+/// text chunk), which is what an icon in the cache is.
+fn is_dmi_png(data: &[u8]) -> bool {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut at = 8;
+    while at + 8 <= data.len() {
+        let len = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &data[at + 4..at + 8];
+        let body = data.get(at + 8..(at + 8).saturating_add(len)).unwrap_or(&[]);
+        if matches!(kind, b"zTXt" | b"tEXt" | b"iTXt") && body.starts_with(b"Description\0") {
+            return true;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        at = at.saturating_add(12).saturating_add(len);
+    }
+    false
 }
 
 /// Built-in vars that a default `Write()` never stores (tmp in BYOND).
@@ -108,21 +188,69 @@ const TMP_BUILTINS: &[&str] = &[
 /// Built-in list vars dd.exe skips while empty.
 const EMPTY_SKIPPED: &[&str] = &["overlays", "underlays", "filters", "vis_contents"];
 
+impl SaveFile {
+    fn new(tree: Tree, path: Option<PathBuf>, shown: String) -> Self {
+        SaveFile { tree, path, shown, stamp: None, damaged: None, read_only: false, dirty: false }
+    }
+}
+
+/// Write `bytes` to `path` through a temporary file in the same directory, so
+/// a crash mid-write leaves the old file whole. The VM is single-threaded, so
+/// DM code never sees the temporary file.
+fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".rustyond-tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    if std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    // Windows refuses to replace a file another process holds open (a virus
+    // scanner, say): write in place then.
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, bytes)
+}
+
 fn disk_stamp(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.len(), meta.modified().ok()))
 }
 
 impl Vm<'_> {
+    /// Cheap enough for every var read and write: no savefile is open almost
+    /// all the time, and the check is then one length test.
     pub(crate) fn is_savefile(&self, v: Val) -> bool {
-        v.tag == 0x29 && self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == "/savefile")
+        v.tag == 0x29 && {
+            let store = self.savefiles.borrow();
+            !store.handles.is_empty() && store.handles.contains_key(&v.data)
+        }
+    }
+
+    /// Whether any savefile is open, to skip savefile checks entirely.
+    pub(crate) fn any_savefile(&self) -> bool {
+        !self.savefiles.borrow().handles.is_empty()
+    }
+
+    /// `fdel` of a path: dd.exe deletes every savefile object open on it
+    /// (tests/probes_diff/savefileedge).
+    pub(crate) fn savefile_fdel(&self, f: &Frame, path: &std::path::Path) {
+        if !self.any_savefile() {
+            return;
+        }
+        let ids = self.savefiles.borrow().open_on(&path_key(path));
+        for id in ids {
+            let _ = self.delete_object(f, Val::object(id), 0);
+        }
     }
 
     // -- opening ----------------------------------------------------------
 
     /// `new /savefile(name, timeout)`: open or create the file, or a
     /// temporary savefile when the name is empty.
-    pub(crate) fn savefile_open(&self, f: &Frame, sf: u32, argv: &[Val]) {
+    pub(crate) fn savefile_open(&self, _f: &Frame, sf: u32, argv: &[Val]) {
         let arg = argv.first().copied().unwrap_or_else(Val::null);
         let mut temp_data: Option<Vec<u8>> = None;
         let name = match arg.tag {
@@ -141,29 +269,25 @@ impl Vm<'_> {
                 .unwrap_or_default();
             let seed = self.rng.get() ^ (u64::from(sf) << 17) ^ 0x9E37_79B9_7F4A_7C15;
             let tmp = format!("{:08X}", (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32);
-            let file = Rc::new(RefCell::new(SaveFile { tree, path: None, stamp: None }));
+            let file = Rc::new(RefCell::new(SaveFile::new(tree, None, tmp.clone())));
             let compat = self.default_savefile_compat();
             self.savefiles.borrow_mut().handles.insert(sf, Handle { file, cursor: Cursor::at(Vec::new()), name: tmp, key: None, compat, loaded: false, dir_list: None });
             return;
         }
         let path = self.resolve_path(&name);
-        let key = path.to_string_lossy().to_lowercase().replace('\\', "/");
+        let key = path_key(&path);
         let stamp = disk_stamp(&path);
         let shared = {
             let store = self.savefiles.borrow();
-            store
-                .handles
-                .values()
-                .find(|h| h.key.as_deref() == Some(key.as_str()) && h.file.borrow().stamp == stamp && stamp.is_some())
-                .map(|h| h.file.clone())
+            store.files.get(&key).filter(|file| stamp.is_some() && file.borrow().stamp == stamp).cloned()
         };
         let file = match shared {
             Some(file) => file,
             None => {
+                let mut damaged = None;
                 let tree = match std::fs::read(&path) {
-                    Ok(bytes) => Tree::parse(&bytes).unwrap_or_else(|why| {
-                        eprintln!("Ccorrupt or invalid savefile '{name}'");
-                        self.diagnose(f, format!("savefile '{name}' could not be read: {why}"));
+                    Ok(bytes) => Tree::parse(&bytes).unwrap_or_else(|damage| {
+                        damaged = Some((damage, bytes.len() as u64));
                         Tree::new()
                     }),
                     Err(_) => {
@@ -177,7 +301,12 @@ impl Vm<'_> {
                         Tree::new()
                     }
                 };
-                Rc::new(RefCell::new(SaveFile { tree, stamp: disk_stamp(&path), path: Some(path) }))
+                let mut file = SaveFile::new(tree, Some(path.clone()), name.clone());
+                file.stamp = disk_stamp(&path);
+                file.damaged = damaged;
+                let file = Rc::new(RefCell::new(file));
+                self.savefiles.borrow_mut().files.insert(key.clone(), file.clone());
+                file
             }
         };
         let compat = self.default_savefile_compat();
@@ -218,22 +347,77 @@ impl Vm<'_> {
         ids
     }
 
+    /// Write the file, or note that it must be written once the operation in
+    /// progress on this handle (an object's `Write()`, say) is over.
     fn save_savefile(&self, sf: u32) {
-        let file = match self.savefiles.borrow().handles.get(&sf) {
-            Some(h) => h.file.clone(),
-            None => return,
+        let (file, busy) = {
+            let store = self.savefiles.borrow();
+            match store.handles.get(&sf) {
+                Some(h) => (h.file.clone(), store.ops.get(&sf).is_some_and(|op| op.depth > 0)),
+                None => return,
+            }
         };
         let mut file = file.borrow_mut();
+        if busy {
+            file.dirty = true;
+            return;
+        }
+        file.dirty = false;
         let Some(path) = file.path.clone() else { return };
         let bytes = file.tree.to_bytes();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let wrote_data = !bytes.is_empty();
-        if std::fs::write(&path, bytes).is_ok() {
+        if write_replacing(&path, &bytes).is_ok() {
             file.stamp = disk_stamp(&path);
             file.tree.header_written |= wrote_data;
+        } else {
+            eprintln!("BYOND Error: failed to write savefile {}", file.shown);
         }
+    }
+
+    /// The first real use of a damaged file. dd.exe prints that it is corrupt,
+    /// then recovers it when its header block could be read, or when the
+    /// first use writes and the file at least starts with a block header; the
+    /// old file is renamed `<name>_bad_NNN.sav`, the text of what could be
+    /// read goes to `<name>_bad_NNN.txt`, and the handle goes on with that
+    /// (a new, empty file on disk). Otherwise the file is read-only
+    /// (tests/probes_diff/savefileedge).
+    fn resolve_damage(&self, sf: u32, access: Access) {
+        let Some(file) = self.handle_file(sf) else { return };
+        let mut file = file.borrow_mut();
+        let Some((damage, len)) = file.damaged.take() else { return };
+        eprintln!("BUG: {}", damage.why);
+        eprintln!("BUG: Ccorrupt or invalid savefile '{}'", file.shown);
+        file.tree = damage.recovered;
+        let recover = damage.header_read || (access == Access::Write && len >= 5);
+        let Some(path) = file.path.clone().filter(|_| recover) else {
+            file.read_only = true;
+            return;
+        };
+        let full = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+        let stem = full.with_extension("");
+        let stem = stem.to_string_lossy();
+        let Some((bak, txt)) = (0..1000)
+            .map(|n| (PathBuf::from(format!("{stem}_bad_{n:03}.sav")), PathBuf::from(format!("{stem}_bad_{n:03}.txt"))))
+            .find(|(bak, txt)| !bak.exists() && !txt.exists())
+        else {
+            eprintln!("[rustyond] savefile '{}': 1000 backups already exist; treating it as read-only", file.shown);
+            file.read_only = true;
+            return;
+        };
+        eprintln!("BUG: Attempting auto-recovery of '{}'", full.display());
+        let text = fmt::export_text(&file.tree, 0, &|r| self.rsc_file(&r.data).map(|(_, name)| name)).replace('\n', "\r\n");
+        if std::fs::rename(&path, &bak).is_err() || std::fs::write(&txt, text).is_err() || std::fs::write(&path, []).is_err() {
+            eprintln!("[rustyond] savefile '{}': could not back it up; treating it as read-only", file.shown);
+            file.read_only = true;
+            return;
+        }
+        eprintln!(
+            "BUG: Backed up old savefile as '{}' and exported text to '{}'.  REMOVE OR RENAME THESE FILES.  If too many of these files build up, auto-recovery will be disabled.",
+            bak.display(),
+            txt.display()
+        );
+        file.tree.header_written = false;
+        file.stamp = disk_stamp(&path);
     }
 
     /// The world's `.rsc` file with exactly these contents, as (cache id,
@@ -253,11 +437,20 @@ impl Vm<'_> {
     }
 
     /// The first use of a handle loads the file, taking its header's
-    /// compatibility version.
-    fn savefile_load(&self, sf: u32) {
+    /// compatibility version; the first use of a damaged file decides how it
+    /// is treated.
+    fn savefile_load(&self, sf: u32, access: Access) {
+        self.resolve_damage(sf, access);
+        self.savefile_attach(sf);
+    }
+
+    /// `savefile_load` without the damage decision: a first `cd` does not
+    /// make it (dd.exe recovers a damaged file whose first uses are a `cd`
+    /// then a write).
+    fn savefile_attach(&self, sf: u32) {
         let dir_list = self.savefiles.borrow().handles.get(&sf).and_then(|h| h.dir_list);
         if let Some(list) = dir_list {
-            self.savefile_dir_changed(list);
+            let _ = self.savefile_dir_changed(list);
         }
         let mut store = self.savefiles.borrow_mut();
         let Some(h) = store.handles.get_mut(&sf) else { return };
@@ -280,7 +473,7 @@ impl Vm<'_> {
 
     /// The `.sav` bytes of a savefile, for `fcopy(F, dst)`.
     pub(crate) fn savefile_bytes(&self, sf: u32) -> Option<Vec<u8>> {
-        self.savefile_load(sf);
+        self.savefile_load(sf, Access::Read);
         Some(self.handle_file(sf)?.borrow().tree.to_bytes())
     }
 
@@ -318,13 +511,21 @@ impl Vm<'_> {
         self.savefiles.borrow_mut().ops.entry(sf).or_default().depth += 1;
     }
 
+    /// The end of an operation; the outermost one writes the file if anything
+    /// inside it changed the tree.
     fn op_leave(&self, sf: u32) {
-        let mut store = self.savefiles.borrow_mut();
-        if let Some(op) = store.ops.get_mut(&sf) {
-            op.depth -= 1;
-            if op.depth == 0 {
-                store.ops.remove(&sf);
+        let done = {
+            let mut store = self.savefiles.borrow_mut();
+            match store.ops.get_mut(&sf) {
+                Some(op) => {
+                    op.depth -= 1;
+                    op.depth == 0 && store.ops.remove(&sf).is_some()
+                }
+                None => false,
             }
+        };
+        if done && self.handle_file(sf).is_some_and(|file| file.borrow().dirty) {
+            self.save_savefile(sf);
         }
     }
 
@@ -333,8 +534,11 @@ impl Vm<'_> {
     /// `F << value`: write at the current position of the current buffer.
     /// The first write after `cd` (or after reading) replaces the buffer.
     pub(crate) fn savefile_output(&self, f: &Frame, sf: u32, value: Val, depth: usize) -> Result<(), String> {
-        self.savefile_load(sf);
+        self.savefile_load(sf, Access::Write);
         let Some(file) = self.handle_file(sf) else { return Ok(()) };
+        if file.borrow().read_only {
+            return Err("savefile is read-only".into());
+        }
         let Some(mut cursor) = self.cursor(sf) else { return Ok(()) };
         let compat = self.handle_compat(sf);
         self.op_enter(sf);
@@ -348,16 +552,16 @@ impl Vm<'_> {
             }
             file.tree.nodes[node].persist = true;
         }
-        let mut deferred = Vec::new();
-        let encoded = self.to_value(f, sf, &cursor.cd, value, &mut deferred);
+        let mut walk = Walk::default();
+        let encoded = self.to_value(f, sf, &cursor.cd, value, &mut walk, 0);
         let mut bytes = Vec::new();
-        {
+        let marks = {
             let mut file = file.borrow_mut();
             let version = compat & 0xFFFF;
             if !file.tree.header_written {
                 file.tree.compat = compat;
             }
-            let mut enc = fmt::Encoder { out: &mut bytes, long_strings: version == 0 || version >= 515, used_long: false };
+            let mut enc = fmt::Encoder::new(&mut bytes, version == 0 || version >= 515, cursor.pos);
             enc.value(&encoded);
             // The long string form raises the header's read versions, which
             // reach the disk only with the file's first data (dd.exe).
@@ -365,29 +569,39 @@ impl Vm<'_> {
                 file.tree.read_version = 515;
                 file.tree.read_version2 = 515;
             }
+            let marks = std::mem::take(&mut enc.marks);
             let node = file.tree.ensure(&cursor.cd);
             let data = &mut file.tree.nodes[node].data;
             data.truncate(cursor.pos);
             data.extend_from_slice(&bytes);
             cursor.pos = data.len();
+            marks
+        };
+        if let Some(op) = self.savefiles.borrow_mut().ops.get_mut(&sf) {
+            for (list, at) in marks {
+                op.lists.insert(list, (cursor.cd.clone(), at));
+            }
         }
         self.set_cursor(sf, cursor);
+        self.save_savefile(sf);
         let mut result = Ok(());
-        for (obj, dir) in deferred {
+        for (obj, dir) in walk.deferred {
             result = self.write_object(f, sf, obj, dir, depth);
             if result.is_err() {
                 break;
             }
         }
         self.op_leave(sf);
-        self.save_savefile(sf);
         self.refresh_dir(sf);
         result
     }
 
     /// `F["path"] << value` and `F["path"] = value`: replace that buffer.
     pub(crate) fn savefile_write(&self, f: &Frame, sf: u32, key: &str, value: Val, depth: usize) -> Result<(), String> {
-        self.savefile_load(sf);
+        self.savefile_load(sf, Access::Write);
+        if self.handle_file(sf).is_some_and(|file| file.borrow().read_only) {
+            return Err("savefile is read-only".into());
+        }
         let Some(cursor) = self.cursor(sf) else { return Ok(()) };
         let path = fmt::resolve_path(&cursor.cd, key);
         self.at_path(sf, &path, || self.savefile_output(f, sf, value, depth))
@@ -395,7 +609,12 @@ impl Vm<'_> {
 
     /// The buffer encoding of `v`, written in directory `node`. Objects get a
     /// `.N` directory there, filled once the value itself is written.
-    fn to_value(&self, f: &Frame, sf: u32, node: &[String], v: Val, deferred: &mut Vec<(Val, Vec<String>)>) -> Value {
+    fn to_value(&self, f: &Frame, sf: u32, node: &[String], v: Val, walk: &mut Walk, nest: usize) -> Value {
+        if nest > fmt::MAX_NESTING {
+            self.diagnose(f, format!("savefile value nested more than {} deep; the rest is stored as null", fmt::MAX_NESTING));
+            return Value::Null;
+        }
+        let sub = |v: Val, walk: &mut Walk| self.to_value(f, sf, node, v, walk, nest + 1);
         match v.tag {
             0x00 => Value::Null,
             0x2A => Value::Num(v.as_f32()),
@@ -412,51 +631,78 @@ impl Vm<'_> {
                 if alist {
                     let pairs = lists.values_of(v.data);
                     drop(lists);
-                    Value::Alist(
-                        pairs
-                            .into_iter()
-                            .map(|(k, val)| (self.to_value(f, sf, node, k, deferred), self.to_value(f, sf, node, val, deferred)))
-                            .collect(),
-                    )
-                } else {
-                    let items = lists.items(v.data);
-                    let values: Vec<Option<Val>> = items
-                        .iter()
-                        .map(|k| if k.tag == 0x2A { None } else { lists.get(v.data, *k) })
-                        .collect();
-                    drop(lists);
-                    Value::List(
-                        items
-                            .into_iter()
-                            .zip(values)
-                            .map(|(k, val)| {
-                                let key = self.to_value(f, sf, node, k, deferred);
-                                (key, val.map(|val| self.to_value(f, sf, node, val, deferred)))
-                            })
-                            .collect(),
-                    )
+                    return Value::Alist(pairs.into_iter().map(|(k, val)| (sub(k, walk), sub(val, walk))).collect());
                 }
+                // A list met again in this `<<` refers back to where it was
+                // written (dd.exe).
+                if walk.pending.contains(&v.data) {
+                    return Value::SameRef(v.data);
+                }
+                let earlier = self.savefiles.borrow().ops.get(&sf).and_then(|op| op.lists.get(&v.data).cloned());
+                if let Some((dir, at)) = earlier {
+                    return Value::ListRef(fmt::relative_path(node, &dir), at);
+                }
+                walk.pending.insert(v.data);
+                let items = lists.items(v.data);
+                let values: Vec<Option<Val>> = items
+                    .iter()
+                    .map(|k| if k.tag == 0x2A { None } else { lists.get(v.data, *k) })
+                    .collect();
+                drop(lists);
+                let list = items
+                    .into_iter()
+                    .zip(values)
+                    .map(|(k, val)| {
+                        let key = sub(k, walk);
+                        (key, val.map(|val| sub(val, walk)))
+                    })
+                    .collect();
+                Value::Tracked(v.data, Box::new(Value::List(list)))
             }
             0x0c => {
                 let name = self.icon_store.resource_name(v.data).unwrap_or_default();
                 match self.icon_store.resource(v.data) {
                     Some(data) => {
                         let data = data.into_owned();
-                        let kind = if name.is_empty() && data.starts_with(b"\x89PNG") { 3 } else { fmt::file_type_of(&name) };
+                        // dd.exe's cache is keyed by contents, so an entry made
+                        // at run time that equals a world resource is that
+                        // resource, name and all (fcopy_rsc of an unchanged icon).
+                        let name = if name.is_empty() { self.rsc_file(&data).map(|(_, n)| n).unwrap_or_default() } else { name };
+                        // A cache entry made at run time has no name: an icon
+                        // is a .dmi, any other PNG a .png (dd.exe stores 3 for
+                        // fcopy_rsc(icon) and 6 for fcopy_rsc of a .png).
+                        let kind = if !name.is_empty() {
+                            fmt::file_type_of(&name)
+                        } else if is_dmi_png(&data) {
+                            3
+                        } else if data.starts_with(b"\x89PNG") {
+                            6
+                        } else {
+                            0
+                        };
                         Value::Res(Resource { name, kind, data })
                     }
                     None => Value::Null,
                 }
             }
             0x27 => {
-                let name = self.string_of(v.data);
-                match std::fs::read(self.resolve_path(&name)) {
-                    Ok(data) => Value::Res(Resource { kind: fmt::file_type_of(&name), name, data }),
+                let given = self.string_of(v.data);
+                let full = self.resolve_path(&given);
+                match std::fs::read(&full) {
+                    Ok(data) => {
+                        // dd.exe loads the file into its cache, which is keyed
+                        // by contents: a copy of a world resource takes that
+                        // resource's name, any other file its full path.
+                        let name = self.rsc_file(&data).map(|(_, n)| n).unwrap_or_else(|| {
+                            std::path::absolute(&full).unwrap_or(full).to_string_lossy().replace('/', "\\")
+                        });
+                        Value::Res(Resource { kind: fmt::file_type_of(&given), name, data })
+                    }
                     Err(_) => Value::Null,
                 }
             }
             super::icons::PIXELS => self.icon_object_value(sf, node, v),
-            0x29 => self.object_value(f, sf, node, v, deferred),
+            0x29 => self.object_value(f, sf, node, v, &mut walk.deferred),
             _ => {
                 self.diagnose(f, format!("savefile cannot store {}", self.describe_arg(f, v)));
                 Value::Null
@@ -624,7 +870,7 @@ impl Vm<'_> {
 
     /// `F >> var`: the next value in the current buffer, or null at its end.
     pub(crate) fn savefile_input(&self, f: &Frame, sf: u32, depth: usize) -> Result<Val, String> {
-        self.savefile_load(sf);
+        self.savefile_load(sf, Access::Read);
         let Some(file) = self.handle_file(sf) else { return Ok(Val::null()) };
         let Some(mut cursor) = self.cursor(sf) else { return Ok(Val::null()) };
         let value = {
@@ -636,7 +882,7 @@ impl Vm<'_> {
             }
             let data = &file.tree.nodes[node].data;
             let mut pos = cursor.pos;
-            let v = fmt::decode(data, &mut pos);
+            let v = fmt::decode_tracked(data, &mut pos);
             cursor.pos = pos;
             v
         };
@@ -651,7 +897,7 @@ impl Vm<'_> {
 
     /// `F["path"] >> var` and `var = F["path"]`: the first value at that path.
     pub(crate) fn savefile_read(&self, f: &Frame, sf: u32, key: &str, depth: usize) -> Result<Val, String> {
-        self.savefile_load(sf);
+        self.savefile_load(sf, Access::Read);
         let Some(cursor) = self.cursor(sf) else { return Ok(Val::null()) };
         let path = fmt::resolve_path(&cursor.cd, key);
         self.at_path(sf, &path, || self.savefile_input(f, sf, depth))
@@ -675,19 +921,44 @@ impl Vm<'_> {
             },
             Value::Matrix(m) => self.new_matrix(f, *m).unwrap_or_else(Val::null),
             Value::List(items) => {
-                let mut keys = Vec::with_capacity(items.len());
-                let mut pairs = Vec::new();
-                for (k, val) in items {
-                    let key = self.from_value(f, sf, node, k, depth)?;
-                    keys.push(key);
-                    if let Some(val) = val {
-                        pairs.push((key, self.from_value(f, sf, node, val, depth)?));
-                    }
-                }
                 let id = f.push_list(Vec::new());
-                f.lists().append(id, &keys, &pairs);
+                self.fill_list(f, sf, node, id, items, depth)?;
                 Val { tag: 0x28, data: id }
             }
+            Value::Tracked(at, inner) => {
+                let Value::List(items) = &**inner else { return self.from_value(f, sf, node, inner, depth) };
+                // Registered before its items are read, so a list that
+                // contains itself reads back as one list.
+                let id = f.push_list(Vec::new());
+                let list = Val { tag: 0x28, data: id };
+                if let Some(op) = self.savefiles.borrow_mut().ops.get_mut(&sf) {
+                    op.read_lists.insert((node.to_vec(), *at), list);
+                }
+                self.fill_list(f, sf, node, id, items, depth)?;
+                list
+            }
+            Value::ListRef(rel, at) => {
+                let dir = fmt::resolve_path(node, rel);
+                let known = self.savefiles.borrow().ops.get(&sf).and_then(|op| op.read_lists.get(&(dir.clone(), *at)).copied());
+                match known {
+                    Some(list) => list,
+                    None => {
+                        let found = self.handle_file(sf).and_then(|file| {
+                            let file = file.borrow();
+                            let n = file.tree.lookup(&dir)?;
+                            fmt::decode_tracked(&file.tree.nodes[n].data, &mut (*at as usize))
+                        });
+                        match found {
+                            Some(v @ Value::Tracked(..)) => self.from_value(f, sf, &dir, &v, depth)?,
+                            _ => {
+                                eprintln!("Error: saved object reference cannot be resolved ({at})");
+                                Val::null()
+                            }
+                        }
+                    }
+                }
+            }
+            Value::SameRef(_) => Val::null(),
             Value::Alist(items) => {
                 let id = f.lists().create(Vec::new(), true);
                 for (k, val) in items {
@@ -706,6 +977,20 @@ impl Vm<'_> {
                 Val::null()
             }
         })
+    }
+
+    fn fill_list(&self, f: &Frame, sf: u32, node: &[String], id: u32, items: &[(Value, Option<Value>)], depth: usize) -> Result<(), String> {
+        let mut keys = Vec::with_capacity(items.len());
+        let mut pairs = Vec::new();
+        for (k, val) in items {
+            let key = self.from_value(f, sf, node, k, depth)?;
+            keys.push(key);
+            if let Some(val) = val {
+                pairs.push((key, self.from_value(f, sf, node, val, depth)?));
+            }
+        }
+        f.lists().append(id, &keys, &pairs);
+        Ok(())
     }
 
     /// A type or proc path from its text, as `text2path` resolves it.
@@ -853,7 +1138,7 @@ impl Vm<'_> {
             return None;
         }
         if matches!(name.as_str(), "dir" | "eof") {
-            self.savefile_load(sf);
+            self.savefile_load(sf, Access::Read);
         }
         let file = self.handle_file(sf)?;
         let cursor = self.cursor(sf)?;
@@ -896,13 +1181,18 @@ impl Vm<'_> {
     /// other var, which the caller stores as usual.
     pub(crate) fn savefile_set_var(&self, sf: u32, field: u32, value: Val) -> bool {
         let name = self.string_of(field);
-        if matches!(name.as_str(), "cd" | "eof") {
-            self.savefile_load(sf);
+        match name.as_str() {
+            "cd" => self.savefile_attach(sf),
+            "eof" => self.savefile_load(sf, if value.as_f32() < 0.0 { Access::Write } else { Access::Read }),
+            _ => {}
         }
         let (Some(file), Some(mut cursor)) = (self.handle_file(sf), self.cursor(sf)) else { return false };
         match name.as_str() {
+            // Only text moves the directory; null, numbers and lists leave it
+            // (tests/probes_diff/savefileedge).
+            "cd" if value.tag != 0x06 => {}
             "cd" => {
-                let path = fmt::resolve_path(&cursor.cd, &self.render_val(&value));
+                let path = fmt::resolve_path(&cursor.cd, &self.string_of(value.data));
                 file.borrow_mut().tree.ensure(&path);
                 self.set_cursor(sf, Cursor::at(path));
                 self.refresh_dir(sf);
@@ -981,16 +1271,21 @@ impl Vm<'_> {
     /// A `dir` list was edited (`Add`, `Remove`, `+=`, `-=`, `dir[i] = name`):
     /// make the same change to the directory it shows. An added name may be a
     /// path (`"a/b"`); a name replaced in place renames that directory.
-    pub(crate) fn savefile_dir_changed(&self, list: u32) {
+    /// On a damaged file left read-only this is an error (dd.exe).
+    pub(crate) fn savefile_dir_changed(&self, list: u32) -> Result<(), String> {
         let (sf, cd, shown) = match self.savefiles.borrow().dir_lists.get(&list) {
             Some(view) => (view.sf, view.cd.clone(), view.shown.clone()),
-            None => return,
+            None => return Ok(()),
         };
         let now: Vec<String> = self.lists().items(list).iter().map(|v| self.render_val(v)).collect();
         if now == shown {
-            return;
+            return Ok(());
         }
-        let Some(file) = self.handle_file(sf) else { return };
+        self.resolve_damage(sf, Access::Write);
+        let Some(file) = self.handle_file(sf) else { return Ok(()) };
+        if file.borrow().read_only {
+            return Err("savefile is read-only".into());
+        }
         {
             let mut file = file.borrow_mut();
             let tree = &mut file.tree;
@@ -1026,12 +1321,13 @@ impl Vm<'_> {
         }
         self.save_savefile(sf);
         self.refresh_dir(sf);
+        Ok(())
     }
 
     // -- procs --------------------------------------------------------------
 
     pub(crate) fn savefile_method(&self, sf: u32, name: &str, argv: &[Val]) -> Option<Result<Val, String>> {
-        self.savefile_load(sf);
+        self.savefile_load(sf, if name == "ImportText" { Access::Write } else { Access::Read });
         let file = self.handle_file(sf)?;
         let cursor = self.cursor(sf)?;
         Some(Ok(match name {
@@ -1052,12 +1348,8 @@ impl Vm<'_> {
                     _ => self.render_val(&source),
                 };
                 let abs = fmt::resolve_path(&cursor.cd, &path);
-                let result = {
-                    let mut file = file.borrow_mut();
-                    let base = file.tree.ensure(&abs);
-                    file.tree.nodes[base].persist = true;
-                    fmt::import_text(&mut file.tree, base, &text)
-                };
+                // What was read before an error stays, and is saved (dd.exe).
+                let result = fmt::import_text(&mut file.borrow_mut().tree, &abs, &text);
                 self.save_savefile(sf);
                 self.refresh_dir(sf);
                 match result {
@@ -1072,7 +1364,10 @@ impl Vm<'_> {
                 self.save_savefile(sf);
                 Val::null()
             }
-            // One process holds every handle, so the lock is always ours.
+            // dd.exe locks the file against other processes; Lock and Unlock
+            // return 1 when that works, and `Lock` of a temporary savefile
+            // too (tests/probes_diff/savefileedge). rustyond takes no OS lock,
+            // so another process holding the file is not seen.
             "Lock" | "Unlock" => Val::num(1.0),
             _ => return None,
         }))

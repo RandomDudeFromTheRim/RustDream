@@ -151,26 +151,33 @@ impl Tree {
             .unwrap_or_default()
     }
 
-    /// Read a dd.exe savefile. An empty file is a new, empty tree.
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Tree, String> {
+    /// Read a dd.exe savefile. An empty file is a new, empty tree. A damaged
+    /// file gives what could be read before the damage.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Tree, Damaged> {
         let mut tree = Tree::new();
         if bytes.is_empty() {
             return Ok(tree);
         }
         let mut pos = 0usize;
         let mut first = true;
+        let mut damage: Option<&'static str> = None;
         // (file id, parent id, name, data), in file order.
         let mut records: Vec<(u32, u32, String, Vec<u8>)> = Vec::new();
         while pos < bytes.len() {
             if pos + 5 > bytes.len() {
-                return Err("truncated block header".into());
+                damage = Some("truncated block header");
+                break;
             }
             let size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
             let used = bytes[pos + 4];
             let start = pos + 5;
-            let end = start.checked_add(size).filter(|&e| e <= bytes.len()).ok_or("block runs past the end")?;
+            let Some(end) = start.checked_add(size).filter(|&e| e <= bytes.len()) else {
+                damage = Some("block runs past the end");
+                break;
+            };
             if used > 1 {
-                return Err("corrupt block header".into());
+                damage = Some("corrupt block header");
+                break;
             }
             pos = end;
             if used == 0 {
@@ -178,10 +185,11 @@ impl Tree {
             }
             let block = &bytes[start..end];
             if first {
-                first = false;
                 if size != 16 {
-                    return Err("savefile version is too old".into());
+                    damage = Some("savefile version is too old");
+                    break;
                 }
+                first = false;
                 let word = |i: usize| u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
                 tree.read_version = word(1);
                 tree.read_version2 = word(2);
@@ -189,23 +197,19 @@ impl Tree {
                 tree.header_written = true;
                 continue;
             }
-            if block.len() < 13 {
-                return Err("corrupt node record".into());
+            let name_end = 9 + block.get(8).map_or(0, |&n| n as usize);
+            let data_len = block
+                .get(name_end..name_end + 4)
+                .map_or(usize::MAX, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+            let data_start = name_end + 4;
+            if block.len() < 13 || data_len == usize::MAX || block.len() - data_start < data_len {
+                damage = Some("corrupt node record");
+                break;
             }
             let id = u32::from_le_bytes(block[0..4].try_into().unwrap());
             let parent = u32::from_le_bytes(block[4..8].try_into().unwrap());
-            let name_len = block[8] as usize;
-            let name_end = 9 + name_len;
-            if block.len() < name_end + 4 {
-                return Err("corrupt node record".into());
-            }
             let mut name = block[9..name_end].to_vec();
             scramble(&mut name, NAME_SEED);
-            let data_len = u32::from_le_bytes(block[name_end..name_end + 4].try_into().unwrap()) as usize;
-            let data_start = name_end + 4;
-            if block.len() < data_start + data_len {
-                return Err("corrupt node record".into());
-            }
             let mut data = block[data_start..data_start + data_len].to_vec();
             scramble(&mut data, DATA_SEED);
             records.push((id, parent, String::from_utf8_lossy(&name).into_owned(), data));
@@ -242,7 +246,10 @@ impl Tree {
             tree.nodes[slot].parent = Some(parent_slot);
             tree.nodes[parent_slot].children.push(slot);
         }
-        Ok(tree)
+        match damage {
+            None => Ok(tree),
+            Some(why) => Err(Damaged { why, header_read: !first, recovered: tree }),
+        }
     }
 
     /// The bytes dd.exe would read back as this tree. Nothing saved: an empty file.
@@ -290,7 +297,7 @@ impl Tree {
             payload.extend_from_slice(&file_id[n].to_le_bytes());
             let parent = node.parent.map_or(u32::MAX, |p| file_id[p]);
             payload.extend_from_slice(&parent.to_le_bytes());
-            let mut name = node.name.as_bytes()[..node.name.len().min(255)].to_vec();
+            let mut name = clip_name(&node.name).into_bytes();
             payload.push(name.len() as u8);
             scramble(&mut name, NAME_SEED);
             payload.extend_from_slice(&name);
@@ -304,13 +311,24 @@ impl Tree {
     }
 }
 
+/// A file that is not a whole savefile.
+#[derive(Debug)]
+pub(crate) struct Damaged {
+    pub(crate) why: &'static str,
+    /// The 16-byte header block was read; dd.exe then always recovers the file.
+    pub(crate) header_read: bool,
+    /// The nodes read before the damage.
+    pub(crate) recovered: Tree,
+}
+
 /// Object directories (`.0`) are left out of `dir` (dd.exe).
 pub(crate) fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
 }
 
-/// BYOND's file checksum (dd.exe `CalcFileCRC32`): a CRC-32 shifted MSB
-/// first with polynomial `0xAF`, starting from `0xFFFFFFFF`, no final XOR.
+/// BYOND's file checksum as stored with a savefile's files: a CRC-32 shifted
+/// MSB first with polynomial `0xAF`, starting from `0xFFFFFFFF`, no final XOR
+/// (checked against dd.exe in `crc_matches_dd`).
 pub(crate) fn byond_crc(data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
@@ -325,7 +343,7 @@ pub(crate) fn byond_crc(data: &[u8]) -> u32 {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Resource {
     pub(crate) name: String,
-    /// dd.exe's resource type byte (`FileNameToType`): 3 = .dmi, 6 = .png, ...
+    /// dd.exe's resource type byte (`file_type_of`): 3 = .dmi, 6 = .png, ...
     pub(crate) kind: u8,
     pub(crate) data: Vec<u8>,
 }
@@ -345,10 +363,26 @@ pub(crate) enum Value {
     /// A reference to an object directory, relative to the node holding it.
     Obj(String),
     Matrix([f32; 6]),
-    /// A tag rustyond does not decode (appearances, pixlocs, vectors, dedup
-    /// references). Reading stops at it.
+    /// A list written earlier in the same `<<` (tag 0x0C): the directory that
+    /// holds it, relative to this one, and the offset of its tag in that
+    /// directory's buffer. dd.exe writes a list once per `<<` and refers back
+    /// to it after that, so a list that contains itself ends
+    /// (tests/probes_diff/savefilecycle).
+    ListRef(String, u32),
+    /// Writing: a list the encoder may be asked to refer back to (key: list
+    /// id). Reading: a list decoded at this offset of its buffer.
+    Tracked(u32, Box<Value>),
+    /// Writing: a second reference to the `Tracked` list with this key in the
+    /// same buffer.
+    SameRef(u32),
+    /// A tag rustyond does not decode (appearances, pixlocs, vectors).
+    /// Reading stops at it.
     Unknown(u8),
 }
+
+/// How deep values nest before decoding gives up (a damaged or hostile file
+/// must not exhaust the stack).
+pub(crate) const MAX_NESTING: usize = 256;
 
 /// Writes values into a buffer.
 pub(crate) struct Encoder<'a> {
@@ -359,11 +393,21 @@ pub(crate) struct Encoder<'a> {
     pub(crate) long_strings: bool,
     /// Set once a string needed the long form.
     pub(crate) used_long: bool,
+    /// Where `out` starts in the buffer it will be appended to.
+    pub(crate) base: usize,
+    /// `Tracked` keys and the buffer offsets their lists were written at.
+    pub(crate) marks: Vec<(u32, u32)>,
+}
+
+impl<'a> Encoder<'a> {
+    pub(crate) fn new(out: &'a mut Vec<u8>, long_strings: bool, base: usize) -> Self {
+        Encoder { out, long_strings, used_long: false, base, marks: Vec::new() }
+    }
 }
 
 /// Append one value in dd.exe's buffer encoding (long strings allowed).
 pub(crate) fn encode(v: &Value, out: &mut Vec<u8>) {
-    Encoder { out, long_strings: true, used_long: false }.value(v);
+    Encoder::new(out, true, 0).value(v);
 }
 
 impl Encoder<'_> {
@@ -428,6 +472,20 @@ impl Encoder<'_> {
                     self.value(k);
                     self.value(v);
                 }
+            }
+            Value::ListRef(path, offset) => {
+                self.out.push(0x0C);
+                self.str(path);
+                self.out.extend_from_slice(&offset.to_le_bytes());
+            }
+            Value::Tracked(key, inner) => {
+                let at = (self.base + self.out.len()) as u32;
+                self.marks.push((*key, at));
+                self.value(inner);
+            }
+            Value::SameRef(key) => {
+                let at = self.marks.iter().find(|(k, _)| k == key).map_or(0, |(_, at)| *at);
+                self.value(&Value::ListRef(String::new(), at));
             }
         }
     }
@@ -503,9 +561,24 @@ fn take_str(buf: &[u8], pos: &mut usize) -> Option<String> {
 /// Decode the value at `pos`, advancing past it. `None` at the end of the
 /// buffer or on a truncated value.
 pub(crate) fn decode(buf: &[u8], pos: &mut usize) -> Option<Value> {
+    decode_at(buf, pos, false, 0)
+}
+
+/// `decode`, with every list wrapped in `Value::Tracked(offset of its tag)`
+/// so a later `ListRef` can find it.
+pub(crate) fn decode_tracked(buf: &[u8], pos: &mut usize) -> Option<Value> {
+    decode_at(buf, pos, true, 0)
+}
+
+fn decode_at(buf: &[u8], pos: &mut usize, track: bool, depth: usize) -> Option<Value> {
+    let start = *pos;
     let tag = *buf.get(*pos)?;
     *pos += 1;
     let out = (|| {
+        if depth > MAX_NESTING {
+            return None;
+        }
+        let sub = |pos: &mut usize| decode_at(buf, pos, track, depth + 1);
         Some(match tag {
             0 => Value::Null,
             1 => Value::Str(take_str(buf, pos)?),
@@ -520,7 +593,14 @@ pub(crate) fn decode(buf: &[u8], pos: &mut usize) -> Option<Value> {
             3 => Value::Path(take_str(buf, pos)?),
             4 => Value::Num(take_f32(buf, pos)?),
             0x0B => Value::Obj(take_str(buf, pos)?),
-            0x0D => Value::List(decode_list(buf, pos)?),
+            0x0C => {
+                let path = take_str(buf, pos)?;
+                Value::ListRef(path, take_u32(buf, pos)?)
+            }
+            0x0D => {
+                let list = Value::List(decode_list(buf, pos, &sub)?);
+                if track { Value::Tracked(start as u32, Box::new(list)) } else { list }
+            }
             0x0F => {
                 let mut m = [0f32; 6];
                 for c in &mut m {
@@ -532,8 +612,8 @@ pub(crate) fn decode(buf: &[u8], pos: &mut usize) -> Option<Value> {
                 let n = take_u32(buf, pos)?;
                 let mut items = Vec::new();
                 for _ in 0..n {
-                    let k = decode(buf, pos)?;
-                    let v = decode(buf, pos)?;
+                    let k = sub(pos)?;
+                    let v = sub(pos)?;
                     items.push((k, v));
                 }
                 Value::Alist(items)
@@ -550,7 +630,7 @@ pub(crate) fn decode(buf: &[u8], pos: &mut usize) -> Option<Value> {
     out
 }
 
-fn decode_list(buf: &[u8], pos: &mut usize) -> Option<Vec<(Value, Option<Value>)>> {
+fn decode_list(buf: &[u8], pos: &mut usize, decode: &dyn Fn(&mut usize) -> Option<Value>) -> Option<Vec<(Value, Option<Value>)>> {
     let mut items: Vec<(Value, Option<Value>)> = Vec::new();
     let mut run = 0usize;
     loop {
@@ -562,24 +642,24 @@ fn decode_list(buf: &[u8], pos: &mut usize) -> Option<Vec<(Value, Option<Value>)
         let opened = run > 0;
         let rest = count.saturating_sub(usize::from(more)).saturating_sub(usize::from(opened));
         if valued {
-            let value = decode(buf, pos)?;
+            let value = decode(pos)?;
             if let Some(last) = items.last_mut() {
                 last.1 = Some(value);
             }
             for _ in 0..rest {
-                let k = decode(buf, pos)?;
-                let v = decode(buf, pos)?;
+                let k = decode(pos)?;
+                let v = decode(pos)?;
                 items.push((k, Some(v)));
             }
         } else {
             for _ in 0..rest {
-                items.push((decode(buf, pos)?, None));
+                items.push((decode(pos)?, None));
             }
         }
         if !more {
             return Some(items);
         }
-        items.push((decode(buf, pos)?, None));
+        items.push((decode(pos)?, None));
         run += 1;
     }
 }
@@ -662,7 +742,11 @@ pub(crate) fn escape_name(s: &str) -> String {
     out
 }
 
-/// The file type byte for a file name (dd.exe `FileNameToType`).
+/// The file type byte dd.exe stores for a file, by its extension. Every entry
+/// was read off files dd.exe 516.1667 wrote (`F["f"] << file("x.ext")` for
+/// each extension, tests/probes_diff/savefileedge); anything else (`.dmm`,
+/// `.sav`, `.txt`, `.json`, ...) is 0. dd.exe converts a `.ddmi` file on
+/// load, which rustyond does not do, so it is not listed.
 pub(crate) fn file_type_of(name: &str) -> u8 {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
@@ -671,7 +755,6 @@ pub(crate) fn file_type_of(name: &str) -> u8 {
         "png" => 6,
         "gif" => 0x0D,
         "jpg" | "jpeg" => 0x0B,
-        "ddmi" => 0x0C,
         "mid" | "midi" | "mod" | "s3m" | "xm" | "it" | "oxm" => 1,
         "wav" | "ogg" | "raw" | "wma" | "aiff" | "mp3" => 2,
         "zip" => 9,
@@ -681,7 +764,8 @@ pub(crate) fn file_type_of(name: &str) -> u8 {
     }
 }
 
-/// The extension for a resource type byte (dd.exe `FileTypeToExt`).
+/// The extension dd.exe's `ExportText` names (`ext=`) for a resource type
+/// byte when the file's own name has none.
 pub(crate) fn file_type_ext(kind: u8) -> Option<&'static str> {
     Some(match kind & 0x7F {
         1 => ".midi",
@@ -712,6 +796,9 @@ pub(crate) fn value_text(v: &Value, namer: FileNamer) -> String {
         Value::Str(s) => quote(s),
         Value::Path(p) => p.clone(),
         Value::Obj(p) => format!("object({})", quote(p)),
+        Value::ListRef(p, offset) => format!("object({},{offset})", quote(p)),
+        Value::Tracked(_, inner) => value_text(inner, namer),
+        Value::SameRef(_) => "null".into(),
         Value::Matrix(m) => format!("matrix({})", m.iter().map(|c| format_number(*c)).collect::<Vec<_>>().join(",")),
         Value::List(items) => {
             let parts: Vec<String> = items
@@ -853,304 +940,613 @@ fn export_node(tree: &Tree, node: usize, depth: usize, namer: FileNamer, out: &m
     }
 }
 
-/// `ImportText`: parse the text form into nodes under `base`.
-pub(crate) fn import_text(tree: &mut Tree, base: usize, text: &str) -> Result<(), String> {
-    let mut p = TextParser { s: text.as_bytes(), i: 0, line: 1 };
-    // The node at each depth; depth 0 is `base`.
-    let mut stack: Vec<usize> = vec![base];
-    loop {
-        // Line start: count tabs, skip blank lines.
-        let mut tabs = 0;
-        while p.peek() == Some(b'\t') {
-            tabs += 1;
-            p.i += 1;
-        }
-        match p.peek() {
-            None => return Ok(()),
-            Some(b'\r') | Some(b'\n') => {
-                p.newline();
-                continue;
-            }
-            _ => {}
-        }
-        let name = p.name()?;
-        let depth = tabs + 1;
-        if depth > stack.len() {
-            return Err(p.error("unexpected indentation"));
-        }
-        stack.truncate(depth);
-        let parent = stack[depth - 1];
-        let node = if name == "." { parent } else { tree.ensure_child(parent, &name) };
-        tree.nodes[node].persist = true;
-        p.spaces();
-        if p.peek() == Some(b'=') {
-            p.i += 1;
-            p.spaces();
-            tree.clear_data(node);
-            loop {
-                let v = p.value()?;
-                encode(&v, &mut tree.nodes[node].data);
-                p.spaces();
-                if p.peek() == Some(b',') {
-                    p.i += 1;
-                    p.spaces();
-                    continue;
-                }
-                break;
-            }
-        }
-        p.spaces();
-        match p.peek() {
-            None => {}
-            Some(b'\r') | Some(b'\n') => p.newline(),
-            Some(_) => return Err(p.error("expected end of line")),
-        }
-        if name != "." {
-            stack.push(node);
+/// `ImportText`: read the text form into the tree, starting in directory
+/// `base`. The syntax is DM's: a node is `path = value, value {block}`, ended
+/// by a newline or `;`; deeper indentation or `{ }` holds child nodes; `//` and
+/// `/* */` are comments (tests/probes_diff/savefileedge).
+///
+/// Each value is stored as soon as it is read, so on an error everything read
+/// before it stays in the tree, including a list or string cut short by the
+/// error (dd.exe). The error is returned for the caller to print.
+pub(crate) fn import_text(tree: &mut Tree, base: &[String], text: &str) -> Result<(), String> {
+    let mut p = Importer { lex: Lexer::new(text), tree, peeked: None };
+    let base = p.walk(base);
+    let result = p.block(base, Closer::End);
+    match (result, p.lex.indent_error) {
+        (Err(e), _) => Err(e),
+        (Ok(()), true) => Err(format!("line {}: inconsistent indentation", p.lex.line)),
+        (Ok(()), false) => Ok(()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    /// A run of name characters (`a/b`, `1.5e+10`, `/datum`, `list`), with
+    /// backslash escapes resolved.
+    Word(String),
+    /// A string literal and whether it was closed.
+    Str(String, bool),
+    Punct(u8),
+    /// The start or end of a block made by indentation.
+    Open,
+    Close,
+    Newline,
+    Eof,
+}
+
+impl Tok {
+    fn describe(&self) -> String {
+        match self {
+            Tok::Word(w) => w.clone(),
+            Tok::Str(s, _) => format!("\"{s}\""),
+            Tok::Punct(c) => (*c as char).to_string(),
+            Tok::Open => "{".into(),
+            Tok::Close => "}".into(),
+            Tok::Newline => "end of line".into(),
+            Tok::Eof => "end of file".into(),
         }
     }
 }
 
-struct TextParser<'a> {
+struct Lexer<'a> {
     s: &'a [u8],
     i: usize,
     line: usize,
+    /// Explicit `{` and `(` still open: inside them indentation means nothing,
+    /// and inside parentheses neither do line ends.
+    braces: usize,
+    parens: usize,
+    /// Indentation widths of the open indentation blocks, outermost first.
+    indents: Vec<usize>,
+    /// Tokens owed before the next one is read (block ends after a newline).
+    queue: std::collections::VecDeque<Tok>,
+    /// A line was indented to no open level. dd.exe reads on and fails at the end.
+    indent_error: bool,
+    at_end: bool,
 }
 
-impl TextParser<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.s.get(self.i).copied()
+fn is_word_char(c: u8) -> bool {
+    !matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'=' | b',' | b';' | b'(' | b')' | b'{' | b'}' | b'"')
+}
+
+impl<'a> Lexer<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut lex = Lexer {
+            s: text.as_bytes(),
+            i: 0,
+            line: 1,
+            braces: 0,
+            parens: 0,
+            indents: Vec::new(),
+            queue: Default::default(),
+            indent_error: false,
+            at_end: false,
+        };
+        let first = lex.next_line_indent().unwrap_or(0);
+        lex.indents.push(first);
+        lex
     }
 
-    fn error(&self, what: &str) -> String {
-        format!("line {}: {what}", self.line)
+    fn peek_byte(&self, at: usize) -> Option<u8> {
+        self.s.get(at).copied()
     }
 
-    fn newline(&mut self) {
-        if self.peek() == Some(b'\r') {
-            self.i += 1;
-        }
-        if self.peek() == Some(b'\n') {
-            self.i += 1;
-        }
-        self.line += 1;
-    }
-
-    fn spaces(&mut self) {
-        while self.peek() == Some(b' ') {
-            self.i += 1;
-        }
-    }
-
-    fn name(&mut self) -> Result<String, String> {
-        let mut out = Vec::new();
-        while let Some(c) = self.peek() {
-            match c {
-                b'\\' => {
-                    self.i += 1;
-                    if let Some(next) = self.peek() {
-                        out.push(next);
+    /// Skip spaces, tabs and comments on the current line.
+    fn skip_inline(&mut self) {
+        loop {
+            match self.peek_byte(self.i) {
+                Some(b' ' | b'\t' | b'\r') => self.i += 1,
+                Some(b'/') if self.peek_byte(self.i + 1) == Some(b'/') => {
+                    while !matches!(self.peek_byte(self.i), None | Some(b'\n')) {
                         self.i += 1;
                     }
                 }
-                b' ' | b'=' | b'\r' | b'\n' | b'\t' => break,
-                _ => {
-                    out.push(c);
-                    self.i += 1;
+                Some(b'/') if self.peek_byte(self.i + 1) == Some(b'*') => {
+                    self.i += 2;
+                    while self.i < self.s.len() && !self.s[self.i..].starts_with(b"*/") {
+                        if self.s[self.i] == b'\n' {
+                            self.line += 1;
+                        }
+                        self.i += 1;
+                    }
+                    self.i = (self.i + 2).min(self.s.len());
                 }
+                _ => return,
             }
         }
-        if out.is_empty() {
-            return Err(self.error("expected a name"));
-        }
-        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
-    fn eat(&mut self, word: &str) -> bool {
-        if self.s[self.i..].starts_with(word.as_bytes()) {
-            self.i += word.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect(&mut self, c: u8) -> Result<(), String> {
-        self.spaces();
-        if self.peek() == Some(c) {
-            self.i += 1;
-            Ok(())
-        } else {
-            Err(self.error(&format!("expected '{}'", c as char)))
-        }
-    }
-
-    fn string(&mut self) -> Result<String, String> {
-        // `{"..."}` is a raw block that may span lines; `"..."` takes escapes.
-        if self.eat("{\"") {
+    /// Move to the next line that holds a token and return its indentation,
+    /// or None at the end of the text. `self.i` is left on that line's first
+    /// token.
+    fn next_line_indent(&mut self) -> Option<usize> {
+        loop {
             let start = self.i;
-            while self.i < self.s.len() && !self.s[self.i..].starts_with(b"\"}") {
-                if self.s[self.i] == b'\n' {
+            let mut width = 0;
+            while let Some(b' ' | b'\t') = self.peek_byte(self.i) {
+                width += 1;
+                self.i += 1;
+            }
+            self.skip_inline();
+            match self.peek_byte(self.i) {
+                None => return None,
+                Some(b'\n') => {
+                    self.i += 1;
                     self.line += 1;
                 }
-                self.i += 1;
+                Some(_) if self.i > start || width == 0 => return Some(width),
+                Some(_) => return Some(width),
             }
-            let body = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
-            if !self.eat("\"}") {
-                return Err(self.error("unterminated text block"));
-            }
-            return Ok(body);
         }
-        self.expect(b'"')?;
+    }
+
+    fn next(&mut self) -> Tok {
+        if let Some(t) = self.queue.pop_front() {
+            return t;
+        }
+        if self.at_end {
+            return Tok::Eof;
+        }
+        self.skip_inline();
+        let Some(c) = self.peek_byte(self.i) else {
+            // The text ends: close the line and every open indentation block.
+            self.at_end = true;
+            for _ in 1..self.indents.len() {
+                self.queue.push_back(Tok::Close);
+            }
+            self.indents.truncate(1);
+            self.queue.push_back(Tok::Eof);
+            return Tok::Newline;
+        };
+        match c {
+            b'\n' => {
+                self.i += 1;
+                self.line += 1;
+                if self.parens > 0 {
+                    return self.next();
+                }
+                let Some(width) = self.next_line_indent() else { return self.next() };
+                if self.braces > 0 {
+                    return Tok::Newline;
+                }
+                let top = *self.indents.last().unwrap_or(&0);
+                if width > top {
+                    self.indents.push(width);
+                    return Tok::Open;
+                }
+                while self.indents.len() > 1 && *self.indents.last().unwrap() > width {
+                    self.indents.pop();
+                    self.queue.push_back(Tok::Close);
+                }
+                if *self.indents.last().unwrap_or(&0) != width {
+                    self.indent_error = true;
+                }
+                Tok::Newline
+            }
+            b'"' => self.string(),
+            b'{' if self.peek_byte(self.i + 1) == Some(b'"') => self.raw_string(),
+            b'=' | b',' | b';' => {
+                self.i += 1;
+                Tok::Punct(c)
+            }
+            b'(' => {
+                self.i += 1;
+                self.parens += 1;
+                Tok::Punct(c)
+            }
+            b')' => {
+                self.i += 1;
+                self.parens = self.parens.saturating_sub(1);
+                Tok::Punct(c)
+            }
+            b'{' => {
+                self.i += 1;
+                self.braces += 1;
+                Tok::Punct(c)
+            }
+            b'}' => {
+                self.i += 1;
+                self.braces = self.braces.saturating_sub(1);
+                Tok::Punct(c)
+            }
+            _ => {
+                let mut out = Vec::new();
+                while let Some(c) = self.peek_byte(self.i) {
+                    if c == b'\\' {
+                        if let Some(next) = self.peek_byte(self.i + 1) {
+                            out.push(next);
+                            self.i += 2;
+                            continue;
+                        }
+                        self.i += 1;
+                        continue;
+                    }
+                    if !is_word_char(c) {
+                        break;
+                    }
+                    out.push(c);
+                    self.i += 1;
+                }
+                Tok::Word(String::from_utf8_lossy(&out).into_owned())
+            }
+        }
+    }
+
+    /// `"..."`: `\n` and `\t` are a newline and a tab; any other escaped
+    /// character stands for itself. A string still open at the end of its
+    /// line is cut there.
+    fn string(&mut self) -> Tok {
+        self.i += 1;
         let mut out = Vec::new();
         loop {
-            match self.peek() {
-                None => return Err(self.error("unterminated string")),
+            match self.peek_byte(self.i) {
+                None | Some(b'\n') => return Tok::Str(String::from_utf8_lossy(&out).into_owned(), false),
                 Some(b'"') => {
                     self.i += 1;
-                    break;
+                    return Tok::Str(String::from_utf8_lossy(&out).into_owned(), true);
                 }
                 Some(b'\\') => {
-                    self.i += 1;
-                    match self.peek() {
+                    match self.peek_byte(self.i + 1) {
                         Some(b'n') => out.push(b'\n'),
                         Some(b't') => out.push(b'\t'),
+                        Some(b'\n') | None => {
+                            self.i += 1;
+                            continue;
+                        }
                         Some(c) => out.push(c),
-                        None => return Err(self.error("unterminated string")),
                     }
-                    self.i += 1;
+                    self.i += 2;
                 }
                 Some(c) => {
-                    if c == b'\n' {
-                        self.line += 1;
-                    }
                     out.push(c);
                     self.i += 1;
                 }
             }
         }
-        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
-    fn number(&mut self) -> Result<f32, String> {
+    /// `{"..."}`: taken as written, line ends included.
+    fn raw_string(&mut self) -> Tok {
+        self.i += 2;
         let start = self.i;
-        if matches!(self.peek(), Some(b'-' | b'+')) {
+        while self.i < self.s.len() && !self.s[self.i..].starts_with(b"\"}") {
+            if self.s[self.i] == b'\n' {
+                self.line += 1;
+            }
             self.i += 1;
         }
-        while let Some(c) = self.peek() {
-            let exp_sign = matches!(c, b'+' | b'-') && matches!(self.s.get(self.i - 1), Some(b'e' | b'E'));
-            if c.is_ascii_digit() || c == b'.' || c == b'e' || c == b'E' || exp_sign {
-                self.i += 1;
-            } else {
-                break;
+        let body = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
+        if self.i >= self.s.len() {
+            return Tok::Str(body, false);
+        }
+        self.i += 2;
+        Tok::Str(body, true)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Closer {
+    End,
+    Brace,
+    Indent,
+}
+
+/// A value read only in part before an error (a list missing its `)`, an
+/// unclosed string): dd.exe stores the part.
+struct Failed {
+    partial: Option<Value>,
+    why: String,
+}
+
+struct Importer<'a, 'b> {
+    lex: Lexer<'a>,
+    tree: &'b mut Tree,
+    peeked: Option<Tok>,
+}
+
+impl Importer<'_, '_> {
+    fn next(&mut self) -> Tok {
+        self.peeked.take().unwrap_or_else(|| self.lex.next())
+    }
+
+    fn push_back(&mut self, t: Tok) {
+        self.peeked = Some(t);
+    }
+
+    fn error(&self, t: &Tok, what: &str) -> String {
+        let reading = t.describe();
+        if what.is_empty() {
+            format!("line {} (reading '{reading}')", self.lex.line)
+        } else {
+            format!("line {} (reading '{reading}'): {what}", self.lex.line)
+        }
+    }
+
+    /// The node at `path` from the root, created (and saved) as needed.
+    fn walk(&mut self, path: &[String]) -> usize {
+        let mut node = 0;
+        for name in path {
+            node = self.tree.ensure_child(node, name);
+            self.tree.nodes[node].persist = true;
+        }
+        node
+    }
+
+    /// Follow a node path from `dir`, creating each named node on the way:
+    /// `/` starts at the root and a run of dots goes up one level per dot
+    /// after the first.
+    fn walk_from(&mut self, dir: usize, path: &str) -> usize {
+        let mut node = if path.starts_with('/') { 0 } else { dir };
+        for seg in path.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg.bytes().all(|b| b == b'.') {
+                for _ in 1..seg.len() {
+                    node = self.tree.nodes[node].parent.unwrap_or(0);
+                }
+                continue;
+            }
+            node = self.tree.ensure_child(node, &clip_name(seg));
+            self.tree.nodes[node].persist = true;
+        }
+        node
+    }
+
+    fn block(&mut self, dir: usize, closer: Closer) -> Result<(), String> {
+        loop {
+            let t = self.next();
+            match t {
+                Tok::Newline | Tok::Punct(b';') => continue,
+                Tok::Eof if closer == Closer::End => return Ok(()),
+                Tok::Punct(b'}') if closer == Closer::Brace => return Ok(()),
+                Tok::Close if closer == Closer::Indent => return Ok(()),
+                Tok::Eof => return Err(self.error(&t, "expecting }")),
+                Tok::Punct(b'}') | Tok::Close => return Err(self.error(&t, "")),
+                t => self.node(dir, t)?,
             }
         }
-        let text = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
-        text.parse::<f64>().map(|v| v as f32).map_err(|_| self.error(&format!("bad number '{text}'")))
     }
 
-    fn items(&mut self) -> Result<Vec<(Value, Option<Value>)>, String> {
-        self.expect(b'(')?;
-        let mut items = Vec::new();
-        self.spaces();
-        if self.peek() == Some(b')') {
-            self.i += 1;
+    fn node(&mut self, dir: usize, first: Tok) -> Result<(), String> {
+        let (node, mut t) = match first {
+            Tok::Word(path) => (self.walk_from(dir, &path), self.next()),
+            t @ (Tok::Punct(b'=' | b'{') | Tok::Open) => (dir, t),
+            t => return Err(self.error(&t, "")),
+        };
+        if t == Tok::Punct(b'=') {
+            self.tree.clear_data(node);
+            loop {
+                let v = self.next();
+                match self.value(v) {
+                    Ok(v) => encode(&v, &mut self.tree.nodes[node].data),
+                    Err(failed) => {
+                        if let Some(v) = failed.partial {
+                            encode(&v, &mut self.tree.nodes[node].data);
+                        }
+                        return Err(failed.why);
+                    }
+                }
+                t = self.next();
+                if t != Tok::Punct(b',') {
+                    break;
+                }
+            }
+        }
+        match t {
+            Tok::Punct(b'{') => {
+                self.block(node, Closer::Brace)?;
+                t = self.next();
+            }
+            Tok::Open => {
+                self.block(node, Closer::Indent)?;
+                // The block's end stood in for the line end.
+                return Ok(());
+            }
+            _ => {}
+        }
+        match t {
+            Tok::Newline | Tok::Punct(b';') => Ok(()),
+            Tok::Eof | Tok::Punct(b'}') | Tok::Close => {
+                self.push_back(t);
+                Ok(())
+            }
+            t => Err(self.error(&t, "expecting ;")),
+        }
+    }
+
+    fn fail(&self, t: &Tok, what: &str) -> Failed {
+        Failed { partial: None, why: self.error(t, what) }
+    }
+
+    fn value(&mut self, t: Tok) -> Result<Value, Failed> {
+        let word = match t {
+            Tok::Str(s, true) => return Ok(Value::Str(s)),
+            Tok::Str(s, false) => {
+                return Err(Failed { partial: Some(Value::Str(s)), why: format!("line {}: unterminated text", self.lex.line) })
+            }
+            Tok::Word(w) => w,
+            t => return Err(self.fail(&t, "")),
+        };
+        if word.starts_with('/') {
+            return Ok(Value::Path(word));
+        }
+        match word.as_str() {
+            // dd.exe reads `nan` back as null, not as a number.
+            "null" | "nan" => return Ok(Value::Null),
+            "inf" => return Ok(Value::Num(f32::INFINITY)),
+            "list" => return self.list().map(Value::List),
+            "alist" => {
+                return self
+                    .list()
+                    .map(|items| Value::Alist(items.into_iter().map(|(k, v)| (k, v.unwrap_or(Value::Null))).collect()))
+            }
+            "matrix" => {
+                let items = self.list()?;
+                let mut m = [0f32; 6];
+                for (slot, (v, _)) in m.iter_mut().zip(items) {
+                    if let Value::Num(n) = v {
+                        *slot = n;
+                    }
+                }
+                return Ok(Value::Matrix(m));
+            }
+            "object" => {
+                let items = self.list()?;
+                let mut it = items.into_iter().map(|(k, _)| k);
+                return Ok(match (it.next(), it.next()) {
+                    (Some(Value::Str(p)), None) => Value::Obj(p),
+                    (Some(Value::Str(p)), Some(Value::Num(n))) => Value::ListRef(p, n as u32),
+                    _ => Value::Null,
+                });
+            }
+            "filedata" => {
+                let items = self.list()?;
+                let mut it = items.into_iter().map(|(k, _)| k);
+                let (Some(Value::Str(params)), Some(Value::Str(body))) = (it.next(), it.next()) else {
+                    return Ok(Value::Null);
+                };
+                return Ok(filedata_value(&params, &body));
+            }
+            _ => {}
+        }
+        match number_prefix(&word) {
+            Some((n, used)) if used == word.len() => Ok(Value::Num(n)),
+            Some((n, used)) => Err(Failed {
+                partial: Some(Value::Num(n)),
+                why: format!("line {} (reading '{}'): expecting ;", self.lex.line, &word[used..]),
+            }),
+            None => Err(self.fail(&Tok::Word(word), "expecting ;")),
+        }
+    }
+
+    /// `( item, key = value, ... )`. On an error the items read so far are
+    /// kept as a partial list.
+    fn list(&mut self) -> Result<Vec<(Value, Option<Value>)>, Failed> {
+        let t = self.next();
+        if t != Tok::Punct(b'(') {
+            return Err(self.fail(&t, "expecting ("));
+        }
+        let mut items: Vec<(Value, Option<Value>)> = Vec::new();
+        let cut = |items: Vec<(Value, Option<Value>)>, why: String| Failed { partial: Some(Value::List(items)), why };
+        let mut t = self.next();
+        if t == Tok::Punct(b')') {
             return Ok(items);
         }
         loop {
-            self.spaces();
-            let key = self.value()?;
-            self.spaces();
-            let value = if self.peek() == Some(b'=') {
-                self.i += 1;
-                self.spaces();
-                Some(self.value()?)
+            let key = match self.value(t) {
+                Ok(v) => v,
+                Err(f) => return Err(cut(items, f.why)),
+            };
+            t = self.next();
+            let value = if t == Tok::Punct(b'=') {
+                let v = self.next();
+                let v = match self.value(v) {
+                    Ok(v) => v,
+                    Err(f) => return Err(cut(items, f.why)),
+                };
+                t = self.next();
+                Some(v)
             } else {
                 None
             };
             items.push((key, value));
-            self.spaces();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b')') => {
-                    self.i += 1;
-                    return Ok(items);
-                }
-                _ => return Err(self.error("expected ',' or ')'")),
-            }
-        }
-    }
-
-    fn value(&mut self) -> Result<Value, String> {
-        self.spaces();
-        match self.peek() {
-            Some(b'"') | Some(b'{') => Ok(Value::Str(self.string()?)),
-            Some(b'/') => {
-                let start = self.i;
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_alphanumeric() || c == b'_' || c == b'/' {
-                        self.i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Ok(Value::Path(String::from_utf8_lossy(&self.s[start..self.i]).into_owned()))
-            }
-            Some(c) if c.is_ascii_digit() || c == b'-' || c == b'+' || c == b'.' => Ok(Value::Num(self.number()?)),
-            _ => {
-                if self.eat("null") {
-                    Ok(Value::Null)
-                } else if self.eat("alist") {
-                    let items = self.items()?;
-                    Ok(Value::Alist(items.into_iter().map(|(k, v)| (k, v.unwrap_or(Value::Null))).collect()))
-                } else if self.eat("list") {
-                    Ok(Value::List(self.items()?))
-                } else if self.eat("object") {
-                    self.expect(b'(')?;
-                    self.spaces();
-                    let path = self.string()?;
-                    self.expect(b')')?;
-                    Ok(Value::Obj(path))
-                } else if self.eat("matrix") {
-                    let items = self.items()?;
-                    let mut m = [0f32; 6];
-                    for (slot, (v, _)) in m.iter_mut().zip(items) {
-                        if let Value::Num(n) = v {
-                            *slot = n;
-                        }
-                    }
-                    Ok(Value::Matrix(m))
-                } else if self.eat("filedata") {
-                    self.expect(b'(')?;
-                    self.spaces();
-                    let params = self.string()?;
-                    self.expect(b',')?;
-                    self.spaces();
-                    let body = self.string()?;
-                    self.expect(b')')?;
-                    let mut name = String::new();
-                    let mut ext = String::new();
-                    for part in params.split(';') {
-                        if let Some(v) = part.strip_prefix("name=") {
-                            name = url_unescape(v);
-                        } else if let Some(v) = part.strip_prefix("ext=") {
-                            ext = v.to_owned();
-                        }
-                    }
-                    let kind = file_type_of(if name.is_empty() { &ext } else { &name });
-                    Ok(Value::Res(Resource { name, kind, data: base64_decode(&body) }))
-                } else {
-                    Err(self.error("expected a value"))
+            match t {
+                Tok::Punct(b',') => t = self.next(),
+                Tok::Punct(b')') => return Ok(items),
+                t => {
+                    let why = self.error(&t, "expecting )");
+                    return Err(cut(items, why));
                 }
             }
         }
     }
 }
 
+/// `filedata("name=...;ext=...;length=...", {"base64"})`.
+fn filedata_value(params: &str, body: &str) -> Value {
+    let mut name = String::new();
+    let mut ext = String::new();
+    for part in params.split(';') {
+        if let Some(v) = part.strip_prefix("name=") {
+            name = url_unescape(v);
+        } else if let Some(v) = part.strip_prefix("ext=") {
+            ext = v.to_owned();
+        }
+    }
+    let kind = file_type_of(if name.is_empty() { &ext } else { &name });
+    Value::Res(Resource { name, kind, data: base64_decode(body) })
+}
+
+/// The number a word starts with, as DM reads a numeric literal, and how
+/// many bytes it took: an optional `-` right before a digit, then `0x` and
+/// hex digits, or digits with an optional fraction and exponent; `1.#INF` is
+/// infinity. A word that starts any other way (`.5`, `+3`, `-inf`) is no
+/// number (tests/probes_diff/savefileedge).
+fn number_prefix(word: &str) -> Option<(f32, usize)> {
+    let b = word.as_bytes();
+    let mut i = 0;
+    if b.first() == Some(&b'-') {
+        i = 1;
+    }
+    if !b.get(i).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let negative = i == 1;
+    if b[i] == b'0' && b.get(i + 1) == Some(&b'x') && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        let start = i + 2;
+        let mut end = start;
+        while b.get(end).is_some_and(u8::is_ascii_hexdigit) {
+            end += 1;
+        }
+        let v = u64::from_str_radix(&word[start..end], 16).map_or(f64::INFINITY, |v| v as f64);
+        return Some(((if negative { -v } else { v }) as f32, end));
+    }
+    while b.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if b.get(i) == Some(&b'.') {
+        if word[i + 1..].starts_with("#INF") {
+            let v = if negative { f32::NEG_INFINITY } else { f32::INFINITY };
+            return Some((v, i + 5));
+        }
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if b.get(j).is_some_and(u8::is_ascii_digit) {
+            while b.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    let text = word[..i].trim_end_matches('.');
+    text.parse::<f64>().ok().map(|v| (v as f32, i))
+}
+
+/// A node name as stored: at most 255 bytes, cut on a character boundary.
+pub(crate) fn clip_name(name: &str) -> String {
+    if name.len() <= 255 {
+        return name.to_owned();
+    }
+    let mut end = 255;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
+}
+
 /// Split a savefile path into components relative to `cd` (absolute
 /// components). `/` starts at the root; a segment of dots goes up one level
-/// per dot after the first, so `.` stays and `..` is the parent (dd.exe
-/// `SavefilePath::SetPath`).
+/// per dot after the first, so `.` stays and `..` is the parent (dd.exe,
+/// tests/probes_diff/savefileops).
 pub(crate) fn resolve_path(cd: &[String], path: &str) -> Vec<String> {
     let mut out: Vec<String> = if path.starts_with('/') { Vec::new() } else { cd.to_vec() };
     for seg in path.split('/') {
@@ -1162,7 +1558,7 @@ pub(crate) fn resolve_path(cd: &[String], path: &str) -> Vec<String> {
                 out.pop();
             }
         } else {
-            out.push(seg.chars().take(255).collect());
+            out.push(clip_name(seg));
         }
     }
     out
@@ -1270,10 +1666,111 @@ mod tests {
     fn export_import_round_trip() {
         let text = "a = 1\nb = \"x\\ny\"\nc\n\td = list(1,\"q\" = 2)\ne = 1.5e+010\nf = /datum/w\n";
         let mut tree = Tree::new();
-        let base = tree.ensure(&["imp".to_string()]);
-        import_text(&mut tree, base, text).unwrap();
-        let out = export_text(&tree, base, &|_| None);
+        let base = vec!["imp".to_string()];
+        import_text(&mut tree, &base, text).unwrap();
+        let out = export_text(&tree, tree.lookup(&base).unwrap(), &|_| None);
         assert_eq!(out, "\na = 1\nb = \"x\\ny\"\nc\n\td = list(1,\"q\" = 2)\ne = 15000000512\nf = /datum/w\n");
+    }
+
+    /// ImportText into an empty tree: the result, then the exported tree.
+    /// Each case's expected text is what dd.exe 516.1667 gave
+    /// (tests/probes_diff/savefileedge).
+    fn imported(text: &str) -> (bool, String) {
+        let mut tree = Tree::new();
+        let ok = import_text(&mut tree, &[], text).is_ok();
+        (ok, export_text(&tree, 0, &|_| None).replace('\n', "~").replace('\t', ">"))
+    }
+
+    #[test]
+    fn import_matches_dd() {
+        let cases: &[(&str, bool, &str)] = &[
+            ("a/b = 1\nc = 2\n", true, "~a~>b = 1~c = 2~"),
+            ("n = -3\ne = 1.5e+10\nf = 1e-5\ng = .25\nh = -0\n", false, "~n = -3~e = 15000000512~f = 9.9999997473787516355514526367188e-06~g~"),
+            ("i = inf\nj = -inf\nk = 1\n", false, "~i = inf~j~"),
+            ("x = 1+2\ny = 3\n", false, "~x = 1~"),
+            ("a\n{\n\tb = 1\n}\n", true, "~a~b = 1~"),
+            ("a { b = 1; c = 2 }\n", true, "~a~>b = 1~>c = 2~"),
+            ("good = 1\nbad = list(\n", false, "~good = 1~bad = list()~"),
+            ("a = \n", false, "~a~"),
+            ("= 5\n", true, ". = 5~"),
+            ("s = \"unterminated\n", false, "~s = \"unterminated\"~"),
+            ("a = 1, 2, \"x\"\nb = list(1, \"k\" = 2)\n", true, "~a = 1,2,\"x\"~b = list(1,\"k\" = 2)~"),
+            ("a = 3.\nb = 1e5\nc = 0x10\n", true, "~a = 3~b = 100000~c = 16~"),
+            ("a = list(inf, 1)\nb = 1.#INF\n", true, "~a = list(inf,1)~b = inf~"),
+            ("a = 1 // note\nb = 2\n", true, "~a = 1~b = 2~"),
+            ("a = 1 junk\nb = 2\n", false, "~a = 1~"),
+            ("a\n\tb\n\t\tc = 1\n\td = 2\ne = 3\n", true, "~a~>b~>>c = 1~>d = 2~e = 3~"),
+            ("a\n\t\tb = 1\n\tc = 2\nd = 3\n", false, "~a~>b = 1~c = 2~d = 3~"),
+            ("we\\ ird = 1\n\"quoted\" = 2\n", false, "~we\\ ird = 1~"),
+            ("a = 1\n  b = 2\n", true, "~a = 1~>b = 2~"),
+            ("a/../b = 1\n./c = 2\n", true, "~a~b = 1~c = 2~"),
+            ("a = foo\nb = 2\n", false, "~a~"),
+            ("a = list(foo, 1)\nb = 2\n", false, "~a = list()~"),
+            ("1abc = 1\n", true, "~1abc = 1~"),
+            ("a = 1,\nb = 2\n", false, "~a = 1~"),
+            ("a = 1\r\nb = 2\r\n", true, "~a = 1~b = 2~"),
+            ("a = list()\nb = list(,)\n", false, "~a = list()~b = list()~"),
+            ("a = 1e40\nb = 1e-50\n", true, "~a = inf~b = 0~"),
+            ("a = 0XfF\n", false, "~a = 0~"),
+            ("}\na = 1\n", false, "~"),
+            ("x = list(list(5),object(\"\",6))\n", true, "~x = list(list(5),object(\"\",6))~"),
+        ];
+        for (text, ok, want) in cases {
+            assert_eq!(imported(text), (*ok, want.to_string()), "ImportText of {text:?}");
+        }
+    }
+
+    #[test]
+    fn list_refs_encode_like_dd() {
+        // dd.exe: F["x"] << list(S, S) with S = list(5).
+        let inner = Value::List(vec![(Value::Num(5.0), None)]);
+        let v = Value::List(vec![(Value::Tracked(1, Box::new(inner)), None), (Value::SameRef(1), None)]);
+        let mut out = Vec::new();
+        encode(&v, &mut out);
+        assert_eq!(out, hex("0d 02 00 00 00 00 0d 01 00 00 00 00 04 00 00 a0 40 0c 00 00 06 00 00 00"));
+        let back = decode_tracked(&out, &mut 0).unwrap();
+        let Value::Tracked(0, outer) = back else { panic!("{back:?}") };
+        let Value::List(items) = *outer else { panic!() };
+        assert_eq!(items[1].0, Value::ListRef(String::new(), 6));
+    }
+
+    #[test]
+    fn damaged_files_keep_what_was_read() {
+        let whole = hex(ONE_NUMBER);
+        let cut = Tree::parse(&whole[..whole.len() - 3]).unwrap_err();
+        assert!(cut.header_read);
+        assert_eq!(cut.recovered.children(0).len(), 0);
+        let garbage = Tree::parse(b"this is not a savefile").unwrap_err();
+        assert!(!garbage.header_read);
+    }
+
+    #[test]
+    fn names_clip_on_a_char_boundary() {
+        let long = "\u{e9}".repeat(130);
+        let clipped = clip_name(&long);
+        assert_eq!(clipped.len(), 254);
+        assert_eq!(resolve_path(&[], &long), vec![clipped]);
+    }
+
+    /// The committed fixtures stay readable, and the rustyond-written one is
+    /// exactly what this writer produces for the same tree, so a change to the
+    /// writer shows up here (the dd.exe-written one has free blocks and its
+    /// own node order, so it is compared by content).
+    #[test]
+    fn fixtures_round_trip() {
+        let ours = std::fs::read("tests/probes_diff/savefileread/ours_made.sav").unwrap();
+        let dd = std::fs::read("tests/probes_diff/savefileread/dd_made.sav").unwrap();
+        let ours_tree = Tree::parse(&ours).unwrap();
+        let dd_tree = Tree::parse(&dd).unwrap();
+        assert_eq!(ours_tree.to_bytes(), ours);
+        let text = |t: &Tree| export_text(t, 0, &|_| None);
+        let (a, b) = (text(&ours_tree), text(&dd_tree));
+        let sorted = |s: &str| {
+            let mut lines: Vec<&str> = s.lines().collect();
+            lines.sort_unstable();
+            lines.join("\n")
+        };
+        assert_eq!(sorted(&a), sorted(&b));
     }
 
     #[test]

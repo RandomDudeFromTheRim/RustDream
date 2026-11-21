@@ -143,3 +143,60 @@
 
 /proc/t12()
 	return flat(dirs("ours_made.sav", "t12"))
+
+// The writer run live by each engine (writer/writer.dme's steps), so a change
+// to rustyond's writer is caught even though the fixtures above are fixed:
+// the tree, the scalars and the md5 of the file.
+/proc/write_fresh(name)
+	fdel(name)
+	var/savefile/F = new(name)
+	F["num"] << 1.5
+	F["neg"] << -1e-5
+	F["big"] << 1e20
+	F["str"] << "q\"b\\s\nnl\ttab{x}\[y]"
+	F["empty"] << ""
+	F["null"] << null
+	var/s = "x"
+	while (length(s) < 70000)
+		s += s
+	F["long"] << s
+	F["list"] << list(1, "a", null, list(2, list()))
+	F["assoc"] << list(7, "a" = 1, "b" = list("c" = 3), 8, "d" = null)
+	F["alist"] << alist("k" = 1, 2 = "two")
+	F["path"] << /datum/pair
+	F["proc"] << /proc/helper
+	F["matrix"] << matrix(1, 2, 3, 4, 5, 6)
+	F["file"] << 'blank.dmi'
+	F["icon"] << icon('blank.dmi')
+	F["dir/sub/deep"] << 4
+	F["we ird=name"] << 5
+	var/datum/pair/A = new
+	var/datum/pair/B = new
+	A.other = B
+	A.q = 10
+	A.skipped = 99
+	B.other = A
+	B.items = list(A, B, "x" = A)
+	F["pair"] << list(A, B)
+	F["self"] << A
+	F.cd = "/seq"
+	F << 1
+	F << "two"
+	F << A
+	F.cd = "/"
+	F.ImportText("/imported", "a = 1\nb\n\tc = list(\"q\" = 2)\n")
+	F.Flush()
+
+/proc/t13()
+	write_fresh("tmp/regen.sav")
+	var/savefile/F = new("tmp/regen.sav")
+	var/text = F.ExportText("/")
+	var/at = findtext(text, "long = ")
+	var/stop = findtext(text, "\n", at)
+	return flat(copytext(text, 1, at) + copytext(text, stop + 1))
+
+/proc/t14()
+	return flat(scalars("tmp/regen.sav", "t14"))
+
+/proc/t15()
+	return flat(objects("tmp/regen.sav", "t15"))

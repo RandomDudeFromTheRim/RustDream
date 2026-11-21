@@ -19,10 +19,10 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 93 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1352 PASS=1312 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 98 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1406 PASS=1366 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 666 after 90 s on a machine shared with other builds (19ae4fe, before savefiles, took 89 s back to back under the same load; 82 s on an idle machine); 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
@@ -83,8 +83,9 @@ VM:
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
 - Savefiles: a second handle on an open file doesn't copy dd.exe's first-path quirk;
   turfs, appearances, images and clients are not stored (diagnosed); no locking between
-  processes; `dir` order of a file loaded from disk can differ (`docs/savefile-format.md`,
-  "Not matched yet").
+  processes; `dir` order of a file loaded from disk can differ; whether a damaged file is
+  recovered or read-only follows the first use, and dd.exe sometimes also depends on
+  state rustyond can't see (`docs/savefile-format.md`, "Damaged files", "Not matched yet").
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and

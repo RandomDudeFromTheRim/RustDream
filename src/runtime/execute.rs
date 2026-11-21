@@ -695,6 +695,7 @@ impl<'a> Vm<'a> {
                 0x0b4 => {
                     let p = stack.pop().unwrap_or(Val::null());
                     let path = self.resolve_path(&self.string_of(p.data));
+                    self.savefile_fdel(f, &path);
                     let ok = std::fs::remove_file(&path).is_ok();
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
@@ -4914,6 +4915,7 @@ impl<'a> Vm<'a> {
             }
         }
         if let Var::Field(id) = var
+            && self.any_savefile()
             && let Some(owner) = field_target(f)
             && self.is_savefile(Val::object(owner as u32))
             && self.savefile_set_var(owner as u32, id, value)
