@@ -120,6 +120,7 @@ impl<'a> Vm<'a> {
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
             0x28 => "/list".to_string(),
             0x3b if v.data == 0 => "/client".to_string(),
+            0x24 if builtin_type_path(v.data).is_some() => builtin_type_path(v.data).unwrap_or_default().to_string(),
             0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
             0x2b => {
                 let vecs = self.vectors.borrow();
@@ -1303,10 +1304,115 @@ impl<'a> Vm<'a> {
         Some(created)
     }
 
-    /// The `/matrix` procs the compiler emits as ordinary method calls. DM's
-    /// matrix datum has no DMB class, so `unresolved_call` would otherwise
-    /// report them as unimplemented. Every proc except `Interpolate` mutates
-    /// `src` in place and returns it.
+    /// A matrix value's six components, or None for anything that isn't a matrix.
+    pub(crate) fn matrix_components(&self, f: &Frame, v: Val) -> Option<[f32; 6]> {
+        if !self.is_matrix_value(f, v) {
+            return None;
+        }
+        let objects = f.objects.borrow();
+        let slot = objects.get(v.data as usize)?;
+        let mut out = [0.0f32; 6];
+        for (i, name) in MATRIX_VARS.iter().enumerate() {
+            let id = self.alloc_string((*name).to_owned());
+            out[i] = slot.fields.get(&id).copied()
+                .or_else(|| class_default_value(
+                    self.class_defaults.as_slice(),
+                    self.class_tags_rc.as_slice(),
+                    slot.class_id,
+                    id,
+                ))
+                .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }))
+                .as_f32();
+        }
+        Some(out)
+    }
+
+    pub(crate) fn write_matrix(&self, f: &Frame, v: Val, m: [f32; 6]) {
+        let ids: Vec<u32> = MATRIX_VARS.iter().map(|n| self.alloc_string((*n).to_owned())).collect();
+        let mut objects = f.objects.borrow_mut();
+        if let Some(slot) = objects.get_mut(v.data as usize) {
+            for (i, id) in ids.into_iter().enumerate() {
+                slot.fields.insert(id, Val::num(m[i]));
+            }
+        }
+    }
+
+    pub(crate) fn new_matrix(&self, f: &Frame, m: [f32; 6]) -> Option<Val> {
+        let created = self.builtin_datum_new_named("/matrix", &[], &[], f)?;
+        self.write_matrix(f, created, m);
+        Some(created)
+    }
+
+    /// One `MATRIX_*` operation (`op` without `MATRIX_MODIFY`) applied to `m` with
+    /// its operands, as `matrix(M, ..., op)` and the /matrix procs run it. Every
+    /// transform applies after `m` (dd.exe: Scale(2) then Translate(10) is
+    /// 2|0|10|0|2|10).
+    pub(crate) fn matrix_op(&self, f: &Frame, m: [f32; 6], op: u32, args: &[Val]) -> Result<[f32; 6], String> {
+        const WRONG: &str = "Wrong number of arguments in matrix operation";
+        let num = |v: Val| v.as_f32();
+        let other = |i: usize| args.get(i).and_then(|v| self.matrix_components(f, *v));
+        let [a, b, c, d, e, ft] = m;
+        Ok(match (op, args.len()) {
+            (0, 1) => other(0).ok_or(WRONG)?,
+            (1, 1) => match other(0) {
+                Some(n) => matrix_multiply(m, n),
+                None => {
+                    let k = num(args[0]);
+                    [a * k, b * k, c * k, d * k, e * k, ft * k]
+                }
+            },
+            (2 | 3, 1) => {
+                let o = other(0).ok_or(WRONG)?;
+                let sign = if op == 2 { 1.0 } else { -1.0 };
+                std::array::from_fn(|i| m[i] + sign * o[i])
+            }
+            (4, 0) => matrix_invert(m),
+            (5, 1) => matrix_multiply(m, matrix_rotation(num(args[0]))),
+            (6, 1 | 2) => {
+                let x = num(args[0]);
+                let y = args.get(1).map_or(x, |v| num(*v));
+                [a * x, b * x, c * x, d * y, e * y, ft * y]
+            }
+            (7, 1 | 2) => {
+                let x = num(args[0]);
+                let y = args.get(1).map_or(x, |v| num(*v));
+                [a, b, c + x, d, e, ft + y]
+            }
+            (8, 2) => matrix_interpolate(m, other(0).ok_or(WRONG)?, num(args[1])),
+            _ => return Err(WRONG.into()),
+        })
+    }
+
+    /// `matrix(...)` (MatrixNew): no arguments is the identity, six numbers are the
+    /// components, `matrix(M)` copies, and a trailing `MATRIX_*` code applies that
+    /// operation to the leading matrix (or the identity). `MATRIX_MODIFY` (128)
+    /// changes the leading matrix in place and returns it.
+    pub(crate) fn matrix_new(&self, f: &Frame, args: &[Val]) -> Result<Val, String> {
+        let made = |m| self.new_matrix(f, m).ok_or_else(|| "cannot create /matrix".to_string());
+        let lead = args.first().and_then(|v| self.matrix_components(f, *v));
+        match (args.len(), lead) {
+            (0, _) => return made(MATRIX_IDENTITY),
+            (1, Some(m)) => return made(m),
+            (6, None) if args.iter().all(|v| v.tag != 0x29) => {
+                return made(std::array::from_fn(|i| args[i].as_f32()));
+            }
+            _ => {}
+        }
+        let code = args.last().map_or(0, |v| v.as_f32() as u32);
+        let (base, operands) = match lead {
+            Some(m) => (m, &args[1..args.len() - 1]),
+            None => (MATRIX_IDENTITY, &args[..args.len() - 1]),
+        };
+        let result = self.matrix_op(f, base, code & 127, operands)?;
+        if code & 128 != 0 && lead.is_some() {
+            self.write_matrix(f, args[0], result);
+            return Ok(args[0]);
+        }
+        made(result)
+    }
+
+    /// The `/matrix` procs the compiler emits as ordinary method calls. Every proc
+    /// except `Interpolate` changes `src` in place and returns it.
     pub(crate) fn matrix_builtin(
         &self,
         f: &Frame,
@@ -1314,147 +1420,159 @@ impl<'a> Vm<'a> {
         name: &str,
         argv: &[Val],
     ) -> Option<Result<Val, String>> {
-        if !self.is_matrix_value(f, src) {
-            return None;
+        let m = self.matrix_components(f, src)?;
+        let op = match name {
+            "Multiply" => 1,
+            "Add" => 2,
+            "Subtract" => 3,
+            "Invert" => 4,
+            "Turn" => 5,
+            "Scale" => 6,
+            "Translate" => 7,
+            "Interpolate" => 8,
+            _ => return None,
+        };
+        // A trailing null is an omitted argument (Scale(2) is Scale(2, null)).
+        let mut args: Vec<Val> = argv.to_vec();
+        while args.last().is_some_and(|v| v.tag == 0x00) {
+            args.pop();
         }
-        let ids: Vec<u32> = ["a", "b", "c", "d", "e", "f"]
-            .iter()
-            .map(|n| self.alloc_string((*n).to_owned()))
-            .collect();
-        let read = |v: Val| -> [f32; 6] {
-            let objects = f.objects.borrow();
-            let Some(slot) = objects.get(v.data as usize) else {
-                return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-            };
-            let mut out = [0.0f32; 6];
-            for (i, id) in ids.iter().enumerate() {
-                out[i] = slot.fields.get(id).copied()
-                    .or_else(|| class_default_value(
-                        self.class_defaults.as_slice(),
-                        self.class_tags_rc.as_slice(),
-                        slot.class_id,
-                        *id,
-                    ))
-                    .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }))
-                    .as_f32();
-            }
-            out
+        if matches!(op, 6 | 7) && args.is_empty() {
+            args.push(Val::num(if op == 6 { 1.0 } else { 0.0 }));
+        }
+        let result = match self.matrix_op(f, m, op, &args) {
+            Ok(result) => result,
+            Err(error) => return Some(Err(error)),
         };
-        let write = |v: Val, m: [f32; 6]| {
-            let mut objects = f.objects.borrow_mut();
-            if let Some(slot) = objects.get_mut(v.data as usize) {
-                for (i, id) in ids.iter().enumerate() {
-                    slot.fields.insert(*id, Val::num(m[i]));
-                }
-            }
-        };
-        let arg_num = |i: usize, default: f32| argv.get(i).map_or(default, Val::as_f32);
-        let mut m = read(src);
+        if op == 8 {
+            return self.new_matrix(f, result).map(Ok);
+        }
         // Every atom's default `transform` points at one identity matrix. Copy
         // it before a mutating proc so `atom.transform.Scale(x)` gives that atom
         // its own matrix instead of rescaling the whole map.
-        let mut target = src;
-        if name != "Interpolate" && src.data == self.shared_transform.get() {
-            if let Some(created) = self.builtin_datum_new_named("/matrix", &[], &[], f) {
-                write(created, m);
-                target = created;
-            }
+        if src.data == self.shared_transform.get() {
+            return self.new_matrix(f, result).map(Ok);
         }
-        match name {
-            "Scale" => {
-                let x = arg_num(0, 1.0);
-                let y = arg_num(1, x);
-                for (i, factor) in [x, x, x, y, y, y].into_iter().enumerate() {
-                    m[i] *= factor;
-                }
-                write(target, m);
-                Some(Ok(target))
-            }
-            "Translate" => {
-                let (x, y) = (arg_num(0, 0.0), arg_num(1, 0.0));
-                m[2] += m[0] * x + m[1] * y;
-                m[5] += m[3] * x + m[4] * y;
-                write(target, m);
-                Some(Ok(target))
-            }
-            "Multiply" => {
-                let [a, b, c, d, e, ft] = m;
-                if let Some(other) = argv.first().filter(|v| self.is_matrix_value(f, **v)) {
-                    let [a2, b2, c2, d2, e2, f2] = read(*other);
-                    // DM composes src first, then the argument: src * arg in
-                    // the row-vector layout documented for /matrix.
-                    m = [
-                        a * a2 + d * b2,
-                        b * a2 + e * b2,
-                        c * a2 + ft * b2 + c2,
-                        a * d2 + d * e2,
-                        b * d2 + e * e2,
-                        c * d2 + ft * e2 + f2,
-                    ];
-                } else {
-                    let n = arg_num(0, 1.0);
-                    m = [a * n, b * n, c * n, d * n, e * n, ft * n];
-                }
-                write(target, m);
-                Some(Ok(target))
-            }
-            "Add" | "Subtract" => {
-                if let Some(other) = argv.first().filter(|v| self.is_matrix_value(f, **v)) {
-                    let o = read(*other);
-                    let sign = if name == "Add" { 1.0 } else { -1.0 };
-                    for i in 0..6 {
-                        m[i] += sign * o[i];
-                    }
-                    write(target, m);
-                }
-                Some(Ok(target))
-            }
-            "Invert" => {
-                let [a, b, c, d, e, f] = m;
-                let det = a * e - b * d;
-                if det != 0.0 {
-                    let (ia, ib, id, ie) = (e / det, -b / det, -d / det, a / det);
-                    m = [ia, ib, -(ia * c + ib * f), id, ie, -(id * c + ie * f)];
-                    write(target, m);
-                }
-                Some(Ok(target))
-            }
-            "Turn" => {
-                // BYOND's positive turn is counterclockwise on screen (y down).
-                let angle = -arg_num(0, 0.0).to_radians();
-                let (cos, sin) = (angle.cos(), angle.sin());
-                let snap = |v: f32| if v.abs() < 1e-6 { 0.0 } else { v };
-                let [a, b, c, d, e, f] = m;
-                m = [
-                    snap(a * cos + b * sin),
-                    snap(b * cos - a * sin),
-                    snap(c * cos + f * sin),
-                    snap(d * cos + e * sin),
-                    snap(e * cos - d * sin),
-                    snap(f * cos - c * sin),
-                ];
-                write(target, m);
-                Some(Ok(target))
-            }
-            "Interpolate" => {
-                let Some(other) = argv.first().filter(|v| self.is_matrix_value(f, **v)) else {
-                    return Some(Ok(src));
-                };
-                let o = read(*other);
-                let t = arg_num(1, 0.0);
-                let mut result = [0.0f32; 6];
-                for i in 0..6 {
-                    result[i] = m[i] + (o[i] - m[i]) * t;
-                }
-                let Some(created) = self.builtin_datum_new_named("/matrix", &[], &[], f) else {
-                    return None;
-                };
-                write(created, result);
-                Some(Ok(created))
-            }
-            _ => None,
-        }
+        self.write_matrix(f, src, result);
+        Some(Ok(src))
     }
+
+    /// `M * x`, `M / x`, `M + N`, `M - N` and `~M`. None when neither operand is
+    /// a matrix.
+    pub(crate) fn matrix_arith(&self, f: &Frame, symbol: &str, a: Val, b: Val) -> Option<Result<Val, String>> {
+        let (ma, mb) = (self.matrix_components(f, a), self.matrix_components(f, b));
+        if ma.is_none() && mb.is_none() {
+            return None;
+        }
+        let result = match (symbol, ma, mb) {
+            ("*", Some(m), Some(n)) => matrix_multiply(m, n),
+            ("*", Some(m), None) if b.tag == 0x2A => m.map(|x| x * b.as_f32()),
+            ("*", None, Some(m)) if a.tag == 0x2A => m.map(|x| x * a.as_f32()),
+            ("/", Some(m), Some(n)) => matrix_multiply(m, matrix_invert(n)),
+            ("/", Some(m), None) if b.tag == 0x2A => m.map(|x| x / b.as_f32()),
+            ("+", Some(m), Some(n)) => std::array::from_fn(|i| m[i] + n[i]),
+            ("-", Some(m), Some(n)) => std::array::from_fn(|i| m[i] - n[i]),
+            ("~", Some(m), _) => matrix_invert(m),
+            _ => {
+                return Some(Err(format!(
+                    "Undefined operation: {} {symbol} {}",
+                    self.operand_text(f, a),
+                    self.operand_text(f, b)
+                )));
+            }
+        };
+        Some(self.new_matrix(f, result).ok_or_else(|| "cannot create /matrix".to_string()))
+    }
+}
+
+const MATRIX_VARS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+pub(crate) const MATRIX_IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+/// `m` then `n`, where x' = a*x + b*y + c and y' = d*x + e*y + f.
+fn matrix_multiply(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, e, f] = m;
+    let [a2, b2, c2, d2, e2, f2] = n;
+    [
+        a2 * a + b2 * d,
+        a2 * b + b2 * e,
+        a2 * c + b2 * f + c2,
+        d2 * a + e2 * d,
+        d2 * b + e2 * e,
+        d2 * c + e2 * f + f2,
+    ]
+}
+
+/// The inverse; a singular matrix inverts to all zeros (dd.exe).
+fn matrix_invert(m: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, e, f] = m;
+    let det = a * e - b * d;
+    if det == 0.0 {
+        return [0.0; 6];
+    }
+    let (ia, ib, id, ie) = (e / det, -b / det, -d / det, a / det);
+    [ia, ib, -(ia * c + ib * f), id, ie, -(id * c + ie * f)]
+}
+
+/// A clockwise turn by `angle` degrees: matrix(90, MATRIX_ROTATE) is 0|1|0|-1|0|0.
+fn matrix_rotation(angle: f32) -> [f32; 6] {
+    let snap = |v: f32| if v.abs() < 1e-6 { 0.0 } else { v };
+    let r = angle.to_radians();
+    let (cos, sin) = (snap(r.cos()), snap(r.sin()));
+    [cos, sin, 0.0, -sin, cos, 0.0]
+}
+
+/// The 2x2 part as a turn applied after axis scales, `(degrees, sx, sy)`, when the
+/// matrix has that shape (orthogonal columns). A half turn counts as a flip
+/// (negated scales), as the reference says.
+fn matrix_turn_scale(m: [f32; 6]) -> Option<(f32, f32, f32)> {
+    let [a, b, _, d, e, _] = m;
+    if (a * b + d * e).abs() > 1e-4 * (1.0 + a.abs() + b.abs() + d.abs() + e.abs()) {
+        return None;
+    }
+    // Column (a, d) is the scaled x axis turned clockwise: a = sx*cos, d = -sx*sin.
+    let mut angle = (-d).atan2(a);
+    let mut sx = a.hypot(d);
+    if sx == 0.0 {
+        return None;
+    }
+    let mut sy = (a * e - b * d) / sx;
+    // A half turn is a flip of both axes, not a turn.
+    if (angle.abs() - std::f32::consts::PI).abs() < 1e-4 {
+        angle = 0.0;
+        sx = -sx;
+        sy = -sy;
+    }
+    Some((angle.to_degrees(), sx, sy))
+}
+
+/// Two turns 180 degrees or more apart: the second becomes a flipped turn on the
+/// first's side (dd.exe: 60 to -120 interpolates as 60 to a flipped 60, while 0 to
+/// -100 and 170 to 0 stay turns). Fitted to tests/probes_diff/matrixctor T13, T23
+/// and T24.
+fn matrix_align_turns(t1: f32, (t2, x2, y2): (f32, f32, f32)) -> (f32, f32, f32) {
+    if t2 - t1 >= 180.0 - 1e-3 {
+        (t2 - 180.0, -x2, -y2)
+    } else if t1 - t2 >= 180.0 - 1e-3 {
+        (t2 + 180.0, -x2, -y2)
+    } else {
+        (t2, x2, y2)
+    }
+}
+
+/// `Interpolate`: scales, then the turn, then translation (DM reference). Matrices
+/// that aren't a turn of axis scales interpolate component by component; dd.exe
+/// also decomposes sheared ones, which is not reproduced here.
+fn matrix_interpolate(m: [f32; 6], n: [f32; 6], t: f32) -> [f32; 6] {
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    let (Some((t1, x1, y1)), Some(second)) = (matrix_turn_scale(m), matrix_turn_scale(n)) else {
+        return std::array::from_fn(|i| lerp(m[i], n[i]));
+    };
+    let (t2, x2, y2) = matrix_align_turns(t1, second);
+    let turned = matrix_multiply(
+        [lerp(x1, x2), 0.0, 0.0, 0.0, lerp(y1, y2), 0.0],
+        matrix_rotation(lerp(t1, t2)),
+    );
+    [turned[0], turned[1], lerp(m[2], n[2]), turned[3], turned[4], lerp(m[5], n[5])]
 }
 
 /// BYOND's JSON output, which isn't always valid JSON (repeated keys, bare number keys),

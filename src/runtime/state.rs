@@ -510,6 +510,12 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
 /// declared vars in declaration order, then the built-in vars for the class's
 /// object-tree type. Reads/writes through the list alias the object's vars.
 pub(crate) fn make_vars_list(f: &Frame) -> Val {
+    make_vars_list_with(f, &[], true)
+}
+
+/// `make_vars_list` with `prefix` listed first (a built-in datum's own vars) and,
+/// when `class_vars` is false, without the class's declared vars (/savefile).
+pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -> Val {
     let cache = f.cache.get();
     let (proxy, cid) = if cache == WORLD || (cache.tag != 0x29 && f.src == WORLD) {
         (VarProxy::World, None)
@@ -539,7 +545,12 @@ pub(crate) fn make_vars_list(f: &Frame) -> Val {
         }
         VarProxy::Obj(_) => {
             let cid = cid.unwrap_or(0);
-            if let Some(order) = f.class_var_order.get(cid) {
+            for id in prefix {
+                if seen.insert(*id) {
+                    keys.push(Val { tag: 0x06, data: *id });
+                }
+            }
+            if let Some(order) = f.class_var_order.get(cid).filter(|_| class_vars) {
                 for id in order {
                     if seen.insert(*id) {
                         keys.push(Val { tag: 0x06, data: *id });
@@ -610,7 +621,9 @@ pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
                 f.cache.set(old);
                 return v;
             }
-            if !vars_known(f, cid, name) {
+            // A built-in datum (/sound, /matrix, ...) keeps its own vars on the slot.
+            let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
+            if !stored && !vars_known(f, cid, name) {
                 return Val::null();
             }
             let old = f.cache.get();
@@ -630,7 +643,8 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 Some(slot) => slot.class_id as usize,
                 None => return,
             };
-            if name == f.vars_id || !vars_known(f, cid, name) {
+            let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
+            if name == f.vars_id || (!stored && !vars_known(f, cid, name)) {
                 return;
             }
             let old = f.cache.get();

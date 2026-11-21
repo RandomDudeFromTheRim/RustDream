@@ -148,7 +148,7 @@ impl<'a> Vm<'a> {
 
     /// An operand as dd.exe prints it in an operator error: `5`, `null`, `"t"`,
     /// `/datum (/datum)`, `/list (/list)`.
-    fn operand_text(&self, f: &Frame, v: Val) -> String {
+    pub(crate) fn operand_text(&self, f: &Frame, v: Val) -> String {
         match v.tag {
             0x28 => "/list (/list)".into(),
             0x08 | 0x09 | 0x0A | 0x0B | 0x20 => {

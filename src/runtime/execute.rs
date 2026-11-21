@@ -807,29 +807,7 @@ impl<'a> Vm<'a> {
                         .filter_map(|_| stack.pop())
                         .collect();
                     args.reverse();
-                    let mut fields = Fields::default();
-                    // DM reference: a fresh matrix is the identity. `matrix()`
-                    // with fewer than six components keeps the missing ones.
-                    let names = ["a", "b", "c", "d", "e", "f"];
-                    for (i, name) in names.iter().enumerate() {
-                        let value = args.get(i).copied()
-                            .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }));
-                        fields.insert(self.alloc_string((*name).to_owned()), value);
-                    }
-                    let matrix_class = self.class_paths.iter().position(|p| p == "/matrix").unwrap_or(0) as u32;
-                    let mut objs = f.objects.borrow_mut();
-                    let oid = objs.len() as u32;
-                    objs.push(ObjSlot {
-                        class_id: matrix_class,
-                        fields,
-                        created: alloc_creation_seq(&f.world),
-                    });
-                    drop(objs);
-                    self.builtin_types.borrow_mut().insert(
-                        oid,
-                        BuiltinType { tag: 0x24, path: "/matrix".to_owned() },
-                    );
-                    stack.push(Val::object(oid));
+                    stack.push(self.matrix_new(f, &args)?);
                 }
                 0x12c => {
                     let catch_pc = *words.get(pc).ok_or("missing try label")? as usize;
@@ -1342,6 +1320,12 @@ impl<'a> Vm<'a> {
                             stack.push(v);
                             continue;
                         }
+                    }
+                    if (a.tag == 0x29 || b.tag == 0x29)
+                        && let Some(result) = self.matrix_arith(f, symbol, a, b)
+                    {
+                        stack.push(result?);
+                        continue;
                     }
                     if op == 0x3f && a.tag == 0x28 {
                         let id = if f.vars_proxies.borrow().contains_key(&a.data) || f.area_contents_len(a.data).is_some()
@@ -2241,7 +2225,14 @@ impl<'a> Vm<'a> {
                 }
                 0x6b => {
                     let angle = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let dir = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let target = stack.pop().unwrap_or(Val::null());
+                    // turn(Matrix, angle) is a turned copy (dd.exe).
+                    if let Some(m) = self.matrix_components(f, target) {
+                        let turned = self.matrix_op(f, m, 5, &[Val::num(angle)])?;
+                        stack.push(self.new_matrix(f, turned).unwrap_or(Val::null()));
+                        continue;
+                    }
+                    let dir = target.as_f32();
                     const ORDER: [i32; 8] = [1, 5, 4, 6, 2, 10, 8, 9];
                     let d = dir as i32;
                     let out = if d == 0 {
@@ -2651,7 +2642,12 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(r as f32));
                 }
                 0x81 => {
-                    let a = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    let v = stack.pop().unwrap_or(Val::null());
+                    if v.tag == 0x29 && let Some(result) = self.matrix_arith(f, "~", v, Val::null()) {
+                        stack.push(result?);
+                        continue;
+                    }
+                    let a = v.as_f32() as i32;
                     stack.push(Val::num((!a) as f32));
                 }
                 0x82 => {
@@ -4906,6 +4902,16 @@ impl<'a> Vm<'a> {
         self.ensure_overlay_list(f, var);
         if let Var::Field(id) = *var {
             let cache = f.cache.get();
+            if id == f.vars_id && cache.tag == 0x29 {
+                let path = self.builtin_types.borrow().get(&cache.data).map(|t| t.path.clone()).or_else(|| {
+                    let class = f.objects.borrow().get(cache.data as usize)?.class_id;
+                    self.class_paths.get(class as usize).cloned()
+                });
+                if let Some((names, class_vars)) = path.and_then(|p| self.builtin_vars_order(&p)) {
+                    let prefix: Vec<u32> = names.iter().map(|n| self.alloc_string((*n).to_owned())).collect();
+                    return Ok(make_vars_list_with(f, &prefix, class_vars));
+                }
+            }
             // A procpath value (tag 0x26) resolves `name`, `desc` and `category`
             // from the proc metadata in the DMB, not from an object instance.
             if cache.tag == 0x26 && let Some(info) = self.procs.get(cache.data as usize) {
