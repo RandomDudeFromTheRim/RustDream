@@ -657,9 +657,43 @@ fn dispatch_moves(
     }
 }
 
+/// Keep the desktop's self/player identity in step with `client.mob`.
+///
+/// Login publishes one mob appearance from the boot snapshot. TG replaces that
+/// mob during setup (observer, human, ghost, respawn), and without a fresh
+/// `0x0026` + `0x0009` pair DreamSeeker keeps showing the lobby mob in right
+/// click menus, VV and admin href sources even though the viewport follows the
+/// new body.
+fn sync_player_identities(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
+) {
+    let Some(appid) = server.world().map(|world| world.player.appid) else {
+        return;
+    };
+    for (connection, client_id) in server.active_vm_clients() {
+        let client = Val::object(client_id);
+        let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
+            continue;
+        };
+        let dir = vm.field_by_name(mob, "dir")
+            .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
+        let Some(body) = net::wire::live_mob_appearance(vm, resources, mob.data, appid, dir) else {
+            continue;
+        };
+        server.set_player_identity(connection, mob.data, appid, &body);
+    }
+}
+
 /// Follow each client's bound mob after VM work. Movement sends its own update;
 /// this catches spawn, teleport, z changes and admin jumps.
-fn sync_client_views(vm: &Vm<'_>, server: &mut net::server::Server) {
+fn sync_client_views(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
+) {
+    sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
         if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
             server.resync_view(vm, connection, mob, x, y, z, dir);
@@ -2343,6 +2377,10 @@ fn run() {
     if let Some(p) = &progress { p.report("map_load", true, || serde_json::Value::Null); }
     let mut grid_turfs: Vec<u32> = Vec::new();
     let mut mapped_areas = Vec::new();
+    // Every map-loaded atom needs its generated class initializers run before DM
+    // code sees it. That is how BYOND materialises mutable list-valued defaults
+    // (for example an energy gun's `ammo_type`) into real per-instance lists.
+    let mut mapped_instances = Vec::new();
     let mut turf_pos_map: std::collections::HashMap<u32, (i32, i32, i32)> =
         std::collections::HashMap::new();
     let mut world_dims: (i32, i32, i32) = (255, 255, 1);
@@ -2400,6 +2438,7 @@ fn run() {
                                 o.push(ObjSlot { class_id, fields: fields.into(), created: next_created });
                                 next_created += 1;
                                 mapped_areas.push((id, class_id));
+                                mapped_instances.push((id, class_id));
                                 areas += 1;
                                 id
                             })
@@ -2420,6 +2459,7 @@ fn run() {
                                 }
                                 o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
                                 next_created += 1;
+                                mapped_instances.push((turf_id, val));
                                 *turf_hist.entry(val).or_insert(0) += 1;
                                 turfs += 1;
                             }
@@ -2459,8 +2499,10 @@ fn run() {
                                 fields.insert(loc_id_spatial, Val::object(tid));
                             }
                         }
+                        let extra_id = o.len() as u32;
                         o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
                         next_created += 1;
+                        mapped_instances.push((extra_id, val));
                         extras += 1;
                         extra_cells.push(pos);
                     }
@@ -3022,12 +3064,15 @@ fn run() {
             } else {
                 println!("BOOT no /world/Genesis proc");
             }
+            vm.boot_progress("mapped_atom_initializers", true, None);
+            for &(id, class_id) in &mapped_instances {
+                if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
+                    eprintln!("BOOT mapped atom initializer error: {error}");
+                }
+            }
             vm.boot_progress("mapped_area_constructors", true, None);
             for &(id, class_id) in &mapped_areas {
                 let area = Val::object(id);
-                if let Err(error) = vm.run_initializers(class_id, area, 0) {
-                    eprintln!("BOOT mapped area initializer error: {error}");
-                }
                 if let Some(new) = vm.find_new_proc(class_id) {
                     if let Err(error) = vm.call(new, Vec::new(), 0, area) {
                         eprintln!("BOOT mapped area New error: {error}");
@@ -3161,7 +3206,7 @@ fn run() {
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
                         flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3223,6 +3268,10 @@ fn run() {
                             } else if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
                                 server.bind_vm_mob(&vm, login.connection, mob, x, y, z, dir);
                             }
+                            // The world burst just bound the boot snapshot's
+                            // placeholder player. Override it immediately with
+                            // the VM mob that actually owns this client.
+                            sync_player_identities(&vm, &mut server, &wire_resources);
                         } else {
                             eprintln!("[net] no /client class for connection={}", login.connection);
                         }
@@ -3239,7 +3288,7 @@ fn run() {
                             vm.resolve_winget(req, &value);
                         }
                         flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
@@ -3248,7 +3297,7 @@ fn run() {
                         dispatch_moves(&vm, moves, &mut server);
                         vm.drain();
                         flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3257,7 +3306,7 @@ fn run() {
                     if !verbs.is_empty() {
                         dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
                         flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3276,7 +3325,7 @@ fn run() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
                         flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3288,7 +3337,7 @@ fn run() {
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
                         flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);

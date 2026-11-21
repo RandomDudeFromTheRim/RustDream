@@ -289,20 +289,9 @@ impl WireHudDiff {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Fields {
-    name: Option<u32>,
-    icon: Option<u32>,
-    icon_state: Option<u32>,
-    dir: Option<u32>,
-    layer: Option<u32>,
-    verbs: Option<u32>,
-}
-
 struct Builder<'a, 'b> {
     vm: &'a Vm<'b>,
     resources: &'a [ResourceFile],
-    fields: Fields,
     next_appid: u32,
     /// Current appid per screen object, used to detect appearance changes.
     by_object: HashMap<u32, u32>,
@@ -749,30 +738,34 @@ fn template(kind: u8, dir: u8) -> &'static [u8] {
     }
 }
 
+fn icon_ordinal_for(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
+    let Some(value) = value else { return 0xffff };
+    if !matches!(value.tag, 0x0c | 0x27) {
+        return 0xffff;
+    }
+    let crc = if value.data & 0x8000_0000 != 0 {
+        // Runtime-generated icons live in the icon store's dynamic table.
+        // Their CRC is the identity used by the desktop resource list.
+        let Some(data) = vm.icon_store.resource(value.data) else {
+            return 0xffff;
+        };
+        res_id(data.as_ref())
+    } else {
+        let Some(key) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
+            return 0xffff;
+        };
+        key.0
+    };
+    resources
+        .iter()
+        .position(|r| r.id == crc)
+        .map(|i| i as u32)
+        .unwrap_or(0xffff)
+}
+
 impl<'a, 'b> Builder<'a, 'b> {
     fn icon_ordinal(&self, value: Option<Val>) -> u32 {
-        let Some(value) = value else { return 0xffff };
-        if !matches!(value.tag, 0x0c | 0x27) {
-            return 0xffff;
-        }
-        let crc = if value.data & 0x8000_0000 != 0 {
-            // Runtime-generated icons live in the icon store's dynamic table.
-            // Their CRC is the identity used by the desktop resource list.
-            let Some(data) = self.vm.icon_store.resource(value.data) else {
-                return 0xffff;
-            };
-            res_id(data.as_ref())
-        } else {
-            let Some(key) = self.vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
-                return 0xffff;
-            };
-            key.0
-        };
-        self.resources
-            .iter()
-            .position(|r| r.id == crc)
-            .map(|i| i as u32)
-            .unwrap_or(0xffff)
+        icon_ordinal_for(self.vm, self.resources, value)
     }
 
     fn alloc_appid(&mut self) -> u32 {
@@ -1052,18 +1045,21 @@ impl<'a, 'b> Builder<'a, 'b> {
         let Some(slot) = objects.get(id as usize) else { return 0xffff };
         let tag = self.vm.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0x20);
         let kind = visual_kind(self.vm, slot.class_id, tag);
-        let mut name = text_of(self.vm, field_of(self.vm, id, self.fields.name));
+        // Structural reads must use every interned id for a built-in name, not
+        // the first one: DMBs can intern `icon` more than once, and a mapped turf
+        // with the wrong id would get icon 0xffff and render as empty space.
+        let mut name = text_of(self.vm, field_any(self.vm, id, "name"));
         if name.is_empty() {
             name = self.vm.class_paths.get(slot.class_id as usize)
                 .and_then(|p| p.rsplit('/').next())
                 .unwrap_or("object")
                 .to_string();
         }
-        let icon = self.icon_ordinal(field_of(self.vm, id, self.fields.icon));
-        let icon_state = text_of(self.vm, field_of(self.vm, id, self.fields.icon_state));
-        let dir = num_of(field_of(self.vm, id, self.fields.dir), 2.0) as u8;
-        let layer = num_of(field_of(self.vm, id, self.fields.layer), default_layer(kind));
-        let verbs = verb_ids(self.vm, field_of(self.vm, id, self.fields.verbs));
+        let icon = self.icon_ordinal(field_any(self.vm, id, "icon"));
+        let icon_state = text_of(self.vm, field_any(self.vm, id, "icon_state"));
+        let dir = num_of(field_any(self.vm, id, "dir"), 2.0) as u8;
+        let layer = num_of(field_any(self.vm, id, "layer"), default_layer(kind));
+        let verbs = verb_ids(self.vm, field_any(self.vm, id, "verbs"));
         drop(objects);
         let visible = self.visible_objects.contains(&id);
         let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible);
@@ -1143,15 +1139,6 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         id: u32,
         is_area: bool,
     }
-
-    let fields = Fields {
-        name: field_id(vm, "name"),
-        icon: field_id(vm, "icon"),
-        icon_state: field_id(vm, "icon_state"),
-        dir: field_id(vm, "dir"),
-        layer: field_id(vm, "layer"),
-        verbs: field_id(vm, "verbs"),
-    };
 
     let (grid_w, grid_h, depth) = vm.world.grid.borrow().dimensions;
     // TG expands `world.maxx/maxy` at boot when map templates are loaded. The
@@ -1240,7 +1227,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
                         let named_player = object_class_id(vm, id)
                             .and_then(|class| vm.class_paths.get(class as usize))
                             .is_some_and(|path| path.contains("player"));
-                        let dir = num_of(field_of(vm, id, fields.dir), 2.0) as u8;
+                        let dir = num_of(field_any(vm, id, "dir"), 2.0) as u8;
                         let item = WireObject {
                             object_id: id,
                             reference: 0,
@@ -1360,7 +1347,6 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     let mut builder = Builder {
         vm,
         resources,
-        fields,
         // Appids 0 and 1 are the implicit default turf and area. Stock starts
         // its allocator at 2 even when neither default body is on the wire.
         next_appid: 2,
@@ -1426,9 +1412,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     }
     player.key = objects.len() as u16 + 1;
 
-    let fields_copy = builder.fields;
     let mut player_name = if player.object_id != 0 {
-        text_of(vm, field_of(vm, player.object_id, fields_copy.name))
+        text_of(vm, field_any(vm, player.object_id, "name"))
     } else {
         String::new()
     };
@@ -1436,22 +1421,22 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         player_name = "player".to_string();
     }
     let player_icon = if player.object_id != 0 {
-        builder.icon_ordinal(field_of(vm, player.object_id, fields_copy.icon))
+        builder.icon_ordinal(field_any(vm, player.object_id, "icon"))
     } else {
         0xffff
     };
     let player_state = if player.object_id != 0 {
-        text_of(vm, field_of(vm, player.object_id, fields_copy.icon_state))
+        text_of(vm, field_any(vm, player.object_id, "icon_state"))
     } else {
         String::new()
     };
     let player_layer = if player.object_id != 0 {
-        num_of(field_of(vm, player.object_id, fields_copy.layer), 4.0)
+        num_of(field_any(vm, player.object_id, "layer"), 4.0)
     } else {
         4.0
     };
     let player_verbs = if player.object_id != 0 {
-        verb_ids(vm, field_of(vm, player.object_id, fields_copy.verbs))
+        verb_ids(vm, field_any(vm, player.object_id, "verbs"))
     } else {
         Vec::new()
     };
@@ -1745,7 +1730,6 @@ pub fn hud_from_vm_with_bases(
     let mut builder = Builder {
         vm,
         resources,
-        fields: Fields::default(),
         next_appid,
         by_object,
         old_bodies,
@@ -1821,6 +1805,48 @@ fn encode_rle(w: &mut Writer, ids: &[u32]) {
         emitted = true;
         i += run;
     }
+}
+
+/// Build the `0x0026` body for a live `/client/mob` at an existing player appid.
+///
+/// The boot snapshot's player atom and its inview record already use that id.
+/// Rebinding `0x0009` to a fresh high id would leave the drawn self atom on the
+/// old appearance, so identity changes refresh the body in place instead.
+pub fn live_mob_appearance(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    mob: u32,
+    appid: u32,
+    dir: u8,
+) -> Option<Vec<u8>> {
+    if vm.objects.borrow().get(mob as usize).is_none() {
+        return None;
+    }
+    let name = text_of(vm, field_any(vm, mob, "name"));
+    let icon_state = text_of(vm, field_any(vm, mob, "icon_state"));
+    let icon = icon_ordinal_for(vm, resources, field_any(vm, mob, "icon"));
+    let layer = num_of(field_any(vm, mob, "layer"), 4.0);
+    let verbs = verb_ids(vm, field_any(vm, mob, "verbs"));
+    let flags = field_any(vm, mob, "appearance_flags")
+        .filter(|value| value.tag == 0x2a)
+        .map(|value| value.as_f32())
+        .filter(|value| value.is_finite() && *value != 0.0)
+        .map(|value| value as u32)
+        .unwrap_or(6);
+    let short = short_label(0x08, &icon_state, &name);
+    appearance(&AppearanceParams {
+        template: world::APP_MOB,
+        id: appid,
+        name: &name,
+        icon,
+        icon_state: &icon_state,
+        short: &short,
+        dir,
+        layer: Some(layer),
+        verbs: &verbs,
+        aflags: Some(flags),
+        ..Default::default()
+    })
 }
 
 impl WireWorld {

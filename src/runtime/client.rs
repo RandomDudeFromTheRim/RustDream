@@ -182,6 +182,21 @@ impl<'a> Vm<'a> {
                     };
                     return Some(self.call_as(proc, argv[1..].to_vec(), depth + 1, object, f.usr));
                 }
+                "Move" => {
+                    // BYOND's built-in `/client/Move(new_loc, dir)` forwards to the
+                    // attached mob's `Move()`. TG's `/client/Move` override calls
+                    // `..()` after its movement checks, so without this parent the
+                    // whole keyLoop movement chain returns null and never moves.
+                    let new_loc = argv.first().copied().unwrap_or(Val::null());
+                    let dir = argv.get(1).copied().unwrap_or(Val::null());
+                    if new_loc.tag != 0x29 {
+                        return Some(Ok(Val::null()));
+                    }
+                    let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
+                        return Some(Ok(Val::null()));
+                    };
+                    return Some(self.call_hook(mob, "Move", vec![new_loc, dir], f, depth + 1));
+                }
                 "Logout" => return Some(Ok(Val::null())),
                 "MeasureText" => {
                     // Maptext measurement is client-side in BYOND. The server
