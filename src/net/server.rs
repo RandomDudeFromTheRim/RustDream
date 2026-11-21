@@ -57,8 +57,7 @@ const BURST_WAIT: Duration = Duration::from_secs(10);
 const PENDING_UI_CAP: usize = 16 * 1024 * 1024;
 
 fn wire_log_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RUSTYOND_WIRE_LOG").is_some())
+    crate::net::trace("net")
 }
 
 fn hex_dump(b: &[u8]) -> String {
@@ -87,8 +86,8 @@ fn topic_href(body: &[u8]) -> String {
 }
 
 /// The 0x001a body starts with the client's cstring key. An unauthenticated
-/// DreamSeeker sends `/`; use a readable guest identity in that case so `who`
-/// and the client prefs have something stable to key on.
+/// stock DreamSeeker sends an empty one (older captures showed `/`); both mean
+/// a guest, whose key `login_display_key` makes `Guest-<computer id>`.
 fn login_ckey(body: &[u8]) -> String {
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
     let key = String::from_utf8_lossy(&body[..end]).trim().to_string();
@@ -107,8 +106,10 @@ fn guest_computer_id(body: &[u8]) -> Option<u32> {
 }
 
 /// A per-connection stand-in when the login body does not carry a computer id
-/// in the guest layout. It only has to be stable for this connection and
-/// distinct between connections.
+/// in the guest layout. Stock DreamSeeker 516 sends a 56-byte guest body that
+/// does not hold its computer id in plain form, so every stock guest gets one
+/// of these: two clients are two distinct guests (dd.exe would give one
+/// machine a single stable key and drop the older connection).
 fn fallback_computer_id(conn_id: u64, addr: SocketAddr) -> u32 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -198,7 +199,8 @@ struct PromptRegistration {
 #[derive(Clone, Debug)]
 pub struct ClientLogin {
     pub connection: u64,
-    pub ckey: String,
+    /// `client.key`: the account key, or `Guest-<computer id>` for a guest.
+    pub key: String,
     pub addr: SocketAddr,
     pub build: u32,
     /// `client.computer_id`, decimal, from the login credential.
@@ -284,7 +286,11 @@ struct Client {
     phase: Phase,
     key: Option<u32>,
     seq: u16,
-    res_ordinals: Vec<u32>,
+    /// How many entries of the resource list (static, then dynamic, in
+    /// ordinal order) this connection has been sent. A `0x000e` appends to the
+    /// client's own list, so a client that missed an entry would number every
+    /// later resource one short.
+    res_sent: usize,
     transfers: HashMap<u32, Transfer>,
     sent_refresh: bool,
     vm_bound: bool,
@@ -381,7 +387,7 @@ impl Client {
             phase: Phase::Handshake,
             key: None,
             seq: 1,
-            res_ordinals: Vec::new(),
+            res_sent: 0,
             transfers: HashMap::new(),
             sent_refresh: false,
             vm_bound: false,
@@ -1366,13 +1372,13 @@ impl Server {
             // connected client cannot reuse its last viewport refresh.
             client.view_sent = None;
         }
-        if wire_log_enabled() {
+        if crate::net::trace("map") {
             eprintln!("[map] world resized");
         }
     }
 
     fn apply_visual_mutation(&mut self, vm: &Vm<'_>, object: u32) {
-        let trace = wire_log_enabled();
+        let trace = crate::net::trace("map");
         let Some(kind) = live_object_kind(vm, object) else {
             if trace { eprintln!("[map] visual={object} no kind"); }
             return;
@@ -1517,7 +1523,7 @@ impl Server {
             self.invalidate_appid(appid);
         }
         self.changed_objects.push(object);
-        if wire_log_enabled() {
+        if crate::net::trace("map") {
             eprintln!("[map] placed object={object} appid={appid} ref={reference} key={key}");
         }
     }
@@ -1571,7 +1577,7 @@ impl Server {
                 c.view_sent = Some(view);
             }
             c.sync_objects(world, None);
-            if wire_log_enabled() {
+            if crate::net::trace("map") {
                 eprintln!("[map] teleport mob={id} to ({x},{y},{z})");
             }
         }
@@ -1686,21 +1692,6 @@ impl Server {
         ordinal
     }
 
-    /// Announce a new dynamic resource with an incremental `0x000e`. Stock DD
-    /// does this immediately before each `0x00fe` browse_rsc record; without it
-    /// DreamSeeker never allocates the ordinal that the client declares back in
-    /// `0x003c`, so the referenced file is never pulled.
-    pub fn send_resource_declaration(&mut self, targets: &[u32], id: u32, kind: u8) {
-        let body = res_list(&[(id, kind)]);
-        for c in &mut self.clients {
-            if c.phase != Phase::Active {
-                continue;
-            }
-            if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
-                c.send(S2C_RESLIST, &body);
-            }
-        }
-    }
 
     /// The absolute ordinal of a resource by content id, across the static and
     /// dynamic manifests. `None` when the bytes were never stamped.
@@ -1715,13 +1706,33 @@ impl Server {
     /// 0x00fe browse_rsc record: [ordinal u32][cache name cstring]. The client
     /// caches the file under `name` and pulls the bytes by ordinal. `targets`
     /// names the VM `/client` objects; empty means every active connection.
+    ///
+    /// A target first gets an incremental `0x000e` with every resource-list
+    /// entry it has not seen, as stock DD appends a new resource right before
+    /// naming it. Without it DreamSeeker has no such ordinal to declare back
+    /// in `0x003c` and never pulls the file. Catching up per connection also
+    /// covers resources first sent to another client or before this one
+    /// connected (tgui's bundle for every client after the first).
     pub fn send_browse_rsc(&mut self, targets: &[u32], ordinal: u32, name: &str) {
         let body = browse_rsc(&[(ordinal, name)]);
+        let statics = &self.config.resources;
+        let dynamics = &self.dynamic_resources;
+        let total = statics.len() + dynamics.len();
         for c in &mut self.clients {
             if c.phase != Phase::Active {
                 continue;
             }
             if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
+                if c.res_sent < total {
+                    let missing: Vec<(u32, u8)> = statics.iter().chain(dynamics)
+                        .skip(c.res_sent)
+                        .map(|r| (r.id, r.kind))
+                        .collect();
+                    for chunk in missing.chunks(1000) {
+                        c.send(S2C_RESLIST, &res_list(chunk));
+                    }
+                    c.res_sent = total;
+                }
                 c.send(S2C_BROWSE_RSC, &body);
             }
         }
@@ -2055,7 +2066,7 @@ impl Server {
         let c = &self.clients[idx];
         self.logins.push(ClientLogin {
             connection: c.conn_id,
-            ckey: c.ckey.clone(),
+            key: c.display_key.clone(),
             addr: c.addr,
             build: c.build,
             computer_id: c.computer_id.clone(),
@@ -2077,9 +2088,11 @@ impl Server {
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().map(|r| (r.id, r.kind)).collect();
         let verb_frames = self.config.verb_frames.clone();
+        // A reboot re-handshake starts the client's list over, so reset even
+        // when there is no static list.
+        self.clients[idx].res_sent = res_entries.len();
         if !res_entries.is_empty() {
             let c = &mut self.clients[idx];
-            c.res_ordinals = res_entries.iter().map(|&(id, _)| id).collect();
             // Split large lists so each frame stays well below the extended-escape threshold.
             for chunk in res_entries.chunks(1000) {
                 c.send(S2C_RESLIST, &res_list(chunk));
@@ -3049,7 +3062,6 @@ mod tests {
         let dynamic_data = vec![0xa5; 256];
         let file = ResourceFile::new("tgui.bundle.js", dynamic_data.clone());
         let ordinal = server.add_dynamic_resource(&file);
-        server.send_resource_declaration(&[], file.id, file.kind);
         server.send_browse_rsc(&[], ordinal, &file.name);
         server.poll(Duration::ZERO).unwrap();
 
@@ -3097,5 +3109,27 @@ mod tests {
                 data: dynamic_data,
             }])
         );
+
+        // A resource first sent to another client (or before this one
+        // connected) never reached this connection's list. The next browse_rsc
+        // that names a later ordinal must append both entries, in order, so the
+        // client's numbering matches the server's.
+        let other = ResourceFile::new("other.png", vec![0x11; 64]);
+        server.add_dynamic_resource(&other);
+        server.send_browse_rsc(&[0xdead_beef], ordinal + 1, &other.name);
+        let later = ResourceFile::new("later.css", vec![0x22; 64]);
+        let later_ordinal = server.add_dynamic_resource(&later);
+        assert_eq!(later_ordinal, ordinal + 2);
+        server.send_browse_rsc(&[], later_ordinal, &later.name);
+        server.poll(Duration::ZERO).unwrap();
+        let catch_up = recv_frame(&mut stream, &mut reader);
+        assert_eq!(catch_up.typ, S2C_RESLIST);
+        assert_eq!(
+            decrypt_body(&catch_up.payload, key).unwrap(),
+            res_list(&[(other.id, other.kind), (later.id, later.kind)])
+        );
+        let named = recv_frame(&mut stream, &mut reader);
+        assert_eq!(named.typ, S2C_BROWSE_RSC);
+        assert_eq!(le32(&decrypt_body(&named.payload, key).unwrap()[..4]), Some(later_ordinal));
     }
 }

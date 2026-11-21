@@ -23,7 +23,7 @@ this table, when a change moves any of them.
 | Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
-| Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb |
+| Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
 
@@ -45,9 +45,11 @@ this table, when a change moves any of them.
   resource bundles are generated from the DMB, RSC, skin and VM state; nothing is replayed
   from a captured session except a few constants (`docs/NETWORK-TODO.md`). The scene is
   long-lived and patched from the VM's map journal, which is on only while serving. A
-  client logs in with the key in its login body; a guest gets `Guest-<computer id>`.
-  Served TG shows the lobby, HUD, statpanel tabs and tgui chat; the stat panel's `who`,
-  OOC and starting a Restart vote work.
+  client logs in with the key in its login body; a guest gets `Guest-<computer id>` as
+  `client.key`, and a fresh `world.mob` is named after the key. Every client is caught up
+  on runtime resources (`browse_rsc`) it has not been sent, including ones created for
+  another client. Served TG shows the lobby, HUD, the Status tab and fancy tgui chat to
+  every client; the stat panel's `who`, OOC and starting a Restart vote work.
 
 ## Known gaps
 
@@ -89,7 +91,15 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 
 - `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
-- TG's Status tab stays on "Loading…".
+- Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
+  its computer id in plain form, so every connection is a new guest with its own id.
+  dd.exe gives a machine one stable key and, when a second connection uses a key, ends
+  the older one ("Another connection has been made using your login key"). Neither is
+  implemented.
+- TG's verb panel asks for `spawn_menu_atom_data.json` before its asset mapping arrives
+  and gets a 404; not yet compared with dd.exe.
+- TG's first chat message per ckey has an empty `sequence` and fails to parse in the
+  page. That is TG's (`SSchat` starts the counter at null), so dd.exe does the same.
 
 Performance: memory keeps growing after MC init (persistent subsystem work), so a long-
 running served TG round hasn't been tried. Profile with `watch_boot.py --profile` and

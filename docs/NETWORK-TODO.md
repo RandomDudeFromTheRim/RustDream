@@ -156,9 +156,13 @@ fallback view. If the mob is still not placed `BURST_WAIT` (10 s) after the
 client asked for the world, the burst goes out anyway. Pre-skin UI buffering is
 capped at 16 MiB. What stock DD sends for a nullspace eye is not captured.
 
-A guest's computer id comes from its `0x001a` credential (layout from Fugue's
-`net/guest.h`), so each guest gets its own `Guest-<id>` key and
-`client.computer_id`; a body in another layout gets a per-connection id.
+A guest's computer id comes from its `0x001a` credential when it has Fugue's
+layout (`net/guest.h`). Stock DreamSeeker 516 sends a different 56-byte body,
+the same on every connection, that doesn't hold the computer id in plain form
+(dd.exe reports this machine's real id), so a stock guest gets a
+per-connection id. Either way the VM sees `Guest-<id>` as `client.key`. Two
+clients on one machine are therefore two players here; on dd.exe they share
+one key and the newer connection ends the older.
 
 ## Things that are correct but look wrong
 

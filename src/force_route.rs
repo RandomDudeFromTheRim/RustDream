@@ -72,8 +72,8 @@ pub(crate) fn force_weird_route(vm: &Vm<'_>, client: Val, login: &net::server::C
     // parent will bind `mob.client` and call the mob's `Login()` for us.
     vm.set_field_by_name(client, "mob", mob);
     let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
-    vm.set_field_by_name(mob, "key", text(&login.ckey));
-    vm.set_field_by_name(mob, "ckey", text(&runtime::ckey(&login.ckey)));
+    vm.set_field_by_name(mob, "key", text(&login.key));
+    vm.set_field_by_name(mob, "ckey", text(&runtime::ckey(&login.key)));
     eprintln!("[force] created human mob object={} class={mob_class}", mob.data);
     Some(mob)
 }

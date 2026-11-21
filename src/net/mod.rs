@@ -24,3 +24,28 @@ pub mod server;
 pub mod view;
 pub mod wire;
 pub mod world;
+
+/// `RUSTYOND_WIRE_LOG` tracing, by category. The variable holds a comma list of
+/// `net` (frames and per-client events), `ui` (outbound browse/output/winset,
+/// topics, verbs, mouse) and `map` (every map, journal and visual mutation: one
+/// line per turf change, millions during a /tg/station boot). `all` means all
+/// three; any other word (`1`, `yes`, ...) means `net,ui`, so the old "any
+/// value enables" still logs.
+pub fn trace(category: &str) -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<Vec<String>> = OnceLock::new();
+    let enabled = ENABLED.get_or_init(|| {
+        let Some(value) = std::env::var_os("RUSTYOND_WIRE_LOG") else { return Vec::new() };
+        let value = value.to_string_lossy().to_ascii_lowercase();
+        let mut list = Vec::new();
+        for token in value.split(',').map(str::trim) {
+            match token {
+                "net" | "ui" | "map" => list.push(token.to_string()),
+                "all" => list.extend(["net", "ui", "map"].map(String::from)),
+                _ => list.extend(["net", "ui"].map(String::from)),
+            }
+        }
+        list
+    });
+    enabled.iter().any(|c| c == category)
+}

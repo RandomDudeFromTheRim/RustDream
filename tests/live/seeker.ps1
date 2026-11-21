@@ -11,7 +11,13 @@ param(
     [string]$Log,
     [string]$Pattern,
     # The never-shown desktop the client runs on.
-    [string]$Desktop = 'rustyond-live'
+    [string]$Desktop = 'rustyond-live',
+    # start: open WebView2's remote-debugging port on 127.0.0.1 so devtools.py
+    # can read the client's browser controls (0 = off).
+    [int]$DevTools = 0,
+    # shot / keys / text / close: act on this client when several run (the pid
+    # `start` printed). Without it the first matching window is used.
+    [int]$ClientPid = 0
 )
 # Drives a stock DreamSeeker for live tests WITHOUT touching the user's session:
 # the client runs on a separate desktop that is never shown, input is posted to
@@ -26,9 +32,16 @@ if (-not ('DesktopDriver' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'DesktopDriver.cs') -ReferencedAssemblies System.Drawing
 }
 $seeker = Join-Path $(if ($env:BYOND_BIN) { $env:BYOND_BIN } else { 'C:\Program Files (x86)\BYOND\bin' }) 'dreamseeker.exe'
+$webviewRoot = Join-Path $env:TEMP "rustyond-live-webview\$Desktop"
+
+# -Title matches anywhere in the title (`-Title 'Station 13'`; from Git Bash a
+# leading `/` would be rewritten into a path).
+function Game-Windows {
+    [DesktopDriver]::Windows($Desktop) | Where-Object { $_.Visible -and $_.Title -like "*$Title*" -and (-not $ClientPid -or $_.Pid -eq $ClientPid) }
+}
 
 function Game-Window {
-    [DesktopDriver]::Windows($Desktop) | Where-Object { $_.Visible -and $_.Title -like "$Title*" } | Select-Object -First 1
+    Game-Windows | Select-Object -First 1
 }
 
 function Require-Window {
@@ -54,13 +67,25 @@ switch ($Action) {
             try { $tcp.Connect('127.0.0.1', $Port); $listening = $true } catch { Start-Sleep -Milliseconds 300 } finally { $tcp.Close() }
         }
         if (-not $listening) { throw "nothing is listening on 127.0.0.1:$Port after $WaitSec s" }
+        # WebView2 controls that share a data folder share one browser process.
+        # DreamSeeker's default folder is the one the user's BYOND pager uses, and
+        # that browser process lives on the user's desktop: a client here would
+        # join it and its browser controls could not attach across desktops. A
+        # folder of our own starts a browser process on this desktop. Each client
+        # gets its own: a second client joining the first one's browser process
+        # with different arguments (-DevTools) gets no browser controls at all.
+        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $webviewRoot ([DateTime]::Now.Ticks)
+        if ($DevTools) { $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$DevTools --remote-allow-origins=*" }
+        # Wait for a game window that was not there before, so a second client
+        # does not report the first one's window.
+        $before = @(Game-Windows | ForEach-Object { $_.Handle })
         $id = [DesktopDriver]::Launch($Desktop, "`"$seeker`" byond://127.0.0.1:$Port", $env:TEMP)
         $win = $null
         while (-not $win -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 300
-            $win = Game-Window
+            $win = Game-Windows | Where-Object { $before -notcontains $_.Handle } | Select-Object -First 1
         }
-        if ($win) { "window '$($win.Title)' up on $Desktop (pid $id)" } else { throw "launched pid $id; no '$Title' window after $WaitSec s" }
+        if ($win) { "window '$($win.Title)' up on $Desktop (pid $($win.Pid))" } else { throw "launched pid $id; no new '$Title' window after $WaitSec s" }
     }
     'waitlog' {
         # The game window appears before the client has the world; wait for a
@@ -129,6 +154,11 @@ switch ($Action) {
             $p = Get-Process -Id $id -ErrorAction SilentlyContinue
             if ($p -and $p.ProcessName -eq 'dreamseeker') { Stop-Process -Id $id -Force; $ended++ }
         }
+        # Their WebView2 browser processes exit with them; then drop the profiles.
+        for ($i = 0; $i -lt 20 -and (Test-Path $webviewRoot); $i++) {
+            try { Remove-Item -LiteralPath $webviewRoot -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 250 }
+        }
+        if (Test-Path $webviewRoot) { "warning: could not remove $webviewRoot (a browser process still holds it)" }
         "ended $ended DreamSeeker process(es) on $Desktop"
     }
 }

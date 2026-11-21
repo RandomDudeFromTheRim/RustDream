@@ -1,6 +1,11 @@
 """Transparent BYOND wire relay with raw-frame logging.
 
 Usage: python wire_relay.py <listen_port> <target_port> <log_path>
+
+Accepts any number of connections until stopped. Each connection that sends
+data gets its own log: the first one writes <log_path>, later ones
+<log_path>.2, <log_path>.3, ... A connection that closes without sending
+anything (a port probe) writes no log and takes no number.
 """
 
 import socket
@@ -50,71 +55,82 @@ class FrameParser:
         return seq, typ, payload
 
 
-log_file = open(log_path, "w", encoding="utf-8", buffering=1)
-log_lock = threading.Lock()
-state = {"sequenced": False}
+numbering = threading.Lock()
+next_number = [1]
 
 
-def log(direction, seq, typ, payload):
-    tag = "" if seq is None else f" seq={seq:04x}"
-    with log_lock:
-        log_file.write(
-            f"{direction}{tag} type=0x{typ:04x} len={len(payload)} {payload.hex(' ')}\n"
-        )
-        log_file.flush()
+class Connection:
+    """One client <-> server pair; its log opens on the first byte."""
 
+    def __init__(self, client):
+        self.client = client
+        self.server = socket.create_connection(("127.0.0.1", target_port))
+        self.lock = threading.Lock()
+        self.file = None
+        self.c2s = FrameParser()
+        self.s2c = FrameParser()
 
-def pump(src, dst, parser, direction):
-    try:
-        while True:
-            chunk = src.recv(65536)
-            if not chunk:
-                break
-            # Only c2s frames carry the 2-byte sequence prefix. DreamDaemon's
-            # s2c frames stay unsequenced for the whole session.
-            if direction == "c2s" and parser.sequenced != state["sequenced"]:
-                parser.sequenced = state["sequenced"]
-            for seq, typ, payload in parser.feed(chunk):
-                log(direction, seq, typ, payload)
-                if direction == "s2c" and typ == 0x0001:
-                    state["sequenced"] = True
-                    c2_parser.sequenced = True
-            dst.sendall(chunk)
-    except Exception as exc:
-        with log_lock:
-            log_file.write(f"{direction} error: {exc}\n")
-            log_file.flush()
-    finally:
+    def log(self, line):
+        with self.lock:
+            if self.file is None:
+                with numbering:
+                    n = next_number[0]
+                    next_number[0] += 1
+                path = log_path if n == 1 else f"{log_path}.{n}"
+                self.file = open(path, "w", encoding="utf-8", buffering=1)
+                print(f"connection {n} -> {path}", flush=True)
+            self.file.write(line + "\n")
+
+    def pump(self, src, dst, parser, direction):
         try:
-            dst.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+            while True:
+                chunk = src.recv(65536)
+                if not chunk:
+                    break
+                for seq, typ, payload in parser.feed(chunk):
+                    tag = "" if seq is None else f" seq={seq:04x}"
+                    self.log(f"{direction}{tag} type=0x{typ:04x} len={len(payload)} {payload.hex(' ')}")
+                    # Only c2s frames carry the 2-byte sequence prefix, from the
+                    # server's 0x0001 reply on; s2c frames stay unsequenced.
+                    if direction == "s2c" and typ == 0x0001:
+                        self.c2s.sequenced = True
+                dst.sendall(chunk)
+        except Exception as exc:
+            if self.file is not None:
+                self.log(f"{direction} error: {exc}")
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def run(self):
+        threads = [
+            threading.Thread(target=self.pump, args=(self.client, self.server, self.c2s, "c2s"), daemon=True),
+            threading.Thread(target=self.pump, args=(self.server, self.client, self.s2c, "s2c"), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.client.close()
+        self.server.close()
+        if self.file is not None:
+            self.file.close()
 
 
 relay = socket.socket()
 relay.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 relay.bind(("127.0.0.1", listen_port))
-relay.listen(1)
+relay.listen(8)
 print(f"relay listening 127.0.0.1:{listen_port} -> 127.0.0.1:{target_port}", flush=True)
 
-client, caddr = relay.accept()
-print(f"client {caddr}", flush=True)
-server = socket.create_connection(("127.0.0.1", target_port))
-print("server connected", flush=True)
-
-c2_parser = FrameParser()
-s2_parser = FrameParser()
-
-threads = [
-    threading.Thread(target=pump, args=(client, server, c2_parser, "c2s"), daemon=True),
-    threading.Thread(target=pump, args=(server, client, s2_parser, "s2c"), daemon=True),
-]
-for thread in threads:
-    thread.start()
-for thread in threads:
-    thread.join()
-
-client.close()
-server.close()
-relay.close()
-log_file.close()
+while True:
+    client, caddr = relay.accept()
+    try:
+        conn = Connection(client)
+    except OSError as exc:
+        print(f"client {caddr}: server unreachable: {exc}", flush=True)
+        client.close()
+        continue
+    threading.Thread(target=conn.run, daemon=True).start()
