@@ -1,0 +1,17 @@
+/proc/stutter_class()
+	var/regex/R = regex(@@[aeiouAEIOU ""''()[\]{}.!?,:;_`~-]@)
+	var/list/results = list()
+	for(var/sample in list("a", "B", ascii2text(91), ascii2text(93), "-", ".", "_", "7"))
+		results += "[R.Find(sample)]"
+	return jointext(results, "|")
+
+/proc/posix_class()
+	var/regex/R = regex(@"[[:digit:]]")
+	return "[R.Find("7")]|[R.Find("D")]"
+
+/proc/bracket_at_class_start()
+	var/regex/R = regex(@"[[]")
+	return "[R.Find(ascii2text(91))]|[R.Find(ascii2text(93))]"
+
+/world/New()
+	text2file("stutter_class=[stutter_class()]\nposix_class=[posix_class()]\nbracket_at_class_start=[bracket_at_class_start()]\n", "oracle_regexclass.txt")
