@@ -4,6 +4,8 @@
 #define DEBUG
 
 var/global/list/worlderror_log = list()
+// 1: the handler sleeps after logging; 2: the handler itself errors after logging.
+var/global/worlderror_mode = 0
 
 /datum/worlderror_probe
 	var/value = 1
@@ -20,6 +22,14 @@ var/global/list/worlderror_log = list()
 	var/desc = istype(E, /exception) ? E.desc : ""
 	worlderror_log += "[kind]|name=[name]|has_source=[findtext(desc, "source file:") > 0]"
 	worlderror_log += "e_src_null=[isnull(e_src)]|src_world=[src == world]|usr_null=[isnull(usr)]"
+	if (worlderror_mode == 1)
+		sleep(1)
+		worlderror_log += "woke"
+	if (worlderror_mode == 2)
+		worlderror_mode = 0
+		var/datum/worlderror_probe/d = null
+		d.value = 2
+		worlderror_log += "unreached"
 	return 99
 
 /proc/worlderror_runtime()
@@ -61,10 +71,37 @@ var/global/list/worlderror_log = list()
 	o.obj_runtime()
 	return worlderror_log.Join("|")
 
+/proc/worlderror_caller()
+	var/r = worlderror_runtime()
+	worlderror_log += "caller_resumed=[isnull(r)]"
+	return "done"
+
+/proc/t5()
+	worlderror_log = list()
+	worlderror_mode = 1
+	var/r = worlderror_caller()
+	worlderror_mode = 0
+	return "[r]|[worlderror_log.Join("|")]"
+
+/proc/t6()
+	worlderror_log = list()
+	worlderror_mode = 2
+	var/r = worlderror_caller()
+	worlderror_mode = 0
+	return "[r]|[worlderror_log.Join("|")]"
+
+/proc/t7()
+	worlderror_log = list()
+	var/r = worlderror_caller()
+	return "[r]|[worlderror_log.Join("|")]"
+
 /world/New()
 	var/out = ""
 	out += "t1=[t1()]\n"
 	out += "t2=[t2()]\n"
 	out += "t3=[t3()]\n"
 	out += "t4=[t4()]\n"
+	out += "t5=[t5()]\n"
+	out += "t6=[t6()]\n"
+	out += "t7=[t7()]\n"
 	text2file(out, "oracle_worlderror.txt")
