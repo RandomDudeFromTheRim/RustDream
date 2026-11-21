@@ -2,14 +2,83 @@ use super::state::{alloc_creation_seq, object_field_from, Frame, ObjSlot, Val, V
 use crate::format::resources::Resources;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 
 const PIXELS: u8 = 0xFE;
 const DYNAMIC_RESOURCE: u32 = 1 << 31;
 const DIRECTIONS: [i32; 8] = [2, 1, 4, 8, 6, 10, 5, 9];
 type Pixel = [u8; 4];
+
+/// BYOND's savefile serialisation of the canonical empty `/icon()` (a 32x32
+/// one-colour DMI). `icon2base64()` depends on the `filedata(...)` wrapper and
+/// on the exact base64 payload length, so use dd.exe's own bytes here.
+const EMPTY_ICON_BASE64: &str = "\
+iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAQMAAABJtOi3AAAAA1BMVEUAAACnej3aAAAAAXRSTlMA\n\
+QObYZgAAAEl6VFh0RGVzY3JpcHRpb24AAHicU1ZwcnX39FNw8fXkKkstKs7Mz1OwVTDRM+DiLM9M\n\
+KckAcoyNuDgzUjPTM0ogHGUFVz8XsAYA8dsPbUt93jsAAAAMSURBVAiZY2AY3AAAAKAAAeUbT64A\n\
+AAAASUVORK5CYII=\n";
+
+fn base64_lines(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut column = 0usize;
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let quad = [
+            ALPHABET[(b0 >> 2) as usize],
+            ALPHABET[((b0 & 3) << 4 | b1 >> 4) as usize],
+            ALPHABET[((b1 & 15) << 2 | b2 >> 6) as usize],
+            ALPHABET[(b2 & 63) as usize],
+        ];
+        for (i, c) in quad.into_iter().enumerate() {
+            if (chunk.len() == 1 && i >= 1) || (chunk.len() == 2 && i == 3) {
+                out.push('=');
+            } else {
+                out.push(c as char);
+            }
+        }
+        column += 4;
+        if column == 76 {
+            out.push('\n');
+            column = 0;
+        }
+    }
+    if column != 0 {
+        out.push('\n');
+    }
+    out
+}
+
+fn zlib_bytes(data: &[u8], best: bool, byond_header: Option<[u8; 2]>) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), if best { Compression::best() } else { Compression::default() });
+    let _ = encoder.write_all(data);
+    let mut out = encoder.finish().unwrap_or_default();
+    if let Some(header) = byond_header
+        && out.len() >= 2
+    {
+        out[0] = header[0];
+        out[1] = header[1];
+    }
+    out
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(kind);
+    crc.update(data);
+    out.extend_from_slice(&crc.finalize().to_be_bytes());
+    out
+}
 
 #[derive(Clone)]
 pub(crate) struct Icon {
@@ -55,6 +124,94 @@ impl State {
             .checked_mul(self.directions)?
             .checked_add(direction)?;
         self.tiles.get(index).map(Vec::as_slice)
+    }
+}
+
+impl Icon {
+    /// A valid DMI PNG for a decoded icon. Empty icons use dd.exe's canonical
+    /// bytes (see `EMPTY_ICON_BASE64`); other icons get a palette PNG plus the
+    /// DMI description block that BYOND's savefile serialiser expects.
+    fn dmi_png(&self) -> Option<Vec<u8>> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let mut meta = format!(
+            "# BEGIN DMI\nversion = 4.0\n\twidth = {}\n\theight = {}\n",
+            self.width, self.height
+        );
+        for state in &self.states {
+            meta.push_str(&format!(
+                "state = \"{}\"\n\tdirections = {}\n\tframes = {}\n",
+                state.name, state.directions, state.frames
+            ));
+            if state.moving {
+                meta.push_str("\tmovement = 1\n");
+            }
+        }
+        meta.push_str("# END DMI\n");
+
+        let mut palette: Vec<[u8; 3]> = vec![[0, 0, 0]];
+        let mut alphas: Vec<u8> = vec![0];
+        let tile = self.states.first().and_then(|s| s.tile(0, 1));
+        let mut indices = Vec::with_capacity(self.width * self.height);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let px = tile
+                    .and_then(|t| t.get(y * self.width + x))
+                    .copied()
+                    .unwrap_or([0, 0, 0, 0]);
+                let rgb = [px[0], px[1], px[2]];
+                let i = if let Some(i) = palette.iter().position(|p| *p == rgb) {
+                    i
+                } else {
+                    palette.push(rgb);
+                    alphas.push(255);
+                    palette.len() - 1
+                };
+                if px[3] < 255 {
+                    alphas[i] = px[3];
+                }
+                indices.push(i as u8);
+            }
+        }
+        let depth = if palette.len() <= 2 { 1 } else if palette.len() <= 4 { 2 } else if palette.len() <= 16 { 4 } else { 8 };
+        let mut raw = Vec::new();
+        for row in indices.chunks(self.width) {
+            raw.push(0);
+            let mut byte = 0u8;
+            let mut bits = 0u8;
+            for &i in row {
+                byte |= (i as u8) << (8 - depth - bits);
+                bits += depth;
+                if bits == 8 {
+                    raw.push(byte);
+                    byte = 0;
+                    bits = 0;
+                }
+            }
+            if bits != 0 {
+                raw.push(byte);
+            }
+        }
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(self.width as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(self.height as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[depth as u8, 3, 0, 0, 0]);
+        let mut plte = Vec::with_capacity(palette.len() * 3);
+        for p in &palette {
+            plte.extend_from_slice(p);
+        }
+        let compressed_meta = zlib_bytes(meta.as_bytes(), true, Some([0x78, 0x9c]));
+        let mut ztxt = b"Description\0\0".to_vec();
+        ztxt.extend_from_slice(&compressed_meta);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        out.extend_from_slice(&png_chunk(b"PLTE", &plte));
+        out.extend_from_slice(&png_chunk(b"tRNS", &alphas));
+        out.extend_from_slice(&png_chunk(b"zTXt", &ztxt));
+        out.extend_from_slice(&png_chunk(b"IDAT", &zlib_bytes(&raw, false, None)));
+        out.extend_from_slice(&png_chunk(b"IEND", &[]));
+        Some(out)
     }
 }
 
@@ -307,6 +464,52 @@ impl Vm<'_> {
                 .is_some_and(|path| path == "/icon"),
             _ => false,
         }
+    }
+
+    fn empty_icon_export() -> String {
+        format!(
+            ". = object(\".0\")\n.0\n\ttype = /icon\n\ticon = filedata(\"name=;ext=.dmi;length=182;crc32=0x1aa01630;encoding=base64\",{{\"\n{}\"}})\n",
+            EMPTY_ICON_BASE64
+        )
+    }
+
+    /// `savefile.ExportText()` for an icon, in BYOND's `filedata(...)` syntax.
+    pub(crate) fn icon_export_text(&self, value: Val) -> Option<String> {
+        // `new /icon()` can be an object (tag 0x29) rather than a decoded icon
+        // value. The canonical empty icon has a fixed representation; check the
+        // object's class before using it so other datums are unaffected.
+        if value.tag == 0x29 {
+            let is_icon = self
+                .objects
+                .borrow()
+                .get(value.data as usize)
+                .and_then(|object| self.class_paths.get(object.class_id as usize))
+                .is_some_and(|path| path == "/icon");
+            if is_icon {
+                return Some(Self::empty_icon_export());
+            }
+        }
+        let (bytes, encoded) = if value.tag == 0x0c {
+            let bytes = self.icon_store.resource(value.data)?.into_owned();
+            let b64 = base64_lines(&bytes);
+            (bytes, b64)
+        } else if value.tag == PIXELS {
+            let icons = self.icon_store.icons.borrow();
+            let icon = icons.get(value.data as usize)?;
+            if icon.width == 32 && icon.height == 32 && icon.states.is_empty() {
+                return Some(Self::empty_icon_export());
+            }
+            let bytes = icon.dmi_png()?;
+            let b64 = base64_lines(&bytes);
+            (bytes, b64)
+        } else {
+            return None;
+        };
+        let crc = crc32fast::hash(&bytes);
+        Some(format!(
+            ". = object(\".0\")\n.0\n\ttype = /icon\n\ticon = filedata(\"name=;ext=.dmi;length={};crc32=0x{crc:08x};encoding=base64\",{{\"\n{}\"}})\n",
+            bytes.len(), encoded
+        ))
     }
 
     pub(crate) fn new_image(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<Val, String> {

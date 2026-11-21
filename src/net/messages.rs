@@ -927,6 +927,44 @@ mod tests {
     }
 
     #[test]
+    fn hover_input_layout() {
+        // Fugue's mousehover-world capture: entering obj ref 0 over turf (22,20).
+        let mut body = vec![
+            0x08, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x15, 0x00,
+            0x13, 0x00,
+        ];
+        body.extend_from_slice(b"\x02main.map\0");
+        body.extend_from_slice(
+            b"\x02icon-x=16;icon-y=16;screen-loc=9:16,7:16\0",
+        );
+        match parse_input(&body).unwrap() {
+            InputCommand::Mouse(mouse) => {
+                assert_eq!(mouse.sub, 8);
+                assert!(matches!(mouse.over, MouseValue::Atom { kind: 1, ref_id: 0, .. }));
+                assert!(matches!(mouse.location, MouseValue::Atom { kind: 3, x: 21, y: 19, .. }));
+                assert_eq!(mouse.control, "main.map");
+                assert_eq!(mouse.params, "icon-x=16;icon-y=16;screen-loc=9:16,7:16");
+            }
+            other => panic!("expected mouse, got {other:?}"),
+        }
+
+        // Pointer leaving the map: over, location and control are null atoms.
+        let leave = [
+            0x08, 0x00, 0xff, 0xff, 0x00, 0xff, 0xff, 0x00, 0x00, 0x03, 0x00, 0x00, 0xff, 0xff,
+            0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x02, 0x00,
+        ];
+        match parse_input(&leave).unwrap() {
+            InputCommand::Mouse(mouse) => {
+                assert_eq!(mouse.sub, 8);
+                assert!(matches!(mouse.over, MouseValue::Atom { kind: 0, .. }));
+                assert_eq!(mouse.control, "");
+                assert_eq!(mouse.params, "");
+            }
+            other => panic!("expected mouse, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn mouse_input_layout_516_1667() {
         // Real stock TG click on HUD object 10709 ("View Changelog"), captured
         // from DreamSeeker 516.1667. Its mouse bodies have two extra 00 bytes

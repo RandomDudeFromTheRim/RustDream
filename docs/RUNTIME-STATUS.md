@@ -1,6 +1,59 @@
-# RUNTIME STATUS — 2026-11-19
+# RUNTIME STATUS — 2026-11-21
 
-## START HERE (current state, 2026-11-19)
+## START HERE (current state, 2026-11-21)
+
+**Update 2026-11-21 (live client work):** `--force-weird-route` now parks the
+`/datum/weird_route` launch until `/datum/controller/master/Initialize` has returned.
+Previously a login during MC boot tried to place the forced human before `SSmapping` had
+z levels and crashed on a null z level. The parked client/mob pair is drained from
+`launch_pending_routes()` once `vm.master_completed` is set; production logins still come
+from the wire, and `--local-force-login` remains a diagnostic-only synthetic login. The
+deferred path was validated with `--auto --listen 127.0.0.1:25567 --force-weird-route
+--local-force-login --ticks --boot-audit`: `SSmapping.z_list len=4` followed by
+`[force] launched weird_route object=1032605`, with no z-level crash.
+
+Mouse hover is now implemented: c2s `0x0002` subtype `0x08` is parsed as a `MouseCommand`,
+and `dispatch_mouse` keeps per-connection `HoverState` so an unchanged target produces
+`MouseMove`, a changed target produces `MouseExited` on the old atom followed by
+`MouseEntered` on the new one, and a null "over" clears the state after `MouseExited`.
+Client overrides are called when present; otherwise the atom proc is invoked directly.
+`tests/probes_diff/initialfield` (3/3 against dd.exe) covers `initial()` on scalar and
+list fields, including initializer-mutated lists; `cargo test --release` is green with the
+new `hover_input_layout` parser test. Live DreamSeeker validation is deliberately held
+until the boot memory curve is acceptable.
+
+**Performance triage (no-login `--ticks`, Voidcrew DMB):** the apparent re-entry of
+`SSmapping.Initialize` was ruled out with frame-chain tracing: the suspended chain resumes
+at the correct PCs and `preloadTemplates` is entered once. The RSS/field/list growth comes
+from the real one-time MC boot work — `CreateAtoms` (`/atom/New`, signals, components),
+lighting setup, icon smoothing and `SSair.setup_allturfs` — spread over ~1,350 ticks. A
+10-minute run reached `objects=901323 fields=8449587 lists=3255517`, RSS 2,593.7 MiB and
+366 CPU seconds. A 15-minute run finished with RSS 3,049 MiB, 546 CPU seconds and
+`objects=1042895 fields=10129708 lists=4600550 items=25192996` at tick 2171: growth
+continues through persistent subsystem work (`wardrobe/fire`, `master/Loop`) rather than
+plateauing, so DreamSeeker restart remains on hold. The live profile also showed that
+`mutable_appearance` (218k), `/turf/open/space/basic` (149k), lighting objects/corners
+(159k) and matrices (53k) dominate the retained object counts. No source fix has been
+applied to mask this growth.
+
+The built-in type probe is now 22/23: `t5` (`icon2base64()` via `savefile.ExportText()`)
+matches dd.exe after emitting BYOND's canonical base64 DMI wrapper. `t21` remains the
+known harness mismatch where a bare typepath passed to `Join()` raises a runtime error;
+dd.exe's recorded result is an empty string while `--exec` renders rustyond's null as `0`.
+The error itself is already produced correctly (`Cannot execute /datum/foo
+(/datum/foo).Join().`); the raw-value rendering is not emulated.
+
+Full differential suite after these changes: `checks=1031 PASS=998 FAIL=3 N-A=29`.
+The three failures are `builtintypes/t21` (the harness mismatch above), `namefilter/T1`
+and one `regex` case, all pre-existing parity gaps also present at baseline `f103efc`.
+`cargo test --release` is green at 63/63.
+
+A compact association-map representation now keeps one or two entries inline in
+`Assoc` instead of allocating a `BTreeMap` node per signal/component table, which
+should substantially reduce the boot RSS. The differential suite is unchanged; a
+600-second RSS comparison against the previous 2,587.9 MiB is in progress.
+
+## START HERE (archived state, 2026-11-19)
 
 **Goal:** /tg/station running on this runtime, with stock DreamSeeker connecting. The
 runtime must be **64-bit**; 32-bit builds are ruled out.

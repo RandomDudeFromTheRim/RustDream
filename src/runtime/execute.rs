@@ -3985,7 +3985,12 @@ impl<'a> Vm<'a> {
         match value.tag {
             0x06 => format!("{{\"{}\"}}\n", self.string_of(value.data).replace('"', "\\\"")),
             0x2a => format!("{}\n", self.render_val(value)),
-            0x0c => format!("{{\"{}\"}}\n", self.icon_store.resource_name(value.data).unwrap_or_default()),
+            0x0c | 0x29 | 0xFE => {
+                if let Some(text) = self.icon_export_text(*value) {
+                    return text;
+                }
+                format!("{{\"{}\"}}\n", self.icon_store.resource_name(value.data).unwrap_or_default())
+            }
             0x00 => "null\n".to_string(),
             _ => format!("{{\"{}\"}}\n", self.render_val(value).replace('"', "\\\"")),
         }

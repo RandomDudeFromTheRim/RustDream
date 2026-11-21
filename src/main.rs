@@ -793,27 +793,93 @@ fn atom_mouse_proc(
     vm.call_as(proc, args, 0, object, usr)
 }
 
+/// The hover report (`c2s 0x0002` subtype 8) names one atom, but stock DD turns
+/// it into MouseEntered/MouseExited/MouseMove by comparing it with the previous
+/// report from the same connection. Keep both the wire identity and the resolved
+/// object so an exit can still name the old atom after an appearance refresh.
+#[derive(Clone, Debug)]
+struct HoverState {
+    over: net::messages::MouseValue,
+    object: Val,
+    control: String,
+}
+
+fn mouse_value_is_null(value: &net::messages::MouseValue) -> bool {
+    matches!(value, net::messages::MouseValue::Atom { kind: 0, .. })
+}
+
+fn same_mouse_value(
+    left: &net::messages::MouseValue,
+    right: &net::messages::MouseValue,
+) -> bool {
+    use net::messages::MouseValue;
+    match (left, right) {
+        (MouseValue::Atom { kind: lk, ref_id: lr, x: lx, y: ly },
+         MouseValue::Atom { kind: rk, ref_id: rr, x: rx, y: ry }) => {
+            lk == rk && lr == rr && lx == rx && ly == ry
+        }
+        (MouseValue::Number(l), MouseValue::Number(r)) => l.to_bits() == r.to_bits(),
+        (MouseValue::Text(l), MouseValue::Text(r)) => l == r,
+        _ => false,
+    }
+}
+
+/// Call the client mouse proc when the DMB defines one; its default action is
+/// the atom proc, which we invoke directly when there is no client override.
+fn call_mouse_proc(
+    vm: &Vm<'_>,
+    client_id: u32,
+    player: Val,
+    name: &str,
+    object: Val,
+    location: Val,
+    control: &str,
+    params: &str,
+) -> Result<Val, String> {
+    let client = Val::object(client_id);
+    let args = vec![
+        object.clone(),
+        location.clone(),
+        Val { tag: 0x06, data: vm.alloc_string(control.to_owned()) },
+        Val { tag: 0x06, data: vm.alloc_string(params.to_owned()) },
+    ];
+    let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+    if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
+        vm.call_as(proc, args, 0, client, player)
+    } else {
+        atom_mouse_proc(vm, name, object, args[1..].to_vec(), player)
+    }
+}
+
+fn report_mouse_result(
+    vm: &Vm<'_>,
+    client: Val,
+    client_id: u32,
+    name: &str,
+    result: &Result<Val, String>,
+) {
+    if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+        let ready = vm.field_by_name(client, "fully_created")
+            .map(|v| v.truthy())
+            .unwrap_or(false);
+        eprintln!("[mouse] client={client_id} {name} fully_created={ready} result={result:?}");
+    }
+    if let Err(error) = result {
+        eprintln!("[mouse] {name} error: {error}");
+    }
+}
+
 fn dispatch_mouse(
     vm: &Vm<'_>,
     mouse: Vec<net::server::MouseInvocation>,
     server: &net::server::Server,
+    hover: &mut HashMap<u64, HoverState>,
 ) {
     for invocation in mouse {
         let Some(client_id) = server.vm_client_for(invocation.connection) else {
+            hover.remove(&invocation.connection);
             eprintln!("[mouse] connection={} has no VM client", invocation.connection);
             continue;
-        };
-        let name = match invocation.command.sub {
-            3 => "Click",
-            4 => "DblClick",
-            5 => "MouseUp",
-            6 => "MouseDown",
-            other => {
-                if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
-                    eprintln!("[mouse] unhandled subtype {other:#x}");
-                }
-                continue;
-            }
         };
         let client = Val::object(client_id);
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
@@ -821,7 +887,7 @@ fn dispatch_mouse(
         let command = invocation.command;
         let over = mouse_value_val(
             vm,
-            command.over,
+            command.over.clone(),
             invocation.self_ref,
             client,
             player,
@@ -835,29 +901,68 @@ fn dispatch_mouse(
             player,
             &invocation.refs,
         );
-        let args = vec![
-            over.clone(),
-            location,
-            Val { tag: 0x06, data: vm.alloc_string(command.control) },
-            Val { tag: 0x06, data: vm.alloc_string(command.params) },
-        ];
-        let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
-        let result = if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
-            vm.call_as(proc, args, 0, client, player)
-        } else {
-            atom_mouse_proc(vm, name, over, args[1..].to_vec(), player)
+        let control = command.control;
+        let params = command.params;
+
+        if command.sub == 8 {
+            let previous = hover.get(&invocation.connection).cloned();
+            let same = previous.as_ref().is_some_and(|state| {
+                same_mouse_value(&state.over, &command.over) && state.control == control
+            });
+            if same {
+                let state = previous.as_ref().unwrap();
+                if !mouse_value_is_null(&command.over) {
+                    let result = call_mouse_proc(
+                        vm, client_id, player, "MouseMove", state.object.clone(),
+                        location, &control, &params,
+                    );
+                    report_mouse_result(vm, client, client_id, "MouseMove", &result);
+                }
+                if let Some(state) = hover.get_mut(&invocation.connection) {
+                    state.object = over;
+                }
+            } else {
+                if let Some(state) = previous {
+                    let result = call_mouse_proc(
+                        vm, client_id, player.clone(), "MouseExited", state.object,
+                        location.clone(), &control, &params,
+                    );
+                    report_mouse_result(vm, client, client_id, "MouseExited", &result);
+                }
+                if mouse_value_is_null(&command.over) {
+                    hover.remove(&invocation.connection);
+                } else {
+                    let result = call_mouse_proc(
+                        vm, client_id, player, "MouseEntered", over.clone(),
+                        location, &control, &params,
+                    );
+                    report_mouse_result(vm, client, client_id, "MouseEntered", &result);
+                    hover.insert(invocation.connection, HoverState {
+                        over: command.over,
+                        object: over,
+                        control,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let name = match command.sub {
+            3 => "Click",
+            4 => "DblClick",
+            5 => "MouseUp",
+            6 => "MouseDown",
+            other => {
+                if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+                    eprintln!("[mouse] unhandled subtype {other:#x}");
+                }
+                continue;
+            }
         };
-        if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
-            let ready = vm.field_by_name(client, "fully_created")
-                .map(|v| v.truthy())
-                .unwrap_or(false);
-            eprintln!(
-                "[mouse] client={client_id} {name} fully_created={ready} result={result:?}"
-            );
-        }
-        if let Err(error) = result {
-            eprintln!("[mouse] {name} error: {error}");
-        }
+        let result = call_mouse_proc(
+            vm, client_id, player, name, over, location, &control, &params,
+        );
+        report_mouse_result(vm, client, client_id, name, &result);
     }
 }
 
@@ -2926,6 +3031,7 @@ fn run() {
                     args.iter().any(|a| a == "--local-force-login") && force_weird_route;
                 let mut local_login_done = false;
                 let mut pending_force_routes: Vec<(Val, Val)> = Vec::new();
+                let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut world_refreshed = false;
                 let mut last_tick = std::time::Instant::now();
                 loop {
@@ -3047,7 +3153,7 @@ fn run() {
                     }
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
-                        dispatch_mouse(&vm, mouse, &server);
+                        dispatch_mouse(&vm, mouse, &server, &mut hover_state);
                         vm.drain();
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
