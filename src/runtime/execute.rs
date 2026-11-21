@@ -938,34 +938,9 @@ impl<'a> Vm<'a> {
                     stack.push(self.regex_new(f, src, pattern, flags)?);
                 }
                 0x13b => {
-                    // `filter()` builds its argument list just before this opcode.
-                    // A color filter is the one TG uses during atom init; keep it
-                    // as a non-null abstract filter value so `filters += f` and
-                    // `filters[filters.len]` behave like dd.exe.
+                    // `filter()` builds its named-argument list just before this opcode.
                     let args = stack.pop().unwrap_or_else(Val::null);
-                    let mut result = Val::null();
-                    if args.tag == 0x28 {
-                        let lists = f.lists();
-                        let (mut type_value, mut color_value) = (None, None);
-                        for key in lists.items(args.data) {
-                            let Some(value) = lists.get(args.data, key) else { continue };
-                            match self.render_val(&key).as_str() {
-                                "type" => type_value = Some(value),
-                                "color" => color_value = Some(value),
-                                _ => {}
-                            }
-                        }
-                        if let (Some(tv), Some(cv)) = (type_value, color_value)
-                            && tv.tag == 0x06
-                            && cv.tag == 0x06
-                            && self.string_of(tv.data) == "color"
-                            && self.string_of(cv.data) == "white"
-                        {
-                            let text = format!("filter(type={}, space=, color=/list)", tv.data);
-                            result = Val { tag: 0x06, data: self.alloc_string(text) };
-                        }
-                    }
-                    stack.push(result);
+                    stack.push(self.make_filter(f, args));
                 }
                 0x13c => {
                     let v = *stack.last().unwrap_or(&Val::null());
@@ -3349,6 +3324,13 @@ impl<'a> Vm<'a> {
                     }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
+                    // `A.filters += filter(...)` stores copies (dd.exe).
+                    if op == 0x45 && self.is_filters_var(f, &var) && a.tag == 0x28 {
+                        if let Some(owner) = field_target(f) {
+                            self.add_filters(f, owner as u32, a, b);
+                            continue;
+                        }
+                    }
                     // Compound bitwise operators are not the binary operator followed by
                     // an assignment: dd.exe rejects a non-number right operand when the
                     // left operand is a number (or null), even though `null | list` is
@@ -4303,6 +4285,9 @@ impl<'a> Vm<'a> {
                 0x06 => Some(self.string_of(expected.data)),
                 _ => self.class_paths.get(expected.data as usize).cloned(),
             };
+            if builtin.path == super::filters::FILTER_PATH {
+                return false;
+            }
             return wanted.is_some_and(|w| {
                 builtin.path == w
                     || builtin.path.starts_with(&format!("{w}/"))
@@ -4865,6 +4850,15 @@ impl<'a> Vm<'a> {
             && self.has_appearance_var(f, Val::object(owner as u32))
         {
             self.write_appearance(f, owner as u32, value);
+            return Ok(());
+        }
+        // `A.filters = x` keeps a list of copies; null empties it (dd.exe).
+        if self.is_filters_var(f, &var)
+            && let Some(owner) = field_target(f)
+            && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
+        {
+            let list = self.filters_list_for(f, owner as u32, value);
+            set_var(f, var, list);
             return Ok(());
         }
         if let Var::Field(id) = var

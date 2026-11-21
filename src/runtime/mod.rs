@@ -8,6 +8,7 @@ mod colors;
 mod dispatch;
 mod errors;
 mod execute;
+mod filters;
 mod icons;
 mod lists;
 mod movement;

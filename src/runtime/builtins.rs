@@ -166,6 +166,10 @@ impl<'a> Vm<'a> {
         // A built-in datum (`/sound`, `/savefile`, ...) has no DMB class, so its
         // type path comes from the built-in registry. dd.exe prints the path.
         if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
+            if builtin.path == super::filters::FILTER_PATH {
+                drop(objects);
+                return self.filter_text(value);
+            }
             return builtin.path.clone();
         }
         let class = object.class_id as usize;
