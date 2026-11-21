@@ -9,6 +9,12 @@ parent directories, verified against DD 516.1667. The differential suite
 on `mothgentake2` is 1289 pass, zero fail and 40 N/A. The fast-profile
 Rust suite is 84/84.
 
+The hidden DreamSeeker layer fixture now matches DD across the entire map
+region. Map and player appearances carry their planes at login, movable
+records carry pixel offsets, and the login burst preserves the live player's
+appearance. The Voidcrew headless check still reached the 3,000-tick MC
+deadline and reproduced preview-icon runtimes during Early Assets.
+
 **Update 2026-11-21 (review pass over `mofferslopfactory`, merged to main):** a review of
 the collaborators' branch found VM, network, state and tooling bugs; they are fixed on
 `fix/mofferslop-review` together with the branch itself. Highlights:

@@ -1,0 +1,44 @@
+param(
+    [string]$Build = 'fast',
+    [string]$BaselineExe
+)
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$serve = Join-Path $repo 'tools/scripts/serve.py'
+$seeker = Join-Path $PSScriptRoot 'seeker.ps1'
+$dmb = Join-Path $PSScriptRoot 'layers.dmb'
+$state = Join-Path $env:TEMP 'rustyond-serve'
+$output = Join-Path $repo 'logs'
+$desktop = 'rustyond-layer-parity'
+New-Item -ItemType Directory -Force -Path $output | Out-Null
+
+$runs = @(@{ Port = 26171; Engine = 'dd'; Label = 'dd'; Ready = 'LAYERS: login' })
+if ($BaselineExe) {
+    $runs += @{ Port = 26172; Engine = 'ours'; Label = 'before'; Ready = 'world burst sent'; Exe = $BaselineExe }
+}
+$runs += @{ Port = 26173; Engine = 'ours'; Label = 'after'; Ready = 'world burst sent' }
+
+foreach ($run in $runs) {
+    $argsForServer = @('start', '--engine', $run.Engine, '--dmb', $dmb,
+        '--port', $run.Port, '--build', $Build, '--max-sec', 120, '--wait-sec', 25)
+    if ($run.Exe) { $argsForServer += @('--exe', (Resolve-Path $run.Exe).Path) }
+    $started = $false
+    try {
+        python -I $serve @argsForServer
+        if ($LASTEXITCODE -ne 0) { throw "Server did not start on port $($run.Port)" }
+        $started = $true
+        & $seeker -Action start -Port $run.Port -Title 'Layer Test' -Desktop $desktop -WaitSec 25
+        $log = Join-Path $state "$($run.Port).err"
+        & $seeker -Action waitlog -Log $log -Pattern $run.Ready -WaitSec 15 -Desktop $desktop
+        # Let the client paint the received map before PrintWindow.
+        Start-Sleep -Milliseconds 1100
+        $capture = Join-Path $output "mothgen-layer-$($run.Label).png"
+        & $seeker -Action shot -Title 'Layer Test' -Desktop $desktop -Out $capture
+    } finally {
+        if ($started) {
+            try { & $seeker -Action cleanup -Desktop $desktop }
+            finally { python -I $serve stop --port $run.Port }
+        }
+    }
+}

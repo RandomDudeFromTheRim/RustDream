@@ -54,3 +54,18 @@ moved` line each, the `Where` verb is listed and answers. rustyond logs in as
 
 Generated files (`live.dmi`, `live.dmb`, `live.rsc`, screenshots, logs) are not
 committed.
+
+## Map planes and offsets
+
+Generate `live.dmi` as above and compile `layers.dme` with Dream Maker.
+From the repo root, run the hidden-client comparison:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/live/check_layers.ps1
+```
+
+The script saves DD and RustDream captures under `logs/`. The red player
+sits above the green cover even though the cover has a higher layer.
+The blue box on plane 1 is shifted up 13 DM pixels and the identical
+box on plane -1 is hidden by the floor. Compare the map region of the
+two captures. An optional `-BaselineExe` captures an older build.

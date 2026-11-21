@@ -11,16 +11,32 @@ rows and 53 timestamped detail blocks. They overlap and are an excerpt.
 
 | Symptom | Evidence and next check |
 | --- | --- |
-| Mobs below tiles | The initial `appid_for` path in `src/net/wire.rs` sends base icon, state, direction and layer, and omits the appearance variables used by `map_appearance_body` on live updates. The initial player record also omits that tail. Compare actual VM plane/layer against both initial and updated DreamSeeker records for a mob crossing a turf. |
+| Mobs below tiles | Before the fix below, the initial `appid_for` path in `src/net/wire.rs` omitted the plane and other appearance variables sent on live updates. The initial player record also omitted that tail. The fixture now covers plane ordering at login. |
 | Walls do not connect | Voidcrew's `set_smoothed_icon_state` writes a junction-suffixed state. Read `smoothing_junction` and `icon_state` on a two-wall fixture, then check the state in the wire appearance and the requested DMI. This distinguishes smoothing inputs from appearance delivery. |
 | Legacy hyperspace visuals | The capture aborts `update_parallax` at line 216. On that call the division can fail if glide size is zero, which BYOND documents as a valid automatic-glide value. The source also attaches contextual layers through `parallax_rock.vis_contents`, and the current wire code has no `vis_contents` delivery path. Reproduce the context change and sample the mob's glide size before adjusting the calculation or appearance transport. |
 | Missing PDAs, consoles and possibly mood | Role PDAs declare explicit icon states. Mood is a screen atom with its own `screen_loc` and `mood5` state. Check the live placement, resource ordinal and state for one PDA, one console and the mood atom before linking them to the DMI preview errors. The capture's HUD stack traces name the health doll. |
-| APCs look unattached | The mapper warning at `apc_main.dm:240` reports the original offset even though initialization has already recomputed the offset from `dir`. APCs are placed on an area turf and drawn into the wall. Check final `dir`, `pixel_x/y`, area registration and the terminal before deciding it failed to initialize. The initial map appearance omits pixel offsets, while the live path carries them. |
+| APCs look unattached | The mapper warning at `apc_main.dm:240` reports the original offset even though initialization has already recomputed the offset from `dir`. APCs are placed on an area turf and drawn into the wall. The wire fix below covers movable offsets. Check final `dir`, `pixel_x/y`, area registration and the terminal on a real APC. |
 
 The current wire appearance records also omit overlays and underlays. That is
 a separate gap to include in a layered stock-client comparison. The small
 live-client baseline in RUNTIME-STATUS does not exercise the full Voidcrew
 plane and overlay setup.
+
+The first rendering fix shares the map appearance encoder across snapshot and
+live updates. The snapshot keys appearance IDs by the encoded body, which
+keeps distinct planes distinct. A stock-client packet comparison showed that
+movable offsets belong to the `0x0008` in-view records. Those records now send
+the VM offsets on the initial map and on subsequent movable updates. The
+initial world burst also retains the connection's live player appearance
+instead of replacing it with the pre-login snapshot.
+
+The hidden DreamSeeker run from `tests/live/layers.dme` matched DreamDaemon
+on all 160,000 map pixels. It verifies the player above a higher-layer
+object, an occluded negative-plane box and a positive-plane box with a
+13-pixel offset. It covers a likely cause of the Voidcrew layering and APC
+display reports. The full game's wall smoothing, PDA and console visuals,
+contextual hyperspace, and WebView2 panels still require their own
+reproductions.
 
 ## Runtime log findings
 

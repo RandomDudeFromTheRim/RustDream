@@ -27,13 +27,13 @@ pub struct AppearanceParams<'a> {
     /// Override the template's empty `screen_loc` for HUD appearances.
     pub screen_loc: Option<&'a str>,
     /// Non-default appearance vars encoded after `screen_loc`.
-    pub vars: Option<&'a AppearanceVars<'a>>,
+    pub vars: Option<&'a AppearanceVars>,
 }
 
 /// The variable-tail payload of a `0x0026` appearance. Fugue's decoder names
 /// the widths, and stock captures pin the meaning of the bits we emit here.
 #[derive(Clone, Debug, Default)]
-pub struct AppearanceVars<'a> {
+pub struct AppearanceVars {
     pub alpha: Option<u8>,
     pub invisibility: Option<u8>,
     /// `pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`.
@@ -47,11 +47,15 @@ pub struct AppearanceVars<'a> {
     pub plane: Option<i16>,
     /// `TILE_MOVER` is carried as its own variable-tail bit, not in `aflags`.
     pub tile_mover: bool,
-    pub render_source: &'a str,
-    pub render_target: &'a str,
+    pub render_source: String,
+    pub render_target: String,
 }
 
-impl AppearanceVars<'_> {
+impl AppearanceVars {
+    pub fn nonempty(&self) -> Option<&Self> {
+        (self.mask() != 0).then_some(self)
+    }
+
     fn mask(&self) -> u32 {
         let mut mask = 0u32;
         if self.alpha.is_some() { mask |= 0x0001 }
@@ -90,7 +94,7 @@ impl AppearanceVars<'_> {
         if let Some(blend) = self.blend_mode { w.u8(blend); }
         if let Some(plane) = self.plane { w.u16le(plane as u16); }
         if mask & 0x1000 != 0 {
-            w.cstr(self.render_source).cstr(self.render_target);
+            w.cstr(&self.render_source).cstr(&self.render_target);
         }
         if self.tile_mover { w.u8(1); }
     }

@@ -17,7 +17,7 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, make_offe
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    eye_state_for_vm, live_object_kind, map_appearance_body, EyeState, SelfRec, Viewport,
+    eye_state_for_vm, live_object_kind, map_appearance_body, pixel_offsets, EyeState, SelfRec, Viewport,
     WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
 use super::world;
@@ -1479,10 +1479,11 @@ impl Server {
         let Some(current) = world.objects.get(object).cloned() else { return };
         let Some(probe) = map_appearance_body(vm, &config.resources, object, 0) else { return };
         let dir = vm_dir(vm, object).unwrap_or(current.dir);
+        let pixel = pixel_offsets(vm, object);
         let (appid, _, recycled) = world.intern_appearance(probe);
         if appid == current.appid {
             world.release_appearance(appid);
-            if dir == current.dir {
+            if dir == current.dir && pixel == current.pixel {
                 return;
             }
         } else {
@@ -1491,6 +1492,7 @@ impl Server {
         world.objects.update(object, |o| {
             o.appid = appid;
             o.dir = dir;
+            o.pixel = pixel;
         });
         if recycled {
             self.invalidate_appid(appid);
@@ -1540,7 +1542,8 @@ impl Server {
         let Some(probe) = map_appearance_body(vm, &config.resources, object, 0) else { return };
         let (appid, _, recycled) = world.intern_appearance(probe);
         let (reference, key) = world.refs.ensure(Table::for_kind(kind), object);
-        world.objects.insert(WireObject { object_id: object, appid, x, y, z, dir, kind, reference, key });
+        let pixel = pixel_offsets(vm, object);
+        world.objects.insert(WireObject { object_id: object, appid, x, y, z, dir, pixel, kind, reference, key });
         if recycled {
             self.invalidate_appid(appid);
         }
@@ -2224,7 +2227,7 @@ impl Server {
         let config = Arc::clone(&self.config);
         let Some(snapshot) = self.world.as_ref() else { return };
         let c = &mut self.clients[idx];
-        let player_appid = snapshot.player.appid;
+        let player_appid = c.identity_appid.unwrap_or(snapshot.player.appid);
         let client_appid = snapshot.client_appid;
         let (turf_ids, area_ids, obj_ids) = snapshot.view_appid_groups(x, y, z, viewport);
         let special = |id: &u32| *id != player_appid && *id != client_appid;
@@ -2241,6 +2244,7 @@ impl Server {
                 y: u16::MAX,
                 z: u16::MAX,
                 dir: 2,
+                pixel: [0; 4],
                 kind: if p.kind == 3 { 0x08 } else { 0x09 },
             }).collect())
             .unwrap_or_default();
@@ -2286,7 +2290,9 @@ impl Server {
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(0x0037, &init_timing(snapshot.tick_ms, 10));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
-        if let Some(body) = snapshot.appearance_body(player_appid) {
+        if let Some(body) = c.identity_body.as_deref()
+            .or_else(|| snapshot.appearance_body(player_appid))
+        {
             let body = WireWorld::appearance_with_name(body, &display_key);
             c.send(S2C_APPEARANCE, &body);
             c.sent_appids.insert(player_appid);
@@ -2911,8 +2917,8 @@ mod tests {
         let (mut c, _peer) = loopback_client();
         c.self_mob = Some(900);
         c.self_rec = SelfRec { reference: 4, key: 7 };
-        let obj = WireObject { object_id: 501, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference: 4, key: 1 };
-        let mob = WireObject { object_id: 502, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x08, reference: 2, key: 2 };
+        let obj = WireObject { object_id: 501, appid: 3, x: 1, y: 1, z: 0, dir: 2, pixel: [0; 4], kind: 0x09, reference: 4, key: 1 };
+        let mob = WireObject { object_id: 502, appid: 3, x: 1, y: 1, z: 0, dir: 2, pixel: [0; 4], kind: 0x08, reference: 2, key: 2 };
         c.hold(Table::Obj, &obj);
         c.hold(Table::Mob, &mob);
         // Obj ref 4 and the self mob ref 4 are different atoms: lookups carry
@@ -3031,7 +3037,7 @@ mod tests {
         let (reference, key) = server.world.as_mut().unwrap().refs.ensure(Table::Mob, 900);
         assert_eq!(reference, ref_a);
         server.world.as_mut().unwrap().objects.insert(WireObject {
-            object_id: 900, appid: 3, x: 5, y: 5, z: 0, dir: 2, kind: 0x08, reference, key,
+            object_id: 900, appid: 3, x: 5, y: 5, z: 0, dir: 2, pixel: [0; 4], kind: 0x08, reference, key,
         });
         server.changed_objects.push(900);
         server.flush_object_deltas();

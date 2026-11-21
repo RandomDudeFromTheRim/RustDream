@@ -413,7 +413,7 @@ mod tests {
     use super::*;
 
     fn obj(id: u32, x: u16, y: u16, kind: u8) -> WireObject {
-        WireObject { object_id: id, appid: 3, x, y, z: 0, dir: 2, kind, reference: id, key: 1 }
+        WireObject { object_id: id, appid: 3, x, y, z: 0, dir: 2, pixel: [0; 4], kind, reference: id, key: 1 }
     }
 
     #[test]

@@ -10,6 +10,8 @@ param(
     # waitlog: wait until this file has a line matching -Pattern.
     [string]$Log,
     [string]$Pattern,
+    # Use when a single-connection relay is already listening.
+    [switch]$SkipPortCheck,
     # The never-shown desktop the client runs on.
     [string]$Desktop = 'rustyond-live'
 )
@@ -48,7 +50,7 @@ switch ($Action) {
         $theirs = @(Get-Process dreamseeker -ErrorAction SilentlyContinue | Where-Object { $mine -notcontains $_.Id })
         if ($theirs.Count) { throw "a DreamSeeker is open on the user's desktop (pid $($theirs.Id -join ',')); not starting a test client next to it" }
         $deadline = (Get-Date).AddSeconds($WaitSec)
-        $listening = $false
+        $listening = $SkipPortCheck.IsPresent
         while (-not $listening -and (Get-Date) -lt $deadline) {
             $tcp = New-Object System.Net.Sockets.TcpClient
             try { $tcp.Connect('127.0.0.1', $Port); $listening = $true } catch { Start-Sleep -Milliseconds 300 } finally { $tcp.Close() }

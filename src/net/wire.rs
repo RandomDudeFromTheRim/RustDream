@@ -25,22 +25,6 @@ pub const DIR_WEST: u8 = 8;
 pub const MAP_TOPDOWN: u16 = 0;
 pub const MAP_ISOMETRIC: u16 = 1;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct VisualKey {
-    kind: u8,
-    name: String,
-    icon: u32,
-    icon_state: String,
-    dir: u8,
-    layer_bits: u32,
-}
-
-#[derive(Clone, Debug)]
-struct Visual {
-    key: VisualKey,
-    body: Vec<u8>,
-}
-
 #[derive(Clone, Debug)]
 pub struct WireObject {
     pub object_id: u32,
@@ -49,6 +33,8 @@ pub struct WireObject {
     pub y: u16,
     pub z: u16,
     pub dir: u8,
+    /// Pixel offsets belong to the movable's in-view record.
+    pub pixel: [i16; 4],
     pub kind: u8,
     /// Wire record id in this atom's table (mob or obj), from `WireWorld::refs`.
     pub reference: u32,
@@ -308,7 +294,8 @@ struct Builder<'a, 'b> {
     /// Last body sent for each appid, so a changed appearance gets a new appid
     /// the way stock DD does instead of reusing the old one.
     old_bodies: HashMap<u32, Vec<u8>>,
-    by_key: HashMap<VisualKey, u32>,
+    /// The wire body after its appid, including the variable tail and verbs.
+    by_key: HashMap<Vec<u8>, u32>,
     /// Appids whose `0x0026` is already on the wire. Invisible objects still
     /// consume an id, but stock does not send their appearance body.
     sent_appids: HashSet<u32>,
@@ -787,24 +774,6 @@ impl<'a, 'b> Builder<'a, 'b> {
         appid
     }
 
-    fn visual_key(
-        kind: u8,
-        name: &str,
-        icon: u32,
-        icon_state: &str,
-        dir: u8,
-        layer: f32,
-    ) -> VisualKey {
-        VisualKey {
-            kind,
-            name: name.to_owned(),
-            icon,
-            icon_state: icon_state.to_owned(),
-            dir,
-            layer_bits: layer.to_bits(),
-        }
-    }
-
     fn put_visual(
         &mut self,
         appid: u32,
@@ -815,18 +784,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         dir: u8,
         layer: f32,
         verbs: &[u16],
+        vars: Option<&AppearanceVars>,
         visible: bool,
     ) -> u32 {
-        self.by_key.insert(
-            Self::visual_key(kind, &name, icon, &icon_state, dir, layer),
-            appid,
-        );
-        // Every visual key owns one body. Hidden atoms keep theirs in the
-        // snapshot too: a later viewport scroll can expose a turf whose body
-        // was outside the snapshot's original cache footprint. The login burst
-        // and resyncs filter `appearances` down to the ids they actually send.
-        // A visible reuse refreshes the cached body because `verbs` is not part
-        // of the visual key and must match the atom that is actually published.
         if self.sent_appids.contains(&appid) && !visible {
             return appid;
         }
@@ -841,8 +801,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             dir,
             layer: Some(layer),
             verbs,
+            vars,
             ..Default::default()
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
+        self.by_key.insert(body[4..].to_vec(), appid);
         if let Some(slot) = self.appearances.iter_mut().find(|(id, _)| *id == appid) {
             slot.1 = body;
         } else {
@@ -850,22 +812,6 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         self.sent_appids.insert(appid);
         appid
-    }
-
-    fn register_visual(
-        &mut self,
-        kind: u8,
-        name: String,
-        icon: u32,
-        icon_state: String,
-        dir: u8,
-        layer: f32,
-        verbs: &[u16],
-        visible: bool,
-    ) -> u32 {
-        let key = Self::visual_key(kind, &name, icon, &icon_state, dir, layer);
-        let appid = self.by_key.get(&key).copied().unwrap_or_else(|| self.alloc_appid());
-        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible)
     }
 
     /// Appearance 0 is the implicit default `/turf`. Stock only puts its
@@ -898,7 +844,9 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             None => ("turf".to_string(), 0xffff, String::new(), default_layer(0x0a)),
         };
-        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible)
+        let vars = self.default_turf_instance
+            .map(|id| atom_appearance_vars(self.vm, id)).unwrap_or_default();
+        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], vars.nonempty(), visible)
     }
 
     /// Appearance 1 is always the implicit default `/area`, even when no cell
@@ -915,6 +863,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     DIR_SOUTH,
                     default_layer(0x0b),
                     &[],
+                    None,
                     true,
                 );
             }
@@ -930,6 +879,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             DIR_SOUTH,
             default_layer(0x0b),
             &[],
+            None,
             visible,
         )
     }
@@ -971,35 +921,9 @@ impl<'a, 'b> Builder<'a, 'b> {
             wire_flags &= !0x4;
         }
         let aflags = Some(wire_flags);
-        // TILE_MOVER is compiled into a separate var bit and travels in the
-        // variable tail rather than the appearance word.
-        let tile_mover = number_any(self.vm, object_id, "appearance_flags")
-            .map(|v| (v as u32) & 0x800 != 0)
-            .unwrap_or(false);
         // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
         let screen_loc = text_any_live(self.vm, object_id, "screen_loc");
-        let render_source = text_any(self.vm, object_id, "render_source");
-        let render_target = text_any(self.vm, object_id, "render_target");
-        let pixel = [
-            hud_number(self.vm, object_id, "pixel_x").unwrap_or(0.0) as i16,
-            hud_number(self.vm, object_id, "pixel_y").unwrap_or(0.0) as i16,
-            hud_number(self.vm, object_id, "pixel_w").unwrap_or(0.0) as i16,
-            hud_number(self.vm, object_id, "pixel_z").unwrap_or(0.0) as i16,
-        ];
-        let transform = transform_any(self.vm, object_id);
-        let vars = AppearanceVars {
-            alpha: hud_number(self.vm, object_id, "alpha").map(|v| v as u8).filter(|&v| v != 255),
-            invisibility: invisibility.map(|v| v as u8).filter(|&v| v != 0),
-            pixel: (pixel != [0; 4]).then_some(pixel),
-            glide_size: hud_number(self.vm, object_id, "glide_size"),
-            transform: transform.filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-            color: color_any(self.vm, object_id).filter(|c| *c != [255, 255, 255, 255]),
-            blend_mode: hud_number(self.vm, object_id, "blend_mode").map(|v| v as u8).filter(|&v| v != 0),
-            plane: hud_number(self.vm, object_id, "plane").map(|v| v as i16).filter(|&v| v != 0),
-            tile_mover,
-            render_source: &render_source,
-            render_target: &render_target,
-        };
+        let vars = atom_appearance_vars(self.vm, object_id);
         let verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"));
         appearance(&AppearanceParams {
             template: template(kind, dir),
@@ -1054,28 +978,19 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(&appid) = self.by_object.get(&id) {
             return appid;
         }
-        let objects = self.vm.objects.borrow();
-        let Some(slot) = objects.get(id as usize) else { return 0xffff };
-        let tag = self.vm.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0x20);
-        let kind = visual_kind(self.vm, slot.class_id, tag);
-        // Structural reads must use every interned id for a built-in name, not
-        // the first one: DMBs can intern `icon` more than once, and a mapped turf
-        // with the wrong id would get icon 0xffff and render as empty space.
-        let mut name = text_of(self.vm, field_any(self.vm, id, "name"));
-        if name.is_empty() {
-            name = self.vm.class_paths.get(slot.class_id as usize)
-                .and_then(|p| p.rsplit('/').next())
-                .unwrap_or("object")
-                .to_string();
-        }
-        let icon = self.icon_ordinal(field_any(self.vm, id, "icon"));
-        let icon_state = text_of(self.vm, field_any(self.vm, id, "icon_state"));
-        let dir = num_of(field_any(self.vm, id, "dir"), 2.0) as u8;
-        let layer = num_of(field_any(self.vm, id, "layer"), default_layer(kind));
-        let verbs = verb_ids(self.vm, field_any(self.vm, id, "verbs"));
-        drop(objects);
-        let visible = self.visible_objects.contains(&id);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible);
+        let Some(mut body) = render_map_appearance(self.vm, self.resources, id, 0, false) else {
+            return 0xffff;
+        };
+        let appid = if let Some(&appid) = self.by_key.get(&body[4..]) {
+            appid
+        } else {
+            let appid = self.alloc_appid();
+            self.by_key.insert(body[4..].to_vec(), appid);
+            body[..4].copy_from_slice(&appid.to_le_bytes());
+            self.appearances.push((appid, body));
+            self.sent_appids.insert(appid);
+            appid
+        };
         self.by_object.insert(id, appid);
         appid
     }
@@ -1259,6 +1174,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
                             y: y as u16,
                             z: z as u16,
                             dir,
+                            pixel: pixel_offsets(vm, id),
                             kind,
                         };
                         if Some(id) == preview {
@@ -1281,6 +1197,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         y: (height / 2).saturating_sub(1),
         z: 0,
         dir: DIR_SOUTH,
+        pixel: [0; 4],
         kind: 0x08,
     });
 
@@ -1487,6 +1404,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         DIR_SOUTH,
         0.0,
         &client_verbs,
+        None,
         true,
     );
     // Stock reserves two ids between the client and the player's boot
@@ -1507,6 +1425,11 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         reserved_flags(vm)
     };
     let short = short_label(0x08, &player_state, &player_name);
+    let vars = if player.object_id != 0 {
+        atom_appearance_vars(vm, player.object_id)
+    } else {
+        AppearanceVars::default()
+    };
     let player_body = appearance(&AppearanceParams {
         template: world::APP_MOB,
         id: player_appid,
@@ -1518,6 +1441,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         layer: Some(player_layer),
         verbs: &player_verbs,
         aflags: Some(player_flags),
+        vars: vars.nonempty(),
         ..Default::default()
     }).unwrap_or_else(|| world::APP_MOB.to_vec());
     builder.appearances.push((player_appid, player_body));
@@ -1598,22 +1522,33 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     }
 }
 
-/// Resolve a VM icon var to the ordinal used in a `0x0026` body.
-fn icon_ordinal_value(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
-    let Some(value) = value else { return 0xffff };
-    if !matches!(value.tag, 0x0c | 0x27) {
-        return 0xffff;
+pub(crate) fn pixel_offsets(vm: &Vm<'_>, object_id: u32) -> [i16; 4] {
+    [
+        hud_number(vm, object_id, "pixel_x").unwrap_or(0.0) as i16,
+        hud_number(vm, object_id, "pixel_y").unwrap_or(0.0) as i16,
+        hud_number(vm, object_id, "pixel_w").unwrap_or(0.0) as i16,
+        hud_number(vm, object_id, "pixel_z").unwrap_or(0.0) as i16,
+    ]
+}
+
+fn atom_appearance_vars(vm: &Vm<'_>, object_id: u32) -> AppearanceVars {
+    let pixel = pixel_offsets(vm, object_id);
+    let transform = transform_any(vm, object_id);
+    let invisibility = number_any(vm, object_id, "invisibility");
+    AppearanceVars {
+        alpha: hud_number(vm, object_id, "alpha").map(|v| v as u8).filter(|&v| v != 255),
+        invisibility: invisibility.map(|v| v as u8).filter(|&v| v != 0),
+        pixel: (pixel != [0; 4]).then_some(pixel),
+        glide_size: hud_number(vm, object_id, "glide_size"),
+        transform: transform.filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        color: color_any(vm, object_id).filter(|c| *c != [255, 255, 255, 255]),
+        blend_mode: hud_number(vm, object_id, "blend_mode").map(|v| v as u8).filter(|&v| v != 0),
+        plane: hud_number(vm, object_id, "plane").map(|v| v as i16).filter(|&v| v != 0),
+        tile_mover: number_any(vm, object_id, "appearance_flags")
+            .map(|v| (v as u32) & 0x800 != 0).unwrap_or(false),
+        render_source: text_any(vm, object_id, "render_source"),
+        render_target: text_any(vm, object_id, "render_target"),
     }
-    let crc = if value.data & 0x8000_0000 != 0 {
-        let Some(data) = vm.icon_store.resource(value.data) else { return 0xffff };
-        res_id(data.as_ref())
-    } else {
-        let Some(key) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
-            return 0xffff;
-        };
-        key.0
-    };
-    resources.iter().position(|r| r.id == crc).map(|i| i as u32).unwrap_or(0xffff)
 }
 
 /// Build a map atom's current `0x0026` record for a live appearance change.
@@ -1627,6 +1562,16 @@ pub fn map_appearance_body(
     object_id: u32,
     appid: u32,
 ) -> Option<Vec<u8>> {
+    render_map_appearance(vm, resources, object_id, appid, true)
+}
+
+fn render_map_appearance(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    appid: u32,
+    live_update: bool,
+) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
@@ -1637,47 +1582,16 @@ pub fn map_appearance_body(
             .unwrap_or("object")
             .to_string();
     }
-    let icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
+    let icon = icon_ordinal_for(vm, resources, field_any(vm, object_id, "icon"));
     let icon_state = text_any(vm, object_id, "icon_state");
     let dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
     let layer = number_any(vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
     let short = short_label(kind, &icon_state, &name);
     let verbs = verb_ids(vm, field_any(vm, object_id, "verbs"));
-    let render_source = text_any(vm, object_id, "render_source");
-    let render_target = text_any(vm, object_id, "render_target");
-    let pixel = [
-        hud_number(vm, object_id, "pixel_x").unwrap_or(0.0) as i16,
-        hud_number(vm, object_id, "pixel_y").unwrap_or(0.0) as i16,
-        hud_number(vm, object_id, "pixel_w").unwrap_or(0.0) as i16,
-        hud_number(vm, object_id, "pixel_z").unwrap_or(0.0) as i16,
-    ];
-    let transform = transform_any(vm, object_id);
-    let invisibility = number_any(vm, object_id, "invisibility");
-    let vars = AppearanceVars {
-        alpha: hud_number(vm, object_id, "alpha").map(|v| v as u8).filter(|&v| v != 255),
-        invisibility: invisibility.map(|v| v as u8).filter(|&v| v != 0),
-        pixel: (pixel != [0; 4]).then_some(pixel),
-        glide_size: hud_number(vm, object_id, "glide_size"),
-        transform: transform.filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-        color: color_any(vm, object_id).filter(|c| *c != [255, 255, 255, 255]),
-        blend_mode: hud_number(vm, object_id, "blend_mode").map(|v| v as u8).filter(|&v| v != 0),
-        plane: hud_number(vm, object_id, "plane").map(|v| v as i16).filter(|&v| v != 0),
-        tile_mover: number_any(vm, object_id, "appearance_flags")
-            .map(|v| (v as u32) & 0x800 != 0).unwrap_or(false),
-        render_source: &render_source,
-        render_target: &render_target,
-    };
-    let has_vars = vars.alpha.is_some()
-        || vars.invisibility.is_some()
-        || vars.pixel.is_some()
-        || vars.glide_size.is_some()
-        || vars.transform.is_some()
-        || vars.color.is_some()
-        || vars.blend_mode.is_some()
-        || vars.plane.is_some()
-        || vars.tile_mover
-        || !render_source.is_empty()
-        || !render_target.is_empty();
+    let mut vars = atom_appearance_vars(vm, object_id);
+    if matches!(kind, 0x08 | 0x09) {
+        vars.pixel = None;
+    }
     appearance(&AppearanceParams {
         template: template(kind, dir),
         id: appid,
@@ -1690,8 +1604,8 @@ pub fn map_appearance_body(
         verbs: &verbs,
         // The obstacle template carries a direction bit that stock's live map
         // `/obj` appearances do not set; captured adds use the plain atom flags.
-        aflags: (kind == 0x09).then_some(0x04),
-        vars: has_vars.then_some(&vars),
+        aflags: (live_update && kind == 0x09).then_some(0x04),
+        vars: vars.nonempty(),
         ..Default::default()
     })
 }
@@ -1823,6 +1737,7 @@ pub fn live_mob_appearance(
         .map(|value| value as u32)
         .unwrap_or(6);
     let short = short_label(0x08, &icon_state, &name);
+    let vars = atom_appearance_vars(vm, mob);
     appearance(&AppearanceParams {
         template: world::APP_MOB,
         id: appid,
@@ -1834,6 +1749,7 @@ pub fn live_mob_appearance(
         layer: Some(layer),
         verbs: &verbs,
         aflags: Some(flags),
+        vars: vars.nonempty(),
         ..Default::default()
     })
 }
@@ -2809,7 +2725,10 @@ fn record_frames(items: &[&WireObject]) -> Vec<Vec<u8>> {
             }
             w.u8(chunk.len() as u8);
             for o in chunk {
-                w.u32le(o.reference).u16le(o.key).u16le(0).u16le(0).u16le(0).u16le(0);
+                w.u32le(o.reference).u16le(o.key);
+                for offset in o.pixel {
+                    w.u16le(offset as u16);
+                }
             }
             w.u8(0).u8(0).u8(0).u8(0).u8(0);
             w.into_vec()
@@ -2965,7 +2884,7 @@ mod tests {
             view_h: 13,
             turf_appids: vec![0xffff; 144],
             area_appids: vec![(0, 1)],
-            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, pixel: [0; 4], kind: 8 },
             base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
@@ -2988,7 +2907,7 @@ mod tests {
             view_h: 17,
             turf_appids: vec![0xffff; 25 * 32],
             area_appids: vec![(0, 1)],
-            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
+            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 8, x: 7, y: 22, z: 0, dir: 2, pixel: [0; 4], kind: 8 },
             base_appid: 8,
             player_apps: HashMap::from([(DIR_SOUTH, 8)]),
             client_appid: 4,
@@ -3019,7 +2938,7 @@ mod tests {
             view_h: 15,
             turf_appids: vec![0xffff; 144],
             area_appids: vec![(0, 1)],
-            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, pixel: [0; 4], kind: 8 },
             base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
@@ -3070,7 +2989,7 @@ mod tests {
             area_appids: Vec::new(),
             player: WireObject {
                 object_id: 0, reference: 0, key: 1, appid: 0,
-                x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
+                x: 0, y: 0, z: 0, dir: DIR_SOUTH, pixel: [0; 4], kind: 0x08,
             },
             base_appid: 0,
             player_apps: HashMap::new(),
@@ -3114,10 +3033,10 @@ mod tests {
                 x: 8,
                 y: 5,
                 z: 0,
-                dir: DIR_SOUTH,
+                dir: DIR_SOUTH, pixel: [0; 4],
                 kind: 0x09,
             }]),
-            player: WireObject { object_id: 0, reference: 0, key: 2, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
+            player: WireObject { object_id: 0, reference: 0, key: 2, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, pixel: [0; 4], kind: 0x08 },
             base_appid: 7,
             player_apps: HashMap::from([
                 (DIR_NORTH, 10),
@@ -3178,7 +3097,7 @@ mod tests {
                 x: (i % 20) as u16,
                 y: (i / 20) as u16,
                 z: 0,
-                dir: DIR_SOUTH,
+                dir: DIR_SOUTH, pixel: [0; 4],
                 kind,
                 reference: i,
                 key: (i + 1) as u16,
