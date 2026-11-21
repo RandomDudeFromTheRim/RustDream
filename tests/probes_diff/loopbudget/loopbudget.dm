@@ -2,7 +2,7 @@
 // A proc that takes 0x100000 loop back-jumps without `set background` gets
 // dd.exe's "Infinite loop suspected" warning, becomes a background proc and
 // parks once; events already due this tick (a spawn(0)) run before it resumes.
-// Our --exec driver runs t1/t3/t4 as two-step sequences (run_diff.ps1 $seqSpecs).
+// Our --exec driver runs t1/t3/t4/t5 as step sequences (run_diff.ps1 $seqSpecs).
 
 /world
 	name = "loopbudget probe"
@@ -23,7 +23,7 @@ var/global/out = ""
 /proc/lb_go()
 	out = ""
 	spawn(0) peek("s0")
-	var/r = spin(3000000)
+	var/r = spin(1100000)
 	out += "done=[r];"
 
 /proc/lb_get()
@@ -77,3 +77,26 @@ var/global/wout = ""
 /proc/t4()
 	b_go()
 	return lb_get()
+
+// A background loop that runs for a second or two of wall time: does
+// world.time move while it spins (the proc gives the tick back when its slice
+// runs out)? 20 because rustyond's timeofday moves in whole seconds.
+var/global/bw = ""
+
+/proc/bwait()
+	set background = 1
+	var/start = world.time
+	var/until = world.timeofday + 20
+	while (world.timeofday < until)
+		;
+	return world.time > start
+
+/proc/bw_go()
+	bw = "advanced=[bwait()]"
+
+/proc/bw_get()
+	return bw
+
+/proc/t5()
+	bw_go()
+	return bw_get()

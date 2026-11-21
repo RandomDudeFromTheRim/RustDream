@@ -483,8 +483,6 @@ fn dispatch_topics(
     }
 }
 
-/// Run decoded arrow-key steps through the VM's real movement chain, then tell
-/// each client where its mob actually ended up.
 /// Run client commands the queue released, in order, then let the procs they
 /// woke run.
 fn run_commands(
@@ -505,6 +503,8 @@ fn run_commands(
     vm.drain();
 }
 
+/// Run decoded arrow-key steps through the VM's real movement chain, then tell
+/// each client where its mob actually ended up.
 fn dispatch_moves(
     vm: &Vm<'_>,
     moves: Vec<net::server::MoveIntent>,
@@ -2841,11 +2841,12 @@ fn run() {
         tile_h,
         map_format,
         next_object_creation: Cell::new(next_created),
-        loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
-        cpu: Cell::new(0.0),
-        map_cpu: Cell::new(0.0),
-        cpu_id: strings.iter().position(|s| s == "cpu").map_or(u32::MAX, |i| i as u32),
-        map_cpu_id: strings.iter().position(|s| s == "map_cpu").map_or(u32::MAX, |i| i as u32),
+        ticker: runtime::TickerWorld {
+            loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
+            cpu_id: strings.iter().position(|s| s == "cpu").map_or(u32::MAX, |i| i as u32),
+            map_cpu_id: strings.iter().position(|s| s == "map_cpu").map_or(u32::MAX, |i| i as u32),
+            ..Default::default()
+        },
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -3294,23 +3295,26 @@ fn run() {
                         flush_outbound(&mut server, &vm);
                     }
                     // Movement keys and verbs are commands: one regular command
-                    // per client per tick, `set instant` verbs any time.
-                    for step in server.take_moves() {
-                        commands.push(commands::Command::Move(step), false);
-                    }
-                    for verb in server.take_verbs() {
-                        let instant = vm.procs.get(verb.id as usize).is_some_and(ProcInfo::is_instant);
-                        commands.push(commands::Command::Verb(verb), instant);
+                    // per client per tick, `set instant` verbs any time, each
+                    // client's in the order it sent them. What they change goes
+                    // out with the next tick's map information, as in dd.exe.
+                    for command in server.take_commands() {
+                        let instant = match &command {
+                            commands::Command::Verb(verb) => {
+                                vm.procs.get(verb.id as usize).is_some_and(ProcInfo::is_instant)
+                            }
+                            commands::Command::Move(_) => false,
+                        };
+                        let connection = command.connection();
+                        if !commands.push(command, instant) {
+                            eprintln!(
+                                "[rustyond] connection={connection}: more than {} commands waiting; command dropped",
+                                commands::MAX_BACKLOG
+                            );
+                        }
                     }
                     let ready = commands.take_ready();
-                    if !ready.is_empty() {
-                        run_commands(&vm, &mut server, ready, &verb_proc_ids);
-                        flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server, &wire_resources);
-                        refresh_client_huds(&vm, &mut server, &wire_resources);
-                        flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
-                    }
+                    run_commands(&vm, &mut server, ready, &verb_proc_ids);
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);

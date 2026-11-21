@@ -42,11 +42,16 @@ Preferences menu verbs are never registered.
 Verb dispatch now checks what dd.exe checks (`runtime/ticker.rs`): the src must have
 the verb in `verbs` and be within its `set src` range, and a `set src =` verb takes its
 src from that range, so mob verbs (default `src = usr`) run on the client's current mob
-whatever src ref the client cached. Each argument is checked against its `as` type and
-atom `in` clause. Still missing: `in list(...)` argument pools, file/icon/sound
-uploads, and whatever dd.exe sends the client when it refuses a command (rustyond only
-logs `[verb] ... refused`). Object verbs still resolve through the wire ref map and need
-a capture of their `0x0002` src refs.
+whatever src ref the client cached; with no `set src`, a verb defined on `/atom` or
+`/atom/movable` takes the default of the object it runs on. Each argument is checked
+against its `as` type and atom pool (its `in` clause, or `view()` without one). Verbs
+and movement keys reach the tick's command queue in the order the client sent them;
+their map changes go out at the next tick's flush. Still missing: `in list(...)`
+argument pools, file/icon/sound uploads, the random choice among several `set src =`
+candidates, and whatever dd.exe sends the client when it refuses a command (rustyond
+only logs `[verb] ... refused`). None of the refusals is compared with dd.exe yet; the
+live kit is the place to do it. Object verbs still resolve through the wire ref map and
+need a capture of their `0x0002` src refs.
 
 ### P1 — viewport eye position is guessed for large worlds
 

@@ -119,7 +119,7 @@ impl<'a> Vm<'a> {
             tries: Vec::new(),
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
-            loop_slice: LoopSlice::new(false, self.world.loop_budget),
+            loop_slice: LoopSlice::new(false, self.world.ticker.loop_budget),
         }
     }
 }

@@ -1171,6 +1171,11 @@ impl<'a> Vm<'a> {
                     let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
                     let mut spawned = f.clone();
                     spawned.detached_spawn = true;
+                    // A spawned body starts its own loop budget, as a new frame does.
+                    spawned.loop_slice = LoopSlice::new(
+                        self.procs.get(self.cur_proc.get()).is_some_and(ProcInfo::is_background),
+                        self.world.ticker.loop_budget,
+                    );
                     // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
                     spawned.tries.clear();
                     if delay < 0.0 {

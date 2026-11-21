@@ -405,7 +405,7 @@ impl<'a> Vm<'a> {
             self.suspended.set(false);
             // A background frame gets a fresh slice and deadline each time it resumes.
             if c.f.loop_slice.background {
-                c.f.loop_slice = super::state::LoopSlice::background_now();
+                c.f.loop_slice = c.f.loop_slice.resumed();
             }
             // Suspended outer frames' `try` blocks still cover this frame's callees.
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();

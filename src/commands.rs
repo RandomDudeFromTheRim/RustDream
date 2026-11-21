@@ -6,17 +6,19 @@
 //! at once when its client still has this tick's regular command free;
 //! otherwise it waits in order and runs in a later tick after the sleepers
 //! (DM reference: `instant` verb setting, `world/Tick`, `world.tick_usage`).
-//! Movement keys are regular commands.
+//! Movement keys are regular commands. The server hands over each poll's
+//! verbs and steps in arrival order (`Server::take_commands`).
+//!
+//! A client's backlog is capped at `MAX_BACKLOG` waiting commands; further
+//! commands are dropped with a `[rustyond]` diagnostic. dd.exe's own limit (if
+//! any) is not pinned.
 
 use std::collections::{HashSet, VecDeque};
 
-use crate::net::server::{MoveIntent, VerbInvocation};
+pub(crate) use crate::net::server::ClientCommand as Command;
 
-#[derive(Debug)]
-pub(crate) enum Command {
-    Move(MoveIntent),
-    Verb(VerbInvocation),
-}
+/// Most commands one client may have waiting (rustyond's limit).
+pub(crate) const MAX_BACKLOG: usize = 64;
 
 impl Command {
     pub(crate) fn connection(&self) -> u64 {
@@ -36,13 +38,17 @@ pub(crate) struct CommandQueue {
 }
 
 impl CommandQueue {
-    /// Queue a command; `instant` marks a `set instant` verb.
-    pub(crate) fn push(&mut self, command: Command, instant: bool) {
+    /// Queue a command; `instant` marks a `set instant` verb. Returns false
+    /// (and drops the command) when its client already has `MAX_BACKLOG`
+    /// commands waiting.
+    pub(crate) fn push(&mut self, command: Command, instant: bool) -> bool {
         let conn = command.connection();
         match self.queues.iter_mut().find(|(c, _)| *c == conn) {
+            Some((_, q)) if q.len() >= MAX_BACKLOG => return false,
             Some((_, q)) => q.push_back((command, instant)),
             None => self.queues.push((conn, VecDeque::from([(command, instant)]))),
         }
+        true
     }
 
     /// A new tick: every client gets one regular command again.
@@ -83,6 +89,7 @@ impl CommandQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::server::MoveIntent;
 
     fn step(connection: u64, dir: u8) -> Command {
         Command::Move(MoveIntent { connection, dir })
@@ -133,5 +140,19 @@ mod tests {
         q.push(step(1, 2), false);
         assert!(q.take_ready().is_empty());
         assert!(!q.is_empty());
+    }
+
+    #[test]
+    fn backlog_is_capped_per_client() {
+        let mut q = CommandQueue::default();
+        for _ in 0..MAX_BACKLOG {
+            assert!(q.push(step(1, 1), false));
+        }
+        assert!(!q.push(step(1, 2), false));
+        // Another client's queue is separate.
+        assert!(q.push(step(2, 1), false));
+        // Running one frees a slot.
+        assert_eq!(q.take_ready().len(), 2);
+        assert!(q.push(step(1, 4), false));
     }
 }

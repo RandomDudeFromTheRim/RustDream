@@ -147,16 +147,35 @@ pub(crate) struct WorldState {
     /// `new /turf/...` allocates a new number even though it reuses the slot.
     /// The wire layer needs this order to match stock appearance ids.
     pub(crate) next_object_creation: Cell<u32>,
+    /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
+    pub(crate) ticker: TickerWorld,
+}
+
+/// The tick loop's world state. `Default` is a world with dd.exe's loop
+/// checks on and no `cpu`/`map_cpu` var ids.
+pub(crate) struct TickerWorld {
     /// Back-jumps a non-background frame may take before dd.exe's "Infinite
     /// loop suspected" switch: `LOOP_BUDGET`, or `u32::MAX` when the DMB was
     /// compiled with `loop_checks = 0` (world header flag bit 1).
     pub(crate) loop_budget: u32,
     /// `world.cpu` and `world.map_cpu`, measured by the serve loop over the
-    /// last tick period (`runtime/ticker.rs`).
+    /// last tick period.
     pub(crate) cpu: Cell<f32>,
     pub(crate) map_cpu: Cell<f32>,
     pub(crate) cpu_id: u32,
     pub(crate) map_cpu_id: u32,
+}
+
+impl Default for TickerWorld {
+    fn default() -> Self {
+        Self {
+            loop_budget: LOOP_BUDGET,
+            cpu: Cell::new(0.0),
+            map_cpu: Cell::new(0.0),
+            cpu_id: u32::MAX,
+            map_cpu_id: u32::MAX,
+        }
+    }
 }
 
 /// dd.exe's per-frame loop budget: 0x100000 back-jumps (measured: a spinning
@@ -165,11 +184,22 @@ pub(crate) const LOOP_BUDGET: u32 = 0x10_0000;
 
 /// A frame's loop slice. A background frame gets 10 back-jumps at a time and
 /// keeps refilling them until 50 ms of wall time have passed, then parks.
+/// `Default` is a fresh foreground frame under dd.exe's default budget.
 #[derive(Clone, Copy)]
 pub(crate) struct LoopSlice {
     pub(crate) left: u32,
     pub(crate) background: bool,
     pub(crate) deadline: Option<Instant>,
+    /// The tick in which this frame last parked on its loop budget. A frame
+    /// parks for the same tick once; a second park in that tick waits for
+    /// the next one, so a never-ending background loop cannot hold the tick.
+    pub(crate) parked_tick: Option<u64>,
+}
+
+impl Default for LoopSlice {
+    fn default() -> Self {
+        Self::new(false, LOOP_BUDGET)
+    }
 }
 
 impl LoopSlice {
@@ -180,17 +210,24 @@ impl LoopSlice {
         if background {
             Self::background_now()
         } else {
-            Self { left: budget, background: false, deadline: None }
+            Self { left: budget, background: false, deadline: None, parked_tick: None }
         }
     }
 
-    /// A fresh background slice, as when a background frame starts or resumes.
+    /// A fresh background slice, as when a background frame starts.
     pub(crate) fn background_now() -> Self {
         Self {
             left: Self::BACKGROUND_SLICE,
             background: true,
             deadline: Some(Instant::now() + Self::BACKGROUND_TIME),
+            parked_tick: None,
         }
+    }
+
+    /// A background frame resuming: a fresh slice and deadline, keeping the
+    /// tick it last parked in.
+    pub(crate) fn resumed(self) -> Self {
+        Self { parked_tick: self.parked_tick, ..Self::background_now() }
     }
 }
 
@@ -286,8 +323,8 @@ impl WorldState {
                 Val::num((elapsed / lag_ms * 100.0) as f32)
             }
             id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
-            id if id == self.cpu_id => Val::num(self.cpu.get()),
-            id if id == self.map_cpu_id => Val::num(self.map_cpu.get()),
+            id if id == self.ticker.cpu_id => Val::num(self.ticker.cpu.get()),
+            id if id == self.ticker.map_cpu_id => Val::num(self.ticker.map_cpu.get()),
             id if id == self.log_id => self.log.get(),
             id if id == self.maxz_id => Val::num(self.grid.borrow().dimensions.2 as f32),
             _ => self

@@ -551,7 +551,7 @@ impl<'a> Vm<'a> {
             dbg_line: 0,
             loop_slice: LoopSlice::new(
                 self.procs.get(idx).is_some_and(ProcInfo::is_background),
-                self.world.loop_budget,
+                self.world.ticker.loop_budget,
             ),
         };
         self.call_stack.borrow_mut().push(idx);
