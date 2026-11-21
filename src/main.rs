@@ -2015,26 +2015,32 @@ fn run() {
                         }
                     }
                 }
-                if h.vgen >= 516 {
-                    if c.icon != 0xFFFF {
-                        map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
-                    }
-                    if c.icon_state != 0xFFFF {
-                        map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
-                    }
-                    if c.layer.is_finite() {
-                        map.insert(layer_id, Val::num(c.layer));
-                    }
+                // Every class record carries icon, icon_state and (GEN >= 267) layer.
+                if c.icon != 0xFFFF {
+                    map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
+                }
+                if c.icon_state != 0xFFFF {
+                    map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                }
+                if c.layer.is_finite() {
+                    map.insert(layer_id, Val::num(c.layer));
                 }
             }
             // class_paths comes from the primary layout; when only the fallback layout
             // parsed (small map-less worlds), it is empty, so look it up checked.
-            if h.vgen >= 516
-                && class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
+            if class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
             {
                 let name = l.class_list[i].obj_name;
                 if (name as usize) < strings.len() {
                     map.insert(name_id, Val { tag: 0x06, data: name });
+                }
+                // desc, text and suffix are string ids in the record too (0xFFFF: none).
+                let c = &l.class_list[i];
+                for (var, sid) in [("desc", c.desc), ("text", c.text), ("suffix", c.suffix)] {
+                    let id = id_of(var);
+                    if id != 0xFFFF && (sid as usize) < strings.len() {
+                        map.insert(id, Val { tag: 0x06, data: sid });
+                    }
                 }
                 let flags = l.class_list[i].atom_flags;
                 for (id, mask) in [(density_id, 2), (opacity_id, 1)] {

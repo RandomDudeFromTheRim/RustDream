@@ -85,12 +85,17 @@ id maptext and two u16, plus two more u16 at compat >= 508; id suffix; flags (u3
 GEN >= 306, else u8) and a second u32 at compat >= 514; ids verbs, procs, initializer,
 initialized vars, var table, and one more id at compat >= 514; f32 layer (GEN >= 267);
 compat >= 500: u8 flag, then 6 f32 when set (transform); compat >= 509: u8 flag, then 20 f32
-when set (colour matrix); id var overrides (GEN >= 306). Both 516 profiles below are this
-order at compat >= 514.
+when set (colour matrix); id var overrides (GEN >= 306). rustyond reads every file this way
+(`parse_class_generic` in `src/format/layout.rs`); the two 516 profiles below are the byte
+maps that order gives at compat >= 514. A GEN 515 world, or a GEN 514 world with RHS 514,
+has the same entries; a GEN 514 world with RHS 468 has neither maptext nor transform,
+colour, high flags or extra id. `tools/scripts/dmb_rewrite.py` rewrites a world to any of
+these shapes and `tools/scripts/dmb_versions.py` runs the probe suite on dd.exe and
+rustyond with them.
 
 ### Large 516 profile
 
-Selected when `large && GEN >= 516` and class compat >= 514. A fixed **88-byte** entry
+A large-id file with class compat >= 514. A fixed **88-byte** entry
 (`0x58`), longer by:
 
 - `+4` when `dmSpecialType` (byte `+0x19`) is `0x0F` (call that `shift`; every offset from
@@ -124,7 +129,7 @@ the mobtype count. Fields the parser reads:
 
 ### Narrow 516 profile
 
-Selected when `GEN >= 516 && !large` and class compat >= 514 (`parse_class_small_516`). A
+A narrow file with class compat >= 514. A
 **56-byte** entry, plus 4 when `dmSpecialType == 0x0F` (again `shift`), 24 when the transform
 byte at `+0x34+shift` is set and 80 when the colour-matrix byte after it is set:
 
@@ -136,8 +141,8 @@ byte at `+0x34+shift` is set and 80 when the colour-matrix byte after it is set:
 | `+0x0C` | u8 | dir |
 | `+0x0D` | u8 | dmSpecialType |
 | `+0x1C+shift` | u32 | atom flags word (`& 0xFF`: opacity/density) |
-| `+0x24+shift` | u16 | var_table (usually `0xFFFF`) |
-| `+0x26+shift` | u16 | initialized_vars |
+| `+0x24+shift` | u16 | verbs id array (not read) |
+| `+0x26+shift` | u16 | procs id array (not read) |
 | `+0x28+shift` | u16 | **initializer**: a generated proc id, not a var table. Its code builds list-valued defaults and must run before `New()` |
 | `+0x2A+shift` | u16 | **overrides** list id |
 | `+0x2C+shift` | u16 | **var_list** (own-variable defaults) list id |
@@ -145,9 +150,9 @@ byte at `+0x34+shift` is set and 80 when the colour-matrix byte after it is set:
 | `+0x34+shift` / `+0x35+shift` | u8 / u8 | transform / colour-matrix flags (the second follows the transform floats) |
 | last 2 bytes (`+0x36+shift` without either block) | u16 | wire_defaults (DD's var overrides): a second defaults list (e.g. `glide_size`) that the network layer sends but object initialisation must not apply |
 
-The bytes `+0x0E..+0x1B` (text, maptext, suffix) and `+0x20..+0x23` (high flags word) are not
-otherwise used. Files outside both profiles (GEN < 516, or class compat < 514) are read in
-DD's field order above (`parse_class_generic`); that is how 514- and 515-built worlds load.
+`+0x0E` is text and `+0x1A` suffix (applied like the name); maptext (`+0x10..+0x19`), the
+high flags word (`+0x20`) and the extra id (`+0x2E`) are read past. Narrow records keep
+`var_table` at 0xFFFF and `initialized_vars` equal to `overrides`.
 
 ### Resolving a class's initial variables
 

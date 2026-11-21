@@ -32,6 +32,8 @@ __pycache__/
 /tests/probes_diff/*/dd_stderr.txt
 /tests/probes_diff/*/compile_stdout.txt
 /tests/probes_diff/*/compile_stderr.txt
+/tests/probes_diff/*/rewrite_stdout.txt
+/tests/probes_diff/*/rewrite_stderr.txt
 /tests/probes_diff/*/ours_log.txt
 /tests/probes_diff/results.tsv
 /tests/opendream/oracle.tsv

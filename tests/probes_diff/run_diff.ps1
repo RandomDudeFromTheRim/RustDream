@@ -25,8 +25,14 @@
   -Build picks the runtime build (target\<build>\byond-dmb.exe); `-Build fast`
   uses the quick-to-rebuild `cargo build --profile fast` binary. -RuntimePath overrides.
 
+  -DmbRewrite "<GEN> <LHS> [<RHS>]" rewrites each compiled world with
+  tools/scripts/dmb_rewrite.py as if that older compiler had written it (dd.exe 516 loads
+  514/515 worlds), then runs both dd.exe and rustyond on the result. A probe the tool
+  cannot rewrite losslessly gets one REWRITE_SKIP row. The spec is part of the oracle key.
+
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -DmbRewrite "514 514 468"
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -Probe controlflow
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -ReuseOracle -Build fast
 #>
@@ -42,6 +48,8 @@ param(
     [int]$OursTimeoutSec = 30,
     # Print only the summary and the failing checks (per-check lines are skipped).
     [switch]$Quiet,
+    # Rewrite compiled worlds to another GEN / min compatibility ("514 514 468").
+    [string]$DmbRewrite,
     # Internal: a parallel child writes its rows here instead of results.tsv.
     [string]$RowsPath
 )
@@ -109,6 +117,7 @@ function Get-ProbeKey([string]$name) {
     $buf = [System.IO.MemoryStream]::new()
     $add = { param([byte[]]$b) $buf.Write($b, 0, $b.Length) }
     & $add ([System.Text.Encoding]::UTF8.GetBytes("byond=$byondBanner`n"))
+    if ($DmbRewrite) { & $add ([System.Text.Encoding]::UTF8.GetBytes("rewrite=$DmbRewrite`n")) }
     $files = @()
     if ($probeSources.ContainsKey($name)) { $files = @($probeSources[$name] | Sort-Object) }
     foreach ($rel in $files) {
@@ -175,7 +184,20 @@ function Compile-Probe([string]$dir, [string]$name) {
     $r = Invoke-Native -File $dmExe -Argv @("$name.dme") -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec 120
     $txt = ((Get-Text $so) + "`n" + (Get-Text $se))
     $ok = (Test-Path -LiteralPath $dmb) -and -not $r.TimedOut
-    return [pscustomobject]@{ Ok = $ok; Text = $txt; ExitCode = $r.ExitCode; Dmb = $dmb }
+    $skip = $null
+    if ($ok -and $DmbRewrite) {
+        $nums = @($DmbRewrite -split '\s+' | Where-Object { $_ })
+        $tool = Join-Path $repoRoot 'tools\scripts\dmb_rewrite.py'
+        $wso = Join-Path $dir 'rewrite_stdout.txt'
+        $wse = Join-Path $dir 'rewrite_stderr.txt'
+        $argv = @('-I', "`"$tool`"", "`"$dmb`"", '--gen', $nums[0], '--compat', "`"$(($nums | Select-Object -Skip 1) -join ' ')`"")
+        $w = Invoke-Native -File 'python' -Argv $argv -WorkDir $dir -StdOut $wso -StdErr $wse -TimeoutSec 120
+        $wtxt = ((Get-Text $wso) + (Get-Text $wse)).Trim()
+        # Start-Process may not report the exit code, so go by the tool's own lines.
+        if ($wtxt -match 'cannot rewrite losslessly') { $skip = $wtxt }
+        elseif ($wtxt -notmatch '(?m)^dmb_rewrite: GEN ') { $ok = $false; $txt += "`nrewrite error: $wtxt" }
+    }
+    return [pscustomobject]@{ Ok = $ok; Text = $txt; ExitCode = $r.ExitCode; Dmb = $dmb; RewriteSkip = $skip }
 }
 
 function Invoke-Oracle([string]$dir, [string]$name) {
@@ -395,6 +417,7 @@ if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
                 '-OracleTimeoutSec', $OracleTimeoutSec, '-OursTimeoutSec', $OursTimeoutSec)
             if ($ReuseOracle) { $childArgs += '-ReuseOracle' }
             if ($NoOurs) { $childArgs += '-NoOurs' }
+            if ($DmbRewrite) { $childArgs += @('-DmbRewrite', "`"$DmbRewrite`"") }
             $p = Start-Process -FilePath $psExe -ArgumentList $childArgs -NoNewWindow -PassThru `
                 -RedirectStandardOutput $log -RedirectStandardError "$log.err"
             $running[$pd.Name] = [pscustomobject]@{ Process = $p; Rows = $rows; Log = $log }
@@ -448,6 +471,11 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         continue
     }
     Say "  compiled ok    $compileTail"
+    if ($cmp.RewriteSkip) {
+        Say "  rewrite skipped: $($cmp.RewriteSkip)" -ForegroundColor Yellow
+        $table.Add([pscustomobject]@{ Probe = $name; Check = '<rewrite>'; Status = 'REWRITE_SKIP'; Oracle = ''; Ours = ''; Note = (Shorten $cmp.RewriteSkip) })
+        continue
+    }
 
     # --- 2. oracle ---
     $probeKey = Get-ProbeKey $name
