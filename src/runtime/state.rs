@@ -1773,10 +1773,10 @@ pub(crate) struct Vm<'a> {
     pub(crate) savefiles: RefCell<HashMap<u32, HashMap<String, Val>>>,
     /// The path each `/savefile` was created with.
     pub(crate) savefile_paths: RefCell<HashMap<u32, String>>,
-    /// The most recent savefile subscript, as `(object, key)`. `Index` produces
-    /// a plain value, so the following `<<`/`>>`/`ExportText` reads the slot
-    /// from here.
-    pub(crate) last_savefile_slot: RefCell<Option<(u32, String)>>,
+    /// The most recent savefile `Index`, as `(object, key, frame address, stack
+    /// position of the pushed value)`. `Index` produces a plain value, so the
+    /// `<<`/`>>` that consumes that exact stack slot reads the binding from here.
+    pub(crate) last_savefile_slot: RefCell<Option<(u32, String, usize, usize)>>,
     /// `world.SetConfig` storage: config set -> parameter -> value.
     pub(crate) config_sets: RefCell<HashMap<String, HashMap<String, Val>>>,
     pub(crate) class_inits: Vec<u32>,

@@ -1849,6 +1849,11 @@ impl<'a> Vm<'a> {
                     let index = stack.pop().unwrap_or(Val::null());
                     let container = stack.pop().unwrap_or(Val::null());
                     let value = self.index_value(f, container, index);
+                    if self.is_savefile(container) {
+                        let key = self.render_val(&index);
+                        *self.last_savefile_slot.borrow_mut() =
+                            Some((container.data, key, f as *const Frame as usize, stack.len()));
+                    }
                     stack.push(value);
                 }
                 0x1f | 0x20 => {
@@ -2436,11 +2441,9 @@ impl<'a> Vm<'a> {
                     } else if self.builtin_types.borrow().get(&lst.data)
                         .is_some_and(|t| t.path == "/savefile")
                     {
-                        // `F["key"]` compiles to ListGet on modern dm.exe, not to
-                        // Index (0xB0), so the savefile case belongs here. Reading
-                        // also records the slot for a following `>>` / ExportText.
+                        // A plain `F["key"]` read compiles to ListGet on dm.exe 516;
+                        // only `F["key"] <<`/`>>` use Index and bind the slot.
                         let key = self.render_val(&idx);
-                        *self.last_savefile_slot.borrow_mut() = Some((lst.data, key.clone()));
                         out = self.savefile_read(lst.data, &key);
                     }
                     stack.push(out);
@@ -3527,9 +3530,10 @@ impl<'a> Vm<'a> {
                 // `f["key"] << value` stores into a savefile rather than
                 // emitting output.
                 0x03 => {
+                    let slot = self.take_savefile_slot(f, stack.len().saturating_sub(2));
                     let value = stack.pop().unwrap_or(Val::null());
                     let target = stack.pop().unwrap_or(Val::null());
-                    if let Some((savefile, key)) = self.last_savefile_slot.borrow_mut().take() {
+                    if let Some((savefile, key)) = slot {
                         self.savefile_write(savefile, &key, value);
                         continue;
                     }
@@ -3558,8 +3562,8 @@ impl<'a> Vm<'a> {
                 // `value >> f["key"]` reads a savefile entry and pushes it.
                 // `Read` (0xAF) consumes the source the `Index` produced.
                 0xaf => {
+                    let slot = self.take_savefile_slot(f, stack.len().saturating_sub(1));
                     let source = stack.pop().unwrap_or(Val::null());
-                    let slot = self.last_savefile_slot.borrow_mut().take();
                     let value = match slot {
                         Some((savefile, key)) => self.savefile_read(savefile, &key),
                         None => Val::null(),
@@ -4194,25 +4198,24 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// Resolve an `f["key"]` reference to `(savefile object, key)`.
-    ///
-    /// A savefile subscript is compiled as `Index` (0xB0), which leaves no marker
-    /// on the stack: `index_value` records the slot and the following `<<`/`>>`
-    /// consumes it.
-    fn savefile_slot(&self, value: &Val) -> Option<(u32, String)> {
-        self.last_savefile_slot.borrow().clone().filter(|_| value.tag != 0x00)
+    fn is_savefile(&self, v: Val) -> bool {
+        v.tag == 0x29 && self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == "/savefile")
+    }
+
+    /// Takes the savefile slot an `Index` left at stack position `pos` of frame `f`
+    /// (`F["k"] << x` and `F["k"] >> v` compile `F["k"]` as `Index`). A slot left
+    /// anywhere else is stale and dropped, so a plain `F["k"]` read or an unrelated
+    /// `<<` never writes into the savefile.
+    fn take_savefile_slot(&self, f: &Frame, pos: usize) -> Option<(u32, String)> {
+        let slot = self.last_savefile_slot.borrow_mut().take()?;
+        (slot.2 == f as *const Frame as usize && slot.3 == pos).then_some((slot.0, slot.1))
     }
 
     /// `container[index]` as `Index` (0xB0) reads it. A savefile answers from its
     /// key store; a list answers by 1-based position; anything else is null.
-    ///
-    /// A savefile subscript leaves no marker on the stack, so the slot is also
-    /// remembered as the most recent savefile access; the `<<`, `>>` and
-    /// `ExportText` paths consume it immediately afterwards.
     fn index_value(&self, f: &Frame, container: Val, index: Val) -> Val {
-        if container.tag == 0x29 && self.builtin_types.borrow().contains_key(&container.data) {
+        if self.is_savefile(container) {
             let key = self.render_val(&index);
-            *self.last_savefile_slot.borrow_mut() = Some((container.data, key.clone()));
             return self
                 .savefiles
                 .borrow()
