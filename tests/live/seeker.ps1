@@ -1,15 +1,22 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('start', 'shot', 'keys', 'text', 'stop', 'list', 'close')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('start', 'waitlog', 'shot', 'keys', 'text', 'stop', 'list', 'close')][string]$Action,
     [int]$Port,
     [int]$ProcId,
     [string]$Out,
     [string[]]$Keys = @(),
     [int]$HoldMs = 120,
     [string]$Title = 'Live Test',
-    [string]$Text = ''
+    [string]$Text = '',
+    # start / waitlog: how long to wait (server port, game window, log line).
+    [int]$WaitSec = 60,
+    # waitlog: wait until this file has a line matching -Pattern.
+    [string]$Log,
+    [string]$Pattern
 )
 # Drive a stock DreamSeeker for the live smoke test: start it against a port,
-# screenshot its main window, send key presses to it, stop it.
+# screenshot its main window, send key presses to it, close it. `start` waits
+# until the server accepts connections and the game window (-Title) is up, so
+# callers need no sleeps.
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
@@ -67,8 +74,31 @@ function Main-Window([int]$procId) {
 $seeker = Join-Path $(if ($env:BYOND_BIN) { $env:BYOND_BIN } else { 'C:\Program Files (x86)\BYOND\bin' }) 'dreamseeker.exe'
 switch ($Action) {
     'start' {
+        $deadline = (Get-Date).AddSeconds($WaitSec)
+        $listening = $false
+        while (-not $listening -and (Get-Date) -lt $deadline) {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            try { $tcp.Connect('127.0.0.1', $Port); $listening = $true } catch { Start-Sleep -Milliseconds 500 } finally { $tcp.Close() }
+        }
+        if (-not $listening) { throw "nothing is listening on 127.0.0.1:$Port after $WaitSec s" }
         $p = Start-Process -FilePath $seeker -ArgumentList "byond://127.0.0.1:$Port" -PassThru
-        $p.Id
+        $win = $null
+        while (-not $win -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            $win = Main-Window $p.Id
+        }
+        if ($win) { "window '$($win.Title)' up (launcher pid $($p.Id))" } else { "launched pid $($p.Id); no '$Title' window after $WaitSec s" }
+    }
+    'waitlog' {
+        # The game window appears before login finishes; wait for a server log
+        # line (for example `LIVE: login`) before sending input.
+        $deadline = (Get-Date).AddSeconds($WaitSec)
+        $hit = $null
+        while (-not $hit -and (Get-Date) -lt $deadline) {
+            $hit = Select-String -LiteralPath $Log -Pattern $Pattern -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $hit) { Start-Sleep -Milliseconds 300 }
+        }
+        if ($hit) { "found: $($hit.Line)" } else { throw "no line matching '$Pattern' in $Log after $WaitSec s" }
     }
     'list' {
         Get-Windows $ProcId | ForEach-Object { "{0} {1}x{2} '{3}'" -f $_.Handle, $_.W, $_.H, $_.Title }

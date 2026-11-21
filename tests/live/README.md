@@ -25,8 +25,16 @@ python make_dmi.py live.dmi
 Then drive the client with `seeker.ps1` (Windows; screenshots need the window
 visible on screen):
 
+> **Known problem: the helper takes the desktop's focus.** `shot`, `keys` and
+> `text` bring the game window to the front and send real keystrokes
+> (`keybd_event`/`SendKeys`), so anything the person at the machine types goes
+> into the test, and the test interrupts them. Until that is fixed (post
+> key/char messages to the window handle and capture it with `PrintWindow`, so
+> no focus is needed), only run the live test when nobody is using the machine.
+
 ```powershell
-.\seeker.ps1 -Action start -Port 26002          # launch DreamSeeker
+.\seeker.ps1 -Action start -Port 26002          # waits for the port, launches, waits for the window
+.\seeker.ps1 -Action waitlog -Log <server log> -Pattern 'LIVE: login'
 .\seeker.ps1 -Action shot -Out $env:TEMP\live.png
 .\seeker.ps1 -Action keys -Keys up,up,right      # arrow keys
 .\seeker.ps1 -Action text -Text Where           # type a command and press Enter
@@ -38,6 +46,13 @@ helper finds the game window by its title (`-Title`, default `Live Test`)
 rather than by the launched process. `close` closes the game window and then
 ends its DreamSeeker process only if that process shows no other window (so a
 pager or another game stays up); WM_CLOSE alone leaves the process running.
+
+`start` and `waitlog` replace fixed sleeps: `start` returns once the server
+accepts connections and the game window exists, `waitlog` once a server log
+line matches. The game window appears before the client has the map, and even
+`LIVE: login` is logged before the world reaches the client, so input sent
+right after it can be lost; there is no server log line yet that marks the
+world burst as delivered.
 
 What to compare against dd.exe: the room and floor are drawn, the player is
 red at 2,2 (the first turf it can enter), the boxes and the wandering NPC are
