@@ -579,30 +579,34 @@ fn template(kind: u8, dir: u8) -> &'static [u8] {
     }
 }
 
+fn icon_ordinal_for(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
+    let Some(value) = value else { return 0xffff };
+    if !matches!(value.tag, 0x0c | 0x27) {
+        return 0xffff;
+    }
+    let crc = if value.data & 0x8000_0000 != 0 {
+        // Runtime-generated icons live in the icon store's dynamic table.
+        // Their CRC is the identity used by the desktop resource list.
+        let Some(data) = vm.icon_store.resource(value.data) else {
+            return 0xffff;
+        };
+        res_id(data.as_ref())
+    } else {
+        let Some(key) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
+            return 0xffff;
+        };
+        key.0
+    };
+    resources
+        .iter()
+        .position(|r| r.id == crc)
+        .map(|i| i as u32)
+        .unwrap_or(0xffff)
+}
+
 impl<'a, 'b> Builder<'a, 'b> {
     fn icon_ordinal(&self, value: Option<Val>) -> u32 {
-        let Some(value) = value else { return 0xffff };
-        if !matches!(value.tag, 0x0c | 0x27) {
-            return 0xffff;
-        }
-        let crc = if value.data & 0x8000_0000 != 0 {
-            // Runtime-generated icons live in the icon store's dynamic table.
-            // Their CRC is the identity used by the desktop resource list.
-            let Some(data) = self.vm.icon_store.resource(value.data) else {
-                return 0xffff;
-            };
-            res_id(data.as_ref())
-        } else {
-            let Some(key) = self.vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
-                return 0xffff;
-            };
-            key.0
-        };
-        self.resources
-            .iter()
-            .position(|r| r.id == crc)
-            .map(|i| i as u32)
-            .unwrap_or(0xffff)
+        icon_ordinal_for(self.vm, self.resources, value)
     }
 
     fn alloc_appid(&mut self) -> u32 {
@@ -1514,6 +1518,48 @@ fn encode_rle(w: &mut Writer, ids: &[u32]) {
         emitted = true;
         i += run;
     }
+}
+
+/// Build the `0x0026` body for a live `/client/mob` at an existing player appid.
+///
+/// The boot snapshot's player atom and its inview record already use that id.
+/// Rebinding `0x0009` to a fresh high id would leave the drawn self atom on the
+/// old appearance, so identity changes refresh the body in place instead.
+pub fn live_mob_appearance(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    mob: u32,
+    appid: u32,
+    dir: u8,
+) -> Option<Vec<u8>> {
+    if vm.objects.borrow().get(mob as usize).is_none() {
+        return None;
+    }
+    let name = text_of(vm, field_any(vm, mob, "name"));
+    let icon_state = text_of(vm, field_any(vm, mob, "icon_state"));
+    let icon = icon_ordinal_for(vm, resources, field_any(vm, mob, "icon"));
+    let layer = num_of(field_any(vm, mob, "layer"), 4.0);
+    let verbs = verb_ids(vm, field_any(vm, mob, "verbs"));
+    let flags = field_any(vm, mob, "appearance_flags")
+        .filter(|value| value.tag == 0x2a)
+        .map(|value| value.as_f32())
+        .filter(|value| value.is_finite() && *value != 0.0)
+        .map(|value| value as u32)
+        .unwrap_or(6);
+    let short = short_label(0x08, &icon_state, &name);
+    appearance(&AppearanceParams {
+        template: world::APP_MOB,
+        id: appid,
+        name: &name,
+        icon,
+        icon_state: &icon_state,
+        short: &short,
+        dir,
+        layer: Some(layer),
+        verbs: &verbs,
+        aflags: Some(flags),
+        ..Default::default()
+    })
 }
 
 impl WireWorld {

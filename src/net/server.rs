@@ -288,6 +288,12 @@ struct Client {
     /// can be replaced after login, and a viewport can move outside the cache
     /// footprint the snapshot was built around; both need fresh `0x0026`s.
     sent_appids: HashSet<u32>,
+    /// Live `/client/mob` identity last published with `0x0009`. The boot
+    /// snapshot's player body is only a placeholder until the VM creates the
+    /// real mob, so name/verb refreshes must follow `client.mob` changes.
+    identity_mob: Option<u32>,
+    identity_appid: Option<u32>,
+    identity_body: Option<Vec<u8>>,
     /// The VM has supplied this connection's login mob position. Production
     /// servers must not send the world burst before this happens; otherwise the
     /// desktop centres the map on the snapshot's pre-login fallback position.
@@ -341,6 +347,9 @@ impl Client {
             view: None,
             view_objects: Vec::new(),
             sent_appids: HashSet::new(),
+            identity_mob: None,
+            identity_appid: None,
+            identity_body: None,
             player_ready: false,
             pending_world: false,
             self_ref: 0,
@@ -492,6 +501,12 @@ impl Server {
                 client.view_sent = None;
                 client.sent_appids.clear();
             }
+            // The replacement snapshot owns a different player appid and name.
+            // Refpublish the live identity on the next sync instead of leaving
+            // the client bound to the old snapshot's boot mob.
+            client.identity_mob = None;
+            client.identity_appid = None;
+            client.identity_body = None;
         }
         self.world = Some(Arc::new(world));
     }
@@ -563,6 +578,42 @@ impl Server {
             return false;
         };
         client.vm_client = Some(object);
+        true
+    }
+
+    /// Refresh the desktop's self/player record after `client.mob` changes.
+    ///
+    /// `appid` is the current snapshot's player appid, which its inview record
+    /// already names. Refreshing that record in place avoids a duplicate self
+    /// atom; `0x0009` then points DreamSeeker's context menu and `usr` at the
+    /// new mob's name, icon and verbs.
+    pub fn set_player_identity(
+        &mut self,
+        connection: u64,
+        mob: u32,
+        appid: u32,
+        body: &[u8],
+    ) -> bool {
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+            return false;
+        };
+        let c = &mut self.clients[idx];
+        if c.identity_mob == Some(mob)
+            && c.identity_appid == Some(appid)
+            && c.identity_body.as_deref() == Some(body)
+        {
+            return false;
+        }
+        c.send(S2C_APPEARANCE, body);
+        let mut rebind = Vec::with_capacity(9);
+        rebind.extend_from_slice(&0u32.to_le_bytes());
+        rebind.extend_from_slice(&appid.to_le_bytes());
+        rebind.push(0);
+        c.send(S2C_REFBIND, &rebind);
+        c.sent_appids.insert(appid);
+        c.identity_mob = Some(mob);
+        c.identity_appid = Some(appid);
+        c.identity_body = Some(body.to_vec());
         true
     }
 

@@ -657,9 +657,43 @@ fn dispatch_moves(
     }
 }
 
+/// Keep the desktop's self/player identity in step with `client.mob`.
+///
+/// Login publishes one mob appearance from the boot snapshot. TG replaces that
+/// mob during setup (observer, human, ghost, respawn), and without a fresh
+/// `0x0026` + `0x0009` pair DreamSeeker keeps showing the lobby mob in right
+/// click menus, VV and admin href sources even though the viewport follows the
+/// new body.
+fn sync_player_identities(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
+) {
+    let Some(appid) = server.world().map(|world| world.player.appid) else {
+        return;
+    };
+    for (connection, client_id) in server.active_vm_clients() {
+        let client = Val::object(client_id);
+        let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
+            continue;
+        };
+        let dir = vm.field_by_name(mob, "dir")
+            .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
+        let Some(body) = net::wire::live_mob_appearance(vm, resources, mob.data, appid, dir) else {
+            continue;
+        };
+        server.set_player_identity(connection, mob.data, appid, &body);
+    }
+}
+
 /// Follow each client's bound mob after VM work. Movement sends its own update;
 /// this catches spawn, teleport, z changes and admin jumps.
-fn sync_client_views(vm: &Vm<'_>, server: &mut net::server::Server) {
+fn sync_client_views(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
+) {
+    sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
         if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
             server.resync_view(connection, mob, x, y, z, dir);
@@ -3120,7 +3154,7 @@ fn run() {
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         if !world_refreshed && vm.master_completed.get().is_some() {
                             let fresh = net::wire::from_vm(&vm, &wire_resources);
                             eprintln!(
@@ -3191,6 +3225,10 @@ fn run() {
                             } else if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
                                 server.bind_vm_mob(login.connection, mob, x, y, z, dir);
                             }
+                            // The world burst just bound the boot snapshot's
+                            // placeholder player. Override it immediately with
+                            // the VM mob that actually owns this client.
+                            sync_player_identities(&vm, &mut server, &wire_resources);
                         } else {
                             eprintln!("[net] no /client class for connection={}", login.connection);
                         }
@@ -3205,7 +3243,7 @@ fn run() {
                         for (req, value) in replies {
                             vm.resolve_winget(req, &value);
                         }
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
@@ -3213,7 +3251,7 @@ fn run() {
                     if !moves.is_empty() {
                         dispatch_moves(&vm, moves, &mut server);
                         vm.drain();
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3221,7 +3259,7 @@ fn run() {
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
                         dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3238,7 +3276,7 @@ fn run() {
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3249,7 +3287,7 @@ fn run() {
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
-                        sync_client_views(&vm, &mut server);
+                        sync_client_views(&vm, &mut server, &wire_resources);
                         if !world_refreshed && vm.master_completed.get().is_some() {
                             let fresh = net::wire::from_vm(&vm, &wire_resources);
                             eprintln!(
