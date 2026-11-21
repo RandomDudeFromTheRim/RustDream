@@ -1,0 +1,4 @@
+#define PROBE "lightwalls"
+#include "lightwalls.dm"
+#include "lightwalls.dmm"
+#include "../_shared/oracle.dm"

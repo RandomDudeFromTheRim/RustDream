@@ -41,10 +41,11 @@ codebases).
    values (6933 uses, the most-used gap). flick works only for some atoms. **L.**
 3. **client.images and image override** are not sent (`0x0033`-`0x0035`); `client.images` reads
    null (191 TG uses). **M.**
-4. **Visibility.** `view()` and the per-client footprint ignore luminosity/darkness,
-   invisibility/see_invisible and sight flags; later sight/see_invisible changes never reach the
-   client; client.pixel_*/color/perspective are not sent. The exact line-of-sight rule is not in
-   the annotated corpus and needs probes. **L.**
+4. **Visibility.** `view()`/`viewers()`/`hearers()` now follow dd.exe's line of sight,
+   lighting, invisibility and sight flags on every probe layout (`src/runtime/vision.rs`). The
+   per-client footprint still sends everything in the view rectangle (whether dd.exe culls is
+   unverified: needs a wire capture); later sight/see_invisible changes never reach the client;
+   client.pixel_*/color/perspective are not sent. **M.**
 5. **Wire housekeeping.** Appearances the client drops or asks for (`0x0073`, `0x000c`,
    `0x0023`) are ignored, so a dropped appearance never comes back; keepalives get no echo;
    sound `0x006d` fields are wrong; no winclone, link/ftp/run, stat-panel rows, verb-argument
@@ -112,7 +113,6 @@ Collected in each area file. The ones that block large items:
   as darkness with no data. That is what makes SS13 resistant to information cheats, so
   rustyond must never send what dd.exe culls. The exact rule (what counts as dark, how
   invisibility and sight flags enter) still has to be pinned down for item 4.
-- The exact `view()` line-of-sight and lighting rule.
 - The savefile on-disk layout and ExportText escapes (the decompiled savefile code was only
   partly read).
 - Whether `sleep(0)` resumes within the same tick, and dd.exe's recursion limit.

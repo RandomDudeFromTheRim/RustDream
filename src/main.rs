@@ -1948,6 +1948,11 @@ fn run() {
     let plane_id = id_of("plane");
     let name_id = id_of("name");
     let opacity_id = id_of("opacity");
+    let visibility_var_ids: Vec<u32> = ["invisibility", "luminosity", "infra_luminosity"]
+        .iter()
+        .map(|name| id_of(name))
+        .filter(|&id| id != 0xFFFF)
+        .collect();
     let icon_field = id_of("icon");
     let icon_state_id = id_of("icon_state");
     let layer_id = id_of("layer");
@@ -2023,6 +2028,23 @@ fn run() {
             let mut list_fields: HashMap<u32, u32> = HashMap::new();
             for &ci in &chain {
                 let c = &l.class_list[ci];
+                // A compiled invisibility/luminosity/infra_luminosity is only in the
+                // class's built-in value list (+0x36, keyed by var-name string id);
+                // the DM tables below still win (probes `lighting` T9, `visibility`
+                // T22). The other built-ins there stay net-only (`wire_defaults`).
+                if c.wire_defaults != 0xFFFF && c.wire_defaults != u32::MAX
+                    && let Some(vals) = lists.get(c.wire_defaults as usize)
+                {
+                    let mut k = 0usize;
+                    while k + 1 < vals.len() {
+                        let name = vals[k];
+                        k += 1;
+                        let val = decode_value_val(vals, &mut k);
+                        if visibility_var_ids.contains(&name) {
+                            map.insert(name, val);
+                        }
+                    }
+                }
                 if c.var_list != 0xFFFF {
                     if let Some(pairs) = lists.get(c.var_list as usize) {
                         let mut k = 0usize;
@@ -2117,6 +2139,7 @@ fn run() {
                         ("sight", vision.sight as f32),
                         ("see_in_dark", f32::from(vision.see_in_dark)),
                         ("see_invisible", f32::from(vision.see_invisible)),
+                        ("see_infrared", f32::from(u8::from(vision.see_infrared))),
                     ] {
                         let id = id_of(name);
                         if id != 0xFFFF {

@@ -160,6 +160,8 @@ pub(crate) struct MobVision {
     pub(crate) sight: u32,
     pub(crate) see_in_dark: u8,
     pub(crate) see_invisible: u8,
+    /// Bit 16 of the extended word (probe `visibility` T37).
+    pub(crate) see_infrared: bool,
 }
 
 pub(crate) struct ClassInfo {
@@ -565,9 +567,11 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                     // The u32 repeats the marker byte and carries the bits above
                     // it (SEE_PIXELS, SEE_THRU, SEE_BLACKNESS). Bit 7 is the
                     // presence marker, not part of sight: 0xbc is a sight of 0x3c.
-                    sight: sight_flags & !0x80,
+                    // Bit 16 is see_infrared.
+                    sight: sight_flags & !0x80 & !0x1_0000,
                     see_in_dark,
                     see_invisible,
+                    see_infrared: sight_flags & 0x1_0000 != 0,
                 });
             }
         }

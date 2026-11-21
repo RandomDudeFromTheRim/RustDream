@@ -69,15 +69,19 @@ VM:
   number keys and the `{"__number__":...}` form, decodes trailing text ("[1,2] x") as
   null, and words its parse errors differently ("Unknown value at x (character 1)").
   Only the empty-input error matches. The `json_decode(text, flags)` flags are ignored.
-- view()/viewers() line of sight (`src/runtime/vision.rs`) is fitted to dd.exe probe
-  layouts; a few corners of multi-wall layouts still differ (a wall end beside a
-  three-tile pillar, `viewrules` blockers 12,9;12,10;11,11, and a wall with a corner).
-  Light sources farther away than the brightest one near the view are not counted.
-- Compiled overrides of built-in atom vars kept in a DMB class's override list by
-  built-in var number (`luminosity`, `invisibility`, `see_in_dark` outside the mob type
-  table, ...) read as the engine default: `/obj/x luminosity = 3` reads 0 and an area's
-  `luminosity = 0` reads 1. Run-time assignments work. (Mob `sight`,
-  `see_in_dark` and `see_invisible` come from the DMB mob type table and are read.)
+- view()/viewers() (`src/runtime/vision.rs`) match dd.exe on every probe layout
+  (`viewrules`, `viewrules2`, `visibility`, `lighting`, `lightwalls`). Not probed: light
+  around walls when the viewer has `see_in_dark`, a wall lit by its area beside an unlit
+  one, BLIND together with SEE_MOBS|SEE_OBJS|SEE_TURFS, and SEE_MOBS/OBJS/TURFS viewers()
+  in the dark. Light sources farther away than the brightest one near the view are not
+  counted.
+- A probe that includes a `.dmm` must not set `world.maxx`/`maxy`/`maxz`: dd.exe then
+  starts with a blank map of default turfs and areas (rustyond too).
+- Compiled overrides of built-in atom vars kept only in a DMB class's built-in value
+  list read as the engine default, except `invisibility`, `luminosity` and
+  `infra_luminosity`, which are read from it (probes `lighting` T9, `visibility` T22).
+  Mob `sight`, `see_in_dark`, `see_invisible` and `see_infrared` come from the DMB mob
+  type table. Not checked on a large-id DMB such as /tg/station.
 - `bound_width`/`bound_height` read 32 whatever `world.icon_size` is (bounds() uses the
   icon size).
 - A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists

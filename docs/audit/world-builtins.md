@@ -24,13 +24,13 @@ line-of-sight and lighting rules are open questions. Rows marked *dup* are also 
 | view/range default Center | `Center` defaults to `usr` | Defaults to `src` (`spatial.rs:368`) | wrong | TG | S |
 | view/range text size | `Dist` may be a view size such as `"19x15"` (rectangular). TG calls `view(client.view, mob)` (point.dm, verb_metadata.dm, dash_weapon.dm) | Text reads as 0 through `as_f32`, so only the centre tile is returned (`spatial.rs:412`) | wrong | TG | S |
 | view(client) | Uses the client's eye and view size | A client value is not 0x08..0x0A, so the list is empty (`spatial.rs:385`) | missing | SS13 | S |
-| view(): lighting | Unlit turfs (no lit area, no luminosity in range) are not visible unless within the viewer mob's `see_in_dark` | Darkness ignored: every unblocked tile is visible (`spatial.rs:431`) | missing | TG | L |
-| view(): invisibility | Atoms with `invisibility` above the viewer's `see_invisible` (0 for a non-mob centre) are left out | Ignored; TG's abstract objects (invisibility 101) appear in `view()` | missing | TG | M |
-| view(): `sight` flags | SEE_TURFS/OBJS/MOBS/SELF/THRU and BLIND change what a mob centre sees | Ignored | missing | TG | M |
-| view(): line of sight | DD's own opacity algorithm | Ray through cell midpoints with an edge retry (`spatial.rs:449-505`); only one wall tested in `spatial` probe | unverified | TG | M |
-| viewers/hearers set | Mobs whose own view includes the centre; a mob inside an obj or another mob sees only its container | Scans the contents of every cell, including objs and mobs, so mobs inside lockers or held mobs count (`execute.rs:1799-1808`) | wrong | TG | S |
-| viewers/hearers, centre in a container | Holder chain counts (the mob carrying the item can see it) | The holder is a cell but only its contents are scanned, so it is missed | wrong | TG | S |
-| viewers vs hearers | viewers uses each mob's sight (darkness, invisibility); hearers ignores light, opacity blocks | Both are the same opacity-only set | partial | TG | M |
+| view(): lighting | Unlit tiles are not visible unless within a mob centre's `see_in_dark`; area luminosity lights the area, atom light spreads around walls (not through them) one step weaker per tile; a wall lit only from its far side stays dark | Implemented (`vision.rs` lit_around, probes `lighting`, `lightwalls`, `visibility`); light with `see_in_dark` around walls not probed | ok | TG | - |
+| view(): invisibility | Atoms with `invisibility` above the viewer's `see_invisible` (100 for a non-mob centre) are left out | Implemented; compiled invisibility read from the class's built-in value list (probe `visibility` T22); not checked on a large-id DMB | ok | TG | - |
+| view(): `sight` flags | BLIND sees nothing, SEE_THRU ignores walls, SEE_MOBS+SEE_OBJS+SEE_TURFS together see every tile; each alone changes nothing; `see_infrared` shows infra-luminous movables on unlit tiles | Implemented (probe `visibility` T23-T25, T32) | ok | TG | - |
+| view(): line of sight | DD's own opacity algorithm | Implemented from probe-measured behaviour (`vision.rs` Los), matches every probe layout | ok | TG | - |
+| viewers/hearers set | Mobs on turfs whose own view includes the centre; mobs inside objs or mobs count for nothing | Implemented (probes `viewrules`, `visibility` T26, T27, T35) | ok | TG | - |
+| viewers/hearers, centre in a container | A centre inside a container has no viewers | Implemented (probe `visibility` T35) | ok | TG | - |
+| viewers vs hearers | viewers uses each mob's sight (darkness, invisibility, BLIND, SEE_THRU, and SEE_MOBS/OBJS/TURFS past walls); hearers needs line of sight only | Implemented (probes `visibility` T26, T36); SEE_* viewers in the dark not probed | ok | TG | - |
 | `block(x1,y1,z1,x2,y2,z2)` defaults | Omitted or null end coordinates default to the start's | Null reads as 0, so `block(3,3,1)` returns x1..3, y1..3 (`execute.rs:5131`) | wrong | SS13 | S |
 | `locate(ref) in container` | A ref or tag text is resolved and returned only if it is in the container. TG: `locate(href_list["x"]) in GLOB.mob_list` | `locate_type` returns null for text (`execute.rs:4748`); OD `Builtins/LocateIn.dm` fails | missing | TG | S |
 | `locate("[0x...]")` for non-objects | Lists and other ref'd values resolve | Only rustyond's 0x29 object refs resolve (`execute.rs:2153`) | partial | SS13 | M |
@@ -196,11 +196,8 @@ browse/browse_rsc/output, sound(), input()/alert() round trip: 40 items.
 
 ## Open questions (probe or capture needed)
 
-- view(): exact rule for lit tiles (area luminosity, atom luminosity radius, the viewer's own
-  tile, `see_in_dark` radius) and the line-of-sight shape around corners; needs a probe with
-  several walls and dark areas, or a decompile of FUN_101863a0/FUN_10186310.
-- Does view() from a mob apply SEE_* flags and `see_invisible` while viewers() applies each
-  candidate's? Does hearers() include mobs inside objs?
+- view(): light around walls for a viewer with `see_in_dark`, and SEE_MOBS/OBJS/TURFS
+  viewers() in the dark (both unprobed).
 - `turn(0, 0)` and `turn(UP, 0)`: 0 or the dir itself?
 - time2text on 0..864000 values: is the zone offset applied? Is `world.timeofday` local?
 - `sleep(0)` placement inside the tick relative to other sleepers and spawns.

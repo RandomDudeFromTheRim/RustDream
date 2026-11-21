@@ -1,0 +1,48 @@
+"a" = (/turf/floor,/area/lit)
+"d" = (/turf/floor,/area/dark)
+
+(1,1,1) = {"
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+aaaaaaaaaaaaa
+"}
+(1,1,2) = {"
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+"}
+(1,1,3) = {"
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+ddddddddddddd
+"}
