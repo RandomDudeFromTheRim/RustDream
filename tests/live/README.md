@@ -29,12 +29,14 @@ visible on screen):
 .\seeker.ps1 -Action start -Port 26002          # launch DreamSeeker
 .\seeker.ps1 -Action shot -Out $env:TEMP\live.png
 .\seeker.ps1 -Action keys -Keys up,up,right      # arrow keys
-.\seeker.ps1 -Action close                       # WM_CLOSE the game window only
+.\seeker.ps1 -Action close                       # close the game window and its process
 ```
 
 DreamSeeker hands a new connection to an already-running instance, so the
 helper finds the game window by its title (`-Title`, default `Live Test`)
-rather than by the launched process. `close` never touches the BYOND pager.
+rather than by the launched process. `close` closes the game window and then
+ends its DreamSeeker process only if that process shows no other window (so a
+pager or another game stays up); WM_CLOSE alone leaves the process running.
 
 What to compare against dd.exe: the room and floor are drawn, the player is
 red at 2,2 (the first turf it can enter), the boxes and the wandering NPC are
