@@ -131,6 +131,12 @@ struct State {
     directions: usize,
     frames: usize,
     tiles: Vec<Vec<Pixel>>,
+    /// Per-frame `delay` values as written in the DMI (only meaningful with
+    /// more than one frame).
+    delay: Option<String>,
+    /// Other per-state DMI keys (`loop`, `rewind`, `hotspot`, ...) kept verbatim
+    /// so an exported icon describes the same animation.
+    extra: Vec<(String, String)>,
 }
 
 impl State {
@@ -141,6 +147,8 @@ impl State {
             directions: 1,
             frames: 1,
             tiles: Vec::new(),
+            delay: None,
+            extra: Vec::new(),
         }
     }
 
@@ -181,71 +189,124 @@ impl Icon {
                 "state = \"{}\"\n\tdirs = {}\n\tframes = {}\n",
                 state.name, state.directions, state.frames
             ));
+            if state.frames > 1
+                && let Some(delay) = &state.delay
+            {
+                meta.push_str(&format!("\tdelay = {delay}\n"));
+            }
             if state.moving {
                 meta.push_str("\tmovement = 1\n");
+            }
+            for (key, value) in &state.extra {
+                meta.push_str(&format!("\t{key} = {value}\n"));
             }
         }
         meta.push_str("# END DMI\n");
 
-        let mut palette: Vec<[u8; 3]> = Vec::new();
-        let mut alphas: Vec<u8> = Vec::new();
-        let tile = self.states.first().and_then(|s| s.tile(0, 1));
-        let mut indices = Vec::with_capacity(self.width * self.height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let px = tile
-                    .and_then(|t| t.get(y * self.width + x))
-                    .copied()
-                    .unwrap_or([0, 0, 0, 0]);
-                let rgb = [px[0], px[1], px[2]];
-                let i = if let Some(i) = palette.iter().enumerate().find_map(|(i, p)| {
-                    (*p == rgb && alphas[i] == px[3]).then_some(i)
-                }) {
-                    i
-                } else {
-                    palette.push(rgb);
-                    alphas.push(px[3]);
-                    palette.len() - 1
+        // Every state's frames and directions go into one atlas, in DMI order
+        // (state by state, frame-major, then direction), on the smallest square
+        // grid of tiles that holds them all.
+        let tiles: Vec<&[Pixel]> = self
+            .states
+            .iter()
+            .flat_map(|state| state.tiles.iter().map(Vec::as_slice))
+            .collect();
+        let count = tiles.len().max(1);
+        let columns = (1..=count).find(|c| c * c >= count).unwrap_or(1);
+        let rows = count.div_ceil(columns);
+        let (sheet_width, sheet_height) = (columns * self.width, rows * self.height);
+        let pixel_at = |x: usize, y: usize| -> Pixel {
+            let tile = (y / self.height) * columns + x / self.width;
+            tiles
+                .get(tile)
+                .and_then(|t| t.get((y % self.height) * self.width + x % self.width))
+                .copied()
+                .unwrap_or([0, 0, 0, 0])
+        };
+
+        let mut palette: Vec<Pixel> = Vec::new();
+        let mut lookup: HashMap<Pixel, u8> = HashMap::new();
+        let mut indices = Vec::with_capacity(sheet_width * sheet_height);
+        let mut truecolor = false;
+        'scan: for y in 0..sheet_height {
+            for x in 0..sheet_width {
+                let px = pixel_at(x, y);
+                let i = match lookup.get(&px) {
+                    Some(&i) => i,
+                    None => {
+                        if palette.len() == 256 {
+                            truecolor = true;
+                            break 'scan;
+                        }
+                        palette.push(px);
+                        let i = (palette.len() - 1) as u8;
+                        lookup.insert(px, i);
+                        i
+                    }
                 };
-                indices.push(i as u8);
+                indices.push(i);
             }
         }
-        let depth = if palette.len() <= 2 { 1 } else if palette.len() <= 4 { 2 } else if palette.len() <= 16 { 4 } else { 8 };
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(sheet_width as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(sheet_height as u32).to_be_bytes());
         let mut raw = Vec::new();
-        for row in indices.chunks(self.width) {
-            raw.push(0);
-            let mut byte = 0u8;
-            let mut bits = 0u8;
-            for &i in row {
-                byte |= (i as u8) << (8 - depth - bits);
-                bits += depth;
-                if bits == 8 {
-                    raw.push(byte);
-                    byte = 0;
-                    bits = 0;
+        let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+        if truecolor {
+            // More than 256 distinct colours do not fit a palette: write RGBA.
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            for y in 0..sheet_height {
+                raw.push(0);
+                for x in 0..sheet_width {
+                    raw.extend_from_slice(&pixel_at(x, y));
                 }
             }
-            if bits != 0 {
-                raw.push(byte);
+        } else {
+            let depth: u8 = match palette.len() {
+                0..=2 => 1,
+                3..=4 => 2,
+                5..=16 => 4,
+                _ => 8,
+            };
+            ihdr.extend_from_slice(&[depth, 3, 0, 0, 0]);
+            for row in indices.chunks(sheet_width) {
+                raw.push(0);
+                let mut byte = 0u8;
+                let mut bits = 0u8;
+                for &i in row {
+                    byte |= i << (8 - depth - bits);
+                    bits += depth;
+                    if bits == 8 {
+                        raw.push(byte);
+                        byte = 0;
+                        bits = 0;
+                    }
+                }
+                if bits != 0 {
+                    raw.push(byte);
+                }
             }
-        }
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&(self.width as u32).to_be_bytes());
-        ihdr.extend_from_slice(&(self.height as u32).to_be_bytes());
-        ihdr.extend_from_slice(&[depth as u8, 3, 0, 0, 0]);
-        let mut plte = Vec::with_capacity(palette.len() * 3);
-        for p in &palette {
-            plte.extend_from_slice(p);
+            let plte: Vec<u8> = palette.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let alphas: Vec<u8> = palette.iter().map(|p| p[3]).collect();
+            chunks.push((b"PLTE", plte));
+            chunks.push((b"tRNS", alphas));
         }
         let compressed_meta = zlib_bytes(meta.as_bytes(), true, Some([0x78, 0x9c]));
         let mut ztxt = b"Description\0\0".to_vec();
         ztxt.extend_from_slice(&compressed_meta);
+        chunks.push((b"zTXt", ztxt));
+        // dd.exe's image stream declares a 256-byte window (`08 99`). Our
+        // encoder uses a 32K window, so that header is only truthful when the
+        // input is short enough that no match can reach further back; larger
+        // images keep the encoder's own header so strict inflaters accept them.
+        let header = (raw.len() <= 256).then_some([0x08, 0x99]);
+        chunks.push((b"IDAT", zlib_bytes(&raw, false, header)));
         let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
         out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-        out.extend_from_slice(&png_chunk(b"PLTE", &plte));
-        out.extend_from_slice(&png_chunk(b"tRNS", &alphas));
-        out.extend_from_slice(&png_chunk(b"zTXt", &ztxt));
-        out.extend_from_slice(&png_chunk(b"IDAT", &zlib_bytes(&raw, false, Some([0x08, 0x99]))));
+        for (kind, data) in &chunks {
+            out.extend_from_slice(&png_chunk(kind, data));
+        }
         out.extend_from_slice(&png_chunk(b"IEND", &[]));
         Some(out)
     }
@@ -395,7 +456,17 @@ fn dmi_states(metadata: &str) -> Result<(usize, usize, Vec<State>), String> {
                     .ok_or("DMI movement without state")?
                     .moving = number()? != 0
             }
-            _ => {}
+            "delay" => {
+                if let Some(state) = states.last_mut() {
+                    state.delay = Some(value.to_owned());
+                }
+            }
+            "version" => {}
+            other => {
+                if let Some(state) = states.last_mut() {
+                    state.extra.push((other.to_owned(), value.to_owned()));
+                }
+            }
         }
     }
     Ok((width, height, states))
@@ -486,6 +557,10 @@ impl Icon {
         let mut state = State::new(String::new());
         state.frames = if frame == 0 { original.frames } else { 1 };
         state.directions = if dir == 0 { original.directions } else { 1 };
+        if state.frames > 1 {
+            state.delay = original.delay.clone();
+            state.extra = original.extra.clone();
+        }
         let direction = original.direction(dir).ok_or("invalid icon direction")?;
         for f in 0..state.frames {
             for d in 0..state.directions {
@@ -1334,6 +1409,8 @@ fn transform_tiles(
             directions: state.directions,
             frames: state.frames,
             tiles,
+            delay: state.delay.clone(),
+            extra: state.extra.clone(),
         });
     }
     Ok(Icon {
@@ -1359,4 +1436,68 @@ fn scale_samples(index: usize, source: usize, dest: usize) -> impl Iterator<Item
             end.min((sample + 1) * unit) - start.max(sample * unit),
         )
     })
+}
+
+#[cfg(test)]
+mod dmi_export_tests {
+    use super::*;
+
+    fn tile(seed: u32, width: usize, height: usize, colours: u32) -> Vec<Pixel> {
+        (0..(width * height) as u32)
+            .map(|i| {
+                let c = (i * 7 + seed * 13) % colours;
+                [(c & 0xff) as u8, ((c >> 8) & 0xff) as u8, (seed & 0xff) as u8, 255]
+            })
+            .collect()
+    }
+
+    fn round_trip(icon: &Icon) -> Icon {
+        let bytes = icon.dmi_png().expect("export");
+        Icon::decode(&bytes).expect("exported DMI decodes")
+    }
+
+    #[test]
+    fn every_state_frame_and_direction_survives_export() {
+        let (w, h) = (8, 8);
+        let mut walk = State::new("walk".into());
+        walk.directions = 4;
+        walk.frames = 2;
+        walk.delay = Some("1,2".into());
+        walk.extra.push(("loop".into(), "1".into()));
+        walk.tiles = (0..8).map(|i| tile(i, w, h, 40)).collect();
+        let mut idle = State::new("idle".into());
+        idle.tiles = vec![tile(99, w, h, 40)];
+        let icon = Icon { width: w, height: h, states: vec![walk, idle], ref_state: None };
+        let back = round_trip(&icon);
+        assert_eq!(back.states.len(), 2);
+        assert_eq!(back.states[0].name, "walk");
+        assert_eq!((back.states[0].directions, back.states[0].frames), (4, 2));
+        assert_eq!(back.states[0].delay.as_deref(), Some("1,2"));
+        assert_eq!(back.states[0].extra, vec![("loop".to_owned(), "1".to_owned())]);
+        for (a, b) in icon.states.iter().zip(&back.states) {
+            assert_eq!(a.tiles, b.tiles, "state {}", a.name);
+        }
+    }
+
+    #[test]
+    fn more_than_256_colours_exports_as_rgba() {
+        let (w, h) = (32, 32);
+        let mut state = State::new(String::new());
+        state.tiles = vec![tile(1, w, h, 1000)];
+        let icon = Icon { width: w, height: h, states: vec![state], ref_state: None };
+        let back = round_trip(&icon);
+        assert_eq!(back.states[0].tiles, icon.states[0].tiles);
+    }
+
+    #[test]
+    fn small_palette_icon_keeps_byond_stream_header() {
+        let (w, h) = (4, 4);
+        let mut state = State::new(String::new());
+        state.tiles = vec![tile(1, w, h, 2)];
+        let icon = Icon { width: w, height: h, states: vec![state], ref_state: None };
+        let bytes = icon.dmi_png().unwrap();
+        let idat = bytes.windows(4).position(|c| c == b"IDAT").unwrap();
+        assert_eq!(&bytes[idat + 4..idat + 6], &[0x08, 0x99]);
+        assert_eq!(round_trip(&icon).states[0].tiles, icon.states[0].tiles);
+    }
 }
