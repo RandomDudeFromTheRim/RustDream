@@ -2797,6 +2797,7 @@ fn run() {
         fields: world_fields,
         time_id: id_of("time"),
         timeofday_id: id_of("timeofday"),
+        realtime_id: id_of("realtime"),
         tick_lag_id: id_of("tick_lag"),
         tick_usage_id: id_of("tick_usage"),
         fps_id: id_of("fps"),
