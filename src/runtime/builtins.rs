@@ -25,6 +25,21 @@ pub(crate) fn text_from_disk(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&kept).into_owned()
 }
 
+/// Copy a directory tree, creating directories as needed (fcopy("a/", "b/")).
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn file_pattern_matches(mut pattern: &[u8], mut name: &[u8]) -> bool {
     let mut retry = None;
     while let Some((&byte, rest)) = name.split_first() {
@@ -305,6 +320,44 @@ impl<'a> Vm<'a> {
             p.push(part);
         }
         p
+    }
+
+    /// fdel(path): a path ending in `/` deletes that directory and everything in it;
+    /// any other path deletes one file (a directory named without the slash stays,
+    /// and the result is 0). 1 on success (dd.exe, probe `worldfix`).
+    pub(crate) fn delete_path(&self, raw: &str) -> bool {
+        let path = self.resolve_path(raw);
+        if raw.ends_with('/') || raw.ends_with('\\') {
+            path.is_dir() && std::fs::remove_dir_all(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        }
+    }
+
+    /// fcopy(src, dst). When both names end in `/` the directory tree is copied.
+    /// Otherwise `src` is one file (or resource); dd.exe creates the directories
+    /// leading to `dst` first, so `fcopy("a.txt", "dir/")` leaves `dir/` behind and
+    /// still fails (probe `worldfix`).
+    pub(crate) fn copy_path(&self, src: Val, dst_raw: &str) -> bool {
+        let is_dir_name = |s: &str| s.ends_with('/') || s.ends_with('\\');
+        let dst = self.resolve_path(dst_raw);
+        if matches!(src.tag, 0x06 | 0x27) {
+            let src_raw = self.string_of(src.data);
+            if is_dir_name(&src_raw) {
+                let from = self.resolve_path(&src_raw);
+                return is_dir_name(dst_raw) && from.is_dir() && copy_tree(&from, &dst).is_ok();
+            }
+        }
+        let Some(bytes) = self.file_bytes(src) else {
+            return false;
+        };
+        let dir = if is_dir_name(dst_raw) { Some(dst.as_path()) } else { dst.parent() };
+        if let Some(dir) = dir
+            && std::fs::create_dir_all(dir).is_err()
+        {
+            return false;
+        }
+        !is_dir_name(dst_raw) && std::fs::write(&dst, bytes).is_ok()
     }
 
     pub(crate) fn file_bytes(&self, file: Val) -> Option<std::borrow::Cow<'_, [u8]>> {
@@ -722,20 +775,12 @@ impl<'a> Vm<'a> {
                             String::new()
                         }
                     };
-                    let src = self.resolve_path(&path_of(&a0));
-                    let dst = self.resolve_path(
-                        &argv
-                            .get(1)
-                            .map(path_of)
-                            .unwrap_or_default(),
-                    );
+                    let dst_raw = argv.get(1).map(path_of).unwrap_or_default();
                     let ok = match cname {
-                        "fcopy" => self
-                            .file_bytes(a0)
-                            .and_then(|bytes| std::fs::write(&dst, bytes).ok())
-                            .is_some(),
-                        "fdel" => std::fs::remove_file(&src).is_ok(),
-                        _ => std::fs::rename(&src, &dst).is_ok(),
+                        "fcopy" => self.copy_path(a0, &dst_raw),
+                        "fdel" => self.delete_path(&path_of(&a0)),
+                        _ => std::fs::rename(self.resolve_path(&path_of(&a0)), self.resolve_path(&dst_raw))
+                            .is_ok(),
                     };
                     return Some(Ok(Val::num(if ok { 1.0 } else { 0.0 })));
                 }
@@ -773,6 +818,30 @@ impl<'a> Vm<'a> {
         // with `SetConfig(set, name, null)`. Nothing persists between runs.
         if matches!(cname, "GetConfig" | "SetConfig") {
             let set = argv.first().map(|v| self.render_val(v)).unwrap_or_default();
+            // The "env" set is the process environment: GetConfig reads it (null when
+            // unset, and null with no name), SetConfig with text sets a variable and
+            // any other value clears it (dd.exe, probe `worldfix`). Changes made this
+            // run are kept in the set's map (null meaning cleared) instead of calling
+            // the unsafe `std::env::set_var`.
+            if set == "env" {
+                let name = argv.get(1).filter(|v| v.tag != 0).map(|v| self.render_val(v));
+                let Some(name) = name.filter(|n| !n.is_empty()) else {
+                    return Some(Ok(Val::null()));
+                };
+                if cname == "GetConfig" {
+                    if let Some(v) = self.config_sets.borrow().get("env").and_then(|e| e.get(&name)) {
+                        return Some(Ok(*v));
+                    }
+                    return Some(Ok(match std::env::var(&name) {
+                        Ok(text) => Val { tag: 0x06, data: self.alloc_string(text) },
+                        Err(_) => Val::null(),
+                    }));
+                }
+                let value = argv.get(2).copied().unwrap_or_else(Val::null);
+                let value = if value.tag == 0x06 { value } else { Val::null() };
+                self.config_sets.borrow_mut().entry(set).or_default().insert(name, value);
+                return Some(Ok(Val::null()));
+            }
             match cname {
                 "GetConfig" => {
                     // No parameter: the list of names in the set.

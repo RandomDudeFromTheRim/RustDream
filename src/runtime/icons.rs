@@ -983,6 +983,8 @@ impl Vm<'_> {
                 ],
             ),
             "Blend" => self.icon_blend(target, arg(1), arg(2), arg(3), arg(4)),
+            "DrawBox" => self.draw_box(target, arg(1), [arg(2), arg(3), arg(4), arg(5)]),
+            "SetIntensity" => self.set_intensity(target, arg(1), arg(2), arg(3)),
             "Insert" => self.insert_icon(&args),
             "MapColors" => self.map_icon_colors(&args),
             _ => return None,
@@ -1285,6 +1287,70 @@ impl Vm<'_> {
                         .map(|(row, value)| row[channel] * value)
                         .sum();
                     *component = value.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        Ok(self.store_icon(result))
+    }
+
+    /// icon.DrawBox(rgb, x1, y1, x2 = x1, y2 = y1): fill the rectangle (corners in
+    /// either order, 1,1 at the lower left, clipped to the icon) in every state,
+    /// direction and frame. The colour replaces the pixels, alpha included; null
+    /// clears them (DM reference; dd.exe, probe `iconops`).
+    pub(crate) fn draw_box(&self, value: Val, color: Val, corners: [Val; 4]) -> Result<Val, String> {
+        if self.zero_sized_icon(value) {
+            return Ok(value);
+        }
+        let paint: Pixel = match color.tag {
+            0x00 => [0; 4],
+            0x06 => {
+                let (rgb, alpha) = super::colors::parse(self.string_of(color.data).as_ref())
+                    .ok_or("bad icon operation")?;
+                let [_, r, g, b] = rgb.to_be_bytes();
+                [r, g, b, alpha.unwrap_or(255)]
+            }
+            _ => return Err("bad icon operation".into()),
+        };
+        let [x1, y1, x2, y2] = corners;
+        let (x1, y1) = (x1.as_f32() as i64, y1.as_f32() as i64);
+        let x2 = if x2.tag == 0 { x1 } else { x2.as_f32() as i64 };
+        let y2 = if y2.tag == 0 { y1 } else { y2.as_f32() as i64 };
+        let mut result = self.icon_pixels(value)?;
+        let icon = Rc::make_mut(&mut result);
+        let (width, height) = (icon.width as i64, icon.height as i64);
+        let (xa, xb) = (x1.min(x2).max(1), x1.max(x2).min(width));
+        let (ya, yb) = (y1.min(y2).max(1), y1.max(y2).min(height));
+        for state in &mut icon.states {
+            for tile in &mut state.tiles {
+                for y in ya..=yb {
+                    for x in xa..=xb {
+                        let index = ((height - y) * width + (x - 1)) as usize;
+                        if let Some(pixel) = tile.get_mut(index) {
+                            *pixel = paint;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self.store_icon(result))
+    }
+
+    /// icon.SetIntensity(r, g = r, b = r): scale each pixel's red, green and blue
+    /// (rounded, clamped to 255); alpha is kept (DM reference; dd.exe, probe `iconops`).
+    /// The built-in `/icon/proc/SetIntensity` passes -1 for an omitted g or b, which
+    /// means "same as r".
+    pub(crate) fn set_intensity(&self, value: Val, r: Val, g: Val, b: Val) -> Result<Val, String> {
+        if self.zero_sized_icon(value) {
+            return Ok(value);
+        }
+        let r = r.as_f32();
+        let factor = |v: Val| if v.tag == 0 || v.as_f32() < 0.0 { r } else { v.as_f32() };
+        let factors = [r, factor(g), factor(b)];
+        let mut result = self.icon_pixels(value)?;
+        for state in &mut Rc::make_mut(&mut result).states {
+            for pixel in state.tiles.iter_mut().flatten() {
+                for (component, k) in pixel.iter_mut().zip(factors) {
+                    *component = (f32::from(*component) * k).round().clamp(0.0, 255.0) as u8;
                 }
             }
         }

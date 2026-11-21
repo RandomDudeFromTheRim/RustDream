@@ -665,11 +665,7 @@ impl<'a> Vm<'a> {
                 0x09b => {
                     let dst = stack.pop().unwrap_or(Val::null());
                     let src = stack.pop().unwrap_or(Val::null());
-                    let dp = self.resolve_path(&self.render_val(&dst));
-                    let ok = self.file_bytes(src).is_some_and(|bytes| {
-                        dp.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
-                            && std::fs::write(&dp, bytes).is_ok()
-                    });
+                    let ok = self.copy_path(src, &self.render_val(&dst));
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
                 0x0b2 => {
@@ -694,8 +690,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0b4 => {
                     let p = stack.pop().unwrap_or(Val::null());
-                    let path = self.resolve_path(&self.string_of(p.data));
-                    let ok = std::fs::remove_file(&path).is_ok();
+                    let ok = self.delete_path(&self.string_of(p.data));
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
                 0x0d => {
@@ -831,6 +826,24 @@ impl<'a> Vm<'a> {
                             true
                         }
                     };
+                    // A library or function that can't be loaded is a runtime error in
+                    // dd.exe, with the Windows text below (probe `worldfix`). The
+                    // libraries covered by the listed compatibility shims (rust_g's
+                    // fallback, the Lua libraries fexists() reports) keep returning
+                    // null, and byondapi calls are a rustyond gap, not a load failure.
+                    let shimmed = matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so")
+                        || matches!(
+                            file_name.trim_end_matches(".dll").trim_end_matches(".so"),
+                            "auxlua" | "dreamluau" | "libauxlua" | "libdreamluau"
+                        );
+                    if !shimmed
+                        && matches!(
+                            native_result,
+                            Err(super::native::NativeError::Load(_) | super::native::NativeError::MissingFunction { .. })
+                        )
+                    {
+                        return Err("The specified procedure could not be found.".into());
+                    }
                     let result = if let Ok(text) = native_result {
                         Val { tag: 0x06, data: self.alloc_string(text) }
                     } else if native_failed && matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so") {
@@ -990,7 +1003,7 @@ impl<'a> Vm<'a> {
                 0x140 | 0x141 => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
-                    let eq = val_eq(&a, &b);
+                    let eq = self.equivalent(f, a, b);
                     let t = if op == 0x140 { eq } else { !eq };
                     f.flag = t;
                     stack.push(Val::num(if t { 1.0 } else { 0.0 }));
@@ -1486,7 +1499,8 @@ impl<'a> Vm<'a> {
                         if let Some(o) = objs.get(v.data as usize) {
                             let kind = f.class_tags.get(o.class_id as usize).copied().unwrap_or(0x20);
                             match op {
-                                0x13 => true,
+                                // isloc(): mob, obj, turf or area only (DM reference).
+                                0x13 => matches!(kind, 0x08..=0x0B),
                                 0x14 => kind == 0x08,
                                 0x15 => kind == 0x09,
                                 0x16 => kind == 0x0B,
@@ -1737,7 +1751,11 @@ impl<'a> Vm<'a> {
                     } else {
                         format!("{}/{}", self.base_dir, path)
                     };
-                    // dd.exe appends with CRLF line ends and a trailing CRLF.
+                    // dd.exe creates missing directories (probe `worldfix`), and
+                    // appends with CRLF line ends and a trailing CRLF.
+                    if let Some(parent) = std::path::Path::new(&full).parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
                     let written = std::fs::OpenOptions::new()
                         .create(true)
                         .append(true)
@@ -1758,7 +1776,7 @@ impl<'a> Vm<'a> {
                     let a = stack.pop().unwrap_or(Val::null());
                     let outer = matches!(op, 0x1c | 0x1e | 0xad);
                     let visible = matches!(op, 0x1b..=0x1e);
-                    let id = f.push_list(self.range_items(f, a, b, outer, visible));
+                    let id = f.push_list(self.range_items(f, a, b, outer, visible)?);
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 // bounds(...) / obounds(...): atoms in a box around a reference.
@@ -1792,23 +1810,7 @@ impl<'a> Vm<'a> {
                     let depth = stack.pop().unwrap_or(Val::null());
                     let outer = matches!(op, 0xe6 | 0xe8);
                     let hearers = matches!(op, 0xe7 | 0xe8);
-                    let cells = self.range_items(f, depth, center, outer, true);
-                    let mut mobs: Vec<Val> = Vec::new();
-                    let contents = f.contents.borrow();
-                    for cell in &cells {
-                        if cell.tag != 0x29 {
-                            continue;
-                        }
-                        for &item in contents.get(cell.data) {
-                            // A hearer need not be a mob: anything with a client
-                            // counts, which for our purposes is the same set.
-                            let _ = hearers;
-                            if object_tag(f, item) == 0x08 {
-                                mobs.push(Val::object(item));
-                            }
-                        }
-                    }
-                    drop(contents);
+                    let mobs = self.viewers_of(f, depth, center, outer, hearers)?;
                     let id = f.push_list(mobs);
                     stack.push(Val { tag: 0x28, data: id });
                 }
@@ -1879,6 +1881,33 @@ impl<'a> Vm<'a> {
                     let base = self.read_var(f, &var)?;
                     let blended = self.icon_blend(base, source, mode, x, y)?;
                     self.assign(f, var, blended, depth)?;
+                }
+                // icon.DrawBox(rgb, x1, y1, x2, y2) on the icon in a variable (OPCODES 0x105).
+                0x105 => {
+                    let var = decode_var(words, &mut pc);
+                    let mut pop = || stack.pop().unwrap_or_else(Val::null);
+                    let (y2, x2, y1, x1, color) = (pop(), pop(), pop(), pop(), pop());
+                    let base = self.read_var(f, &var)?;
+                    let drawn = self.draw_box(base, color, [x1, y1, x2, y2])?;
+                    self.assign(f, var, drawn, depth)?;
+                }
+                // icon.Blend(other, function) at 1,1 (OPCODES 0x0e0).
+                0xe0 => {
+                    let var = decode_var(words, &mut pc);
+                    let mode = stack.pop().unwrap_or_else(Val::null);
+                    let source = stack.pop().unwrap_or_else(Val::null);
+                    let base = self.read_var(f, &var)?;
+                    let blended = self.icon_blend(base, source, mode, Val::num(1.0), Val::num(1.0))?;
+                    self.assign(f, var, blended, depth)?;
+                }
+                // icon.SetIntensity(r, g, b) (OPCODES 0x0e1).
+                0xe1 => {
+                    let var = decode_var(words, &mut pc);
+                    let mut pop = || stack.pop().unwrap_or_else(Val::null);
+                    let (b, g, r) = (pop(), pop(), pop());
+                    let base = self.read_var(f, &var)?;
+                    let scaled = self.set_intensity(base, r, g, b)?;
+                    self.assign(f, var, scaled, depth)?;
                 }
                 0x11a => {
                     let axis = stack.pop().unwrap_or_else(Val::null);
@@ -2052,7 +2081,7 @@ impl<'a> Vm<'a> {
                         }
                         7 | 8 | 13 | 14 => {
                             let a = stack.pop().unwrap_or(Val::null());
-                            items = self.range_items(f, a, top, matches!(kind, 8 | 14), matches!(kind, 7 | 8));
+                            items = self.range_items(f, a, top, matches!(kind, 8 | 14), matches!(kind, 7 | 8))?;
                         }
                         19 => {
                             stack.push(top);
@@ -2147,35 +2176,11 @@ impl<'a> Vm<'a> {
                 }
                 0x5b => {
                     let tp = stack.pop().unwrap_or(Val::null());
-                    let mut found = Val::null();
-                    if tp.tag == 0x06 {
-                        let text = self.string_of(tp.data);
-                        if let Some(value) = text.strip_prefix("[0x").and_then(|s| s.strip_suffix(']'))
-                            .and_then(|s| u32::from_str_radix(s, 16).ok())
-                            && value >> 24 == 0x29
-                        {
-                            let id = value & 0x00ff_ffff;
-                            if object_tag(f, id) != 0 {
-                                found = Val::object(id);
-                            }
-                        } else if let Some(tag) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                            // TG's REF() returns a tag-backed ref such as
-                            // `[mob_2540]` for objects with DF_USE_TAG. BYOND's
-                            // locate() resolves those by matching the datum tag.
-                            found = self.locate_by_tag(f, tag);
-                        } else {
-                            // A bare tag string. `get_armor_by_type()` builds one
-                            // with `replacetext("[type]", "/", "-")` and passes it
-                            // to `locate()` unwrapped; dd.exe matches any datum
-                            // whose `tag` var equals it. Without this branch every
-                            // armor lookup returned null, so
-                            // `get_armor().generate_new_with_multipliers(...)`
-                            // ran on null.
-                            found = self.locate_by_tag(f, &text);
-                        }
+                    let found = if tp.tag == 0x06 {
+                        self.locate_text(f, &self.string_of(tp.data))
                     } else {
-                        found = self.locate_type(f, tp, WORLD);
-                    }
+                        self.locate_type(f, tp, WORLD)
+                    };
                     stack.push(found);
                 }
                 0x6c => {
@@ -2298,17 +2303,24 @@ impl<'a> Vm<'a> {
                         stack.push(self.new_matrix(f, turned).unwrap_or(Val::null()));
                         continue;
                     }
-                    let dir = target.as_f32();
-                    const ORDER: [i32; 8] = [1, 5, 4, 6, 2, 10, 8, 9];
-                    let d = dir as i32;
-                    let out = if d == 0 {
-                        0
-                    } else if let Some(pos) = ORDER.iter().position(|x| *x == d) {
-                        let mut steps = (angle / 45.0).round() as i32;
-                        steps = ((steps % 8) + 8) % 8;
-                        ORDER[((pos as i32 + steps) % 8) as usize]
-                    } else {
+                    // turn(null, angle) is null.
+                    if target.tag == 0 {
+                        stack.push(Val::null());
+                        continue;
+                    }
+                    // A positive angle turns counter-clockwise, in steps of 45 degrees
+                    // truncated toward zero. An invalid direction (0, UP, NORTH|SOUTH)
+                    // comes back unchanged for a zero step and is a random direction
+                    // otherwise (DM reference; dd.exe, probe `worldfix`).
+                    const ORDER: [i32; 8] = [1, 9, 8, 10, 2, 6, 4, 5];
+                    let d = target.as_f32() as i32;
+                    let steps = (angle / 45.0).trunc() as i64;
+                    let out = if let Some(pos) = ORDER.iter().position(|x| *x == d) {
+                        ORDER[(pos as i64 + steps).rem_euclid(8) as usize]
+                    } else if steps == 0 {
                         d
+                    } else {
+                        ORDER[(self.next_u64() % 8) as usize]
                     };
                     stack.push(Val::num(out as f32));
                 }
@@ -2374,9 +2386,19 @@ impl<'a> Vm<'a> {
                     let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
                     let start = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
                     let text_v = stack.pop().unwrap_or(Val::null());
-                    // dd.exe: a non-text Text or Insert counts as "".
-                    let text = if text_v.tag == 0x06 { self.string_of(text_v.data) } else { String::new() };
+                    // dd.exe: a non-text Insert counts as "". A non-text Text gives the
+                    // Insert alone, or null when the Insert is empty, whatever the
+                    // bounds (probe `worldfix`, OpenDream `splicetext.dm`).
                     let insert = if insert_v.tag == 0x06 { self.string_of(insert_v.data) } else { String::new() };
+                    if text_v.tag != 0x06 {
+                        if insert.is_empty() {
+                            stack.push(Val::null());
+                        } else {
+                            stack.push(Val { tag: 0x06, data: self.alloc_string(insert) });
+                        }
+                        continue;
+                    }
+                    let text = self.string_of(text_v.data);
                     let out = if op == 0x15f {
                         let bytes = text.as_bytes();
                         let (s, e) = splice_bounds(bytes.len(), start, end, false)?;
@@ -2761,15 +2783,38 @@ impl<'a> Vm<'a> {
                 }
                 0x9a => {
                     let name = stack.pop().unwrap_or(Val::null());
-                    let text = self.file_bytes(name)
-                        .map(|bytes| super::builtins::text_from_disk(&bytes))
-                        .unwrap_or_default();
-                    let id = self.alloc_string(text);
-                    stack.push(Val { tag: 0x06, data: id });
+                    // A file that can't be read gives null (dd.exe, probe `worldfix`).
+                    match self.file_bytes(name) {
+                        Some(bytes) => {
+                            let id = self.alloc_string(super::builtins::text_from_disk(&bytes));
+                            stack.push(Val { tag: 0x06, data: id });
+                        }
+                        None => stack.push(Val::null()),
+                    }
                 }
                 0xe4 => {
                     let v = stack.pop().unwrap_or(Val::null());
                     stack.push(Val::num(f32::from(matches!(v.tag, 0x0c | 0x27))));
+                }
+                // ftime(File, IsCreationTime): the file's modified (or created) time as
+                // a realtime value. A file that can't be read reads as the Unix epoch,
+                // as in dd.exe (probe `worldfix`).
+                0x16f => {
+                    let creation = stack.pop().unwrap_or(Val::null());
+                    let file = stack.pop().unwrap_or(Val::null());
+                    let creation = self.truthy(&creation);
+                    let path = self.resolve_path(&self.render_val(&file));
+                    let unix = std::fs::metadata(&path)
+                        .and_then(|meta| if creation { meta.created() } else { meta.modified() })
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0.0, |d| d.as_secs() as f64);
+                    stack.push(Val::num(((unix - BYOND_EPOCH_UNIX_SECS) * 10.0) as f32));
+                }
+                // ispointer(Value): tag 0x3C (OPCODES 0x166).
+                0x166 => {
+                    let v = stack.pop().unwrap_or(Val::null());
+                    stack.push(Val::num(f32::from(v.tag == 0x3C)));
                 }
                 0x9e => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -3767,6 +3812,10 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     if v.tag == 0x29 {
                         self.delete_object(f, v, depth)?;
+                    } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
+                        // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
+                        // probe `worldfix`).
+                        return Err("bad del".into());
                     }
                 }
                 0xf6 => {
@@ -4457,8 +4506,52 @@ impl<'a> Vm<'a> {
     /// Resolve the `/client` a prompt must be shown on. `input()`/`alert()`
     /// normally name the acting mob, which routes through its `client` field;
     /// fall back through `usr` and `src` for calls that omit the recipient.
+    /// `a ~= b`: identical values, matrices with equal components (a matrix also
+    /// matches a list of its six numbers), and lists whose items and associated
+    /// values match in order; items compare as `==`, so nested lists compare by
+    /// reference (dd.exe, probe `worldfix`; OpenDream `Operators/equivalence.dm`).
+    fn equivalent(&self, f: &Frame, a: Val, b: Val) -> bool {
+        if val_eq(&a, &b) {
+            return true;
+        }
+        let ma = self.matrix_components(f, a);
+        let mb = self.matrix_components(f, b);
+        let list_numbers = |v: Val| -> Option<Vec<f32>> {
+            (v.tag == 0x28).then(|| f.list_keys(v.data)).and_then(|items| {
+                items.iter().map(|x| (x.tag == 0x2A).then(|| x.as_f32())).collect()
+            })
+        };
+        match (ma, mb) {
+            (Some(x), Some(y)) => return x == y,
+            (Some(m), None) => return list_numbers(b).is_some_and(|l| l == m),
+            (None, Some(m)) => return list_numbers(a).is_some_and(|l| l == m),
+            _ => {}
+        }
+        if a.tag != 0x28 || b.tag != 0x28 {
+            return false;
+        }
+        let (ia, ib) = (f.list_keys(a.data), f.list_keys(b.data));
+        if ia.len() != ib.len() {
+            return false;
+        }
+        let lists = f.lists();
+        ia.iter().zip(&ib).all(|(x, y)| {
+            if !val_eq(x, y) {
+                return false;
+            }
+            if x.tag == 0x2A {
+                return true;
+            }
+            let va = lists.get(a.data, *x).unwrap_or_else(Val::null);
+            let vb = lists.get(b.data, *y).unwrap_or_else(Val::null);
+            val_eq(&va, &vb)
+        })
+    }
+
+    /// The client an alert()/input() goes to: the given target, else usr (DM
+    /// reference: `Usr=usr`). `src` is never a fallback.
     fn prompt_client(&self, target: &Val, f: &Frame) -> Option<u32> {
-        for candidate in [*target, f.usr, f.src] {
+        for candidate in [*target, f.usr] {
             if let Some(ids) = self.wire_targets(&candidate) {
                 if let Some(id) = ids.into_iter().next() {
                     return Some(id);
@@ -4528,16 +4621,16 @@ impl<'a> Vm<'a> {
         } else {
             return Err("invalid bounds".into());
         };
-        let size = PIXELS_PER_TILE;
+        let (sx, sy) = self.tile_pixels(f);
         // Movables can hang a tile past their own turf through step and bound
         // offsets, so look one tile wider than the box for them.
-        let (tx0, tx1) = (query.x0.div_euclid(size), (query.x1 - 1).div_euclid(size) + 2);
-        let (ty0, ty1) = (query.y0.div_euclid(size), (query.y1 - 1).div_euclid(size) + 2);
+        let (tx0, tx1) = (query.x0.div_euclid(sx), (query.x1 - 1).div_euclid(sx) + 2);
+        let (ty0, ty1) = (query.y0.div_euclid(sy), (query.y1 - 1).div_euclid(sy) + 2);
         let mut out = Vec::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let Some(turf) = self.turf_at(tx, ty, z) else { continue };
-                let turf_box = PixelBox { x0: (tx - 1) * size, y0: (ty - 1) * size, x1: tx * size, y1: ty * size };
+                let turf_box = PixelBox { x0: (tx - 1) * sx, y0: (ty - 1) * sy, x1: tx * sx, y1: ty * sy };
                 if turf_box.overlaps(&query) && Some(turf) != skip {
                     out.push(Val::object(turf));
                 }
@@ -4572,13 +4665,22 @@ impl<'a> Vm<'a> {
             _ => return None,
         };
         let (x, y, z) = f.world.grid.borrow().positions.get(&turf).copied()?;
-        let size = PIXELS_PER_TILE;
-        let (x0, y0) = ((x - 1) * size, (y - 1) * size);
+        let (sx, sy) = self.tile_pixels(f);
+        let (x0, y0) = ((x - 1) * sx, (y - 1) * sy);
         if kind == 0x0A {
-            return Some((PixelBox { x0, y0, x1: x0 + size, y1: y0 + size }, z));
+            return Some((PixelBox { x0, y0, x1: x0 + sx, y1: y0 + sy }, z));
         }
         let var = |name: &str, default: i32| {
             self.field_by_name(atom, name).filter(|v| v.tag == 0x2a).map_or(default, |v| v.as_f32() as i32)
+        };
+        // bound_width/bound_height default to world.icon_size (dd.exe, probe
+        // `boundsicon`); the class table holds the built-in 32, so an unset 32 is
+        // read as the tile size.
+        let size_var = |name: &str, tile: i32| {
+            let value = var(name, tile);
+            let id = self.alloc_string(name.to_owned());
+            let explicit = f.objects.borrow().get(atom.data as usize).is_some_and(|slot| slot.fields.get(&id).is_some());
+            if value == PIXELS_PER_TILE && !explicit { tile } else { value }
         };
         let left = x0 + var("step_x", 0) + var("bound_x", 0);
         let bottom = y0 + var("step_y", 0) + var("bound_y", 0);
@@ -4586,11 +4688,18 @@ impl<'a> Vm<'a> {
             PixelBox {
                 x0: left,
                 y0: bottom,
-                x1: left + var("bound_width", size),
-                y1: bottom + var("bound_height", size),
+                x1: left + size_var("bound_width", sx),
+                y1: bottom + size_var("bound_height", sy),
             },
             z,
         ))
+    }
+
+    /// Map pixels per tile, x and y: world.icon_size from the DMB (dd.exe, probe
+    /// `boundsicon`).
+    fn tile_pixels(&self, f: &Frame) -> (i32, i32) {
+        let (w, h) = (i32::from(f.world.tile_w), i32::from(f.world.tile_h));
+        if w > 0 && h > 0 { (w, h) } else { (PIXELS_PER_TILE, PIXELS_PER_TILE) }
     }
 
     /// `bounds_dist(Ref, Target)`: pixels the boxes would have to close to touch;
@@ -4744,7 +4853,58 @@ impl<'a> Vm<'a> {
         Val { tag: 0x28, data: id }
     }
 
+    /// locate(text): a `[0x29......]` ref, a `[tag]` ref, or a bare tag.
+    fn locate_text(&self, f: &Frame, text: &str) -> Val {
+        if let Some(value) = text.strip_prefix("[0x").and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            && value >> 24 == 0x29
+        {
+            let id = value & 0x00ff_ffff;
+            if object_tag(f, id) != 0 {
+                return Val::object(id);
+            }
+        } else if let Some(tag) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            // TG's REF() returns a tag-backed ref such as
+            // `[mob_2540]` for objects with DF_USE_TAG. BYOND's
+            // locate() resolves those by matching the datum tag.
+            return self.locate_by_tag(f, tag);
+        } else {
+            // A bare tag string. `get_armor_by_type()` builds one
+            // with `replacetext("[type]", "/", "-")` and passes it
+            // to `locate()` unwrapped; dd.exe matches any datum
+            // whose `tag` var equals it. Without this branch every
+            // armor lookup returned null, so
+            // `get_armor().generate_new_with_multipliers(...)`
+            // ran on null.
+            return self.locate_by_tag(f, text);
+        }
+        Val::null()
+    }
+
     fn locate_type(&self, f: &Frame, kind: Val, container: Val) -> Val {
+        // locate(ref or tag) in container: the value it names, only when it is in
+        // the container (OpenDream `Builtins/LocateIn.dm`; dd.exe, probe `worldfix`).
+        if kind.tag == 0x06 {
+            let found = self.locate_text(f, &self.string_of(kind.data));
+            if found.tag != 0x29 {
+                return Val::null();
+            }
+            let inside = match container {
+                WORLD => true,
+                Val { tag: 0x28, data } => f.list_items(data).iter().any(|item| val_eq(item, &found)),
+                Val { tag: 0x29, data } => {
+                    let contents = f.contents.borrow();
+                    let direct = contents.get(data);
+                    if object_tag(f, data) == 0x0b {
+                        direct.iter().any(|&id| id == found.data || contents.get(id).contains(&found.data))
+                    } else {
+                        direct.contains(&found.data)
+                    }
+                }
+                _ => false,
+            };
+            return if inside { found } else { Val::null() };
+        }
         if !matches!(kind.tag, 0x08..=0x0b | 0x20) {
             return Val::null();
         }
@@ -5128,10 +5288,14 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     Ok(())
 }
 
+/// block(x1, y1, z1, x2, y2, z2): an end coordinate that is omitted or not a number
+/// is the matching start coordinate (DM reference; dd.exe, probe `viewrules`).
 fn pop_block_coords(stack: &mut Vec<Val>) -> ((i32, i32, i32), (i32, i32, i32)) {
-    let mut pop = || stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+    let mut pop = || stack.pop().unwrap_or(Val::null());
     let (z2, y2, x2, z1, y1, x1) = (pop(), pop(), pop(), pop(), pop(), pop());
-    ((x1, y1, z1), (x2, y2, z2))
+    let start = |v: Val| v.as_f32() as i32;
+    let end = |v: Val, s: Val| if v.tag == 0x2A { v.as_f32() as i32 } else { start(s) };
+    ((start(x1), start(y1), start(z1)), (end(x2, x1), end(y2, y1), end(z2, z1)))
 }
 
 
@@ -5349,23 +5513,28 @@ fn format_time_text(fmt: Option<&str>, t: Val, tz: Option<f32>) -> String {
         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const WEEKDAYS_FULL: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     // dd.exe shows local time unless a timezone is given.
     let tz_hours = tz.map_or_else(local_utc_offset_hours, f64::from);
     let stamp = t.as_f32() as f64;
-    let (days, sod) = if t.tag != 0x2a || stamp == 0.0 || !stamp.is_finite() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        let adjusted = now + tz_hours * 3600.0;
-        let days = (adjusted / 86400.0).floor();
-        (days as i64, adjusted - days * 86400.0)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    // BYOND timestamps count deciseconds from 2000-01-01 00:00 UTC. dd.exe (probe
+    // `worldfix`): a non-number or a value below 10 is the current time; a value
+    // below one week is an offset from today's UTC midnight (so 36000 is 01:00
+    // UTC today, then shown in the zone like any other time).
+    let unix = if t.tag != 0x2a || !stamp.is_finite() || stamp < 10.0 {
+        now
+    } else if stamp < 6_048_000.0 {
+        (now / 86400.0).floor() * 86400.0 + stamp / 10.0
     } else {
-        // BYOND timestamps count deciseconds from 2000-01-01 00:00 UTC.
-        let adjusted = stamp / 10.0 + BYOND_EPOCH_UNIX_SECS + tz_hours * 3600.0;
-        let days = (adjusted / 86400.0).floor();
-        (days as i64, adjusted - days * 86400.0)
+        stamp / 10.0 + BYOND_EPOCH_UNIX_SECS
     };
+    let adjusted = unix + tz_hours * 3600.0;
+    let whole_days = (adjusted / 86400.0).floor();
+    let (days, sod) = (whole_days as i64, adjusted - whole_days * 86400.0);
     let mut days = days;
     let mut sod = sod;
     if sod < 0.0 {
@@ -5377,10 +5546,11 @@ fn format_time_text(fmt: Option<&str>, t: Val, tz: Option<f32>) -> String {
     let minute = ((sod % 3600.0) / 60.0) as u32;
     let second = (sod % 60.0) as u32;
     let weekday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
+    let weekday_full = WEEKDAYS_FULL[(days + 4).rem_euclid(7) as usize];
     let month_name = MONTHS[(month - 1) as usize];
     let month_short = MONTHS_SHORT[(month - 1) as usize];
     let format = fmt.unwrap_or("DDD MMM DD hh:mm:ss YYYY");
-    render_time_format(format, year, month, day, hour, minute, second, weekday, month_name, month_short)
+    render_time_format(format, year, month, day, hour, minute, second, [weekday, weekday_full], month_name, month_short)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5392,12 +5562,14 @@ fn render_time_format(
     hour: u32,
     minute: u32,
     second: u32,
-    weekday: &str,
+    [weekday, weekday_full]: [&str; 2],
     month_name: &str,
     month_short: &str,
 ) -> String {
+    // "Day" is the full weekday name; "DAY" and "day" are not tokens (dd.exe).
     let tokens: [(&str, String); 11] = [
         ("YYYY", format!("{:04}", year)),
+        ("Day", weekday_full.to_string()),
         ("Month", month_name.to_string()),
         ("MMM", month_short.to_string()),
         ("MM", format!("{:02}", month)),
@@ -5407,7 +5579,6 @@ fn render_time_format(
         ("hh", format!("{:02}", hour)),
         ("mm", format!("{:02}", minute)),
         ("ss", format!("{:02}", second)),
-        ("DAY", String::new()),
     ];
     let mut out = String::new();
     let bytes = format.as_bytes();

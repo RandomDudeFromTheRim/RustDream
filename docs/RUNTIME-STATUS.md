@@ -19,10 +19,10 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
+| `cargo test --release` | 87 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1409 PASS=1369 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=347` of 509 tests run (119 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 694 after 93 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
@@ -66,7 +66,25 @@ VM:
   world in its ending state instead of rebooting.
 - `json_encode` prints floats at shortest round-trip precision; dd.exe uses 6 significant
   figures.
-- Opcode `0x105` (IconDrawBox) is unimplemented.
+- view()/viewers() line of sight (`src/runtime/vision.rs`) is fitted to dd.exe probe
+  layouts; a few corners of multi-wall layouts still differ (a wall end beside a
+  three-tile pillar, `viewrules` blockers 12,9;12,10;11,11, and a wall with a corner).
+  Light sources farther away than the brightest one near the view are not counted.
+- Compiled overrides of built-in atom vars kept in a DMB class's override list by
+  built-in var number (`luminosity`, `invisibility`, `see_in_dark` outside the mob type
+  table, ...) read as the engine default: `/obj/x luminosity = 3` reads 0 and an area's
+  `luminosity = 0` reads 1. Run-time assignments work. A plain `/mob` reads
+  `see_in_dark`/`see_invisible`/`sight` as null (dd.exe: 2/0/0); view() uses the right
+  defaults.
+- `bound_width`/`bound_height` read 32 whatever `world.icon_size` is (bounds() uses the
+  icon size).
+- A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists
+  objs before mobs (view()/range() already do).
+- `"
+ef[x]"` in a text expression renders empty; `ref(x)` works.
+- Pointers (`&x`, `*p`) are not implemented, so `ispointer()` is always 0.
+- `del(null)` compiles to an assignment to `null`, which dd.exe rejects with
+  "writing to read-only variable"; rustyond accepts it.
 - `class_type_tag` (`src/runtime/state.rs`) classifies types by path prefix (`/mob`,
   `/obj`, ...), not by inheritance.
 - `contents` of a mob, obj or turf is a snapshot: `+=`/`-=` through it don't move atoms.
