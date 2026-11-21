@@ -182,6 +182,26 @@ impl<'a> Vm<'a> {
                     };
                     return Some(self.call_as(proc, argv[1..].to_vec(), depth + 1, object, f.usr));
                 }
+                "North" | "South" | "East" | "West" | "Northeast" | "Northwest" | "Southeast"
+                | "Southwest" => {
+                    // The built-in direction procs call `src.Move()` one step
+                    // from the mob in that direction (the DM reference's default
+                    // action), so a `/client/Move` override still runs.
+                    let dir = super::walk::client_proc_dir(name)?;
+                    let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
+                        return Some(Ok(Val::num(0.0)));
+                    };
+                    let Some(target) = self.step_from_mob(mob, dir) else {
+                        return Some(Ok(Val::num(0.0)));
+                    };
+                    let args = vec![target, Val::num(f32::from(dir))];
+                    return Some(match self.class_method(class as usize, "Move") {
+                        Some(proc) => self.call_as(proc, args, depth + 1, src, f.usr),
+                        None => self
+                            .client_builtin("Move", src, &args, f, depth)
+                            .unwrap_or(Ok(Val::null())),
+                    });
+                }
                 "Move" => {
                     // BYOND's built-in `/client/Move(new_loc, dir)` forwards to the
                     // attached mob's `Move()`. TG's `/client/Move` override calls

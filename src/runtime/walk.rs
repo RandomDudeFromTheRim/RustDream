@@ -84,12 +84,22 @@ impl<'a> Vm<'a> {
         }
         let depth = 0;
         let old_turf = atom_turf_of(self, mob.data);
-        let target = match self.step_from_mob(mob, dir) {
-            Some(target) => target,
-            None => return Ok(None),
+        // dd.exe routes a direction key through the client's direction proc
+        // (`client.North()`), whose default calls `client.Move()`, whose default
+        // calls `mob.Move()`. Worlds put move delays and restraint checks in
+        // `/client/Move`, so the chain must start at the client.
+        let Some(name) = client_dir_proc(dir) else {
+            return Ok(None);
         };
         let frame = self.standalone_frame(mob, depth);
-        let moved = self.call_hook(mob, "Move", vec![target, Val::num(f32::from(dir))], &frame, depth)?;
+        let client_class = self.objects.borrow().get(client.data as usize).map(|o| o.class_id as usize);
+        let moved = match client_class.and_then(|class| self.class_method(class, name)) {
+            Some(proc) => self.call_as(proc, Vec::new(), depth + 1, client, mob)?,
+            None => match self.client_builtin(name, client, &[], &frame, depth) {
+                Some(result) => result?,
+                None => Val::null(),
+            },
+        };
         drop(frame);
         if !self.truthy(&moved) {
             return Ok(None);
@@ -103,7 +113,7 @@ impl<'a> Vm<'a> {
 
     /// The turf one step from `mob`'s current turf in `dir`, honouring nested
     /// containers through `atom_turf`; `None` when the step leaves the map.
-    fn step_from_mob(&self, mob: Val, dir: u8) -> Option<Val> {
+    pub(crate) fn step_from_mob(&self, mob: Val, dir: u8) -> Option<Val> {
         let turf = atom_turf_of(self, mob.data)?;
         let frame = self.standalone_frame(mob, 0);
         let target = self.step_dir(&frame, Val::object(turf), i32::from(dir));
@@ -114,7 +124,7 @@ impl<'a> Vm<'a> {
     /// A frame tied to the world but with no active proc, for built-ins that need
     /// the VM's shared maps (`step_dir`, `call_hook`, movement). Not pushed on
     /// the trace stack: it is not a DM call.
-    fn standalone_frame(&self, src: Val, _depth: usize) -> Frame {
+    pub(crate) fn standalone_frame(&self, src: Val, _depth: usize) -> Frame {
         Frame {
             detached_spawn: false,
             world: self.world.clone(),
@@ -172,4 +182,24 @@ fn atom_turf_of(vm: &Vm<'_>, id: u32) -> Option<u32> {
     let turf = atom_turf(&frame, id);
     drop(frame);
     turf
+}
+
+/// The `/client` proc a direction key calls, by BYOND direction value.
+pub(crate) fn client_dir_proc(dir: u8) -> Option<&'static str> {
+    Some(match dir {
+        1 => "North",
+        2 => "South",
+        4 => "East",
+        8 => "West",
+        5 => "Northeast",
+        9 => "Northwest",
+        6 => "Southeast",
+        10 => "Southwest",
+        _ => return None,
+    })
+}
+
+/// The BYOND direction a `/client` direction proc steps in.
+pub(crate) fn client_proc_dir(name: &str) -> Option<u8> {
+    (1..=10).find(|&d| client_dir_proc(d) == Some(name))
 }
