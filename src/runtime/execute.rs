@@ -458,7 +458,7 @@ impl<'a> Vm<'a> {
             channel_wide: (channel > 255.0).then(|| channel.clamp(0.0, 1024.0) as u16),
             volume: volume.clamp(0.0, 1024.0) as u16,
             pan: 0,
-            frequency: 1.0,
+            frequency: 0.0,
             priority: 0,
             status: 0,
             x: 0.0,
