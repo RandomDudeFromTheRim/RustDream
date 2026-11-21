@@ -1924,8 +1924,9 @@ pub(crate) struct Vm<'a> {
     /// Map from a DM list id to the object whose `verbs` field holds it. Populated
     /// when clients are created so `list.Add`/`Remove` can flag appearance changes.
     pub(crate) verb_list_owners: RefCell<HashMap<u32, u32>>,
-    /// Map from a client's `images` list id to the client (client_images.rs).
-    pub(crate) image_list_owners: RefCell<HashMap<u32, u32>>,
+    /// Each client's `images` list and the changes waiting for the net layer
+    /// (client_images.rs).
+    pub(crate) client_images: RefCell<super::client_images::ClientImages>,
     /// Last winget request id handed out (monotonic, never 0).
     pub(crate) winget_next: Cell<u32>,
     /// Interned string id of the `client` field, for mob → client routing.

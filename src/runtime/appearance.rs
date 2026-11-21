@@ -109,13 +109,13 @@ impl<'a> Vm<'a> {
 
     /// Built-in `New` for the image family: `new /mutable_appearance(source)` copies
     /// `source`'s appearance. Returns None when `src` isn't a mutable appearance.
-    pub(crate) fn image_builtin_new(&self, src: Val, argv: &[Val], f: &Frame) -> Option<Val> {
+    pub(crate) fn image_builtin_new(&self, src: Val, argv: &[Val], f: &Frame) -> Option<Result<Val, String>> {
         if !self.is_mutable_appearance(f, src) {
             // `..()` from an /image New override: the built-in takes image()'s
-            // positional arguments.
+            // arguments. Named arguments of the DM New are bound to its
+            // parameters by now, so `..()` forwards them positionally.
             if self.is_image_value(f, src) {
-                self.apply_image_args(f, src.data, argv, &[]).ok()?;
-                return Some(Val::null());
+                return Some(self.apply_image_args(f, src.data, argv, &[]).map(|()| Val::null()));
             }
             return None;
         }
@@ -124,7 +124,7 @@ impl<'a> Vm<'a> {
         {
             self.copy_appearance_vars(f, src.data, source, true);
         }
-        Some(Val::null())
+        Some(Ok(Val::null()))
     }
 
     /// `x.appearance` on an atom, image or mutable appearance: the interned appearance.
@@ -394,6 +394,7 @@ impl<'a> Vm<'a> {
 
     /// Built-in defaults for a new image-family object that its class table lacks
     /// (dd.exe: an empty mutable appearance has dir 2, plane 0, alpha 255).
+    /// dd.exe: a /mutable_appearance has an `override` var too (imagevars t9).
     pub(crate) fn image_defaults(&self, fields: &mut HashMap<u32, Val>) {
         let defaults = [
             ("dir", 2.0), ("plane", 0.0), ("alpha", 255.0), ("override", 0.0),

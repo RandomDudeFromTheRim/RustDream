@@ -2,58 +2,68 @@
 //! `0x0035` (modify).
 //!
 //! Layouts (byond-re `net/functions.c` ServerMakeImageMsg,
-//! ServerSendImageDeleteMsg, ServerSendImageUpdateMsg; Fugue
-//! `proto/g4_imageop.cpp`):
+//! ServerSendImageDeleteMsg, ServerSendImageUpdateMsg, `net/NetMsg.c`
+//! PutValueList; Fugue `proto/g4_imageop.cpp`):
 //!
 //! - `0x0033`/`0x0035`: `[image id u32][appid u32][loc kind u8][loc id u32]`
 //!   `[vis_contents count u16]` then `count x [type u8][value u32]`. The loc is
-//!   the image's `loc` in network-ref form: null is kind 0 id 0xffff, a turf is
-//!   kind 7 with its flat cell, an obj kind 1, a mob kind 2, an area kind 4.
-//!   The appearance is published (`0x0026`) before the frame that names it.
-//! - `0x0034`: `n x [image id u32]`, every image a client lost since the last
-//!   flush in one frame. dd.exe queues removals and sends them right before the
-//!   next `0x0033` to that client (or at the end of the tick).
+//!   the image's `loc` in network-ref form (`NetRef_EncodeTypeId`): null is kind
+//!   0 id 0xffff, a turf kind 7 with its flat cell, an obj kind 1, a mob kind 2,
+//!   an area kind 4 with its area id. vis_contents entries are raw DM values:
+//!   turf type 1, obj 2, mob 3, area 4, each with its id.
+//! - `0x0034`: `n x [image id u32]`.
 //!
-//! dd.exe sends `0x0033` when an image enters a client's list, `0x0035` to every
-//! client holding it when its appearance or loc changes, and queues `0x0034`
-//! when it leaves a list or is deleted. rustyond compares each client's list
-//! with what it last sent after VM work, so several changes to one image within
-//! a tick produce one `0x0035`, and an image removed and re-added within one
-//! tick produces nothing (dd.exe sends `0x0034` and `0x0033`).
+//! When dd.exe sends them (byond-re `interp/functions.c`):
+//!
+//! - An image entering a client's list publishes its appearance, flushes that
+//!   client's pending deletes as one `0x0034`, then sends `0x0033`
+//!   (`ServerSendMsgToLinkFiltered`). An image already in the list sends nothing.
+//! - An image leaving a list (`DelImageFromClient`) or deleted
+//!   (`ServerSendDelImageMsg`) is pushed on the client's pending-delete stack;
+//!   the stack is flushed newest first, before the next `0x0033` or at the end
+//!   of the tick.
+//! - Every change of an image's appearance or loc (`Image_WriteVar`,
+//!   `MoveImage`, its loc being deleted) sends `0x0035` to each client holding
+//!   it at that moment.
+//!
+//! The VM records those changes as `ImageEvent`s (`src/runtime/client_images.rs`)
+//! and [`replay`] turns them into frames in the same order. Each frame carries
+//! the image as it is when the net layer runs (after the tick's VM work), so
+//! two writes to one image in a tick give two `0x0035` with the final state.
 
 use std::collections::{HashMap, HashSet};
 
-use super::appearance::or_appearance_word;
 use super::bytes::Writer;
 use super::ids::Table;
 use super::server::ResourceFile;
-use super::wire::{map_appearance_body, WireWorld};
+use super::wire::{image_appearance_body, WireWorld};
 use crate::runtime::{Val, Vm};
 
 pub const S2C_IMAGE_CREATE: u16 = 0x0033;
 pub const S2C_IMAGE_DELETE: u16 = 0x0034;
 pub const S2C_IMAGE_MODIFY: u16 = 0x0035;
 
-/// Appearance-word bit for `image.override` (the image replaces the loc's own
-/// appearance on that client).
-pub const OVERRIDE_BIT: u32 = 0x40000;
-
 /// One image as a client was last told about it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireImage {
     pub object: u32,
     pub image_id: u32,
     pub appid: u32,
     pub loc_kind: u8,
     pub loc_id: u32,
+    /// vis_contents as `(DM value type, id)`.
+    pub vis: Vec<(u8, u32)>,
 }
 
 impl WireImage {
-    /// The `0x0033`/`0x0035` body. rustyond does not model image
-    /// vis_contents, so the value list is always empty.
+    /// The `0x0033`/`0x0035` body.
     pub fn body(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(15);
-        w.u32le(self.image_id).u32le(self.appid).u8(self.loc_kind).u32le(self.loc_id).u16le(0);
+        let mut w = Writer::with_capacity(15 + self.vis.len() * 5);
+        w.u32le(self.image_id).u32le(self.appid).u8(self.loc_kind).u32le(self.loc_id)
+            .u16le(self.vis.len() as u16);
+        for &(kind, id) in &self.vis {
+            w.u8(kind).u32le(id);
+        }
         w.into_vec()
     }
 }
@@ -67,37 +77,94 @@ pub fn delete_body(ids: &[u32]) -> Vec<u8> {
     w.into_vec()
 }
 
-/// What one client needs to hear to go from `old` to `new`.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct ImageDiff {
-    pub deleted: Vec<u32>,
-    pub created: Vec<WireImage>,
-    pub modified: Vec<WireImage>,
+/// A VM image change, addressed by connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Add { conn: u64, object: u32 },
+    Remove { conn: u64, object: u32 },
+    Update { object: u32 },
 }
 
-impl ImageDiff {
-    pub fn between(old: &[WireImage], new: &[WireImage]) -> ImageDiff {
-        let mut diff = ImageDiff::default();
-        // dd.exe's pending-removal queue is a stack, so the last removal is
-        // sent first; without the removal order, use the reverse list order.
-        for gone in old.iter().rev() {
-            if !new.iter().any(|n| n.object == gone.object) {
-                diff.deleted.push(gone.image_id);
-            }
-        }
-        for image in new {
-            match old.iter().find(|o| o.object == image.object) {
-                None => diff.created.push(*image),
-                Some(before) if before != image => diff.modified.push(*image),
-                Some(_) => {}
-            }
-        }
-        diff
+/// A frame for one connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Out {
+    /// Publish the appearance, send `0x0034` for `flush` when it is not empty,
+    /// then `0x0033`.
+    Create { image: WireImage, flush: Vec<u32> },
+    Modify(WireImage),
+    Delete(Vec<u32>),
+}
+
+/// What one connection holds, in the order it was told.
+#[derive(Debug, Default)]
+pub struct Held {
+    pub images: Vec<WireImage>,
+    /// Image ids removed since the last flush, oldest first.
+    pending: Vec<u32>,
+}
+
+impl Held {
+    fn take_pending(&mut self) -> Vec<u32> {
+        // dd.exe's queue is a stack: the newest removal goes out first.
+        let mut ids = std::mem::take(&mut self.pending);
+        ids.reverse();
+        ids
     }
 }
 
-/// Server-wide image bookkeeping: stable image ids, the shared appearance id of
-/// each shown image, and what each connection holds.
+/// Turn `events` into frames. `order` lists the connections in dd.exe's link
+/// order (an update reaches them in that order); `record` gives an image's
+/// current wire record, or None when it is no longer a live image.
+pub fn replay(
+    held: &mut HashMap<u64, Held>,
+    order: &[u64],
+    events: &[Event],
+    mut record: impl FnMut(u32) -> Option<WireImage>,
+) -> Vec<(u64, Out)> {
+    let mut out = Vec::new();
+    for event in events {
+        match *event {
+            Event::Add { conn, object } => {
+                let Some(h) = held.get_mut(&conn) else { continue };
+                if h.images.iter().any(|i| i.object == object) {
+                    continue;
+                }
+                let Some(image) = record(object) else { continue };
+                let flush = h.take_pending();
+                h.images.push(image.clone());
+                out.push((conn, Out::Create { image, flush }));
+            }
+            Event::Remove { conn, object } => {
+                let Some(h) = held.get_mut(&conn) else { continue };
+                if let Some(at) = h.images.iter().position(|i| i.object == object) {
+                    let gone = h.images.remove(at);
+                    h.pending.push(gone.image_id);
+                }
+            }
+            Event::Update { object } => {
+                for conn in order {
+                    let Some(h) = held.get_mut(conn) else { continue };
+                    let Some(slot) = h.images.iter_mut().find(|i| i.object == object) else { continue };
+                    let Some(image) = record(object) else { continue };
+                    *slot = image.clone();
+                    out.push((*conn, Out::Modify(image)));
+                }
+            }
+        }
+    }
+    // The end of the tick flushes what is still queued.
+    for conn in order {
+        if let Some(h) = held.get_mut(conn)
+            && !h.pending.is_empty()
+        {
+            out.push((*conn, Out::Delete(h.take_pending())));
+        }
+    }
+    out
+}
+
+/// Server-wide image bookkeeping: an id per image a client holds, the shared
+/// appearance id of each, and what each connection holds.
 #[derive(Default)]
 pub struct ImageCache {
     ids: HashMap<u32, u32>,
@@ -105,9 +172,9 @@ pub struct ImageCache {
     next_id: u32,
     /// object -> (appid, the body it was interned from).
     appearances: HashMap<u32, (u32, Vec<u8>)>,
-    pub held: HashMap<u64, Vec<WireImage>>,
-    warned_vis_contents: bool,
+    pub held: HashMap<u64, Held>,
     warned_area_loc: bool,
+    warned_untracked: bool,
 }
 
 impl ImageCache {
@@ -124,98 +191,133 @@ impl ImageCache {
         id
     }
 
-    /// Bring the shared records up to date for the images some client shows.
-    /// Returns the records by object, and appids that were recycled to a new
-    /// body (every connection must get those bodies again).
-    pub fn update(
+    /// The image's current record, interning its appearance. Appids handed to
+    /// a different body are added to `recycled` (every connection must get
+    /// that body again).
+    pub fn record(
         &mut self,
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         world: &mut WireWorld,
-        shown: &[u32],
-    ) -> (HashMap<u32, WireImage>, Vec<u32>) {
-        let mut records = HashMap::new();
-        let mut recycled = Vec::new();
-        for &object in shown {
-            let Some(probe) = image_appearance_probe(vm, resources, object) else { continue };
-            let current = self.appearances.get(&object)
-                .filter(|(_, body)| body.get(4..) == probe.get(4..))
-                .map(|(appid, _)| *appid);
-            let appid = match current {
-                Some(appid) => appid,
-                None => {
-                    let (appid, _, was_recycled) = world.intern_appearance(probe.clone());
-                    if was_recycled {
-                        recycled.push(appid);
-                    }
-                    if let Some((old, _)) = self.appearances.insert(object, (appid, probe)) {
-                        world.release_appearance(old);
-                    }
-                    appid
-                }
-            };
-            let (loc_kind, loc_id) = self.image_loc(vm, world, object);
-            if !self.warned_vis_contents && has_vis_contents(vm, object) {
-                self.warned_vis_contents = true;
-                eprintln!("[rustyond] image vis_contents is not sent; 0x0033/0x0035 carry an empty list");
-            }
-            let image_id = self.image_id(object);
-            records.insert(object, WireImage { object, image_id, appid, loc_kind, loc_id });
+        object: u32,
+        recycled: &mut Vec<u32>,
+    ) -> Option<WireImage> {
+        if !vm.is_image_object(object) {
+            return None;
         }
-        // Images no client shows any more give up their appearance; a deleted
-        // image also gives its id back.
-        let shown: HashSet<u32> = shown.iter().copied().collect();
-        let stale: Vec<u32> = self.appearances.keys().copied().filter(|o| !shown.contains(o)).collect();
+        let probe = image_appearance_body(vm, resources, object, 0)?;
+        let current = self.appearances.get(&object)
+            .filter(|(_, body)| body.get(4..) == probe.get(4..))
+            .map(|(appid, _)| *appid);
+        let appid = match current {
+            Some(appid) => appid,
+            None => {
+                let (appid, _, was_recycled) = world.intern_appearance(probe.clone());
+                if was_recycled {
+                    recycled.push(appid);
+                }
+                if let Some((old, _)) = self.appearances.insert(object, (appid, probe)) {
+                    world.release_appearance(old);
+                }
+                appid
+            }
+        };
+        let loc = vm.field_by_name(Val::object(object), "loc").unwrap_or(Val::null());
+        let (loc_kind, loc_id) = match self.wire_value(vm, world, loc) {
+            Some((kind, id)) => net_ref_kind(kind).map_or((0, 0xffff), |kind| (kind, id)),
+            None => (0, 0xffff),
+        };
+        let vis = self.vis_contents(vm, world, object);
+        let image_id = self.image_id(object);
+        Some(WireImage { object, image_id, appid, loc_kind, loc_id, vis })
+    }
+
+    /// A DM atom value as `(DM value type, id)`: turf 1 with its flat cell,
+    /// obj 2 and mob 3 with their table refs, area 4 with its area id.
+    fn wire_value(&mut self, vm: &Vm<'_>, world: &mut WireWorld, value: Val) -> Option<(u8, u32)> {
+        if value.tag != 0x29 {
+            return None;
+        }
+        let class = vm.objects.borrow().get(value.data as usize).map(|slot| slot.class_id)?;
+        let path = vm.class_paths.get(class as usize)?;
+        match crate::runtime::class_type_tag(path) {
+            0x0A => super::server::vm_turf_cell(vm, world, value.data).map(|cell| (1, cell as u32)),
+            0x09 => Some((2, world.refs.ensure(Table::Obj, value.data).0)),
+            0x08 => Some((3, world.refs.ensure(Table::Mob, value.data).0)),
+            0x0B => match world.area_index.get(&value.data) {
+                Some(&index) => Some((4, index)),
+                None => {
+                    if !self.warned_area_loc {
+                        self.warned_area_loc = true;
+                        eprintln!("[rustyond] an image refers to an area with no map cells; it has no area id and is sent as null");
+                    }
+                    None
+                }
+            },
+            _ => None,
+        }
+    }
+
+    fn vis_contents(&mut self, vm: &Vm<'_>, world: &mut WireWorld, object: u32) -> Vec<(u8, u32)> {
+        let Some(list) = vm.field_by_name(Val::object(object), "vis_contents").filter(|v| v.tag == 0x28) else {
+            return Vec::new();
+        };
+        let items = vm.dmlists.borrow().get(list.data as usize).cloned().unwrap_or_default();
+        items.into_iter().filter_map(|item| self.wire_value(vm, world, item)).collect()
+    }
+
+    /// Release what no connection holds any more: appearances and image ids.
+    pub fn release_unheld(&mut self, world: &mut WireWorld) {
+        let held: HashSet<u32> = self.held.values()
+            .flat_map(|h| h.images.iter().map(|i| i.object))
+            .collect();
+        let stale: Vec<u32> = self.appearances.keys().copied().filter(|o| !held.contains(o)).collect();
         for object in stale {
             if let Some((appid, _)) = self.appearances.remove(&object) {
                 world.release_appearance(appid);
             }
         }
-        let dead: Vec<u32> = self.ids.keys().copied()
-            .filter(|&o| !shown.contains(&o) && !vm.is_image_object(o))
-            .collect();
-        for object in dead {
+        let unheld: Vec<u32> = self.ids.keys().copied().filter(|o| !held.contains(o)).collect();
+        for object in unheld {
             if let Some(id) = self.ids.remove(&object) {
                 self.free_ids.push(id);
             }
         }
-        (records, recycled)
     }
 
-    /// `image.loc` in network-ref form.
-    fn image_loc(&mut self, vm: &Vm<'_>, world: &mut WireWorld, object: u32) -> (u8, u32) {
-        let Some(loc) = vm.field_by_name(Val::object(object), "loc").filter(|v| v.tag == 0x29) else {
-            return (0, 0xffff);
-        };
-        let class = vm.objects.borrow().get(loc.data as usize).map(|slot| slot.class_id);
-        let Some(path) = class.and_then(|c| vm.class_paths.get(c as usize)) else {
-            return (0, 0xffff);
-        };
-        match crate::runtime::class_type_tag(path) {
-            0x0A => match super::server::vm_turf_cell(vm, world, loc.data) {
-                Some(cell) => (7, cell as u32),
-                None => (0, 0xffff),
-            },
-            0x09 => (1, world.refs.ensure(Table::Obj, loc.data).0),
-            0x08 => (2, world.refs.ensure(Table::Mob, loc.data).0),
-            0x0B => {
-                if !self.warned_area_loc {
-                    self.warned_area_loc = true;
-                    eprintln!("[rustyond] an image on an area is sent with a null loc (area refs are not modelled)");
-                }
-                (0, 0xffff)
-            }
-            _ => (0, 0xffff),
+    /// Report once when a connection's list no longer matches what it was
+    /// told: a list operation rustyond does not send changed it.
+    pub fn check_in_step(&mut self, conn: u64, objects: &[u32]) {
+        let Some(h) = self.held.get(&conn) else { return };
+        let told: Vec<u32> = h.images.iter().map(|i| i.object).collect();
+        let mut sorted_told = told.clone();
+        sorted_told.sort_unstable();
+        let mut sorted_now = objects.to_vec();
+        sorted_now.sort_unstable();
+        if sorted_told != sorted_now && !self.warned_untracked {
+            self.warned_untracked = true;
+            eprintln!("[rustyond] client.images was changed by a list operation that sends nothing \
+                       (index write, len, Swap, Splice, &= or ^=); the client's images differ from the list");
         }
+    }
+}
+
+/// `NetRef_EncodeTypeId` for the atom types: turf 1 -> 7, obj 2 -> 1,
+/// mob 3 -> 2, area 4 -> 4.
+fn net_ref_kind(kind: u8) -> Option<u8> {
+    match kind {
+        1 => Some(7),
+        2 => Some(1),
+        3 => Some(2),
+        4 => Some(4),
+        _ => None,
     }
 }
 
 /// The image objects in a client's `images` list, in list order, each once.
 pub fn client_image_objects(vm: &Vm<'_>, client_id: u32) -> Vec<u32> {
-    let Some(list) = vm.field_by_name(Val::object(client_id), "images").filter(|v| v.tag == 0x28) else {
-        return Vec::new();
-    };
-    let items = vm.dmlists.borrow().get(list.data as usize).cloned().unwrap_or_default();
+    let Some(list) = vm.client_images_list(client_id) else { return Vec::new() };
+    let items = vm.dmlists.borrow().get(list as usize).cloned().unwrap_or_default();
     let mut out: Vec<u32> = Vec::with_capacity(items.len());
     for item in items {
         if item.tag == 0x29 && vm.is_image_object(item.data) && !out.contains(&item.data) {
@@ -225,35 +327,25 @@ pub fn client_image_objects(vm: &Vm<'_>, client_id: u32) -> Vec<u32> {
     out
 }
 
-/// The image's `0x0026` body with id 0, ready for interning: its own
-/// appearance plus the override bit.
-fn image_appearance_probe(vm: &Vm<'_>, resources: &[ResourceFile], object: u32) -> Option<Vec<u8>> {
-    let mut body = map_appearance_body(vm, resources, object, 0)?;
-    let overrides = vm.field_by_name(Val::object(object), "override").is_some_and(|v| v.truthy());
-    if overrides {
-        or_appearance_word(&mut body, OVERRIDE_BIT)?;
-    }
-    Some(body)
-}
-
-fn has_vis_contents(vm: &Vm<'_>, object: u32) -> bool {
-    vm.field_by_name(Val::object(object), "vis_contents")
-        .filter(|v| v.tag == 0x28)
-        .is_some_and(|v| vm.dmlists.borrow().get(v.data as usize).is_some_and(|l| !l.is_empty()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn img(object: u32, image_id: u32, appid: u32, loc: u32) -> WireImage {
-        WireImage { object, image_id, appid, loc_kind: 7, loc_id: loc }
+        WireImage { object, image_id, appid, loc_kind: 7, loc_id: loc, vis: Vec::new() }
+    }
+
+    fn held(conns: &[u64]) -> HashMap<u64, Held> {
+        conns.iter().map(|&c| (c, Held::default())).collect()
     }
 
     #[test]
     fn create_body_matches_the_fugue_layout() {
         let body = img(5, 3, 0x1234, 0x20).body();
         assert_eq!(body, [3, 0, 0, 0, 0x34, 0x12, 0, 0, 7, 0x20, 0, 0, 0, 0, 0]);
+        let mut with_vis = img(5, 3, 0x1234, 0x20);
+        with_vis.vis = vec![(2, 9), (1, 0x101)];
+        assert_eq!(&with_vis.body()[13..], [2, 0, 2, 9, 0, 0, 0, 1, 1, 1, 0, 0]);
     }
 
     #[test]
@@ -262,16 +354,67 @@ mod tests {
     }
 
     #[test]
-    fn diff_orders_removals_newest_first_and_splits_changes() {
-        let old = [img(1, 10, 100, 0), img(2, 11, 100, 0), img(3, 12, 100, 0)];
-        let new = [img(2, 11, 101, 0), img(3, 12, 100, 0), img(4, 13, 100, 0)];
-        let diff = ImageDiff::between(&old, &new);
-        assert_eq!(diff.deleted, vec![10]);
-        assert_eq!(diff.modified, vec![img(2, 11, 101, 0)]);
-        assert_eq!(diff.created, vec![img(4, 13, 100, 0)]);
+    fn remove_then_readd_in_one_tick_deletes_then_creates() {
+        let mut h = held(&[1]);
+        let rec = |o: u32| Some(img(o, o + 10, 100, 0));
+        replay(&mut h, &[1], &[Event::Add { conn: 1, object: 5 }], rec);
+        let out = replay(&mut h, &[1], &[
+            Event::Remove { conn: 1, object: 5 },
+            Event::Add { conn: 1, object: 5 },
+        ], rec);
+        assert_eq!(out, vec![(1, Out::Create { image: img(5, 15, 100, 0), flush: vec![15] })]);
+    }
 
-        let gone = ImageDiff::between(&old, &[]);
-        assert_eq!(gone.deleted, vec![12, 11, 10]);
-        assert!(ImageDiff::between(&old, &old).created.is_empty());
+    #[test]
+    fn duplicate_add_sends_nothing_and_updates_repeat() {
+        let mut h = held(&[1, 2]);
+        let rec = |o: u32| Some(img(o, o, 100, 0));
+        let out = replay(&mut h, &[1, 2], &[
+            Event::Add { conn: 2, object: 7 },
+            Event::Add { conn: 2, object: 7 },
+            Event::Update { object: 7 },
+            Event::Update { object: 7 },
+            Event::Update { object: 8 },
+        ], rec);
+        assert_eq!(out, vec![
+            (2, Out::Create { image: img(7, 7, 100, 0), flush: vec![] }),
+            (2, Out::Modify(img(7, 7, 100, 0))),
+            (2, Out::Modify(img(7, 7, 100, 0))),
+        ]);
+    }
+
+    #[test]
+    fn pending_deletes_flush_newest_first_at_the_end() {
+        let mut h = held(&[1]);
+        let rec = |o: u32| Some(img(o, o, 100, 0));
+        replay(&mut h, &[1], &[
+            Event::Add { conn: 1, object: 1 },
+            Event::Add { conn: 1, object: 2 },
+            Event::Add { conn: 1, object: 3 },
+        ], rec);
+        // A deleted image has no record any more; its id comes from what was sent.
+        let out = replay(&mut h, &[1], &[
+            Event::Remove { conn: 1, object: 1 },
+            Event::Remove { conn: 1, object: 3 },
+            Event::Update { object: 2 },
+        ], |o| (o == 2).then(|| img(2, 2, 101, 0)));
+        assert_eq!(out, vec![(1, Out::Modify(img(2, 2, 101, 0))), (1, Out::Delete(vec![3, 1]))]);
+        assert_eq!(h[&1].images, vec![img(2, 2, 101, 0)]);
+    }
+
+    #[test]
+    fn events_for_unknown_connections_are_dropped() {
+        let mut h = held(&[1]);
+        let out = replay(&mut h, &[1], &[Event::Add { conn: 9, object: 1 }], |o| Some(img(o, o, 1, 0)));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn net_ref_kinds_follow_net_ref_encode() {
+        assert_eq!(net_ref_kind(1), Some(7));
+        assert_eq!(net_ref_kind(2), Some(1));
+        assert_eq!(net_ref_kind(3), Some(2));
+        assert_eq!(net_ref_kind(4), Some(4));
+        assert_eq!(net_ref_kind(0x0d), None);
     }
 }

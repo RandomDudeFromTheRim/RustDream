@@ -54,3 +54,25 @@
 	var/obj/holder/H = new
 	var/image/I = image('grid.png', H)
 	return "[isloc(I)]|[ismovable(I)]|[istype(I, /atom)]"
+
+// Deleting the obj an image sits on clears the image's loc.
+/proc/t8()
+	var/obj/holder/H = new
+	var/image/I = image('grid.png', H)
+	del(H)
+	return "[isnull(I.loc)]"
+
+// A mutable appearance has an override var as well, starting false.
+/proc/t9()
+	var/mutable_appearance/M = new
+	var/before = "[M.override]"
+	M.override = 1
+	return "[before]|[M.override]"
+
+// ..() from an /image New takes the args it is given, named ones bound first.
+/image/named/New(icon, loc, icon_state, layer)
+	..()
+
+/proc/t10()
+	var/image/named/I = new('grid.png', icon_state = "n", layer = 7)
+	return "[I.icon_state]|[I.layer]|[isnull(I.loc)]"

@@ -332,6 +332,7 @@ impl Vm<'_> {
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
+            self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[id as usize];

@@ -59,17 +59,23 @@ unverified.
 
 ### P2 — `client.images` (`0x0033`-`0x0035`) is untested live
 
-`src/net/images.rs` sends `0x0033` create, `0x0034` delete (every lost id in one
-frame) and `0x0035` modify with the layouts of byond-re ServerMakeImageMsg /
-ServerSendImageDeleteMsg and Fugue `g4_imageop.cpp`, each after its `0x0026`
-body, with the override bit (`0x40000`) in the appearance word. Not yet seen by a
-stock DreamSeeker. Known differences from dd.exe: the lists are compared once
-after VM work, so several changes to one image in a tick give one `0x0035` and a
-remove-then-add in one tick gives nothing; removals go out in reverse list order
-before that tick's adds; image ids are handed out at first send, not at image
-creation; image vis_contents is sent empty and an image on an area is sent with a
-null loc (both print a `[rustyond]` line once); `animate()` on an image is not
-replayed on `0x0033`; the image's `0x0026` uses the generic obj template.
+The VM records each `client.images` change as an event (`src/runtime/client_images.rs`):
+an add, a removal (`-=`, `Remove`, `Cut`, `client.images = L`, deleting the image),
+and an update when an image's visual var or loc changes or its loc obj/mob is
+deleted. `src/net/images.rs` replays them in order the way byond-re's senders do:
+an add publishes the `0x0026`, flushes the client's pending removals as one
+`0x0034` (newest first), then sends `0x0033`; an update sends `0x0035` to every
+client holding the image; what is still queued goes out at the end of the tick.
+The loc and vis_contents use `NetRef_EncodeTypeId` / raw value types (area: kind 4
+with its area id). The image's `0x0026` has no name fallback, no verbs and the
+word `0x04` plus `override` (`0x40000`). Not yet seen by a stock DreamSeeker.
+Known differences from dd.exe: every frame carries the image as it is after the
+tick's VM work, so two writes in one tick give two identical `0x0035`; image ids
+are handed out at first send, not at image creation; `animate()` on an image is
+not replayed on `0x0033`; a non-default image `mouse_opacity` is not encoded in the
+word; index writes, `len`, `Swap`, `Splice`, `&=` and `^=` on `client.images`
+change the list without sending anything (a `[rustyond]` line says so once); an
+area with no map cells has no area id and goes out as a null loc (also reported).
 
 ### Captured constants still replayed
 

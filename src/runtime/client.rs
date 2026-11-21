@@ -117,7 +117,7 @@ impl<'a> Vm<'a> {
         if let Some(images) = self.field_by_name(client, "images")
             && images.tag == 0x28
         {
-            self.image_list_owners.borrow_mut().insert(images.data, client.data);
+            self.register_client_images(client.data, images.data);
         }
     }
 
@@ -655,6 +655,7 @@ impl<'a> Vm<'a> {
         self.set_field_by_name(client, "statobj", Val::null());
         self.set_field_by_name(client, "eye", Val::null());
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
+        self.forget_client_images(client.data);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
             slot.class_id = DELETED_CLASS;
             slot.fields.clear();
@@ -692,6 +693,7 @@ impl<'a> Vm<'a> {
             let _ = self.call_as(proc, Vec::new(), 0, object, Val::null());
         }
         self.detach_client(object, 0);
+        self.forget_client_images(client);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
             slot.class_id = DELETED_CLASS;
             slot.fields.clear();

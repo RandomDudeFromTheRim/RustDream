@@ -940,7 +940,9 @@ impl<'a> Vm<'a> {
                     } else if self.is_image_value(f, obj) {
                         self.apply_image_args(f, id, &nargs, &named)?;
                     } else {
-                        self.image_builtin_new(obj, &nargs, f);
+                        if let Some(result) = self.image_builtin_new(obj, &nargs, f) {
+                            result?;
+                        }
                     }
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
@@ -1557,7 +1559,7 @@ impl<'a> Vm<'a> {
                             None => argv,
                         };
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
-                            out = v;
+                            out = v?;
                             f.flag = false;
                         } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
@@ -3822,13 +3824,17 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    let image_list = if matches!(op, 0x45 | 0x4b) && a.tag == 0x28 {
+                    let image_list = if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
                         self.client_image_list_owner(a.data).map(|_| a.data)
                     } else {
                         None
                     };
                     let r = if let Some(list) = image_list {
-                        self.client_images_add(f, list, b)?;
+                        if op == 0x46 {
+                            self.client_images_remove(f, list, b);
+                        } else {
+                            self.client_images_add(f, list, b)?;
+                        }
                         a
                     } else if op == 0x45 {
                         self.dm_add_inplace(f, a, b)
@@ -5497,6 +5503,16 @@ impl<'a> Vm<'a> {
 
     fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
+        // An image a client shows sends 0x0035 when a visual var changes.
+        let image_write = self.image_write_watch(f, &var);
+        self.assign_resolved(f, var, value, depth)?;
+        if let Some(write) = image_write {
+            self.image_write_done(f, write);
+        }
+        Ok(())
+    }
+
+    fn assign_resolved(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         if f.cache.get() == WORLD {
             if matches!(var, Var::Field(id) if id == f.world.maxz_id) {
                 return self.resize_z(f, value, depth);

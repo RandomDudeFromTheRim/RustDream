@@ -1030,49 +1030,98 @@ impl Server {
         }
     }
 
-    /// Send each connection what changed in its `client.images` since the
-    /// last call: `0x0034` for images it lost (one frame), then `0x0033` for
-    /// new ones and `0x0035` for changed ones, each after its appearance.
+    /// Replay the VM's `client.images` changes since the last call as
+    /// `0x0033`/`0x0034`/`0x0035` frames, in the order dd.exe sends them
+    /// (`src/net/images.rs`). A connection that just became ready gets every
+    /// image already in its list.
     pub fn refresh_client_images(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
-        use super::images::{delete_body, ImageDiff, S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY};
-        let wanted: Vec<(usize, u64, Vec<u32>)> = self.clients.iter().enumerate()
+        use super::images::{client_image_objects, delete_body, replay, Event, Held, Out,
+            S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY};
+        let vm_events = vm.take_image_events();
+        let ready: Vec<(usize, u64, u32)> = self.clients.iter().enumerate()
             .filter(|(_, c)| c.phase == Phase::Active && c.sent_refresh)
-            .filter_map(|(i, c)| c.vm_client.map(|id| (i, c.conn_id, super::images::client_image_objects(vm, id))))
+            .filter_map(|(i, c)| c.vm_client.map(|id| (i, c.conn_id, id)))
             .collect();
-        let live: HashSet<u64> = wanted.iter().map(|(_, conn, _)| *conn).collect();
+        let live: HashSet<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
+        let before = self.images.held.len();
         self.images.held.retain(|conn, _| live.contains(conn));
-        if wanted.iter().all(|(_, _, objects)| objects.is_empty()) && self.images.held.values().all(Vec::is_empty) {
+        let purged = self.images.held.len() != before;
+        let fresh: Vec<(u64, u32)> = ready.iter()
+            .filter(|(_, conn, _)| !self.images.held.contains_key(conn))
+            .map(|&(_, conn, client)| (conn, client))
+            .collect();
+        if vm_events.is_empty() && fresh.is_empty() && !purged {
             return;
         }
-        let mut shown: Vec<u32> = Vec::new();
-        for (_, _, objects) in &wanted {
-            for &object in objects {
-                if !shown.contains(&object) {
-                    shown.push(object);
+        let conn_of: HashMap<u32, u64> = ready.iter().map(|&(_, conn, client)| (client, conn)).collect();
+        let fresh_conns: HashSet<u64> = fresh.iter().map(|&(conn, _)| conn).collect();
+        let mut events: Vec<Event> = Vec::new();
+        for &(conn, client) in &fresh {
+            self.images.held.insert(conn, Held::default());
+            events.extend(client_image_objects(vm, client).into_iter().map(|object| Event::Add { conn, object }));
+        }
+        let mut touched: HashSet<u64> = HashSet::new();
+        for event in vm_events {
+            use crate::runtime::ImageEvent;
+            let mapped = match event {
+                ImageEvent::Add { client, image } => conn_of.get(&client)
+                    .map(|&conn| Event::Add { conn, object: image }),
+                ImageEvent::Remove { client, image } => conn_of.get(&client)
+                    .map(|&conn| Event::Remove { conn, object: image }),
+                ImageEvent::Update { image } => Some(Event::Update { object: image }),
+            };
+            match mapped {
+                // A fresh connection's list already includes its own changes.
+                Some(Event::Add { conn, .. } | Event::Remove { conn, .. }) if fresh_conns.contains(&conn) => {}
+                Some(event) => {
+                    if let Event::Add { conn, .. } | Event::Remove { conn, .. } = event {
+                        touched.insert(conn);
+                    }
+                    events.push(event);
                 }
+                None => {}
             }
         }
+        let order: Vec<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
         let Some(world) = self.world.as_mut() else { return };
-        let (records, recycled) = self.images.update(vm, resources, world, &shown);
+        let mut recycled = Vec::new();
+        let mut held = std::mem::take(&mut self.images.held);
+        let mut records: HashMap<u32, Option<super::images::WireImage>> = HashMap::new();
+        let cache = &mut self.images;
+        let frames = replay(&mut held, &order, &events, |object| {
+            records.entry(object)
+                .or_insert_with(|| cache.record(vm, resources, world, object, &mut recycled))
+                .clone()
+        });
+        self.images.held = held;
+        self.images.release_unheld(world);
+        for &(_, conn, client) in &ready {
+            if touched.contains(&conn) {
+                self.images.check_in_step(conn, &client_image_objects(vm, client));
+            }
+        }
         for appid in recycled {
             self.invalidate_appid(appid);
         }
         let Some(world) = self.world.as_ref() else { return };
-        for (idx, conn, objects) in wanted {
-            let new: Vec<_> = objects.iter().filter_map(|o| records.get(o).copied()).collect();
-            let old = self.images.held.remove(&conn).unwrap_or_default();
-            let diff = ImageDiff::between(&old, &new);
+        let index_of: HashMap<u64, usize> = ready.iter().map(|&(idx, conn, _)| (conn, idx)).collect();
+        for (conn, frame) in frames {
+            let Some(&idx) = index_of.get(&conn) else { continue };
             let client = &mut self.clients[idx];
-            if !diff.deleted.is_empty() {
-                client.send(S2C_IMAGE_DELETE, &delete_body(&diff.deleted));
+            match frame {
+                Out::Create { image, flush } => {
+                    client.ensure_appid(world, image.appid);
+                    if !flush.is_empty() {
+                        client.send(S2C_IMAGE_DELETE, &delete_body(&flush));
+                    }
+                    client.send(S2C_IMAGE_CREATE, &image.body());
+                }
+                Out::Modify(image) => {
+                    client.ensure_appid(world, image.appid);
+                    client.send(S2C_IMAGE_MODIFY, &image.body());
+                }
+                Out::Delete(ids) => client.send(S2C_IMAGE_DELETE, &delete_body(&ids)),
             }
-            for (typ, image) in diff.created.iter().map(|i| (S2C_IMAGE_CREATE, i))
-                .chain(diff.modified.iter().map(|i| (S2C_IMAGE_MODIFY, i)))
-            {
-                client.ensure_appid(world, image.appid);
-                client.send(typ, &image.body());
-            }
-            self.images.held.insert(conn, new);
         }
     }
 

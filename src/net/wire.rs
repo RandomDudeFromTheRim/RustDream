@@ -116,6 +116,8 @@ pub struct WireWorld {
     pub turf_area_index: Vec<u32>,
     /// `(compact area index, appearance id)` bindings sent by `0x0020`.
     pub area_appids: Vec<(u32, u32)>,
+    /// Compact area index (the area's wire id) per VM area object.
+    pub area_index: HashMap<u32, u32>,
     /// Every map movable on a turf, keyed by VM object id. The boot preview
     /// player is kept in `player` instead.
     pub objects: ObjectIndex,
@@ -1622,6 +1624,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         turf_appids,
         turf_area_index,
         area_appids: builder.area_appids,
+        area_index: builder.by_area,
         objects: ObjectIndex::from_objects(objects),
         player: player.clone(),
         base_appid: player_appid,
@@ -1724,6 +1727,47 @@ pub fn map_appearance_body(
         // The obstacle template carries a direction bit that stock's live map
         // `/obj` appearances do not set; captured adds use the plain atom flags.
         aflags: (kind == 0x09).then_some(0x04),
+        vars: has_vars.then_some(&vars),
+        ..Default::default()
+    })
+}
+
+/// Appearance-word bit for `image.override` (the image replaces its loc's own
+/// appearance on that client).
+pub const IMAGE_OVERRIDE_BIT: u32 = 0x40000;
+
+/// The `0x0026` body of a `/image`. An image is not an atom: no name fallback
+/// to the type, no density, opacity, verbs or mouse-proc bits, so its word is
+/// the visible bit plus `override`. `text` is only what the image sets.
+pub fn image_appearance_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    appid: u32,
+) -> Option<Vec<u8>> {
+    let name = text_any(vm, object_id, "name");
+    let icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
+    let icon_state = text_any(vm, object_id, "icon_state");
+    let dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
+    let layer = number_any(vm, object_id, "layer").unwrap_or(-1.0);
+    let short = text_any(vm, object_id, "text");
+    let suffix = text_any(vm, object_id, "suffix");
+    let render_source = text_any(vm, object_id, "render_source");
+    let render_target = text_any(vm, object_id, "render_target");
+    let vars = atom_vars(vm, object_id, &render_source, &render_target);
+    let has_vars = vars.any();
+    let overrides = field_any(vm, object_id, "override").is_some_and(|v| v.truthy());
+    appearance(&AppearanceParams {
+        template: world::APP_OBSTACLE,
+        id: appid,
+        name: &name,
+        suffix: &suffix,
+        icon,
+        icon_state: &icon_state,
+        short: &short,
+        dir,
+        layer: Some(layer),
+        aflags: Some(0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 }),
         vars: has_vars.then_some(&vars),
         ..Default::default()
     })
@@ -3067,6 +3111,7 @@ mod tests {
             turf_appids: Vec::new(),
             turf_area_index: Vec::new(),
             area_appids: Vec::new(),
+            area_index: HashMap::new(),
             player: WireObject {
                 object_id: 0, reference: 0, key: 1, appid: 0,
                 x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
