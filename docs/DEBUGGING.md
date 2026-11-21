@@ -21,6 +21,7 @@ move it here.
 | `tools/cargo.ps1` | cargo for Windows PowerShell 5.1 with the real exit code (5.1 reports stderr output as failure). |
 | `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |
 | `tools/scripts/dmref.py` | Looks up the DM reference. |
+| `tools/scripts/dmb_check.py` | Independent Python walk of a large-id 516 `.dmb` (all sections, with asserts), `--class PATH` field dump, `--exe` cross-check of `byond-dmb`'s section offsets. Checks `docs/dmb-format.md`. |
 
 ## Runtime switches (environment variables)
 

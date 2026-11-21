@@ -352,6 +352,14 @@ map additional   7,364 entries; the built map has 72,418 objects
 world           mob index 678 (/mob/dead/new_player), view 15x15, icon size 32x32, map_format 2
 ```
 
+## Checking this document
+
+`python tools/scripts/dmb_check.py <game.dmb> [--exe target/release/byond-dmb.exe] [--class /obj/x]`
+walks a large-id file with its own decoder (not the Rust parser), asserts the section
+boundaries, string total, proc list ids and class fields described above, and prints the
+numbers quoted in the reference section. Run it against a new tgstation build when changing
+this document.
+
 ## Reproducing a finding
 
 Compile two dmbs from the same `.dme` with one DM construct changed (`dm.exe`), XOR them,
