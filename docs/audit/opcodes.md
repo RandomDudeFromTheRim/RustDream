@@ -43,10 +43,10 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x0d5 SoundSendLegacy | legacy `target << sound(file,repeat,wait,channel,volume)` | not decoded, no arm | missing | rare | S |
 | 0x0d6 SoundDatumSendLegacy | legacy `target << /sound` datum | not decoded, no arm | missing | rare | S |
 | 0x0d8 BadInstruction | raises `BYOND Error: bad instruction: %hu` and skips | not decoded; rustyond's text is `unimplemented opcode 0x.. at word ..` | missing | rare | S |
-| 0x0df TurnOrFlipIcon | `icon.Turn()/Flip()` body opcode | no arm. TG 3, only inside `/icon/proc/Turn`/`Flip` stubs; real calls are intercepted natively (`dispatch.rs:34`) | missing | rare | S |
+| 0x0df TurnOrFlipIcon | `icon.Turn()/Flip()` body opcode (mode 5 turn, 9 antialiased turn, 6 flip) | arm in `execute.rs`; the native icon value path is `icon_method_call` (probe `iconops` T32) | done | rare | - |
 | 0x0e0 IconBlendSimple | `icon.Blend(icon, fn)` at 1,1 | no arm (stub only; natively intercepted) | missing | rare | S |
 | 0x0e1 IconIntensity | `icon.SetIntensity(r,g,b)` | no arm. TG 1 (stub only) | missing | rare | S |
-| 0x0e2 IconSwapColor | `icon.SwapColor(old,new)` | no arm. TG 1 (stub only) | missing | rare | S |
+| 0x0e2 IconSwapColor | `icon.SwapColor(old,new)` | arm in `execute.rs` (probe `iconops` T32) | done | rare | - |
 | 0x0e9..0x0f4 DB* (12 opcodes: DbNewConnection, DbNewQuery, DbConnect, DbExecute, DbNextRow, DbErrorMsg, DbClose, DbIsConnected, DbRowsAffected, DbRowCount, DbQuote, DbColumns) | legacy `_dm_db_*` MySQL built-ins | no arms | missing | SS13 (old codebases' dbcore) | L |
 | 0x100 DmsNewKernel | DM Script kernel object | no arm | missing | rare | L |
 | 0x101 DmsParse | DM Script parse | no arm | missing | rare | L |
@@ -62,7 +62,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x15a AssignInto | `:=` operator (operator:= overload; vector/pixloc built-ins) | no arm | missing | rare | M |
 | 0x15b PushCacheKey | saves the cache_key register on the operand stack | no arm. TG 1: `/obj/item/seeds/replicapod/harvest` errors when run | missing | TG | S |
 | 0x15c PopCacheKey | restores cache_key | no arm. TG 1 (same proc) | missing | TG | S |
-| 0x15e MakeGenerator | `generator(type, A, B, rand)` object | no arm. TG 1 (`/generator/New`; `new /generator` is special-cased elsewhere) | missing | rare | M |
+| 0x15e MakeGenerator | `MakeGenerator(type, rand, A, B)` from `/generator/New`: a native generator value kept in `_binobj` | arm in `execute.rs`, `runtime/generator.rs`; `generator()` (compiled as `new "/generator"`) now runs `/generator/New`, and `Rand` (0x022) draws from the value (probe `generator`) | done | rare | - |
 | 0x165 LoadResource | `load_resource(target, files...)`: client preload | no arm | missing | SS13, client | M |
 | 0x166 IsPointer | `ispointer(x)` (tag 0x3C) | no arm | missing | rare | S |
 | 0x168 JsonDecodeFlags | `json_decode(T, flags)` (default flags 2 when absent) | no arm | missing | SS13 | S |

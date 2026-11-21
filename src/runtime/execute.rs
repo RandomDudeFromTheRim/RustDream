@@ -489,7 +489,10 @@ impl<'a> Vm<'a> {
                             p.as_str(),
                             "/sound" | "/savefile" | "/generator" | "/regex" | "/matrix" | "/database"
                         )
-                    });
+                    })
+                    // `generator()` compiles to `new "/generator"`; with the stddef class
+                    // present it runs /generator/New (MakeGenerator), as dd.exe does.
+                    .filter(|p| p != "/generator" || !self.class_paths.iter().any(|c| c == "/generator"));
                     // `new` on a verb typepath is not an object allocation: dd.exe
                     // returns the verb path itself and, when a location is passed,
                     // adds it to that location's `verbs` list.
@@ -565,6 +568,9 @@ impl<'a> Vm<'a> {
                     let class_id = if tp.tag == 0x06 && self.string_of(tp.data) == "/icon" {
                         self.class_paths.iter().position(|path| path == "/icon")
                             .ok_or("DMB is missing its /icon class")? as u32
+                    } else if tp.tag == 0x06 && self.string_of(tp.data) == "/generator" {
+                        self.class_paths.iter().position(|path| path == "/generator")
+                            .ok_or("DMB is missing its /generator class")? as u32
                     } else if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F)
                         && (tp.data as usize) < self.class_paths.len()
                     {
@@ -1079,6 +1085,14 @@ impl<'a> Vm<'a> {
                     };
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
+                }
+                0x15e => {
+                    // MakeGenerator(type, rand, A, B), from /generator/New; no arguments gives null.
+                    let argc = *words.get(pc).ok_or("missing generator argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing generator arguments")?;
+                    let args = stack.split_off(start);
+                    stack.push(if argc == 0 { Val::null() } else { self.make_generator(f, &args)? });
                 }
                 0x15d => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
@@ -1870,6 +1884,32 @@ impl<'a> Vm<'a> {
                         stack.push(transformed);
                     }
                 }
+                0xdf | 0xe2 => {
+                    // TurnOrFlipIcon (mode 5 turn, 9 antialiased turn, 6 flip) and
+                    // SwapColor on the icon in a variable (/icon/proc/Turn, Flip, SwapColor).
+                    let mode = if op == 0xdf {
+                        let mode = *words.get(pc).ok_or("missing TurnOrFlipIcon mode")?;
+                        pc += 1;
+                        mode
+                    } else {
+                        0
+                    };
+                    let var = decode_var(words, &mut pc);
+                    let icon = self.read_var(f, &var)?;
+                    let transformed = if op == 0xe2 {
+                        let new = stack.pop().unwrap_or_else(Val::null);
+                        let old = stack.pop().unwrap_or_else(Val::null);
+                        self.swap_icon_color(icon, old, new)?
+                    } else {
+                        let arg = stack.pop().unwrap_or_else(Val::null);
+                        match mode {
+                            5 | 9 => self.turn_icon_mode(f, icon, arg, mode == 9)?,
+                            6 => self.flip_icon(icon, arg.as_f32() as i32)?,
+                            _ => return Err(format!("unknown TurnOrFlipIcon mode {mode}")),
+                        }
+                    };
+                    self.assign(f, var, transformed, depth)?;
+                }
                 0x119 => {
                     let var = decode_var(words, &mut pc);
                     let y = stack.pop().unwrap_or_else(Val::null);
@@ -2482,7 +2522,12 @@ impl<'a> Vm<'a> {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
-                                out = vars_value(f, proxy, idx.data);
+                                out = match proxy {
+                                    VarProxy::Obj(owner) if idx.data == f.parent_type_id => self
+                                        .root_parented_datum(f, owner)
+                                        .unwrap_or_else(|| vars_value(f, proxy, idx.data)),
+                                    _ => vars_value(f, proxy, idx.data),
+                                };
                             }
                         } else {
                             out = f.lists().index_get(lst.data, idx);
@@ -3452,6 +3497,10 @@ impl<'a> Vm<'a> {
                 }
                 0x22 => {
                     let n = stack.pop().unwrap_or(Val::null());
+                    if let Some(value) = self.generator_rand(f, n) {
+                        stack.push(value);
+                        continue;
+                    }
                     let r = self.next_rand();
                     if n.tag == 0x00 {
                         stack.push(Val::num(r));
@@ -5014,6 +5063,13 @@ impl<'a> Vm<'a> {
             return Ok(self.initial_type_var(f, id == f.parent_type_id));
         }
         self.ensure_overlay_list(f, var);
+        if let Var::Field(id) = *var
+            && id == f.parent_type_id
+            && f.cache.get().tag == 0x29
+            && let Some(datum) = self.root_parented_datum(f, f.cache.get().data)
+        {
+            return Ok(datum);
+        }
         if let Var::Field(id) = *var {
             let cache = f.cache.get();
             if id == f.vars_id && cache.tag == 0x29 {
@@ -5055,6 +5111,23 @@ impl<'a> Vm<'a> {
             return Ok(copy);
         }
         Ok(out)
+    }
+
+    /// `x.parent_type` of an instance whose class the DMB parents to the root rather
+    /// than to /datum: stddef types such as /generator and /particles. dd.exe reports
+    /// /datum for them (tests/probes_diff/generator T1, particlesdefaults T3).
+    fn root_parented_datum(&self, f: &Frame, object: u32) -> Option<Val> {
+        let class = f.objects.borrow().get(object as usize)?.class_id as usize;
+        let parent = *self.class_parents.get(class)?;
+        if !(parent == 0 || parent == 0xFFFF) {
+            return None;
+        }
+        let path = self.class_paths.get(class)?;
+        if path.is_empty() || path == "/datum" {
+            return None;
+        }
+        let datum = self.class_paths.iter().position(|p| p == "/datum")?;
+        Some(Val { tag: 0x20, data: datum as u32 })
     }
 
     /// `initial(x.type)` / `initial(x.parent_type)`, which is also what `T::type` and

@@ -1,0 +1,3 @@
+#define PROBE "iconops"
+#include "iconops.dm"
+#include "../_shared/oracle.dm"

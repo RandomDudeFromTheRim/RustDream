@@ -957,6 +957,10 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     if *id == f.z_id {
                         return Val::num(vec.z);
                     }
+                    // `len` is the vector's dimension (2 or 3; tests/probes_diff/generator T7).
+                    if *id == f.len_id {
+                        return Val::num(f32::from(vec.dim));
+                    }
                     if *id == f.size_id {
                         let z = if vec.dim >= 3 { vec.z } else { 0.0 };
                         return Val::num((vec.x * vec.x + vec.y * vec.y + z * z).sqrt());
@@ -1842,6 +1846,8 @@ pub(crate) struct Vm<'a> {
     /// `/generator`, ...) rather than a DMB class. They have no class id, so the
     /// tag and type path for `istype`, `"[x]"` and `x.type` live here.
     pub(crate) builtin_types: RefCell<HashMap<u32, BuiltinType>>,
+    /// `/generator` datums by object id (`generator()`, `new /generator`).
+    pub(crate) generators: RefCell<HashMap<u32, super::generator::Generator>>,
     /// The single default identity matrix shared by atom `transform` values.
     /// Matrix procs mutate in place, so this object must be copied before any
     /// write or one atom's `transform.Scale()` would change every atom.

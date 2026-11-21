@@ -123,6 +123,7 @@ impl<'a> Vm<'a> {
                 .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
             0x28 => "/list".to_string(),
+            super::generator::BINOBJ => self.generator_text(*v).unwrap_or_default(),
             0x3b if v.data == 0 => "/client".to_string(),
             0x24 if builtin_type_path(v.data).is_some() => builtin_type_path(v.data).unwrap_or_default().to_string(),
             0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
@@ -174,6 +175,11 @@ impl<'a> Vm<'a> {
         }
         let class = object.class_id as usize;
         let path = self.class_paths.get(class).map_or("", String::as_str);
+        // A /generator prints the description of the generator it holds.
+        if path == "/generator" {
+            drop(objects);
+            return self.field_by_name(value, "_binobj").map(|g| self.render_val(&g)).unwrap_or_default();
+        }
         // BYOND stringifies a `/client` as its display `key`, not its type path
         // or `name`. TG's adminwho interpolates the client object directly, so
         // without this it renders `/client` instead of e.g. `Guest`.
@@ -620,7 +626,7 @@ impl<'a> Vm<'a> {
     ) -> Option<Result<Val, String>> {
         // Native icon values are not DMB objects, but DM still calls their
         // built-in procs with ordinary method-call syntax in some contexts.
-        if let Some(result) = self.icon_method_call(target, cname, argv) {
+        if let Some(result) = self.icon_method_call(f, target, cname, argv) {
             return Some(result);
         }
         // A list method on a value that is not a list is a runtime error in

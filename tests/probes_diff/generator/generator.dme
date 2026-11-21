@@ -1,0 +1,3 @@
+#define PROBE "generator"
+#include "generator.dm"
+#include "../_shared/oracle.dm"
