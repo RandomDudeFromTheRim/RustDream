@@ -42,15 +42,19 @@ RUNTIME_IN_RE = re.compile(
 DD_SOURCE_RE = re.compile(r"\s*(?:-\s*)?source file:\s*(.+?),\s*(\d+)\s*$", re.I)
 DD_PROC_RE = re.compile(r"\s*(?:-\s*)?proc name:\s*(.+?)\s+\(([^)]+)\)\s*$", re.I)
 CRASH_SITE_RE = re.compile(r'%//%\["([^"]+)",(\d+)\]%//%')
-CRASH_RE = re.compile(
-    r"Unhandled exception|0xe06d7363|navmap_pathfinder|CRASH|Panic during", re.I
-)
+# Process-level crash markers only. DM's own CRASH() reports are runtime errors,
+# not oracle crashes, so a bare "crash" word must not match.
+CRASH_RE = re.compile(r"Unhandled exception|0xe06d7363|navmap_pathfinder|Panic during")
 TIMING_RE = re.compile(
     r"^(?P<label>[A-Za-z][\w /-]{0,60}?)\s+in\s+(?P<sec>\d+(?:\.\d+)?)\s*s!?\s*$", re.I
 )
 
-# Ordered: the first matching rule wins. `owner == "context"` means the rule
-# picks rustyond/content/shared based on whether DD reported the same site.
+# Ordered: the first matching rule wins. The owner column is a hint, never a
+# verdict that overrides the comparison: `"context"` picks the owner from which
+# engines reported the site, and `"content"` means "content, when both engines
+# report it". A site only rustyond reports is rustyond's to explain, whatever
+# its message looks like, and a site only dd.exe reports may be an error
+# rustyond fails to raise.
 CAUSE_RULES: list[tuple[re.Pattern[str], str, str, str]] = [
     (
         re.compile(r"\[rustyond\]|unimplemented|unsupported|not supported yet|not implemented", re.I),
@@ -66,7 +70,7 @@ CAUSE_RULES: list[tuple[re.Pattern[str], str, str, str]] = [
     ),
     (
         re.compile(
-            r"Cannot execute .*\.(?:Copy|Join|Add|Remove|RemoveAll|Find|Cut|Insert|Swap|Splice)\(\)",
+            r"Cannot execute (?!null\.).*\.(?:Copy|Join|Add|Remove|RemoveAll|Find|Cut|Insert|Swap|Splice)\(\)",
             re.I,
         ),
         "bare typepath list default",
@@ -129,7 +133,7 @@ CAUSE_RULES: list[tuple[re.Pattern[str], str, str, str]] = [
         re.compile(
             r"tts-voices|localhost:5002|Connection Failed|profiler(?: output)?|Warning, profiling|"
             r"spritesheets|paper_121x54|Backup Shuttle|no soundin passed|"
-            r"SQL|ckey|signal list|old signal|RegisterSignals",
+            r"SQL (?:query|error|connection)|signal list|old signal",
             re.I,
         ),
         "environment or content",
@@ -352,16 +356,20 @@ def classify(
     for pattern, cause, owner, action in CAUSE_RULES:
         if not pattern.search(text):
             continue
-        if owner == "context":
+        if owner in ("context", "content"):
             if status == "RUST_ONLY":
                 owner = "rustyond" if dd_observed else "needs oracle"
             elif status == "DD_ONLY":
-                owner = "content"
-            else:
+                owner = "needs triage"
+            elif owner == "context":
                 owner = "shared"
         return cause, owner, action
     if status == "DD_ONLY":
-        return "DD-only report", "content", "Check whether TG content expects a service or fixture."
+        return (
+            "DD-only report",
+            "needs triage",
+            "Check whether rustyond misses this error or TG expects a service/fixture.",
+        )
     if status == "RUST_ONLY":
         return "unknown rust-only divergence", "rustyond", "Compare the named site against dd.exe with a focused probe."
     return "shared report", "shared", "Parity site; verify DD and rustyond agree on consequence."

@@ -13,8 +13,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\fullserver\compare_ful
 Useful overrides:
 
 ```powershell
-... -Dmb 'G:\Voidcrew-mothgen\tgstation.dmb' `
-    -OutRoot 'C:\Temp\opencode\fullserver' `
+... -Dmb '..\tgstation\tgstation.dmb' `
+    -OutRoot "$env:TEMP\rustyond-fullserver" `
     -DdPort 25567 -RustPort 25568 `
     -DdTimeoutSec 420 -RustTimeoutSec 1500 `
     -UntilMc 3000 -ServeTicks 600 -BootWallLimit 1200
@@ -25,8 +25,8 @@ engine:
 
 ```powershell
 ... -NormalizeOnly `
-    -ExtraRustLog 'C:\Temp\opencode\normal_server_stderr.log','G:\Voidcrew-mothgen\data\logs\2026\11\21\round-07.02.06\runtime.log' `
-    -ExtraDdLog 'C:\Temp\dd\stderr.txt'
+    -ExtraRustLog '<rustyond stderr log>','<tgstation>\data\logs\<date>\<round>\runtime.log' `
+    -ExtraDdLog '<dd.exe stderr log>'
 ```
 
 The script refuses to start if either requested port is already listening.
@@ -69,11 +69,11 @@ are preserved separately for each engine.
    to the relay ports:
 
    ```powershell
-   python tools\proxy\wire_relay.py 25569 25567 C:\Temp\opencode\wire\dd.hex
-   python tools\proxy\wire_relay.py 25570 25568 C:\Temp\opencode\wire\rust.hex
-   python tools\proxy\decode_capture.py C:\Temp\opencode\wire\dd.hex
-   python tools\proxy\decode_capture.py C:\Temp\opencode\wire\rust.hex
-   python tools\proxy\compare_captures.py C:\Temp\opencode\wire\dd.hex C:\Temp\opencode\wire\rust.hex
+   python tools\proxy\wire_relay.py 25569 25567 $env:TEMP\rustyond-wire\dd.hex
+   python tools\proxy\wire_relay.py 25570 25568 $env:TEMP\rustyond-wire\rust.hex
+   python tools\proxy\decode_capture.py $env:TEMP\rustyond-wire\dd.hex
+   python tools\proxy\decode_capture.py $env:TEMP\rustyond-wire\rust.hex
+   python tools\proxy\compare_captures.py $env:TEMP\rustyond-wire\dd.hex $env:TEMP\rustyond-wire\rust.hex
    ```
 
    The relays are one client each and stop when that client disconnects. This

@@ -1,8 +1,10 @@
 [CmdletBinding()]
 param(
-    [string]$Dmb = 'G:\Voidcrew-mothgen\tgstation.dmb',
-    [string]$OutRoot = 'C:\Temp\opencode\fullserver',
-    [string]$DdBin = 'C:\Program Files (x86)\BYOND\bin\dd.exe',
+    # Defaults follow AGENTS.md: the /tg/station checkout beside this repository,
+    # BYOND from BYOND_BIN (or its default install), and output under %TEMP%.
+    [string]$Dmb,
+    [string]$OutRoot,
+    [string]$DdBin,
     [string]$RustBin,
     [string]$WorkDir,
     [int]$DdPort = 25567,
@@ -21,6 +23,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $root 'tests\byond.ps1')
+if (-not $Dmb) { $Dmb = Join-Path $root '..\tgstation\tgstation.dmb' }
+if (-not $OutRoot) { $OutRoot = Join-Path ([IO.Path]::GetTempPath()) 'rustyond-fullserver' }
+if (-not $DdBin) { $DdBin = Join-Path (Get-ByondBin) 'dd.exe' }
 if (-not $RustBin) { $RustBin = Join-Path $root 'target\release\byond-dmb.exe' }
 if (-not $WorkDir) { $WorkDir = Split-Path -Parent (Resolve-Path -LiteralPath $Dmb).Path }
 $WorkDir = [IO.Path]::GetFullPath($WorkDir).TrimEnd('\', '/')
