@@ -9,11 +9,14 @@ Many agents share this machine (16 GB RAM, 12 CPUs). A /tg/station boot needs ab
 
 Slots are OS file locks under %TEMP%/rustyond-slots/<resource>/, so a crashed holder
 releases its slot automatically. Default slot counts: build 3, suite 2, tgboot 1,
-live 1 (the hidden-desktop DreamSeeker kit); override with --slots N. Waiting prints a
-line every 30 s. The command's exit code is returned.
+live 1 (the hidden-desktop DreamSeeker kit); override with --slots N, or for every
+waiting caller at once with %TEMP%/rustyond-slots/slots.json ({"tgboot": 2, "build": 4}),
+re-read while waiting. Waiting prints a line every 30 s. The command's exit code is
+returned.
 """
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -22,6 +25,20 @@ import tempfile
 import time
 
 DEFAULT_SLOTS = {"build": 3, "suite": 2, "tgboot": 1, "live": 1}
+SLOT_ROOT = os.path.join(tempfile.gettempdir(), "rustyond-slots")
+
+
+def slot_count(resource):
+    """Slot count from %TEMP%/rustyond-slots/slots.json ({"tgboot": 2}) if present, so counts
+    can be raised or lowered while agents run, else the default."""
+    try:
+        with open(os.path.join(SLOT_ROOT, "slots.json"), encoding="utf-8") as handle:
+            value = json.load(handle).get(resource)
+        if isinstance(value, int) and value > 0:
+            return value
+    except (OSError, ValueError, AttributeError):
+        pass
+    return DEFAULT_SLOTS.get(resource, 1)
 
 
 def try_lock(path):
@@ -43,12 +60,16 @@ def try_lock(path):
 
 
 def acquire(resource, slots):
-    folder = os.path.join(tempfile.gettempdir(), "rustyond-slots", resource)
+    folder = os.path.join(SLOT_ROOT, resource)
     os.makedirs(folder, exist_ok=True)
     started = time.monotonic()
     last_note = started
     while True:
-        for index in range(slots):
+        if slots is None:
+            count = slot_count(resource)
+        else:
+            count = slots
+        for index in range(count):
             handle = try_lock(os.path.join(folder, f"{index}.lock"))
             if handle:
                 waited = time.monotonic() - started
@@ -57,7 +78,7 @@ def acquire(resource, slots):
                 return handle
         now = time.monotonic()
         if now - last_note >= 30:
-            print(f"[slot] waiting for {resource} ({slots} slots busy, {now - started:.0f}s)", flush=True)
+            print(f"[slot] waiting for {resource} ({count} slots busy, {now - started:.0f}s)", flush=True)
             last_note = now
         time.sleep(1)
 
@@ -76,8 +97,7 @@ def main():
         parser.error("no command given")
     # CreateProcess doesn't search PATHEXT, so resolve "cargo" -> cargo.exe, "python" -> python.exe.
     command[0] = shutil.which(command[0]) or command[0]
-    slots = args.slots or DEFAULT_SLOTS.get(args.resource, 1)
-    handle = acquire(args.resource, slots)
+    handle = acquire(args.resource, args.slots)
     try:
         return subprocess.call(command)
     finally:
