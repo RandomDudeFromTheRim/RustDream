@@ -656,9 +656,13 @@ impl<'a, 'b> Builder<'a, 'b> {
             Self::visual_key(kind, &name, icon, &icon_state, dir, layer),
             appid,
         );
-        // An invisible atom still owns its creation-ordered appid. Stock only
-        // sends the appearance body once a visible atom reuses that key.
-        if !visible || self.sent_appids.contains(&appid) {
+        // Every visual key owns one body. Hidden atoms keep theirs in the
+        // snapshot too: a later viewport scroll can expose a turf whose body
+        // was outside the snapshot's original cache footprint. The login burst
+        // and resyncs filter `appearances` down to the ids they actually send.
+        // A visible reuse refreshes the cached body because `verbs` is not part
+        // of the visual key and must match the atom that is actually published.
+        if self.sent_appids.contains(&appid) && !visible {
             return appid;
         }
         let short = short_label(kind, &icon_state, &name);
@@ -674,7 +678,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             verbs,
             ..Default::default()
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
-        self.appearances.push((appid, body));
+        if let Some(slot) = self.appearances.iter_mut().find(|(id, _)| *id == appid) {
+            slot.1 = body;
+        } else {
+            self.appearances.push((appid, body));
+        }
         self.sent_appids.insert(appid);
         appid
     }
@@ -1650,6 +1658,29 @@ impl WireWorld {
             .collect()
     }
 
+    /// Appearance ids the map grids and inview records at `(x, y, z)` reference.
+    ///
+    /// `appearances` now contains every visual key in the snapshot, but a login
+    /// or viewport refresh must only publish the subset this client can see.
+    pub fn view_appids(&self, x: u16, y: u16, z: u16) -> HashSet<u32> {
+        let (ox, oy) = self.origin(x, y);
+        let mut ids = HashSet::new();
+        for (cx, cy) in self.footprint(ox, oy) {
+            ids.insert(self.turf_appid(cx, cy, z));
+            let area = self.area_index(cx, cy, z);
+            if area != 0 && area != 0xffff {
+                if let Some((_, appid)) = self.area_appids.iter().find(|(id, _)| *id == area) {
+                    ids.insert(*appid);
+                }
+            }
+        }
+        for object in self.visible_objects(x, y, z) {
+            ids.insert(object.appid);
+        }
+        ids.remove(&0xffff);
+        ids
+    }
+
     /// The `0x0008` queued to take an object out of the client's view: a `pos`
     /// record at the `(0xffff, 0xffff)` OffView sentinel. There is no separate
     /// removal opcode, and `0x000a` is the `usr.contents` delta.
@@ -2327,5 +2358,14 @@ mod tests {
         assert_eq!(world.map_grid_body(4, 5, 0), world::MAP_GRID);
         assert_eq!(world.turf_grid_body(4, 5, 0), world::TURF_GRID);
         assert_eq!(world.inview_body(4, 5, 0), world::INVIEW_OBSTACLE);
+    }
+
+    #[test]
+    fn view_appids_cover_the_map_and_its_objects() {
+        let world = capture_world();
+        let ids = world.view_appids(4, 5, 0);
+        assert!(ids.contains(&2), "turf appid missing: {ids:?}");
+        assert!(ids.contains(&3), "object appid missing: {ids:?}");
+        assert!(!ids.contains(&0xffff), "sentinel must not be published");
     }
 }

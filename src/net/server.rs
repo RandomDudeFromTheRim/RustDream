@@ -2,7 +2,7 @@
 //! client socket (all non-blocking), so no locks are needed and the VM on the
 //! main thread can drive it between polls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -284,6 +284,10 @@ struct Client {
     /// Record ids the client currently holds for this connection's view, so a
     /// viewport scroll can retract the ones that fell outside it.
     view_objects: Vec<u32>,
+    /// Appearance bodies already published to this connection. A VM snapshot
+    /// can be replaced after login, and a viewport can move outside the cache
+    /// footprint the snapshot was built around; both need fresh `0x0026`s.
+    sent_appids: HashSet<u32>,
     /// The VM has supplied this connection's login mob position. Production
     /// servers must not send the world burst before this happens; otherwise the
     /// desktop centres the map on the snapshot's pre-login fallback position.
@@ -336,6 +340,7 @@ impl Client {
             view_sent: None,
             view: None,
             view_objects: Vec::new(),
+            sent_appids: HashSet::new(),
             player_ready: false,
             pending_world: false,
             self_ref: 0,
@@ -476,6 +481,16 @@ impl Server {
                 client.player_z = world.player.z;
                 client.player_dir = world.player.dir;
                 client.view = Some(ClientView::new(&world));
+            } else if let Some(view) = client.view.as_mut() {
+                view.set_world_dimensions(&world);
+                // The replacement snapshot has different appids and map data.
+                // Force the next view sync to republish it instead of treating
+                // the old coordinates as already sent. Appids can be reused for
+                // different visuals, so the "already published" set must reset
+                // as well; otherwise the client keeps a stale body for an id
+                // the new grids reference.
+                client.view_sent = None;
+                client.sent_appids.clear();
             }
         }
         self.world = Some(Arc::new(world));
@@ -635,6 +650,7 @@ impl Server {
                 .map(|(_, body)| body));
             if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
                 self.clients[idx].send(S2C_APPEARANCE, body);
+                self.clients[idx].sent_appids.insert(*appid);
                 appearances += 1;
             }
         }
@@ -673,6 +689,20 @@ impl Server {
         let Some(c) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
+        // The snapshot caches appearance bodies around one estimated player,
+        // which is not necessarily where this client's eye is. Publish any body
+        // this viewport references before the grids that name its appid.
+        let mut needed = snapshot.view_appids(x, y, z);
+        needed.insert(snapshot.player.appid);
+        needed.insert(snapshot.client_appid);
+        let missing: Vec<(u32, Vec<u8>)> = snapshot.appearances.iter()
+            .filter(|(id, _)| needed.contains(id) && !c.sent_appids.contains(id))
+            .cloned()
+            .collect();
+        for (id, body) in missing {
+            c.send(S2C_APPEARANCE, &body);
+            c.sent_appids.insert(id);
+        }
         c.player_x = x;
         c.player_y = y;
         c.player_z = z;
@@ -1397,8 +1427,14 @@ impl Server {
         let turf_appids: std::collections::HashSet<u32> = snapshot.turf_appids.iter()
             .copied()
             .collect();
+        let visible_appids = snapshot.view_appids(x, y, z);
         let mut map_bodies: Vec<(u32, Vec<u8>)> = snapshot.appearances.iter()
-            .filter(|(id, _)| *id != player_appid && *id != client_appid && !area_appids.contains(id))
+            .filter(|(id, _)| {
+                visible_appids.contains(id)
+                    && *id != player_appid
+                    && *id != client_appid
+                    && !area_appids.contains(id)
+            })
             .cloned()
             .collect();
         map_bodies.sort_by_key(|(id, _)| *id);
@@ -1413,7 +1449,7 @@ impl Server {
             .cloned()
             .collect();
         let mut area_bodies: Vec<(u32, Vec<u8>)> = snapshot.appearances.iter()
-            .filter(|(id, _)| area_appids.contains(id))
+            .filter(|(id, _)| area_appids.contains(id) && visible_appids.contains(id))
             .cloned()
             .collect();
         turf_bodies.sort_by_key(|(id, _)| *id);
@@ -1479,15 +1515,18 @@ impl Server {
         if let Some(body) = snapshot.appearance_body(player_appid) {
             let body = WireWorld::appearance_with_name(body, &display_key);
             c.send(S2C_APPEARANCE, &body);
+            c.sent_appids.insert(player_appid);
         }
         c.send(S2C_REFBIND, &snapshot.refbind_body());
         if let Some(body) = snapshot.appearance_body(client_appid) {
             c.send(S2C_APPEARANCE, body);
+            c.sent_appids.insert(client_appid);
         }
         c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
         if let Some(hud) = &hud_snapshot {
-            for (_, body) in &hud.appearances {
+            for (id, body) in &hud.appearances {
                 c.send(S2C_APPEARANCE, body);
+                c.sent_appids.insert(*id);
             }
             let body = hud.placement_body(2);
             if !body.is_empty() {
@@ -1496,16 +1535,19 @@ impl Server {
             }
         }
         c.send(0x003e, &snapshot.bounds_body(true));
-        for (_, body) in &turf_bodies {
+        for (id, body) in &turf_bodies {
             c.send(S2C_APPEARANCE, body);
+            c.sent_appids.insert(*id);
         }
         c.send(S2C_MAPGRID, &snapshot.map_grid_body(x, y, z));
-        for (_, body) in &area_bodies {
+        for (id, body) in &area_bodies {
             c.send(S2C_APPEARANCE, body);
+            c.sent_appids.insert(*id);
         }
         c.send(S2C_TURFGRID, &snapshot.turf_grid_body(x, y, z));
-        for (_, body) in &obj_bodies {
+        for (id, body) in &obj_bodies {
             c.send(S2C_APPEARANCE, body);
+            c.sent_appids.insert(*id);
         }
         c.send(S2C_INVIEW, &snapshot.initial_inview_body_for(&inview_items));
         c.send(S2C_WORLDSTATE, &snapshot.worldstate_body(x, y, z, dir, true));

@@ -58,6 +58,15 @@ impl ClientView {
         self.mob = mob;
         self.eye = mob;
     }
+
+    /// Adopt a replacement snapshot's view/window dimensions without losing the
+    /// mob and coordinates this client is already focused on.
+    pub fn set_world_dimensions(&mut self, world: &WireWorld) {
+        self.view_w = world.view_w;
+        self.view_h = world.view_h;
+        self.win_w = world.win_w;
+        self.win_h = world.win_h;
+    }
 }
 
 /// Map coordinates are 1-based in the VM and 0-based on the wire. Clamp rather

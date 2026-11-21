@@ -69,13 +69,17 @@ new /datum/vtest/verb/ping(mob) -> /datum/vtest/verb/ping, mob.verbs.len == 1
 We diagnose `new on unsupported type value ...` and return null, so the
 Preferences menu verbs are never registered.
 
-### P1 — verb invocation source is the client, not the mob
+### P1 — verb invocation source for mob verbs
 
-Voidcrew's log shows `/mob/verb/up` and `/mob/verb/say_verb` running with
-`src` = `/client`, so `usr.can_z_move()` and `say()` resolve on the client and
-report undefined procs. `dispatch_verbs` maps src kinds `0x08`/`0x00` to the
-client; a capture of the real `0x0002` src refs from DreamSeeker is needed
-before changing the mapping.
+Voidcrew's log showed `/mob/verb/up` and `/mob/verb/say_verb` running with
+`src` = `/client`, so `usr.can_z_move()` and `say()` resolved on the client and
+reported undefined procs. Client verbs (src kinds `0x08`/`0x00`) still dispatch
+with `src` = `/client`. A mob verb sent with a `0x02` object src now dispatches
+with `src` = the client's **current** `mob`: the wire ref can name the mob that
+owned the verb when the client cached it (often the lobby mob), which made TG's
+`/mob/verb/abandon_mob` read `stat` from the old object and answer "You must be
+dead to use this!" after ghosting. Object verbs still resolve through the wire
+ref map and need a capture of their `0x0002` src refs before further changes.
 
 ### P2 — `splittext` differs on empty input
 
@@ -90,8 +94,10 @@ dd.exe returns an empty list for `splittext(null, "x")` and
 - A turf whose type/icon changes after boot keeps its old appearance id.
 - Objects created or deleted after boot never appear/disappear.
 - `turf_index_of` searches the boot `turf_ids` vector, not live occupancy.
-- `apply_moved_mob` sends `0x0007`/`0x0008` but no `0x0061`/`0x0020` when
-  scrolling exposes cells that were never sent.
+- A viewport that moves outside the snapshot's cached footprint used to render
+  grey because the grids named appids whose `0x0026` bodies were never sent.
+  `resync_view` now publishes those cached bodies first, but the scene is still
+  the snapshot: a turf or object changed after the snapshot is not re-extracted.
 
 Fix shape: a live scene extractor (`MapGrid` + `ContentsIndex` + atom fields)
 that produces the per-client visible set, plus a delta builder that compares

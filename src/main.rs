@@ -708,7 +708,7 @@ fn dispatch_verbs(
             eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
             continue;
         }
-        let src = verb_ref_val(
+        let mut src = verb_ref_val(
             vm,
             verb.src_kind,
             verb.src_ref,
@@ -717,6 +717,17 @@ fn dispatch_verbs(
             player,
             &verb.refs,
         );
+        // A mob verb sent with a `0x02` object src belongs to the client's
+        // current mob. The wire ref names the mob that owned the verb when the
+        // client cached it (often the lobby mob), so resolving it through the
+        // boot snapshot can run `src` against the wrong object. TG's respawn
+        // checks `stat` on `src`; the wrong object reports "must be dead".
+        let mob_verb = vm.proc_class.get(proc_id).copied()
+            .and_then(|class| vm.class_paths.get(class as usize))
+            .is_some_and(|path| path.starts_with("/mob"));
+        if mob_verb && verb.src_kind == 2 && player.tag == 0x29 {
+            src = player;
+        }
         let args = verb.args.iter().map(|arg| match arg {
             net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
             net::messages::VerbArg::Number(number) => Val::num(*number),
