@@ -20,24 +20,36 @@
 //! Not modelled: operand stacks of outer frames, and frames whose caller entered them
 //! from Rust rather than through `call_frame`/`invoke`.
 //!
-//! A full walk is linear in the heap. Small worlds walk on every call; a large world
-//! (/tg/station) walks the heap once per tick and reuses that count for the rest of
-//! the tick, with the running frame always counted fresh.
+//! A full walk is linear in the heap. Small worlds walk on every call. A large world
+//! (/tg/station: ~1M objects, ~4.5M lists) costs about 100 ms per walk, while dd.exe's
+//! own count is O(1); TG's SSgarbage calls `refcount()` every tick, so walking per
+//! tick spent each tick's whole budget and starved `CHECK_TICK` work (MC init took
+//! minutes). A large world therefore reuses one heap count until it is 20 times as
+//! old as the walk took (at least 50 ms), keeping walks near 5% of wall time; the
+//! running frame and the roots are always counted fresh. A stale heap count only
+//! shifts when TG's GC decides an object is collected, which it rechecks anyway.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use super::state::*;
 
 thread_local! {
     /// Caller frames of the calls in progress, innermost last.
     static ACTIVE: RefCell<Vec<*const Frame>> = const { RefCell::new(Vec::new()) };
-    /// `(tick, heap identity, counts)` for the large-world path.
-    static SNAPSHOT: RefCell<Option<(u64, usize, HashMap<u64, u32>)>> = const { RefCell::new(None) };
+    /// `(built at, walk cost, heap identity, counts)` for the large-world path.
+    static SNAPSHOT: RefCell<Option<(Instant, Duration, usize, HashMap<u64, u32>)>> = const { RefCell::new(None) };
 }
 
-/// Heaps at or above this many objects plus lists use the per-tick snapshot.
+/// Heaps at or above this many objects plus lists use the reused snapshot.
 const SNAPSHOT_THRESHOLD: usize = 200_000;
+
+/// A snapshot is reused until it is this many times as old as its walk took.
+const SNAPSHOT_REUSE_FACTOR: u32 = 20;
+
+/// ...and at least this old, so a fast walk is still not repeated every call.
+const SNAPSHOT_MIN_AGE: Duration = Duration::from_millis(50);
 
 /// Registers a caller frame for the duration of a call made from it. The frame is
 /// borrowed shared for the guard's whole lifetime, so reading it from a nested
@@ -239,13 +251,14 @@ impl Vm<'_> {
 
         let heap_id = std::rc::Rc::as_ptr(&self.objects) as usize;
         if self.heap_size() >= SNAPSHOT_THRESHOLD {
-            let now = self.now.get();
             let cached = SNAPSHOT.with(|s| {
-                s.borrow().as_ref().and_then(|(tick, heap, counts)| {
-                    (*tick == now && *heap == heap_id).then(|| counts.get(&wanted).copied().unwrap_or(0))
+                s.borrow().as_ref().and_then(|(built, cost, heap, counts)| {
+                    let fresh = built.elapsed() < (*cost * SNAPSHOT_REUSE_FACTOR).max(SNAPSHOT_MIN_AGE);
+                    (fresh && *heap == heap_id).then(|| counts.get(&wanted).copied().unwrap_or(0))
                 })
             });
             let heap = cached.unwrap_or_else(|| {
+                let started = Instant::now();
                 let mut walk = self.walk();
                 for &v in roots.iter().chain(direct.iter()) {
                     walk.reach(v);
@@ -257,7 +270,7 @@ impl Vm<'_> {
                     }
                 });
                 let n = counts.get(&wanted).copied().unwrap_or(0);
-                SNAPSHOT.with(|s| *s.borrow_mut() = Some((now, heap_id, counts)));
+                SNAPSHOT.with(|s| *s.borrow_mut() = Some((started, started.elapsed(), heap_id, counts)));
                 n
             });
             return local + outer + heap;
