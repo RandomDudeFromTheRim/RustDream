@@ -1970,7 +1970,12 @@ pub(crate) fn dm_format(pat: &[u8], args: &[Val], strings: &[String]) -> String 
     out
 }
 
-pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u8) -> String) -> String {
+pub(crate) fn dm_format_str(
+    pat: &[u8],
+    args: &[Val],
+    render: impl Fn(Val, u8, u8) -> String,
+    render_ref: impl Fn(Val) -> String,
+) -> String {
     let mut out = String::new();
     let mut literal = Vec::new();
     let mut ai = 0usize;
@@ -1992,6 +1997,15 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
                         ai += 1;
                         out.push_str(&render(*v, code, article));
                         article = 0;
+                    }
+                }
+                // `\ref[x]` is a format escape (0xff 0x2a), not the Ref
+                // opcode. TG's GET_TYPEID/IS_NORMAL_LIST macros use it, so
+                // it must produce the same text as ref(x).
+                0x2a => {
+                    if let Some(v) = args.get(ai) {
+                        ai += 1;
+                        out.push_str(&render_ref(*v));
                     }
                 }
                 5 => out.push('\t'),

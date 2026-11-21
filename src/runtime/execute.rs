@@ -998,8 +998,7 @@ impl<'a> Vm<'a> {
                 }
                 0x148 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = format!("[0x{:x}]", ((v.tag as u32) << 24) | v.data);
-                    let id = self.alloc_string(text);
+                    let id = self.alloc_string(self.ref_text(f, v));
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x14d => {
@@ -3564,7 +3563,7 @@ impl<'a> Vm<'a> {
                     }
                     argv.reverse();
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article));
+                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(f, v));
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -3624,7 +3623,7 @@ impl<'a> Vm<'a> {
                     argv.reverse();
                     let target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article));
+                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(f, v));
                     self.output(target, &out)?;
                 }
                 0x71 | 0x72 | 0x73 => {
@@ -4756,14 +4755,64 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// Decode rustyond's own `ref(x)` text into a value. VV hrefs contain these
-    /// refs for both objects (0x29) and lists (0x28); a text ref names the value
-    /// directly, so it does not need to appear in `world.contents`.
+    /// BYOND's text refs use an internal type id in the high byte. TG's
+    /// `GET_TYPEID()` macro reads that byte directly (notably `IS_NORMAL_LIST`,
+    /// which distinguishes 0x0f lists from 0x55 alists), so match it exactly.
+    fn ref_type_id(&self, f: &Frame, v: Val) -> u32 {
+        // A filter value has its own type id. TG's `isfilter()` compares the
+        // two-character TYPEID of a runtime-created filter against every value,
+        // so a datum reusing the generic 0x21 id would be read as a filter.
+        if self.is_filter(v) {
+            return 0x53;
+        }
+        match v.tag {
+            0x29 => {
+                if let Some(class) = f.objects.borrow().get(v.data as usize).map(|o| o.class_id) {
+                    if self.is_image_family(class) {
+                        return 0x0d;
+                    }
+                    return match object_tag(f, v.data) {
+                        0x0a => 0x01, // /turf
+                        0x09 => 0x02, // /obj
+                        0x08 => 0x03, // /mob
+                        0x0b => 0x04, // /area
+                        _ => 0x21,    // /datum
+                    };
+                }
+                let path = self.builtin_types.borrow().get(&v.data).map(|t| t.path.clone());
+                if path.as_deref().is_some_and(|p| {
+                    p == "/image" || p.ends_with("/image") || p.ends_with("/mutable_appearance")
+                }) {
+                    0x0d
+                } else {
+                    0x21
+                }
+            }
+            0x28 => {
+                if f.alist_ids.borrow().contains(&v.data) { 0x55 } else { 0x0f }
+            }
+            _ => v.tag as u32,
+        }
+    }
+
+    fn ref_text(&self, f: &Frame, v: Val) -> String {
+        format!("[0x{:x}]", (self.ref_type_id(f, v) << 24) | v.data)
+    }
+
+    /// Decode a text ref into a value. Accept BYOND's type ids as well as
+    /// rustyond's older internal tags, so saved hrefs keep working. A text ref
+    /// names the value directly, so it does not need to appear in `world.contents`.
     fn text_ref_value(&self, f: &Frame, text: &str) -> Option<Val> {
         let raw = text.strip_prefix("[0x")?.strip_suffix(']')?;
         let raw = u32::from_str_radix(raw, 16).ok()?;
-        let value = Val { tag: (raw >> 24) as u8, data: raw & 0x00ff_ffff };
-        let exists = match value.tag {
+        let type_id = raw >> 24;
+        let tag = match type_id {
+            0x01 | 0x02 | 0x03 | 0x04 | 0x0d | 0x21 | 0x29 | 0x53 => 0x29,
+            0x0f | 0x55 | 0x28 => 0x28,
+            _ => return None,
+        };
+        let value = Val { tag, data: raw & 0x00ff_ffff };
+        let exists = match tag {
             0x29 => object_tag(f, value.data) != 0,
             0x28 => value.data != u32::MAX && f.dmlists.borrow().get(value.data as usize).is_some(),
             _ => false,
