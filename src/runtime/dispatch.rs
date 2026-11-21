@@ -192,6 +192,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize, arglist: Option<Val>, receiver: Option<Val>) -> Result<Val, String> {
+        let _caller = super::refcount::ActiveFrame::enter(f);
         if self.debug.mi {
             if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                 if pp.ends_with("/proc/init_subsystem") {
@@ -465,6 +466,7 @@ impl<'a> Vm<'a> {
         src: Val,
         f: &Frame,
     ) -> Result<Val, String> {
+        let _caller = super::refcount::ActiveFrame::enter(f);
         self.call_as(idx, args, depth, src, f.usr)
     }
 

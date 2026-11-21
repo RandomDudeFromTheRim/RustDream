@@ -1304,6 +1304,16 @@ impl Fields {
         ids[..len].binary_search(&id)
     }
 
+    /// `(field id, value)` pairs in id order.
+    pub(crate) fn entries(&self) -> Box<dyn Iterator<Item = (u32, Val)> + '_> {
+        match self {
+            Fields::Inline { ids, values, len } => {
+                Box::new(ids[..*len as usize].iter().copied().zip(values[..*len as usize].iter().copied()))
+            }
+            Fields::Dense(entries) => Box::new(entries.iter().copied()),
+        }
+    }
+
     pub(crate) fn get(&self, id: &u32) -> Option<&Val> {
         match self {
             Fields::Inline { ids, values, len } => {

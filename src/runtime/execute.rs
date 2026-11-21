@@ -2226,12 +2226,11 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
                 }
                 0x178 => {
-                    // refcount(x): BYOND's internal reference count minus one.
-                    // Numbers, null, text, turfs, the world and type paths are
-                    // always 0; every other datum or object we hold once is 0 too,
-                    // so 0 is the exact answer for anything this VM can observe.
-                    stack.pop();
-                    stack.push(Val::num(0.0));
+                    // refcount(x): references to x besides the one just pushed.
+                    let target = stack.pop().unwrap_or(Val::null());
+                    let aug = self.trace.borrow().last().map_or(Val::null(), |t| t.aug_rhs);
+                    let n = self.refcount(f, stack, aug, target);
+                    stack.push(Val::num(n as f32));
                 }
                 0x69 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -3293,6 +3292,9 @@ impl<'a> Vm<'a> {
                 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x177 => {
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
+                    if let Some(t) = self.trace.borrow_mut().last_mut() {
+                        t.aug_rhs = b;
+                    }
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.contents_id)
                         && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
