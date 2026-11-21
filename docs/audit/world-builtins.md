@@ -61,7 +61,7 @@ line-of-sight and lighting rules are open questions. Rows marked *dup* are also 
 | `ftime(file, creation)` | File modify or creation time as a realtime value | Opcode 0x16f unimplemented | missing | rare | S |
 | `fdel("dir/")` | Deletes the directory and everything in it. TG `server_maint.dm:22` runs `fdel("tmp/")` | `remove_file` fails on a directory (`execute.rs:695`, `builtins.rs:737`) | wrong | TG | S |
 | `fcopy("a/", "b/")` | Copies a directory tree | Reads the source as one file and fails (`execute.rs:665`) | missing | SS13 | S |
-| `fcopy(savefile, dst)` | A savefile source is written out | `file_bytes` has no savefile case (`builtins.rs:310`) | missing | rare | M |
+| `fcopy(savefile, dst)` | A savefile source is written out | `file_bytes` gives the savefile's `.sav` bytes (`savefile_vm.rs savefile_bytes`) | done | rare | M |
 | `file2text` of a missing file | Returns null (to confirm) | Returns "" (`execute.rs:2765`) | unverified | SS13 | S |
 | `load_resource()` | Preloads a resource on clients | Opcode 0x165 unimplemented | missing | rare | M |
 | `shell()` blocking | Parks only the calling proc | Whole VM waits (`execute.rs:1719`). Known gap | wrong | TG | M |

@@ -1317,6 +1317,9 @@ impl<'a> Vm<'a> {
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
+                        } else if let Some(result) = self.savefile_datum_builtin(name, f.src, &argv, f, depth) {
+                            out = result?;
+                            f.flag = self.truthy(&out);
                         } else if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
                             if self.suspended.get() {
@@ -2504,7 +2507,7 @@ impl<'a> Vm<'a> {
                         // A plain `F["key"]` read compiles to ListGet on dm.exe 516;
                         // only `F["key"] <<`/`>>` use Index and bind the slot.
                         let key = self.render_val(&idx);
-                        out = self.savefile_read(lst.data, &key);
+                        out = self.savefile_read(f, lst.data, &key, depth)?;
                     }
                     stack.push(out);
                 }
@@ -2542,7 +2545,7 @@ impl<'a> Vm<'a> {
                         // `F["key"] = v` compiles to ListSet, so the savefile write
                         // belongs here alongside ListGet's read.
                         let key = self.render_val(&idx);
-                        self.savefile_write(lst.data, &key, value);
+                        self.savefile_write(f, lst.data, &key, value, depth)?;
                     }
                 }
                 // rgb(r, g, b, a) the compiler couldn't fold.
@@ -3608,7 +3611,12 @@ impl<'a> Vm<'a> {
                     let value = stack.pop().unwrap_or(Val::null());
                     let target = stack.pop().unwrap_or(Val::null());
                     if let Some((savefile, key)) = slot {
-                        self.savefile_write(savefile, &key, value);
+                        self.savefile_write(f, savefile, &key, value, depth)?;
+                        continue;
+                    }
+                    // `F << value` writes into the savefile's current buffer.
+                    if self.is_savefile(target) {
+                        self.savefile_output(f, target.data, value, depth)?;
                         continue;
                     }
                     // `target << sound(...)` plays a sound; it is not text.
@@ -3639,10 +3647,11 @@ impl<'a> Vm<'a> {
                     let slot = self.take_savefile_slot(f, stack.len().saturating_sub(1));
                     let source = stack.pop().unwrap_or(Val::null());
                     let value = match slot {
-                        Some((savefile, key)) => self.savefile_read(savefile, &key),
+                        Some((savefile, key)) => self.savefile_read(f, savefile, &key, depth)?,
+                        // `F >> var` reads the next value of the current buffer.
+                        None if self.is_savefile(source) => self.savefile_input(f, source.data, depth)?,
                         None => Val::null(),
                     };
-                    let _ = source;
                     stack.push(value);
                 }
                 0x04 => {
@@ -4249,31 +4258,6 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// `savefile.ExportText(key)`: BYOND's serialisation of one entry.
-    ///
-    /// The real format wraps the value in the savefile's own text syntax
-    /// (`{"..."}` for a string, a bare number for a number, and a base64 block
-    /// for an icon). TG's `icon2base64()` splits on `{` and takes the rest, so
-    /// the opening brace and a trailing newline are the parts it depends on.
-    pub(crate) fn export_text(&self, value: &Val) -> String {
-        match value.tag {
-            0x06 => format!("{{\"{}\"}}\n", self.string_of(value.data).replace('"', "\\\"")),
-            0x2a => format!("{}\n", self.render_val(value)),
-            0x0c | 0x29 | 0xFE => {
-                if let Some(text) = self.icon_export_text(*value) {
-                    return text;
-                }
-                format!("{{\"{}\"}}\n", self.icon_store.resource_name(value.data).unwrap_or_default())
-            }
-            0x00 => "null\n".to_string(),
-            _ => format!("{{\"{}\"}}\n", self.render_val(value).replace('"', "\\\"")),
-        }
-    }
-
-    fn is_savefile(&self, v: Val) -> bool {
-        v.tag == 0x29 && self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == "/savefile")
-    }
-
     /// Takes the savefile slot an `Index` left at stack position `pos` of frame `f`
     /// (`F["k"] << x` and `F["k"] >> v` compile `F["k"]` as `Index`). A slot left
     /// anywhere else is stale and dropped, so a plain `F["k"]` read or an unrelated
@@ -4283,18 +4267,10 @@ impl<'a> Vm<'a> {
         (slot.2 == f as *const Frame as usize && slot.3 == pos).then_some((slot.0, slot.1))
     }
 
-    /// `container[index]` as `Index` (0xB0) reads it. A savefile answers from its
-    /// key store; a list answers by 1-based position; anything else is null.
+    /// `container[index]` as `Index` (0xB0) reads it. A list answers by 1-based
+    /// position; anything else is null. On a savefile, `Index` only names the
+    /// buffer the following `<<` or `>>` uses (`take_savefile_slot`).
     fn index_value(&self, f: &Frame, container: Val, index: Val) -> Val {
-        if self.is_savefile(container) {
-            let key = self.render_val(&index);
-            return self
-                .savefiles
-                .borrow()
-                .get(&container.data)
-                .and_then(|entries| entries.get(&key).copied())
-                .unwrap_or_else(Val::null);
-        }
         if container.tag == 0x28 {
             let position = index.as_f32();
             if position >= 1.0 && position.fract() == 0.0 {
@@ -4305,24 +4281,6 @@ impl<'a> Vm<'a> {
             }
         }
         Val::null()
-    }
-
-    /// Store one value into a savefile key, as `f["key"] << value` does.
-    pub(crate) fn savefile_write(&self, savefile: u32, key: &str, value: Val) {
-        self.savefiles
-            .borrow_mut()
-            .entry(savefile)
-            .or_default()
-            .insert(key.to_owned(), value);
-    }
-
-    /// Read a savefile key, as `f["key"] >> var` and `ExportText` do.
-    pub(crate) fn savefile_read(&self, savefile: u32, key: &str) -> Val {
-        self.savefiles
-            .borrow()
-            .get(&savefile)
-            .and_then(|entries| entries.get(key).copied())
-            .unwrap_or_else(Val::null)
     }
 
     fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
@@ -4955,6 +4913,13 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        if let Var::Field(id) = var
+            && let Some(owner) = field_target(f)
+            && self.is_savefile(Val::object(owner as u32))
+            && self.savefile_set_var(owner as u32, id, value)
+        {
+            return Ok(());
+        }
         set_var(f, var, value);
         Ok(())
     }
@@ -5016,6 +4981,9 @@ impl<'a> Vm<'a> {
         self.ensure_overlay_list(f, var);
         if let Var::Field(id) = *var {
             let cache = f.cache.get();
+            if self.is_savefile(cache) && let Some(v) = self.savefile_var(f, cache.data, id) {
+                return Ok(v);
+            }
             if id == f.vars_id && cache.tag == 0x29 {
                 let path = self.builtin_types.borrow().get(&cache.data).map(|t| t.path.clone()).or_else(|| {
                     let class = f.objects.borrow().get(cache.data as usize)?.class_id;

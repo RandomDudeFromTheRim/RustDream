@@ -65,9 +65,9 @@ codebases).
 9. **Var writes are unchecked.** Read-only built-ins accept writes, values aren't converted to
    the var's type, and some appearance/list writes land on `src`. World constants
    (byond_version, cpu, timezone, ...) read null. **M.**
-10. **Savefiles** live in memory only: nothing reaches disk, the binary `.sav` format can't be
-    read, `cd`/`dir`/`eof` and value encoding are missing, ImportText is missing. TG
-    persistence (scars, Poly, Ian, Runtime, Punpun, pAI) never persists. **L.**
+10. **Savefiles** are on disk in dd.exe's `.sav` format, both ways, with `cd`/`dir`/`eof`,
+    objects, ExportText/ImportText (`docs/savefile-format.md`). Left: `dir` order, images,
+    appearances and turfs in savefiles, cross-process locks. **S.**
 11. **Verb dispatch** accepts any `/verb/` id with any src: no check against the client's verbs
     or the `set src` range, no argument type checks. **M.**
 12. **Built-in semantics** across text, math, lists and the map (S each, mostly applied on the
@@ -113,8 +113,6 @@ Collected in each area file. The ones that block large items:
   rustyond must never send what dd.exe culls. The exact rule (what counts as dark, how
   invisibility and sight flags enter) still has to be pinned down for item 4.
 - The exact `view()` line-of-sight and lighting rule.
-- The savefile on-disk layout and ExportText escapes (the decompiled savefile code was only
-  partly read).
 - Whether `sleep(0)` resumes within the same tick, and dd.exe's recursion limit.
 - Several unexplained wire messages (`0x0077`, `0x0068`, `0x0101`, `0x005f`, `0x009b`), the 516
   winclone/winshow ids, sound pan encoding.

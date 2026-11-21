@@ -111,6 +111,9 @@ impl<'a> Vm<'a> {
 
     /// A call that found no DM proc and no rustyond built-in.
     fn unresolved_call(&self, f: &Frame, target: Val, name: &str, argv: &[Val], depth: usize) -> Result<Val, String> {
+        if let Some(result) = self.savefile_datum_builtin(name, target, argv, f, depth) {
+            return result;
+        }
         if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
             return result;
         }

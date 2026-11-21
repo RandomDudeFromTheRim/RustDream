@@ -21,6 +21,7 @@
 *.ico binary
 *.7z binary
 *.zip binary
+*.sav binary
 
 # Probe inputs whose exact bytes (CRLF included) are what the probe measures.
 tests/probes_diff/files/tree/** -text

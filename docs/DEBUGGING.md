@@ -25,6 +25,8 @@ move it here.
 | `tools/cargo.ps1` | cargo for Windows PowerShell 5.1 with the real exit code (5.1 reports stderr output as failure). |
 | `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |
 | `tools/scripts/dmref.py` | Looks up the DM reference. |
+| `tools/scripts/dd_world.py` | Compiles a scratch world and runs it once under dd.exe (no window) until it writes `done.txt`; `--ours fast` then runs the same `.dmb` under rustyond (`--only-ours` skips dd.exe). For behaviour a `tN` probe can't return, such as the bytes of a file dd.exe writes. |
+| `tools/scripts/savdump.py` | Decodes a `.sav` savefile block by block: header, nodes, unscrambled names and value bytes (`docs/savefile-format.md`). |
 | `tools/scripts/dmb_check.py` | Independent Python walk of a large-id 516 `.dmb` (all sections, with asserts), `--class PATH` field dump, `--exe` cross-check of `byond-dmb`'s section offsets. Checks `docs/dmb-format.md`. |
 
 ## Runtime switches (environment variables)

@@ -45,6 +45,11 @@ __pycache__/
 /tests/probes_diff/iconfile/iconfile_*.sav
 /tests/probes_diff/iconfile/iconfile_*_export.txt
 /tests/probes_diff/iconfile/iconfile_rsc_*.bin
+# tools/scripts/dd_world.py runs (dd_out.txt holds dd.exe's banner with the public IP).
+/tests/**/dd_out.txt
+/tests/**/ours_out.txt
+/tests/**/done.txt
+/tests/probes_diff/savefileread/writer/made.sav
 
 # Live client kit build output
 /tests/live/live.dmi

@@ -359,6 +359,9 @@ impl<'a> Vm<'a> {
         drop(objects);
         // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
         self.register_builtin(id, path);
+        if path == "/savefile" {
+            self.savefile_open(f, id, argv);
+        }
         Some(Val::object(id))
     }
 
