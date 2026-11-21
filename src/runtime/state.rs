@@ -517,6 +517,10 @@ pub(crate) fn make_vars_list(f: &Frame) -> Val {
 /// when `class_vars` is false, without the class's declared vars (/savefile).
 pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -> Val {
     let cache = f.cache.get();
+    // A typepath has no vars list (dd.exe: `P.vars.len` is "Cannot read null.len").
+    if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+        return Val::null();
+    }
     let (proxy, cid) = if cache == WORLD || (cache.tag != 0x29 && f.src == WORLD) {
         (VarProxy::World, None)
     } else {
@@ -1015,6 +1019,13 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                 ) {
                     return value;
                 }
+                // Never src's value: a typepath's x/y/z are 0 and anything else
+                // without a class default (vars, loc, ...) is null (dd.exe,
+                // tests/probes_diff/typepathbuiltin).
+                if *id == f.x_id || *id == f.y_id || *id == f.z_id {
+                    return Val::num(0.0);
+                }
+                return Val::null();
             }
             if let Some(o) = field_target(f) {
                 let objs = f.objects.borrow();

@@ -2436,7 +2436,8 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     list_index_in_bounds(f, lst, idx)?;
-                    if matches!(lst.tag, 0x00 | 0x2A) {
+                    // A list var read off a typepath (`P.ammo_type[1]`) is not a list.
+                    if matches!(lst.tag, 0x00 | 0x2A) || is_typepath_list_default(lst) {
                         return Err("cannot read from list".into());
                     }
                     let mut out = Val::null();
@@ -2486,7 +2487,7 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
-                    if lst == WORLD_CONTENTS {
+                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
                     list_index_in_bounds(f, lst, idx)?;
@@ -4841,6 +4842,14 @@ impl<'a> Vm<'a> {
         if is_typepath_list_default(f.cache.get()) && matches!(var, Var::CacheIndex) {
             return Err("cannot write to indexed value in this type of list".into());
         }
+        // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
+        let cache = f.cache.get();
+        if let Var::Field(id) = var
+            && matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
+            && let Some(path) = self.class_paths.get(cache.data as usize)
+        {
+            return Err(format!("Cannot modify {path}.{}.", self.string_of(id)));
+        }
         if matches!(var, Var::CacheIndex) {
             self.check_list_index(f)?;
         }
@@ -4924,10 +4933,8 @@ impl<'a> Vm<'a> {
             let receiver = self.read_var(f, base)?;
             f.cache.set(receiver);
             if receiver.tag == 0 && let Var::Field(id) = **member {
-                // BYOND: null.len is 0, but other member reads on null are runtime errors.
-                if id == f.len_id {
-                    return Ok(Val::num(0.0));
-                }
+                // dd.exe: every member read on null is a runtime error, `.len` too
+                // (tests/probes_diff/typepathbuiltin T9).
                 return Err(format!("Cannot read null.{}", self.string_of(id)));
             }
             return self.read_var(f, member);
