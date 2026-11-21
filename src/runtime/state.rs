@@ -2243,7 +2243,12 @@ fn flush_literal(literal: &mut Vec<u8>, out: &mut String) {
     }
 }
 
-pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u8) -> String) -> String {
+pub(crate) fn dm_format_str(
+    pat: &[u8],
+    args: &[Val],
+    render: impl Fn(Val, u8, u8) -> String,
+    render_ref: impl Fn(Val) -> String,
+) -> String {
     let mut out = String::new();
     let mut literal = Vec::new();
     let mut ai = 0usize;
@@ -2287,11 +2292,12 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
                         out.push('s');
                     }
                 }
-                // `\ref[x]`: the same text as `ref(x)`.
+                // `\ref[x]`: the same text as `ref(x)`. TG's GET_TYPEID and
+                // IS_NORMAL_LIST macros read the emitted type id directly.
                 0x2a => {
                     if let Some(v) = args.get(ai) {
                         ai += 1;
-                        out.push_str(&ref_text(*v));
+                        out.push_str(&render_ref(*v));
                         last = Some(*v);
                     }
                 }
@@ -2355,11 +2361,6 @@ fn roman(n: i32) -> String {
         }
     }
     out
-}
-
-/// `ref(v)` / `\ref[v]` text. Opcode 0x148 builds the same text; keep them equal.
-pub(crate) fn ref_text(v: Val) -> String {
-    format!("[0x{:x}]", ((v.tag as u32) << 24) | v.data)
 }
 
 pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
