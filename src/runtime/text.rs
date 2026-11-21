@@ -1,8 +1,36 @@
-/// BYOND's `ckey()` normalization: lowercase ASCII alphanumerics only.
+/// The findtext family's search over bytes or characters (`hay`, `needle`), returning
+/// the 1-based match position or 0. Positions are 1-based; a negative one counts back
+/// from the end (`len + 1 + p`). dd.exe (tests/probes_diff/textpos):
+/// - forward (`findtext`): Start 0 is past the end, so nothing is found; End 0 is the
+///   end; the match must lie inside [Start, End).
+/// - backward (`findlasttext`): Start is the rightmost position a match may begin
+///   (0 or past the end: the end), End the leftmost (0 or 1: the start). The match may
+///   run past Start.
+pub(crate) fn find_units<T: PartialEq>(hay: &[T], needle: &[T], start: i64, end: i64, last: bool) -> usize {
+    let len = hay.len() as i64;
+    let n = needle.len() as i64;
+    if n == 0 || n > len {
+        return 0;
+    }
+    let matches_at = |p: i64| hay[(p - 1) as usize..(p - 1 + n) as usize] == *needle;
+    if last {
+        let hi = if start == 0 { len } else if start < 0 { len + 1 + start } else { start.min(len) };
+        let lo = if end == 0 { 1 } else if end < 0 { len + 1 + end } else { end }.max(1);
+        let hi = hi.min(len + 1 - n);
+        (lo..=hi).rev().find(|&p| matches_at(p)).map_or(0, |p| p as usize)
+    } else {
+        let lo = if start <= 0 { len + 1 + start } else { start }.max(1);
+        let hi = if end == 0 { len + 1 } else if end < 0 { len + 1 + end } else { end.min(len + 1) };
+        // The match must end by hi (exclusive): p + n <= hi.
+        (lo..=hi - n).find(|&p| matches_at(p)).map_or(0, |p| p as usize)
+    }
+}
+
+/// BYOND's `ckey()` normalization: lowercase ASCII alphanumerics and `@`.
 pub(crate) fn ckey(input: &str) -> String {
     input
         .bytes()
-        .filter(u8::is_ascii_alphanumeric)
+        .filter(|b| b.is_ascii_alphanumeric() || *b == b'@')
         .map(|byte| char::from(byte.to_ascii_lowercase()))
         .collect()
 }

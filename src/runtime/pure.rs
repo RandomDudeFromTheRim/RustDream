@@ -54,6 +54,85 @@ pub(crate) fn tan_degrees(v: Val) -> f32 {
     }
 }
 
+/// `arctan(x, y)`: the angle of (x, y) in degrees, 0 when both parts are below 1e-10.
+pub(crate) fn arctan2_degrees(x: f32, y: f32) -> f32 {
+    if x.abs() < 1e-10 && y.abs() < 1e-10 {
+        return 0.0;
+    }
+    f64::from(y).atan2(f64::from(x)).to_degrees() as f32
+}
+
+/// The 24 bits BYOND's bit operators keep.
+pub(crate) const BIT_MASK: u32 = 0x00FF_FFFF;
+
+/// A bit operator's operand as a 32-bit integer (dd.exe, tests/probes_diff/numfmt):
+/// truncated, with anything above 2^31 read as 0x7FFFFFFF and anything below -2^31 as
+/// -0x7FFFFFFF. 2^31 itself wraps to 0x80000000. Callers mask with `BIT_MASK`.
+pub(crate) fn bit_int(x: f32) -> u32 {
+    if x > 2_147_483_648.0 {
+        0x7FFF_FFFF
+    } else if x < -2_147_483_648.0 {
+        0x8000_0001
+    } else {
+        x as i64 as i32 as u32
+    }
+}
+
+/// `a & b`, `a | b`, `a ^ b`, `~a`, `a << b`, `a >> b` on numbers, and their
+/// assignment forms (`assign` true). `>>` masks its operand to 24 bits before
+/// shifting; `>>=` masks only the result.
+pub(crate) fn bit_op(op: &str, a: f32, b: f32, assign: bool) -> f32 {
+    let (x, y) = (bit_int(a), bit_int(b));
+    let shift = y & 31;
+    let r = match op {
+        "&" => x & y,
+        "|" => x | y,
+        "^" => x ^ y,
+        "~" => !x,
+        "<<" => x << shift,
+        _ if assign => x >> shift,
+        _ => (x & BIT_MASK) >> shift,
+    };
+    (r & BIT_MASK) as f32
+}
+
+/// MT19937, the generator dd.exe uses for `rand`, `prob` and `pick` (dmb version 500 and
+/// later): `rand_seed(42)` then `rand(1,1000)` gives 375, 797, 951 on both.
+#[derive(Clone)]
+pub(crate) struct MtRand {
+    state: [u32; 624],
+    index: usize,
+}
+
+impl MtRand {
+    pub(crate) fn new(seed: u32) -> Self {
+        let mut state = [0u32; 624];
+        state[0] = seed;
+        for i in 1..624 {
+            let prev = state[i - 1];
+            state[i] = 1_812_433_253u32.wrapping_mul(prev ^ (prev >> 30)).wrapping_add(i as u32);
+        }
+        MtRand { state, index: 624 }
+    }
+
+    pub(crate) fn next_u32(&mut self) -> u32 {
+        if self.index >= 624 {
+            for k in 0..624 {
+                let y = (self.state[k] & 0x8000_0000) | (self.state[(k + 1) % 624] & 0x7FFF_FFFF);
+                let mag = if y & 1 != 0 { 0x9908_B0DF } else { 0 };
+                self.state[k] = self.state[(k + 397) % 624] ^ (y >> 1) ^ mag;
+            }
+            self.index = 0;
+        }
+        let mut y = self.state[self.index];
+        self.index += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9D2C_5680;
+        y ^= (y << 15) & 0xEFC6_0000;
+        y ^ (y >> 18)
+    }
+}
+
 fn is_c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
 }
@@ -217,26 +296,26 @@ fn span_start(len: usize, start: i64) -> Option<usize> {
     (pos >= 1 && pos as usize <= len).then(|| pos as usize - 1)
 }
 
-/// The bytes of `text` from byte `from` that are characters of `needles`. A start inside
-/// a multi-byte character spans nothing.
-fn span_bytes(text: &str, needles: &str, from: usize) -> usize {
+/// The bytes of `text` from byte `from` that are characters of `needles` (or, with
+/// `invert`, that are not). A start inside a multi-byte character spans nothing.
+fn span_bytes(text: &str, needles: &str, from: usize, invert: bool) -> usize {
     let Some(rest) = text.get(from..) else { return 0 };
-    rest.chars().take_while(|c| needles.contains(*c)).map(char::len_utf8).sum()
+    rest.chars().take_while(|c| needles.contains(*c) != invert).map(char::len_utf8).sum()
 }
 
-/// `spantext(Haystack, Needles, Start)`: counts bytes.
-pub(crate) fn spantext(text: &str, needles: &str, start: i64) -> usize {
-    span_start(text.len(), start).map_or(0, |from| span_bytes(text, needles, from))
+/// `spantext(Haystack, Needles, Start)` (or `nonspantext` with `invert`): counts bytes.
+pub(crate) fn spantext(text: &str, needles: &str, start: i64, invert: bool) -> usize {
+    span_start(text.len(), start).map_or(0, |from| span_bytes(text, needles, from, invert))
 }
 
-/// `spantext_char(Haystack, Needles, Start)`. dd.exe spans bytes from the character
-/// position, then reports how many characters the first that-many bytes of the whole
-/// string hold (a split character counts). That is the span itself only when Start is 1
-/// or the text before Start is ASCII; this reproduces the rest too.
-pub(crate) fn spantext_char(text: &str, needles: &str, start: i64) -> usize {
+/// `spantext_char(Haystack, Needles, Start)` (or `nonspantext_char`). dd.exe spans bytes
+/// from the character position, then reports how many characters the first that-many
+/// bytes of the whole string hold (a split character counts). That is the span itself
+/// only when Start is 1 or the text before Start is ASCII; this reproduces the rest too.
+pub(crate) fn spantext_char(text: &str, needles: &str, start: i64, invert: bool) -> usize {
     let Some(char_index) = span_start(text.chars().count(), start) else { return 0 };
     let from = text.char_indices().nth(char_index).map_or(text.len(), |(i, _)| i);
-    let n = span_bytes(text, needles, from);
+    let n = span_bytes(text, needles, from, invert);
     text.as_bytes()[..n.min(text.len())].iter().filter(|&&b| b & 0xC0 != 0x80).count()
 }
 

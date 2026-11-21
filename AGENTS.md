@@ -127,10 +127,6 @@ The first suite run after that regenerates everything from dd.exe.
   dd.exe errors but rustyond returns a value is a FAIL, not N/A.
 - Live client (`tests/live`): a stock DreamSeeker on rustyond shows what it shows on dd.exe.
   This is the only check that opens a real client; run it after network changes.
-- On a machine whose code page isn't Windows-1252: dd.exe decodes numeric HTML entities through the Windows ANSI code page, so on a machine
-  whose code page isn't Windows-1252 (Cyrillic, for example) the two `textmath` HTML checks
-  differ from rustyond. That's a known rustyond gap (it assumes Latin-1), not a broken
-  oracle.
 - OpenDream corpus: see the latest numbers in `docs/RUNTIME-STATUS.md`.
 
 ## Look things up before probing

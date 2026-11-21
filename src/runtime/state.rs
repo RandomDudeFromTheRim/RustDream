@@ -1786,7 +1786,8 @@ pub(crate) struct Vm<'a> {
     /// VM ids of live `/client` objects, newest last.
     pub(crate) vm_clients: RefCell<Vec<u32>>,
     pub(crate) now: Cell<u64>,
-    pub(crate) rng: Cell<u64>,
+    /// dd.exe's generator (Mersenne Twister, seeded by `rand_seed`).
+    pub(crate) rng: RefCell<super::pure::MtRand>,
     pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
     pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
     /// Every DMB string-table id spelling each name (the table has duplicates),
@@ -1982,7 +1983,8 @@ pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
         0x00 => String::new(),
         0x2A => {
             let f = v.as_f32();
-            if f.fract() == 0.0 && f.abs() < 1e15 {
+            // Integers print in full up to 2^24; past that it is `%g` (1e+08).
+            if f.fract() == 0.0 && f.abs() <= 16_777_216.0 {
                 format!("{}", f as i64)
             } else {
                 super::execute::format_sigfigs(f, 6.0)

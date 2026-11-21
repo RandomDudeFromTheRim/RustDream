@@ -704,8 +704,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0da => {
                     let seed = stack.pop().unwrap_or(Val::null());
-                    let bits = (seed.as_f32() as u64).wrapping_mul(6364136223846793005).wrapping_add(1);
-                    self.rng.set(bits.max(1));
+                    *self.rng.borrow_mut() = super::pure::MtRand::new(seed.as_f32() as i64 as u32);
                 }
                 0x0e => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -915,7 +914,7 @@ impl<'a> Vm<'a> {
                     let needle = stack.pop().unwrap_or_else(Val::null);
                     let hay = stack.pop().unwrap_or_else(Val::null);
                     if self.regex_store.contains(needle) {
-                        stack.push(self.regex_replace(needle, hay, repl, start, end, op >= 0x151)?);
+                        stack.push(self.regex_replace(f, needle, hay, repl, start, end, op >= 0x151, depth)?);
                         continue;
                     }
                     if hay.tag != 0x06 {
@@ -941,9 +940,30 @@ impl<'a> Vm<'a> {
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
-                0x139 => {
+                // json_decode(text) and json_decode(text, flags). The flags (strict, allow
+                // comments) are not modelled: decoding is strict JSON either way.
+                0x139 | 0x168 => {
+                    if op == 0x168 {
+                        let argc = *words.get(pc).unwrap_or(&0);
+                        pc += 1;
+                        if argc == 0 {
+                            stack.push(Val::null());
+                            continue;
+                        }
+                        if argc >= 2 {
+                            stack.pop();
+                        }
+                    }
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = self.string_of(v.data);
+                    // A value that isn't text decodes as "" (dd.exe: json_decode(5) is the
+                    // empty-input error).
+                    let text = if v.tag == 0x06 { self.string_of(v.data) } else { String::new() };
+                    if text.bytes().all(|b| b.is_ascii_whitespace()) {
+                        return Err(format!(
+                            "json_decode error: Unexpected character at  (character {})",
+                            text.len() + 1
+                        ));
+                    }
                     let parsed = serde_json::from_str::<serde_json::Value>(&text);
                     match parsed {
                         Ok(j) => {
@@ -1003,18 +1023,27 @@ impl<'a> Vm<'a> {
                     }
                     pending_cache_receiver = true;
                 }
+                // Legacy tan (pre-516 DMBs): the argument is in degrees.
                 0x144 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(x.tan()));
+                    stack.push(Val::num(f64::from(x).to_radians().tan() as f32));
                 }
+                // arctan(x) in degrees; a vector gives its angle, any other type 0.
                 0x145 => {
-                    let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(x.atan()));
+                    let v = stack.pop().unwrap_or(Val::null());
+                    let out = if v.tag == 0x2A {
+                        f64::from(v.as_f32()).atan().to_degrees() as f32
+                    } else if let Some(vec) = vector_of(self, v) {
+                        super::pure::arctan2_degrees(vec.x, vec.y)
+                    } else {
+                        0.0
+                    };
+                    stack.push(Val::num(out));
                 }
                 0x146 => {
                     let y = stack.pop().unwrap_or(Val::null()).as_f32();
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    stack.push(Val::num(y.atan2(x)));
+                    stack.push(Val::num(super::pure::arctan2_degrees(x, y)));
                 }
                 0x147 => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -1030,16 +1059,12 @@ impl<'a> Vm<'a> {
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }
-                0x14d => {
-                    let v = stack.pop().unwrap_or(Val::null());
-                    let text = self.string_of(v.data);
-                    stack.push(Val::num(text.chars().count() as f32));
-                }
                 0x14e => {
                     let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
                     let start = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
                     let tv = stack.pop().unwrap_or(Val::null());
-                    let text = self.string_of(tv.data);
+                    // Non-text gives "", as copytext does.
+                    let text = if tv.tag == 0x06 { self.string_of(tv.data) } else { String::new() };
                     let chars: Vec<char> = text.chars().collect();
                     let len = chars.len() as i64;
                     // Match the byte-wide CopyText opcode: negative bounds count
@@ -1056,27 +1081,38 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x159 => {
-                    let radix = stack.pop().unwrap_or(Val::null()).as_f32() as u32;
-                    let digits = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
+                    // num2text(N, Digits, Radix) (dd.exe, tests/probes_diff/numfmt): the
+                    // radix must be 2..36 (truncated); the magnitude is truncated and
+                    // saturates at 2^32-1; a negative N (even -0.5) keeps its '-'. Digits is
+                    // a minimum digit count, zero-padded on the left, or space-padded on
+                    // the right when negative.
+                    let radix = stack.pop().unwrap_or(Val::null()).as_f32().trunc();
+                    let digits = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
                     let n = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let _ = digits;
-                    let text = if radix == 10 || radix < 2 {
-                        format!("{}", n as i64)
-                    } else {
-                        let mut x = n as i64;
-                        let neg = x < 0;
-                        if neg { x = -x; }
-                        let mut d = Vec::new();
-                        if x == 0 { d.push(b'0'); }
-                        while x > 0 {
-                            let r = (x % radix as i64) as u32;
-                            d.push(if r < 10 { b'0' + r as u8 } else { b'a' + (r - 10) as u8 });
-                            x /= radix as i64;
+                    if !(2.0..=36.0).contains(&radix) {
+                        return Err("bad radix".into());
+                    }
+                    let radix = radix as u64;
+                    let mut x = f64::from(n.abs()).trunc().min(f64::from(u32::MAX)) as u64;
+                    let mut d = Vec::new();
+                    loop {
+                        let r = (x % radix) as u8;
+                        d.push(if r < 10 { b'0' + r } else { b'a' + (r - 10) });
+                        x /= radix;
+                        if x == 0 { break; }
+                    }
+                    d.reverse();
+                    let mut body = String::from_utf8_lossy(&d).into_owned();
+                    let width = digits.unsigned_abs().min(4096) as usize;
+                    if body.len() < width {
+                        let pad = width - body.len();
+                        if digits < 0 {
+                            body.push_str(&" ".repeat(pad));
+                        } else {
+                            body.insert_str(0, &"0".repeat(pad));
                         }
-                        if neg { d.push(b'-'); }
-                        d.reverse();
-                        String::from_utf8_lossy(&d).into_owned()
-                    };
+                    }
+                    let text = if n < 0.0 { format!("-{body}") } else { body };
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -1131,11 +1167,11 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(if hit { 1.0 } else { 0.0 }));
                 }
                 0x23 => {
+                    // rand(L, H): L + int(r * (H + 1 - L)), so rand(5, 1) is 3..5.
                     let hi = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
                     let lo = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
-                    let n = (hi - lo + 1).max(1) as f32;
-                    let r = self.next_rand();
-                    stack.push(Val::num((lo + (r * n) as i64) as f32));
+                    let r = self.next_f64();
+                    stack.push(Val::num((lo + (r * (hi + 1 - lo) as f64) as i64) as f32));
                 }
                 0x24 => {
                     let d = stack.pop().unwrap_or(Val::null()).as_f32().max(0.0);
@@ -1512,12 +1548,8 @@ impl<'a> Vm<'a> {
                         table.push((thr, lbl));
                     }
                     let default = *words.get(pc).unwrap_or(&0) as usize;
-                    let mut seed = self.rng.get();
-                    seed = seed
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    self.rng.set(seed);
-                    let roll = ((seed >> 33) as u32) & 0xFFFF;
+                    // dd.exe rolls the low 16 bits of the next 32-bit output.
+                    let roll = self.rng.borrow_mut().next_u32() & 0xFFFF;
                     let mut dest = default;
                     for (thr, lbl) in table {
                         if roll < thr {
@@ -1540,9 +1572,18 @@ impl<'a> Vm<'a> {
                 0x14a => {
                     let high = stack.pop().unwrap_or(Val::null()).as_f32();
                     let low = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let val = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let value = stack.pop().unwrap_or(Val::null());
                     let (lo, hi) = if low > high { (high, low) } else { (low, high) };
-                    stack.push(Val::num(val.max(lo).min(hi)));
+                    // A list has every element clamped in place and is itself the result.
+                    if value.tag == 0x28 {
+                        let lists = f.lists();
+                        for (i, item) in lists.items(value.data).into_iter().enumerate() {
+                            lists.set_at(value.data, i, Val::num(item.as_f32().max(lo).min(hi)));
+                        }
+                        stack.push(value);
+                    } else {
+                        stack.push(Val::num(value.as_f32().max(lo).min(hi)));
+                    }
                 }
                 0x173 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -1602,16 +1643,18 @@ impl<'a> Vm<'a> {
                     stack.push(out);
                 }
                 // spantext(Haystack, Needles, Start) / spantext_char(...)
-                0x134 | 0x155 => {
+                // nonspantext / nonspantext_char: the same with the test inverted.
+                0x134 | 0x155 | 0x135 | 0x156 => {
                     let start = stack.pop().unwrap_or_else(Val::null).as_f32() as i64;
                     let needles = stack.pop().unwrap_or_else(Val::null);
                     let text = stack.pop().unwrap_or_else(Val::null);
                     let n = if text.tag == 0x06 && needles.tag == 0x06 {
                         let (text, needles) = (self.string_of(text.data), self.string_of(needles.data));
-                        if op == 0x134 {
-                            super::pure::spantext(&text, &needles, start)
+                        let invert = matches!(op, 0x135 | 0x156);
+                        if matches!(op, 0x134 | 0x135) {
+                            super::pure::spantext(&text, &needles, start, invert)
                         } else {
-                            super::pure::spantext_char(&text, &needles, start)
+                            super::pure::spantext_char(&text, &needles, start, invert)
                         }
                     } else {
                         0
@@ -1665,7 +1708,7 @@ impl<'a> Vm<'a> {
                         let raw = self.string_of(value.data);
                         let key: String = raw
                             .chars()
-                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@'))
                             .collect();
                         stack.push(Val { tag: 0x06, data: self.alloc_string(key) });
                     } else {
@@ -2242,13 +2285,16 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(super::pure::trig_degrees(v, op == 0xc3)));
                 }
                 0xc4 | 0xc5 => {
-                    // arcsin()/arccos() return degrees. Out-of-domain is 0.
+                    // arcsin()/arccos() return degrees. A number outside -1..1 is NaN
+                    // (dd.exe prints -nan(ind)); text is 0.
                     let v = stack.pop().unwrap_or(Val::null());
-                    let x = if v.tag == 0x06 { f32::NAN } else { v.as_f32() };
-                    let out = if op == 0xc4 {
-                        if !(-1.0..=1.0).contains(&x) { 0.0 } else { x.asin().to_degrees() }
-                    } else if !(-1.0..=1.0).contains(&x) {
+                    let x = v.as_f32();
+                    let out = if v.tag == 0x06 {
                         0.0
+                    } else if !(-1.0..=1.0).contains(&x) {
+                        super::pure::DEFAULT_NAN
+                    } else if op == 0xc4 {
+                        x.asin().to_degrees()
                     } else {
                         x.acos().to_degrees()
                     };
@@ -2312,7 +2358,9 @@ impl<'a> Vm<'a> {
                     };
                     stack.push(Val::num(out as f32));
                 }
-                0x6d => {
+                // length(x), and length_char(x), which counts characters of text and
+                // takes every other value through the same generic length.
+                0x6d | 0x14d => {
                     let v = stack.pop().unwrap_or(Val::null());
                     if self.debug.len && self.tag3e_seen.get() < 200 && (pc - 1) != 505 && (pc - 1) != 564 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
@@ -2335,6 +2383,7 @@ impl<'a> Vm<'a> {
                             }
                             f.lists().len(v.data)
                         }
+                        0x06 if op == 0x14d => self.string_of(v.data).chars().count(),
                         0x06 => self
                             .string_raw
                             .get(v.data as usize)
@@ -2422,20 +2471,18 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let out = match v.tag {
                         0x2a => v,
-                        0x06 => self.string_of(v.data).trim().parse::<f64>()
-                            .map_or_else(|_| Val::null(), |number| Val::num(number as f32)),
+                        // strtod on the leading part: "12abc" is 12, "0x1A" 26, "inf" null.
+                        0x06 => super::pure::text2num_radix(&self.string_of(v.data), 10)
+                            .map_or_else(Val::null, Val::num),
                         _ => Val::null(),
                     };
                     stack.push(out);
                 }
                 0x77 => {
+                    // num2text(N): `%g` with 6 significant digits, integers included
+                    // (num2text(1234567) is "1.23457e+06").
                     let v = stack.pop().unwrap_or(Val::null());
-                    let n = v.as_f32();
-                    let text = if n.fract() == 0.0 && n.abs() < 1e15 {
-                        format!("{}", n as i64)
-                    } else {
-                        format!("{}", n)
-                    };
+                    let text = format_sigfigs(v.as_f32(), 6.0);
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -2603,17 +2650,7 @@ impl<'a> Vm<'a> {
                     // values_sum(L): the sum of L's associated values that are numbers
                     // (DM reference; 0 for a list with no associations).
                     let list = stack.pop().unwrap_or_else(Val::null);
-                    let mut sum = 0.0f32;
-                    if list.tag == 0x28 {
-                        if let Some(entries) = f.assoc.borrow().get(list.data as usize) {
-                            for (_, value) in entries.iter() {
-                                if value.tag == 0x2a {
-                                    sum += value.as_f32();
-                                }
-                            }
-                        }
-                    }
-                    stack.push(Val::num(sum));
+                    stack.push(Val::num(super::pure::values_fold(&f.lists(), list, false)));
                 }
                 0x16d => {
                     let value = stack.pop().unwrap_or_else(Val::null);
@@ -2625,12 +2662,24 @@ impl<'a> Vm<'a> {
                     let valid = value.tag == 0x29 && self.is_object_type(f, value, expected);
                     stack.push(if valid { value } else { Val::null() });
                 }
-                0xdb => {
+                // text2ascii(T, pos) / text2ascii_char(T, pos). The _char form counts
+                // characters only when the text has multibyte ones (dd.exe: on ASCII text it
+                // is the byte form, so a position past the end is 0); then pos 0 and
+                // positions past len+1 read the first character, len+1 and before-the-start
+                // give 0.
+                0xdb | 0x14c => {
                     let index = stack.pop().unwrap_or_else(Val::null).as_f32() as i64;
                     let value = stack.pop().unwrap_or_else(Val::null);
                     let mut code = 0;
-                    if value.tag == 0x06 {
-                        let text = self.string_of(value.data);
+                    let text = if value.tag == 0x06 { self.string_of(value.data) } else { String::new() };
+                    if op == 0x14c && !text.is_ascii() {
+                        let chars: Vec<char> = text.chars().collect();
+                        let n = chars.len() as i64;
+                        let at = if index == 0 || index > n + 1 { 0 } else if index < 0 { n + index } else { index - 1 };
+                        if let Ok(at) = usize::try_from(at) {
+                            code = chars.get(at).map_or(0, |&c| c as u32);
+                        }
+                    } else if value.tag == 0x06 {
                         let offset = if index < 0 { text.len() as i64 + index }
                             else { index.saturating_sub(1).max(0) };
                         if let Ok(offset) = usize::try_from(offset)
@@ -2700,13 +2749,8 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                     }
-                    let (a, b) = (av.as_f32() as i32, bv.as_f32() as i32);
-                    let r = match op {
-                        0x7e => a & b,
-                        0x7f => a | b,
-                        _ => a ^ b,
-                    };
-                    stack.push(Val::num(r as f32));
+                    let symbol = match op { 0x7e => "&", 0x7f => "|", _ => "^" };
+                    stack.push(Val::num(super::pure::bit_op(symbol, av.as_f32(), bv.as_f32(), false)));
                 }
                 0x81 => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -2714,8 +2758,7 @@ impl<'a> Vm<'a> {
                         stack.push(result?);
                         continue;
                     }
-                    let a = v.as_f32() as i32;
-                    stack.push(Val::num((!a) as f32));
+                    stack.push(Val::num(super::pure::bit_op("~", v.as_f32(), 0.0, false)));
                 }
                 0x82 => {
                     let bv = stack.pop().unwrap_or(Val::null());
@@ -2729,8 +2772,7 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                     }
-                    let (a, b) = (av.as_f32() as i32, bv.as_f32() as i32);
-                    stack.push(Val::num((a << (b & 31)) as f32));
+                    stack.push(Val::num(super::pure::bit_op("<<", av.as_f32(), bv.as_f32(), false)));
                 }
                 0x83 => {
                     let bv = stack.pop().unwrap_or(Val::null());
@@ -2744,8 +2786,7 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                     }
-                    let (a, b) = (av.as_f32() as i32, bv.as_f32() as i32);
-                    stack.push(Val::num((a >> (b & 31)) as f32));
+                    stack.push(Val::num(super::pure::bit_op(">>", av.as_f32(), bv.as_f32(), false)));
                 }
                 0x84 => {
                     // DbgFile(strId): source file for error reports.
@@ -2805,7 +2846,7 @@ impl<'a> Vm<'a> {
                     if let [list] = vals[..] && list.tag == 0x28 {
                         vals = f.list_items(list.data);
                     }
-                    stack.push(self.extremum(op == 0xa5, vals));
+                    stack.push(self.extremum(f, op == 0xa5, vals)?);
                 }
                 0xa7 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
@@ -3065,7 +3106,7 @@ impl<'a> Vm<'a> {
                 0xd0 | 0xd1 => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let vals = if v.tag == 0x28 { f.list_items(v.data) } else { vec![v] };
-                    stack.push(self.extremum(op == 0xd0, vals));
+                    stack.push(self.extremum(f, op == 0xd0, vals)?);
                 }
                 0xd2 => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -3208,39 +3249,79 @@ impl<'a> Vm<'a> {
                         stack[n - 3] = Val::num(cur + step);
                     }
                 }
+                // splittext(Text, Delimiter, Start, End, include_delimiters) and the _char
+                // form (dd.exe, tests/probes_diff/textpos). Start and End only bound where
+                // delimiters are looked for: the text outside stays on the first and last
+                // pieces. A text delimiter may start at End; a /regex one is searched in
+                // the text before End, and its groups (null when unmatched) follow each
+                // piece, after the whole match when delimiters are included.
                 0x136 | 0x157 => {
-                    let _include = stack.pop().unwrap_or(Val::null());
+                    let include = stack.pop().unwrap_or(Val::null());
+                    let include = self.truthy(&include);
                     let end_v = stack.pop().unwrap_or(Val::null());
                     let start_v = stack.pop().unwrap_or(Val::null());
                     let dlv = stack.pop().unwrap_or(Val::null());
                     let tv = stack.pop().unwrap_or(Val::null());
-                    let t = self.string_of(tv.data);
-                    let dl = if dlv.tag == 0x06 { self.string_of(dlv.data) } else { String::new() };
-                    // dd.exe: `splittext(null, x)` and `splittext("", x)` are both
-                    // empty lists. An empty delimiter still splits into characters
-                    // for a non-empty source string.
-                    let parts: Vec<String> = if tv.tag != 0x06 || t.is_empty() {
-                        Vec::new()
-                    } else if dl.is_empty() {
-                        t.chars().map(|c| c.to_string()).collect()
-                    } else {
-                        t.split(dl.as_str()).map(|s| s.to_string()).collect()
+                    let t = if tv.tag == 0x06 { self.string_of(tv.data) } else { String::new() };
+                    let chars = op == 0x157;
+                    let len = if chars { t.chars().count() } else { t.len() } as i64;
+                    let resolve = |v: Val, default: i64| {
+                        let p = if v.tag == 0x2A { v.as_f32() as i64 } else { 0 };
+                        (if p == 0 { default } else if p < 0 { len + 1 + p } else { p }).clamp(1, len + 1)
                     };
-                    let start_i = if start_v.as_f32() < 1.0 { 0 } else { start_v.as_f32() as usize - 1 };
-                    let end_i = if end_v.tag == 0x00 || end_v.as_f32() <= 0.0 {
-                        parts.len()
-                    } else {
-                        (end_v.as_f32() as usize).saturating_sub(1).min(parts.len())
+                    // A 1-based position as a byte offset.
+                    let to_byte = |u: i64| -> usize {
+                        if chars {
+                            t.char_indices().nth((u - 1) as usize).map_or(t.len(), |(i, _)| i)
+                        } else {
+                            let mut b = ((u - 1) as usize).min(t.len());
+                            while !t.is_char_boundary(b) {
+                                b += 1;
+                            }
+                            b
+                        }
                     };
-                    let start_i = start_i.min(parts.len());
-                    let end_i = end_i.max(start_i);
-                    let items: Vec<Val> = parts[start_i..end_i]
-                        .iter()
-                        .map(|p| {
-                            let id = self.alloc_string(p.clone());
-                            Val { tag: 0x06, data: id }
-                        })
-                        .collect();
+                    let (from, limit) = (to_byte(resolve(start_v, 1)), to_byte(resolve(end_v, len + 1)));
+                    let text = |piece: &str| Val { tag: 0x06, data: self.alloc_string(piece.to_owned()) };
+                    let mut items: Vec<Val> = Vec::new();
+                    if t.is_empty() {
+                        // dd.exe: splitting null or "" gives an empty list.
+                    } else if self.regex_store.contains(dlv) {
+                        let mut last = 0;
+                        for spans in self.regex_split(dlv, &t, from, limit)? {
+                            let (m_start, m_end) = spans[0].unwrap_or((last, last));
+                            items.push(text(&t[last..m_start]));
+                            for (i, span) in spans.iter().enumerate() {
+                                if i == 0 && !include {
+                                    continue;
+                                }
+                                items.push(span.map_or_else(Val::null, |(a, b)| text(&t[a..b])));
+                            }
+                            last = m_end;
+                        }
+                        items.push(text(&t[last..]));
+                    } else {
+                        let dl = if dlv.tag == 0x06 { self.string_of(dlv.data) } else { String::new() };
+                        if dl.is_empty() {
+                            // An empty delimiter splits into characters.
+                            items.extend(t.chars().map(|c| text(&c.to_string())));
+                        } else {
+                            let (mut last, mut at) = (0, from);
+                            while let Some(found) = t.get(at..).and_then(|rest| rest.find(dl.as_str())) {
+                                let hit = at + found;
+                                if hit > limit {
+                                    break;
+                                }
+                                items.push(text(&t[last..hit]));
+                                if include {
+                                    items.push(text(&dl));
+                                }
+                                last = hit + dl.len();
+                                at = last;
+                            }
+                            items.push(text(&t[last..]));
+                        }
+                    }
                     let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
                 }
@@ -3249,35 +3330,15 @@ impl<'a> Vm<'a> {
                     let start_v = stack.pop().unwrap_or(Val::null());
                     let glue_v = stack.pop().unwrap_or(Val::null());
                     let list_v = stack.pop().unwrap_or(Val::null());
+                    // Text comes back unchanged (dd.exe); anything else but a list errors.
+                    if list_v.tag == 0x06 {
+                        stack.push(list_v);
+                        continue;
+                    }
                     if list_v.tag != 0x28 {
                         return Err("bad text or out of bounds".into());
                     }
-                    let glue = if glue_v.tag == 0x06 { self.string_of(glue_v.data) } else { String::new() };
-                    let mut parts: Vec<String> = Vec::new();
-                    if list_v.tag == 0x28 {
-                        let items = f
-                            .dmlists
-                            .borrow()
-                            .get(list_v.data as usize)
-                            .cloned()
-                            .unwrap_or_default();
-                        for v in items {
-                            parts.push(if v.tag == 0x06 {
-                                self.string_of(v.data)
-                            } else {
-                                self.render_val(&v)
-                            });
-                        }
-                    }
-                    let start_i = if start_v.as_f32() < 1.0 { 0 } else { start_v.as_f32() as usize - 1 };
-                    let end_i = if end_v.tag == 0x00 || end_v.as_f32() <= 0.0 {
-                        parts.len()
-                    } else {
-                        (end_v.as_f32() as usize).saturating_sub(1).min(parts.len())
-                    };
-                    let start_i = start_i.min(parts.len());
-                    let end_i = end_i.max(start_i);
-                    let out = parts[start_i..end_i].join(&glue);
+                    let out = self.join_list(f, list_v.data, glue_v, start_v, end_v);
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -3330,11 +3391,11 @@ impl<'a> Vm<'a> {
                 0x44 => {
                     let n = stack.pop().unwrap_or(Val::null()).as_f32();
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
-                    if n == 0.0 || !n.is_finite() {
-                        stack.push(Val::num(x));
-                    } else {
-                        stack.push(Val::num((x / n + 0.5).floor() * n));
+                    if n == 0.0 {
+                        return Err("Division by zero".into());
                     }
+                    let r = (x / n + 0.5).floor() * n;
+                    stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
                 }
                 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x177 => {
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
@@ -3428,6 +3489,8 @@ impl<'a> Vm<'a> {
                         self.dm_band(f, a, b)
                     } else if op == 0x4b {
                         self.dm_bor(f, a, b)
+                    } else if op == 0x4c && a.tag == 0x28 && !f.lists().is_alist(a.data) {
+                        self.list_xor_inplace(f, a, b)
                     } else {
                         let (x, y) = (a.as_f32(), b.as_f32());
                         match op {
@@ -3441,27 +3504,26 @@ impl<'a> Vm<'a> {
                                 let r = x % y;
                                 Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r })
                             }
-                            0x4a => Val::num(((x as i64) & (y as i64)) as f32),
-                            0x4b => Val::num(((x as i64) | (y as i64)) as f32),
-                            0x4c => Val::num(((x as i64) ^ (y as i64)) as f32),
-                            0x4d => Val::num(((x as i64) << ((y as i64) & 31)) as f32),
-                            _ => Val::num(((x as i64) >> ((y as i64) & 31)) as f32),
+                            0x4a => Val::num(super::pure::bit_op("&", x, y, true)),
+                            0x4b => Val::num(super::pure::bit_op("|", x, y, true)),
+                            0x4c => Val::num(super::pure::bit_op("^", x, y, true)),
+                            0x4d => Val::num(super::pure::bit_op("<<", x, y, true)),
+                            _ => Val::num(super::pure::bit_op(">>", x, y, true)),
                         }
                     };
                     self.assign(f, var, r, depth)?;
                 }
                 0x22 => {
+                    // rand() is [0, 1); rand(H) is int(r * (H + 1)), 0 through H.
                     let n = stack.pop().unwrap_or(Val::null());
-                    let r = self.next_rand();
                     if n.tag == 0x00 {
-                        stack.push(Val::num(r));
+                        // 24 bits: the top of the next output over 2^24.
+                        let bits = self.rng.borrow_mut().next_u32() >> 8;
+                        stack.push(Val::num(bits as f32 / 16_777_216.0));
                     } else {
+                        let r = self.next_f64();
                         let hi = n.as_f32() as i64;
-                        if hi <= 0 {
-                            stack.push(Val::num(0.0));
-                        } else {
-                            stack.push(Val::num(1.0 + (r * hi as f32) as i64 as f32));
-                        }
+                        stack.push(Val::num((r * (hi + 1) as f64) as i64 as f32));
                     }
                 }
                 0x0cd => {
@@ -3488,102 +3550,23 @@ impl<'a> Vm<'a> {
                         stack.push(self.regex_find(f, needle_v, hay_v, start_v, end_v, op >= 0x14f)?);
                         continue;
                     }
-                    // findtext_char variants are substring searches measured
-                    // in characters (not bytes). 0x14f/0x153 fold case,
-                    // 0x150/0x154 are case-sensitive; the lasttext variants
-                    // also use the same `end=1` no-limit default.
-                    if matches!(op, 0x14f | 0x150 | 0x153 | 0x154) {
-                        let hay = self.string_of(hay_v.data);
-                        let needle = self.string_of(needle_v.data);
-                        let fold = matches!(op, 0x14f | 0x153);
-                        let chars: Vec<char> = if fold {
-                            hay.chars().map(|c| c.to_ascii_lowercase()).collect()
+                    // Bytes, or characters for the _char forms; findtext/findlasttext and
+                    // their _char forms fold ASCII case.
+                    let hay = if hay_v.tag == 0x06 { self.string_of(hay_v.data) } else { String::new() };
+                    let needle = if needle_v.tag == 0x06 { self.string_of(needle_v.data) } else { String::new() };
+                    let fold = matches!(op, 0x6f | 0x132 | 0x14f | 0x153);
+                    let last = matches!(op, 0x132 | 0x133 | 0x153 | 0x154);
+                    // A null Start is the default: 1 forward, the end backward.
+                    let start = if start_v.tag == 0x00 { i64::from(!last) } else { start_v.as_f32() as i64 };
+                    let end = if end_v.tag == 0x00 { 0 } else { end_v.as_f32() as i64 };
+                    let units = |t: &str| -> Vec<u32> {
+                        if matches!(op, 0x14f | 0x150 | 0x153 | 0x154) {
+                            t.chars().map(|c| if fold { c.to_ascii_lowercase() } else { c } as u32).collect()
                         } else {
-                            hay.chars().collect()
-                        };
-                        let wanted: Vec<char> = if fold {
-                            needle.chars().map(|c| c.to_ascii_lowercase()).collect()
-                        } else {
-                            needle.chars().collect()
-                        };
-                        let s0 = if start_v.tag == 0x00 || start_v.as_f32() <= 1.0 {
-                            0usize
-                        } else {
-                            (start_v.as_f32() as i64 - 1).max(0) as usize
-                        };
-                        let last_op = matches!(op, 0x153 | 0x154);
-                        let e0 = if end_v.tag == 0x00
-                            || end_v.as_f32() <= 0.0
-                            || (last_op && end_v.as_f32() <= 1.0)
-                        {
-                            chars.len()
-                        } else {
-                            ((end_v.as_f32() as i64 - 1).max(0) as usize).min(chars.len())
-                        };
-                        let s0 = s0.min(chars.len());
-                        let region_end = e0.max(s0).min(chars.len());
-                        let found = if !wanted.is_empty() && wanted.len() <= region_end - s0 {
-                            let region = &chars[s0..region_end];
-                            let hit = if last_op {
-                                region.windows(wanted.len()).rposition(|w| w == wanted.as_slice())
-                            } else {
-                                region.windows(wanted.len()).position(|w| w == wanted.as_slice())
-                            };
-                            hit.map(|p| s0 + p)
-                        } else {
-                            None
-                        };
-                        stack.push(Val::num(found.map_or(0.0, |p| (p + 1) as f32)));
-                        continue;
-                    }
-                    let hay = self.string_of(hay_v.data);
-                    let needle = self.string_of(needle_v.data);
-                    let fold = op == 0x6f || op == 0x132;
-                    let (hb, nb): (Vec<u8>, Vec<u8>) = if fold {
-                        (
-                            hay.bytes().map(|b| b.to_ascii_lowercase()).collect(),
-                            needle.bytes().map(|b| b.to_ascii_lowercase()).collect(),
-                        )
-                    } else {
-                        (hay.as_bytes().to_vec(), needle.as_bytes().to_vec())
-                    };
-                    let s0 = if start_v.tag == 0x00 || start_v.as_f32() <= 1.0 {
-                        0usize
-                    } else {
-                        (start_v.as_f32() as i64 - 1).max(0) as usize
-                    };
-                    let last_op = op == 0x132 || op == 0x133;
-                    // findlasttext/findlasttextEx compile their optional defaults as
-                    // start=0, end=1; both mean "no limit" (real BYOND: end=1 searches
-                    // to the end of the string).
-                    let e0 = if end_v.tag == 0x00
-                        || end_v.as_f32() <= 0.0
-                        || (last_op && end_v.as_f32() <= 1.0)
-                    {
-                        hb.len()
-                    } else {
-                        ((end_v.as_f32() as i64 - 1).max(0) as usize).min(hb.len())
-                    };
-                    let s0 = s0.min(hb.len());
-                    let region_end = e0.max(s0).min(hb.len());
-                    let mut pos = 0usize;
-                    if !nb.is_empty() && nb.len() <= region_end - s0.min(region_end) {
-                        let region = &hb[s0..region_end];
-                        let found = if op == 0x6f || op == 0x70 {
-                            region
-                                .windows(nb.len())
-                                .position(|w| w == nb.as_slice())
-                                .map(|p| s0 + p)
-                        } else {
-                            region
-                                .windows(nb.len())
-                                .rposition(|w| w == nb.as_slice())
-                                .map(|p| s0 + p)
-                        };
-                        if let Some(p) = found {
-                            pos = p + 1;
+                            t.bytes().map(|b| u32::from(if fold { b.to_ascii_lowercase() } else { b })).collect()
                         }
-                    }
+                    };
+                    let pos = super::text::find_units(&units(&hay), &units(&needle), start, end, last);
                     stack.push(Val::num(pos as f32));
                 }
                 0x02 => {
@@ -3705,16 +3688,21 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x31 | 0x32 => {
+                    // log(x) / log(base, x): x <= 0, base <= 0 and base 1 are runtime
+                    // errors; NaN passes through.
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let num = |n: f32| self.render_val(&Val::num(n));
                     let r = if op == 0x31 {
+                        if x <= 0.0 {
+                            return Err(format!("log({}) is not computable", num(x)));
+                        }
                         x.ln()
                     } else {
                         let base = stack.pop().unwrap_or(Val::null()).as_f32();
-                        if base > 0.0 && base != 1.0 {
-                            x.ln() / base.ln()
-                        } else {
-                            f32::NAN
+                        if x <= 0.0 || base <= 0.0 || base == 1.0 {
+                            return Err(format!("log({},{}) is not computable", num(base), num(x)));
                         }
+                        x.ln() / base.ln()
                     };
                     stack.push(Val::num(r));
                 }
@@ -3890,12 +3878,16 @@ impl<'a> Vm<'a> {
                     stack.push(push_vector(self, dim, coords));
                 }
                 0x167 => {
-                    let _argc = *words.get(pc).unwrap_or(&0) as usize;
+                    let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let flags = stack.pop().unwrap_or_else(Val::null);
+                    if argc == 0 {
+                        stack.push(Val::null());
+                        continue;
+                    }
+                    let flags = if argc >= 2 { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
                     let value = stack.pop().unwrap_or_else(Val::null);
-                    let flag_bits = flags.as_f32();
-                    let text = if flag_bits == 1.0 || flag_bits == 3.0 {
+                    // JSON_PRETTY_PRINT is bit 1.
+                    let text = if (flags.as_f32() as i64) & 1 != 0 {
                         self.json_encode_pretty(f, &value)
                     } else {
                         self.json_encode_val(f, &value)
@@ -4715,31 +4707,35 @@ impl<'a> Vm<'a> {
     }
 
     /// `params2list` (0xb8): splits params text on `&` and `;`, skips a leading
-    /// `?`, keys become list items and `key=value` pairs become assoc entries.
+    /// `?`, keys become list items and `key=value` pairs become assoc entries. A key
+    /// without `=` gets "". A repeated key appears once, and its value is the list of
+    /// every value in order (dd.exe).
     /// Also used to build `href_list` for c2s topics, so it does not need a frame.
     pub(crate) fn params2list(&self, text: &str) -> Val {
-        let mut items: Vec<Val> = Vec::new();
-        let mut entries: Vec<(Val, Val)> = Vec::new();
+        let mut keys: Vec<(String, Vec<String>)> = Vec::new();
         let body = text.strip_prefix('?').unwrap_or(text);
         for part in body.split(['&', ';']) {
             if part.is_empty() {
                 continue;
             }
-            let (raw_key, raw_value) = match part.split_once('=') {
-                Some((k, v)) => (k, Some(v)),
-                None => (part, None),
-            };
-            let key = Val { tag: 0x06, data: self.alloc_string(params_decode(raw_key)) };
-            items.push(key);
-            if let Some(raw_value) = raw_value {
-                let value = Val { tag: 0x06, data: self.alloc_string(params_decode(raw_value)) };
-                entries.push((key, value));
+            let (raw_key, raw_value) = part.split_once('=').unwrap_or((part, ""));
+            let (key, value) = (params_decode(raw_key), params_decode(raw_value));
+            match keys.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, values)) => values.push(value),
+                None => keys.push((key, vec![value])),
             }
         }
         let lists = self.lists();
-        let id = lists.create(items, false);
-        for (key, value) in entries {
-            lists.set(id, key, value);
+        let text = |t: String| Val { tag: 0x06, data: self.alloc_string(t) };
+        let id = lists.create(Vec::new(), false);
+        for (key, mut values) in keys {
+            let value = if values.len() == 1 {
+                text(values.pop().unwrap_or_default())
+            } else {
+                let items = values.into_iter().map(text).collect();
+                Val { tag: 0x28, data: lists.create(items, false) }
+            };
+            lists.set(id, text(key), value);
         }
         Val { tag: 0x28, data: id }
     }
@@ -4837,23 +4833,49 @@ impl<'a> Vm<'a> {
 
     /// min()/max(): the first extreme value itself (text compares as text), or null
     /// when there are none.
-    fn extremum(&self, min: bool, vals: Vec<Val>) -> Val {
+    /// `min()` / `max()` over a list of values (dd.exe, OpenDream Builtins/Max): numbers
+    /// compare by value with null as 0, and on a tie a number beats null; text compares
+    /// as text; null against text makes max take the later value and min null; text
+    /// against a number is a type mismatch.
+    fn extremum(&self, f: &Frame, min: bool, vals: Vec<Val>) -> Result<Val, String> {
+        use std::cmp::Ordering;
         let mut best: Option<Val> = None;
         for v in vals {
             let Some(b) = best else {
                 best = Some(v);
                 continue;
             };
-            let ord = if v.tag == 0x06 && b.tag == 0x06 {
-                self.string_of(v.data).cmp(&self.string_of(b.data))
-            } else {
-                v.as_f32().partial_cmp(&b.as_f32()).unwrap_or(std::cmp::Ordering::Equal)
+            let numeric = |x: Val| matches!(x.tag, 0x00 | 0x2A);
+            let take = match (b.tag, v.tag) {
+                (0x06, 0x06) => {
+                    let ord = self.string_of(v.data).cmp(&self.string_of(b.data));
+                    ord == if min { Ordering::Less } else { Ordering::Greater }
+                }
+                (0x00, 0x06) | (0x06, 0x00) => {
+                    if min {
+                        best = Some(Val::null());
+                        continue;
+                    }
+                    true
+                }
+                _ if numeric(b) && numeric(v) => {
+                    let ord = v.as_f32().partial_cmp(&b.as_f32()).unwrap_or(Ordering::Equal);
+                    match ord {
+                        Ordering::Equal => b.tag == 0x00 && v.tag == 0x2A,
+                        o => o == if min { Ordering::Less } else { Ordering::Greater },
+                    }
+                }
+                (0x06, _) | (_, 0x06) => return Err(self.compare_error(f, v, b)),
+                _ => {
+                    let ord = v.as_f32().partial_cmp(&b.as_f32()).unwrap_or(Ordering::Equal);
+                    ord == if min { Ordering::Less } else { Ordering::Greater }
+                }
             };
-            if ord == if min { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater } {
+            if take {
                 best = Some(v);
             }
         }
-        best.unwrap_or_else(Val::null)
+        Ok(best.unwrap_or_else(Val::null))
     }
 
     /// Resolve `a.b.c` to the field written and set the cache to its owner. A receiver
@@ -4884,6 +4906,18 @@ impl<'a> Vm<'a> {
             {
                 return self.resize_world_dim(f, *id, value, depth);
             }
+        }
+        // `AL.len = n` on an alist: 0 (or a non-number) empties it; nothing else is allowed.
+        if let Var::Field(id) = var
+            && id == f.len_id
+            && f.cache.get().tag == 0x28
+            && f.lists().is_alist(f.cache.get().data)
+        {
+            if value.tag == 0x2A && value.as_f32() as i64 != 0 {
+                return Err("length of strict associative list can only be set to 0".into());
+            }
+            f.lists().clear(f.cache.get().data);
+            return Ok(());
         }
         if f.cache.get() == WORLD_CONTENTS {
             match var {
@@ -5256,9 +5290,11 @@ pub(crate) fn format_sigfigs(x: f32, digits: f32) -> String {
     }
     let p = p.clamp(0.0, 100.0) as usize;
     let p = p.max(1);
-    let exp = v.abs().log10().floor() as i32;
+    // C's `%g`: the exponent is the one of the value rounded to p digits, so 999999.7
+    // at 6 digits is "1e+06" and 0.0001 stays fixed. Ties round to even, as in dd.exe.
+    let raw = format!("{:.*e}", p - 1, v.abs());
+    let exp: i32 = raw.split_once('e').and_then(|(_, e)| e.parse().ok()).unwrap_or(0);
     if exp < -4 || exp >= p as i32 {
-        let raw = format!("{:.*e}", p - 1, v.abs());
         let (mantissa, exponent) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
         let mut mantissa = mantissa.to_string();
         if mantissa.contains('.') {
