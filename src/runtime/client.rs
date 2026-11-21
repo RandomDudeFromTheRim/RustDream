@@ -319,6 +319,13 @@ impl<'a> Vm<'a> {
             Some(Err(error)) => return Some(Err(error)),
             None => return None,
         };
+        // A fresh world.mob takes the player's key as its name and the key's
+        // gender (DM reference, client/New; dd.exe names it after the key).
+        for (from, to) in [("key", "name"), ("gender", "gender")] {
+            if let Some(value) = self.field_by_name(client, from).filter(|v| v.tag == 0x06) {
+                self.set_field_by_name(mob, to, value);
+            }
+        }
         self.bind_client_mob(client, mob);
         Some(Ok(mob))
     }
