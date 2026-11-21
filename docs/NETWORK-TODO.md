@@ -13,7 +13,8 @@ Status after the `0x0007`/`0x0008`/`0x0026` rework. Companion to
 | `0x0007` initial frame | byte-for-byte vs `WORLDSTATE_INIT` |
 | `0x0007` movement frames (4 dirs) | byte-for-byte vs the four captures |
 | `0x0061` / `0x0020` framing | byte-for-byte vs captures; `0x0020` cells are area **indices** |
-| `0x0008` 1/2/255/256 objects | `inview_keeps_one_record_per_object` |
+| `0x0008`/`0x0007` record frames above 255, mob routing | `object_frames_split_above_255_and_route_mobs_to_0007`, `initial_inview_sends_every_frame` (unit tests, not a capture) |
+| Two clients: own self refs, mob deltas, retraction, input refs | `two_clients_get_their_own_self_records_and_see_each_other` (in-process mock clients) |
 | Full differential suite | 943 checks, 918 pass, 0 fail, 25 N/A |
 
 `moveprobe` is only meaningful because it now **includes its `.dmm`**. The
@@ -97,52 +98,86 @@ dd.exe returns an empty list for `splittext(null, "x")` and
 `splittext("", "x")`; we return a one-element list holding `""`. Probe
 `vmdefaults` T5.
 
-### P0 — the map is still a boot snapshot
+### The scene: boot snapshot plus live journal
 
-`WireWorld` is built once at startup. Consequences:
+`WireWorld` is built once at startup and then patched in place from the VM's map
+journal (`MapMutation`). What that covers now:
 
-- A turf whose type/icon changes after boot keeps its old appearance id.
-- Objects created or deleted after boot never appear/disappear.
-- `turf_index_of` searches the boot `turf_ids` vector, not live occupancy.
-- A viewport that moves outside the snapshot's cached footprint used to render
-  grey because the grids named appids whose `0x0026` bodies were never sent.
-  `resync_view` now publishes those cached bodies first, but the scene is still
-  the snapshot: a turf or object changed after the snapshot is not re-extracted.
-- A viewport on `z > 1` used to receive an all-`0xffff` map grid: `turf_appid()`
-  rejected nonzero z and always indexed layer 0. It now indexes the requested
-  level in the z-major `turf_appids` table, which is why an observer placed at
-  `observer_start` on an upper level saw only void while the lobby (z=1) worked.
-- The snapshot used `field_id()` (the first interned id) for `icon`, `icon_state`
-  and the other structural vars. DMBs can intern built-in names more than once,
-  so a mapped atom could get `icon = 0xffff` and render as empty space. All
-  structural reads now go through `field_any()`, which checks every interned id
-  plus class defaults.
+- Every movable standing on a turf is in the scene (`ids::ObjectIndex`, keyed by VM
+  id with a 16-tile chunk index), not only the ones inside the boot cache. Created
+  atoms appear when they reach a turf, deleted ones are retracted, moved ones
+  follow, and an atom that enters a container leaves the map.
+- Positions are read from the live VM when the journal is drained, not from the
+  entry, so a journal that keeps one entry per atom (or repeats one) still
+  converges. The journal could therefore be a set of touched ids.
+- A turf whose appearance changes gets a fresh (interned) appid and an `0x00f1`
+  to the clients whose map cache covers the cell; others pick it up from the live
+  grid on their next `0x0061`. A ChangeTurf replacement updates `turf_ids`.
+- Movable appearance changes (`Visual` on an obj/mob) rebuild its body and resend
+  its record to the clients holding it.
+- Area appearance changes only refresh the cached body (no capture of a live area
+  change exists).
 
-Fix shape: a live scene extractor (`MapGrid` + `ContentsIndex` + atom fields)
-that produces the per-client visible set, plus a delta builder that compares
-against `view_sent`. `ClientView` is the right home for this.
+Still not covered: area membership changes of a cell, `0x0020` area binds outside
+the boot footprint, and `0x0061` re-sends on plain arrow-key movement (the map
+cache is re-armed only by a view resync, so a long walk can leave the cache).
 
-### P0 — nothing is retracted when it leaves the view
+### Per-connection object state
 
-There is no separate removal opcode. `0x000a` is the `usr.contents` delta, not
-a view removal; the removal path is an `0x0008` `pos` record at the
-`(0xffff, 0xffff)` OffView sentinel, which `offview_body` builds. What is
-missing is the live view comparison that would call it for objects that moved
-out of range, so an object that leaves the view stays on the client until
-reconnect. `0x006e`/`0x006f` (gone answers) are also unimplemented.
+Each connection keeps the records it holds (`Client::held`, by table and ref) and
+the footprint its last `0x0061` armed. Boot, view resync, own movement, teleport
+and journal flushes all diff against that: new or changed records go out as table
+frames after their `0x0026` bodies, records that left the cache get an OffView
+`pos` with their real key, and destroyed ones are named in the `new` array.
+Nothing map-related is sent to a connection before its world burst.
 
-### P1 — `0x0008` uses ids that only this server understands
+Input (verb src/args, mouse over/location) resolves obj and mob refs only against
+what that connection holds, its own mob and its screen atoms. An unknown ref is
+refused; it is never read as a raw VM object id.
 
-Record ids are allocated at snapshot time from a contiguous run per table. They
-are stable for a session and correct in shape, but they are **not** VM object
-ids and are not reused the way DreamDaemon reuses slots. Two consequences:
+c2s `0x000b`/`0x003d` (the client's atom-table poll, Fugue `model/resync.h`) are
+answered with `0x0009`/`0x0024` binds, or `0x006e`/`0x006f` for ids no longer in
+the scene. No capture of DD's answer exists; the shapes follow Fugue.
 
-- A new object created after boot has no id until the map is re-extracted.
-- Ids can only be checked against dd.exe with a multi-object capture, which we
-  do not have yet.
+### Record ids: per table, allocated once
 
-Do not "fix" this by substituting VM object ids without a capture: the wire id
-space is per table and per client.
+`ids::WireRefs` hands out refs per table (mob, obj) keyed by VM object id, with
+a wrapping generation key that skips 0. Map movables and `client.screen` atoms
+share it, so a screen obj can never collide with a map obj. A destroyed atom's
+ref is recycled with a new key, which makes the client tear the old record down.
+The boot preview mob owns mob ref 0 (the single-client captures); every live
+client gets its own mob's ref as its self record (`0x0071`, `0x0009`, the
+`0x0007` object arrays, teleports, flicks).
+
+Mobs other than the client's own go in the mob table, which only `0x0007`
+addresses, so they are sent as a `0x0007` with flags 0 (no eye prologue) carrying
+just the object arrays. That follows Fugue's grammar and model; no multi-mob DD
+capture confirms it is what stock emits.
+
+Ref numbers are not DD's (DD's are its slot indices), and a client whose mob is
+not the preview gets ref 1+ where a stock single-player world would use 0. Any
+consistent numbering works for DreamSeeker; matching DD exactly needs a capture.
+
+### Appearance ids: one allocator
+
+`ids::AppidAllocator` is the only source of appids: boot scene, HUD screen atoms,
+client verb refreshes and journaled map changes. Its low-range cursor starts at 6
+as stock's first post-login id does and skips reserved ids; HUD runs start at the
+high-water mark. Map bodies are interned (identical bodies share an id) and
+reference counted; an id with no users is recycled, and every connection is made
+to receive its new body before a frame names it.
+
+### Login
+
+The world burst waits for the VM to place the client's mob, as before, but a mob
+inside a container binds to the outermost turf and one in nullspace binds to the
+fallback view. If the mob is still not placed `BURST_WAIT` (10 s) after the
+client asked for the world, the burst goes out anyway. Pre-skin UI buffering is
+capped at 16 MiB. What stock DD sends for a nullspace eye is not captured.
+
+A guest's computer id comes from its `0x001a` credential (layout from Fugue's
+`net/guest.h`), so each guest gets its own `Guest-<id>` key and
+`client.computer_id`; a body in another layout gets a per-connection id.
 
 ### P1 — viewport eye position is guessed for large worlds
 
@@ -150,28 +185,35 @@ space is per table and per client.
 capture (eye 6 on a 13-tile view), but no capture exists of a world larger than
 the window, so the clamped-camera case is unverified.
 
-### P1 — `0x000a`/`0x00c7`/`0x006d` are unimplemented or untested
+The camera-extras decision (`initial_worldstate_flags`, the boot `0x0008`
+header) only special-cases `MAP_ISOMETRIC`. Once the DMB tail parses
+`map_format` correctly, /tg/station reports `SIDE_MAP` (2), which takes the
+top-down path; whether stock DD treats `SIDE_MAP` like top-down there is
+unverified.
+
+### P1 — `0x000a`/`0x006d` are unimplemented or untested
 
 - `0x006d` sound has an encoder (`net::messages::sound_play`) and an
-  `Outbound::Sound` path, but **nothing emits it**: `/sound` is not a VM type.
-  Implementing `/sound` means a built-in datum with `file`, `volume`, `channel`,
-  `repeat`, `status`, `pan`, `x/y/z`, `falloff`, plus the `sound()` proc and
-  `target << sound`. That is a self-contained piece of work, but it is not
-  small: `new /sound(...)` arrives as a type-path value and has no DMB class.
-- `0x00c7` (flick prelude) and `0x006c` (flick payload) are not sent.
+  `Outbound::Sound` path, but nothing emits it: `/sound` is not a VM type.
+- `0x000a` (the `usr.contents` delta) is never sent.
+- `0x00c7` (flick target) and `0x006c` (flick state) are sent by `send_flick`
+  for screen atoms and for map records the client holds; `aux` is the record's
+  generation key.
 
-### P2 — captured login fixtures remain
+### Captured constants still replayed
 
-`net/tg_login*.bin` still supply lobby UI, skin, verb frames and browser
-windows. They are the reason login works at all. Replacing them means
-generating that traffic from the DMB; not started.
+Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are
+commented at their definition: the `0x003b` words `0x0204`/`0x01ea`, the
+`0x0072` digest and process word, the teleport `0x0008` preamble and `0x006a`
+stat body.
 
 ## Things that are correct but look wrong
 
 - `0x0008`'s `new` array is empty by design. `pos` creates the record
   (`fresh=true` in Fugue's model). Sending both retracts the position.
 - Mobs and objs are numbered independently; both may be id 0. The client sets
-  `0x8000_0000` for mobs itself.
+  `0x8000_0000` for mobs itself, so lookups (input refs, polls) always carry the
+  table.
 - The initial `0x0007` names the player's **base** appearance (flags `0x86`);
   all four movement frames name directional records (flags `0x286`).
 - The tool sees two different `0x0037` meanings: our capture uses it for tick

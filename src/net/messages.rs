@@ -9,6 +9,11 @@ pub const S2C_HANDSHAKE: u16 = 0x0001;
 pub const S2C_WORLDSTATE: u16 = 0x0007;
 pub const S2C_INVIEW: u16 = 0x0008;
 pub const S2C_REFBIND: u16 = 0x0009;
+/// Obj-table appearance bind, the `0x0009` shape for the obj table.
+pub const S2C_OBJBIND: u16 = 0x0024;
+/// "Gone" answers to the atom-table poll: free these mob / obj ids.
+pub const S2C_MOB_GONE: u16 = 0x006e;
+pub const S2C_OBJ_GONE: u16 = 0x006f;
 pub const S2C_RESLIST: u16 = 0x000e;
 pub const S2C_CONFIG: u16 = 0x003b;
 pub const S2C_APPEARANCE: u16 = 0x0026;
@@ -46,6 +51,10 @@ pub const S2C_BROWSE_RSC: u16 = 0x00fe;
 
 pub const C2S_HANDSHAKE: u16 = 0x0001;
 pub const C2S_INPUT: u16 = 0x0002;
+/// Atom-table poll: `[id u32]...` of mob ids / obj ids the client wants
+/// re-bound (Fugue `model/resync.h`).
+pub const C2S_POLL_MOBS: u16 = 0x000b;
+pub const C2S_POLL_OBJS: u16 = 0x003d;
 /// Client request for verb definitions it saw in an appearance but has not
 /// received yet. The body is a list of little-endian u32 proc ids.
 pub const C2S_VERB_REQUEST: u16 = 0x0010;
@@ -135,6 +144,9 @@ pub fn world_config(
     ])
         .u32le(resource_count)
         .u32le(flags)
+        // Captured from stock 516.1667 and replayed: neither Fugue nor the
+        // RE notes decode these two words, and the DMB has no field that
+        // matches them, so they are not derived.
         .u16le(0x0204)
         .u16le(0x01ea)
         .raw(&[0x01, 0x01, 0x00]);
@@ -157,7 +169,9 @@ pub fn tile_size(tile_w: u16, tile_h: u16, map_format: u16) -> Vec<u8> {
     w.finish()
 }
 
-/// Stable 32-character resource digest stock DD sends after `default`.
+/// 32-character digest stock DD sends after `default` in `0x0072`. Captured
+/// from a stock session and replayed: what it hashes is unknown (Fugue reads
+/// only the leading world name), so it is not derived from the world.
 const WORLD_INFO_DIGEST: &[u8; 32] =
     b"2f31c93010025e78848bc03c067da24f";
 
@@ -169,6 +183,7 @@ pub fn world_info(name: &str) -> Vec<u8> {
     w.cstr(name);
     w.cstr("SR");
     w.raw(&[0; 9]);
+    // Process-specific word from a stock capture; replayed as is.
     w.u32le(0x13d4_f712);
     w.raw(&[0x01, 0x00, 0x00]);
     w.cstr("default");
