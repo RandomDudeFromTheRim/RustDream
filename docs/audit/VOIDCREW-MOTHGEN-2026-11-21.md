@@ -75,8 +75,11 @@ empty `vis_contents` and `vis_locs` lists in DreamDaemon. Adding an object
 to one list updates the reciprocal list. Assigning null clears both
 sides and updates a previously fetched list reference. Rust errors on
 the first union because its receiver is unset. The probe isolates the
-required list semantics from wire delivery and applies to the parallax
-and cryo paths as well.
+required list semantics from wire delivery. The cryo initializer also
+does `vis_contents += occupant_vis` before its destructor calls
+`vis_contents.Cut()`. The error reports that the receiver is the
+occupant itself. This matches the unset-list path storing the movable
+directly, which the aquarium reduction also exposes.
 
 The later log has 50 pipeline gasmix errors, 50 outlet injector
 temperature errors, 21 component bounds errors, and 13 shuttle rotation
