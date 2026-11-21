@@ -3037,7 +3037,8 @@ fn run() {
             if let Some(listen) = listen.as_deref() {
                 // The wire snapshot still needs one representative mob, but
                 // login now creates a separate real client and mob in the VM.
-                if let Some(player_id) = ensure_listen_player(&vm) {
+                let preview_mob = ensure_listen_player(&vm);
+                if let Some(player_id) = preview_mob {
                     vm.drain();
                     let class_path = vm.objects.borrow()
                         .get(player_id as usize)
@@ -3097,7 +3098,7 @@ fn run() {
                 );
                 let addr = config.listen;
                 let wire_resources = config.resources.clone();
-                let snapshot = net::wire::from_vm(&vm, &config.resources);
+                let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
                     snapshot.width, snapshot.height, snapshot.depth,
