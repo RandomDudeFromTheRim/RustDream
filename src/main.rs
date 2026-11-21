@@ -2770,6 +2770,9 @@ fn run() {
     }
     let world = Rc::new(WorldState {
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
+        visibility: RefCell::new(VisibilityLists::new(
+            class_paths.iter().position(|path| path == "/image").map(|id| id as u32),
+        )),
         mutations: RefCell::new(Vec::new()),
         mutation_index: RefCell::new(HashMap::new()),
         journal_enabled: Cell::new(false),

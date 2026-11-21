@@ -70,16 +70,15 @@ subsequent reads, including calls like the reported `0.Turn()`. The
 `transformreset` probe checks both resets. A full game run still needs
 to verify the grown-item call site.
 
-The aquarium failure reproduces without the game. Fresh objects have
-empty `vis_contents` and `vis_locs` lists in DreamDaemon. Adding an object
-to one list updates the reciprocal list. Assigning null clears both
-sides and updates a previously fetched list reference. Rust errors on
-the first union because its receiver is unset. The probe isolates the
-required list semantics from wire delivery. The cryo initializer also
-does `vis_contents += occupant_vis` before its destructor calls
-`vis_contents.Cut()`. The error reports that the receiver is the
-occupant itself. This matches the unset-list path storing the movable
-directly, which the aquarium reduction also exposes.
+Both the aquarium union and the cryo cleanup reached an unset visibility
+list. The cryo initializer therefore stored the occupant itself, and
+cleanup tried to call `Cut()` on that object. The VM now exposes live
+`vis_contents` and `vis_locs` lists with reciprocal links, stable
+aliases, and deletion cleanup. The `vislists` probe checks aquarium-style
+union, cryo-style addition and clearing, and the same views through
+`.vars`. DreamDaemon confirms ten value checks and three matching runtime
+errors. Stock-client delivery of visibility links and a full Voidcrew
+replay remain open.
 
 The later log has 50 pipeline gasmix errors, 50 outlet injector
 temperature errors, 21 component bounds errors, and 13 shuttle rotation

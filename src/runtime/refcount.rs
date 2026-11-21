@@ -119,6 +119,7 @@ impl Walk<'_, '_> {
         let lists = vm.dmlists.borrow();
         let assoc = vm.assoc.borrow();
         let contents = vm.contents.borrow();
+        let visibility = vm.world.visibility.borrow();
         let tags = &vm.class_tags_rc;
         let loc_id = vm.loc_id_spatial;
         let mut held = Vec::new();
@@ -149,7 +150,14 @@ impl Walk<'_, '_> {
                 for &member in contents.get(v.data) {
                     self.reach(Val { tag: 0x29, data: member });
                 }
+                if let Some(list) = visibility.contents(v.data) {
+                    self.reach(Val { tag: 0x28, data: list });
+                }
             } else {
+                if visibility.view(v.data).is_some_and(|view| view.side == super::visibility::VisSide::Locs) {
+                    // The reverse view does not keep its visual parents alive.
+                    continue;
+                }
                 let id = v.data as usize;
                 if let Some(items) = lists.get(id) {
                     held.extend(items.iter().copied());

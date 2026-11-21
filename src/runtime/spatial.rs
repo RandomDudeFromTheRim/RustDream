@@ -298,6 +298,7 @@ impl Vm<'_> {
         if matches!(kind, 0x08 | 0x09) {
             self.delete_movable(f, v.data);
         } else {
+            f.lists().clear_visual_links(v.data);
             self.forget_object(v.data);
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[v.data as usize];
@@ -321,6 +322,7 @@ impl Vm<'_> {
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
             set_loc(f, id, Val::null());
+            f.lists().clear_visual_links(id);
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[id as usize];
             slot.class_id = DELETED_CLASS;

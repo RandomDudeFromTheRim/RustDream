@@ -111,6 +111,7 @@ impl MutationKey {
 
 pub(crate) struct WorldState {
     pub(crate) grid: RefCell<MapGrid>,
+    pub(crate) visibility: RefCell<super::visibility::VisibilityLists>,
     /// VM-owned journal drained by the net layer after each VM quiescence.
     pub(crate) mutations: RefCell<Vec<MapMutation>>,
     /// Journal position of each recorded (kind, atom), for O(1) dedupe.
@@ -694,12 +695,13 @@ pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
             }
             // A built-in datum (/sound, /matrix, ...) keeps its own vars on the slot.
             let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
-            if !stored && !vars_known(f, cid, name) {
-                return Val::null();
-            }
             let old = f.cache.get();
             f.cache.set(Val::object(oid));
-            let v = get_var(f, &Var::Field(name));
+            let v = if stored || vars_known(f, cid, name) {
+                get_var(f, &Var::Field(name))
+            } else {
+                super::visibility::visibility_field(f, name).unwrap_or_else(Val::null)
+            };
             f.cache.set(old);
             v
         }
@@ -715,12 +717,14 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 None => return,
             };
             let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
-            if name == f.vars_id || (!stored && !vars_known(f, cid, name)) {
+            if name == f.vars_id {
                 return;
             }
             let old = f.cache.get();
             f.cache.set(Val::object(oid));
-            set_var(f, Var::Field(name), val);
+            if stored || vars_known(f, cid, name) || super::visibility::visibility_field(f, name).is_some() {
+                set_var(f, Var::Field(name), val);
+            }
             f.cache.set(old);
         }
     }
@@ -972,6 +976,9 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     return WORLD_CONTENTS;
                 }
                 return f.world.get(*id);
+            }
+            if let Some(view) = super::visibility::visibility_field(f, *id) {
+                return view;
             }
             if *id == f.contents_id && let Some(receiver) = field_target(f)
                 && object_tag(f, receiver as u32) == 0x0b
@@ -1295,6 +1302,13 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             }
             if f.cache.get() == WORLD {
                 f.world.set(id, val);
+                return;
+            }
+            if let Some(view) = super::visibility::visibility_field(f, id) {
+                if view != val {
+                    let items = if val.tag == 0x28 { f.list_items(val.data) } else { Vec::new() };
+                    f.lists().replace_items(view.data, items);
+                }
                 return;
             }
             if id == f.len_id && f.cache.get().tag == 0x28 {

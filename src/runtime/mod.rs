@@ -23,6 +23,7 @@ mod scheduler;
 mod spatial;
 mod state;
 mod text;
+mod visibility;
 mod walk;
 
 pub(crate) use state::*;
@@ -31,3 +32,4 @@ pub(crate) use execute::params_decode;
 pub(crate) use text::ckey;
 pub(crate) use icons::IconStore;
 pub(crate) use regex::RegexStore;
+pub(crate) use visibility::VisibilityLists;

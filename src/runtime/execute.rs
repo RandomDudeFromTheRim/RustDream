@@ -2516,7 +2516,9 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
-                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) {
+                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst)
+                        || lst.tag == 0x28 && f.lists().visibility_view(lst.data).is_some()
+                    {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
                     list_index_in_bounds(f, lst, idx)?;
@@ -4903,6 +4905,15 @@ impl<'a> Vm<'a> {
         {
             return Err(format!("Cannot modify {path}.{}.", self.string_of(id)));
         }
+        if cache.tag == 0x28 && f.lists().visibility_view(cache.data).is_some() {
+            match var {
+                Var::CacheIndex => return Err("cannot write to indexed value in this type of list".into()),
+                Var::Field(id) if id == f.len_id && value.as_f32() as usize > f.lists().len(cache.data) => {
+                    return Err("list index out of bounds".into());
+                }
+                _ => {}
+            }
+        }
         if matches!(var, Var::CacheIndex) {
             self.check_list_index(f)?;
         }
@@ -5053,6 +5064,9 @@ impl<'a> Vm<'a> {
         }
         let is_transform = matches!(var, Var::Field(id) if *id == self.transform_id);
         let mut out = get_var(f, var);
+        if f.lists().dead_visibility_view(out) {
+            return Ok(Val::null());
+        }
         if is_transform
             && (out.tag == 0 || (out.tag == 0x2a && out.as_f32() == 0.0))
             && let Some(owner) = field_target(f)

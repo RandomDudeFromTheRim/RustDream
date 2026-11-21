@@ -237,6 +237,7 @@ pub(crate) struct Lists<'a> {
     pub(crate) alists: &'a RefCell<HashSet<u32>>,
     pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
     pub(crate) class_tags: &'a [u8],
+    pub(crate) visibility: &'a RefCell<super::visibility::VisibilityLists>,
 }
 
 impl Lists<'_> {
@@ -384,6 +385,10 @@ impl Lists<'_> {
     /// Replace a `/list`'s vector wholesale, dropping the values of items that are no
     /// longer present at all.
     pub(crate) fn replace_items(&self, id: u32, items: Vec<Val>) {
+        if self.visibility_view(id).is_some() {
+            self.replace_visibility(id, items);
+            return;
+        }
         let gone: Vec<Val> = {
             let lists = self.items.borrow();
             lists.get(id as usize).map(|old| {
@@ -413,6 +418,13 @@ impl Lists<'_> {
 
     /// Remove the vector items in `range` (zero-based) and their values.
     pub(crate) fn cut(&self, id: u32, range: std::ops::Range<usize>) {
+        if self.visibility_view(id).is_some() {
+            let mut items = self.items(id);
+            let len = items.len();
+            items.drain(range.start.min(len)..range.end.min(len));
+            self.replace_visibility(id, items);
+            return;
+        }
         let removed: Vec<Val> = {
             let mut lists = self.items.borrow_mut();
             let Some(items) = lists.get_mut(id as usize) else { return };
@@ -439,6 +451,12 @@ impl Lists<'_> {
 
     /// Append items to a `/list`, giving each the value it had in `values`.
     pub(crate) fn append(&self, id: u32, items: &[Val], values: &[(Val, Val)]) {
+        if self.visibility_view(id).is_some() {
+            let mut combined = self.items(id);
+            combined.extend_from_slice(items);
+            self.replace_visibility(id, combined);
+            return;
+        }
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             list.extend_from_slice(items);
         }
@@ -486,6 +504,7 @@ impl Frame {
             alists: &self.alist_ids,
             objects: &self.objects,
             class_tags: &self.class_tags,
+            visibility: &self.world.visibility,
         }
     }
 }
@@ -498,6 +517,7 @@ impl Vm<'_> {
             alists: &self.alist_ids,
             objects: &self.objects,
             class_tags: &self.class_tags_rc,
+            visibility: &self.world.visibility,
         }
     }
 }

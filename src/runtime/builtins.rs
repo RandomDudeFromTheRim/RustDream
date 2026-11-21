@@ -1095,10 +1095,14 @@ impl<'a> Vm<'a> {
                     return Ok(Val::num(removed as f32));
                 }
                 let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
-                if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
-                    *list = kept;
+                if lists.visibility_view(id).is_some() {
+                    lists.replace_items(id, kept);
+                } else {
+                    if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
+                        *list = kept;
+                    }
+                    lists.forget(id, &removed);
                 }
-                lists.forget(id, &removed);
                 Ok(Val::num(removed.len() as f32))
             }
             "Find" => {
@@ -1151,7 +1155,11 @@ impl<'a> Vm<'a> {
                 }
                 let mut n = if idx < 1 { items.len() } else { idx as usize - 1 };
                 let inserted = spread(argv.get(1..).unwrap_or(&[]));
-                if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
+                if lists.visibility_view(id).is_some() {
+                    let mut updated = items;
+                    updated.splice(n..n, inserted.iter().copied());
+                    lists.replace_items(id, updated);
+                } else if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
                     list.splice(n..n, inserted.iter().copied());
                 }
                 n += inserted.len();
@@ -1175,6 +1183,12 @@ impl<'a> Vm<'a> {
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
                 let (s0, e0) = list_range(start, end, items.len())?;
                 let repl = spread(argv.get(2..).unwrap_or(&[]));
+                if lists.visibility_view(id).is_some() {
+                    let mut updated = items;
+                    updated.splice(s0..e0, repl);
+                    lists.replace_items(id, updated);
+                    return Ok(Val::null());
+                }
                 lists.cut(id, s0..e0);
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
                     list.splice(s0..s0, repl);
