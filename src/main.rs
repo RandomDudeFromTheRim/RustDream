@@ -208,12 +208,13 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     Some(id)
 }
 
-/// dd.exe reports a rectangular compile-time `world.view` as `"WxH"` text. When
-/// the DMB never interned that text, allocate it once the VM exists.
-fn intern_world_view(vm: &Vm<'_>, view_id: u32, text: Option<&str>) {
-    if let Some(text) = text {
-        let id = vm.alloc_string(text.to_owned());
-        vm.world.set(view_id, Val { tag: 0x06, data: id });
+/// dd.exe reports a rectangular compile-time `world.view` or `world.icon_size`
+/// as `"WxH"` text. The DMB need not intern that text, so the world vars are set
+/// once the VM exists and can allocate it.
+fn intern_world_text(vm: &Vm<'_>, fields: &[(u32, String)]) {
+    for (field, text) in fields {
+        let id = vm.alloc_string(text.clone());
+        vm.world.set(*field, Val { tag: 0x06, data: id });
     }
 }
 
@@ -2650,17 +2651,20 @@ fn run() {
         } else {
             // DD reports a rectangular compile-time view as text; a square one
             // is normalized to its tile radius.
-            // When the DMB didn't intern that text, the VM allocates it below
-            // (`intern_world_view`); null here just marks it pending.
-            let text = format!("{w}x{h}");
-            strings.iter().position(|s| s == &text)
-                .map_or(Val::null(), |id| Val { tag: 0x06, data: id as u32 })
+            // The VM sets the text once it exists (`intern_world_text`).
+            Val::null()
         }
     });
-    let pending_view_text = layout.as_ref().and_then(|l| {
-        let (w, h) = l.view_size;
-        (w != h && world_view.is_some_and(|v| v.tag == 0x00)).then(|| format!("{w}x{h}"))
-    });
+    let icon_size_id = id_of("icon_size");
+    let mut world_text_fields: Vec<(u32, String)> = Vec::new();
+    if let Some(l) = layout.as_ref()
+        && l.view_size.0 != l.view_size.1
+    {
+        world_text_fields.push((view_id, format!("{}x{}", l.view_size.0, l.view_size.1)));
+    }
+    if tile_w != tile_h {
+        world_text_fields.push((icon_size_id, format!("{tile_w}x{tile_h}")));
+    }
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
         (id_of("maxx"), Val::num(world_dims.0 as f32)),
@@ -2673,7 +2677,7 @@ fn run() {
         (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
         (id_of("params"), world_params),
         (id_of("map_format"), Val::num(map_format as f32)),
-        (id_of("icon_size"), Val::num(tile_w as f32)),
+        (icon_size_id, Val::num(tile_w as f32)),
     ]);
     if let Some(v) = world_view {
         world_fields.insert(view_id, v);
@@ -2878,7 +2882,7 @@ fn run() {
             err_log: RefCell::new(Vec::new()),
             missing: RefCell::new(std::collections::HashSet::new()),
         };
-        intern_world_view(&vm, view_id, pending_view_text.as_deref());
+        intern_world_text(&vm, &world_text_fields);
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
@@ -3398,7 +3402,7 @@ fn run() {
             err_log: RefCell::new(Vec::new()),
             missing: RefCell::new(std::collections::HashSet::new()),
         };
-        intern_world_view(&vm, view_id, pending_view_text.as_deref());
+        intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
         }

@@ -11,7 +11,7 @@ use crate::binary::{parse_grid, Header, Reader};
 /// sentinel (`00 00 H W ff ff`); a `"19x13"` view is stored as `0d 13`. Older
 /// DMBs that don't show that frame fall back to the duplicated odd byte pair of
 /// a square view. Values of 0/1 and `0xff` are header sentinels, not sizes.
-fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (usize, (i32, i32)) {
+fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (Option<usize>, (i32, i32)) {
     let end = start.saturating_add(64).min(data.len());
     for at in start..end.saturating_sub(5) {
         if let [0x00, 0x00, height, width, 0xff, 0xff] = data[at..at + 6]
@@ -21,7 +21,7 @@ fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (usize, (i32, i
             if debug {
                 eprintln!("[layout] view_offset=0x{:x} view_size=({width},{height})", at + 2);
             }
-            return (at + 2, (i32::from(width), i32::from(height)));
+            return (Some(at + 2), (i32::from(width), i32::from(height)));
         }
     }
     for at in start..end.saturating_sub(1) {
@@ -33,13 +33,13 @@ fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (usize, (i32, i
             if debug {
                 eprintln!("[layout] view_offset=0x{at:x} view_size=({diameter},{diameter})");
             }
-            return (at, (i32::from(diameter), i32::from(diameter)));
+            return (Some(at), (i32::from(diameter), i32::from(diameter)));
         }
     }
     if debug {
         eprintln!("[layout] view_size not found after 0x{start:x}; using (15,15)");
     }
-    (start, (15, 15))
+    (None, (15, 15))
 }
 
 /// Eye/vision metadata from DMB sub-block 2 (the mob type table). BYOND stores
@@ -281,43 +281,37 @@ fn world_script_id(data: &[u8], h: &Header, map_add_end: usize) -> Option<u32> {
     }
 }
 
-/// The GEN 516 world-defaults tail ends with a fixed signature. Immediately
-/// before it are `icon_size` width, `icon_size` height, and `map_format`, each
-/// a little-endian u16, followed by a constant `02 00`.
-const WORLD_DEFAULTS_SIGNATURE: &[u8] = &[
-    0x9e, 0x1a, 0x9e, 0x80, 0x03, 0xaf, 0xcb, 0x60, 0x76, 0x03,
-];
-
-fn world_defaults(data: &[u8]) -> (u16, u16, u16) {
-    let Some(at) = data.windows(WORLD_DEFAULTS_SIGNATURE.len())
-        .position(|window| window == WORLD_DEFAULTS_SIGNATURE)
-    else {
+/// `icon_size` width and height and `map_format` (little-endian u16 each) sit a
+/// few fields after the view size in the GEN 516 world block: a run of ids and
+/// flags, a `0xffff` sentinel, the three values, then a u16 count of trailing
+/// five-byte entries. The id widths in between vary with the DMB profile, so scan
+/// forward from the view for the first `ff ff W H F N` whose values are sane and
+/// whose trailing entries fit in the file. Without a view offset, or when nothing
+/// matches, BYOND's defaults apply (32x32, TOPDOWN_MAP).
+fn world_defaults(data: &[u8], view_at: Option<usize>) -> (u16, u16, u16) {
+    let Some(view_at) = view_at else {
         return (32, 32, 0);
     };
-    let read = |offset: usize| -> Option<u16> {
-        let p = at.checked_sub(offset)?;
-        let bytes = data.get(p..p + 2)?;
-        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-    };
+    let u16_at = |p: usize| data.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let plausible = |value: u16| (1..=1024).contains(&value);
-    if let (Some(tile_w), Some(tile_h), Some(map_format)) = (read(8), read(6), read(4)) {
-        if plausible(tile_w) && plausible(tile_h) {
-            return (tile_w, tile_h, map_format);
+    let start = view_at + 2;
+    let end = start.saturating_add(64).min(data.len());
+    for p in start..end {
+        if u16_at(p) != Some(0xffff) {
+            continue;
         }
-    }
-    // Some 516 DMBs carry a few extra bytes between the world defaults and the
-    // signature, so the fixed offsets land on padding. Walk back a short window
-    // for the last plausible `[tile_w, tile_h, map_format]` triple before it.
-    // Accept only a small trailing tag to avoid matching arbitrary icon data.
-    let start = at.saturating_sub(64);
-    let end = at.saturating_sub(8);
-    for p in (start..=end).rev() {
-        let Some(bytes) = data.get(p..p + 8) else { continue };
-        let tile_w = u16::from_le_bytes([bytes[0], bytes[1]]);
-        let tile_h = u16::from_le_bytes([bytes[2], bytes[3]]);
-        let map_format = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let tag = u16::from_le_bytes([bytes[6], bytes[7]]);
-        if plausible(tile_w) && plausible(tile_h) && matches!(tag, 0 | 2 | 3) {
+        let (Some(tile_w), Some(tile_h), Some(map_format), Some(count)) =
+            (u16_at(p + 2), u16_at(p + 4), u16_at(p + 6), u16_at(p + 8))
+        else {
+            break;
+        };
+        // map_format is TOPDOWN (0), ISOMETRIC (1), SIDE (2) or TILED_ICON (3),
+        // optionally with the 0x8000 bit some builds set.
+        if plausible(tile_w)
+            && plausible(tile_h)
+            && (map_format & 0x7fff) <= 3
+            && p + 10 + usize::from(count) * 5 <= data.len()
+        {
             return (tile_w, tile_h, map_format);
         }
     }
@@ -756,12 +750,12 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     }
     let tick_millis = world.u32();
     if debug { eprintln!("[layout] map_add_end=0x{:x}", map_add_end); }
-    let (_, view_size) = if h.vgen >= 516 {
+    let (view_at, view_size) = if h.vgen >= 516 {
         discover_view_size(data, map_add_end + 9 * id_bytes, debug)
     } else {
-        (0, (15, 15))
+        (None, (15, 15))
     };
-    let (tile_w, tile_h, map_format) = world_defaults(data);
+    let (tile_w, tile_h, map_format) = world_defaults(data, view_at);
     Some(Layout {
         class_list,
         inst_list,
@@ -930,12 +924,12 @@ pub(crate) fn compute_layout_from_offsets(
     }
     let tick_millis = world.u32();
     if debug { eprintln!("[layout] map_add_end=0x{:x}", map_add_end); }
-    let (_, view_size) = if h.vgen >= 516 {
+    let (view_at, view_size) = if h.vgen >= 516 {
         discover_view_size(data, map_add_end + 9 * id_bytes, debug)
     } else {
-        (0, (15, 15))
+        (None, (15, 15))
     };
-    let (tile_w, tile_h, map_format) = world_defaults(data);
+    let (tile_w, tile_h, map_format) = world_defaults(data, view_at);
 
     let class_count = class_list.len();
     Some(Layout {
@@ -973,7 +967,7 @@ pub(crate) fn compute_layout_from_offsets(
 
 #[cfg(test)]
 mod tests {
-    use super::{small_516_profile, world_defaults, world_script_id, WORLD_DEFAULTS_SIGNATURE};
+    use super::{small_516_profile, world_defaults, world_script_id};
     use crate::binary::Header;
 
     #[test]
@@ -985,25 +979,21 @@ mod tests {
     }
 
     #[test]
-    fn world_defaults_are_read_before_signature() {
-        let mut data = vec![0u8; 20];
-        data[2..4].copy_from_slice(&32u16.to_le_bytes());
-        data[4..6].copy_from_slice(&48u16.to_le_bytes());
-        data[6..8].copy_from_slice(&0x8000u16.to_le_bytes());
-        data[10..20].copy_from_slice(WORLD_DEFAULTS_SIGNATURE);
-        assert_eq!(world_defaults(&data), (32, 48, 0x8000));
-        assert_eq!(world_defaults(&[0u8; 20]), (32, 32, 0));
-    }
-
-    #[test]
-    fn world_defaults_skip_extra_tail_bytes() {
-        let mut data = vec![0u8; 27];
-        data[2..4].copy_from_slice(&32u16.to_le_bytes());
-        data[4..6].copy_from_slice(&32u16.to_le_bytes());
-        data[6..8].copy_from_slice(&0u16.to_le_bytes());
-        data[8..10].copy_from_slice(&3u16.to_le_bytes());
-        data[17..27].copy_from_slice(WORLD_DEFAULTS_SIGNATURE);
-        assert_eq!(world_defaults(&data), (32, 32, 0));
+    fn world_defaults_follow_the_view() {
+        // Shape of a small 516 DMB's world block after the view (`0b 0b`).
+        let mut data = vec![0x00, 0x00, 0x0b, 0x0b];
+        data.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x1e, 0x00]);
+        data.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x8e, 0x00]);
+        data.extend_from_slice(&[0xff, 0xff, 0x30, 0x00, 0x18, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        assert_eq!(world_defaults(&data, Some(2)), (48, 24, 2));
+        // A trailing entry after the count, as some builds write.
+        let mut with_entry = data.clone();
+        let n = with_entry.len();
+        with_entry[n - 2] = 1;
+        with_entry.extend_from_slice(&[0x3e, 0x60, 0xa6, 0xb9, 0x03]);
+        assert_eq!(world_defaults(&with_entry, Some(2)), (48, 24, 2));
+        assert_eq!(world_defaults(&data, None), (32, 32, 0));
+        assert_eq!(world_defaults(&[0u8; 20], Some(0)), (32, 32, 0));
     }
 
     #[test]
