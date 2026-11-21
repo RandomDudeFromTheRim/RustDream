@@ -353,6 +353,19 @@ impl<'a> Vm<'a> {
         self.maybe_dump_proc_profile();
     }
 
+    /// `world/Tick()`: once a tick, after the woken sleepers and queued commands
+    /// and before map sends, with `waitfor = 0` built in (DM reference). The
+    /// caller runs it right after the post-advance `drain()`.
+    pub(crate) fn world_tick(&self) {
+        let Some(proc) = self.world_proc("Tick") else { return };
+        let suspended = self.suspended.replace(false);
+        if let Err(error) = self.call(proc, Vec::new(), 0, WORLD) {
+            let frame = self.standalone_frame(WORLD, 0);
+            self.report_frame_error(proc, &frame, &error);
+        }
+        self.suspended.set(suspended);
+    }
+
     pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
         let cont = Cont {
             words: words.to_vec(),
@@ -386,6 +399,16 @@ impl<'a> Vm<'a> {
         let mut value: Option<Val> = None;
         let mut k = 0;
         while k < frames.len() {
+            // A sleeping proc whose src was deleted ends when it would resume
+            // (DM reference, sleep; dd.exe, tests/probes_diff/lifecycle2 T2).
+            let src = frames[k].f.src;
+            if src.tag == 0x29
+                && self.objects.borrow().get(src.data as usize).is_some_and(|slot| slot.class_id == DELETED_CLASS)
+            {
+                value = Some(Val::null());
+                k += 1;
+                continue;
+            }
             let mut c = frames[k].clone();
             if let Some(v) = value.take() {
                 match c.action {

@@ -157,6 +157,38 @@ fn parse_u32_arg(s: &str) -> Option<u32> {
 /// Stock DreamSeeker creates the client's mob on login. For the wire server we
 /// create the equivalent VM object before taking the snapshot so the desktop
 /// player is a real `/mob` from the DMB instead of a synthetic center fallback.
+/// Create the atoms the compiled map placed: run every one's field initializers,
+/// then `New()` in dd.exe's order (tests/probes_diff/lifecycle2 T4): the areas
+/// with no arguments, the turfs with no arguments from the last map cell back to
+/// the first (z, then y, then x, all descending), then the objs and mobs in map
+/// order with their turf as `loc`. This runs after the global initializers and
+/// `/world/Genesis` and before `/world/New`. A sleeping `New()` does not hold up
+/// the map load.
+fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32)], areas: &[(u32, u32)]) {
+    vm.boot_progress("mapped_atom_initializers", true, None);
+    for &(id, class_id) in instances {
+        if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
+            eprintln!("BOOT mapped atom initializer error: {error}");
+        }
+    }
+    vm.boot_progress("mapped_atom_constructors", true, None);
+    let tag_of = |class_id: u32| vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+    let turfs = instances.iter().rev().filter(|&&(_, class)| tag_of(class) == 0x0A);
+    let movables = instances.iter().filter(|&&(_, class)| matches!(tag_of(class), 0x08 | 0x09));
+    let calls = areas.iter().chain(turfs).map(|&(id, class)| (id, class, false))
+        .chain(movables.map(|&(id, class)| (id, class, true)));
+    for (id, class_id, with_loc) in calls {
+        let Some(new) = vm.find_new_proc(class_id) else { continue };
+        let atom = Val::object(id);
+        let args = if with_loc { vec![vm.field_by_name(atom, "loc").unwrap_or(Val::null())] } else { Vec::new() };
+        let suspended = vm.suspended.replace(false);
+        if let Err(error) = vm.call(new, args, 0, atom) {
+            eprintln!("BOOT mapped atom New error: {error}");
+        }
+        vm.suspended.set(suspended);
+    }
+}
+
 fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     let mob_id = vm.strings.iter().position(|s| s == "mob").map(|i| i as u32);
     let from_world = mob_id
@@ -305,7 +337,19 @@ fn start_client(
                 .unwrap_or(Ok(Val::null()))
         }
     };
+    let slept = vm.suspended.replace(false);
     match result {
+        // A null return refuses the connection (DM reference, client/New;
+        // DoEventNewLink). One that slept has not returned yet.
+        Ok(value) if value.tag == 0x00 && !slept => {
+            eprintln!("[net] /client/New returned null: refusing connection={} object={client_id}", login.connection);
+            vm.vm_clients.borrow_mut().retain(|&id| id != client_id);
+            if let Some(slot) = vm.objects.borrow_mut().get_mut(client_id as usize) {
+                slot.class_id = runtime::DELETED_CLASS;
+            }
+            // The caller binds the connection to this id and then drops it.
+            return Some(client_id);
+        }
         Ok(_) => eprintln!(
             "[net] /client/New started connection={} object={client_id}",
             login.connection
@@ -397,15 +441,10 @@ fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
 }
 
 /// Build the undocumented `hsrc` and `hsrc_command` arguments. A leading
-/// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. TG's
-/// `_src_` aliases (`usr`, `holder`) then replace hsrc as in client_procs.dm.
-fn topic_source_args(
-    vm: &Vm<'_>,
-    href: &str,
-    href_list: Val,
-    client: Val,
-    player: Val,
-) -> (Val, Val) {
+/// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. Those
+/// are the only two the engine reads (Client_CallTopic); `_src_` aliases are the
+/// world's own business (TG's `/client/Topic` handles them).
+fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
     let mut hsrc = Val::null();
     let mut command = String::new();
     let leading = href.strip_prefix('?').unwrap_or(href);
@@ -417,17 +456,6 @@ fn topic_source_args(
     {
         hsrc = target;
         command = rest;
-    }
-    if let Some(alias) = topic_list_value(vm, href_list, "_src_") {
-        match alias.as_str() {
-            "holder" => {
-                if let Some(holder) = vm.field_by_name(client, "holder").filter(|v| v.tag == 0x29) {
-                    hsrc = holder;
-                }
-            }
-            "usr" if player.tag == 0x29 => hsrc = player,
-            _ => {}
-        }
     }
     (hsrc, Val { tag: 0x06, data: vm.alloc_string(command) })
 }
@@ -445,39 +473,37 @@ fn dispatch_topics(
             continue;
         };
         let client = Val::object(client_id);
+        // A client without a mob still gets its Topic, with usr null
+        // (Client_CallTopic does not depend on the mob).
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
-        if player.tag != 0x29 {
-            eprintln!("[topic] connection={} client={client_id} has no mob", topic.connection);
-            continue;
-        }
         let class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
-        let Some(proc) = class.and_then(|class| vm.class_method(class, "Topic")) else {
-            eprintln!("[topic] client={client_id} has no Topic proc");
-            continue;
-        };
+        let proc = class.and_then(|class| vm.class_method(class, "Topic"));
         let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
         let href_list = vm.params2list(&topic.href);
-        let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list, client, player);
+        let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list);
         if net::trace("ui") {
             eprintln!(
                 "[topic] client={} proc={} href={:?} hsrc={} cmd={:?}",
                 client_id,
-                vm.proc_paths.get(proc).map_or("<unknown>", String::as_str),
+                proc.and_then(|proc| vm.proc_paths.get(proc)).map_or("<built-in>", String::as_str),
                 topic.href,
                 if hsrc.tag == 0x29 { hsrc.data as i64 } else { -1 },
                 vm.string_of(hsrc_command.data),
             );
         }
-        match vm.call_as(
-            proc,
-            vec![href, href_list, hsrc, hsrc_command],
-            0,
-            client,
-            player,
-        ) {
-            Ok(_) => {}
-            Err(error) => eprintln!("[topic] /client/Topic error: {error}"),
+        let args = vec![href, href_list, hsrc, hsrc_command];
+        let result = match proc {
+            Some(proc) => vm.call_as(proc, args, 0, client, player),
+            // No DM override: the built-in redirects to `hsrc.Topic()`.
+            None => {
+                let mut frame = vm.standalone_frame(client, 0);
+                frame.usr = player;
+                vm.client_builtin("Topic", client, &args, &frame, 0).unwrap_or(Ok(Val::null()))
+            }
+        };
+        if let Err(error) = result {
+            eprintln!("[topic] /client/Topic error: {error}");
         }
     }
 }
@@ -573,8 +599,9 @@ fn client_view_diameter(vm: &Vm<'_>, client: Val) -> (u16, u16) {
             let (w, h) = text.split_once('x').unwrap_or((&text, &text));
             (clamp(w.trim().parse::<f32>().unwrap_or(0.0)), clamp(h.trim().parse::<f32>().unwrap_or(0.0)))
         }
-        0x2a => {
-            let n = clamp(value.as_f32());
+        // A numeric view is a radius: 5 means 11x11 (DM reference, client.view).
+        0x2a if value.as_f32() >= 0.0 => {
+            let n = clamp(value.as_f32().trunc() * 2.0 + 1.0);
             (n, n)
         }
         _ => (0, 0),
@@ -1935,6 +1962,24 @@ fn run() {
         ("pixel_y", 0.0),
         ("pixel_z", 0.0),
         ("mouse_opacity", 1.0),
+        // dd.exe, tests/probes_diff/builtinwrites T6 (maptext size is set below).
+        ("appearance_flags", 0.0),
+        ("blend_mode", 0.0),
+        ("infra_luminosity", 0.0),
+        ("pixel_w", 0.0),
+        ("maptext_x", 0.0),
+        ("maptext_y", 0.0),
+        ("override", 0.0),
+        ("mouse_drop_zone", 0.0),
+        ("icon_w", 0.0),
+        ("icon_z", 0.0),
+    ];
+    // Mob-only built-ins (builtinwrites T7).
+    let mob_num_defaults: &[(&str, f32)] = &[
+        ("see_in_dark", 2.0),
+        ("see_invisible", 0.0),
+        ("sight", 0.0),
+        ("see_infrared", 0.0),
     ];
     // Built-in vars that only `/atom/movable` declares; turfs and areas have none.
     let movable_num_defaults: &[(&str, f32)] = &[
@@ -2059,7 +2104,14 @@ fn run() {
                     .get(i)
                     .is_some_and(|p| matches!(class_type_tag(p), 0x08 | 0x09));
                 let movable_defaults: &[(&str, f32)] = if is_movable { movable_num_defaults } else { &[] };
-                for (name, value) in engine_num_defaults.iter().chain(movable_defaults) {
+                let is_mob = class_paths.get(i).is_some_and(|p| class_type_tag(p) == 0x08);
+                let mob_defaults: &[(&str, f32)] = if is_mob { mob_num_defaults } else { &[] };
+                // vis_flags exists on movables and turfs, not areas (builtinwrites T17).
+                let vis_flags: &[(&str, f32)] = if is_area { &[] } else { &[("vis_flags", 0.0)] };
+                let maptext_size = [("maptext_width", f32::from(l.tile_w)), ("maptext_height", f32::from(l.tile_h))];
+                for (name, value) in engine_num_defaults.iter().chain(movable_defaults).chain(mob_defaults)
+                    .chain(vis_flags).chain(&maptext_size)
+                {
                     let id = id_of(name);
                     if id != 0xFFFF {
                         map.entry(id).or_insert(Val::num(*value));
@@ -2177,23 +2229,7 @@ fn run() {
         layout.as_ref().map(|l| l.mob_vision.clone()).unwrap_or_default(),
     );
     let class_tags_rc: Rc<Vec<u8>> = Rc::new(
-        class_paths
-            .iter()
-            .map(|p| {
-                if p.starts_with("/mob") {
-                    0x08u8
-                } else if p.starts_with("/obj") || p.starts_with("/atom/movable") {
-                    // dd.exe: /atom/movable/x instances are objs.
-                    0x09
-                } else if p.starts_with("/turf") {
-                    0x0A
-                } else if p.starts_with("/area") {
-                    0x0B
-                } else {
-                    0x20
-                }
-            })
-            .collect(),
+        class_paths.iter().map(|p| class_type_tag(p)).collect(),
     );
     let parent_type_id: u32 = strings
         .iter()
@@ -2763,9 +2799,22 @@ fn run() {
         (id_of("params"), world_params),
         (id_of("map_format"), Val::num(map_format as f32)),
         (icon_size_id, Val::num(tile_w as f32)),
+        // Engine constants and defaults, as dd.exe 516.1667 reads them
+        // (tests/probes_diff/builtinwrites T11, T16).
+        (id_of("byond_version"), Val::num(516.0)),
+        (id_of("byond_build"), Val::num(1667.0)),
+        (id_of("cpu"), Val::num(0.0)),
+        (id_of("map_cpu"), Val::num(0.0)),
+        (id_of("movement_mode"), Val::num(0.0)),
+        (id_of("visibility"), Val::num(1.0)),
+        (id_of("version"), Val::num(0.0)),
+        (id_of("sleep_offline"), Val::num(1.0)),
         // `world.loop_checks = 0` sets header flag bit 0x02 (two-DMB diff).
         (id_of("loop_checks"), Val::num(if h.flags & 0x02 != 0 { 0.0 } else { 1.0 })),
+        (id_of("game_state"), Val::num(0.0)),
+        (id_of("timezone"), Val::num(local_utc_offset_hours() as f32)),
     ]);
+    world_fields.remove(&0xFFFF);
     if let Some(v) = world_view {
         world_fields.insert(view_id, v);
     }
@@ -2952,6 +3001,7 @@ fn run() {
             appearances: RefCell::new(Default::default()),
             appearance_var: Cell::new(u32::MAX),
             overlay_vars: Cell::new(None),
+            vis_lists: RefCell::default(),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_completed: Cell::new(None),
@@ -2973,6 +3023,11 @@ fn run() {
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
         initialize_globals(&vm);
+        if !boot {
+            // `--exec` runs a proc in a world that has loaded its map, as dd.exe's
+            // `/world/New` would see it.
+            construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
+        }
         if boot {
             vm.boot_progress("genesis", true, None);
             let genesis = proc_index
@@ -2990,21 +3045,7 @@ fn run() {
             } else {
                 println!("BOOT no /world/Genesis proc");
             }
-            vm.boot_progress("mapped_atom_initializers", true, None);
-            for &(id, class_id) in &mapped_instances {
-                if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
-                    eprintln!("BOOT mapped atom initializer error: {error}");
-                }
-            }
-            vm.boot_progress("mapped_area_constructors", true, None);
-            for &(id, class_id) in &mapped_areas {
-                let area = Val::object(id);
-                if let Some(new) = vm.find_new_proc(class_id) {
-                    if let Err(error) = vm.call(new, Vec::new(), 0, area) {
-                        eprintln!("BOOT mapped area New error: {error}");
-                    }
-                }
-            }
+            construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
             vm.boot_progress("world_new", true, None);
             if let Some(w) = wnew {
                 match vm.call(w, Vec::new(), 0, WORLD) {
@@ -3135,6 +3176,7 @@ fn run() {
                         vm.drain();
                         vm.advance_tick();
                         vm.drain();
+                        vm.world_tick();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
                         flush_map_mutations(&mut server, &vm);
@@ -3177,7 +3219,14 @@ fn run() {
                     // the connection that asked for it.
                     for login in server.take_logins() {
                         let route_ready = vm.master_completed.get().is_some();
-                        if let Some(client_id) = start_client(&vm, &login, force_weird_route, route_ready) {
+                        let refused = |id: u32| vm.objects.borrow().get(id as usize)
+                            .is_some_and(|slot| slot.class_id == runtime::DELETED_CLASS);
+                        let started = start_client(&vm, &login, force_weird_route, route_ready);
+                        if let Some(client_id) = started.filter(|&id| refused(id)) {
+                            // `/client/New` returned null: drop the connection.
+                            server.bind_vm_client(login.connection, client_id);
+                            server.disconnect_vm_client(client_id);
+                        } else if let Some(client_id) = started {
                             if force_weird_route && !route_ready {
                                 let client = Val::object(client_id);
                                 if let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
@@ -3270,6 +3319,7 @@ fn run() {
                 if let Some(limit) = mc_deadline {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
                         vm.drain();
+                        vm.world_tick();
                         vm.advance_tick();
                         vm.log_memory("boot-tick");
                     }
@@ -3285,6 +3335,7 @@ fn run() {
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
                         vm.drain();
+                        vm.world_tick();
                         vm.advance_tick();
                     }
                 }
@@ -3472,6 +3523,7 @@ fn run() {
             appearances: RefCell::new(Default::default()),
             appearance_var: Cell::new(u32::MAX),
             overlay_vars: Cell::new(None),
+            vis_lists: RefCell::default(),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_completed: Cell::new(None),
@@ -3491,6 +3543,7 @@ fn run() {
         intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
+            construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
         }
         for idx in &exec_seq {
             match vm.call(*idx, Vec::new(), 0, Val::null()) {
@@ -3504,6 +3557,7 @@ fn run() {
             vm.drain();
             vm.advance_tick();
             vm.drain();
+            vm.world_tick();
         }
     }
 }

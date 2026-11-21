@@ -84,7 +84,7 @@ impl<'a> Vm<'a> {
             };
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
         }
-        for name in ["verbs", "screen"] {
+        for name in ["verbs", "screen", "images"] {
             if self.field_by_name(client, name).is_some_and(|v| v.tag != 0x00) {
                 continue;
             }
@@ -96,6 +96,14 @@ impl<'a> Vm<'a> {
                 id
             };
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
+        }
+        // `client.view` starts as `world.view` (DM reference, client.view).
+        if self.field_by_name(client, "view").is_none_or(|v| v.tag == 0x00) {
+            let view_id = self.alloc_string("view".to_owned());
+            let world_view = self.world.get(view_id);
+            if world_view.tag != 0x00 {
+                self.set_field_by_name(client, "view", world_view);
+            }
         }
         // Track this client's private verbs list so list mutations can refresh
         // the 0x0026 appearance after TG's runtime add_verb/remove_verb calls.
@@ -169,9 +177,13 @@ impl<'a> Vm<'a> {
                     }
                     return Some(self.call_as(proc, vec![href, href_list], depth + 1, hsrc, f.usr));
                 }
-                "Click" | "DblClick" | "MouseDown" | "MouseUp" => {
-                    // BYOND's default client mouse procs forward to the clicked
-                    // atom: client.Click(O,L,C,P) -> O.Click(L,C,P).
+                "Click" | "DblClick" | "MouseDown" | "MouseUp" | "MouseEntered" | "MouseExited"
+                | "MouseMove" | "MouseDrag" | "MouseDrop" | "MouseWheel" => {
+                    // BYOND's default client mouse procs forward to the object, the
+                    // first argument, with the rest: client.Click(O,L,C,P) ->
+                    // O.Click(L,C,P); client.MouseDrag(src_object, over_object, ...)
+                    // -> src_object.MouseDrag(over_object, ...); client.MouseWheel(O,
+                    // dx, dy, ...) -> O.MouseWheel(dx, dy, ...) (DM reference).
                     let object = argv.first().copied().unwrap_or(Val::null());
                     if object.tag != 0x29 {
                         return Some(Ok(Val::null()));
@@ -191,9 +203,9 @@ impl<'a> Vm<'a> {
                     let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
                         return Some(Ok(Val::num(0.0)));
                     };
-                    let Some(target) = self.step_from_mob(mob, dir) else {
-                        return Some(Ok(Val::num(0.0)));
-                    };
+                    // ClientStep always calls `client.Move`, with null for a mob
+                    // that is not on a turf (functions.c ClientStep).
+                    let target = self.step_from_mob(mob, dir);
                     let args = vec![target, Val::num(f32::from(dir))];
                     return Some(match self.class_method(class as usize, "Move") {
                         Some(proc) => self.call_as(proc, args, depth + 1, src, f.usr),
@@ -207,11 +219,9 @@ impl<'a> Vm<'a> {
                     // attached mob's `Move()`. TG's `/client/Move` override calls
                     // `..()` after its movement checks, so without this parent the
                     // whole keyLoop movement chain returns null and never moves.
+                    // It calls `mob.Move` even for a null new_loc (ClientMoveProc).
                     let new_loc = argv.first().copied().unwrap_or(Val::null());
                     let dir = argv.get(1).copied().unwrap_or(Val::null());
-                    if new_loc.tag != 0x29 {
-                        return Some(Ok(Val::null()));
-                    }
                     let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
                         return Some(Ok(Val::null()));
                     };
@@ -271,8 +281,8 @@ impl<'a> Vm<'a> {
             return Some(self.builtin_login_basics(client, src, f, depth).map(|()| Val::null()));
         }
         if name == "Logout" && self.class_is_mob(class) {
-            let null = Val::null();
-            self.set_field_by_name(src, "client", null);
+            // The default `mob/Logout()` does nothing (DM reference); the engine
+            // clears `mob.client` itself before it calls Logout.
             return Some(Ok(Val::null()));
         }
         let _ = argv;
@@ -670,7 +680,9 @@ impl<'a> Vm<'a> {
             return;
         }
         if let Some(proc) = class.and_then(|class| self.class_method(class as usize, "Del")) {
-            let _ = self.call_as(proc, Vec::new(), 0, object, object);
+            // usr is a mob or null in DM, never the client (the kick path's
+            // dd.exe oracle runs client/Del with usr null).
+            let _ = self.call_as(proc, Vec::new(), 0, object, Val::null());
         }
         self.detach_client(object, 0);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {

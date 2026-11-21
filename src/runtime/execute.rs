@@ -1375,7 +1375,16 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num((lo + (r * (hi + 1 - lo) as f64) as i64) as f32));
                 }
                 0x24 => {
-                    let d = stack.pop().unwrap_or(Val::null()).as_f32().max(0.0);
+                    let raw = stack.pop().unwrap_or(Val::null()).as_f32();
+                    // A negative sleep is a backlog check: -5 < n < 0 yields only
+                    // when the tick is overrun, n <= -5 never (OPCODES 0x024;
+                    // dd.exe, tests/probes_diff/lifecycle2 T1).
+                    if raw < 0.0
+                        && (raw <= -5.0 || self.world.get(self.world.tick_usage_id).as_f32() <= 100.0)
+                    {
+                        continue;
+                    }
+                    let d = raw.max(0.0);
                     let wake = self.now.get() + ((d / self.world.tick_lag.get()).ceil() as u64).max(1);
                     self.audit_master_sleep(here, d, wake);
                     self.pending.borrow_mut().push(TaskState {
@@ -2813,7 +2822,7 @@ impl<'a> Vm<'a> {
                                         .assign_player_field(f, owner, idx.data, value, depth)?,
                                     VarProxy::World => false,
                                 };
-                                if !handled {
+                                if !handled && !self.builtin_vars_write(f, proxy, idx.data, value)? {
                                     vars_set(f, proxy, idx.data, value);
                                 }
                             }
@@ -5162,7 +5171,16 @@ impl<'a> Vm<'a> {
             Some(val) if val.tag == 0x27 || val.tag == 0x0c => val.data,
             _ => 0,
         };
-        let channel = num("channel");
+        // ServerMakeSoundMsg: a channel below 128 is sent as its byte (anything
+        // below -127 as 0xff); a wide one as ((ch - 1) % 127) + 1 plus the u16.
+        let channel = num("channel") as i32;
+        let (channel_byte, channel_wide) = if channel >= 128 {
+            ((((channel - 1) % 127) + 1) as u8, Some(channel.min(i32::from(u16::MAX)) as u16))
+        } else if channel < -127 {
+            (0xff, None)
+        } else {
+            (channel as i8 as u8, None)
+        };
         let volume = {
             let vol = if self.field_by_name(v, "volume").is_some() { num("volume") } else { 100.0 };
             vol.clamp(0.0, 1024.0) as u16
@@ -5171,14 +5189,12 @@ impl<'a> Vm<'a> {
             resource_id,
             repeat: if num("repeat") != 0.0 { 1 } else { 0 },
             wait: if num("wait") != 0.0 { 1 } else { 0 },
-            channel: channel.clamp(0.0, 255.0) as u8,
-            channel_wide: (channel > 255.0).then(|| channel.clamp(0.0, 1024.0) as u16),
+            channel: channel_byte,
+            channel_wide,
             volume,
             pan: num("pan").clamp(-100.0, 100.0) as i16,
-            frequency: {
-                let fq = if self.field_by_name(v, "frequency").is_some() { num("frequency") } else { 1.0 };
-                if fq == 0.0 { 1.0 } else { fq }
-            },
+            // Sent raw; the default is 0 (no change).
+            frequency: num("frequency"),
             priority: num("priority").clamp(0.0, 255.0) as u8,
             status: num("status").clamp(0.0, 255.0) as u8,
             x: num("x"),
@@ -5512,6 +5528,10 @@ impl<'a> Vm<'a> {
         }
         if matches!(var, Var::CacheIndex) {
             self.check_list_index(f)?;
+        }
+        // Read-only built-ins, static appearances, special lists (builtin_vars.rs).
+        if self.builtin_assign(f, &var, value)? {
+            return Ok(());
         }
         if let Var::Field(id) = var
             && id == self.appearance_id()
@@ -5946,7 +5966,7 @@ const BYOND_EPOCH_UNIX_SECS: f64 = 946_684_800.0;
 
 /// The machine's current UTC offset, in hours.
 #[cfg(windows)]
-fn local_utc_offset_hours() -> f64 {
+pub(crate) fn local_utc_offset_hours() -> f64 {
     #[repr(C)]
     struct TimeZoneInformation {
         bias: i32,
@@ -5973,7 +5993,7 @@ fn local_utc_offset_hours() -> f64 {
 }
 
 #[cfg(not(windows))]
-fn local_utc_offset_hours() -> f64 {
+pub(crate) fn local_utc_offset_hours() -> f64 {
     0.0
 }
 

@@ -83,14 +83,15 @@ VM:
   icon size).
 - A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists
   objs before mobs (view()/range() already do).
-- `"\ref[x]"` in a text expression renders empty; `ref(x)` works.
 - Pointers (`&x`, `*p`) are not implemented, so `ispointer()` is always 0.
 - `del(null)` compiles to an assignment to `null`, which dd.exe rejects with
   "writing to read-only variable"; rustyond accepts it.
-- `class_type_tag` (`src/runtime/state.rs`) classifies types by path prefix (`/mob`,
-  `/obj`, ...), not by inheritance.
-- `contents` of a mob, obj or turf is a snapshot: `+=`/`-=` through it don't move atoms.
-  Area contents is live.
+- `class_type_tag` (`src/runtime/state.rs`) classifies types by their root path segment
+  (`/mob`, `/obj`, ...), not by inheritance, so `parent_type = /obj` on a `/datum/x`
+  leaves it a datum.
+- Reading `contents` of a mob, obj or turf gives a snapshot. `+=`, `-=` and `=` move atoms
+  as in dd.exe, and `contents.Add()`/`Remove()` don't. dd.exe's list is live (a saved
+  `L = A.contents` follows later moves). Area contents is live.
 - Object refs print as `[0x29…]`; dd.exe prints `[0x<type><id>]` with its own type ids
   (obj 0x02, mob 0x03, datum 0x21, list 0x0f, ...) and per-type id spaces. The topic
   parser in `main.rs` reads the `0x29` form, so the two change together.
@@ -103,16 +104,20 @@ VM:
   in one run; dd.exe's budget is a per-tick slice, so the point differs.
 - `shutdown()` (0x5d) is unimplemented.
 - `json_decode(T, flags)` ignores the flags.
-- `world.movement_mode` isn't defined.
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
 - byondapi (`call_ext("byond:…")`) isn't implemented.
-- `world.timeofday` advances in whole seconds; dd.exe's is finer.
+- `vis_locs` is computed by scanning every atom's `vis_contents`, and deleting an atom
+  doesn't take it out of other atoms' `vis_contents`.
+- Reading `world.cache_lifespan` should raise "Cannot read from world.cache_lifespan."; it
+  reads null.
+- Writing `type` through a plain datum's `vars` raises a different error in dd.exe
+  ("Undefined variable /T/var/type"); rustyond allows it.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
-  are dropped (a probe needs a DMB with header `rhs >= 516`); slide/glide results assume a
+  are dropped (a probe needs a DMB with header `rhs >= 516`); glide results assume a
   32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
 - A DMB whose line ends were converted to CRLF is refused with a message; dd.exe converts
   it and loads. An even square compile-time view (`"14x14"`) reads back as a number, while
@@ -120,7 +125,9 @@ VM:
 
 Network (details and priorities in `docs/NETWORK-TODO.md`):
 
-- `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
+- `/world/IsBanned` isn't called at login, and the connect topic isn't passed to
+  `/client/New`.
+- The `/sound` `environment` var isn't sent (the wire message has no field for it yet).
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.

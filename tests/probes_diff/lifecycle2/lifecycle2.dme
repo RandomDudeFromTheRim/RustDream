@@ -1,0 +1,4 @@
+#define PROBE "lifecycle2"
+#include "lifecycle2.dm"
+#include "lifecycle2.dmm"
+#include "../_shared/oracle.dm"

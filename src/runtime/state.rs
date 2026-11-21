@@ -197,16 +197,17 @@ impl WorldState {
         self.mutation_index.borrow_mut().clear();
     }
 
-    /// BYOND's `world.timeofday`: deciseconds since midnight. TG uses it for
-    /// `REALTIMEOFDAY` (ban caches, cooldowns), so a constant zero makes those
-    /// wait loops never expire.
+    /// BYOND's `world.timeofday`: deciseconds since 00:00 GMT, with decisecond
+    /// resolution (dd.exe: its hour is the GMT hour, tests/probes_diff/builtinwrites
+    /// T16/T19). TG uses it for `REALTIMEOFDAY` (ban caches, cooldowns), so a
+    /// constant zero makes those wait loops never expire.
     fn realtimeofday() -> f32 {
-        let secs = std::time::SystemTime::now()
+        let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs()
-            % 86_400;
-        (secs * 10) as f32
+            .as_millis()
+            % 86_400_000;
+        (millis / 100) as f32
     }
 
     /// BYOND's `world.realtime`: deciseconds since 00:00:00 GMT, 2000-01-01 (the
@@ -256,6 +257,9 @@ impl WorldState {
     pub(crate) fn set(&self, id: u32, val: Val) {
         if id == self.log_id {
             self.log.set(if val.tag == 0x27 { val } else { CONSOLE_LOG });
+        } else if (id == self.tick_lag_id || id == self.fps_id) && val.as_f32() == 0.0 {
+            // Zero means the default rate (dd.exe: `tick_lag = 0` reads back 1).
+            self.tick_lag.set(1.0);
         } else if val.as_f32().is_finite() && val.as_f32() > 0.0 {
             if id == self.tick_lag_id {
                 self.tick_lag.set(val.as_f32());
@@ -336,6 +340,10 @@ pub(crate) enum VarProxy {
 }
 
 pub(crate) const VEC_TAG: u8 = 0x2b;
+/// The typepath values dm.exe pushes for `/list`, `/alist` and `/vector`.
+pub(crate) const LIST_TYPE: Val = Val { tag: 0x28, data: 0 };
+pub(crate) const ALIST_TYPE: Val = Val { tag: 0x59, data: 10 };
+pub(crate) const VECTOR_TYPE: Val = Val { tag: 0x59, data: 12 };
 
 #[derive(Clone, Copy)]
 pub(crate) struct Vector {
@@ -605,6 +613,17 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         };
         (VarProxy::Obj(oid), Some(cid))
     };
+    // Every read hands out the same list (`D.vars["vars"] == D.vars`, OpenDream
+    // List/vars_list). The proxy id is kept in the owner's own `vars` slot.
+    let memo = match proxy {
+        VarProxy::World => f.world.dynamic_fields.borrow().get(&f.vars_id).copied(),
+        VarProxy::Obj(oid) => f.objects.borrow().get(oid as usize).and_then(|slot| slot.fields.get(&f.vars_id).copied()),
+    };
+    if let Some(memo) = memo.filter(|v| v.tag == 0x28)
+        && f.vars_proxies.borrow().get(&memo.data) == Some(&proxy)
+    {
+        return memo;
+    }
     let mut keys: Vec<Val> = Vec::new();
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     match proxy {
@@ -652,7 +671,18 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         }
     }
     f.vars_proxies.borrow_mut().insert(id, proxy);
-    Val { tag: 0x28, data: id }
+    let list = Val { tag: 0x28, data: id };
+    match proxy {
+        VarProxy::World => {
+            f.world.dynamic_fields.borrow_mut().insert(f.vars_id, list);
+        }
+        VarProxy::Obj(oid) => {
+            if let Some(slot) = f.objects.borrow_mut().get_mut(oid as usize) {
+                slot.fields.insert(f.vars_id, list);
+            }
+        }
+    }
+    list
 }
 
 fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
@@ -962,8 +992,22 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                         let z = if vec.dim >= 3 { vec.z } else { 0.0 };
                         return Val::num((vec.x * vec.x + vec.y * vec.y + z * z).sqrt());
                     }
+                    // `V.len` is the dimension, 2 or 3 (dd.exe, builtinwrites T13).
+                    if *id == f.len_id {
+                        return Val::num(f32::from(vec.dim));
+                    }
+                    if f.strings.get(*id as usize).is_some_and(|s| s == "type") {
+                        return VECTOR_TYPE;
+                    }
                 }
                 return Val::null();
+            }
+            // `L.type` is /list, or /alist for an alist (OpenDream Stdlib/List/type).
+            if receiver.tag == 0x28
+                && *id != f.len_id
+                && f.strings.get(*id as usize).is_some_and(|s| s == "type")
+            {
+                return if f.alist_ids.borrow().contains(&receiver.data) { ALIST_TYPE } else { LIST_TYPE };
             }
             if *id == f.vars_id {
                 return make_vars_list(f);
@@ -1221,18 +1265,93 @@ pub(crate) fn set_mob_identity(
     }
 }
 
+/// The runtime error for a DM write to a read-only built-in var, if `name` is
+/// one on `owner` (dd.exe, tests/probes_diff/builtinwrites T1-T3; the client list
+/// is from Client_WriteVar). `owner` is WORLD or an object; `is_client` says the
+/// object is a client.
+pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client: bool) -> Option<String> {
+    if owner == WORLD {
+        return match name {
+            "contents" | "domain" | "cpu" | "turf" | "area" | "realtime" | "loop_checks" | "port"
+            | "executor" | "byond_version" | "system_type" | "timeofday" | "internet_address"
+            | "host" | "icon_size" | "map_format" | "reachable" | "byond_build" | "timezone"
+            | "movement_mode" => Some(format!("Cannot write to world.{name}.")),
+            "tick_usage" | "map_cpu" => Some(format!("undefined variable world/var/{name}")),
+            _ => None,
+        };
+    }
+    if owner.tag != 0x29 {
+        return None;
+    }
+    if is_client {
+        return matches!(
+            name,
+            "type" | "verbs" | "address" | "gender" | "vars" | "script" | "inactivity"
+                | "authenticate" | "parent_type" | "virtual_eye" | "computer_id" | "connection"
+                | "timezone" | "byond_version" | "byond_build"
+        )
+        .then(|| format!("Cannot write to client.{name}."));
+    }
+    if matches!(name, "vars" | "parent_type") {
+        return Some(format!("Cannot write to datum.{name}."));
+    }
+    let tag = object_tag(f, owner.data);
+    let atom = match (tag, name) {
+        (0x08..=0x0B, "type" | "verbs") => true,
+        (0x0A | 0x0B, "loc" | "x" | "y" | "z" | "screen_loc") => true,
+        (0x08 | 0x09, "locs") => true,
+        _ => false,
+    };
+    if atom {
+        return Some(format!("Cannot write to atom.{name}."));
+    }
+    (tag == 0x08 && name == "group").then(|| "Cannot write to mob.group.".to_owned())
+}
+
+/// What an atom's built-in var stores for a written value (dd.exe,
+/// tests/probes_diff/builtinwrites T8/T10): the flag vars keep one bit, and the
+/// text vars keep only text.
+fn coerce_atom_var(f: &Frame, owner: usize, id: u32, val: Val) -> Val {
+    let Some(name) = f.strings.get(id as usize).map(String::as_str) else { return val };
+    let is_flag = match name {
+        "density" | "opacity" | "override" | "mouse_drop_zone" => true,
+        "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext" => false,
+        _ => return val,
+    };
+    if !is_flag && val.tag == 0x06 {
+        return val;
+    }
+    let is_atom = f.objects.borrow().get(owner)
+        .is_some_and(|slot| matches!(f.class_tags.get(slot.class_id as usize), Some(0x08..=0x0B)));
+    if !is_atom {
+        return val;
+    }
+    if is_flag {
+        Val::num(if val.truthy() { 1.0 } else { 0.0 })
+    } else if val.tag == 0x06 {
+        val
+    } else {
+        Val::null()
+    }
+}
+
 /// Var ids that can change an atom's `0x0026` appearance or its map placement.
 fn is_visual_field(f: &Frame, id: u32) -> bool {
-    const NAMES: &[&str] = &[
-        "name", "icon", "icon_state", "dir", "layer", "color", "alpha",
-        "invisibility", "pixel_x", "pixel_y", "pixel_w", "pixel_z",
-        "glide_size", "plane", "blend_mode", "render_source", "render_target",
-        "appearance_flags", "verbs",
-    ];
     let Some(name) = f.strings.get(id as usize).map(String::as_str) else {
         return false;
     };
-    NAMES.contains(&name)
+    // Every appearance field the wire encodes (MakeProtoObjAppearance/SetAnimVar).
+    matches!(
+        name,
+        "name" | "icon" | "icon_state" | "dir" | "layer" | "color" | "alpha"
+            | "invisibility" | "pixel_x" | "pixel_y" | "pixel_w" | "pixel_z"
+            | "glide_size" | "plane" | "blend_mode" | "render_source" | "render_target"
+            | "appearance_flags" | "verbs" | "transform" | "opacity" | "density"
+            | "mouse_opacity" | "maptext" | "maptext_width" | "maptext_height" | "maptext_x"
+            | "maptext_y" | "suffix" | "text" | "luminosity" | "mouse_over_pointer"
+            | "mouse_drag_pointer" | "mouse_drop_pointer" | "icon_w" | "icon_z" | "vis_flags"
+            | "infra_luminosity" | "screen_loc"
+    )
 }
 
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
@@ -1290,6 +1409,22 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                         vec.y = val.as_f32();
                     } else if id == f.z_id {
                         vec.z = val.as_f32();
+                    } else if id == f.len_id {
+                        // `assign` has already refused anything but 2 or 3.
+                        vec.dim = val.as_f32() as u8;
+                        if vec.dim < 3 {
+                            vec.z = 0.0;
+                        }
+                    } else if id == f.size_id {
+                        // Rescale to the new length; a zero vector stays zero.
+                        let z = if vec.dim >= 3 { vec.z } else { 0.0 };
+                        let old = (vec.x * vec.x + vec.y * vec.y + z * z).sqrt();
+                        if old != 0.0 {
+                            let k = val.as_f32() / old;
+                            vec.x *= k;
+                            vec.y *= k;
+                            vec.z *= k;
+                        }
                     }
                 }
                 return;
@@ -1321,15 +1456,17 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     );
                     return;
                 }
+                let val = coerce_atom_var(f, o, id, val);
                 let old = f.objects.borrow().get(o).and_then(|slot| object_field(f, slot, id));
                 let mut objs = f.objects.borrow_mut();
                 if let Some(slot) = objs.get_mut(o) {
                     slot.fields.insert(id, val);
                 }
                 drop(objs);
-                if is_visual_field(f, id)
-                    && matches!(object_tag(f, o as u32), 0x08 | 0x09 | 0x0a | 0x0b)
+                if f.world.journal_enabled.get()
                     && old != Some(val)
+                    && is_visual_field(f, id)
+                    && matches!(object_tag(f, o as u32), 0x08 | 0x09 | 0x0a | 0x0b)
                 {
                     f.world.note_mutation(MapMutation::Visual(o as u32));
                 }
@@ -1515,6 +1652,15 @@ pub(crate) fn alloc_creation_seq(world: &WorldState) -> u32 {
     let seq = world.next_object_creation.get();
     world.next_object_creation.set(seq.saturating_add(1));
     seq
+}
+
+/// `vis_contents` bookkeeping (appearance.rs, builtin_vars.rs).
+#[derive(Default)]
+pub(crate) struct VisLists {
+    /// Atom -> the list id of its `vis_contents`, for atoms that stored into it.
+    pub(crate) lists: HashMap<u32, u32>,
+    /// Every atom ever put in a `vis_contents`; anything else has no `vis_locs`.
+    pub(crate) members: std::collections::HashSet<u32>,
 }
 
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;
@@ -1834,7 +1980,9 @@ pub(crate) struct Vm<'a> {
     /// String id of the `appearance` var, resolved on first use.
     pub(crate) appearance_var: Cell<u32>,
     /// String ids of `overlays`, `underlays` and `verbs`, resolved on first use.
-    pub(crate) overlay_vars: Cell<Option<(u32, u32, u32, u32)>>,
+    pub(crate) overlay_vars: Cell<Option<[u32; 8]>>,
+    /// Atoms that own a `vis_contents` list, and the list (builtin_vars.rs).
+    pub(crate) vis_lists: RefCell<VisLists>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_completed: Cell<Option<u64>>,
@@ -1904,14 +2052,18 @@ pub(crate) fn builtin_type_path(id: u32) -> Option<&'static str> {
     }
 }
 pub(crate) fn class_type_tag(path: &str) -> u8 {
-    if path.starts_with("/mob") {
+    // A whole path segment: `/mobile` is a datum, not a mob (dd.exe, builtinwrites T15).
+    let under = |root: &str| {
+        path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    if under("/mob") {
         0x08
-    } else if path.starts_with("/obj") || path.starts_with("/atom/movable") {
+    } else if under("/obj") || under("/atom/movable") {
         // dd.exe: an /atom/movable/x instance is an obj (isobj, obj ref, loc set by new).
         0x09
-    } else if path.starts_with("/turf") {
+    } else if under("/turf") {
         0x0A
-    } else if path.starts_with("/area") {
+    } else if under("/area") {
         0x0B
     } else {
         0x20
@@ -1943,6 +2095,8 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
     let mut ai = 0usize;
     let mut i = 0usize;
     let mut article = 0;
+    // The last value inserted, for `\s`.
+    let mut last: Option<Val> = None;
     while i < pat.len() {
         let b = pat[i];
         if b == 0xFF {
@@ -1959,10 +2113,47 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
                         ai += 1;
                         out.push_str(&render(*v, code, article));
                         article = 0;
+                        last = Some(*v);
                     }
                 }
-                5 => out.push('\t'),
+                // `[n]\th`: the value itself, as an integer, plus its ordinal
+                // suffix; a non-number counts as 0 (OpenDream StringInterpolation5).
+                5 => {
+                    if let Some(v) = args.get(ai) {
+                        ai += 1;
+                        let n = if v.tag == 0x2A { v.as_f32() as i64 } else { 0 };
+                        out.push_str(&ordinal(n));
+                        last = Some(*v);
+                    }
+                }
                 6..=9 => article = code,
+                // `\s`: "s" unless the last value was the number 1.
+                0x14 => {
+                    if !last.is_some_and(|v| v.tag == 0x2A && v.as_f32() == 1.0) {
+                        out.push('s');
+                    }
+                }
+                // `\ref[x]`: the same text as `ref(x)`.
+                0x2a => {
+                    if let Some(v) = args.get(ai) {
+                        ai += 1;
+                        out.push_str(&ref_text(*v));
+                        last = Some(*v);
+                    }
+                }
+                // `\roman[n]` / `\Roman[n]`: truncated; a non-number is "", NaN "-".
+                0x2c | 0x2d => {
+                    if let Some(v) = args.get(ai) {
+                        ai += 1;
+                        let text = match v.tag {
+                            0x2A if v.as_f32().is_nan() => "-".to_owned(),
+                            0x2A => roman(v.as_f32() as i32),
+                            _ => String::new(),
+                        };
+                        out.push_str(&if code == 0x2d { text.to_uppercase() } else { text });
+                        last = Some(*v);
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -1976,6 +2167,45 @@ pub(crate) fn dm_format_str(pat: &[u8], args: &[Val], render: impl Fn(Val, u8, u
     }
     flush_literal(&mut literal, &mut out);
     out
+}
+
+/// `n` followed by its English ordinal suffix (`\th`).
+fn ordinal(n: i64) -> String {
+    let suffix = match (n % 100, n % 10) {
+        _ if n < 0 => "th",
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// Lower-case Roman numeral (`\roman`): 0 is "", a negative gets "-", and
+/// thousands repeat "m" without limit.
+fn roman(n: i32) -> String {
+    const DIGITS: [(u32, &str); 13] = [
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"),
+        (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ];
+    let mut out = String::new();
+    if n < 0 {
+        out.push('-');
+    }
+    let mut rest = n.unsigned_abs();
+    for (value, digits) in DIGITS {
+        while rest >= value {
+            out.push_str(digits);
+            rest -= value;
+        }
+    }
+    out
+}
+
+/// `ref(v)` / `\ref[v]` text. Opcode 0x148 builds the same text; keep them equal.
+pub(crate) fn ref_text(v: Val) -> String {
+    format!("[0x{:x}]", ((v.tag as u32) << 24) | v.data)
 }
 
 pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
@@ -2023,6 +2253,22 @@ mod tests {
         let value = WorldState::realtimeofday();
         assert!((0.0..864_000.0).contains(&value), "timeofday={value}");
         assert_eq!(value.fract(), 0.0);
+    }
+
+    #[test]
+    fn roman_numerals() {
+        assert_eq!(roman(0), "");
+        assert_eq!(roman(4), "iv");
+        assert_eq!(roman(1994), "mcmxciv");
+        assert_eq!(roman(-9), "-ix");
+        assert_eq!(roman(5000), "mmmmm");
+    }
+
+    #[test]
+    fn ordinal_suffixes() {
+        let th = ordinal;
+        assert_eq!([th(0), th(1), th(2), th(3), th(4), th(11), th(12), th(13), th(21), th(-1)],
+            ["0th", "1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "-1th"]);
     }
 }
 
