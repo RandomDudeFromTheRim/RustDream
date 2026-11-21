@@ -3739,16 +3739,6 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                     }
-                    if op == 0x4c && a.tag == 0x28 && !f.lists().is_alist(a.data) {
-                        // `L ^= x` changes L in place.
-                        let result = self.list_bitwise(f, "^", a, b);
-                        let lists = f.lists();
-                        let items = lists.items(result.data);
-                        let values = lists.values_of(result.data);
-                        lists.cut(a.data, 0..usize::MAX);
-                        lists.append(a.data, &items, &values);
-                        continue;
-                    }
                     // Matrices and vectors: the same result as the binary operator, stored
                     // in the variable (a vector is a value, so an alias keeps the old one).
                     if matches!(op, 0x45..=0x48) {
