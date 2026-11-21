@@ -5,10 +5,11 @@
 //! captured minimal-world bodies in `world.rs` are kept only as appearance
 //! templates and as regression fixtures; no world content is replayed here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::appearance::{appearance, short_label, AppearanceParams, AppearanceVars};
 use super::bytes::Writer;
+use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
 use super::resource::res_id;
 use super::server::ResourceFile;
 use super::world;
@@ -49,7 +50,7 @@ pub struct WireObject {
     pub z: u16,
     pub dir: u8,
     pub kind: u8,
-    /// Stable wire record id, allocated per table at snapshot time.
+    /// Wire record id in this atom's table (mob or obj), from `WireWorld::refs`.
     pub reference: u32,
     /// Monotonic generation key paired with `reference` in inview records.
     pub key: u16,
@@ -108,31 +109,26 @@ pub struct WireWorld {
     pub turf_area_index: Vec<u32>,
     /// `(compact area index, appearance id)` bindings sent by `0x0020`.
     pub area_appids: Vec<(u32, u32)>,
-    pub objects: Vec<WireObject>,
+    /// Every map movable on a turf, keyed by VM object id. The boot preview
+    /// player is kept in `player` instead.
+    pub objects: ObjectIndex,
+    /// The boot snapshot's preview mob. Its mob-table ref is 0, which the
+    /// single-client captures use for the self record. Live clients bind their
+    /// own `client.mob` and carry its ref in their `SelfRec`.
     pub player: WireObject,
     /// The player's base appearance, used by the initial `0x0007`.
     pub base_appid: u32,
     /// Player appearance id for each of the four BYOND directions.
     pub player_apps: HashMap<u8, u32>,
     pub client_appid: u32,
-    pub appearances: Vec<(u32, Vec<u8>)>,
-    /// One past the highest appid allocated for this snapshot. This is higher
-    /// than the highest appearance body: stock leaves gaps for hidden atoms and
-    /// for the client/mob boundary, and dynamic updates must not reuse them.
-    pub allocated_appid_high: u32,
-    /// First low-range appid stock DD uses for a post-login visual change. It is
-    /// deliberately lower than the player's boot appearance in a small world.
-    pub dynamic_appid_base: u32,
-    /// Next id handed to a live map/appearance mutation.
-    pub next_dynamic_appid: u32,
-    /// Ids already used by the boot scene. The low-range dynamic allocator must
-    /// skip these even though it starts below the player's appearance.
-    pub reserved_appids: HashSet<u32>,
-    /// Next `0x0008` generation key for a dynamically created movable.
-    pub next_object_key: u16,
-    /// Next stable record id for dynamically created movables.
-    pub next_object_ref: u32,
-    /// Current appearance id per VM object, including boot turfs and areas.
+    /// Every appearance body the scene can reference, by id.
+    pub appearances: BTreeMap<u32, Vec<u8>>,
+    /// The server's single appearance-id allocator (boot, HUD, client verb
+    /// refreshes and journaled map changes all draw from it).
+    pub appids: AppidAllocator,
+    /// Record refs and generation keys per atom table.
+    pub refs: WireRefs,
+    /// Current appearance id per VM turf/area object.
     pub visual_appids: HashMap<u32, u32>,
     /// Projection reported by `0x0007`'s eye block. This is the wire camera
     /// mode, not the DM `world.map_format` constant.
@@ -208,30 +204,11 @@ pub struct WireHud {
     pub placements: Vec<WireHudPlacement>,
 }
 
-/// Reverse lookup for refs DreamSeeker echoes in click and verb input. Wire
-/// snapshots use compact table refs, while the VM resolves atoms by object id.
-pub type WireRefMap = HashMap<u32, u32>;
-
-/// Build one client's wire-ref -> VM-object-id table from the world snapshot it
-/// was sent and its current HUD snapshot. HUD refs continue the world table, so
-/// the two can share a map without collisions in a valid snapshot.
-pub fn wire_ref_map(world: Option<&WireWorld>, hud: Option<&WireHud>) -> WireRefMap {
-    let mut map = WireRefMap::new();
-    if let Some(world) = world {
-        for object in &world.objects {
-            map.insert(object.reference, object.object_id);
-        }
-        if world.player.object_id != 0 {
-            map.insert(world.player.reference, world.player.object_id);
-        }
-    }
-    if let Some(hud) = hud {
-        for placement in &hud.placements {
-            map.insert(placement.ref_id, placement.object_id);
-        }
-    }
-    map
-}
+/// Reverse lookup for refs DreamSeeker echoes in click and verb input, keyed
+/// by table: an obj and a mob can share a ref number. Built per command from
+/// what that connection actually holds, so a client can only name atoms it was
+/// sent (see `Server::resolve_ref`).
+pub type WireRefMap = HashMap<(Table, u32), u32>;
 
 fn append_removal(w: &mut Writer, position: usize) {
     let start = w.len();
@@ -1425,27 +1402,35 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         turf_area_index.push(if area == u32::MAX { 0xffff } else { builder.area_appid(area) });
     }
 
+    // Every movable on the map is part of the scene, not only the ones inside
+    // the boot cache: other clients log in elsewhere, and a viewport that moves
+    // must find what is already there. Bodies exist for all of them.
     let mut objects: Vec<WireObject> = movable_items
         .into_iter()
-        .filter(|item| item.object_id != player.object_id && builder.visible_objects.contains(&item.object_id))
+        .filter(|item| item.object_id != player.object_id)
         .collect();
     for object in &mut objects {
         object.appid = builder.by_object.get(&object.object_id).copied().unwrap_or(0xffff);
     }
-    player.reference = 0;
-    let mut next_obj = 0u32;
-    let mut next_mob = 0u32;
-    for (index, object) in objects.iter_mut().enumerate() {
-        if object.kind == 0x08 {
-            object.reference = next_mob;
-            next_mob = next_mob.saturating_add(1);
-        } else {
-            object.reference = next_obj;
-            next_obj = next_obj.saturating_add(1);
-        }
-        object.key = (index as u16).saturating_add(1);
+    // Refs are per table (Fugue `model/world.cpp`): the preview player owns
+    // mob ref 0, other mobs follow it, and objs count from 0 in their own
+    // table. Keys are one generation counter in scan order, with the player's
+    // allocated after every movable as stock does (a map with one /obj gives
+    // the player key 2).
+    let mut refs = WireRefs::default();
+    refs.reserve(Table::Mob, 0, 0);
+    for object in &mut objects {
+        let (reference, key) = refs.ensure(Table::for_kind(object.kind), object.object_id);
+        object.reference = reference;
+        object.key = key;
     }
-    player.key = objects.len() as u16 + 1;
+    player.reference = 0;
+    player.key = refs.next_key();
+    if player.object_id != 0 {
+        refs.assign(Table::Mob, player.object_id, 0, player.key);
+    } else {
+        refs.reserve(Table::Mob, 0, player.key);
+    }
 
     let mut player_name = if player.object_id != 0 {
         text_of(vm, field_any(vm, player.object_id, "name"))
@@ -1530,49 +1515,25 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
     }
     player.appid = player_appid;
 
-    // Stock sends one player body, then the client, then the visible map atoms,
-    // and finally the area bodies that the 0x0020 trailer binds. Keep that
-    // grouping instead of sorting purely by appid.
+    // The login burst groups bodies the way stock does (player, client, turfs,
+    // areas, movables); here they are only stored by id.
     builder.area_appids.sort_by_key(|(index, _)| *index);
     builder.area_appids.dedup_by_key(|(index, _)| *index);
-    let mut area_body_ids: Vec<u32> = builder.area_appids.iter().map(|(_, appid)| *appid).collect();
-    area_body_ids.sort_unstable();
-    area_body_ids.dedup();
-    let area_body_set: std::collections::HashSet<u32> = area_body_ids.iter().copied().collect();
     let mut visual_appids = builder.by_object.clone();
     for (area_id, index) in &builder.by_area {
         if let Some((_, appid)) = builder.area_appids.iter().find(|(idx, _)| idx == index) {
             visual_appids.insert(*area_id, *appid);
         }
     }
-    let reserved_appids = builder.appearances.iter()
-        .map(|(id, _)| *id)
-        .chain([client_appid, player_appid])
-        .collect();
-    let mut map_body_ids: Vec<u32> = builder.appearances.iter()
-        .map(|(id, _)| *id)
-        .filter(|id| *id != client_appid && *id != player_appid && !area_body_set.contains(id))
-        .collect();
-    map_body_ids.sort_unstable();
-    map_body_ids.dedup();
-    let bodies: HashMap<u32, Vec<u8>> = builder.appearances.into_iter().collect();
-    let mut appearances = Vec::new();
-    let mut push_body = |id: u32| {
-        if let Some(body) = bodies.get(&id) {
-            appearances.push((id, body.clone()));
-        }
-    };
-    push_body(player_appid);
-    push_body(client_appid);
-    for id in map_body_ids {
-        push_body(id);
-    }
-    for id in area_body_ids {
-        push_body(id);
-    }
+    // Boot ids are permanent. Stock's first post-login visual id is 6 in a
+    // minimal world (the first of the two ids it leaves between the client and
+    // the player), so the low-range cursor starts there and skips these.
+    let mut appids = AppidAllocator::new(6, builder.next_appid);
+    appids.reserve_boot(
+        builder.appearances.iter().map(|(id, _)| *id).chain([client_appid, player_appid]),
+    );
+    let appearances: BTreeMap<u32, Vec<u8>> = builder.appearances.into_iter().collect();
 
-    let next_object_key = player.key.max(objects.len() as u16 + 1).saturating_add(1);
-    let next_object_ref = objects.iter().map(|o| o.reference).max().map_or(0, |r| r + 1);
     WireWorld {
         width,
         height,
@@ -1586,18 +1547,14 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile]) -> WireWorld {
         turf_appids,
         turf_area_index,
         area_appids: builder.area_appids,
-        objects,
+        objects: ObjectIndex::from_objects(objects),
         player: player.clone(),
         base_appid: player_appid,
         player_apps,
         client_appid,
         appearances,
-        allocated_appid_high: builder.next_appid,
-        dynamic_appid_base: 6,
-        next_dynamic_appid: 6,
-        reserved_appids,
-        next_object_key,
-        next_object_ref,
+        appids,
+        refs,
         visual_appids,
         view_mode,
         tile_w,
@@ -1727,27 +1684,22 @@ pub fn map_appearance_body(
 
 /// Read one client's live `screen` list into generated HUD frames.
 ///
-/// `appid_base` continues the world snapshot's allocator: stock DD gives screen
-/// atoms the first appearance ids after the client/mob pair. `ref_base` and
-/// `key_base` continue the snapshot's inview table, so screen atoms can share
-/// boot `0x0008` with map movables without colliding with their wire ids.
-pub fn hud_from_vm_with_bases(
+/// `appid_base` is the first unused id of the shared allocator: stock DD gives
+/// screen atoms the next appearance ids after the scene it has published.
+/// `alloc_ref(object, wire_kind)` returns the atom's table ref and generation
+/// key; the `0x0076` version is that key.
+pub fn hud_from_vm_with(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     client_id: u32,
     previous: Option<&WireHud>,
     appid_base: u32,
-    ref_base: u32,
-    key_base: u16,
+    alloc_ref: &mut dyn FnMut(u32, u8) -> (u32, u16),
 ) -> WireHud {
     let mut by_object = HashMap::new();
     let mut old_bodies = HashMap::new();
     let mut sent_appids = HashSet::new();
-    let mut hud_refs = HashMap::new();
-    let mut hud_keys = HashMap::new();
     let mut next_appid = appid_base;
-    let mut next_ref = ref_base;
-    let mut next_key = key_base;
     if let Some(previous) = previous {
         for (appid, body) in &previous.appearances {
             old_bodies.insert(*appid, body.clone());
@@ -1756,10 +1708,6 @@ pub fn hud_from_vm_with_bases(
         }
         for p in &previous.placements {
             by_object.insert(p.object_id, p.appid);
-            hud_refs.insert(p.object_id, p.ref_id);
-            hud_keys.insert(p.object_id, p.key);
-            next_ref = next_ref.max(p.ref_id.saturating_add(1));
-            next_key = next_key.max(p.key.saturating_add(1));
         }
     }
     let mut builder = Builder {
@@ -1788,17 +1736,8 @@ pub fn hud_from_vm_with_bases(
             continue;
         }
         let object_id = item.data;
-        let ref_id = *hud_refs.entry(object_id).or_insert_with(|| {
-            let id = next_ref;
-            next_ref = next_ref.saturating_add(1);
-            id
-        });
-        let key = *hud_keys.entry(object_id).or_insert_with(|| {
-            let key = next_key;
-            next_key = next_key.saturating_add(1);
-            key
-        });
         if let Some((appid, kind, icon)) = builder.register_hud(object_id) {
+            let (ref_id, key) = alloc_ref(object_id, kind);
             // Stock's `0x0076` version is the same generation key published in
             // boot `0x0008` for that inview record.
             placements.push(WireHudPlacement { object_id, ref_id, key, ver: key, appid, kind, icon });
@@ -2006,24 +1945,6 @@ impl WireWorld {
         self.turf_area_index.get(index).copied().unwrap_or(0xffff)
     }
 
-    /// The record id of every object the client would hold at `(x, y, z)`.
-    pub fn visible_ids(&self, x: u16, y: u16, z: u16) -> Vec<u32> {
-        self.visible_ids_with(x, y, z, self.viewport())
-    }
-
-    pub fn visible_ids_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u32> {
-        let (ox, oy) = self.origin(x, y, view);
-        let (cache_w, cache_h) = view.cache();
-        self.objects.iter()
-            .filter(|o| {
-                let dx = o.x as i32 - ox as i32;
-                let dy = o.y as i32 - oy as i32;
-                dx >= 0 && dy >= 0 && dx < cache_w as i32 && dy < cache_h as i32 && o.z == z
-            })
-            .map(|o| o.reference)
-            .collect()
-    }
-
     /// Appearance ids the map grids and inview records at `(x, y, z)` reference.
     ///
     /// `appearances` now contains every visual key in the snapshot, but a login
@@ -2051,27 +1972,80 @@ impl WireWorld {
         ids
     }
 
-    /// The `0x0008` queued to take an object out of the client's view: a `pos`
-    /// record at the `(0xffff, 0xffff)` OffView sentinel. There is no separate
-    /// removal opcode, and `0x000a` is the `usr.contents` delta.
-    pub fn offview_body(&self, id: u32) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u8(1); // flags
-        w.u8(0); // new
-        w.u8(1);
-        w.u32le(id).u16le(1).u16le(0xffff).u16le(0xffff).u16le(0);
-        w.u8(0).u8(0).u8(0).u8(0).u8(0);
-        w.into_vec()
+    /// The appids a login burst at `(x, y, z)` publishes, grouped the way stock
+    /// sends them: turf bodies before `0x0061`, area bodies before `0x0020`,
+    /// movable bodies before `0x0008`.
+    pub fn view_appid_groups(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        view: Viewport,
+    ) -> (std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>) {
+        let (ox, oy) = self.origin(x, y, view);
+        let mut turfs = std::collections::BTreeSet::new();
+        let mut areas = std::collections::BTreeSet::new();
+        let mut objs = std::collections::BTreeSet::new();
+        let binds: HashMap<u32, u32> = self.area_appids.iter().copied().collect();
+        for (cx, cy) in self.footprint(ox, oy, view) {
+            turfs.insert(self.turf_appid(cx, cy, z));
+            let area = self.area_index(cx, cy, z);
+            if area != 0xffff {
+                if let Some(&appid) = binds.get(&area) {
+                    areas.insert(appid);
+                }
+            }
+        }
+        for object in self.visible_objects_with(x, y, z, view) {
+            if !turfs.contains(&object.appid) {
+                objs.insert(object.appid);
+            }
+        }
+        turfs.remove(&0xffff);
+        objs.remove(&0xffff);
+        (turfs, areas, objs)
     }
 
-    pub fn self_ref_body(&self) -> Vec<u8> {
-        0u32.to_le_bytes().to_vec()
+    /// Frames that take records out of the client's view: a `pos` record at
+    /// the `(0xffff, 0xffff)` OffView sentinel, which keeps the slot so a later
+    /// re-entry is a move. There is no separate removal opcode, and `0x000a` is
+    /// the `usr.contents` delta. Each record carries its real generation key: a
+    /// different key would make the client tear the atom down and rebuild it.
+    pub fn offview_frames(table: Table, records: &[(u32, u16)]) -> Vec<(u16, Vec<u8>)> {
+        records
+            .chunks(MAX_RECORDS)
+            .map(|chunk| {
+                let mut w = Writer::with_capacity(8 + chunk.len() * 12);
+                w.u8(1); // flags
+                w.u8(0); // new
+                w.u8(chunk.len() as u8);
+                for &(reference, key) in chunk {
+                    w.u32le(reference).u16le(key).u16le(0xffff).u16le(0xffff).u16le(0);
+                }
+                w.u8(0).u8(0).u8(0).u8(0).u8(0);
+                table_frame(table, w.into_vec())
+            })
+            .collect()
     }
 
-    pub fn refbind_body(&self) -> Vec<u8> {
+    /// `0x0071`: the client's own mob-table ref.
+    pub fn self_ref_body(reference: u32) -> Vec<u8> {
+        reference.to_le_bytes().to_vec()
+    }
+
+    /// `0x0009`: bind a mob-table ref to an appearance.
+    pub fn refbind_body(reference: u32, appid: u32) -> Vec<u8> {
         let mut w = Writer::with_capacity(9);
-        w.u32le(0).u32le(self.player.appid).u8(0);
+        w.u32le(reference).u32le(appid).u8(0);
         w.into_vec()
+    }
+
+    /// The self record of the boot preview player (mob ref 0).
+    pub fn preview_self(&self) -> SelfRec {
+        SelfRec {
+            reference: self.player.reference,
+            key: if self.player.key != 0 { self.player.key } else { 1 },
+        }
     }
 
     pub fn clientbind_body(&self) -> Vec<u8> {
@@ -2081,13 +2055,7 @@ impl WireWorld {
     }
 
     pub fn appearance_body(&self, appid: u32) -> Option<&[u8]> {
-        self.appearances.iter().find(|(id, _)| *id == appid).map(|(_, b)| b.as_slice())
-    }
-
-    /// Grid index of a VM turf object id, for converting a moved mob's turf back
-    /// to wire coordinates.
-    pub fn turf_index_of(&self, turf: u32) -> Option<usize> {
-        self.turf_ids.iter().position(|&id| id == turf)
+        self.appearances.get(&appid).map(Vec::as_slice)
     }
 
     /// Build a client appearance `0x0026` body from a live DM `verbs` list. Stock
@@ -2165,45 +2133,52 @@ impl WireWorld {
         true
     }
 
-    /// Next appearance id safe for a new post-boot visual. HUD screen atoms and
-    /// journaled map updates share the client's id space, so both must continue
-    /// after the highest id either allocator has published.
+    /// First id of an unused contiguous run, where the HUD builder starts.
     pub fn next_appid(&self) -> u32 {
-        self.allocated_appid_high.max(self.next_dynamic_appid)
+        self.appids.high_water()
     }
 
     /// Reserve ids already owned by another visual source, such as a client's
-    /// `screen` atoms. Dynamic map updates must continue past them.
+    /// `screen` atoms. Later allocations continue past them.
     pub fn reserve_appids(&mut self, ids: impl IntoIterator<Item = u32>) -> u32 {
-        let mut high = 0;
-        for id in ids {
-            high = high.max(id);
-            self.reserved_appids.insert(id);
-        }
-        if high != 0 {
-            self.next_dynamic_appid = self.next_dynamic_appid.max(high.saturating_add(1));
-        }
-        high
+        self.appids.reserve(ids)
     }
 
-    /// Allocate the next low-range appearance id shared by every client.
-    pub fn alloc_dynamic_appid(&mut self) -> u32 {
-        loop {
-            let id = self.next_dynamic_appid;
-            self.next_dynamic_appid = self.next_dynamic_appid.saturating_add(1);
-            if id != 0 && id != 0xffff && self.reserved_appids.insert(id) {
-                return id;
+    /// Allocate a permanent appearance id from the shared allocator.
+    pub fn alloc_appid(&mut self) -> u32 {
+        self.appids.alloc()
+    }
+
+    /// Replace or add an appearance body without changing its id.
+    pub fn set_appearance_body(&mut self, appid: u32, body: Vec<u8>) {
+        self.appearances.insert(appid, body);
+    }
+
+    /// Intern a body built with id 0: reuse an id that already carries the
+    /// same appearance, or allocate a recyclable one. Returns `(id, body,
+    /// recycled)`; `recycled` means the id was bound to another body before.
+    pub fn intern_appearance(&mut self, mut body: Vec<u8>) -> (u32, Vec<u8>, bool) {
+        if body.len() >= 4 {
+            if let Some(id) = self.appids.lookup(&body[4..]) {
+                self.appids.acquire(id);
+                body[..4].copy_from_slice(&id.to_le_bytes());
+                return (id, body, false);
             }
         }
+        let (id, recycled) = self.appids.alloc_dynamic();
+        if body.len() >= 4 {
+            body[..4].copy_from_slice(&id.to_le_bytes());
+            self.appids.remember(id, body[4..].to_vec());
+        }
+        self.appearances.insert(id, body.clone());
+        (id, body, recycled)
     }
 
-    /// Replace a published appearance body without changing its id.
-    pub fn set_appearance_body(&mut self, appid: u32, body: Vec<u8>) {
-        if let Some(slot) = self.appearances.iter_mut().find(|(id, _)| *id == appid) {
-            slot.1 = body;
-        } else {
-            self.appearances.push((appid, body));
-            self.appearances.sort_by_key(|(id, _)| *id);
+    /// One atom stopped using `appid`. A dynamic id with no users left is
+    /// dropped and may be recycled.
+    pub fn release_appearance(&mut self, appid: u32) {
+        if self.appids.release(appid) {
+            self.appearances.remove(&appid);
         }
     }
 
@@ -2228,93 +2203,65 @@ impl WireWorld {
         self.visual_appids.insert(object, appid);
     }
 
-    /// Every map cell occupied by one VM turf id.
-    pub fn turf_cells(&self, turf: u32) -> Vec<usize> {
-        self.turf_ids.iter().enumerate()
-            .filter_map(|(i, &id)| (id == turf).then_some(i))
-            .collect()
-    }
-
     pub fn set_turf_appid(&mut self, cell: usize, appid: u32) {
         if let Some(id) = self.turf_appids.get_mut(cell) {
             *id = appid;
         }
     }
 
-    pub fn add_dynamic_object(&mut self, object: WireObject) {
-        self.next_object_key = self.next_object_key.max(object.key.saturating_add(1));
-        self.next_object_ref = self.next_object_ref.max(object.reference.saturating_add(1));
-        self.objects.push(object);
-    }
-
-    pub fn remove_dynamic_object(&mut self, object: u32) -> Option<WireObject> {
-        let at = self.objects.iter().position(|o| o.object_id == object)?;
-        Some(self.objects.remove(at))
-    }
-
     /// Targeted turf refresh (`0x00f1`). Each tuple is the flat cell index,
-    /// the new appearance id and the compact area index.
-    pub fn cell_refresh_body(cells: &[(u32, u32, u32)]) -> Vec<u8> {
-        let mut w = Writer::with_capacity(2 + cells.len() * 12);
-        w.u16le(cells.len() as u16);
-        for (cell, _, _) in cells {
-            w.u32le(*cell);
-        }
-        for (_, appid, _) in cells {
-            w.u32le(*appid);
-        }
-        for (_, _, area) in cells {
-            w.u32le(*area);
-        }
-        w.into_vec()
+    /// the new appearance id and the compact area index. The count is a u16,
+    /// so a larger batch is split into several frames. Fugue reads the two id
+    /// columns as RLE streams whose run marker is `0xffffffff`; appearance ids
+    /// and area indices never take that value.
+    pub fn cell_refresh_bodies(cells: &[(u32, u32, u32)]) -> Vec<Vec<u8>> {
+        cells
+            .chunks(u16::MAX as usize)
+            .map(|chunk| {
+                let mut w = Writer::with_capacity(2 + chunk.len() * 12);
+                w.u16le(chunk.len() as u16);
+                for (cell, _, _) in chunk {
+                    w.u32le(*cell);
+                }
+                for (_, appid, _) in chunk {
+                    w.u32le(*appid);
+                }
+                for (_, _, area) in chunk {
+                    w.u32le(*area);
+                }
+                w.into_vec()
+            })
+            .collect()
     }
 
-    /// `0x0008` for one newly visible movable. Stock's add record carries a
-    /// zeroed pixel entry in addition to the four identity arrays; the generic
-    /// boot/move writer omits it, so targeted adds need their own body.
-    pub fn object_add_body(object: &WireObject) -> Vec<u8> {
-        let mut w = Writer::with_capacity(65);
-        w.u8(1); // flags
-        w.u8(0); // new
-        w.u8(1);
-        w.u32le(object.reference).u16le(object.key)
-            .u16le(object.x).u16le(object.y).u16le(object.z);
-        w.u8(1);
-        w.u32le(object.reference).u16le(object.key).u32le(0xffff);
-        w.u8(1);
-        w.u32le(object.reference).u16le(object.key).u8(object.dir);
-        w.u8(1);
-        w.u32le(object.reference).u16le(object.key).u32le(object.appid);
-        w.u8(1);
-        w.u32le(object.reference).u16le(object.key);
-        for _ in 0..4 {
-            w.u16le(0);
-        }
-        // bounds, step, vis_contents, particles and the final tail byte.
-        for _ in 0..5 {
-            w.u8(0);
-        }
-        w.into_vec()
-    }
-
-    /// `0x0008` that retracts one movable by naming it in the `new` array.
-    pub fn object_delete_body(reference: u32, key: u16) -> Vec<u8> {
-        let mut w = Writer::with_capacity(18);
-        w.u8(1); // flags
-        w.u8(1); // new
-        w.u32le(reference).u16le(key);
-        // Nine empty arrays plus the trailing tail byte.
-        for _ in 0..10 {
-            w.u8(0);
-        }
-        w.into_vec()
+    /// Frames that retract deleted records by naming them in the `new` array
+    /// (an A1 on a held record retracts its position; the slot is torn down
+    /// when a later owner arrives with a different key).
+    pub fn delete_frames(table: Table, records: &[(u32, u16)]) -> Vec<(u16, Vec<u8>)> {
+        records
+            .chunks(MAX_RECORDS)
+            .map(|chunk| {
+                let mut w = Writer::with_capacity(12 + chunk.len() * 6);
+                w.u8(1); // flags
+                w.u8(chunk.len() as u8);
+                for &(reference, key) in chunk {
+                    w.u32le(reference).u16le(key);
+                }
+                // Nine empty arrays plus the trailing tail byte.
+                for _ in 0..10 {
+                    w.u8(0);
+                }
+                table_frame(table, w.into_vec())
+            })
+            .collect()
     }
 
     /// Compact `0x0007` for a teleport: X axis and eye only, the flags&0x08
     /// camera extra, then a position/bind-only object array pair. No direction or
     /// appearance change is sent; the client keeps the sprite it already has.
     pub fn teleport_worldstate_body(&self, x: u16, y: u16, z: u16, key: u16) -> Vec<u8> {
-        self.teleport_worldstate_body_with_eye(x, y, z, key, &self.eye_state())
+        let me = SelfRec { reference: self.player.reference, key };
+        self.teleport_worldstate_body_with_eye(x, y, z, me, &self.eye_state())
     }
 
     /// As `teleport_worldstate_body`, with the eye values of the client's bound
@@ -2324,7 +2271,7 @@ impl WireWorld {
         x: u16,
         y: u16,
         z: u16,
-        key: u16,
+        me: SelfRec,
         state: &EyeState,
     ) -> Vec<u8> {
         let mut w = Writer::with_capacity(62);
@@ -2341,15 +2288,17 @@ impl WireWorld {
         w.u16le(x.saturating_sub((view_span.saturating_sub(1)) / 2));
         w.u8(0); // new
         w.u8(1);
-        w.u32le(0).u16le(key).u16le(x).u16le(y).u16le(z);
+        w.u32le(me.reference).u16le(me.key).u16le(x).u16le(y).u16le(z);
         w.u8(1);
-        w.u32le(0).u16le(key).u32le(0xffff);
+        w.u32le(me.reference).u16le(me.key).u32le(0xffff);
         for _ in 0..8 {
             w.u8(0);
         }
         w.into_vec()
     }
 
+    /// The `0x0008` stock sends ahead of a teleport's `0x0007`. Taken from a
+    /// capture; the meaning of its fields is not known, so it is replayed as is.
     pub fn teleport_preamble_body() -> Vec<u8> {
         let mut w = Writer::with_capacity(14);
         w.u8(3).u16le(8);
@@ -2359,30 +2308,28 @@ impl WireWorld {
         w.into_vec()
     }
 
+    /// The `0x006a` stat-panel frame stock sends after a teleport. Taken from a
+    /// capture and replayed literally; its fields are not decoded.
     pub fn teleport_stat_body() -> Vec<u8> {
         vec![8, 1, 1, 0x88, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     }
 
     /// Generate one client's HUD snapshot in this world's id space. Screen atoms
-    /// continue both the appearance allocator and the inview table after the
-    /// boot map objects, which is why stock can place them in `0x0008`.
+    /// take appearance ids from the shared allocator's unused run and their
+    /// refs from the same per-table ref allocator as map movables, so a screen
+    /// obj can never share a ref with a map obj.
     pub fn hud_from_vm(
-        &self,
+        &mut self,
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         client_id: u32,
         previous: Option<&WireHud>,
     ) -> WireHud {
-        let player_key = if self.player.key != 0 { self.player.key } else { self.objects.len() as u16 + 1 };
-        hud_from_vm_with_bases(
-            vm,
-            resources,
-            client_id,
-            previous,
-            self.next_appid(),
-            self.objects.len() as u32,
-            player_key.saturating_add(1),
-        )
+        let appid_base = self.next_appid();
+        let refs = &mut self.refs;
+        hud_from_vm_with(vm, resources, client_id, previous, appid_base, &mut |object, kind| {
+            refs.ensure(Table::for_wire_kind(kind), object)
+        })
     }
 
     pub fn player_appid(&self, dir: u8) -> u32 {
@@ -2465,7 +2412,23 @@ impl WireWorld {
         view: Viewport,
         eye: &EyeState,
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye)
+        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self())
+    }
+
+    /// `0x0007` for one live client: its own mob record is `me`, the ref and key
+    /// that client's `client.mob` holds in the mob table.
+    pub fn worldstate_for(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        dir: u8,
+        initial: bool,
+        view: Viewport,
+        eye: &EyeState,
+        me: SelfRec,
+    ) -> Vec<u8> {
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me)
     }
 
     /// The eye's position as `0x0007` reports it. A map too small to scroll
@@ -2504,7 +2467,7 @@ impl WireWorld {
         initial: bool,
         eye: (u16, u16),
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &self.eye_state())
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &self.eye_state(), self.preview_self())
     }
 
     /// As `worldstate_body_at`, for a runtime-negotiated viewport.
@@ -2518,7 +2481,7 @@ impl WireWorld {
         eye: (u16, u16),
         view: Viewport,
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, view, &self.eye_state())
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, view, &self.eye_state(), self.preview_self())
     }
 
     /// As `worldstate_body_at_with`, but with the bound mob's eye/vision state.
@@ -2532,6 +2495,7 @@ impl WireWorld {
         eye: (u16, u16),
         view: Viewport,
         state: &EyeState,
+        me: SelfRec,
     ) -> Vec<u8> {
         // The initial frame carries the player's base appearance (7), while a
         // movement frame carries the directional one (6/8/9/10).
@@ -2604,11 +2568,11 @@ impl WireWorld {
         // Generation key of the player's mob record. Stock allocates the key
         // after any visible movable records already placed in the inview table;
         // a map with an /obj gets key 2, a bare map gets key 1.
-        let key: u16 = if self.player.key != 0 { self.player.key } else { self.objects.len() as u16 + 1 };
+        let key = me.key;
         w.u8(0); // new
         for array in 0..4 {
             w.u8(1);
-            w.u32le(0).u16le(key);
+            w.u32le(me.reference).u16le(key);
             match array {
                 0 => { w.u16le(x).u16le(y).u16le(z); }
                 1 => { w.u32le(0xffff); }
@@ -2618,7 +2582,7 @@ impl WireWorld {
         }
         if initial {
             w.u8(1);
-            w.u32le(0).u16le(key).u16le(0).u16le(0).u16le(0).u16le(0);
+            w.u32le(me.reference).u16le(key).u16le(0).u16le(0).u16le(0).u16le(0);
             w.u8(0).u8(0).u8(0).u8(0).u8(0);
         } else {
             w.u8(0).u8(0).u8(0).u8(0).u8(0).u8(0);
@@ -2626,16 +2590,35 @@ impl WireWorld {
         w.into_vec()
     }
 
-    /// 0x0008: nearby movable object update. Record ids are the stable per-table
-    /// ids allocated at snapshot time; the frame is split so each array stays
-    /// within its u8 count.
+    /// The first `0x0008` for the objs around `(x, y, z)`. Only the capture
+    /// tests use this; live sends go through `object_frames`.
     pub fn inview_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
         self.inview_body_with(x, y, z, self.viewport())
     }
 
     pub fn inview_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
         let items = self.visible_objects_with(x, y, z, view);
-        self.inview_frames(&items).into_iter().next().unwrap_or_default()
+        Self::object_frames(&items)
+            .into_iter()
+            .next()
+            .map(|(_, body)| body)
+            .unwrap_or_else(|| EMPTY_ARRAYS.to_vec())
+    }
+
+    /// Every frame needed to place `items`. Objs go in `0x0008` (the obj
+    /// table) and mobs in the object arrays of a header-less `0x0007` (flags 0,
+    /// the mob table), each split into complete frames of at most 255 records.
+    pub fn object_frames(items: &[&WireObject]) -> Vec<(u16, Vec<u8>)> {
+        let (mobs, objs): (Vec<&WireObject>, Vec<&WireObject>) =
+            items.iter().copied().partition(|o| Table::for_kind(o.kind) == Table::Mob);
+        let mut out = Vec::new();
+        for body in record_frames(&objs) {
+            out.push(table_frame(Table::Obj, body));
+        }
+        for body in record_frames(&mobs) {
+            out.push(table_frame(Table::Mob, body));
+        }
+        out
     }
 
     /// Boot-only variant of `0x0008`. Stock DD's first inview frame declares
@@ -2657,8 +2640,20 @@ impl WireWorld {
         self.initial_inview_body_for_with(items, self.viewport())
     }
 
+    /// The first boot frame only. A view with more than 255 objs, or with mobs,
+    /// needs the rest of `initial_inview_frames`.
     pub fn initial_inview_body_for_with(&self, items: &[&WireObject], view: Viewport) -> Vec<u8> {
-        let body = self.inview_frames(items).into_iter().next().unwrap_or_default();
+        self.initial_inview_frames(items, view).remove(0).1
+    }
+
+    /// The complete boot object update: the header frame stock sends (with the
+    /// first 255 objs), continuation `0x0008` frames for the rest, then the mob
+    /// records as header-less `0x0007` frames.
+    pub fn initial_inview_frames(&self, items: &[&WireObject], view: Viewport) -> Vec<(u16, Vec<u8>)> {
+        let (mobs, objs): (Vec<&WireObject>, Vec<&WireObject>) =
+            items.iter().copied().partition(|o| Table::for_kind(o.kind) == Table::Mob);
+        let mut frames = record_frames(&objs);
+        let first = if frames.is_empty() { None } else { Some(frames.remove(0)) };
         // Stock's header depends on the camera and map format. A world that
         // fits the view and an isometric world use the short form; other
         // scrolling projections declare the camera extras.
@@ -2669,11 +2664,21 @@ impl WireWorld {
             // without boot HUD records; screen atoms only change the body.
             vec![0x07, 0x03, 0x00, 0x03, 0x00]
         };
-        out.extend_from_slice(body.get(1..).unwrap_or(&[]));
-        if items.is_empty() {
-            out.extend_from_slice(&[0, 0]);
+        match &first {
+            Some(body) => out.extend_from_slice(body.get(1..).unwrap_or(&[])),
+            None => {
+                out.extend_from_slice(&EMPTY_ARRAYS[1..]);
+                out.extend_from_slice(&[0, 0]);
+            }
         }
-        out
+        let mut all = vec![(super::messages::S2C_INVIEW, out)];
+        for body in frames {
+            all.push(table_frame(Table::Obj, body));
+        }
+        for body in record_frames(&mobs) {
+            all.push(table_frame(Table::Mob, body));
+        }
+        all
     }
 
     /// Replace the name cstring in a `0x0026` body. Login identity is only known
@@ -2700,59 +2705,100 @@ impl WireWorld {
     pub fn visible_objects_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<&WireObject> {
         let (ox, oy) = self.origin(x, y, view);
         let (cache_w, cache_h) = view.cache();
-        self.objects.iter()
-            .filter(|o| {
-                let dx = o.x as i32 - ox as i32;
-                let dy = o.y as i32 - oy as i32;
-                dx >= 0 && dy >= 0 && dx < cache_w as i32 && dy < cache_h as i32 && o.z == z
-            })
-            .collect()
+        self.objects.in_rect(ox, oy, cache_w, cache_h, z)
     }
 
-    /// Every `0x0008` frame needed for the given objects. Each of the ten arrays
-    /// is independently u8-counted, so a full view is split into several complete
-    /// frames; chunking each array separately corrupted the stream above 255.
-    ///
-    /// `new` stays empty: `pos` creates the record, and sending both retracts
-    /// the position that follows.
+    /// The map cache rectangle `(origin x, origin y, width, height)` a client
+    /// centred on `(x, y)` holds: the footprint `0x0061` arms.
+    pub fn cache_rect(&self, x: u16, y: u16, view: Viewport) -> (u16, u16, u16, u16) {
+        let (ox, oy) = self.origin(x, y, view);
+        let (cache_w, cache_h) = view.cache();
+        (ox, oy, cache_w, cache_h)
+    }
+
+    /// Raw `0x0008` record frames for `items`, ignoring tables. The capture
+    /// tests use it; live code uses `object_frames`.
     pub fn inview_frames(&self, items: &[&WireObject]) -> Vec<Vec<u8>> {
         if items.is_empty() {
-            let mut w = Writer::new();
-            w.u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0).u8(0);
-            return vec![w.into_vec()];
+            return vec![EMPTY_ARRAYS.to_vec()];
         }
-        const MAX_RECORDS: usize = 255;
-        items
-            .chunks(MAX_RECORDS)
-            .map(|chunk| {
-                let mut w = Writer::new();
-                w.u8(1); // flags
-                w.u8(0); // new: `pos` creates the record
-                w.u8(chunk.len() as u8);
-                for o in chunk {
-                    w.u32le(o.reference).u16le(o.key).u16le(o.x).u16le(o.y).u16le(o.z);
-                }
-                w.u8(chunk.len() as u8);
-                for o in chunk {
-                    w.u32le(o.reference).u16le(o.key).u32le(0xffff);
-                }
-                w.u8(chunk.len() as u8);
-                for o in chunk {
-                    w.u32le(o.reference).u16le(o.key).u8(o.dir);
-                }
-                w.u8(chunk.len() as u8);
-                for o in chunk {
-                    w.u32le(o.reference).u16le(o.key).u32le(o.appid);
-                }
-                w.u8(chunk.len() as u8);
-                for o in chunk {
-                    w.u32le(o.reference).u16le(o.key).u16le(0).u16le(0).u16le(0).u16le(0);
-                }
-                w.u8(0).u8(0).u8(0).u8(0).u8(0);
-                w.into_vec()
-            })
-            .collect()
+        record_frames(items)
     }
+}
+
+/// Header-less object arrays with every count zero.
+const EMPTY_ARRAYS: [u8; 10] = [0; 10];
+
+/// Each of the ten arrays is independently u8-counted.
+pub const MAX_RECORDS: usize = 255;
+
+/// A record update for one table: `0x0008` for objs; for mobs the same arrays
+/// as a `0x0007` with flags 0, which carries no eye prologue. Fugue's model
+/// applies `0x0008` arrays to the obj table and `0x0007` arrays to the mob
+/// table, so a mob sent in `0x0008` would become an obj record.
+fn table_frame(table: Table, body: Vec<u8>) -> (u16, Vec<u8>) {
+    match table {
+        Table::Obj => (super::messages::S2C_INVIEW, body),
+        Table::Mob => {
+            let mut out = body;
+            if let Some(flags) = out.first_mut() {
+                *flags = 0;
+            }
+            (super::messages::S2C_WORLDSTATE, out)
+        }
+    }
+}
+
+/// Complete `0x0008` frames for `items`, at most 255 records each. Splitting
+/// per array instead (one frame's `pos` and the next frame's `dir`) corrupts
+/// the stream, so every frame carries all arrays for its own chunk.
+///
+/// `new` stays empty: `pos` creates the record, and sending both retracts
+/// the position that follows.
+fn record_frames(items: &[&WireObject]) -> Vec<Vec<u8>> {
+    items
+        .chunks(MAX_RECORDS)
+        .map(|chunk| {
+            let mut w = Writer::with_capacity(8 + chunk.len() * 53);
+            w.u8(1); // flags
+            w.u8(0); // new: `pos` creates the record
+            w.u8(chunk.len() as u8);
+            for o in chunk {
+                w.u32le(o.reference).u16le(o.key).u16le(o.x).u16le(o.y).u16le(o.z);
+            }
+            w.u8(chunk.len() as u8);
+            for o in chunk {
+                w.u32le(o.reference).u16le(o.key).u32le(0xffff);
+            }
+            w.u8(chunk.len() as u8);
+            for o in chunk {
+                w.u32le(o.reference).u16le(o.key).u8(o.dir);
+            }
+            w.u8(chunk.len() as u8);
+            for o in chunk {
+                w.u32le(o.reference).u16le(o.key).u32le(o.appid);
+            }
+            w.u8(chunk.len() as u8);
+            for o in chunk {
+                w.u32le(o.reference).u16le(o.key).u16le(0).u16le(0).u16le(0).u16le(0);
+            }
+            w.u8(0).u8(0).u8(0).u8(0).u8(0);
+            w.into_vec()
+        })
+        .collect()
+}
+
+/// The record a live client holds for its own mob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfRec {
+    pub reference: u32,
+    pub key: u16,
+}
+
+/// The minimal-world capture scene, for tests in other modules.
+#[cfg(test)]
+pub(crate) fn capture_world_for_tests() -> WireWorld {
+    tests::capture_world()
 }
 
 #[cfg(test)]
@@ -2783,51 +2829,6 @@ mod tests {
                 2, 28, 0, 2, 8, 0, 0, 0, 3, 0, 0, 0x20, 0, 0,
             ]
         );
-    }
-
-    #[test]
-    fn wire_ref_map_translates_compact_refs() {
-        let world = WireWorld {
-            objects: vec![WireObject {
-                object_id: 501,
-                reference: 1,
-                key: 1,
-                appid: 3,
-                x: 4,
-                y: 5,
-                z: 0,
-                dir: DIR_SOUTH,
-                kind: 0x09,
-            }],
-            player: WireObject {
-                object_id: 700,
-                reference: 0,
-                key: 2,
-                appid: 7,
-                x: 4,
-                y: 5,
-                z: 0,
-                dir: DIR_SOUTH,
-                kind: 0x08,
-            },
-            ..capture_defaults()
-        };
-        let hud = WireHud {
-            placements: vec![WireHudPlacement {
-                object_id: 900,
-                ref_id: 2,
-                key: 3,
-                ver: 3,
-                appid: 8,
-                kind: 2,
-                icon: 11,
-            }],
-            ..WireHud::default()
-        };
-        let map = wire_ref_map(Some(&world), Some(&hud));
-        assert_eq!(map.get(&0), Some(&700));
-        assert_eq!(map.get(&1), Some(&501));
-        assert_eq!(map.get(&2), Some(&900));
     }
 
     #[test]
@@ -2934,12 +2935,10 @@ mod tests {
             view_h: 13,
             turf_appids: vec![0xffff; 144],
             area_appids: vec![(0, 1)],
-            objects: Vec::new(),
             player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
-            appearances: Vec::new(),
             ..capture_defaults()
         };
         let view = world.viewport();
@@ -2959,12 +2958,10 @@ mod tests {
             view_h: 17,
             turf_appids: vec![0xffff; 25 * 32],
             area_appids: vec![(0, 1)],
-            objects: Vec::new(),
             player: WireObject { object_id: 0, reference: 0, key: 1, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
             base_appid: 8,
             player_apps: HashMap::from([(DIR_SOUTH, 8)]),
             client_appid: 4,
-            appearances: Vec::new(),
             ..capture_defaults()
         };
         let view = world.viewport();
@@ -2992,12 +2989,10 @@ mod tests {
             view_h: 15,
             turf_appids: vec![0xffff; 144],
             area_appids: vec![(0, 1)],
-            objects: Vec::new(),
             player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
-            appearances: Vec::new(),
             ..capture_defaults()
         };
         assert_eq!(world.bounds_body(false), world::INIT_BOUNDS_1);
@@ -3042,7 +3037,6 @@ mod tests {
             turf_appids: Vec::new(),
             turf_area_index: Vec::new(),
             area_appids: Vec::new(),
-            objects: Vec::new(),
             player: WireObject {
                 object_id: 0, reference: 0, key: 1, appid: 0,
                 x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
@@ -3050,13 +3044,10 @@ mod tests {
             base_appid: 0,
             player_apps: HashMap::new(),
             client_appid: 0,
-            appearances: Vec::new(),
-            allocated_appid_high: 11,
-            dynamic_appid_base: 6,
-            next_dynamic_appid: 6,
-            reserved_appids: HashSet::new(),
-            next_object_key: 1,
-            next_object_ref: 0,
+            objects: ObjectIndex::default(),
+            appearances: BTreeMap::new(),
+            appids: AppidAllocator::new(6, 11),
+            refs: WireRefs::default(),
             visual_appids: HashMap::new(),
             view_mode: 48,
             tile_w: 32,
@@ -3070,7 +3061,7 @@ mod tests {
         }
     }
 
-    fn capture_world() -> WireWorld {
+    pub(super) fn capture_world() -> WireWorld {
         WireWorld {
             width: 12,
             height: 12,
@@ -3084,7 +3075,7 @@ mod tests {
             // The stock 0x0020 capture carries an all-default-area run.
             turf_area_index: vec![0; 144],
             area_appids: vec![(0, 1)],
-            objects: vec![WireObject {
+            objects: ObjectIndex::from_objects(vec![WireObject {
                 object_id: 1,
                 reference: 0,
                 key: 1,
@@ -3094,7 +3085,7 @@ mod tests {
                 z: 0,
                 dir: DIR_SOUTH,
                 kind: 0x09,
-            }],
+            }]),
             player: WireObject { object_id: 0, reference: 0, key: 2, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
             base_appid: 7,
             player_apps: HashMap::from([
@@ -3104,7 +3095,6 @@ mod tests {
                 (DIR_WEST, 9),
             ]),
             client_appid: 4,
-            appearances: Vec::new(),
             ..capture_defaults()
         }
     }
@@ -3122,13 +3112,127 @@ mod tests {
         // Minimal world: boot high-water 8, HUD screen atom takes 8, so the
         // first journaled turf appearance must be 9, not the HUD's own id.
         let mut world = WireWorld {
-            allocated_appid_high: 8,
+            appids: AppidAllocator::new(6, 8),
             ..capture_defaults()
         };
         assert_eq!(world.reserve_appids([8]), 8);
         assert_eq!(world.next_appid(), 9);
-        assert_eq!(world.alloc_dynamic_appid(), 9);
+        assert_eq!(world.alloc_appid(), 9);
         assert_eq!(world.next_appid(), 10);
+    }
+
+    /// Walk a header-less object-array body the way Fugue's `g3_inview.cpp`
+    /// does and return the record count of each array that is present.
+    fn array_counts(body: &[u8], header: usize) -> Vec<usize> {
+        let mut at = header;
+        let mut counts = Vec::new();
+        // new, pos, bind, dir, appearance, pixel, bounds, step: fixed widths.
+        for width in [0usize, 6, 4, 1, 4, 8, 8, 8] {
+            if at >= body.len() {
+                break;
+            }
+            let n = body[at] as usize;
+            at += 1 + n * (6 + width);
+            counts.push(n);
+        }
+        assert!(at <= body.len(), "array walk ran past the body");
+        counts
+    }
+
+    fn many(n: u32, kind: u8) -> Vec<WireObject> {
+        (0..n)
+            .map(|i| WireObject {
+                object_id: 1000 + i + u32::from(kind) * 10_000,
+                appid: 3,
+                x: (i % 20) as u16,
+                y: (i / 20) as u16,
+                z: 0,
+                dir: DIR_SOUTH,
+                kind,
+                reference: i,
+                key: (i + 1) as u16,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn object_frames_split_above_255_and_route_mobs_to_0007() {
+        let objs = many(300, 0x09);
+        let mobs = many(3, 0x08);
+        let items: Vec<&WireObject> = objs.iter().chain(mobs.iter()).collect();
+        let frames = WireWorld::object_frames(&items);
+        let types: Vec<u16> = frames.iter().map(|(t, _)| *t).collect();
+        assert_eq!(types, vec![0x0008, 0x0008, 0x0007]);
+        // Every frame is complete: all five leading arrays carry the chunk.
+        assert_eq!(array_counts(&frames[0].1, 1)[..6], [0, 255, 255, 255, 255, 255]);
+        assert_eq!(array_counts(&frames[1].1, 1)[..6], [0, 45, 45, 45, 45, 45]);
+        // A mob update is a 0x0007 with flags 0: no eye prologue, so the object
+        // arrays start at byte 1 and address the mob table.
+        assert_eq!(frames[2].1[0], 0);
+        assert_eq!(array_counts(&frames[2].1, 1)[..6], [0, 3, 3, 3, 3, 3]);
+    }
+
+    #[test]
+    fn initial_inview_sends_every_frame() {
+        let mut world = capture_world();
+        world.objects = ObjectIndex::from_objects(many(300, 0x09).into_iter().chain(many(2, 0x08)));
+        let view = world.viewport();
+        let items = world.visible_objects_with(4, 5, 0, view);
+        assert_eq!(items.len(), 302);
+        let frames = world.initial_inview_frames(&items, view);
+        let types: Vec<u16> = frames.iter().map(|(t, _)| *t).collect();
+        assert_eq!(types, vec![0x0008, 0x0008, 0x0007]);
+        // The capture world fits its view, so the boot header is the short form.
+        assert_eq!(frames[0].1[0], 0x01);
+        let total: usize = frames.iter().map(|(_, b)| array_counts(b, 1)[1]).sum();
+        assert_eq!(total, 302);
+        // The single-object capture is unchanged.
+        let single = capture_world();
+        let frames = single.initial_inview_frames(&single.visible_objects(4, 5, 0), single.viewport());
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn offview_and_delete_keep_each_records_key() {
+        let frames = WireWorld::offview_frames(Table::Obj, &[(7, 42)]);
+        assert_eq!(frames.len(), 1);
+        let body = &frames[0].1;
+        assert_eq!(frames[0].0, 0x0008);
+        // flags, new=0, pos=1, then [id u32][key u16][0xffff 0xffff z].
+        assert_eq!(&body[..3], &[1, 0, 1]);
+        assert_eq!(&body[3..7], &7u32.to_le_bytes());
+        assert_eq!(&body[7..9], &42u16.to_le_bytes());
+        assert_eq!(&body[9..13], &[0xff, 0xff, 0xff, 0xff]);
+        let mobs = WireWorld::offview_frames(Table::Mob, &[(1, 2)]);
+        assert_eq!((mobs[0].0, mobs[0].1[0]), (0x0007, 0));
+        let records: Vec<(u32, u16)> = (0..300).map(|i| (i, 1)).collect();
+        assert_eq!(WireWorld::delete_frames(Table::Obj, &records).len(), 2);
+    }
+
+    #[test]
+    fn cell_refresh_splits_at_the_u16_count() {
+        let cells: Vec<(u32, u32, u32)> = (0..70_000).map(|i| (i, 5, 0)).collect();
+        let bodies = WireWorld::cell_refresh_bodies(&cells);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(u16::from_le_bytes([bodies[0][0], bodies[0][1]]), u16::MAX);
+        assert_eq!(u16::from_le_bytes([bodies[1][0], bodies[1][1]]) as usize, 70_000 - u16::MAX as usize);
+        assert_eq!(bodies[1].len(), 2 + (70_000 - u16::MAX as usize) * 12);
+    }
+
+    #[test]
+    fn worldstate_names_the_clients_own_self_record() {
+        let world = capture_world();
+        let view = world.viewport();
+        let eye = world.eye_state();
+        let me = SelfRec { reference: 5, key: 9 };
+        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me);
+        // The movement frame ends with new=0, then pos/bind/dir/appearance,
+        // each one record naming the self ref and key.
+        let record = [5u8, 0, 0, 0, 9, 0];
+        assert_eq!(body.windows(6).filter(|w| *w == record).count(), 4);
+        // The preview player keeps ref 0.
+        let preview = world.worldstate_body(4, 5, 0, DIR_SOUTH, false);
+        assert!(preview.windows(6).any(|w| w == [0, 0, 0, 0, 2, 0]));
     }
 
     #[test]

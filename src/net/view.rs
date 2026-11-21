@@ -105,3 +105,18 @@ impl ClientView {
 fn wire_axis(value: i32) -> u16 {
     value.saturating_sub(1).clamp(0, i32::from(u16::MAX)) as u16
 }
+
+/// Where a connection's view should be, as read from the VM after a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewTarget {
+    /// `client.mob`: the connection's own mob and self record.
+    pub mob: u32,
+    /// The atom the view follows: `client.eye`, else the mob.
+    pub eye: u32,
+    /// Zero-based coordinates of the outermost turf holding the eye, or `None`
+    /// when the eye is in nullspace.
+    pub pos: Option<(u16, u16, u16)>,
+    pub dir: u8,
+    /// `client.view` as a diameter; `(0, 0)` keeps the DMB default.
+    pub view: (u16, u16),
+}

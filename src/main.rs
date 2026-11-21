@@ -454,7 +454,7 @@ fn start_client(
         ("key", text(&login.ckey)),
         ("connection", text("seeker")),
         ("address", text(&login.addr.ip().to_string())),
-        ("computer_id", text("3600859478")),
+        ("computer_id", text(&login.computer_id)),
         ("byond_version", Val::num(516.0)),
         ("byond_build", Val::num(login.build as f32)),
     ] {
@@ -489,6 +489,40 @@ fn start_client(
     }
     Some(client_id)
 }
+/// Resolve an atom a client named in input. Obj (kind 1) and mob (kind 2) refs
+/// go through the table refs this connection holds; a ref it was never sent
+/// resolves to null instead of being read as a raw VM object id, so a client
+/// cannot name arbitrary datums. Turf refs (kind 3) carry wire coordinates on
+/// the clicking mob's z.
+fn wire_atom_val(
+    vm: &Vm<'_>,
+    kind: u8,
+    ref_id: u32,
+    x: u16,
+    y: u16,
+    player: Val,
+    refs: &net::wire::WireRefMap,
+) -> Val {
+    if kind == 3 {
+        let z = vm.field_by_name(player, "z")
+            .filter(|v| v.tag == 0x2a)
+            .map(|v| v.as_f32().round() as i32)
+            .filter(|&z| z >= 1)
+            .unwrap_or(1);
+        return vm.turf_at(x as i32 + 1, y as i32 + 1, z)
+            .map(Val::object)
+            .unwrap_or(Val::null());
+    }
+    let Some(table) = net::ids::Table::for_input_kind(kind) else { return Val::null() };
+    match refs.get(&(table, ref_id)) {
+        Some(&object_id) if vm.objects.borrow().get(object_id as usize).is_some() => Val::object(object_id),
+        _ => Val::null(),
+    }
+}
+
+/// A verb's `src`: kinds `0x08`/`0x00` name the client, and a mob src that is
+/// the connection's own self ref is a client verb shown on the mob. Anything
+/// else must be an atom this connection holds.
 fn verb_ref_val(
     vm: &Vm<'_>,
     kind: u8,
@@ -501,23 +535,7 @@ fn verb_ref_val(
     if kind == 0x08 || kind == 0x00 || (kind == 0x02 && ref_id == self_ref) {
         return client;
     }
-    if kind == 0x02 && player.tag == 0x29 && ref_id == player.data {
-        return player;
-    }
-    // DreamSeeker echoes the compact wire ref, not the VM object id. The map is
-    // built from the world and HUD snapshots that were actually sent.
-    if let Some(&object_id) = refs.get(&ref_id) {
-        if vm.objects.borrow().get(object_id as usize).is_some() {
-            return Val::object(object_id);
-        }
-    }
-    let object = ref_id as usize;
-    if matches!(kind, 0x01 | 0x02 | 0x04) && vm.objects.borrow().get(object).is_some() {
-        Val::object(ref_id)
-    } else {
-        // Turf refs encode coordinates rather than an object id.
-        Val::null()
-    }
+    wire_atom_val(vm, kind, ref_id, 0, 0, player, refs)
 }
 
 /// Read a string value from a `params2list` result by its key.
@@ -649,7 +667,7 @@ fn dispatch_moves(
         };
         match vm.walk_client_mob(client, mob, step.dir) {
             Ok(Some((mob, turf))) => {
-                server.apply_moved_mob(step.connection, mob.data, turf, step.dir);
+                server.apply_moved_mob(vm, step.connection, mob.data, turf, step.dir);
             }
             Ok(None) => {}
             Err(error) => eprintln!("[move] client={client_id} dir={} error: {error}", step.dir),
@@ -686,8 +704,71 @@ fn sync_player_identities(
     }
 }
 
+/// The outermost turf holding `atom`, in wire coordinates. BYOND's eye sees
+/// from the turf a contained mob is inside (a locker, a mech, a body bag);
+/// `None` is nullspace.
+fn outermost_turf(vm: &Vm<'_>, atom: u32) -> Option<(u16, u16, u16)> {
+    let mut current = atom;
+    for _ in 0..64 {
+        match net::wire::live_object_kind(vm, current)? {
+            0x0a => {
+                let (x, y, z) = vm.world.grid.borrow().positions.get(&current).copied()?;
+                if x < 1 || y < 1 || z < 1 {
+                    return None;
+                }
+                return Some(((x - 1) as u16, (y - 1) as u16, (z - 1) as u16));
+            }
+            0x0b => return None,
+            _ => {
+                let loc = vm.field_by_name(Val::object(current), "loc").filter(|v| v.tag == 0x29)?;
+                current = loc.data;
+            }
+        }
+    }
+    None
+}
+
+/// `client.view` as a diameter. TG changes it at runtime (square/widescreen,
+/// zoom); `(0, 0)` keeps the DMB default.
+fn client_view_diameter(vm: &Vm<'_>, client: Val) -> (u16, u16) {
+    let Some(value) = vm.field_by_name(client, "view") else { return (0, 0) };
+    let clamp = |n: f32| -> u16 {
+        if !n.is_finite() || n < 1.0 { 0 } else { (n as u64).min(0x7fff) as u16 }
+    };
+    match value.tag {
+        0x06 | 0x0d => {
+            let text = vm.string_of(value.data).to_ascii_lowercase();
+            let (w, h) = text.split_once('x').unwrap_or((&text, &text));
+            (clamp(w.trim().parse::<f32>().unwrap_or(0.0)), clamp(h.trim().parse::<f32>().unwrap_or(0.0)))
+        }
+        0x2a => {
+            let n = clamp(value.as_f32());
+            (n, n)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Where a client's view should be: its own mob, the eye atom (`client.eye`,
+/// else the mob), and the outermost turf holding the eye. A mob in a container
+/// or in nullspace still has a target, so login never waits on it.
+fn client_view_target(vm: &Vm<'_>, client_id: u32) -> Option<net::view::ViewTarget> {
+    let client = Val::object(client_id);
+    let mob = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)?;
+    let eye = vm.field_by_name(client, "eye").filter(|v| v.tag == 0x29).unwrap_or(mob);
+    let pos = outermost_turf(vm, eye.data);
+    let dir = vm.field_by_name(mob, "dir").map_or(2, |v| v.as_f32() as u8);
+    Some(net::view::ViewTarget {
+        mob: mob.data,
+        eye: eye.data,
+        pos,
+        dir,
+        view: client_view_diameter(vm, client),
+    })
+}
+
 /// Follow each client's bound mob after VM work. Movement sends its own update;
-/// this catches spawn, teleport, z changes and admin jumps.
+/// this catches spawn, teleport, z changes, admin jumps and mob swaps.
 fn sync_client_views(
     vm: &Vm<'_>,
     server: &mut net::server::Server,
@@ -695,8 +776,8 @@ fn sync_client_views(
 ) {
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
-        if let Some((mob, x, y, z, dir, view_w, view_h)) = vm.client_view_target(client_id) {
-            server.resync_view(vm, connection, mob, x, y, z, dir, (view_w, view_h));
+        if let Some(target) = client_view_target(vm, client_id) {
+            server.resync_view(vm, connection, target);
         }
     }
 }
@@ -710,10 +791,7 @@ fn refresh_client_huds(
     resources: &[net::server::ResourceFile],
 ) {
     for (connection, client_id) in server.active_vm_clients() {
-        let Some(world) = server.world() else { continue };
-        let previous = server.client_hud(connection);
-        let hud = world.hud_from_vm(vm, resources, client_id, previous.as_ref());
-        server.update_client_hud(connection, hud);
+        server.refresh_client_hud(vm, resources, connection, client_id);
     }
 }
 
@@ -762,15 +840,24 @@ fn dispatch_verbs(
         if mob_verb && verb.src_kind == 2 && player.tag == 0x29 {
             src = player;
         }
+        // An obj/mob src the connection was never sent resolves to null; stock
+        // only runs verbs on atoms the client can name.
+        if matches!(verb.src_kind, 0x01 | 0x02) && src.tag != 0x29 {
+            eprintln!(
+                "[verb] client={} id={} refused: unknown src ref {:#x} kind {}",
+                verb.client, verb.id, verb.src_ref, verb.src_kind
+            );
+            continue;
+        }
         let args = verb.args.iter().map(|arg| match arg {
             net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
             net::messages::VerbArg::Number(number) => Val::num(*number),
-            net::messages::VerbArg::Atom { kind, ref_id, .. } => verb_ref_val(
+            net::messages::VerbArg::Atom { kind, ref_id, x, y } => wire_atom_val(
                 vm,
                 *kind,
                 *ref_id,
-                verb.self_ref,
-                client,
+                *x,
+                *y,
                 player,
                 &verb.refs,
             ),
@@ -803,20 +890,8 @@ fn mouse_value_val(
         net::messages::MouseValue::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text) },
         net::messages::MouseValue::Number(number) => Val::num(number),
         net::messages::MouseValue::Atom { kind, ref_id, x, y } => {
-            if kind == 0 {
-                return Val::null();
-            }
-            if kind == 3 {
-                let z = vm.field_by_name(player, "z")
-                    .filter(|v| v.tag == 0x2a)
-                    .map(|v| v.as_f32().round() as i32)
-                    .filter(|&z| z >= 1)
-                    .unwrap_or(1);
-                return vm.turf_at(x as i32 + 1, y as i32 + 1, z)
-                    .map(Val::object)
-                    .unwrap_or(Val::null());
-            }
-            verb_ref_val(vm, kind, ref_id, self_ref, client, player, refs)
+            let _ = (self_ref, client);
+            wire_atom_val(vm, kind, ref_id, x, y, player, refs)
         }
     }
 }
@@ -1004,6 +1079,14 @@ fn dispatch_mouse(
                 continue;
             }
         };
+        // A click naming an obj/mob this connection does not hold is dropped
+        // rather than delivered with a null or foreign object.
+        if let net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. } = command.over {
+            if over.tag != 0x29 {
+                eprintln!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}");
+                continue;
+            }
+        }
         let result = call_mouse_proc(
             vm, client_id, player, name, over, location, &control, &params,
         );
@@ -1023,8 +1106,7 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
     for object in updates {
         let client = Val { tag: 0x29, data: object };
         let verbs = net::wire::live_verb_ids(vm, client);
-        let appid = server.alloc_appid();
-        let Some(body) = server.world().and_then(|w| w.client_appearance_with_verbs(&verbs, appid)) else {
+        let Some((appid, body)) = server.client_appearance(&verbs) else {
             continue;
         };
         prepared.push((object, appid, body, verbs));
@@ -1050,21 +1132,16 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
     if !mutations.is_empty() {
         let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
         for mutation in mutations {
-            match &mutation {
-                // Arrow-key movement has already sent its own four frames.
-                MapMutation::Moved { id, .. } if server.take_key_move(*id) => continue,
-                // Placement on creation and detachment on deletion are covered by
-                // the create/delete record; only a later move is a camera change.
-                MapMutation::Moved { from: None, .. } => continue,
-                MapMutation::Moved { to: None, .. } => continue,
-                _ => {}
-            }
             if trace {
                 eprintln!("[journal] {mutation:?}");
             }
+            // The server reads positions from the live VM, so initial placement,
+            // detachment and repeated moves all converge on the current state;
+            // an arrow-key move's own frames are skipped there, not here.
             server.apply_map_mutation(vm, mutation);
         }
     }
+    server.flush_object_deltas();
     server.clear_key_moves();
 }
 
@@ -3243,6 +3320,7 @@ fn run() {
                             ckey: "Guest".to_owned(),
                             addr: "127.0.0.1:0".parse().unwrap(),
                             build: 516,
+                            computer_id: "0".to_owned(),
                         };
                         let _ = start_client(&vm, &login, true, true);
                         vm.drain();
@@ -3265,18 +3343,18 @@ fn run() {
                             // Generate the HUD before releasing the world burst:
                             // `set_vm_player` can send it immediately. Its ids
                             // must continue the current world snapshot.
-                            if let Some(world) = server.world() {
-                                let hud = world.hud_from_vm(&vm, &wire_resources, client_id, None);
-                                server.set_client_hud(login.connection, hud);
-                            }
+                            server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
                             // Stock DD centres the viewport on the client's own
                             // mob, not on the snapshot's pre-login placeholder.
                             // `bind_vm_mob` (below) records that position and
                             // releases a world burst held back until now.
                             if !server.bind_vm_client(login.connection, client_id) {
                                 eprintln!("[net] connection={} gone before client bind", login.connection);
-                            } else if let Some((mob, x, y, z, dir, view_w, view_h)) = vm.client_view_target(client_id) {
-                                server.bind_vm_mob(&vm, login.connection, mob, x, y, z, dir, (view_w, view_h));
+                            } else if let Some(target) = client_view_target(&vm, client_id) {
+                                // A mob in a container binds to the outermost
+                                // turf and one in nullspace to the fallback view,
+                                // so the burst is never held back forever.
+                                server.bind_vm_mob(&vm, login.connection, target);
                             }
                             // The world burst just bound the boot snapshot's
                             // placeholder player. Override it immediately with
