@@ -102,9 +102,25 @@ switch ($Action) {
         "sent $($Keys -join ',')"
     }
     'close' {
-        # Close only the game window (WM_CLOSE); the pager stays untouched.
+        # Close the game window (WM_CLOSE). DreamSeeker keeps its process alive
+        # after that, so end the owning process too once it shows no window at
+        # all; a process still showing another window (the pager, another
+        # game) is left alone.
         $win = Main-Window $ProcId
-        if ($win) { [void][W]::PostMessage($win.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero); "closed '$($win.Title)'" } else { "no window" }
+        if (-not $win) { "no window"; break }
+        $owner = [uint32]0
+        [void][W]::GetWindowThreadProcessId($win.Handle, [ref]$owner)
+        [void][W]::PostMessage($win.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        "closed '$($win.Title)'"
+        for ($i = 0; $i -lt 10; $i++) {
+            Start-Sleep -Milliseconds 300
+            if (-not (Get-Process -Id $owner -ErrorAction SilentlyContinue)) { break }
+            if (-not (Get-Windows ([int]$owner))) {
+                Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue
+                "ended windowless dreamseeker $owner"
+                break
+            }
+        }
     }
     'stop' {
         Stop-Process -Id $ProcId -Force -ErrorAction SilentlyContinue
