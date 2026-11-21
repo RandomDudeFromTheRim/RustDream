@@ -19,8 +19,8 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 86 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1357 PASS=1317 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
@@ -36,7 +36,8 @@ this table, when a change moves any of them.
   `icon2base64()`'s round trip), `/sound` datums, `refcount()`, `shell()` (gated by
   `-trusted`/`-safe`/`-ultrasafe`, default safe as in dd.exe), `text2file`/`file2text`
   with dd.exe's CRLF translation, `world.realtime`/`timeofday`, `step*()` through `Move()`,
-  `locate()` by ref and by tag, `initial()`, engine built-in var defaults.
+  `locate()` by ref and by tag, `initial()`, engine built-in var defaults, `/database`
+  and `/database/query` (SQLite; probe `dbsqlite`, OpenDream `Database/*`).
 - **Native libraries.** `call_ext` loads real 64-bit libraries (`rust_g64.dll` for TG;
   `src/runtime/native.rs`).
 - **/tg/station.** The unmodified DMB boots to MC init with every subsystem initialized.
@@ -86,6 +87,16 @@ VM:
   32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
 - Numeric HTML entities decode as Windows-1252; dd.exe uses the machine's ANSI code page,
   so on a non-1252 machine the two `textmath` HTML checks fail.
+- `/database` (`src/runtime/database.rs`) links a current SQLite; dd.exe embeds 3.7.12.1,
+  so error messages changed since 2012 differ (UNIQUE: "UNIQUE constraint failed: u.v"
+  here, "column v is not unique" on dd.exe) and newer SQL features work here only. A
+  `file` passed to `/database/query` `Add()` becomes `NULL` with a diagnostic (dd.exe
+  writes a blob of its resource reference). A second close of a used database crashes
+  dd.exe; rustyond reports it and carries on.
+- The legacy MySQL built-ins (`_dm_db_*`, opcodes 0xe9-0xf4; Bay, Aurora) are not
+  implemented. dd.exe loads `libmysql.dll` by name at run time and calls 19 functions of
+  its C API (`mysql_init`, `mysql_real_connect`, `mysql_query`, `mysql_store_result`, ...);
+  see the database.rs module notes for what an implementation needs.
 
 Network (details and priorities in `docs/NETWORK-TODO.md`):
 

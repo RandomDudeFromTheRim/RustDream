@@ -295,6 +295,9 @@ impl Vm<'_> {
         if f.objects.borrow().get(v.data as usize).is_none_or(|slot| slot.class_id == DELETED_CLASS) {
             return Ok(());
         }
+        if self.database_store.delete_crashes(v.data) {
+            self.diagnose(f, super::database::SECOND_CLOSE.into());
+        }
         if matches!(kind, 0x08 | 0x09) {
             self.delete_movable(f, v.data);
         } else {
@@ -310,6 +313,7 @@ impl Vm<'_> {
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
         self.regex_store.remove(id);
+        self.database_store.forget(id);
         self.builtin_types.borrow_mut().remove(&id);
         self.savefiles.borrow_mut().remove(&id);
     }

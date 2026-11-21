@@ -954,6 +954,14 @@ impl<'a> Vm<'a> {
                         Err(error) => return Err(format!("json_decode error: {error}")),
                     }
                 }
+                // `_dm_database(src, op, ...)`: the /database built-in procs (database.rs).
+                0x12b => {
+                    let argc = *words.get(pc).ok_or("missing Database argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing Database arguments")?;
+                    let args: Vec<Val> = stack.split_off(start);
+                    stack.push(self.database_op(f, &args)?);
+                }
                 0x13a => {
                     let count = words[pc];
                     pc += 1;

@@ -90,7 +90,7 @@ codebases).
     Aurora (map loading); optional for tg (dreamluau, pathfinder). **L.**
 16. **Legacy stat panels**: `stat()` is unimplemented, `client/Stat` is never called,
     `statpanel` is a stub (goon, bay, vg, cm, aurora). **M.**
-17. **Database**: `/database` (SQLite) and the legacy MySQL `_dm_db_*` built-ins (Bay, Aurora).
+17. **Database**: `/database` (SQLite) is done (`runtime/database.rs`); the legacy MySQL `_dm_db_*` built-ins (Bay, Aurora) remain.
     **L.**
 18. **generator()** (1361 uses), icon Turn/Flip/Blend-short/DrawBox/SwapColor/SetIntensity,
     `newlist()`, `text()`, `set background`. S/M each.

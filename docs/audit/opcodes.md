@@ -47,7 +47,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x0e0 IconBlendSimple | `icon.Blend(icon, fn)` at 1,1 | no arm (stub only; natively intercepted) | missing | rare | S |
 | 0x0e1 IconIntensity | `icon.SetIntensity(r,g,b)` | no arm. TG 1 (stub only) | missing | rare | S |
 | 0x0e2 IconSwapColor | `icon.SwapColor(old,new)` | no arm. TG 1 (stub only) | missing | rare | S |
-| 0x0e9..0x0f4 DB* (12 opcodes: DbNewConnection, DbNewQuery, DbConnect, DbExecute, DbNextRow, DbErrorMsg, DbClose, DbIsConnected, DbRowsAffected, DbRowCount, DbQuote, DbColumns) | legacy `_dm_db_*` MySQL built-ins | no arms | missing | SS13 (old codebases' dbcore) | L |
+| 0x0e9..0x0f4 DB* (12 opcodes: DbNewConnection, DbNewQuery, DbConnect, DbExecute, DbNextRow, DbErrorMsg, DbClose, DbIsConnected, DbRowsAffected, DbRowCount, DbQuote, DbColumns) | legacy `_dm_db_*` MySQL built-ins: dd.exe loads `libmysql.dll` by name at run time and wraps 19 C API calls (`MySql_DBDriver`) | no arms. What an implementation needs is in the `runtime/database.rs` module notes (handlers FUN_10134ee0/FUN_10134f80/FUN_10135010 and the DMDB helpers are not annotated; probing needs a MySQL server) | missing | SS13 (old codebases' dbcore) | L |
 | 0x100 DmsNewKernel | DM Script kernel object | no arm | missing | rare | L |
 | 0x101 DmsParse | DM Script parse | no arm | missing | rare | L |
 | 0x102 DmsExportText | DM Script export | no arm | missing | rare | L |
@@ -55,7 +55,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x104 DmsPrepare | DM Script compile | no arm | missing | rare | L |
 | 0x105 IconDrawBox | `icon.DrawBox(...)` | no arm. TG 1 (stub only); known in RUNTIME-STATUS | missing | rare | S |
 | 0x117 CallLibArgList | `call_ext(lib, fn)(arglist(L))` | no arm | missing | SS13 | S |
-| 0x12b Database | `/database` and `/database/query` procs (SQLite) | no arm. TG 15, all inside the `/database` built-in procs; any TG/SS13 use of `/database` errors | missing | SS13 | L |
+| 0x12b Database | `/database` and `/database/query` procs (SQLite) | `execute.rs` arm calls `runtime/database.rs` (probe `dbsqlite`); see loaders.md for the remaining SQLite-version differences | partial | SS13 | S |
 | 0x135 NonSpanText | `nonspantext(T, chars, start)` (bytes) | no arm | missing | SS13 | S |
 | 0x14c Text2AsciiChar | `text2ascii_char(T, pos)` | no arm | missing | SS13 | S |
 | 0x156 NonSpanTextChar | `nonspantext_char` | no arm | missing | rare | S |

@@ -2852,6 +2852,7 @@ fn run() {
         }
         let mut vm = Vm {
             regex_store: RegexStore::new(strings.as_slice()),
+            database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
                 dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
@@ -3372,6 +3373,7 @@ fn run() {
     if !exec_seq.is_empty() {
         let vm = Vm {
             regex_store: RegexStore::new(strings.as_slice()),
+            database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
                 dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),

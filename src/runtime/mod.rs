@@ -5,6 +5,7 @@ mod arith;
 mod builtins;
 mod client;
 mod colors;
+mod database;
 mod dispatch;
 mod errors;
 mod execute;

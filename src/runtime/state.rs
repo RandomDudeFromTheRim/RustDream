@@ -1725,6 +1725,7 @@ pub(crate) enum Outcome {
 
 pub(crate) struct Vm<'a> {
     pub(crate) regex_store: super::regex::RegexStore,
+    pub(crate) database_store: super::database::DatabaseStore,
     pub(crate) boot_progress: Option<&'a super::progress::BootProgress>,
     pub(crate) icon_store: super::icons::IconStore<'a>,
     pub(crate) icon_field: u32,
