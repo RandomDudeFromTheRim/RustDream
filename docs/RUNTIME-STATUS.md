@@ -2,6 +2,42 @@
 
 ## START HERE (current state, 2026-11-21)
 
+**Update 2026-11-21 (review pass over `mofferslopfactory`, merged to main):** a review of
+the collaborators' branch found VM, network, state and tooling bugs; they are fixed on
+`fix/mofferslop-review` together with the branch itself. Highlights:
+- VM: `%%=`, `refcount()` (now walks reachable references; TG's GC check holds),
+  every `matrix()` form and post-multiplied transforms, savefile slot leaking into later
+  `<<`, `shell()` gated by `-trusted`/`-safe`/`-ultrasafe` (default safe, like dd.exe),
+  step/walk speed opcodes, pixel `bounds()`, real `filter()` objects, typepath var access,
+  `del()` running `Del()` and deleting datums, text2file/file2text CRLF translation,
+  built-in datum `type`/`vars`, rectangular `world.view` and `icon_size`, and
+  `map_format` (TG now reads SIDE_MAP; it read TOPDOWN before).
+- Network: no per-call world copies, all inview frames sent (not just 255 movables),
+  per-table refs, client input limited to refs the connection holds, per-client self
+  records, one appearance-id allocator, gated deltas. Worlds without a `/client` type
+  get a built-in client; `/mob/Login`'s default placement follows dd.exe (map-order
+  scan with `Move()`, only for mobs with a client).
+- State: the map journal is off unless serving and indexed (it was quadratic during a
+  headless boot), DMI export covers every state, direction keys go through
+  `/client/North..` and `/client/Move`, shrinking `maxx`/`maxy` deletes the cut turfs.
+- Live client: `tests/live` drives a stock DreamSeeker; on rustyond it now matches dd.exe
+  (map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb).
+  TG served to DreamSeeker shows the lobby, HUD, statpanel tabs and tgui chat; the Status
+  tab stays on "Loading…".
+
+Results on the merged branch: differential suite (fresh oracles)
+`checks=1324 PASS=1284 FAIL=0 N-A=40` (38 both-error rows, 2 controlflow DRIVER rows);
+`cargo test --release` 84/84; OpenDream corpus 327 (from 317, no regressions); icon and
+resource harnesses pass; headless TG boot reaches MC init at tick 609 in about 80 s,
+where the collaborators' original branch tip was still before MC at the 400 s wall limit.
+
+Known gaps left: `shell()` still blocks the whole VM; `walk*` never moves; `del(list)` is a
+no-op; `refcount` misses outer operand stacks and, on large worlds, counts heap
+references from a snapshot up to 20 walk-times old (real reference counting would make it
+exact and O(1)); matrix `Interpolate` on sheared and flipped
+matrices differs from dd.exe; DD's mob ref numbering and some appearance flag bits differ
+on the wire (nothing visible); rustyond logs clients in as `Guest`.
+
 **Update 2026-11-21 (live client work):** `--force-weird-route` now parks the
 `/datum/weird_route` launch until `/datum/controller/master/Initialize` has returned.
 Previously a login during MC boot tried to place the forced human before `SSmapping` had

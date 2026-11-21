@@ -60,8 +60,13 @@ The first suite run after that regenerates everything from dd.exe.
 
 ### Expected results
 
-- Differential suite (`run_diff.ps1`, fresh oracles): all checks pass except three N/A ones.
-  dd.exe decodes numeric HTML entities through the Windows ANSI code page, so on a machine
+- Differential suite (`run_diff.ps1`, fresh oracles): no FAIL. N/A rows are only checks
+  where dd.exe and rustyond both raise a runtime error (`ORACLE_ERR`), plus the two
+  `controlflow` DRIVER rows; `docs/RUNTIME-STATUS.md` has the current count. A check where
+  dd.exe errors but rustyond returns a value is a FAIL, not N/A.
+- Live client (`tests/live`): a stock DreamSeeker on rustyond shows what it shows on dd.exe.
+  This is the only check that opens a real client; run it after network changes.
+- On a machine whose code page isn't Windows-1252: dd.exe decodes numeric HTML entities through the Windows ANSI code page, so on a machine
   whose code page isn't Windows-1252 (Cyrillic, for example) the two `textmath` HTML checks
   differ from rustyond. That's a known rustyond gap (it assumes Latin-1), not a broken
   oracle.
