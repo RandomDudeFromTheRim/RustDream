@@ -59,7 +59,7 @@ u32 total_string_bytes
 - `turf_instance` / `area_instance` are **instance-table indices**, not class ids (see
   Instances). `extra` is `0xFFFF` in files seen so far; extra objects are in the
   map-additional block.
-- `total_string_bytes` equals `sum(len + 1)` over the string table (tgstation: 12,751,262).
+- `total_string_bytes` equals `sum(len + 1)` over the string table (tgstation: 11,637,348).
   The discovery code uses it to validate a candidate string table.
 
 ## Classes
@@ -83,7 +83,7 @@ longer by:
 - `+24` when the transform flag byte at `+0x52+shift` is non-zero,
 - `+80` when the colour-matrix flag byte at `+0x53+shift` is non-zero.
 
-Entry sizes on tgstation: 88 x 48,684, 112 x 84, 92 x 13, 168 x 2; the walk lands exactly on
+Entry sizes on tgstation: 88 x 46,160, 112 x 78, 92 x 13, 168 x 1; the walk lands exactly on
 the mobtype count. Fields the parser reads:
 
 | offset (add `shift` from `+0x1A` on) | type | field |
@@ -92,7 +92,7 @@ the mobtype count. Fields the parser reads:
 | `+0x04` | u32 | parent (class id) |
 | `+0x08` | u32 | objName (string id) |
 | `+0x0C` | u32 | description |
-| `+0x10` | u32 | icon (string id) |
+| `+0x10` | u32 | icon (a resource id; it does not index the string table, so don't decode it as a string) |
 | `+0x14` | u32 | iconState (string id) |
 | `+0x18` | u8 | dir |
 | `+0x19` | u8 | dmSpecialType (`0x0F` inserts 4 bytes) |
@@ -102,7 +102,7 @@ the mobtype count. Fields the parser reads:
 | `+0x46` | u32 | **var_list** (own-variable defaults) list id |
 | `+0x4E` | f32 | layer |
 | `+0x52` / `+0x53` | u8 / u8 | transform / colour-matrix present flags |
-| `+0x54` | u32 | class-local var table (string ids paired with values; tgstation keeps `screen_loc`, `plane`, `glide_size` here) |
+| `+0x54` | u32 | class-local var table (usually `0xFFFF` on tgstation) |
 
 (`initialized_vars` is read from the same `+0x42` word as `overrides`.)
 
@@ -115,7 +115,7 @@ plus 4 when `dmSpecialType == 0x0F` (again `shift`):
 |---|---|---|
 | `+0x00`, `+0x02`, `+0x04` | u16 | name, parent, objName |
 | `+0x06` | u16 | description |
-| `+0x08`, `+0x0A` | u16 | icon, iconState |
+| `+0x08`, `+0x0A` | u16 | icon (resource id), iconState (string id) |
 | `+0x0C` | u8 | dir |
 | `+0x0D` | u8 | dmSpecialType |
 | `+0x1C+shift` | u32 | atom flags word (`& 0xFF`: opacity/density) |
@@ -139,12 +139,13 @@ those.
 Walk the class chain root to leaf; for each class apply its `var_list` pairs, then its
 `overrides`, so a child wins:
 
-- `var_list`: pairs `(varsTableIndex, 0)`; the value comes from the vars table entry
-  (`/obj/five` has `[67,0, 68,0, 69,0, 70,0, 71,0]`).
+- `var_list`: pairs `(varsTableIndex, flag)` with flag 0 or 1; the value comes from the vars
+  table entry (`/obj/five` in a probe has `[67,0, 68,0, 69,0, 70,0, 71,0]`; tgstation's
+  `/datum/controller/subsystem/ticker` has `[1429,0, 1430,0, ...]`).
 - `overrides`: `u32 varId` followed by DM value words (see Value words), repeated:
   `[51369, 0x20, 2113,  2540, 0x3E, 9491,  6690, 0x2A, 0x3F80, 0]` is
   `abstract_type = /datum/config_entry/keyed_list`, `x = <typepath>`, `cooldown = 1.0`.
-  Only 6 tgstation classes have one.
+  Most tgstation classes have one (37,283 of 46,252).
 
 ## Mob types
 
@@ -157,7 +158,7 @@ count * { id class, id key, u8 sight_flags
 For an extended entry the effective `sight` is `sight_flags & 0x7F` (`0xBC` in the file is
 stock's `0x3C`); the `0x80` bit only marks that the extra fields are present. BYOND keeps
 `sight`, `see_in_dark` and `see_invisible` here rather than in any class var list.
-tgstation has 870 entries. A mob instance's `value` (see Instances) indexes this table.
+tgstation has 696 entries. A mob instance's `value` (see Instances) indexes this table.
 
 ## Strings
 
@@ -183,7 +184,7 @@ bytes[len]         no terminator; byte i is  b ^ key_i, key_0 = (data_pos - base
   UTF-8.
 - NQCRC is MSB-first CRC-32 with polynomial `0xAF`:
   `hash = (hash << 8) ^ table[(hash >> 24) ^ byte]`.
-- Checks: `sum(len + 1) == total_string_bytes`. tgstation: 385,867 strings, 12,751,262
+- Checks: `sum(len + 1) == total_string_bytes`. tgstation: 351,695 strings, 11,637,348
   bytes.
 
 ## Lists
@@ -219,7 +220,7 @@ id args              list id
 ```
 
 - A proc whose `name` id is null (`0xFFFF`) is a compiler-generated initialiser; tgstation
-  has 14,190 of them.
+  has 14,099 of them.
 - `set waitfor = 0` was pinned by diffing two dmbs that differ only by that line: the flags
   byte changes from `0x04` to `0x00`. The runtime then schedules the proc as an independent
   task and returns to the caller at once.
@@ -238,7 +239,7 @@ var_count * { u8 type, u32 value, id name }
   strings, class id for typepaths); `name` is a string id.
 - A global is addressed by its vars-table index (`GetVar global[10]`).
 - The trailer is a list id of pairs `(globalVarIndex, mode)` naming the global initialisers
-  to run at boot (tgstation: list 179546 with 3,364 pairs of mode 1 and 75 of mode 3).
+  to run at boot (tgstation: a list of 3,239 pairs, 3,164 of mode 1 and 75 of mode 3).
 - Classes refer to this table through `var_list` pairs.
 
 ## sb7
@@ -248,7 +249,7 @@ id count
 count * id           proc ids
 ```
 
-15 entries on tgstation. They are procs with null names holding constant initialisers
+1 entry on tgstation. They are procs with null names holding constant initialisers
 (list literals, `view(...)`), run during global initialisation.
 
 ## Instances
@@ -271,7 +272,7 @@ count * { u16 delta, id instance }
 
 `delta` is the distance from the previous entry's cell index (a running sum gives the cell
 index, same ordering as the grid). The instance id names the extra object (an obj or mob
-placed on that cell). tgstation: 7,308 entries.
+placed on that cell). tgstation: 7,364 entries.
 
 ## World block
 
@@ -333,20 +334,22 @@ prints every boundary found.
 
 ## Reference: tgstation.dmb
 
-61,088,080 bytes, `world bin v516`, `min compatibility v516 516`, flags `0x61E6050D`.
+A 54,432,265-byte build: `world bin v516`, `min compatibility v516 516`, flags
+`0x61E6050D`. Counts change with every tgstation revision; the structure doesn't.
 
 ```
-grid         255 x 255 x 1 (65,025 cells), ends 0x7C1C
-total_string_bytes @0x7C1C = 12,751,262
-classes      48,783 @ 0x7C20
-mobtypes        870 @ 0x420600
-strings     385,867 @ 0x4238FE
-lists       179,782 @ 0x10AADEF
-procs        89,050 @ 0x36CE66B
-vars         60,632 @ 0x39705F8
-sb7              15 @ 0x39F5998
-instances    27,013 @ 0x39F59D8, ending 0x3A30F89
-map extras    7,308 entries; 137,358 map objects once built
+grid           255 x 255 x 1 (65,025 cells)
+total_string_bytes @0x7CC5 = 11,637,348
+classes         46,252 @ 0x7CC9 (entries end 0x3E9FC1)
+mobtypes           696 @ 0x3E9FC1
+strings        351,695 @ 0x3EC88D (entries from 0x3EC891, NQCRC at 0xF5B8C4)
+lists          163,936 @ 0xF5B8C8
+procs           80,336 @ 0x30C37AC
+vars            55,731 @ 0x33237EF
+sb7                  1 @ 0x339DF42
+instances       26,314 @ 0x339DF4A, ending 0x33D7C68
+map additional   7,364 entries; the built map has 72,418 objects
+world           mob index 678 (/mob/dead/new_player), view 15x15, icon size 32x32, map_format 2
 ```
 
 ## Reproducing a finding
