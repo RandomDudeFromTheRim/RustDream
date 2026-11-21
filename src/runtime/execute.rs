@@ -9,6 +9,16 @@ use crate::opcodes::{opcode, OpKind};
 /// Split a `shell()` command into an executable and arguments. dd.exe starts
 /// the executable directly, so a missing program returns null instead of a
 /// shell's exit status. Quoted executables/arguments stay single tokens.
+/// `x % y` and `x %= y`: dd.exe truncates both operands to integers first
+/// (5.5 % 2 is 1, -7.5 % 2 is -1).
+fn int_mod(x: f32, y: f32) -> Val {
+    let (a, b) = (x as i64, y as i64);
+    if b == 0 {
+        return Val::num(super::pure::DEFAULT_NAN);
+    }
+    Val::num((a % b) as f32)
+}
+
 fn split_shell_command(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -1405,7 +1415,7 @@ impl<'a> Vm<'a> {
                                     0x3f => x - y,
                                     0x40 => x * y,
                                     0x41 => x / y,
-                                    0x42 => x % y,
+                                    0x42 => int_mod(x, y).as_f32(),
                                     _ => x.powf(y),
                                 })
                             }
@@ -1418,7 +1428,7 @@ impl<'a> Vm<'a> {
                             0x3f => x - y,
                             0x40 => x * y,
                             0x41 => x / y,
-                            0x42 => x % y,
+                            0x42 => int_mod(x, y).as_f32(),
                             _ => x.powf(y),
                         })
                     };
@@ -2210,14 +2220,6 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let x = v.as_f32();
                     let r = 1.0 / x;
-                    stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
-                }
-                0x177 => {
-                    // a %%% b: float modulo that keeps the sign of the divisor,
-                    // unlike %% which truncates toward zero.
-                    let b = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let a = stack.pop().unwrap_or(Val::null()).as_f32();
-                    let r = if b == 0.0 { f32::NAN } else { a - (a / b).floor() * b };
                     stack.push(Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r }));
                 }
                 0x178 => {
@@ -3285,7 +3287,7 @@ impl<'a> Vm<'a> {
                         stack.push(Val::num((x / n + 0.5).floor() * n));
                     }
                 }
-                0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e => {
+                0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x177 => {
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
                     let receiver = f.cache.get();
@@ -3323,6 +3325,15 @@ impl<'a> Vm<'a> {
                         ).unwrap_or_else(|| "type mismatch".into());
                         return Err(error);
                     }
+                    if matches!(op, 0x49 | 0x177) {
+                        let symbol = if op == 0x49 { "%=" } else { "%%=" };
+                        let probe = if op == 0x49 { "%" } else { "%%" };
+                        if let Some(rule) = self.arith_rule(probe, a, b) {
+                            if let Some(error) = self.arith_error(f, symbol, a, b, &rule) {
+                                return Err(error);
+                            }
+                        }
+                    }
                     if self.debug.assign && self.copy_seen.get() < 600 {
                         if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
@@ -3345,7 +3356,13 @@ impl<'a> Vm<'a> {
                             0x46 => Val::num(x - y),
                             0x47 => Val::num(x * y),
                             0x48 => Val::num(x / y),
-                            0x49 => Val::num(x % y),
+                            // %= works on integers (dd.exe: 5.5 %= 2 is 1); %%= is an
+                            // exact fmod that keeps the dividend's sign.
+                            0x49 => int_mod(x, y),
+                            0x177 => {
+                                let r = x % y;
+                                Val::num(if r.is_nan() { super::pure::DEFAULT_NAN } else { r })
+                            }
                             0x4a => Val::num(((x as i64) & (y as i64)) as f32),
                             0x4b => Val::num(((x as i64) | (y as i64)) as f32),
                             0x4c => Val::num(((x as i64) ^ (y as i64)) as f32),
