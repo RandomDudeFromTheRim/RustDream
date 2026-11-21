@@ -20,9 +20,9 @@ this table, when a change moves any of them.
 |---|---|
 | `cargo build --release` | 0 warnings |
 | `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| Differential suite (`run_diff.ps1`) | `checks=1339 PASS=1299 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 1076 after 156 s on a shared, loaded machine; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
@@ -79,6 +79,13 @@ VM:
 - The `findtext` family ignores negative `Start`/`End`.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
+- A verbs list iterates oldest-first; dd.exe's iterates newest-first. A class's `verbs`
+  default lacks the entries dd.exe lists for verb overrides (`/mob/sub/x()` overriding
+  `/mob/verb/x`); verb dispatch matches an override to its base verb (`verbaccess` probe).
+- `world.cpu`/`world.map_cpu` are the last tick period's measured share; dd.exe's
+  averaging is not pinned. `world.Profile()` returns null.
+- A `set background` proc parks for the same tick when its 50 ms slice runs out; whether
+  dd.exe ever defers it to the next tick is not pinned.
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and

@@ -348,9 +348,6 @@ impl<'a> Vm<'a> {
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
             }
-            if budget > 50_000_000 {
-                return Err(format!("instruction budget exceeded at pc {pc}"));
-            }
             let here = pc;
             let op = words[pc];
             if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
@@ -716,6 +713,9 @@ impl<'a> Vm<'a> {
                 }
                 0x0f8 => {
                     pc = *words.get(pc).unwrap_or(&0) as usize;
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x0f9 => {
                     let l = *words.get(pc).unwrap_or(&0) as usize;
@@ -723,12 +723,18 @@ impl<'a> Vm<'a> {
                     if f.flag {
                         pc = l;
                     }
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x0fa => {
                     let l = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     if !f.flag {
                         pc = l;
+                    }
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
                     }
                 }
                 0x0fb => {
@@ -907,6 +913,9 @@ impl<'a> Vm<'a> {
                     let dest = *words.get(pc).ok_or("missing try jump label")? as usize;
                     self.leave_tries(f, dest);
                     pc = dest;
+                    if op == 0x12f && self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x130 | 0x131 | 0x151 | 0x152 => {
                     let end = stack.pop().unwrap_or_else(Val::null);

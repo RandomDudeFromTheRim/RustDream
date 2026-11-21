@@ -549,6 +549,10 @@ impl<'a> Vm<'a> {
             tries: Vec::new(),
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
+            loop_slice: LoopSlice::new(
+                self.procs.get(idx).is_some_and(ProcInfo::is_background),
+                self.world.loop_budget,
+            ),
         };
         self.call_stack.borrow_mut().push(idx);
         self.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));

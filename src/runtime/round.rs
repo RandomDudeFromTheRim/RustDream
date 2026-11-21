@@ -70,6 +70,7 @@ impl Vm<'_> {
                 for _ in 0..simulate {
                     self.advance_tick();
                     self.drain();
+                    self.run_world_tick();
                     if read_state() != (3.0, true) {
                         return Err(format!(
                             "ticker left playing state at tick {}: {:?}",
@@ -84,6 +85,7 @@ impl Vm<'_> {
                 );
                 return Ok(());
             }
+            self.run_world_tick();
             self.advance_tick();
         }
         Err(format!(

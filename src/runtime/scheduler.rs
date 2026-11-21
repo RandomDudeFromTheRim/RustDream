@@ -403,6 +403,10 @@ impl<'a> Vm<'a> {
             self.call_stack.borrow_mut().push(c.proc);
             self.trace.borrow_mut().push(super::errors::TraceFrame::of(c.proc, &c.f));
             self.suspended.set(false);
+            // A background frame gets a fresh slice and deadline each time it resumes.
+            if c.f.loop_slice.background {
+                c.f.loop_slice = super::state::LoopSlice::background_now();
+            }
             // Suspended outer frames' `try` blocks still cover this frame's callees.
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
             let saved_tries = self.open_tries.replace(outer_tries);

@@ -78,6 +78,11 @@ $seqSpecs = @{
         'tr3' = @('sp_go')
         'tr4' = @('sp_go', 'sp_get')
     }
+    'loopbudget' = @{
+        't1' = @('lb_go', 'lb_get')
+        't3' = @('w_go', 'w_get')
+        't4' = @('b_go', 'lb_get')
+    }
     'worldstate' = @{
         'sleep_time' = @('measure', 'read_measurement', 'read_measurement', 'read_measurement')
     }
