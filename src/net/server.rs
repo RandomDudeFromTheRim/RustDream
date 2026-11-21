@@ -1647,6 +1647,90 @@ impl Server {
         }
     }
 
+    /// Send `0x00f0` for every object whose animate() step list changed. Each step's
+    /// before and after appearances are built from the VM's recorded fields, interned
+    /// and sent (`0x0026`) ahead of the frame, as DD's sender does. Only map objs and
+    /// mobs that a client holds as records are covered.
+    pub fn send_animations(&mut self, vm: &Vm<'_>, updates: Vec<crate::runtime::animate::AnimUpdate>) {
+        use super::animate::{animate_body, WireAnimStep, S2C_ANIMATE};
+        if updates.is_empty() {
+            return;
+        }
+        let config = Arc::clone(&self.config);
+        for update in updates {
+            let object = update.object;
+            if update.steps.is_empty()
+                && let Some(world) = self.world.as_mut()
+            {
+                for old in super::animate::retain_appids(object, Vec::new()) {
+                    world.release_appearance(old);
+                }
+            }
+            let kind = match live_object_kind(vm, object) {
+                Some(0x08) => 3u8,
+                Some(0x09) => 2u8,
+                _ => {
+                    super::animate::note_unsent("turf, area, image, client and filter targets");
+                    continue;
+                }
+            };
+            let Some(world) = self.world.as_mut() else { return };
+            // The step's recorded fields stand in for the live ones while its body is built.
+            let mut intern = |fields: &crate::runtime::animate::StepFields| -> Option<u32> {
+                let saved = {
+                    let mut objects = vm.objects.borrow_mut();
+                    let slot = objects.get_mut(object as usize)?;
+                    std::mem::replace(&mut slot.fields, fields.clone())
+                };
+                let body = map_appearance_body(vm, &config.resources, object, 0);
+                if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
+                    slot.fields = saved;
+                }
+                Some(world.intern_appearance(body?).0)
+            };
+            let mut steps = Vec::with_capacity(update.steps.len());
+            let mut appids = Vec::with_capacity(update.steps.len() * 2);
+            for step in &update.steps {
+                let (Some(from), Some(to)) = (intern(&step.from), intern(&step.to)) else { continue };
+                appids.push(from);
+                appids.push(to);
+                steps.push(WireAnimStep {
+                    from,
+                    to,
+                    time: step.time,
+                    loops: step.loops,
+                    easing: step.easing,
+                    flags: step.flags,
+                    delay: (step.start - update.now) as f32,
+                    seq: step.seq,
+                    tag: step.tag,
+                    command: step.command.clone(),
+                    slice: 0.0,
+                });
+            }
+            for old in super::animate::retain_appids(object, appids) {
+                world.release_appearance(old);
+            }
+            let Some(world) = self.world.as_ref() else { return };
+            for c in &mut self.clients {
+                if !c.sent_refresh {
+                    continue;
+                }
+                if c.self_mob == Some(object) {
+                    super::animate::note_unsent("a client's own mob");
+                    continue;
+                }
+                let Some(&(table, reference)) = c.held_by_object.get(&object) else { continue };
+                let Some(key) = c.held.get(&(table, reference)).map(|h| h.key) else { continue };
+                for step in &steps {
+                    c.ensure_appid(world, step.from);
+                    c.ensure_appid(world, step.to);
+                }
+                c.send(S2C_ANIMATE, &animate_body(kind, reference, key, &steps));
+            }
+        }
+    }
+
     /// Re-send the `0x0011` definitions for a refreshed appearance. Stock DD's
     /// appearance sender calls ServerSendVerbMsg for every verb id before it
     /// writes the id into the `0x0026` record, so every runtime `verbs` change

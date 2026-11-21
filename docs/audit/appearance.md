@@ -64,8 +64,7 @@ appearances (Fugue `render/scene.cpp`).
 | color/alpha read-back | colour stored as RGB and read back as `#rrggbb`; alpha is the colour's alpha byte; luminosity clamped 0-7, alpha 0-255 | stored as assigned | unverified | SS13 | M |
 | large-id class overrides | plane, alpha, color, blend_mode, pixel_w/z, filters, render_*, vis_flags, icon_w/z from the class | listed as dropped in large-id DMBs, not re-checked (`docs/RUNTIME-STATUS.md:82`) | unverified | TG | M |
 | icon_size | glide, slide and maptext defaults follow world.icon_size | 32-px assumption in glide/slide; maptext dims from template (`RUNTIME-STATUS.md:85`) | partial | SS13 | M |
-| animate() | sets the vars to their final values at once and sends `0x00f0` steps (from/to appids, time, loop, easing, flags, delay, tag) to clients | opcode 0x128 pops its args and returns null: no frame, vars unchanged (`src/runtime/execute.rs:1535-1539`) | missing | TG, client | L |
-| animate end state | "This change will take place immediately" (DM ref) | not applied, so DM code reading alpha/transform after animate sees the old values | missing | TG | M |
+| animate() frames | sends `0x00f0` steps (from/to appids, time, loop, easing, flags, delay, tag) to every client that sees the target, and again when it comes into view | `Server::send_animations` covers map objs/mobs a client holds as records; no frame for screen atoms, the client's own mob, turfs, areas, images, client.color or filters, nor on entering view; layout not compared with a capture | partial | TG, client | M |
 | flick | `0x00c7` + `0x006c` for the atom | sent for screen atoms and held map records (`server.rs:1586`) | unverified | client | - |
 | images | client.images adds send `0x0033`, var changes `0x0035`, removal/deletion `0x0034`; override sets word bit 0x40000; image.loc attaches | none sent | missing | TG, client | L |
 | vis_contents | turf: `0x00d8`; movable: the inview visContents array | not sent | missing | TG (multi-z, emissives), client | L |
@@ -88,7 +87,7 @@ appearances (Fugue `render/scene.cpp`).
 | ISOMETRIC bounds | extent in Y shrinks to half a tile for isometric (Map_IsRectOutsideViewBounds) | only camera extras special-case it | unverified | rare | M |
 | eye step size | eye descriptor step size | world tile width (`wire.rs:2520`) | unverified | client | S |
 
-Counts: 52 rows; missing 20, wrong 13, partial 9, unverified 10 (flick is listed for
+Counts: 51 rows; missing 18, wrong 13, partial 10, unverified 10 (flick is listed for
 completeness). Checked OK: name, icon and icon_state ordinals, dir, pixel offset order (x, y, w,
 z), glide_size on live bodies, blend_mode, plane (int16, FLOAT_PLANE-relative), render_source /
 render_target order, screen_loc (including `null` hiding), invisibility byte, screen-list diff

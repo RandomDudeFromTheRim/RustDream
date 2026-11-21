@@ -1,0 +1,809 @@
+//! `animate()` (opcodes 0x128 Animate and 0x129 NullAnimate).
+//!
+//! Behaviour from the DM reference ("animate proc"), DD's animation code (the step list
+//! an object carries and the `0x00f0` message built from it) and the `animate` probe:
+//!
+//! - The opcode gets one argument list. Named entries are vars or the named parameters
+//!   (`time`, `loop`, `easing`, `flags`, `delay`, `tag`, `command`, `appearance`, `space`);
+//!   unnamed entries are, in order, the object, an optional var source (a list, an
+//!   appearance or a mutable appearance), then time, loop, easing, flags and delay.
+//! - Only appearance vars that the client can animate are accepted; any other name is
+//!   `bad arg name 'x'` before anything changes.
+//! - The vars take their final values at once, through the normal var write. With
+//!   `ANIMATION_RELATIVE`, numbers add, `transform` multiplies (current then new) and
+//!   `color` multiplies.
+//! - Leaving out the object continues the last animated object's sequence, across procs.
+//!   If that object is gone the call fails with `nothing to animate`.
+//! - Each call records a step: the appearance before and after it, time, loop, easing,
+//!   flags, start time, sequence id, tag and command. The net loop turns an object's
+//!   step list into a `0x00f0` frame for every client that holds the object.
+
+use super::state::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub(crate) const ANIMATION_END_NOW: u32 = 0x1;
+pub(crate) const ANIMATION_PARALLEL: u32 = 0x4;
+pub(crate) const ANIMATION_SLICE: u32 = 0x8;
+pub(crate) const ANIMATION_END_LOOP: u32 = 0x10;
+pub(crate) const ANIMATION_RELATIVE: u32 = 0x100;
+pub(crate) const ANIMATION_CONTINUE: u32 = 0x200;
+/// Internal: an earlier sequence was superseded by a later one.
+pub(crate) const STEP_SUPERSEDED: u32 = 0x2000;
+/// Internal: a step carries a client command.
+pub(crate) const STEP_HAS_COMMAND: u32 = 0x1000_0000;
+/// Internal: the sequence holds a step with a command.
+pub(crate) const SEQ_HAS_COMMAND: u32 = 0x0800_0000;
+/// Internal: the sequence was told to stop looping (`ANIMATION_END_LOOP`).
+pub(crate) const SEQ_END_LOOP: u32 = 0x2000_0000;
+/// Internal: the first step of a sequence that supersedes the ones before it.
+pub(crate) const SEQ_HEAD: u32 = 0x4000_0000;
+
+/// The vars animate() accepts (everything else is "bad arg name"). Checked against
+/// dd.exe by the `animate` probe; `glide_size` is rejected there despite the reference.
+const ANIMATABLE: &[&str] = &[
+    "alpha", "color", "transform", "pixel_x", "pixel_y", "pixel_w", "pixel_z", "layer",
+    "maptext", "maptext_x", "maptext_y", "maptext_width", "maptext_height", "luminosity",
+    "infra_luminosity", "invisibility", "icon", "icon_state", "dir", "suffix",
+];
+
+/// Vars that `ANIMATION_RELATIVE` adds to.
+const RELATIVE_NUMBERS: &[&str] = &[
+    "maptext_x", "maptext_y", "maptext_width", "maptext_height", "pixel_x", "pixel_y",
+    "pixel_w", "pixel_z", "luminosity", "layer", "alpha",
+];
+
+/// The recorded fields of a step, nameable outside the runtime.
+pub(crate) type StepFields = Fields;
+
+/// One recorded step. `from`/`to` are the animated object's fields before and after the
+/// step, for the net loop to turn into appearance ids.
+#[derive(Clone, Debug)]
+pub(crate) struct AnimStep {
+    pub(crate) from: Rc<Fields>,
+    pub(crate) to: Rc<Fields>,
+    /// This step's time, in deciseconds.
+    pub(crate) time: f32,
+    /// On a sequence's first step: the sequence's total time.
+    pub(crate) duration: f32,
+    /// On a sequence's first step: the loop count (-1 forever); 1 on later steps.
+    pub(crate) loops: i32,
+    pub(crate) easing: u8,
+    pub(crate) flags: u32,
+    /// World time the step (for a first step, its sequence) starts.
+    pub(crate) start: f64,
+    /// On a sequence's first step: when the sequence ends, or -1 when it loops forever.
+    pub(crate) end: f64,
+    pub(crate) seq: u16,
+    /// Interned tag string id + 1, or 0 for no tag.
+    pub(crate) tag: u32,
+    pub(crate) command: Option<String>,
+}
+
+impl AnimStep {
+    /// Whether this step starts a sequence.
+    pub(crate) fn is_head(&self) -> bool {
+        self.flags & (SEQ_HEAD | ANIMATION_PARALLEL) != 0
+    }
+}
+
+#[derive(Default)]
+struct ObjAnim {
+    created: u32,
+    steps: Vec<AnimStep>,
+}
+
+/// An object whose step list changed since the net loop last looked.
+pub(crate) struct AnimUpdate {
+    pub(crate) object: u32,
+    pub(crate) steps: Vec<AnimStep>,
+    pub(crate) now: f64,
+}
+
+#[derive(Default)]
+struct Registry {
+    /// The last animated object and its creation number (ids are reused).
+    last: Option<(u32, u32)>,
+    objects: HashMap<u32, ObjAnim>,
+    seq: u16,
+    dirty: Vec<u32>,
+    flushes: u32,
+}
+
+thread_local! {
+    /// The VM and the net loop share one thread, like the filter owner table.
+    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
+}
+
+fn debug_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("DM_DEBUG_ANIMATE").is_some())
+}
+
+/// The parsed argument list.
+#[derive(Default)]
+struct Args {
+    object: Option<Val>,
+    vars: Vec<(String, Val)>,
+    source: Option<Val>,
+    time: f32,
+    loops: i32,
+    easing: u8,
+    flags: u32,
+    delay: f32,
+    tag: Option<Val>,
+    command: Option<Val>,
+}
+
+/// Where an animate() call writes and whose sequence it extends.
+#[derive(Clone, Copy)]
+struct Target {
+    /// Object whose vars are written (a filter for `animate(filter, ...)`).
+    write: u32,
+    /// Object that owns the step list (the filter's owner).
+    owner: u32,
+}
+
+impl Vm<'_> {
+    /// Opcode 0x128: `animate(...)` with its argument list.
+    pub(crate) fn animate_op(&self, f: &mut Frame, args: Val, depth: usize) -> Result<(), String> {
+        let parsed = self.animate_args(f, args)?;
+        let saved_cache = f.cache.get();
+        let result = self.animate_apply(f, parsed, depth);
+        f.cache.set(saved_cache);
+        result
+    }
+
+    /// Opcode 0x129: `animate(object)` stops every animation on the object.
+    /// An object that cannot be animated is ignored: the type error belongs to 0x128's
+    /// argument parsing, which this opcode skips.
+    pub(crate) fn null_animate_op(&self, f: &mut Frame, object: Val) -> Result<(), String> {
+        let Ok(target) = self.animate_target(f, object) else { return Ok(()) };
+        REGISTRY.with(|r| {
+            let mut r = r.borrow_mut();
+            r.last = Some((target.owner, self.creation_of(target.owner)));
+            if r.objects.remove(&target.owner).is_some_and(|a| !a.steps.is_empty()) {
+                r.dirty.push(target.owner);
+            }
+        });
+        Ok(())
+    }
+
+    /// Step lists changed since the last call, for the net loop.
+    pub(crate) fn take_animations(&self) -> Vec<AnimUpdate> {
+        let now = self.world.time.get();
+        REGISTRY.with(|r| {
+            let mut r = r.borrow_mut();
+            let mut dirty = std::mem::take(&mut r.dirty);
+            r.flushes = r.flushes.wrapping_add(1);
+            if r.flushes % 256 == 0 {
+                // Forget deleted objects and sequences that have run out; an empty
+                // update lets the net loop release the appearances it kept for them.
+                let objects = self.objects.borrow();
+                let mut gone = Vec::new();
+                for (&id, anim) in r.objects.iter_mut() {
+                    let alive = objects.get(id as usize)
+                        .is_some_and(|slot| slot.class_id != DELETED_CLASS && slot.created == anim.created);
+                    if alive {
+                        remove_sequences(&mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+                    }
+                    if !alive || anim.steps.is_empty() {
+                        gone.push(id);
+                    }
+                }
+                for id in gone {
+                    r.objects.remove(&id);
+                    dirty.push(id);
+                }
+            }
+            dirty.sort_unstable();
+            dirty.dedup();
+            dirty.into_iter().map(|object| AnimUpdate {
+                object,
+                steps: r.objects.get(&object).map(|a| a.steps.clone()).unwrap_or_default(),
+                now,
+            }).collect()
+        })
+    }
+
+    fn creation_of(&self, object: u32) -> u32 {
+        self.objects.borrow().get(object as usize).map_or(0, |slot| slot.created)
+    }
+
+    fn animate_args(&self, f: &Frame, args: Val) -> Result<Args, String> {
+        let mut out = Args::default();
+        if args.tag != 0x28 {
+            return Ok(out);
+        }
+        let lists = f.lists();
+        let items = lists.items(args.data);
+        let mut positional = Vec::new();
+        for item in &items {
+            let named = (item.tag == 0x06).then(|| lists.get(args.data, *item)).flatten();
+            match named {
+                Some(value) => {
+                    let name = self.string_of(item.data);
+                    match name.as_str() {
+                        "time" => out.time = value.as_f32(),
+                        "loop" => out.loops = value.as_f32() as i32,
+                        "easing" => out.easing = value.as_f32() as i32 as u8,
+                        "flags" => out.flags = value.as_f32() as i32 as u32,
+                        "delay" => out.delay = value.as_f32(),
+                        "tag" => out.tag = Some(value),
+                        "command" => out.command = Some(value),
+                        "appearance" => out.source = Some(value),
+                        "Object" => out.object = Some(value),
+                        // The color space for a color step; it changes no var.
+                        "space" => {}
+                        _ => out.vars.push((name, value)),
+                    }
+                }
+                None => positional.push(*item),
+            }
+        }
+        if debug_enabled() {
+            let shown: Vec<String> = items.iter().map(|item| {
+                let value = (item.tag == 0x06).then(|| lists.get(args.data, *item)).flatten();
+                match value {
+                    Some(v) => format!("{}={}", self.render_val(item), self.render_val(&v)),
+                    None => format!("#{:02x}:{}", item.tag, self.render_val(item)),
+                }
+            }).collect();
+            eprintln!("[animate] args [{}]", shown.join(", "));
+        }
+        let mut rest = positional.into_iter();
+        if out.object.is_none() {
+            out.object = rest.next();
+        }
+        let mut rest = rest.peekable();
+        if out.source.is_none()
+            && let Some(next) = rest.peek()
+            && self.is_var_source(f, *next)
+        {
+            out.source = rest.next();
+        }
+        for (i, v) in rest.enumerate() {
+            match i {
+                0 => out.time = v.as_f32(),
+                1 => out.loops = v.as_f32() as i32,
+                2 => out.easing = v.as_f32() as i32 as u8,
+                3 => out.flags = v.as_f32() as i32 as u32,
+                4 => out.delay = v.as_f32(),
+                _ => {}
+            }
+        }
+        // A var list's names are checked like named arguments.
+        if let Some(source) = out.source
+            && source.tag == 0x28
+        {
+            for key in lists.items(source.data) {
+                if key.tag == 0x06 && self.string_of(key.data) != "space" {
+                    let value = lists.get(source.data, key).unwrap_or_else(Val::null);
+                    out.vars.push((self.string_of(key.data), value));
+                }
+            }
+            out.source = None;
+        }
+        Ok(out)
+    }
+
+    /// A list, an appearance or an image-family object in the var-source position.
+    fn is_var_source(&self, f: &Frame, v: Val) -> bool {
+        match v.tag {
+            0x28 => true,
+            super::appearance::APPEARANCE => true,
+            0x29 => f.objects.borrow().get(v.data as usize)
+                .is_some_and(|slot| self.is_image_family(slot.class_id)),
+            _ => false,
+        }
+    }
+
+    /// Resolve an explicit animate() object.
+    fn animate_target(&self, f: &Frame, object: Val) -> Result<Target, String> {
+        if object.tag == 0x29 {
+            let class = f.objects.borrow().get(object.data as usize).map(|slot| slot.class_id);
+            if let Some(class) = class
+                && class != DELETED_CLASS
+            {
+                if self.is_filter(object) {
+                    let owner = self.filter_owner(object).unwrap_or(object.data);
+                    return Ok(Target { write: object.data, owner });
+                }
+                let atom = matches!(f.class_tags.get(class as usize), Some(0x08..=0x0B));
+                if atom || self.is_image_family(class) || self.class_is_client(class) {
+                    return Ok(Target { write: object.data, owner: object.data });
+                }
+                // A datum: dd.exe names its own datum type code.
+                return Err(format!("invalid object type 33:{}", object.data));
+            }
+        }
+        let tag = match object.tag {
+            0x28 => 0x0f,
+            t => t,
+        };
+        Err(format!("invalid object type {tag}:{}", object.data))
+    }
+
+    fn animate_apply(&self, f: &mut Frame, args: Args, depth: usize) -> Result<(), String> {
+        let continue_flag = args.flags & ANIMATION_CONTINUE != 0;
+        let last = REGISTRY.with(|r| r.borrow().last);
+        let last_alive = last.filter(|&(id, created)| {
+            f.objects.borrow().get(id as usize)
+                .is_some_and(|slot| slot.class_id != DELETED_CLASS && slot.created == created)
+        });
+        let (target, mut chain) = match args.object {
+            Some(object) => {
+                let target = self.animate_target(f, object)?;
+                (target, continue_flag && last_alive.is_some_and(|(id, _)| id == target.owner))
+            }
+            None => {
+                let Some((id, _)) = last_alive else {
+                    return Err("nothing to animate".into());
+                };
+                (Target { write: id, owner: id }, true)
+            }
+        };
+        // A filter's own vars go through the filter; everything else must be animatable.
+        if target.write == target.owner {
+            for (name, _) in &args.vars {
+                if !ANIMATABLE.contains(&name.as_str()) {
+                    return Err(format!("bad arg name '{name}'"));
+                }
+            }
+        }
+        if args.tag.is_some() {
+            chain = false;
+        }
+        let tag = match args.tag {
+            Some(v) if v.tag == 0x06 => v.data + 1,
+            Some(v) if v.tag != 0x00 => self.alloc_string(self.render_val(&v)) + 1,
+            _ => 0,
+        };
+        let mut flags = args.flags & !ANIMATION_CONTINUE;
+        if tag != 0 {
+            flags |= ANIMATION_PARALLEL;
+        }
+        let creation = self.creation_of(target.owner);
+        REGISTRY.with(|r| r.borrow_mut().last = Some((target.owner, creation)));
+        if flags & ANIMATION_SLICE != 0 {
+            self.diagnose(f, "animate(): ANIMATION_SLICE is not modelled; the call changes nothing".into());
+            return Ok(());
+        }
+        let has_step = !args.vars.is_empty() || args.source.is_some() || args.time > 0.0;
+        if !has_step {
+            self.animate_stop(target.owner, tag, flags);
+            return Ok(());
+        }
+
+        let from = self.fields_of(target.owner);
+        self.animate_write(f, target, &args, flags, depth)?;
+        let to = self.fields_of(target.owner);
+        if target.write != target.owner {
+            // A filter step changes the filter, which the owner's recorded fields don't
+            // hold; a frame built from them would animate nothing and supersede the
+            // owner's own sequence on the client.
+            return Ok(());
+        }
+        let now = self.world.time.get();
+        let command = args.command.filter(|v| v.tag != 0x00).map(|v| self.render_val(&v));
+        REGISTRY.with(|r| {
+            let mut r = r.borrow_mut();
+            r.seq = r.seq.wrapping_add(1);
+            if r.seq == 0 {
+                r.seq = 1;
+            }
+            let seq = r.seq;
+            let anim = r.objects.entry(target.owner).or_default();
+            if anim.created != creation {
+                *anim = ObjAnim { created: creation, steps: Vec::new() };
+            }
+            let step_time = args.time.max(0.0);
+            let mut step = AnimStep {
+                from: Rc::new(from),
+                to: Rc::new(to),
+                time: step_time,
+                duration: step_time,
+                loops: 1,
+                easing: args.easing,
+                flags: flags & !(ANIMATION_RELATIVE | ANIMATION_END_NOW),
+                start: now,
+                end: -1.0,
+                seq,
+                tag,
+                command,
+            };
+            if step.command.is_some() {
+                step.flags |= STEP_HAS_COMMAND;
+            }
+            if chain && let Some(head) = last_head(&mut anim.steps) {
+                // Another step of the same sequence: it lengthens the sequence.
+                head.duration += step_time;
+                if head.loops > 0 {
+                    head.end = head.start + f64::from(head.loops) * f64::from(head.duration);
+                }
+                if step.command.is_some() {
+                    head.flags |= SEQ_HAS_COMMAND;
+                }
+                step.seq = head.seq;
+                step.tag = head.tag;
+                step.flags &= !(ANIMATION_PARALLEL | ANIMATION_END_LOOP);
+                anim.steps.push(step);
+            } else {
+                let mut delay = f64::from(args.delay);
+                start_sequence(&mut anim.steps, &mut step, flags, tag, now, &mut delay);
+                step.start = now + delay;
+                step.loops = if args.loops == 0 { 1 } else { args.loops };
+                step.end = if step.loops < 1 {
+                    -1.0
+                } else {
+                    step.start + f64::from(step.loops) * f64::from(step_time)
+                };
+                if step.command.is_some() {
+                    step.flags |= SEQ_HAS_COMMAND;
+                }
+                anim.steps.push(step);
+            }
+            r.dirty.push(target.owner);
+        });
+        if debug_enabled() {
+            eprintln!("[animate] object={} chain={chain} flags={flags:#x} time={}", target.owner, args.time);
+        }
+        Ok(())
+    }
+
+    /// `animate(object)` or `animate(object, tag = t)` with nothing to change.
+    fn animate_stop(&self, owner: u32, tag: u32, flags: u32) {
+        let now = self.world.time.get();
+        REGISTRY.with(|r| {
+            let mut r = r.borrow_mut();
+            let Some(anim) = r.objects.get_mut(&owner) else { return };
+            if flags & ANIMATION_END_LOOP != 0 {
+                for head in sequence_heads(&mut anim.steps) {
+                    if tag == 0 || head.tag == tag {
+                        end_loop(head, now + 3.5);
+                    }
+                }
+            } else if tag == 0 {
+                anim.steps.clear();
+            } else {
+                remove_sequences(&mut anim.steps, |head| head.tag == tag);
+            }
+            r.dirty.push(owner);
+        });
+    }
+
+    fn fields_of(&self, object: u32) -> Fields {
+        self.objects.borrow().get(object as usize).map(|slot| slot.fields.clone()).unwrap_or_default()
+    }
+
+    /// Give the target its final values.
+    fn animate_write(&self, f: &mut Frame, target: Target, args: &Args, flags: u32, depth: usize) -> Result<(), String> {
+        let object = Val::object(target.write);
+        if let Some(source) = args.source
+            && target.write == target.owner
+        {
+            self.write_appearance(f, target.write, source);
+        }
+        let relative = flags & ANIMATION_RELATIVE != 0;
+        for (name, value) in &args.vars {
+            let id = self.alloc_string(name.clone());
+            f.cache.set(object);
+            let value = if relative {
+                let current = self.read_var(f, &Var::Field(id))?;
+                self.relative_value(f, name, current, *value)
+            } else {
+                *value
+            };
+            f.cache.set(object);
+            self.assign(f, Var::Field(id), value, depth)?;
+        }
+        Ok(())
+    }
+
+    /// The value an `ANIMATION_RELATIVE` step leaves.
+    fn relative_value(&self, f: &Frame, name: &str, current: Val, delta: Val) -> Val {
+        if RELATIVE_NUMBERS.contains(&name) {
+            let base = if current.tag == 0x2a { current.as_f32() } else { 0.0 };
+            let add = if delta.tag == 0x2a { delta.as_f32() } else { 0.0 };
+            return Val::num(base + add);
+        }
+        match name {
+            "transform" => {
+                let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+                let a = self.matrix_components(f, current).unwrap_or(identity);
+                let Some(b) = self.matrix_components(f, delta) else { return delta };
+                self.new_matrix(f, matrix_then(a, b)).unwrap_or(delta)
+            }
+            "color" => self.relative_color(f, current, delta),
+            _ => delta,
+        }
+    }
+
+    fn relative_color(&self, f: &Frame, current: Val, delta: Val) -> Val {
+        if current.tag == 0x00 {
+            return delta;
+        }
+        if delta.tag == 0x00 {
+            return current;
+        }
+        let as_text = |v: Val| (v.tag == 0x06).then(|| self.string_of(v.data))
+            .and_then(|s| super::colors::parse(&s));
+        if let (Some((a, a_alpha)), Some((b, b_alpha))) = (as_text(current), as_text(delta)) {
+            let channel = |x: u32, y: u32, shift: u32| {
+                let x = f64::from((x >> shift) & 0xff);
+                let y = f64::from((y >> shift) & 0xff);
+                super::colors::channel_round(x * y / 255.0)
+            };
+            let rgb = [channel(a, b, 16), channel(a, b, 8), channel(a, b, 0)];
+            let alpha = match (a_alpha, b_alpha) {
+                (None, None) => None,
+                (x, y) => Some(super::colors::channel_round(
+                    f64::from(x.unwrap_or(255)) * f64::from(y.unwrap_or(255)) / 255.0,
+                )),
+            };
+            return Val { tag: 0x06, data: self.alloc_string(super::colors::hex(rgb, alpha)) };
+        }
+        let (Some(a), Some(b)) = (self.color_matrix_of(f, current), self.color_matrix_of(f, delta)) else {
+            self.diagnose(f, "animate(): relative color with this color form is not modelled; the new color is used".into());
+            return delta;
+        };
+        let product = color_then(&a, &b);
+        let items: Vec<Val> = product.iter().map(|v| Val::num(*v)).collect();
+        Val { tag: 0x28, data: f.lists().create(items, false) }
+    }
+
+    /// A color as the 20-number matrix (rows r, g, b, a, constant).
+    fn color_matrix_of(&self, f: &Frame, v: Val) -> Option<[f32; 20]> {
+        let mut m = [0.0f32; 20];
+        match v.tag {
+            0x06 => {
+                let (rgb, alpha) = super::colors::parse(&self.string_of(v.data))?;
+                m[0] = ((rgb >> 16) & 0xff) as f32 / 255.0;
+                m[5] = ((rgb >> 8) & 0xff) as f32 / 255.0;
+                m[10] = (rgb & 0xff) as f32 / 255.0;
+                m[15] = f32::from(alpha.unwrap_or(255)) / 255.0;
+                Some(m)
+            }
+            0x28 => {
+                let items = f.lists().items(v.data);
+                if items.iter().any(|x| x.tag != 0x2a) {
+                    return None;
+                }
+                let n: Vec<f32> = items.iter().map(|x| x.as_f32()).collect();
+                m[15] = 1.0;
+                match n.len() {
+                    9 | 12 => {
+                        for row in 0..3 {
+                            for col in 0..3 {
+                                m[row * 4 + col] = n[row * 3 + col];
+                            }
+                        }
+                        if n.len() == 12 {
+                            m[16..19].copy_from_slice(&n[9..12]);
+                        }
+                    }
+                    16 | 20 => m[..n.len()].copy_from_slice(&n),
+                    _ => return None,
+                }
+                Some(m)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The last sequence's first step.
+fn last_head(steps: &mut [AnimStep]) -> Option<&mut AnimStep> {
+    let index = steps.iter().rposition(AnimStep::is_head).or(if steps.is_empty() { None } else { Some(0) })?;
+    steps.get_mut(index)
+}
+
+/// Every sequence's first step (a list's first step always starts one).
+fn sequence_heads(steps: &mut [AnimStep]) -> impl Iterator<Item = &mut AnimStep> {
+    steps.iter_mut().enumerate().filter(|(i, s)| *i == 0 || s.is_head()).map(|(_, s)| s)
+}
+
+/// Split a step list into sequences: (start, end) index ranges.
+fn sequences(steps: &[AnimStep]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        if i == 0 || step.is_head() {
+            out.push((i, i + 1));
+        } else if let Some(last) = out.last_mut() {
+            last.1 = i + 1;
+        }
+    }
+    out
+}
+
+fn remove_sequences(steps: &mut Vec<AnimStep>, mut doomed: impl FnMut(&AnimStep) -> bool) {
+    let mut keep = Vec::with_capacity(steps.len());
+    for (start, end) in sequences(steps) {
+        if !doomed(&steps[start]) {
+            keep.extend_from_slice(&steps[start..end]);
+        }
+    }
+    *steps = keep;
+    if let Some(first) = steps.first_mut() {
+        first.flags &= !SEQ_HEAD;
+    }
+}
+
+/// Stop a sequence looping: it ends at its next loop boundary after `at`.
+fn end_loop(head: &mut AnimStep, at: f64) {
+    head.flags |= SEQ_END_LOOP;
+    let boundary = if head.duration == 0.0 {
+        at
+    } else {
+        let d = f64::from(head.duration);
+        let n = ((at - head.start) / d).ceil().max(0.0);
+        n * d + head.start
+    };
+    if head.end < 0.0 || boundary < head.end {
+        head.end = boundary;
+    }
+}
+
+/// Settle the existing sequences before a new one starts.
+fn start_sequence(steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, tag: u32, now: f64, delay: &mut f64) {
+    // Sequences that have run out are dropped (DD allows 3.5 ticks of grace).
+    remove_sequences(steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+    if flags & ANIMATION_END_NOW != 0 {
+        if tag == 0 {
+            steps.clear();
+        } else {
+            remove_sequences(steps, |head| head.tag == tag);
+        }
+    } else if tag != 0 {
+        // A named sequence always replaces an earlier one with the same name.
+        remove_sequences(steps, |head| head.tag == tag);
+    }
+    if flags & ANIMATION_END_LOOP != 0 {
+        let mut latest = now;
+        for head in sequence_heads(steps) {
+            if tag == 0 || head.tag == tag {
+                end_loop(head, now);
+                latest = latest.max(head.end);
+            }
+        }
+        if latest > now {
+            *delay += latest - now;
+        }
+    }
+    if steps.is_empty() || flags & ANIMATION_PARALLEL != 0 {
+        return;
+    }
+    // A plain sequence supersedes the earlier ones, unless they have not started yet,
+    // in which case they are dropped.
+    if steps[0].start > now + *delay {
+        steps.clear();
+        return;
+    }
+    step.flags |= SEQ_HEAD;
+    // Sequences superseded by one that has since started are dropped, so repeated plain
+    // animate() calls don't pile up looping sequences. DD drops them by a per-step finish
+    // test that this approximates (Known gaps).
+    let started = steps.iter().any(|s| s.flags & SEQ_HEAD != 0 && s.start <= now);
+    if started {
+        remove_sequences(steps, |head| head.flags & STEP_SUPERSEDED != 0);
+    }
+    for head in sequence_heads(steps) {
+        head.flags |= STEP_SUPERSEDED;
+    }
+}
+
+/// `a` then `b` for DM matrices `[a b c d e f]` (x' = a*x + b*y + c, y' = d*x + e*y + f).
+pub(crate) fn matrix_then(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
+    let [a1, b1, c1, d1, e1, f1] = m1;
+    let [a2, b2, c2, d2, e2, f2] = m2;
+    [
+        a2 * a1 + b2 * d1,
+        a2 * b1 + b2 * e1,
+        a2 * c1 + b2 * f1 + c2,
+        d2 * a1 + e2 * d1,
+        d2 * b1 + e2 * e1,
+        d2 * c1 + e2 * f1 + f2,
+    ]
+}
+
+/// `a` then `b` for 20-number color matrices (out = in * M + constant row).
+pub(crate) fn color_then(a: &[f32; 20], b: &[f32; 20]) -> [f32; 20] {
+    let at = |m: &[f32; 20], row: usize, col: usize| -> f32 {
+        if row < 5 { m[row * 4 + col] } else { 0.0 }
+    };
+    let mut out = [0.0f32; 20];
+    for row in 0..5 {
+        for col in 0..4 {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                sum += at(a, row, k) * at(b, k, col);
+            }
+            if row == 4 {
+                sum += at(b, 4, col);
+            }
+            out[row * 4 + col] = sum;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_then_scales_before_translating() {
+        assert_eq!(matrix_then([2.0, 0.0, 0.0, 0.0, 2.0, 0.0], [1.0, 0.0, 5.0, 0.0, 1.0, 6.0]),
+            [2.0, 0.0, 5.0, 0.0, 2.0, 6.0]);
+        assert_eq!(matrix_then([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [2.0, 0.0, 1.0, 0.0, 3.0, 1.0]),
+            [2.0, 0.0, 1.0, 0.0, 3.0, 1.0]);
+    }
+
+    #[test]
+    fn color_then_multiplies_diagonals() {
+        let mut a = [0.0f32; 20];
+        let mut b = [0.0f32; 20];
+        for i in 0..4 {
+            a[i * 5] = 0.5;
+            b[i * 5] = 1.0;
+        }
+        b[16] = 0.25;
+        let c = color_then(&a, &b);
+        assert_eq!(c[0], 0.5);
+        assert_eq!(c[5], 0.5);
+        assert_eq!(c[16], 0.25);
+    }
+
+    fn step(flags: u32, tag: u32, start: f64, end: f64) -> AnimStep {
+        AnimStep {
+            from: Rc::new(Fields::default()),
+            to: Rc::new(Fields::default()),
+            time: 1.0,
+            duration: 1.0,
+            loops: 1,
+            easing: 0,
+            flags,
+            start,
+            end,
+            seq: 1,
+            tag,
+            command: None,
+        }
+    }
+
+    #[test]
+    fn named_sequence_replaces_its_namesake_only() {
+        let mut steps = vec![step(0, 0, 0.0, -1.0), step(ANIMATION_PARALLEL, 7, 0.0, -1.0)];
+        let mut new = step(ANIMATION_PARALLEL, 7, 0.0, -1.0);
+        let mut delay = 0.0;
+        start_sequence(&mut steps, &mut new, ANIMATION_PARALLEL, 7, 1.0, &mut delay);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tag, 0);
+    }
+
+    #[test]
+    fn plain_sequence_supersedes() {
+        let mut steps = vec![step(0, 0, 0.0, -1.0)];
+        let mut new = step(0, 0, 1.0, -1.0);
+        let mut delay = 0.0;
+        start_sequence(&mut steps, &mut new, 0, 0, 1.0, &mut delay);
+        assert_eq!(steps[0].flags & STEP_SUPERSEDED, STEP_SUPERSEDED);
+        assert_eq!(new.flags & SEQ_HEAD, SEQ_HEAD);
+        // Finished sequences are dropped.
+        let mut steps = vec![step(0, 0, 0.0, 2.0)];
+        start_sequence(&mut steps, &mut new, 0, 0, 10.0, &mut delay);
+        assert!(steps.is_empty());
+    }
+
+    #[test]
+    fn end_loop_pushes_the_delay_to_the_loop_boundary() {
+        let mut steps = vec![step(0, 0, 0.0, -1.0)];
+        steps[0].duration = 4.0;
+        let mut new = step(0, 0, 0.0, -1.0);
+        let mut delay = 0.0;
+        start_sequence(&mut steps, &mut new, ANIMATION_END_LOOP, 0, 5.0, &mut delay);
+        assert_eq!(steps[0].end, 8.0);
+        assert_eq!(delay, 3.0);
+    }
+}

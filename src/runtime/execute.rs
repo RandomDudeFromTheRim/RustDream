@@ -1533,8 +1533,8 @@ impl<'a> Vm<'a> {
                     stack.push(self.locate_type(f, kind, container));
                 }
                 0x128 => {
-                    // Animate: not implemented; it consumed its argument list and pushed null.
-                    stack.pop();
+                    let args = stack.pop().unwrap_or_else(Val::null);
+                    self.animate_op(f, args, depth)?;
                     stack.push(Val::null());
                 }
                 0x14a => {
@@ -3829,7 +3829,8 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(n));
                 }
                 0x129 => {
-                    let _ = stack.pop();
+                    let object = stack.pop().unwrap_or_else(Val::null);
+                    self.null_animate_op(f, object)?;
                     stack.push(Val::null());
                 }
                 0x56 => {
@@ -4225,12 +4226,18 @@ impl<'a> Vm<'a> {
                     let object = stack.pop().unwrap_or_else(Val::null);
                     let icon = stack.pop().unwrap_or_else(Val::null);
                     if let Some((object, kind)) = self.flick_target(object) {
-                        self.outbound.borrow_mut().push(Outbound::Flick {
-                            clients: Vec::new(),
-                            object,
-                            kind,
-                            state: self.wire_text(icon),
-                        });
+                        if icon.tag != 0x06 && icon.tag != 0x00 {
+                            // DD sends an icon value as an icon resource (a 0x006c variant
+                            // whose layout is not known yet), not as a state name.
+                            self.diagnose(f, "flick() with an icon value is not sent to clients".into());
+                        } else {
+                            self.outbound.borrow_mut().push(Outbound::Flick {
+                                clients: Vec::new(),
+                                object,
+                                kind,
+                                state: self.wire_text(icon),
+                            });
+                        }
                     }
                 }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
@@ -4873,7 +4880,7 @@ impl<'a> Vm<'a> {
         Ok(var)
     }
 
-    fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+    pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
         if f.cache.get() == WORLD {
             if matches!(var, Var::Field(id) if id == f.world.maxz_id) {
@@ -4919,7 +4926,12 @@ impl<'a> Vm<'a> {
         let value = if matches!(var, Var::Field(id) if id == self.transform_id)
             && let Some(owner) = field_target(f)
             && self.has_appearance_var(f, Val::object(owner as u32))
-            && let Some(m) = self.matrix_components(f, value)
+            && let Some(m) = if value.tag == 0x00 {
+                // `A.transform = null` resets to the identity matrix (dd.exe, animate probe T7).
+                Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+            } else {
+                self.matrix_components(f, value)
+            }
             && let Some(copy) = self.new_matrix(f, m)
         {
             copy

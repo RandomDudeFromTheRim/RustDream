@@ -981,6 +981,8 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    // After the map flush, so the clients hold the records the frames name.
+    server.send_animations(vm, vm.take_animations());
     let trace = net::trace("ui");
     for action in vm.take_outbound() {
         if trace {

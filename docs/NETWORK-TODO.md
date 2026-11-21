@@ -68,7 +68,14 @@ unverified.
 - `0x000a` (the `usr.contents` delta) is never sent.
 - `0x00c7` (flick target) and `0x006c` (flick state) are sent by `send_flick`
   for screen atoms and for map records the client holds; `aux` is the record's
-  generation key.
+  generation key. Icon-value flicks (the other `0x006c` variants) are not sent.
+- `0x00f0` (animate) is built by `net/animate.rs` from DD's sender layout for a
+  516.1667 client and sent by `Server::send_animations` for held map obj/mob
+  records only; each step's appearances come from the VM fields recorded at that
+  step. Not yet compared with a capture or checked live. Missing: HUD screen
+  atoms (their appids live in the per-client HUD table), the client's own mob,
+  turfs/areas (kind 1/4), images (kind 0x0d), `client.color` (kind 5), filters,
+  and the re-send when an object enters a client's view mid-animation.
 
 ### Captured constants still replayed
 

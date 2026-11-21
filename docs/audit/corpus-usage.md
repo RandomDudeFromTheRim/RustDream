@@ -75,7 +75,7 @@ Total = uses summed over all 11 codebases. "cb" = how many of the 11 use it.
 
 | item | DD behaviour | rustyond now | status | impact | size |
 |---|---|---|---|---|---|
-| `animate()` (6933 uses, 11 cb; ANIMATION_PARALLEL 839, ANIMATION_RELATIVE 526) | Queues an appearance animation that is sent to clients | `runtime/execute.rs:1535` pops its arguments and pushes null | missing | TG, client | L |
+| `animate()` (6933 uses, 11 cb; ANIMATION_PARALLEL 839, ANIMATION_RELATIVE 526) | Queues an appearance animation that is sent to clients | `runtime/animate.rs`: end state, chaining, flags, tags; frames only for held map obj/mob records | partial | TG, client | M |
 | `generator()` and `/generator` (711 calls + 650 type refs, 11 cb) | Makes a generator datum for particles and `Rand()` | `MakeGenerator` (0x15e) has no arm, so the call raises "unimplemented opcode" | missing | TG | M |
 | `particles` var and `/particles` (1609 + 1046 uses, 11 cb) | Particle sets drawn by the client | NETWORK-PROTOCOL.md says rustyond sends zero particle counts | missing | TG, client | L |
 | `vis_contents` (1665 uses, 1313 `+=`; vis_flags 573) | Sent to clients as visual children | Plain var (`main.rs:2558`). Nothing in `src/net` sends it | missing | TG, client | L |

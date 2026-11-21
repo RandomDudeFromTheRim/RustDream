@@ -79,6 +79,12 @@ VM:
 - The `findtext` family ignores negative `Start`/`End`.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
+- `animate()`: `ANIMATION_SLICE` diagnoses and changes nothing; a relative `color` with a
+  list of color strings diagnoses and uses the new color; finished sequences are dropped
+  by end time plus DD's 3.5-tick grace, and superseded ones once their successor has
+  started, rather than by DD's per-step finish test; filter steps set the filter's vars
+  but record no step.
+- `flick()` with an icon value (not a state name) diagnoses and sends nothing.
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
@@ -90,6 +96,10 @@ VM:
 Network (details and priorities in `docs/NETWORK-TODO.md`):
 
 - `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
+- `0x00f0` (animate) is sent only for map objs and mobs a client holds as records; HUD
+  screen atoms, a client's own mob, turfs, areas, images, `client.color` and filters get
+  no frame (`[rustyond] animate(): no 0x00f0 frame ...`, once per kind), and nothing is
+  re-sent when an object comes into view mid-animation.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
