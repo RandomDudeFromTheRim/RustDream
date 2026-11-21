@@ -86,7 +86,10 @@ def main():
     sizes = Counter()
     for _ in range(ncls):
         sh = 4 if u8(q + 0x19) == 0x0F else 0
-        size = 88 + sh + (24 if u8(q + 0x52 + sh) else 0) + (80 if u8(q + 0x53 + sh) else 0)
+        # transform flag (+6 f32), then colour-matrix flag (+20 f32), then the var-overrides id
+        tpos = q + 0x52 + sh
+        cpos = tpos + 1 + (24 if u8(tpos) else 0)
+        size = cpos + 1 + (80 if u8(cpos) else 0) + 4 - q
         ents.append((q, sh))
         sizes[size] += 1
         q += size
@@ -184,9 +187,33 @@ def main():
     q += 4 + 6 * nadd
     print(f"map additional {nadd} entries, end {q:#x}")
 
-    # world block
+    # world block, in DD's fixed order for a large-id file
     ids = [u32(q + 4 * i) for i in range(7)]
     print(f"world: mob={ids[0]} turf={ids[1]} area={ids[2]} global_init_proc={ids[4]} name={string(ids[6])!r}")
+    q += 28
+    tick = u32(q)
+    q += 12  # tick_millis, client type, image type
+    if lhs >= 0x203:
+        q += 4
+    q += 5  # u8, u8, u16, u8
+    script = u32(q)
+    q += 4
+    q += 2 + 4 * u16(q)
+    view = u16(q)
+    q += 2
+    vw, vh = (2 * view + 1,) * 2 if view < 0x100 else (view >> 8, view & 0xFF)
+    if flags & 0x200 and w < 22 and h < 22:
+        vw, vh = w, h
+    q += 4 * 4 + 2 + 4 * 5
+    if lhs >= 0x1C7:
+        icon_w, icon_h, map_format = struct.unpack_from("<3H", d, q)
+        q += 6
+    else:
+        icon_w, icon_h, map_format = 32, 32, 0x8000
+    print(f"world: tick_millis={tick} client_script={script} view={vw}x{vh} icon_size={icon_w}x{icon_h} "
+          f"map_format={map_format:#x}")
+    ncache = u32(q)
+    check(q + 4 + 5 * ncache == len(d), f"cache-file table ({ncache} entries @{q:#x}) ends at EOF")
 
     # class sanity: names are slash paths, parents are valid, flag bytes sit where the doc says
     bad = [i for i, (e, _) in enumerate(ents)

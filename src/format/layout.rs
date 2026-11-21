@@ -2,44 +2,154 @@
 
 use crate::binary::{parse_grid, Header, Reader};
 
-/// Locate the view size stored just after the world header, as `(width, height)`.
-/// The number of fields between `tick_millis` and `view_size` varies with the
-/// DMB profile (small-ID and large-ID 516 builds differ by eleven bytes), so scan
-/// a short window instead of using a fixed offset.
-///
-/// The view is two bytes, height then width, between a zero word and a 0xffff
-/// sentinel (`00 00 H W ff ff`); a `"19x13"` view is stored as `0d 13`. Older
-/// DMBs that don't show that frame fall back to the duplicated odd byte pair of
-/// a square view. Values of 0/1 and `0xff` are header sentinels, not sizes.
-fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (Option<usize>, (i32, i32)) {
-    let end = start.saturating_add(64).min(data.len());
-    for at in start..end.saturating_sub(5) {
-        if let [0x00, 0x00, height, width, 0xff, 0xff] = data[at..at + 6]
-            && (1..0xff).contains(&height)
-            && (1..0xff).contains(&width)
-        {
-            if debug {
-                eprintln!("[layout] view_offset=0x{:x} view_size=({width},{height})", at + 2);
+/// The compatibility version DD gates class-record fields on: the second number of
+/// `min compatibility` for worlds built by GEN 494..=514 compilers, otherwise the first.
+fn class_compat(h: &Header) -> u32 {
+    if (494..=514).contains(&h.vgen) { h.rhs } else { h.lhs }
+}
+
+/// The world-settings block that follows the map-additional data. DD reads it in a
+/// fixed order, with ids two or four bytes wide by the header's large-id flag and
+/// fields gated on the file version (GEN) and the first compatibility number (LHS).
+pub(crate) struct WorldSettings {
+    pub(crate) mob: u32,
+    pub(crate) turf: u32,
+    pub(crate) area: u32,
+    pub(crate) global_initializer: u32,
+    pub(crate) name: u32,
+    pub(crate) tick_millis: u32,
+    /// String id of the compiled `/client/script`, if any.
+    pub(crate) client_script: Option<u32>,
+    /// `world.view` as `(width, height)` in tiles.
+    pub(crate) view_size: (i32, i32),
+    pub(crate) tile_w: u16,
+    pub(crate) tile_h: u16,
+    /// Raw `world.map_format`; bit 15 means icons are not drawn natively (tiled).
+    pub(crate) map_format: u16,
+    /// Offset of the cache-file table that follows the block.
+    pub(crate) end: usize,
+}
+
+/// Read the world-settings block at `at`. `map_w` and `map_h` are the grid size:
+/// with header flag 0x200 and a map smaller than 22x22 on both axes DD shrinks the
+/// view to the map.
+pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16, map_h: u16) -> WorldSettings {
+    let ver = h.vgen;
+    let large = h.large;
+    let mut r = Reader::new(data, at);
+    let mob = r.id(large);
+    let turf = r.id(large);
+    let area = r.id(large);
+    r.id(large); // world procs
+    let global_initializer = r.id(large);
+    r.id(large); // world.domain
+    let name = r.id(large);
+    if !large && ver < 0x170 {
+        r.id(large);
+    }
+    let tick_millis = r.u32();
+    r.id(large); // client type
+    if large || ver >= 0x134 {
+        r.id(large); // image type
+    }
+    if h.lhs >= 0x203 {
+        r.u16();
+        r.u16();
+    }
+    r.u8();
+    r.u8();
+    if large || ver > 0x19E {
+        r.u16();
+    }
+    r.u8();
+    let mut client_script = None;
+    if large || ver > 0xE5 {
+        let id = r.id(large);
+        if id != 0xFFFF && id != u32::MAX {
+            client_script = Some(id);
+        }
+        if ver < 0x1FB {
+            r.id(large);
+        } else {
+            let n = r.u16();
+            for _ in 0..n {
+                r.id(large);
             }
-            return (Some(at + 2), (i32::from(width), i32::from(height)));
         }
     }
-    for at in start..end.saturating_sub(1) {
-        let diameter = data[at];
-        if (3..=101).contains(&diameter)
-            && diameter % 2 == 1
-            && data[at + 1] == diameter
-        {
-            if debug {
-                eprintln!("[layout] view_offset=0x{at:x} view_size=({diameter},{diameter})");
-            }
-            return (Some(at), (i32::from(diameter), i32::from(diameter)));
+    // WorldSettings defaults to a radius-5 (11x11) view when the block has none.
+    let mut view_size = (11, 11);
+    if ver > 0xE7 {
+        let raw = r.u16() as i16;
+        view_size = if raw < 0x100 {
+            // A radius: the view is a (2r+1) square.
+            let side = i32::from(raw) * 2 + 1;
+            (side, side)
+        } else {
+            (i32::from(raw >> 8), i32::from(raw & 0xFF))
+        };
+    }
+    if large {
+        for _ in 0..4 {
+            r.u32();
+        }
+        r.u16();
+        for _ in 0..5 {
+            r.u32();
+        }
+    } else {
+        if (0xEB..0x170).contains(&ver) {
+            r.u16();
+        }
+        if (0xEC..0x170).contains(&ver) {
+            r.u16();
+        }
+        if ver > 0x154 {
+            r.u16();
+        }
+        if ver > 0x109 {
+            r.u16();
+            r.u32();
+            r.u32();
+        }
+        if ver > 0x10F {
+            r.u16();
+            r.u16();
+            r.u16();
+        }
+        if ver > 0x113 {
+            r.u16();
+        }
+        if ver >= 0x131 {
+            r.u16();
+        }
+        if ver >= 0x168 {
+            r.u16();
         }
     }
-    if debug {
-        eprintln!("[layout] view_size not found after 0x{start:x}; using (15,15)");
+    let (tile_w, tile_h, map_format) = if h.lhs >= 0x1C7 {
+        (r.u16(), r.u16(), r.u16())
+    } else {
+        // Worlds built for older servers have no icon_size and use tiled icons.
+        (32, 32, 0x8000)
+    };
+    if h.flags & 0x200 != 0 && map_w < 22 && map_h < 22 {
+        view_size = (i32::from(map_w), i32::from(map_h));
     }
-    (None, (15, 15))
+    WorldSettings {
+        mob,
+        turf,
+        area,
+        global_initializer,
+        name,
+        tick_millis,
+        client_script,
+        view_size,
+        tile_w,
+        tile_h,
+        map_format,
+        end: r.p,
+    }
 }
 
 /// Eye/vision metadata from DMB sub-block 2 (the mob type table). BYOND stores
@@ -47,7 +157,7 @@ fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (Option<usize>,
 /// reads class defaults sees an unmaterialised `sight = 0`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MobVision {
-    pub(crate) sight: u8,
+    pub(crate) sight: u32,
     pub(crate) see_in_dark: u8,
     pub(crate) see_invisible: u8,
 }
@@ -82,7 +192,7 @@ pub(crate) struct ClassInfo {
 }
 
 /// Small-ID GEN 516 class entries are 56 bytes, plus four bytes when the
-/// `dmSpecialType` byte is 0x0f. The older Eden-shaped parser does not apply to
+/// `dmSpecialType` byte is 0x0f, 24 with a transform and 80 with a colour matrix. The older Eden-shaped parser does not apply to
 /// this profile: it consumes optional transform/colour blocks that are not
 /// present here and desynchronises after the first class.
 fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)> {
@@ -117,7 +227,12 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
     // words). The trailing +0x36 word is a different table; reading overrides
     // there loses subclass assignments such as `x = 7`.
     let overrides = u16at(0x2A + shift)?;
-    let wire_defaults = u16at(0x36 + shift)?;
+    // A non-zero byte at +0x34 is followed by a 6-float transform, and the
+    // colour-matrix byte after it by 20 floats; the var-overrides id comes last.
+    let transform = 0x34 + shift;
+    let colour = transform + 1 + if *data.get(start + transform)? != 0 { 24 } else { 0 };
+    let tail = colour + 1 + if *data.get(start + colour)? != 0 { 80 } else { 0 };
+    let wire_defaults = u16at(tail)?;
     Some((
         ClassInfo {
             name,
@@ -141,12 +256,94 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
             wire_defaults,
             entry_off: start,
         },
-        start + 0x38 + shift,
+        start + tail + 2,
     ))
 }
 
 fn small_516_profile(h: &Header) -> bool {
-    h.vgen >= 516 && !h.large
+    h.vgen >= 516 && !h.large && class_compat(h) >= 514
+}
+
+/// One class record in DD's field order, for files outside the two fixed 516
+/// profiles. Fields are gated on the file version and on `class_compat`.
+fn parse_class_generic(data: &[u8], h: &Header, r: &mut Reader) -> Option<ClassInfo> {
+    let large = h.large;
+    let compat = class_compat(h);
+    let entry_off = r.p;
+    let name = r.id(large);
+    let parent = r.id(large);
+    let obj_name = r.id(large);
+    r.id(large); // desc
+    let icon = r.id(large);
+    let icon_state = r.id(large);
+    let dir = r.u8();
+    if h.vgen >= 307 && r.u8() == 0x0F {
+        r.u32();
+    }
+    r.id(large); // text
+    if compat >= 494 {
+        r.id(large); // maptext
+        r.u16();
+        r.u16();
+        if compat >= 508 {
+            r.u16();
+            r.u16();
+        }
+    }
+    r.id(large); // suffix
+    let flags = if h.vgen >= 306 {
+        let low = r.u32();
+        if compat >= 514 {
+            r.u32(); // high flags word
+        }
+        low
+    } else {
+        r.u8() as u32
+    };
+    r.id(large); // verbs
+    r.id(large); // procs
+    let initializer = r.id(large);
+    let initialized_vars = r.id(large);
+    let var_list = r.id(large);
+    if compat >= 514 {
+        r.id(large);
+    }
+    let layer = if h.vgen >= 267 { r.f32() } else { -1.0 };
+    if compat >= 500 && r.u8() != 0 {
+        for _ in 0..6 {
+            r.f32();
+        }
+    }
+    if compat >= 509 && r.u8() != 0 {
+        for _ in 0..20 {
+            r.f32();
+        }
+    }
+    let var_overrides = if h.vgen >= 306 { r.id(large) } else { 0xFFFF };
+    if r.p > data.len() {
+        return None;
+    }
+    // Field roles follow the two 516 profiles: large files keep the
+    // var-overrides list as `var_table`, narrow ones as `wire_defaults`.
+    let (var_table, wire_defaults) = if large { (var_overrides, 0xFFFF) } else { (0xFFFF, var_overrides) };
+    Some(ClassInfo {
+        name,
+        parent,
+        obj_name,
+        flags,
+        atom_flags: flags as u8,
+        dir,
+        icon,
+        icon_state,
+        layer,
+        var_table,
+        initialized_vars,
+        initializer,
+        var_list,
+        overrides: initialized_vars,
+        wire_defaults,
+        entry_off,
+    })
 }
 
 pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<ClassInfo>, usize)> {
@@ -163,62 +360,7 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
             out.push(entry);
             continue;
         }
-        let name = r.id(h.large);
-        let parent = r.id(h.large);
-        let obj_name = r.id(h.large);
-        let _description = r.id(h.large);
-        let _icon = r.id(h.large);
-        let _icon_state = r.id(h.large);
-        let _direction = r.u8();
-        if h.vgen >= 307 {
-            let st = r.u8();
-            if st == 0x0F {
-                r.u32();
-            }
-        }
-        let _text = r.id(h.large);
-        if h.rhs >= 494 {
-            let _maptext = r.id(h.large);
-            r.u16();
-            r.u16();
-        }
-        if h.rhs >= 508 {
-            r.u16();
-            r.u16();
-        }
-        let _suffix = r.id(h.large);
-        let flags = if h.vgen >= 306 { r.u32() } else { r.u8() as u32 };
-        let _verb_table = r.id(h.large);
-        let _proc_table = r.id(h.large);
-        let _initializer = r.id(h.large);
-        let _initialized_vars = r.id(h.large);
-        let var_table = r.id(h.large);
-        if h.vgen >= 267 {
-            r.f32();
-        }
-        if h.rhs >= 500 {
-            let has = r.u8();
-            if has != 0 {
-                for _ in 0..6 {
-                    r.f32();
-                }
-            }
-        }
-        if h.rhs >= 509 {
-            let has = r.u8();
-            if has != 0 {
-                for _ in 0..20 {
-                    r.f32();
-                }
-            }
-        }
-        if h.vgen >= 306 {
-            let _overriding = r.id(h.large);
-        }
-        if r.p > data.len() {
-            return None;
-        }
-        out.push(ClassInfo { name, parent, obj_name, flags, atom_flags: 0, dir: 0, icon: 0xFFFF, icon_state: 0xFFFF, layer: 0.0, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, wire_defaults: 0xFFFF, entry_off: 0 });
+        out.push(parse_class_generic(data, h, &mut r)?);
     }
     Some((out, r.p))
 }
@@ -261,70 +403,6 @@ pub(crate) struct Layout {
     pub(crate) map_format: u16,
 }
 
-/// The world-defaults tail keeps `client.script` as a string id after the
-/// world header: seven ids, `tick_millis`, four ids, one byte. `0xffff` (or
-/// `0xffffffff` in wide files) means no script was compiled in.
-fn world_script_id(data: &[u8], h: &Header, map_add_end: usize) -> Option<u32> {
-    let id_bytes = if h.large { 4 } else { 2 };
-    let mut p = map_add_end + 7 * id_bytes;
-    if h.vgen < 368 {
-        p += id_bytes;
-    }
-    p += 4 + 4 * id_bytes + 1;
-    let bytes = data.get(p..p + 4)?;
-    let id = u32::from_le_bytes(bytes.try_into().ok()?);
-    if id == 0xffff || id == u32::MAX {
-        None
-    } else {
-        Some(id)
-    }
-}
-
-/// `icon_size` width and height and `map_format` (little-endian u16 each) sit a
-/// few fields after the view size in the GEN 516 world block, followed by a
-/// count (an id-width integer) of five-byte entries. The fields in between are
-/// ids whose width varies with the DMB profile, so scan forward from the view
-/// for the first `W H F N` whose sizes are sane, whose format is a real
-/// `map_format`, and whose trailing entries fit in the file. Without a view
-/// offset, or when nothing matches, BYOND's defaults apply (32x32, TOPDOWN_MAP).
-fn world_defaults(data: &[u8], view_at: Option<usize>, large: bool) -> (u16, u16, u16) {
-    let Some(view_at) = view_at else {
-        return (32, 32, 0);
-    };
-    let u16_at = |p: usize| data.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let count_at = |p: usize| -> Option<usize> {
-        if large {
-            data.get(p..p + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-        } else {
-            u16_at(p).map(usize::from)
-        }
-    };
-    let count_width = if large { 4 } else { 2 };
-    let plausible = |value: u16| (1..=1024).contains(&value);
-    let start = view_at + 2;
-    let end = start.saturating_add(64).min(data.len());
-    for p in start..end {
-        let (Some(tile_w), Some(tile_h), Some(map_format), Some(count)) =
-            (u16_at(p), u16_at(p + 2), u16_at(p + 4), count_at(p + 6))
-        else {
-            break;
-        };
-        // map_format is TOPDOWN (0), ISOMETRIC (1), SIDE (2) or TILED_ICON (3),
-        // optionally with the 0x8000 bit some builds set.
-        let entries_end = count
-            .checked_mul(5)
-            .and_then(|n| n.checked_add(p + 6 + count_width));
-        if plausible(tile_w)
-            && plausible(tile_h)
-            && (map_format & 0x7fff) <= 3
-            && entries_end.is_some_and(|end| end <= data.len())
-        {
-            return (tile_w, tile_h, map_format);
-        }
-    }
-    (32, 32, 0)
-}
-
 pub(crate) fn skip_string_entry(data: &[u8], base: usize, p: &mut usize) -> Option<()> {
     let mut total = 0usize;
     loop {
@@ -337,9 +415,6 @@ pub(crate) fn skip_string_entry(data: &[u8], base: usize, p: &mut usize) -> Opti
         let len = (raw ^ (((lp - base) & 0xFFFF) as u16)) as usize;
         if len == 0xFFFF {
             total += 0xFFFF;
-            if total > 1 << 22 {
-                return None;
-            }
             continue;
         }
         total += len;
@@ -354,7 +429,7 @@ pub(crate) fn skip_string_entry(data: &[u8], base: usize, p: &mut usize) -> Opti
 
 pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     let debug = std::env::var_os("DM_DEBUG_LAYOUT").is_some();
-    let (_, _, _, _, post_str) = parse_grid(data, h);
+    let (map_w, map_h, _, _, post_str) = parse_grid(data, h);
     if debug { eprintln!("[layout] post_str=0x{:x}", post_str); }
     let mut r = Reader::new(data, post_str);
 
@@ -365,7 +440,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         return None;
     }
     let mut class_list: Vec<ClassInfo> = Vec::with_capacity(class_count.min(65536));
-    let profile516 = h.large && h.vgen >= 516 && h.rhs >= 516;
+    let profile516 = h.large && h.vgen >= 516 && class_compat(h) >= 514;
     for _ in 0..class_count {
         if small_516_profile(h) {
             let (entry, next) = parse_class_small_516(data, r.p)?;
@@ -384,19 +459,12 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             let dir = r.u8();
             let special = r.u8();
             let sh = if special == 0x0F { 4usize } else { 0usize };
+            // A non-zero transform byte at +0x52 is followed by six floats, and the
+            // colour-matrix byte after it by twenty; the var-overrides id comes last.
             let tpos = entry_start + 0x52 + sh;
-            let cpos = entry_start + 0x53 + sh;
-            if tpos >= data.len() || cpos >= data.len() {
-                return None;
-            }
-            let mut size = 88usize + sh;
-            if data[tpos] != 0 {
-                size += 24;
-            }
-            if data[cpos] != 0 {
-                size += 80;
-            }
-            r.p = entry_start + size;
+            let cpos = tpos + 1 + if *data.get(tpos)? != 0 { 24 } else { 0 };
+            let var_overrides_at = cpos + 1 + if *data.get(cpos)? != 0 { 80 } else { 0 };
+            r.p = var_overrides_at + 4;
             if r.p > data.len() {
                 return None;
             }
@@ -460,7 +528,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                 // sits after the optional transform/colour blocks. TG keeps
                 // screen_loc/plane/glide_size here even when its initialized-vars
                 // and override tables are empty.
-                var_table: read_u32(entry_start + 0x54 + sh),
+                var_table: read_u32(var_overrides_at),
                 initialized_vars,
                 initializer,
                 var_list,
@@ -470,106 +538,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             });
             continue;
         }
-        let cname = r.id(h.large);
-        let cparent = r.id(h.large);
-        let cobj = r.id(h.large);
-        r.id(h.large); // desc
-        let icon = r.id(h.large);
-        let icon_state = r.id(h.large);
-        let dir = r.u8();
-        if h.vgen >= 307 {
-            let st = r.u8();
-            if st == 0x0F {
-                r.u32();
-            }
-        }
-        r.id(h.large); // text
-        if h.rhs >= 494 {
-            r.id(h.large);
-            r.u16();
-            r.u16();
-        }
-        if h.rhs >= 508 {
-            r.u16();
-            r.u16();
-        }
-        r.id(h.large); // suffix
-        if h.vgen >= 306 {
-            r.u32();
-        } else {
-            r.u8();
-        }
-        let _verb_table = r.id(h.large);
-        let _proc_table = r.id(h.large);
-        let mut initializer = r.id(h.large);
-        let initialized_vars = r.id(h.large);
-        let var_table = r.id(h.large);
-        let mut atom_flags = 0;
-        let mut var_list = 0xFFFFu32;
-        let mut overrides = 0xFFFFu32;
-        let mut layer = 0.0f32;
-        // Every GEN 516 class entry that reaches this generic path (small-ID builds
-        // outside small_516_profile, e.g. rhs=468 probe worlds) carries the 516 tail.
-        // The large-ID 516 profile has already been handled above and `continue`d, so
-        // testing `profile516` here would always be false and desync every class.
-        if h.vgen >= 516 {
-            atom_flags = data.get(r.p - 4).copied().unwrap_or(0);
-            r.u32(); // +0x20 unknown
-            let mut tail_ids = [0u32; 6];
-            for slot in tail_ids.iter_mut() {
-                *slot = r.id(h.large);
-            }
-            initializer = tail_ids[2];
-            overrides = tail_ids[3];
-            var_list = tail_ids[4];
-            layer = r.f32();
-            r.u16();
-            r.u16();
-        } else {
-            if h.vgen >= 267 {
-                layer = r.f32();
-            }
-            if h.rhs >= 500 {
-                let has = r.u8();
-                if has != 0 {
-                    for _ in 0..6 {
-                        r.f32();
-                    }
-                }
-            }
-            if h.rhs >= 509 {
-                let has = r.u8();
-                if has != 0 {
-                    for _ in 0..20 {
-                        r.f32();
-                    }
-                }
-            }
-            if h.vgen >= 306 {
-                r.id(h.large);
-            }
-        }
-        if r.p > data.len() {
-            return None;
-        }
-        class_list.push(ClassInfo {
-            name: cname,
-            parent: cparent,
-            obj_name: cobj,
-            flags: 0,
-            atom_flags,
-            dir,
-            icon,
-            icon_state,
-            layer,
-            var_table,
-            initialized_vars,
-            initializer,
-            var_list,
-            overrides,
-            wire_defaults: 0xFFFF,
-            entry_off: 0,
-        });
+        class_list.push(parse_class_generic(data, h, &mut r)?);
     }
 
     if debug { eprintln!("[layout] classes_end=0x{:x}", r.p); }
@@ -588,14 +557,15 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         r.id(h.large); // key
         let sf = r.u8();
         if sf & 0x80 != 0 {
-            let _sight_flags_ex = r.u32();
+            let sight_flags = r.u32();
             let see_in_dark = r.u8();
             let see_invisible = r.u8();
             if let Some(entry) = mob_vision.get_mut(clazz as usize) {
                 *entry = Some(MobVision {
-                    // The extended bit is a presence marker, not part of sight.
-                    // 0xbc in the DMB is stock's sight mask 0x3c (60).
-                    sight: sf & 0x7f,
+                    // The u32 repeats the marker byte and carries the bits above
+                    // it (SEE_PIXELS, SEE_THRU, SEE_BLACKNESS). Bit 7 is the
+                    // presence marker, not part of sight: 0xbc is a sight of 0x3c.
+                    sight: sight_flags & !0x80,
                     see_in_dark,
                     see_invisible,
                 });
@@ -741,30 +711,13 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             map_add_end = mr.p;
         }
     }
-    // 516 stores world.view as unsigned height and width, including the center.
-    // The standard-object header before them contains nine ids and 17 bytes.
-    let id_bytes = if h.large { 4 } else { 2 };
-    let mut world = Reader::new(data, map_add_end);
-    let world_mob = world.id(h.large);
-    let world_turf = world.id(h.large);
-    let world_area = world.id(h.large);
-    world.id(h.large); // world proc list
-    let global_initializer = world.id(h.large);
-    world.id(h.large); // world.domain
-    let world_name = world.id(h.large);
-    if h.vgen < 368 {
-        world.id(h.large);
-    }
-    let tick_millis = world.u32();
     if debug { eprintln!("[layout] map_add_end=0x{:x}", map_add_end); }
-    let (view_at, view_size) = if h.vgen >= 516 {
-        discover_view_size(data, map_add_end + 9 * id_bytes, debug)
-    } else {
-        (None, (15, 15))
-    };
-    let (tile_w, tile_h, map_format) = world_defaults(data, view_at, h.large);
+    let world = read_world_settings(data, h, map_add_end, map_w, map_h);
     if debug {
-        eprintln!("[layout] icon_size={tile_w}x{tile_h} map_format={map_format}");
+        eprintln!(
+            "[layout] view_size=({},{}) icon_size={}x{} map_format={} cache_table=0x{:x}",
+            world.view_size.0, world.view_size.1, world.tile_w, world.tile_h, world.map_format, world.end
+        );
     }
     Some(Layout {
         class_list,
@@ -784,17 +737,17 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         instances,
         instances_end: ir.p,
         map_add,
-        world_mob,
-        view_size,
-        world_name,
-        world_turf,
-        world_area,
-        global_initializer,
-        tick_millis,
-        client_script: world_script_id(data, h, map_add_end),
-        tile_w,
-        tile_h,
-        map_format,
+        world_mob: world.mob,
+        view_size: world.view_size,
+        world_name: world.name,
+        world_turf: world.turf,
+        world_area: world.area,
+        global_initializer: world.global_initializer,
+        tick_millis: world.tick_millis,
+        client_script: world.client_script,
+        tile_w: world.tile_w,
+        tile_h: world.tile_h,
+        map_format: world.map_format,
     })
 }
 
@@ -919,28 +872,15 @@ pub(crate) fn compute_layout_from_offsets(
         }
     }
 
-    let id_bytes = if h.large { 4 } else { 2 };
-    let mut world = Reader::new(data, map_add_end);
-    let world_mob = world.id(h.large);
-    let world_turf = world.id(h.large);
-    let world_area = world.id(h.large);
-    world.id(h.large);
-    let global_initializer = world.id(h.large);
-    world.id(h.large);
-    let world_name = world.id(h.large);
-    if h.vgen < 368 {
-        world.id(h.large);
-    }
-    let tick_millis = world.u32();
     if debug { eprintln!("[layout] map_add_end=0x{:x}", map_add_end); }
-    let (view_at, view_size) = if h.vgen >= 516 {
-        discover_view_size(data, map_add_end + 9 * id_bytes, debug)
-    } else {
-        (None, (15, 15))
-    };
-    let (tile_w, tile_h, map_format) = world_defaults(data, view_at, h.large);
+    let id_bytes = if h.large { 4 } else { 2 };
+    let (map_w, map_h, _, _, _) = parse_grid(data, h);
+    let world = read_world_settings(data, h, map_add_end, map_w, map_h);
     if debug {
-        eprintln!("[layout] icon_size={tile_w}x{tile_h} map_format={map_format}");
+        eprintln!(
+            "[layout] view_size=({},{}) icon_size={}x{} map_format={} cache_table=0x{:x}",
+            world.view_size.0, world.view_size.1, world.tile_w, world.tile_h, world.map_format, world.end
+        );
     }
 
     let class_count = class_list.len();
@@ -962,23 +902,23 @@ pub(crate) fn compute_layout_from_offsets(
         instances,
         instances_end: ir.p,
         map_add,
-        world_mob,
-        view_size,
-        world_name,
-        world_turf,
-        world_area,
-        global_initializer,
-        tick_millis,
-        client_script: world_script_id(data, h, map_add_end),
-        tile_w,
-        tile_h,
-        map_format,
+        world_mob: world.mob,
+        view_size: world.view_size,
+        world_name: world.name,
+        world_turf: world.turf,
+        world_area: world.area,
+        global_initializer: world.global_initializer,
+        tick_millis: world.tick_millis,
+        client_script: world.client_script,
+        tile_w: world.tile_w,
+        tile_h: world.tile_h,
+        map_format: world.map_format,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{small_516_profile, world_defaults, world_script_id};
+    use super::{read_world_settings, small_516_profile};
     use crate::binary::Header;
 
     #[test]
@@ -987,45 +927,87 @@ mod tests {
         assert!(small_516_profile(&h));
         assert!(!small_516_profile(&Header { large: true, ..h }));
         assert!(!small_516_profile(&Header { vgen: 515, ..Header::default() }));
+        // Without the GEN 514 class fields the fixed 56-byte record does not apply.
+        assert!(!small_516_profile(&Header { lhs: 512, ..h }));
+    }
+
+    /// Little-endian writer for synthetic world blocks.
+    struct Block(Vec<u8>, bool);
+    impl Block {
+        fn u8(&mut self, v: u8) -> &mut Self { self.0.push(v); self }
+        fn u16(&mut self, v: u16) -> &mut Self { self.0.extend_from_slice(&v.to_le_bytes()); self }
+        fn u32(&mut self, v: u32) -> &mut Self { self.0.extend_from_slice(&v.to_le_bytes()); self }
+        fn id(&mut self, v: u32) -> &mut Self { if self.1 { self.u32(v) } else { self.u16(v as u16) } }
+    }
+
+    /// The block in DD's field order for a GEN 516 file, up to and including the view.
+    fn block_516(large: bool, lhs: u32, script: u32, view: u16) -> Block {
+        let mut b = Block(Vec::new(), large);
+        for id in [678, 21746, 22631, 31683, 80024, 0xFFFF, 707] {
+            b.id(id);
+        }
+        b.u32(50).id(21966).id(23180);
+        if lhs >= 0x203 {
+            b.u16(516).u16(0);
+        }
+        b.u8(0).u8(1).u16(1).u8(0).id(script).u16(0).u16(view);
+        b
     }
 
     #[test]
-    fn world_defaults_follow_the_view() {
-        // Shape of a small 516 DMB's world block after the view (`0b 0b`).
-        let mut data = vec![0x00, 0x00, 0x0b, 0x0b];
-        data.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x1e, 0x00]);
-        data.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x8e, 0x00]);
-        data.extend_from_slice(&[0xff, 0xff, 0x30, 0x00, 0x18, 0x00, 0x02, 0x00, 0x00, 0x00]);
-        assert_eq!(world_defaults(&data, Some(2), false), (48, 24, 2));
-        // A trailing entry after the count, as some builds write.
-        let mut with_entry = data.clone();
-        let n = with_entry.len();
-        with_entry[n - 2] = 1;
-        with_entry.extend_from_slice(&[0x3e, 0x60, 0xa6, 0xb9, 0x03]);
-        assert_eq!(world_defaults(&with_entry, Some(2), false), (48, 24, 2));
-        assert_eq!(world_defaults(&data, None, false), (32, 32, 0));
-        assert_eq!(world_defaults(&[0u8; 20], Some(0), false), (32, 32, 0));
-        // Large-id shape (/tg/station): four-byte ids and a u32 entry count.
-        let mut large = vec![0x0f, 0x0f, 0xa9, 0xe8, 0x04, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
-        large.extend_from_slice(&[0xc2, 0x02, 0, 0, 0x8e, 0, 0, 0, 0x01, 0, 0, 0]);
-        large.extend_from_slice(&[0x20, 0x00, 0x20, 0x00, 0x02, 0x00, 0x02, 0, 0, 0]);
-        large.extend_from_slice(&[0xe0, 0x28, 0xe2, 0xb3, 0x06, 0xf8, 0xe2, 0xe8, 0x7e, 0x00]);
-        assert_eq!(world_defaults(&large, Some(0), true), (32, 32, 2));
+    fn world_settings_large_block_like_tgstation() {
+        let h = Header { vgen: 516, lhs: 516, rhs: 516, large: true, flags: 0x61E6_050D, ..Header::default() };
+        let mut b = block_516(true, 516, 87808, 0x0F0F);
+        b.u32(321705).u32(0xFFFF).u32(0).u32(0).u16(0).u32(0xFFFF).u32(0xFFFF).u32(706).u32(142).u32(1);
+        b.u16(32).u16(32).u16(2);
+        let end = b.0.len();
+        b.u32(0);
+        let w = read_world_settings(&b.0, &h, 0, 255, 255);
+        assert_eq!((w.mob, w.turf, w.area, w.global_initializer, w.name), (678, 21746, 22631, 80024, 707));
+        assert_eq!(w.tick_millis, 50);
+        assert_eq!(w.client_script, Some(87808));
+        assert_eq!(w.view_size, (15, 15));
+        assert_eq!((w.tile_w, w.tile_h, w.map_format), (32, 32, 2));
+        assert_eq!(w.end, end);
     }
 
     #[test]
-    fn world_script_id_matches_header_width() {
-        let wide = Header { vgen: 516, large: true, ..Header::default() };
-        let mut data = vec![0u8; 53];
-        data[49..53].copy_from_slice(&85804u32.to_le_bytes());
-        assert_eq!(world_script_id(&data, &wide, 0), Some(85804));
+    fn world_settings_narrow_block() {
+        let h = Header { vgen: 516, lhs: 514, rhs: 468, ..Header::default() };
+        // "19x13" is packed as width << 8 | height.
+        let mut b = block_516(false, 514, 437, 0x130D);
+        b.u16(0xFFFF).u16(0xFFFF).u32(0).u32(0).u16(30).u16(0xFFFF).u16(0xFFFF).u16(0xFFFF).u16(142).u16(0xFFFF);
+        b.u16(48).u16(24).u16(2);
+        let end = b.0.len();
+        let w = read_world_settings(&b.0, &h, 0, 30, 30);
+        assert_eq!(w.client_script, Some(437));
+        assert_eq!(w.view_size, (19, 13));
+        assert_eq!((w.tile_w, w.tile_h, w.map_format), (48, 24, 2));
+        assert_eq!(w.end, end);
 
-        let narrow = Header { vgen: 516, large: false, ..Header::default() };
-        let mut data = vec![0u8; 31];
-        data[27..31].copy_from_slice(&437u32.to_le_bytes());
-        assert_eq!(world_script_id(&data, &narrow, 0), Some(437));
-        data[27..31].copy_from_slice(&0xffffu32.to_le_bytes());
-        assert_eq!(world_script_id(&data, &narrow, 0), None);
+        let none = block_516(false, 514, 0xFFFF, 0x0B0B);
+        assert_eq!(read_world_settings(&none.0, &h, 0, 30, 30).client_script, None);
+    }
+
+    #[test]
+    fn world_settings_view_forms() {
+        let h = Header { vgen: 516, lhs: 514, rhs: 468, ..Header::default() };
+        // Below 0x100 the view is a radius.
+        let radius = block_516(false, 514, 0xFFFF, 7);
+        assert_eq!(read_world_settings(&radius.0, &h, 0, 30, 30).view_size, (15, 15));
+        // Header flag 0x200 shrinks the view to a map smaller than 22x22.
+        let shrink = Header { flags: 0x200, ..h };
+        assert_eq!(read_world_settings(&radius.0, &shrink, 0, 10, 21).view_size, (10, 21));
+        assert_eq!(read_world_settings(&radius.0, &shrink, 0, 10, 22).view_size, (15, 15));
+    }
+
+    #[test]
+    fn world_settings_old_compatibility_defaults() {
+        // LHS below 0x1C7 has no icon_size: 32x32 with tiled icons.
+        let h = Header { vgen: 516, lhs: 454, rhs: 454, ..Header::default() };
+        let b = block_516(false, 454, 0xFFFF, 0x0F0F);
+        let w = read_world_settings(&b.0, &h, 0, 30, 30);
+        assert_eq!((w.tile_w, w.tile_h, w.map_format), (32, 32, 0x8000));
+        assert_eq!(w.view_size, (15, 15));
     }
 }
-

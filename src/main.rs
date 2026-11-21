@@ -2691,8 +2691,7 @@ fn run() {
     let vars_proxies = Rc::new(RefCell::new(HashMap::new()));
 
     let world_name = layout.as_ref().map_or(0xFFFF, |l| l.world_name);
-    let tick_lag = layout.as_ref().filter(|l| l.tick_millis != 0)
-        .map_or(1.0, |l| l.tick_millis as f32 / 100.0);
+    let tick_lag = layout.as_ref().map_or(1.0, |l| l.tick_millis.max(1) as f32 / 100.0);
     let tile_w = layout.as_ref().map_or(32, |l| l.tile_w);
     let tile_h = layout.as_ref().map_or(32, |l| l.tile_h);
     let map_format = layout.as_ref().map_or(0, |l| l.map_format);
