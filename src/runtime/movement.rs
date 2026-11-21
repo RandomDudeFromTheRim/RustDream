@@ -156,7 +156,7 @@ impl<'a> Vm<'a> {
             if let Some(slot) = f.objects.borrow_mut().get_mut(src.data as usize) {
                 slot.fields.insert(dir_id, Val::num(dir));
             }
-            super::appearance::note_dir_write(src.data, object_tag(f, src.data), old, Val::num(dir));
+            note_dir_write(f, src.data, old, Val::num(dir));
         }
         if new_loc.tag != 0x29 {
             return Ok(Val::num(0.0));

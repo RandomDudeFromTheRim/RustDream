@@ -18,7 +18,7 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    eye_state_for_vm, live_object_kind, map_appearance_body, EyeState, SelfRec, Viewport,
+    eye_state_for_vm, live_object_kind, map_appearance_body, EyeState, LiveOverlays, SelfRec, Viewport,
     WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
 use super::world;
@@ -763,6 +763,24 @@ fn vm_dir(vm: &Vm<'_>, object: u32) -> Option<u8> {
 
 /// Sort and dedup the closed-connection list so removal in descending order
 /// never shifts an index that is still to be removed.
+/// A map atom's live `0x0026`, with the bodies of overlay and underlay appearance
+/// values not yet on the scene interned into `world` first (once per value). Ids
+/// that interning recycled from another body are pushed to `recycled`, so the
+/// caller can make clients take them again.
+fn map_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    world: &mut WireWorld,
+    object: u32,
+    appid: u32,
+    recycled: &mut Vec<u32>,
+) -> Option<Vec<u8>> {
+    let mut sink = LiveOverlays { world, recycled: Vec::new() };
+    let body = map_appearance_body(vm, resources, object, appid, &mut sink);
+    recycled.append(&mut sink.recycled);
+    body
+}
+
 fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
     closed.sort_unstable();
     closed.dedup();
@@ -3160,24 +3178,4 @@ mod tests {
         assert_eq!(named.typ, S2C_BROWSE_RSC);
         assert_eq!(le32(&decrypt_body(&named.payload, key).unwrap()[..4]), Some(later_ordinal));
     }
-}
-
-/// A map atom's live `0x0026`, with its overlay and underlay bodies interned into
-/// `world` first. Ids that interning recycled from another body are pushed to
-/// `recycled`, so the caller can make clients take them again.
-fn map_body(
-    vm: &Vm<'_>,
-    resources: &[ResourceFile],
-    world: &mut WireWorld,
-    object: u32,
-    appid: u32,
-    recycled: &mut Vec<u32>,
-) -> Option<Vec<u8>> {
-    map_appearance_body(vm, resources, object, appid, &mut |body| {
-        let (id, _, was_recycled) = world.intern_appearance(body);
-        if was_recycled {
-            recycled.push(id);
-        }
-        id
-    })
 }

@@ -161,10 +161,14 @@ Overlays and underlays: building a map atom's body first builds the body of each
 appearance in its `overlays`/`underlays` (recursively) and interns it the same way;
 the parent body names those ids, layer-sorted the way DD sorts them, and
 `ensure_appid` sends every id a body names (`appearance::referenced_appids`) before
-the body. The boot snapshot does the same with one id per distinct overlay body.
-Known difference: each rebuild acquires its overlay ids again and nothing releases
-them, so overlay ids are never recycled (no id is wasted: an identical body reuses
-its id).
+the body. Overlay bodies are cached by VM appearance value (`WireWorld::layered_appids`,
+seeded by the boot snapshot): each value is built and interned once and holds one user
+of its id, so a rebuild or another atom with the same overlay costs a lookup. Overlay
+records carry the appearance's `appearance_flags` in bits 21 and up of the appearance
+word (TILE_MOVER in the variable tail), as `MakeProtoObjAppearance` packs them.
+Known difference: rustyond never frees appearance values, so their overlay ids are never
+recycled either; dd.exe refcounts appearances and frees an overlay id with its last
+user. The cache is bounded by the VM's distinct appearances, not by atoms or rebuilds.
 
 ### Login
 

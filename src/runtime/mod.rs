@@ -30,5 +30,5 @@ pub(crate) use lists::Assoc;
 pub(crate) use execute::params_decode;
 pub(crate) use text::ckey;
 pub(crate) use icons::IconStore;
-pub(crate) use appearance::APPEARANCE;
+pub(crate) use appearance::{DirSet, APPEARANCE};
 pub(crate) use regex::RegexStore;

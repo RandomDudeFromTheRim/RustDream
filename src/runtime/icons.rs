@@ -621,6 +621,9 @@ fn blend_pixel(dst: Pixel, src: Pixel, mode: u8) -> Pixel {
     out
 }
 
+/// The parameters of `image()` and `new /image()`, in order.
+const IMAGE_ARGS: [&str; 7] = ["icon", "loc", "icon_state", "layer", "dir", "pixel_x", "pixel_y"];
+
 impl Vm<'_> {
     pub(crate) fn is_icon(&self, value: Val) -> bool {
         match value.tag {
@@ -784,16 +787,10 @@ impl Vm<'_> {
         ))
     }
 
-    pub(crate) fn new_image(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<Val, String> {
-        const NAMES: [&str; 7] = [
-            "icon",
-            "loc",
-            "icon_state",
-            "layer",
-            "dir",
-            "pixel_x",
-            "pixel_y",
-        ];
+    /// The arguments of `image()` / `new /image()` by `IMAGE_ARGS` slot. A text
+    /// second argument is the icon_state (loc omitted).
+    fn image_args(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<[Option<Val>; 7], String> {
+        const NAMES: [&str; 7] = IMAGE_ARGS;
         // An arglist's keyed items are named arguments; the rest are positional.
         let list_store = f.lists();
         let named: Vec<(Val, Val)> = if arglist.tag == 0x28 { list_store.values_of(arglist.data) } else { Vec::new() };
@@ -824,6 +821,52 @@ impl Vm<'_> {
                 .ok_or_else(|| format!("bad arg name '{name}'"))?;
             values[slot] = Some(value);
         }
+        Ok(values)
+    }
+
+    /// `image(source, ...)` with an atom, image, mutable appearance or appearance as
+    /// the source: the image takes its whole appearance, then the explicit
+    /// icon_state, layer, dir and pixel arguments (dd.exe, the DM reference).
+    fn image_take_source(&self, f: &Frame, image: u32, values: &[Option<Val>; 7]) {
+        let Some(source) = values[0] else { return };
+        let is_source = source.tag == super::appearance::APPEARANCE
+            || (source.tag == 0x29 && self.has_appearance_var(f, source));
+        if !is_source {
+            return;
+        }
+        self.image_from_appearance(f, image, source);
+        let explicit: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate().skip(2)
+            .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
+            .collect();
+        if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
+            for (id, value) in explicit {
+                slot.fields.insert(id, value);
+            }
+        }
+    }
+
+    /// `new /image(icon, loc, icon_state, layer, dir)` with no `New` of its own: the
+    /// supplied arguments on the image just created. Unsupplied ones keep the class
+    /// defaults.
+    pub(crate) fn init_image_args(&self, f: &Frame, image: u32, argv: &[Val]) {
+        if argv.is_empty() {
+            return;
+        }
+        let Ok(values) = self.image_args(f, argv, Val::null()) else { return };
+        let supplied: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate()
+            .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
+            .collect();
+        if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
+            for (id, value) in supplied {
+                slot.fields.insert(id, value);
+            }
+        }
+        self.image_take_source(f, image, &values);
+    }
+
+    pub(crate) fn new_image(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<Val, String> {
+        const NAMES: [&str; 7] = IMAGE_ARGS;
+        let values = self.image_args(f, argv, arglist)?;
         let class_id = self
             .class_paths
             .iter()
@@ -878,6 +921,8 @@ impl Vm<'_> {
         let mut objects = f.objects.borrow_mut();
         let id = objects.len() as u32;
         objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
+        drop(objects);
+        self.image_take_source(f, id, &values);
         Ok(Val::object(id))
     }
 

@@ -27,7 +27,14 @@
 //!   An `/image` converts at once, like an atom.
 //! - A snapshot of an obj or mob whose `dir` was changed at runtime, or of an image or
 //!   mutable appearance whose `dir` was assigned at all, gets dir 0 (dd.exe keeps a
-//!   "dir set" bit in the appearance and drops the dir of such overlays).
+//!   "dir set" bit in the appearance and drops the dir of such overlays). The dir
+//!   argument of `image()` / `new /image()` does not set it; `image(atom)` copies the
+//!   atom's appearance, bit included.
+//! - Indexed writes, `Swap` and growing `len` are runtime errors on an overlays list;
+//!   `Splice(s, e, items...)` cuts `s..e` and appends the converted items, and `Cut`
+//!   and shrinking `len` work as on any list.
+//! - A mutable appearance that (directly or through others) holds itself drops that
+//!   entry when it becomes an appearance (dd.exe).
 //!
 //! Appearance values use the `APPEARANCE` tag and index `Vm::appearances`.
 
@@ -73,25 +80,60 @@ const NUM_DEFAULTS: &[(&str, f32)] = &[
     ("pixel_z", 0.0), ("plane", 0.0), ("vis_flags", 0.0),
 ];
 
-thread_local! {
-    /// Objects carrying dd.exe's "dir set" bit (see the module docs).
-    static DIR_SET: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+/// The objects carrying dd.exe's "dir set" bit (see the module docs). It lives in
+/// `WorldState`, so it belongs to one VM and the frame-level var write can record it.
+pub(crate) struct DirSet {
+    dir_id: u32,
+    /// Per class: `/image`, `/mutable_appearance` or a subtype.
+    image_classes: Vec<bool>,
+    set: RefCell<HashSet<u32>>,
 }
 
-/// A write of `dir` on object `object` (class tag `tag`): an obj or mob gets the bit
-/// when its dir actually changes to a nonzero value, an image-family object (or any
-/// other datum) on every write. Turfs and areas never get it.
-pub(crate) fn note_dir_write(object: u32, tag: u8, old: Option<Val>, new: Val) {
-    match tag {
-        0x0a | 0x0b => return,
-        0x08 | 0x09 if old == Some(new) || new.as_f32() == 0.0 => return,
-        _ => {}
+impl DirSet {
+    pub(crate) fn new(dir_id: u32, class_paths: &[String], class_parents: &[u32]) -> Self {
+        let image_classes = (0..class_paths.len())
+            .map(|class| {
+                let mut c = Some(class);
+                for _ in 0..64 {
+                    let Some(id) = c else { return false };
+                    if matches!(class_paths[id].as_str(), "/image" | "/mutable_appearance") {
+                        return true;
+                    }
+                    c = class_parents.get(id).copied().filter(|&p| p != 0xFFFF)
+                        .map(|p| p as usize).filter(|&p| p < class_paths.len());
+                }
+                false
+            })
+            .collect();
+        Self { dir_id, image_classes, set: RefCell::new(HashSet::new()) }
     }
-    DIR_SET.with(|s| s.borrow_mut().insert(object));
-}
 
-fn dir_set(object: u32) -> bool {
-    DIR_SET.with(|s| s.borrow().contains(&object))
+    /// Whether var `id` is `dir`.
+    pub(crate) fn is_dir(&self, id: u32) -> bool {
+        id == self.dir_id
+    }
+
+    /// A write of `dir` on `object` (class `class_id`, class tag `tag`): an obj or mob
+    /// gets the bit when its dir changes to a nonzero value, an image-family object
+    /// on every write. Nothing else has an appearance dir bit.
+    pub(crate) fn note_write(&self, object: u32, class_id: u32, tag: u8, old: Option<Val>, new: Val) {
+        let record = match tag {
+            0x08 | 0x09 => old != Some(new) && new.as_f32() != 0.0,
+            0x0a | 0x0b => false,
+            _ => self.image_classes.get(class_id as usize).copied().unwrap_or(false),
+        };
+        if record {
+            self.set.borrow_mut().insert(object);
+        }
+    }
+
+    fn insert(&self, object: u32) {
+        self.set.borrow_mut().insert(object);
+    }
+
+    fn contains(&self, object: u32) -> bool {
+        self.set.borrow().contains(&object)
+    }
 }
 
 /// Interned string ids of the appearance vars, built once per VM.
@@ -118,6 +160,9 @@ pub(crate) struct AppearanceStore {
     /// `overlays` / `underlays` list id -> (owner object, is underlays).
     special: HashMap<u32, (u32, bool)>,
     ids: Option<Rc<VarIds>>,
+    /// Objects being turned into an appearance right now, to break cycles of
+    /// mutable appearances that hold each other.
+    converting: Vec<u32>,
 }
 
 /// The list operations that convert their operand on an overlays list.
@@ -200,7 +245,7 @@ impl<'a> Vm<'a> {
     /// Whether `source` (an object or an appearance) carries the "dir set" bit.
     fn source_dir_flag(&self, source: Val) -> bool {
         match source.tag {
-            0x29 => dir_set(source.data),
+            0x29 => self.world.dir_set.contains(source.data),
             APPEARANCE => self.appearances.borrow().entries.get(source.data as usize)
                 .is_some_and(|e| e.get(&DIR_FLAG).is_some()),
             _ => false,
@@ -237,15 +282,48 @@ impl<'a> Vm<'a> {
             }
         }
         if with_mutable_extras && self.source_dir_flag(source) {
-            DIR_SET.with(|s| s.borrow_mut().insert(target));
+            self.world.dir_set.insert(target);
+        }
+    }
+
+    /// `image(source)` / `new /image(source)`: image `image` takes the whole
+    /// appearance of `source` (an atom, image, mutable appearance or appearance),
+    /// vars it leaves unset at their defaults, the "dir set" bit included.
+    pub(crate) fn image_from_appearance(&self, f: &Frame, image: u32, source: Val) {
+        let app = if source.tag == APPEARANCE { source } else { self.read_appearance(f, source) };
+        let ids = self.appearance_var_ids();
+        let mut owned: Vec<(u32, Val)> = Vec::new();
+        for &id in ids.base.iter().chain(&ids.extra) {
+            let v = self.appearance_field(app, id);
+            let v = if (id == ids.overlays || id == ids.underlays) && v.tag == 0x28 {
+                let items = self.lists().items(v.data);
+                Val { tag: 0x28, data: self.new_overlay_list(f, image, id == ids.underlays, items) }
+            } else {
+                v
+            };
+            owned.push((id, v));
+        }
+        if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
+            for (id, v) in owned {
+                slot.fields.insert(id, v);
+            }
+        }
+        if self.source_dir_flag(app) {
+            self.world.dir_set.insert(image);
         }
     }
 
     /// Built-in `New` for the image family: `new /mutable_appearance(source)` copies
-    /// `source`'s appearance. Returns None when `src` isn't a mutable appearance.
+    /// `source`'s appearance, `new /image(...)` takes the `image()` arguments.
+    /// Returns None when `src` is in neither family.
     pub(crate) fn image_builtin_new(&self, src: Val, argv: &[Val], f: &Frame) -> Option<Val> {
         if !self.is_mutable_appearance(f, src) {
-            return None;
+            let class = f.objects.borrow().get(src.data as usize).map(|o| o.class_id)?;
+            if src.tag != 0x29 || !self.is_image_family(class) {
+                return None;
+            }
+            self.init_image_args(f, src.data, argv);
+            return Some(Val::null());
         }
         if let Some(&source) = argv.first()
             && matches!(source.tag, 0x29 | APPEARANCE)
@@ -272,13 +350,18 @@ impl<'a> Vm<'a> {
         let mut key: Vec<(u32, u8, u32)> = Vec::with_capacity(fields.len() + 1);
         let mut stored: Vec<(u32, Val)> = Vec::with_capacity(fields.len() + 1);
         let mut frozen: Vec<(usize, Vec<Val>)> = Vec::new();
+        let mut matrices: Vec<(usize, [f32; 6])> = Vec::new();
         for (id, v) in fields {
             if v.tag == 0x28 {
                 let mut items = self.lists().items(v.data);
                 // A mutable appearance keeps raw overlay entries; they become
-                // appearances here, when the mutable appearance itself does.
+                // appearances here, when the mutable appearance itself does. An
+                // entry already being converted (a cycle) is dropped, as dd.exe does.
                 if id == ids.overlays || id == ids.underlays {
-                    items = items.into_iter().map(|x| self.overlay_appearance(f, x).0).collect();
+                    items = items.into_iter()
+                        .filter(|x| !(x.tag == 0x29 && self.appearances.borrow().converting.contains(&x.data)))
+                        .map(|x| self.overlay_appearance(f, x).0)
+                        .collect();
                 }
                 if items.is_empty() && ids.lists.contains(&id) {
                     continue;
@@ -297,6 +380,9 @@ impl<'a> Vm<'a> {
                 }
                 key.push((id, 0x29, 6));
                 key.extend(m.iter().map(|c| (u32::MAX, 0x2A, c.to_bits())));
+                // The appearance keeps its own matrix: editing `v` later must
+                // not change it.
+                matrices.push((stored.len(), m));
                 stored.push((id, v));
                 continue;
             }
@@ -316,6 +402,11 @@ impl<'a> Vm<'a> {
         for (at, items) in frozen {
             stored[at].1 = Val { tag: 0x28, data: self.lists().create(items, false) };
         }
+        for (at, m) in matrices {
+            if let Some(copy) = self.new_matrix(f, m) {
+                stored[at].1 = copy;
+            }
+        }
         let mut store = self.appearances.borrow_mut();
         let id = store.entries.len() as u32;
         store.entries.push(stored.into());
@@ -329,7 +420,15 @@ impl<'a> Vm<'a> {
         let fields: Vec<(u32, Val)> = ids.base.iter().chain(&ids.extra)
             .filter_map(|&id| self.appearance_source_var(f, owner, id).map(|v| (id, v)))
             .collect();
-        self.intern_appearance(f, fields, self.source_dir_flag(owner))
+        let object = (owner.tag == 0x29).then_some(owner.data);
+        if let Some(object) = object {
+            self.appearances.borrow_mut().converting.push(object);
+        }
+        let value = self.intern_appearance(f, fields, self.source_dir_flag(owner));
+        if object.is_some() {
+            self.appearances.borrow_mut().converting.pop();
+        }
+        value
     }
 
     /// The appearance of type path `class`: its prototype's var values.
@@ -501,10 +600,11 @@ impl<'a> Vm<'a> {
         Some(Val { tag: 0x28, data: list })
     }
 
-    /// `Add`, `Insert`, `Remove` and `RemoveAll` on an overlays list convert their
-    /// arguments; `Insert` appends whatever index it is given (dd.exe).
+    /// `Add`, `Insert`, `Remove`, `RemoveAll` and `Splice` on an overlays list convert
+    /// their arguments; `Insert` appends whatever index it is given, `Swap` is an
+    /// error, and `Cut` falls through to the generic list code (dd.exe).
     pub(crate) fn overlay_list_method(&self, name: &str, list: u32, argv: &[Val], f: &Frame) -> Option<Result<Val, String>> {
-        self.overlay_list_owner(list)?;
+        let (owner, _) = self.overlay_list_owner(list)?;
         let args = |skip: usize| -> Val {
             let items: Vec<Val> = argv.iter().skip(skip)
                 .flat_map(|a| if a.tag == 0x28 { f.list_keys(a.data) } else { vec![*a] })
@@ -530,10 +630,61 @@ impl<'a> Vm<'a> {
                 let kept: Vec<Val> = self.lists().items(list).into_iter().filter(|x| !converted.contains(x)).collect();
                 let removed = self.lists().len(list) - kept.len();
                 self.lists().replace_items(list, kept);
+                self.overlay_owner_changed(f, owner);
                 Some(Ok(Val::num(removed as f32)))
+            }
+            "Swap" => Some(Err("swap not allowed for this list".into())),
+            // `Splice(start, end, items...)`: cut `start..end`, then append the
+            // converted items, wherever `start` was (dd.exe).
+            "Splice" => {
+                let len = self.lists().len(list);
+                let num = |i: usize, default: usize| argv.get(i).filter(|v| v.tag != 0x00)
+                    .map_or(default as f32, |v| v.as_f32());
+                let start = num(0, 1);
+                let end = num(1, 0);
+                let end = if end == 0.0 { len as f32 + 1.0 } else { end };
+                if start < 1.0 || start > len as f32 + 1.0 || end < start || end > len as f32 + 1.0 {
+                    return Some(Err("list index out of bounds".into()));
+                }
+                let (start, end) = (start as usize - 1, end as usize - 1);
+                if end > start {
+                    self.lists().cut(list, start..end);
+                }
+                self.overlay_list_edit(f, list, OverlayOp::Add, args(2));
+                Some(Ok(Val::null()))
+            }
+            // The generic list code does the work; the owner's look changes.
+            "Cut" => {
+                self.overlay_owner_changed(f, owner);
+                None
             }
             _ => None,
         }
+    }
+
+    /// `L[i] = v` on an overlays list is a runtime error (dd.exe).
+    pub(crate) fn overlay_index_write(&self, list: Val) -> Result<(), String> {
+        if list.tag == 0x28 && self.overlay_list_owner(list.data).is_some() {
+            return Err("cannot write to indexed value in this type of list".into());
+        }
+        Ok(())
+    }
+
+    /// `L.len = n` on an overlays list: growing it is a runtime error, shrinking it
+    /// cuts the tail (dd.exe). Returns false when `list` is not an overlays list.
+    pub(crate) fn overlay_len_write(&self, f: &Frame, list: Val, value: Val) -> Result<bool, String> {
+        if list.tag != 0x28 {
+            return Ok(false);
+        }
+        let Some((owner, _)) = self.overlay_list_owner(list.data) else { return Ok(false) };
+        let len = self.lists().len(list.data);
+        let new = value.as_f32().max(0.0) as usize;
+        if new > len {
+            return Err("list index out of bounds".into());
+        }
+        self.lists().resize(list.data, new);
+        self.overlay_owner_changed(f, owner);
+        Ok(true)
     }
 
     /// `overlays` / `underlays` / `verbs` / `filters` on an atom or image-family

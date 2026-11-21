@@ -168,6 +168,8 @@ pub struct WireWorld {
     /// The player's `appearance_flags` for the initial frame: the same word its
     /// `0x0026` record carries (minimal world 0x86, stock TG 0x60200000).
     pub eye_flags: u32,
+    /// VM appearance value -> appid of its overlay body (see `LiveOverlays`).
+    pub layered_appids: HashMap<u32, u32>,
 }
 
 /// The eye/vision values a `0x0007` frame carries.
@@ -345,6 +347,55 @@ struct Builder<'a, 'b> {
     default_turf_instance: Option<u32>,
     /// Overlay appearance bodies (without their id) already given an appid.
     layered_bodies: HashMap<Vec<u8>, u32>,
+    /// VM appearance value -> the appid its overlay body went out under.
+    layered_values: HashMap<u32, u32>,
+}
+
+impl OverlaySink for Builder<'_, '_> {
+    fn known(&self, value: u32) -> Option<u32> {
+        self.layered_values.get(&value).copied()
+    }
+
+    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32 {
+        let appid = self.intern_layered(body);
+        self.layered_values.insert(value, appid);
+        appid
+    }
+}
+
+/// Where the overlay and underlay bodies of a `0x0026` record go. An appearance
+/// value is immutable, so its body is built and interned once and later records
+/// find it by the value's id.
+pub trait OverlaySink {
+    /// The appid appearance value `value` already went out under.
+    fn known(&self, value: u32) -> Option<u32>;
+    /// Intern `body` (built with id 0) for appearance value `value`; returns its appid.
+    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32;
+}
+
+/// The live scene's `OverlaySink`. Each appearance value holds one user of its
+/// appid for as long as the VM keeps the value (rustyond never frees appearance
+/// values), so overlay ids are bounded by the VM's distinct appearances rather
+/// than growing per atom or per rebuild.
+pub struct LiveOverlays<'w> {
+    pub world: &'w mut WireWorld,
+    /// Ids interning recycled from another body: clients must take them again.
+    pub recycled: Vec<u32>,
+}
+
+impl OverlaySink for LiveOverlays<'_> {
+    fn known(&self, value: u32) -> Option<u32> {
+        self.world.layered_appids.get(&value).copied()
+    }
+
+    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32 {
+        let (appid, _, recycled) = self.world.intern_appearance(body);
+        if recycled {
+            self.recycled.push(appid);
+        }
+        self.world.layered_appids.insert(value, appid);
+        appid
+    }
 }
 
 fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
@@ -838,7 +889,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// The overlay and underlay lists of atom `id`, interning their bodies.
     fn layered_for(&mut self, id: u32) -> Layered {
         let (vm, resources) = (self.vm, self.resources);
-        layered_ids(vm, resources, Val::object(id), &mut |body| self.intern_layered(body))
+        layered_ids(vm, resources, Val::object(id), self)
     }
 
     fn put_visual(
@@ -1429,6 +1480,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         next_area_index: 1,
         default_turf_instance: None,
         layered_bodies: HashMap::new(),
+        layered_values: HashMap::new(),
     };
     builder.default_turf_instance = turfs.iter().enumerate()
         .find(|&(index, &id)| turf_default[index] && id != 0 && id != u32::MAX
@@ -1643,6 +1695,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
             0
         },
         eye_flags: player_flags,
+        layered_appids: builder.layered_values,
     }
 }
 
@@ -1674,7 +1727,7 @@ pub fn map_appearance_body(
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
-    intern: &mut dyn FnMut(Vec<u8>) -> u32,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
@@ -1727,7 +1780,7 @@ pub fn map_appearance_body(
         || vars.tile_mover
         || !render_source.is_empty()
         || !render_target.is_empty();
-    let layered = layered_ids(vm, resources, Val::object(object_id), intern);
+    let layered = layered_ids(vm, resources, Val::object(object_id), sink);
     appearance(&AppearanceParams {
         template: template(kind, dir),
         id: appid,
@@ -1767,22 +1820,33 @@ fn layered_ids(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     source: Val,
-    intern: &mut dyn FnMut(Vec<u8>) -> u32,
+    sink: &mut dyn OverlaySink,
 ) -> Layered {
     let (over, under) = vm.layered_appearances(source);
-    let one = |entry: Val, intern: &mut dyn FnMut(Vec<u8>) -> u32| -> (u32, f32) {
+    let one = |entry: Val, sink: &mut dyn OverlaySink| -> (u32, f32) {
         if entry.tag != APPEARANCE {
             return (0xffff, f32::NAN);
         }
         let layer = appearance_number(vm, entry, "layer").unwrap_or(-1.0);
-        match appearance_value_body(vm, resources, entry, intern) {
-            Some(body) => (intern(body), layer),
+        if let Some(appid) = sink.known(entry.data) {
+            return (appid, layer);
+        }
+        match appearance_value_body(vm, resources, entry, sink) {
+            Some(body) => (sink.intern(entry.data, body), layer),
             None => (0xffff, f32::NAN),
         }
     };
-    let over = over.into_iter().map(|e| one(e, &mut *intern)).collect();
-    let under = under.into_iter().map(|e| one(e, &mut *intern)).collect();
+    let over = over.into_iter().map(|e| one(e, &mut *sink)).collect();
+    let under = under.into_iter().map(|e| one(e, &mut *sink)).collect();
     Layered { over, under }
+}
+
+/// The appearance word (the u32 after `dir`) of an overlay or underlay appearance:
+/// `appearance_flags` in bits 21 and up, above the low bits a default appearance
+/// has (4). TILE_MOVER (0x800) does not fit; it travels in the variable tail
+/// (ServerSendAppearanceMsg, MakeProtoObjAppearance).
+fn overlay_word(appearance_flags: u32) -> u32 {
+    0x04 | ((appearance_flags & 0x7ff) << 21)
 }
 
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
@@ -1791,7 +1855,7 @@ fn appearance_value_body(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     value: Val,
-    intern: &mut dyn FnMut(Vec<u8>) -> u32,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let text = |name: &str| text_of(vm, Some(appearance_var(vm, value, name)));
     let num = |name: &str| appearance_number(vm, value, name);
@@ -1835,8 +1899,9 @@ fn appearance_value_body(
         || vars.tile_mover
         || !render_source.is_empty()
         || !render_target.is_empty();
-    let layered = layered_ids(vm, resources, value, intern);
+    let layered = layered_ids(vm, resources, value, sink);
     let short = short_label(0x09, &icon_state, &name);
+    let word = overlay_word(num("appearance_flags").map_or(0, |v| v as u32));
     appearance(&AppearanceParams {
         template: template(0x09, dir),
         id: 0,
@@ -1847,7 +1912,7 @@ fn appearance_value_body(
         dir,
         layer: Some(layer),
         verbs: &[],
-        aflags: Some(0x04),
+        aflags: Some(word),
         vars: has_vars.then_some(&vars),
         overlays: &layered.over,
         underlays: &layered.under,
@@ -1900,6 +1965,7 @@ pub fn hud_from_vm_with(
         next_area_index: 1,
         default_turf_instance: None,
         layered_bodies: HashMap::new(),
+        layered_values: HashMap::new(),
     };
     let Some(screen) = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28) else {
         return WireHud::default();
@@ -3213,6 +3279,7 @@ mod tests {
             see_in_dark: 2,
             see_invisible: 0,
             eye_flags: 0x86,
+            layered_appids: HashMap::new(),
         }
     }
 
@@ -3443,5 +3510,60 @@ mod tests {
         assert!(ids.contains(&30), "upper-level turf missing: {ids:?}");
         assert!(ids.contains(&40), "upper-level turf missing: {ids:?}");
         assert!(!ids.contains(&10), "layer-0 turf leaked into z=1: {ids:?}");
+    }
+
+    #[test]
+    fn overlay_word_carries_appearance_flags() {
+        // RESET_COLOR | KEEP_TOGETHER
+        assert_eq!(overlay_word(2 | 32), 0x0440_0004);
+        // TILE_BOUND | PIXEL_SCALE | LONG_GLIDE: the stock TG mob word's high bits.
+        assert_eq!(overlay_word(0x301) & !0x1f_ffff, 0x6020_0000);
+        // TILE_MOVER is not in the word.
+        assert_eq!(overlay_word(0x800), 0x04);
+        let body = appearance(&AppearanceParams {
+            template: template(0x09, DIR_SOUTH),
+            name: "o",
+            icon: 0xffff,
+            dir: DIR_SOUTH,
+            aflags: Some(overlay_word(2 | 32)),
+            ..Default::default()
+        })
+        .unwrap();
+        // id, name, suffix, icon, icon_state, text, maptext, 8 maptext bytes, dir.
+        let mut r = super::super::bytes::Reader::new(&body);
+        r.u32le().unwrap();
+        for _ in 0..2 { r.cstr().unwrap(); }
+        r.u32le().unwrap();
+        for _ in 0..3 { r.cstr().unwrap(); }
+        r.take(8).unwrap();
+        assert_eq!(r.u8(), Some(DIR_SOUTH));
+        assert_eq!(r.u32le(), Some(0x0440_0004));
+    }
+
+    #[test]
+    fn live_overlays_intern_each_value_once() {
+        let mut world = capture_defaults();
+        let body = |state: &str| appearance(&AppearanceParams {
+            template: template(0x09, DIR_SOUTH),
+            name: "o",
+            icon: 0xffff,
+            icon_state: state,
+            dir: DIR_SOUTH,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut sink = LiveOverlays { world: &mut world, recycled: Vec::new() };
+        assert_eq!(sink.known(7), None);
+        let a = sink.intern(7, body("a"));
+        assert_eq!(sink.known(7), Some(a));
+        // A second value with the same body shares the id.
+        assert_eq!(sink.intern(8, body("a")), a);
+        let b = sink.intern(9, body("b"));
+        assert_ne!(a, b);
+        assert!(sink.recycled.is_empty());
+        // Ids held by the cache survive an atom releasing them once each.
+        world.release_appearance(a);
+        assert!(world.appearance_body(a).is_some());
+        assert_eq!(world.layered_appids.len(), 3);
     }
 }

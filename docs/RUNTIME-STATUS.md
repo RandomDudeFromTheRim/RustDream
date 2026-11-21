@@ -19,10 +19,10 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 85 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1373 PASS=1332 FAIL=0 N-A=41`. N/A is 39 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 87 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1389 PASS=1344 FAIL=0 N-A=45`. N/A is 43 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 1044 after 144 s (machine shared with other builds; 105 s on a quieter run); 0 runtime error lines; RSS about 2.7 GiB at MC init |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 1006 after 135 s (machine shared with other builds); 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
@@ -96,8 +96,11 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - Overlays and underlays reach the client for map atoms only: screen objects and the
-  live player mob still send empty lists. Overlay records use the map obj template's
-  appearance word.
+  live player mob still send empty lists. Overlay ids are never recycled (appearance
+  values are never freed).
+- Reading `transform` hands out the stored matrix, not a copy, so editing it changes the
+  atom or mutable appearance (lowprio T4, overlays T61). Overlay snapshots keep their own
+  copy.
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
   dd.exe gives a machine one stable key and, when a second connection uses a key, ends

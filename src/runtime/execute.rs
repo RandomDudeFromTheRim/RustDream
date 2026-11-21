@@ -2519,6 +2519,7 @@ impl<'a> Vm<'a> {
                     if lst == WORLD_CONTENTS || is_typepath_list_default(lst) {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
+                    self.overlay_index_write(lst)?;
                     list_index_in_bounds(f, lst, idx)?;
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
@@ -4905,6 +4906,15 @@ impl<'a> Vm<'a> {
         }
         if is_typepath_list_default(f.cache.get()) && matches!(var, Var::CacheIndex) {
             return Err("cannot write to indexed value in this type of list".into());
+        }
+        // Overlays lists: no indexed writes, and `len` may only shrink (dd.exe).
+        if matches!(var, Var::CacheIndex) {
+            self.overlay_index_write(f.cache.get())?;
+        }
+        if matches!(var, Var::Field(id) if id == f.len_id)
+            && self.overlay_len_write(f, f.cache.get(), value)?
+        {
+            return Ok(());
         }
         // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
         let cache = f.cache.get();

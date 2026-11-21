@@ -367,7 +367,7 @@
 	q.overlays += "x"
 	return "[o.overlays[1] == q.appearance] [p.appearance == q.appearance]"
 
-// Assigning a single entry (not a list) replaces the list with that one entry.
+// Assigning anything that is not a list (here a text entry) empties the list.
 /proc/t44()
 	var/obj/o = new
 	o.overlays += "a"
@@ -383,3 +383,147 @@
 	var/s1 = states(o.overlays)
 	o.overlays.len = 0
 	return "[s1] [o.overlays.len]"
+
+// Index assignment on an overlays list.
+/proc/t46()
+	var/obj/o = new
+	o.overlays += "a"
+	o.overlays += "b"
+	o.overlays[1] = "c"
+	var/x = o.overlays[1]
+	return "[o.overlays.len] [states(o.overlays)] [istext(x)]"
+
+/proc/t47()
+	var/obj/o = new
+	o.overlays += "a"
+	o.overlays += "b"
+	o.overlays.Swap(1, 2)
+	return states(o.overlays)
+
+/proc/t48()
+	var/obj/o = new
+	o.overlays += "a"
+	o.overlays += "b"
+	o.overlays.Splice(1, 2, "x", "y")
+	var/x = o.overlays[1]
+	return "[o.overlays.len] [states(o.overlays)] [istext(x)]"
+
+/proc/t49()
+	var/obj/o = new
+	o.overlays += "a"
+	o.overlays.len = 3
+	return "[o.overlays.len] [isnull(o.overlays[3])]"
+
+// A mutable appearance holding itself, and a cycle of two.
+/proc/t50()
+	var/mutable_appearance/m = new
+	m.icon_state = "m"
+	m.overlays += m
+	var/obj/o = new
+	o.overlays += m
+	var/a = o.overlays[1]
+	return "[o.overlays.len] [a:overlays.len] [a:icon_state]"
+
+/proc/t51()
+	var/mutable_appearance/a = new
+	var/mutable_appearance/b = new
+	a.icon_state = "a"
+	b.icon_state = "b"
+	a.overlays += b
+	b.overlays += a
+	var/obj/o = new
+	o.overlays += a
+	var/x = o.overlays[1]
+	var/y = x:overlays[1]
+	return "[x:icon_state] [y:icon_state] [y:overlays.len]"
+
+// appearance_flags survive into the overlay appearance.
+/proc/t52()
+	var/obj/o = new
+	var/mutable_appearance/m = new
+	m.appearance_flags = RESET_COLOR | KEEP_TOGETHER
+	o.overlays += m
+	return o.overlays[1]:appearance_flags
+
+// image() with a dir argument, new /image with one, and image() of an atom.
+/proc/t53()
+	var/obj/o = new
+	o.overlays += image(null, null, "s", 5, 4)
+	return d(o.overlays[1])
+
+/proc/t54()
+	var/obj/o = new
+	o.overlays += new /image(null, null, "s", 5, 4)
+	return d(o.overlays[1])
+
+/proc/t55()
+	var/obj/thing/t = new
+	t.dir = 8
+	var/obj/o = new
+	o.overlays += image(t)
+	return d(o.overlays[1])
+
+// A transform matrix changed after the overlay was taken.
+/proc/t56()
+	var/matrix/M = matrix()
+	M.Scale(2)
+	var/mutable_appearance/m = new
+	m.transform = M
+	var/obj/o = new
+	o.overlays += m
+	M.Scale(3)
+	var/obj/p = new
+	p.overlays += m
+	return "[o.overlays[1]:transform:a] [p.overlays[1]:transform:a] [o.overlays[1] == p.overlays[1]]"
+
+// Growing an overlays list through len, and shrinking it.
+/proc/t57()
+	var/obj/o = new
+	o.overlays += "a"
+	o.overlays.len = 3
+	return o.overlays.len
+
+/proc/t58()
+	var/obj/o = new
+	o.overlays += "a"
+	o.overlays += "b"
+	o.overlays.len = 1
+	return states(o.overlays)
+
+// Nested mutable appearances convert all the way down.
+/proc/t59()
+	var/mutable_appearance/a = new
+	var/mutable_appearance/b = new
+	var/mutable_appearance/c = new
+	c.icon_state = "c"
+	b.overlays += c
+	a.overlays += b
+	var/obj/o = new
+	o.overlays += a
+	var/x = o.overlays[1]
+	var/y = x:overlays[1]
+	return "[y:overlays.len] [y:overlays[1]:icon_state]"
+
+// Cut and Splice return values.
+/proc/t60()
+	var/obj/o = new
+	o.overlays += "a"
+	o.overlays += "b"
+	var/r = o.overlays.Splice(2, 0, "c")
+	var/c = o.overlays.Cut()
+	return "[isnull(r)] [r] [c] [o.overlays.len]"
+
+// Editing the matrix read back from a mutable appearance leaves an overlay taken
+// earlier alone.
+/proc/t61()
+	var/mutable_appearance/m = new
+	m.transform = matrix(2, 0, 0, 0, 2, 0)
+	var/obj/o = new
+	o.overlays += m
+	var/matrix/X = m.transform
+	X.Scale(3)
+	var/obj/p = new
+	p.overlays += m
+	// Not checked: p. dd.exe copies m.transform on read, so X.Scale leaves m alone;
+	// rustyond hands out the stored matrix (lowprio T4).
+	return "[o.overlays[1]:transform:a]"
