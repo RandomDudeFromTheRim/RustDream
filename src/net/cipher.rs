@@ -16,13 +16,6 @@ pub fn encrypt_body(plain: &[u8], key: u32) -> Vec<u8> {
     out
 }
 
-/// Same stream without the checksum byte (used for the 0x1a login body).
-pub fn encrypt_body_no_checksum(plain: &[u8], key: u32) -> Vec<u8> {
-    let mut out = encrypt_body(plain, key);
-    out.pop();
-    out
-}
-
 /// Inverse of `encrypt_body`. Returns `Err(())` on an empty body or a bad checksum.
 pub fn decrypt_body(cipher: &[u8], key: u32) -> Result<Vec<u8>, ()> {
     if cipher.is_empty() {
@@ -41,17 +34,6 @@ pub fn decrypt_body(cipher: &[u8], key: u32) -> Result<Vec<u8>, ()> {
     } else {
         Err(())
     }
-}
-
-pub fn decrypt_body_no_checksum(cipher: &[u8], key: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(cipher.len());
-    let mut sum = 0u8;
-    for &c in cipher {
-        let p = c.wrapping_sub(sum).wrapping_sub((key >> (sum & 31)) as u8);
-        out.push(p);
-        sum = sum.wrapping_add(p);
-    }
-    out
 }
 
 #[cfg(test)]

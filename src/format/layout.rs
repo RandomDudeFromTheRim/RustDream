@@ -243,7 +243,6 @@ pub(crate) struct Layout {
     pub(crate) instances: usize,
     pub(crate) instances_end: usize,
     pub(crate) map_add: Vec<(u16, u32)>,
-    pub(crate) map_add_end: usize,
     /// Index into `mob_classes` holding the DMB's `world.mob` default.
     pub(crate) world_mob: u32,
     pub(crate) view_size: (i32, i32),
@@ -785,7 +784,6 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         instances,
         instances_end: ir.p,
         map_add,
-        map_add_end,
         world_mob,
         view_size,
         world_name,
@@ -964,7 +962,6 @@ pub(crate) fn compute_layout_from_offsets(
         instances,
         instances_end: ir.p,
         map_add,
-        map_add_end,
         world_mob,
         view_size,
         world_name,

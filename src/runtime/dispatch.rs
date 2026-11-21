@@ -522,7 +522,6 @@ impl<'a> Vm<'a> {
             assoc: self.assoc.clone(),
             class_defaults: self.class_defaults.clone(),
             class_list_defaults: self.class_list_defaults.clone(),
-            dmb_defaults: self.dmb_defaults.clone(),
             strings: self.strings_rc.clone(),
             dyn_strings: self.dyn_strings.clone(),
             intern: self.intern.clone(),

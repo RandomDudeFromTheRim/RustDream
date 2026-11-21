@@ -9,58 +9,6 @@
 use super::state::*;
 
 impl<'a> Vm<'a> {
-    /// The mob and wire-space position a freshly logged-in client should start
-    /// from: `client.eye` if set, else `client.mob`, and that atom's turf.
-    /// Returns zero-based coordinates because that is what the wire uses.
-    pub(crate) fn client_view_target(
-        &self,
-        client_id: u32,
-    ) -> Option<(u32, u16, u16, u16, u8, u16, u16)> {
-        let client = Val::object(client_id);
-        let mob = self.field_by_name(client, "eye")
-            .filter(|v| v.tag == 0x29)
-            .or_else(|| self.field_by_name(client, "mob").filter(|v| v.tag == 0x29))?;
-        let frame = self.standalone_frame(mob, 0);
-        let coords = atom_coords(&frame, mob.data);
-        drop(frame);
-        let (x, y, z) = coords?;
-        let dir = self.field_by_name(mob, "dir").map_or(2, |v| v.as_f32() as u8);
-        let (view_w, view_h) = self.client_view_diameter(client);
-        Some((
-            mob.data,
-            x.saturating_sub(1).max(0) as u16,
-            y.saturating_sub(1).max(0) as u16,
-            z.saturating_sub(1).max(0) as u16,
-            dir,
-            view_w,
-            view_h,
-        ))
-    }
-
-    /// The client's current view diameter. Stock derives every viewport field
-    /// from `client.view`, which TG changes at runtime (square/widescreen, zoom,
-    /// UI autofit). Returning `(0, 0)` means "keep the DMB default".
-    fn client_view_diameter(&self, client: Val) -> (u16, u16) {
-        let Some(value) = self.field_by_name(client, "view") else {
-            return (0, 0);
-        };
-        let clamp = |n: f32| -> u16 {
-            if !n.is_finite() || n < 1.0 { 0 } else { (n as u64).min(0x7fff) as u16 }
-        };
-        match value.tag {
-            0x06 | 0x0d => {
-                let text = self.string_of(value.data).to_ascii_lowercase();
-                let (w, h) = text.split_once('x').unwrap_or((&text, &text));
-                (clamp(w.trim().parse::<f32>().unwrap_or(0.0)),
-                 clamp(h.trim().parse::<f32>().unwrap_or(0.0)))
-            }
-            0x2a => {
-                let n = clamp(value.as_f32());
-                (n, n)
-            }
-            _ => (0, 0),
-        }
-    }
 
     /// Move the mob bound to a wire connection one step in `dir`, using the real
     /// movement chain. Returns the mob and its new turf, if it moved.
@@ -144,7 +92,6 @@ impl<'a> Vm<'a> {
             assoc: self.assoc.clone(),
             class_defaults: self.class_defaults.clone(),
             class_list_defaults: self.class_list_defaults.clone(),
-            dmb_defaults: self.dmb_defaults.clone(),
             strings: self.strings_rc.clone(),
             dyn_strings: self.dyn_strings.clone(),
             intern: self.intern.clone(),

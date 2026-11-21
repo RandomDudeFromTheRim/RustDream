@@ -147,20 +147,6 @@ pub(crate) fn discover(data: &[u8], h: &Header) -> Option<(usize, usize, usize, 
     best
 }
 
-/// Validate the lists->procs->vars->sb7->instances chain at `off`.
-pub(crate) fn try_chain(data: &[u8], h: &Header, off: usize) -> Option<(usize, usize, usize, usize, usize)> {
-    let (lend, ln) = parse_lists(data, h.large, off)?;
-    let (pend, pn) = parse_procs(data, h.vgen, h.large, lend, ln)?;
-    let (vend, vn) = parse_vars(data, h.vgen, h.lhs, h.large, pend)?;
-    let (send, _) = parse_sb7(data, h.large, vend)?;
-    let (iend, inn) = parse_instances(data, h.large, send)?;
-    let rem = data.len().saturating_sub(iend);
-    if pn == 0 || vn == 0 || inn == 0 || ln < pn || rem < 8 || rem >= 1 << 20 {
-        return None;
-    }
-    Some((ln, pn, vn, inn, iend))
-}
-
 /// Cheap scan for the largest run of printable-after-XORJUMP9 positions.
 pub(crate) fn find_string_region(data: &[u8], base: usize) -> (usize, usize) {
     let mut best = (0usize, 0usize);
@@ -195,39 +181,6 @@ pub(crate) fn find_string_region(data: &[u8], base: usize) -> (usize, usize) {
         best = (cur_start, cur_len);
     }
     best
-}
-
-/// Parse strings forward from `p`, stopping when an entry is not printable text.
-pub(crate) fn string_region_end(data: &[u8], base: usize, mut p: usize) -> usize {
-    loop {
-        let lp = p;
-        if p + 2 > data.len() {
-            return lp;
-        }
-        let raw = u16::from_le_bytes([data[p], data[p + 1]]);
-        let mut len = (raw ^ (((lp - base) & 0xFFFF) as u16)) as usize;
-        p += 2;
-        while len == 0xFFFF {
-            if p + 2 > data.len() {
-                return lp;
-            }
-            let raw2 = u16::from_le_bytes([data[p], data[p + 1]]);
-            p += 2;
-            len = (raw2 ^ (((p - 2 - base) & 0xFFFF) as u16)) as usize;
-        }
-        if p + len > data.len() || len > 1 << 20 {
-            return lp;
-        }
-        let key = ((p - base) & 0xFF) as u8;
-        let dec = xorjump9(&data[p..p + len], key);
-        if len > 0 {
-            let printable = dec.iter().filter(|&&b| (32..127).contains(&b)).count();
-            if printable * 10 < len * 9 {
-                return lp;
-            }
-        }
-        p += len;
-    }
 }
 
 /// Discovery by string region + chain probe around its end.
