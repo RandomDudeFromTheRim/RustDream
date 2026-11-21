@@ -195,7 +195,7 @@
 	return out
 
 // Open twice and Close. dd.exe crashes on the second close of a /database that a
-// query ran on (Close, Open of an open database, or del; measured with one-off worlds),
+// query ran on (Close, Open of an open database, or del; tests/dd_worlds/db_second_close),
 // so each database object here is closed at most once and never deleted (a garbage
 // collected database closes too, so they stay referenced from a global).
 var/list/keep_open = list()
@@ -573,4 +573,128 @@ var/list/keep_open = list()
 	out += " dir=[fexists("tmp/p29dir/sub/x.db")] [d.Error()]"
 	del d
 	fdel("tmp/p29dir/")
+	return out
+
+/proc/codes(t)
+	if(!istext(t)) return shape(t)
+	var/out = ""
+	for(var/i in 1 to length(t))
+		out += "[text2ascii(t, i)],"
+	return out
+
+// Opening a folder as the database file: Open fails and keeps no connection, so queries
+// on it see a closed database. (The folder comes from an Open of a file inside it.)
+/proc/t30()
+	fdel("tmp/p30dir/")
+	var/database/maker = new("tmp/p30dir/inner.db")
+	del maker
+	var/database/db = new()
+	db.Open("tmp/p30dir")
+	var/out = "dir=[fexists("tmp/p30dir/inner.db")] open=[db.Error()] [shape(db.ErrorMsg())] text=[length("[db]") > 0]"
+	var/database/query/q = new("SELECT 1")
+	try
+		out += " exec=[q.Execute(db)] [q.Error()] [shape(q.ErrorMsg())] db=[db.Error()] next=[q.NextRow()] [shape(q.GetColumn(1))]"
+	catch(var/exception/e)
+		out += " exec caught:[e.name]"
+	q.Add("CREATE TABLE t (v)")
+	try
+		out += " create=[q.Execute(db)] [q.Error()] [shape(q.ErrorMsg())]"
+	catch(var/exception/e2)
+		out += " create caught:[e2.name]"
+	del q
+	del db
+	fdel("tmp/p30dir/")
+	return out
+
+// Non-ASCII text through Add and GetColumn.
+/proc/t31()
+	var/database/db = fresh("tmp/p31.db")
+	var/s = "caf[ascii2text(233)] [ascii2text(8364)]"
+	var/database/query/q = new("SELECT ?, length(?), hex(?)", s, s, s)
+	q.Execute(db)
+	q.NextRow()
+	var/v = q.GetColumn(1)
+	var/out = "len=[length(s)] v=[codes(v)] sqllen=[q.GetColumn(2)] hex=[q.GetColumn(3)] same=[v == s]"
+	q.Add("SELECT CAST(x'ff41' AS TEXT), CAST(x'c3' AS TEXT), hex(CAST(x'ff41' AS TEXT))")
+	q.Execute(db)
+	q.NextRow()
+	out += " bad=[codes(q.GetColumn(1))] [codes(q.GetColumn(2))] [q.GetColumn(3)]"
+	q.Add("SELECT '[s]', hex('[s]')")
+	q.Execute(db)
+	q.NextRow()
+	out += " chunk=[codes(q.GetColumn(1))] [q.GetColumn(2)]"
+	del q
+	del db
+	fdel("tmp/p31.db")
+	return out
+
+// ascii2text(0) is "" on dd.exe, so DM text holds no NUL to reach SQLite.
+/proc/t32()
+	var/database/db = fresh("tmp/p32.db")
+	var/nul = ascii2text(0)
+	var/s = "a[nul]b"
+	var/out = "nul=[length(nul)] s=[length(s)]"
+	var/database/query/q = new("SELECT ?, length(?), hex(?)", s, s, s)
+	out += " exec=[q.Execute(db)] [q.Error()] [shape(q.ErrorMsg())] next=[q.NextRow()] [codes(q.GetColumn(1))] [shape(q.GetColumn(2))] [shape(q.GetColumn(3))]"
+	q.Add("SELECT 'x[nul]y', 2")
+	out += " chunk=[q.Execute(db)] [q.Error()] [shape(q.ErrorMsg())] next=[q.NextRow()] [codes(q.GetColumn(1))] [shape(q.GetColumn(2))]"
+	del q
+	del db
+	fdel("tmp/p32.db")
+	return out
+
+// Text macros (\improper, \proper, \red) in arguments and in the query text go into
+// SQLite as BYOND's raw marker bytes and come back unchanged.
+/proc/t33()
+	var/database/db = fresh("tmp/p33.db")
+	var/s = "\improper Foo"
+	var/p = "\proper bar"
+	var/database/query/q = new("SELECT ?, hex(?), hex(?)", s, s, p)
+	q.Execute(db)
+	q.NextRow()
+	var/v = q.GetColumn(1)
+	var/out = "same=[v == s] len=[length(v) == length(s)] hex=[q.GetColumn(2)] [q.GetColumn(3)] e=[q.Error()]"
+	q.Add("SELECT hex('[s]'), hex(?)", v)
+	q.Execute(db)
+	q.NextRow()
+	out += " chunk=[q.GetColumn(1)] back=[q.GetColumn(2)] e=[q.Error()]"
+	q.Add("SELECT hex('\red x')")
+	q.Execute(db)
+	q.NextRow()
+	out += " red=[q.GetColumn(1)] e=[q.Error()]"
+	del q
+	del db
+	fdel("tmp/p33.db")
+	return out
+
+// Text from SQLite that is not valid UTF-8: dd.exe then reads every byte outside a
+// text-macro marker through the ANSI code page. Each entry is the blob, the length and
+// characters of the text GetColumn returns, and the hex of that text written back.
+/proc/t34()
+	return blob_texts(list("ff41", "c3a9ff41", "80", "c3a980", "9f", "e282", "c0af", "ff2f", "ff2e", "ff30", "ff7f", "ff80", "41ff41", "e0a080", "e080", "f0908080", "f8", "c2", "c280", "dfbf", "e08080", "f0808080", "c1bf", "81", "8d", "90", "410042"), TRUE)
+
+// Text-macro markers (0xFF and a code byte from 0x01 to 0x2D) in text from SQLite stay
+// raw. Only the round trip is compared: rustyond holds the marker byte as U+FFFD, so
+// length() and text2ascii() of such text differ (a text built-in gap). Raw bytes rustyond
+// cannot hold at all (a lone 0xFF, 0xFF 0xFF, UTF-8 surrogates, code points past
+// U+10FFFF) are left out; rustyond reports those with a diagnostic.
+/proc/t35()
+	return blob_texts(list("ff01", "ff0f", "ff10", "ff16", "ff1f", "ff20", "ff2d", "ff16c3a9", "ff16ff41", "c3a9ff16ff41", "ff41ff16c3a9", "ff2041ff41", "80ff1641", "c3a9ff2041"), FALSE)
+
+/proc/blob_texts(list/blobs, chars)
+	var/database/db = fresh("tmp/p34.db")
+	var/out = ""
+	for(var/b in blobs)
+		var/database/query/q = new("SELECT CAST(x'[b]' AS TEXT)")
+		q.Execute(db)
+		q.NextRow()
+		var/v = q.GetColumn(1)
+		var/database/query/h = new("SELECT hex(?)", v)
+		h.Execute(db)
+		h.NextRow()
+		out += chars ? "[b]:[length(v)]:[codes(v)]:[h.GetColumn(1)] " : "[b]:[h.GetColumn(1)] "
+		del h
+		del q
+	del db
+	fdel("tmp/p34.db")
 	return out

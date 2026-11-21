@@ -10,11 +10,17 @@
 //! - `Open` creates missing folders, opens the file, and switches it to WAL. dd.exe embeds
 //!   SQLite 3.7.12.1, whose default page size is 1024, so a new file gets that page size
 //!   here too. A failed `PRAGMA` (a file that is not a database) is not an error until a
-//!   query touches the file. `Open("")` or a non-text name opens nothing.
+//!   query touches the file. `Open("")` or a non-text name opens nothing. When the open
+//!   itself fails (the name is a folder) the database keeps SQLite's code and message
+//!   and no connection, so queries on it report 21 (misuse) and "out of memory".
 //! - A query's text is built by `Add`: each `?` in the added text, quoted or not, is
 //!   replaced by the next argument as an SQL literal (text in single quotes with `'`
 //!   doubled; a number as an integer when it is whole and fits 32 bits, otherwise `%g`;
 //!   anything else `NULL`). `?`s beyond the arguments stay parameters (bound to NULL).
+//!   Text goes to SQLite as BYOND's bytes: a text macro (`\improper`, `\red`) is the
+//!   marker 0xFF and a code byte. rustyond's strings hold that marker as U+FFFD, so a
+//!   U+FFFD before a code from 0x01 to 0x2D becomes 0xFF again (`sql_bytes`). The text
+//!   ends at a NUL (dd.exe passes a C string; DM text cannot hold one anyway).
 //!   `Add` appends to the text, unless the query has executed since the last `Add`, in
 //!   which case it starts over. `Add` drops the statement and clears the query's error.
 //! - `Execute` prepares the text and steps it once, so `INSERT`/`UPDATE` run then. It
@@ -26,7 +32,11 @@
 //!   row it returns 0 once and then SQLite's auto-reset starts the rows over.
 //!   `GetColumn`/`GetRowData` values exist only after `NextRow` returned 1: integers and
 //!   reals become numbers (through a double, so precision is a float's), text stays
-//!   text, NULL and blobs are null.
+//!   text, NULL and blobs are null. Text is cut at a NUL. It is kept byte for byte when
+//!   it is well-formed UTF-8 apart from markers (0xFF with a code from 0x01 to 0x2D,
+//!   0xFF 0xFF, a final 0xFF); dd.exe's check refuses overlong forms but takes
+//!   surrogates and leads up to 0xF7. Otherwise every byte outside a marker is read
+//!   through the ANSI code page, valid sequences included (`dd_text_bytes`).
 //! - `RowsAffected` is `sqlite3_changes` of the connection at the time of the call (the
 //!   last statement on that database, not this query's), or 0 with no statement.
 //! - `Columns(n)` (1-based; the stddef passes n-1) is that column's name or "" out of
@@ -37,32 +47,45 @@
 //! - `"[db]"` is the database's full file path ("" before `Open` and after `Close`);
 //!   `"[query]"` is the query's text.
 //!
-//! Known differences: rustyond links a current SQLite, not 3.7.12.1, so error messages
-//! that changed since 2012 differ (a UNIQUE violation is "UNIQUE constraint failed: u.v"
-//! here, "column v is not unique" on dd.exe), as do SQL features newer than 3.7.12.
-//! dd.exe crashes or hangs on the second close (`Close`, `Open` of an open database, or
-//! `del`) of a database a query ran on; rustyond reports it and carries on. Closing a
-//! database finalizes its queries' statements here, so they read as closed. A `file`
-//! argument to `Add` (dd.exe writes a blob of its internal resource reference) becomes
-//! `NULL` with a diagnostic.
+//! - The world ending closes every open connection (`Drop for DatabaseStore`), so the
+//!   `-wal` and `-shm` files go away as on dd.exe (tests/dd_worlds/db_exit.dme).
+//! - The stddef's 15 `_dm_database` call sites (`dmb_opcodes.py <dmb> --only 0x12b`)
+//!   use only ops 0-5, 8-12 and 16-18; any other op is diagnosed and returns null.
 //!
-//! Not here: the legacy MySQL built-ins `_dm_db_new_con`, `_dm_db_connect`,
-//! `_dm_db_new_query`, `_dm_db_execute`, `_dm_db_next_row`, `_dm_db_error_msg`,
-//! `_dm_db_close`, `_dm_db_is_connected`, `_dm_db_rows_affected`, `_dm_db_row_count`,
-//! `_dm_db_quote` and `_dm_db_columns` (opcodes 0xe9-0xf4; byond-re
-//! `ghidra/annotated/interp/OPCODES.md` has their stack effects: connect pops 6,
-//! execute 5, next_row 3, quote and columns 2, the rest 1). byondcore.dll has no import of
-//! libmysql: it names `libmysql.dll` and 19 C API functions as strings (`mysql_init`,
-//! `mysql_real_connect`, `mysql_query`, `mysql_store_result`, `mysql_use_result`,
-//! `mysql_fetch_row`, `mysql_fetch_lengths`, `mysql_fetch_field_direct`,
-//! `mysql_field_count`, `mysql_num_rows`, `mysql_affected_rows`, `mysql_insert_id`,
-//! `mysql_data_seek`, `mysql_free_result`, `mysql_real_escape_string`, `mysql_errno`,
-//! `mysql_error`, `mysql_close`, `mysql_get_client_info`) behind a `MySql_DBDriver`
-//! class, so it loads the library at run time and is a thin wrapper. Doing the same needs
-//! the handler functions decompiled (FUN_10134ee0, FUN_10134f80, FUN_10135010 and the
-//! DMDB helpers are not annotated yet: the dbi string format, the cursor handler and
-//! conversion arguments, what next_row writes into its list) and a MySQL server with a
-//! 32- or 64-bit `libmysql.dll` to probe against.
+//! Known differences: rustyond links a current SQLite, not 3.7.12.1, so error messages
+//! that changed since 2012 differ: a UNIQUE violation is "UNIQUE constraint failed: u.v"
+//! here and "column v is not unique" on dd.exe; an unfinished statement is "incomplete
+//! input" here. `SELECT 1` on a file that is not a database fails here and runs on
+//! dd.exe. SQL features newer than 3.7.12 work here only. dd.exe crashes (heap
+//! corruption, 0xc0000374) on the second close (`Close`, `Open` of an open database, or
+//! `del`) of a database a query ran on (tests/dd_worlds/db_second_close.dme); rustyond
+//! reports it and carries on. Closing a database finalizes its queries' statements here,
+//! so they read as closed. A `file` argument to `Add` (dd.exe writes a blob of its
+//! internal resource reference) becomes `NULL` with a diagnostic. Text from SQLite that
+//! dd.exe keeps raw but a Rust string cannot hold (a lone 0xFF, 0xFF 0xFF, a surrogate,
+//! a code point past U+10FFFF) reads as U+FFFD, with a diagnostic.
+//!
+//! Not here, and not investigated to completion: the legacy MySQL built-ins
+//! `_dm_db_new_con`, `_dm_db_connect`, `_dm_db_new_query`, `_dm_db_execute`,
+//! `_dm_db_next_row`, `_dm_db_error_msg`, `_dm_db_close`, `_dm_db_is_connected`,
+//! `_dm_db_rows_affected`, `_dm_db_row_count`, `_dm_db_quote` and `_dm_db_columns`
+//! (opcodes 0xe9-0xf4; byond-re `ghidra/annotated/interp/OPCODES.md` has their stack
+//! effects, at medium confidence: connect pops 6, execute 5, next_row 3, quote and
+//! columns 2, the rest 1). What is known, from byond-re's function metadata
+//! (`ghidra/match/win516.jsonl`): one function, 0x102bbd10, names `libmariadb.dll` and
+//! `libmysql.dll` and 19 C API functions (`mysql_init`, `mysql_real_connect`,
+//! `mysql_query`, `mysql_store_result`, `mysql_use_result`, `mysql_fetch_row`,
+//! `mysql_fetch_lengths`, `mysql_fetch_field_direct`, `mysql_field_count`,
+//! `mysql_num_rows`, `mysql_affected_rows`, `mysql_insert_id`, `mysql_data_seek`,
+//! `mysql_free_result`, `mysql_real_escape_string`, `mysql_errno`, `mysql_error`,
+//! `mysql_close`, `mysql_get_client_info`), so dd.exe loads the client library at run
+//! time; nearby functions hold "Invalid database identifier: %s", "not connected",
+//! "cursor incapable" and a `'%4d-%02d-%02d %02d:%02d:%02d'` date format. Which library
+//! it tries first, the dbi string format, the cursor and conversion arguments and what
+//! next_row writes into its list are unknown: the handlers (FUN_10134ee0, FUN_10134f80,
+//! FUN_10135010) and the DMDB helpers are not annotated. Implementing them needs those
+//! functions decompiled and a MySQL or MariaDB server with a 64-bit client library to
+//! probe against.
 
 use super::state::{Frame, Val, Vm};
 use rusqlite::ffi;
@@ -87,8 +110,9 @@ const ROW_COLUMN_NAMES: i32 = 16;
 const ROW_COLUMN_VALUE: i32 = 17;
 const ROW_LIST: i32 = 18;
 
-/// dd.exe 516.1667 crashes or hangs on the second close of a /database that a query ran
-/// on: `Close`, `Open` while it is open, or `del` (closing a never-used one is fine).
+/// dd.exe 516.1667 crashes on the second close of a /database that a query ran on:
+/// `Close`, `Open` while it is open, or `del` (closing a never-used one is fine).
+/// Reproduced by tests/dd_worlds/db_second_close.dme (tools/scripts/dd_world.py).
 pub(crate) const SECOND_CLOSE: &str = "this /database was already closed or reopened after a query ran on it; closing it again crashes dd.exe 516.1667, rustyond carries on";
 
 /// The native side of one `/database`: its connection (null once closed) and last error.
@@ -106,6 +130,8 @@ struct Db {
 /// The native side of one `/database/query`.
 struct Query {
     text: String,
+    /// `text` as the bytes SQLite gets (see `sql_bytes`).
+    sql: Vec<u8>,
     /// The query executed since the last `Add`; the next `Add` starts a new text.
     executed: bool,
     stmt: *mut ffi::sqlite3_stmt,
@@ -124,6 +150,7 @@ impl Default for Query {
     fn default() -> Self {
         Query {
             text: String::new(),
+            sql: Vec::new(),
             executed: false,
             stmt: ptr::null_mut(),
             db: 0,
@@ -208,6 +235,19 @@ impl DatabaseStore {
     }
 }
 
+/// The world ending closes every connection still open, after finalizing every
+/// statement, so SQLite checkpoints the WAL and removes the `-wal` and `-shm` files.
+impl Drop for DatabaseStore {
+    fn drop(&mut self) {
+        for q in self.queries.get_mut().values_mut() {
+            q.finalize();
+        }
+        for db in self.dbs.get_mut().values_mut() {
+            close_handle(db);
+        }
+    }
+}
+
 fn close_handle(db: &mut Db) {
     if !db.handle.is_null() {
         // SAFETY: every statement on this handle was finalized by `end_statements`.
@@ -255,6 +295,128 @@ fn substitute(chunk: &str, params: &[String]) -> String {
         out.push(c);
     }
     out
+}
+
+/// `substitute` on the bytes that go to SQLite (a `?` byte is never inside a UTF-8
+/// sequence or a marker).
+fn substitute_bytes(chunk: &[u8], params: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(chunk.len());
+    let mut next = params.iter();
+    for &b in chunk {
+        if b == b'?' && let Some(p) = next.next() {
+            out.extend_from_slice(p);
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Length of a BYOND text-macro marker at the start of `bytes` (0xFF and a code byte
+/// from 0x01 to 0x2D, or 0xFF 0xFF; a 0xFF ending the text stands alone), or 0.
+fn marker_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [0xFF] => 1,
+        [0xFF, 0x01..=0x2D | 0xFF, ..] => 2,
+        _ => 0,
+    }
+}
+
+/// Length of the well-formed UTF-8 sequence at the start of `bytes` as dd.exe checks
+/// it, or 0. Overlong forms are refused; surrogates and leads up to 0xF7 are not.
+fn utf8_len(bytes: &[u8]) -> usize {
+    let cont = |i: usize, lo: u8| bytes.get(i).is_some_and(|&b| (lo..=0xBF).contains(&b));
+    match bytes.first() {
+        Some(0x00..=0x7F) => 1,
+        Some(0xC2..=0xDF) if cont(1, 0x80) => 2,
+        Some(&lead @ 0xE0..=0xEF) if cont(1, if lead == 0xE0 { 0xA0 } else { 0x80 }) && cont(2, 0x80) => 3,
+        Some(&lead @ 0xF0..=0xF7)
+            if cont(1, if lead == 0xF0 { 0x90 } else { 0x80 }) && cont(2, 0x80) && cont(3, 0x80) =>
+        {
+            4
+        }
+        _ => 0,
+    }
+}
+
+/// Text from SQLite as dd.exe turns it into a string: up to the first NUL; kept as it is
+/// when it is well-formed UTF-8 apart from text-macro markers, otherwise every byte
+/// outside a marker is read through the ANSI code page.
+fn dd_text_bytes(bytes: &[u8]) -> Vec<u8> {
+    let bytes = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
+    let mut i = 0;
+    while i < bytes.len() {
+        let n = marker_len(&bytes[i..]).max(utf8_len(&bytes[i..]));
+        if n == 0 {
+            break;
+        }
+        i += n;
+    }
+    if i == bytes.len() {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let n = marker_len(&bytes[i..]);
+        if n > 0 {
+            out.extend_from_slice(&bytes[i..i + n]);
+            i += n;
+            continue;
+        }
+        let b = bytes[i];
+        if b < 0x80 {
+            out.push(b);
+        } else {
+            let mut buf = [0; 4];
+            out.extend_from_slice(super::text::ansi_character(b).encode_utf8(&mut buf).as_bytes());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// rustyond holds BYOND's text-macro marker byte 0xFF as U+FFFD (strings are Rust
+/// strings), so a U+FFFD before a marker code goes into SQL as the raw byte again.
+fn sql_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{fffd}' && chars.peek().is_some_and(|&n| ('\u{1}'..='\u{2d}').contains(&n)) {
+            out.push(0xFF);
+            continue;
+        }
+        let mut buf = [0; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+    out
+}
+
+/// dd.exe's text bytes as a rustyond string (markers as U+FFFD and the code byte), and
+/// whether bytes were lost: a lone 0xFF, 0xFF 0xFF, a UTF-8 surrogate or a code point
+/// past U+10FFFF, which dd.exe keeps raw and a Rust string cannot hold.
+fn text_from_dd_bytes(bytes: &[u8]) -> (String, bool) {
+    let mut out = String::with_capacity(bytes.len());
+    let mut lossy = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let [0xFF, code @ 0x01..=0x2D, ..] = bytes[i..] {
+            out.push('\u{fffd}');
+            out.push(char::from(code));
+            i += 2;
+            continue;
+        }
+        let n = utf8_len(&bytes[i..]).max(1);
+        match std::str::from_utf8(&bytes[i..i + n]) {
+            Ok(s) => out.push_str(s),
+            Err(_) => {
+                out.push('\u{fffd}');
+                lossy = true;
+            }
+        }
+        i += n;
+    }
+    (out, lossy)
 }
 
 /// Which native kind an object is, by its class chain.
@@ -305,11 +467,25 @@ impl Vm<'_> {
         Val { tag: 0x06, data: self.alloc_string(text) }
     }
 
-    /// One argument of `Add` as an SQL literal.
-    fn sql_literal(&self, f: &Frame, v: Val) -> String {
+    /// One argument of `Add` as an SQL literal: its text and the bytes SQLite gets.
+    fn sql_literal(&self, f: &Frame, v: Val) -> (String, Vec<u8>) {
+        if v.tag == 0x06 {
+            let text = self.render_val(&v);
+            let mut bytes = vec![b'\''];
+            for b in sql_bytes(&text) {
+                bytes.extend_from_slice(if b == b'\'' { b"''" } else { std::slice::from_ref(&b) });
+            }
+            bytes.push(b'\'');
+            return (format!("'{}'", text.replace('\'', "''")), bytes);
+        }
+        let text = self.sql_literal_text(f, v);
+        let bytes = text.clone().into_bytes();
+        (text, bytes)
+    }
+
+    fn sql_literal_text(&self, f: &Frame, v: Val) -> String {
         match v.tag {
             0x2A => sql_number(v.as_f32()),
-            0x06 => format!("'{}'", self.render_val(&v).replace('\'', "''")),
             0x0c | 0x27 => {
                 self.diagnose(
                     f,
@@ -367,6 +543,7 @@ impl Vm<'_> {
                 if let Some(q) = store.queries.borrow_mut().get_mut(&id) {
                     q.finalize();
                     q.text.clear();
+                    q.sql.clear();
                     q.executed = false;
                 }
                 Ok(Val::null())
@@ -460,7 +637,7 @@ impl Vm<'_> {
                 }
                 let stmt = q.stmt;
                 drop(queries);
-                Ok(self.column_value(stmt, index as c_int))
+                Ok(self.column_value(f, stmt, index as c_int))
             }
             (Kind::Query, ROW_LIST) => {
                 let queries = store.queries.borrow();
@@ -471,7 +648,7 @@ impl Vm<'_> {
                 drop(queries);
                 let list = f.push_list(Vec::new());
                 for (i, name) in column_names(stmt).into_iter().enumerate() {
-                    let value = if on_row { self.column_value(stmt, i as c_int) } else { Val::null() };
+                    let value = if on_row { self.column_value(f, stmt, i as c_int) } else { Val::null() };
                     let key = self.db_text(name);
                     f.lists().set(list, key, value);
                 }
@@ -521,7 +698,13 @@ impl Vm<'_> {
                     }
                     (0, String::new())
                 } else {
-                    (rc, errmsg(handle))
+                    // dd.exe keeps no handle after a failed open (tests/probes_diff/dbsqlite
+                    // t30): later queries see a closed database, misuse and "out of memory".
+                    let message = errmsg(handle);
+                    // SAFETY: the handle sqlite3_open_v2 returned, closed once here.
+                    unsafe { ffi::sqlite3_close(handle) };
+                    handle = ptr::null_mut();
+                    (rc, message)
                 }
             }
             Err(_) => (ffi::SQLITE_CANTOPEN, "unable to open database file".into()),
@@ -537,17 +720,20 @@ impl Vm<'_> {
             (Some(arg), Vec::new())
         };
         let chunk = chunk.filter(|v| v.tag != 0).map(|v| self.render_val(&v)).unwrap_or_default();
-        let params: Vec<String> = params.into_iter().map(|p| self.sql_literal(f, p)).collect();
+        let (params, param_bytes): (Vec<String>, Vec<Vec<u8>>) =
+            params.into_iter().map(|p| self.sql_literal(f, p)).unzip();
         let mut queries = self.database_store.queries.borrow_mut();
         let q = queries.entry(id).or_default();
         q.finalize();
         if q.executed {
             q.text.clear();
+            q.sql.clear();
             q.executed = false;
         }
         q.code = 0;
         q.message.clear();
         q.text.push_str(&substitute(&chunk, &params));
+        q.sql.extend(substitute_bytes(&sql_bytes(&chunk), &param_bytes));
     }
 
     fn database_execute(&self, id: u32, db_val: Val) -> Result<Val, String> {
@@ -578,10 +764,9 @@ impl Vm<'_> {
                 db.message = message;
             }
         };
-        let Ok(sql) = CString::new(q.text.clone()) else {
-            set_error(q, ffi::SQLITE_ERROR, "unrecognized token".into());
-            return Ok(Val::num(0.0));
-        };
+        // dd.exe hands SQLite a C string, which ends at a NUL.
+        let end = q.sql.iter().position(|&b| b == 0).unwrap_or(q.sql.len());
+        let sql = CString::new(&q.sql[..end]).unwrap_or_default();
         let mut stmt = ptr::null_mut();
         let rc = if handle.is_null() {
             ffi::SQLITE_MISUSE
@@ -613,7 +798,7 @@ impl Vm<'_> {
         Ok(Val::num(1.0))
     }
 
-    fn column_value(&self, stmt: *mut ffi::sqlite3_stmt, i: c_int) -> Val {
+    fn column_value(&self, f: &Frame, stmt: *mut ffi::sqlite3_stmt, i: c_int) -> Val {
         // SAFETY: a live statement on a row, and a column index in range.
         unsafe {
             match ffi::sqlite3_column_type(stmt, i) {
@@ -622,7 +807,15 @@ impl Vm<'_> {
                     let text = ffi::sqlite3_column_text(stmt, i);
                     let len = ffi::sqlite3_column_bytes(stmt, i).max(0) as usize;
                     let bytes = if text.is_null() { &[][..] } else { std::slice::from_raw_parts(text, len) };
-                    self.db_text(String::from_utf8_lossy(bytes).into_owned())
+                    let (text, lossy) = text_from_dd_bytes(&dd_text_bytes(bytes));
+                    if lossy {
+                        self.diagnose(
+                            f,
+                            "text from SQLite holds bytes dd.exe keeps raw (a lone 0xFF, a UTF-8 surrogate or a code point past U+10FFFF); rustyond reads them as U+FFFD"
+                                .into(),
+                        );
+                    }
+                    self.db_text(text)
                 }
                 _ => Val::null(),
             }
@@ -678,6 +871,44 @@ mod tests {
         assert_eq!(sql_number(0.000001), "1e-06");
         assert_eq!(sql_number(-0.5), "-0.5");
         assert_eq!(sql_number(f32::INFINITY), "inf");
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn text_from_sqlite() {
+        // dd.exe 516.1667 (tests/probes_diff/dbsqlite t34, t35); the ANSI page is 1252.
+        if cfg!(windows) && super::super::text::ansi_character(0x80) != '\u{20ac}' {
+            return;
+        }
+        for (blob, want) in [
+            ("c3a9ff2041", "C3A9FF2041"),
+            ("ff16c3a9", "FF16C3A9"),
+            ("ff41", "C3BF41"),
+            ("c3a9ff41", "C383C2A9C3BF41"),
+            ("ff16ff41", "FF16C3BF41"),
+            ("80ff", "E282ACFF"),
+            ("e08080", "C3A0E282ACE282AC"),
+            ("e0a080", "E0A080"),
+            ("c1bf", "C381C2BF"),
+            ("f8", "C3B8"),
+            ("8d", "C28D"),
+            ("ff2d", "FF2D"),
+            ("ff2e", "C3BF2E"),
+            ("ffff41", "FFFF41"),
+            ("f5808080", "F5808080"),
+        ] {
+            assert_eq!(dd_text_bytes(&hex(blob)), hex(want), "{blob}");
+        }
+    }
+
+    #[test]
+    fn query_text_bytes() {
+        assert_eq!(sql_bytes("SELECT '\u{fffd}\u{16}Foo'"), b"SELECT '\xff\x16Foo'".to_vec());
+        assert_eq!(sql_bytes("x\u{fffd}A"), "x\u{fffd}A".as_bytes().to_vec());
+        assert_eq!(substitute_bytes(b"SELECT ?, ?", &[b"'\xff\x16a'".to_vec()]), b"SELECT '\xff\x16a', ?".to_vec());
     }
 
     #[test]

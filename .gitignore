@@ -62,3 +62,7 @@ __pycache__/
 /tests/probes/*/*.out
 /tests/probes/callext/ce_out/
 /.corpora/
+# Files the tests/dd_worlds worlds write when run (tools/scripts/dd_world.py).
+/tests/dd_worlds/log.txt
+/tests/dd_worlds/*.db
+/tests/dd_worlds/*.db-*

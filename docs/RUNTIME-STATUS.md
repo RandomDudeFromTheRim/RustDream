@@ -13,16 +13,16 @@ DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). Th
 
 ## Verified results
 
-Measured on 2026-11-21 at the commit that last rewrote this file. Re-measure, and update
+Measured on 2026-11-22 at the commit that last rewrote this file. Re-measure, and update
 this table, when a change moves any of them.
 
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 86 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1357 PASS=1317 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
+| `cargo test --release` | 88 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1363 PASS=1323 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=333` of 509 tests run (133 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 779 after 106 s (wall time varies with machine load: 82 s to 133 s across recent runs); 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
@@ -87,16 +87,24 @@ VM:
   32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
 - Numeric HTML entities decode as Windows-1252; dd.exe uses the machine's ANSI code page,
   so on a non-1252 machine the two `textmath` HTML checks fail.
-- `/database` (`src/runtime/database.rs`) links a current SQLite; dd.exe embeds 3.7.12.1,
-  so error messages changed since 2012 differ (UNIQUE: "UNIQUE constraint failed: u.v"
-  here, "column v is not unique" on dd.exe) and newer SQL features work here only. A
-  `file` passed to `/database/query` `Add()` becomes `NULL` with a diagnostic (dd.exe
-  writes a blob of its resource reference). A second close of a used database crashes
-  dd.exe; rustyond reports it and carries on.
+- `/database` (`src/runtime/database.rs`) links a current SQLite; dd.exe embeds 3.7.12.1.
+  Error messages changed since 2012 differ, so code matching `ErrorMsg()` text sees
+  other words: a UNIQUE violation is "UNIQUE constraint failed: u.v" here and "column v
+  is not unique" on dd.exe, an unfinished statement is "incomplete input" here.
+  `SELECT 1` on a file that is not a database fails here and runs on dd.exe; newer SQL
+  features work here only. A `file` passed to `/database/query` `Add()` becomes `NULL`
+  with a diagnostic (dd.exe writes a blob of its resource reference). A second close of
+  a used database crashes dd.exe (`tests/dd_worlds/db_second_close.dme`); rustyond
+  reports it and carries on. Text from SQLite that dd.exe keeps raw but a Rust string
+  cannot hold (a lone 0xFF, a surrogate, a code point past U+10FFFF) reads as U+FFFD,
+  with a diagnostic.
 - The legacy MySQL built-ins (`_dm_db_*`, opcodes 0xe9-0xf4; Bay, Aurora) are not
-  implemented. dd.exe loads `libmysql.dll` by name at run time and calls 19 functions of
-  its C API (`mysql_init`, `mysql_real_connect`, `mysql_query`, `mysql_store_result`, ...);
-  see the database.rs module notes for what an implementation needs.
+  implemented and not investigated to completion. byond-re's function metadata shows
+  dd.exe loading `libmariadb.dll` or `libmysql.dll` at run time and resolving 19
+  functions of the C API; the handlers themselves are not annotated. The database.rs
+  module notes list what is known and what an implementation needs.
+- Numbers of 2^31 and more that are whole print as integers here (`"[5e9]"` is
+  `5000000000`); dd.exe prints them with 6 significant digits (`5e+09`, `4.29497e+09`).
 
 Network (details and priorities in `docs/NETWORK-TODO.md`):
 

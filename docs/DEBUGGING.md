@@ -11,6 +11,7 @@ move it here.
 | `cargo build --profile fast` | Debug build that rebuilds in ~2 s; overflow checks and debug assertions on. Release for TG boots. |
 | `tests/probes_diff/run_diff.ps1` | Differential suite against dd.exe. `-ReuseOracle -Build fast -Quiet` while iterating (~25 s); `-Probe a,b`; ends with a `FAILURES:` list. |
 | `tools/scripts/new_probe.py` | Creates a probe whose oracle is written from every `/proc/tN` (shared `tests/probes_diff/_shared/oracle.dm`). |
+| `tools/scripts/dd_world.py` | Compiles one world from `tests/dd_worlds/` and runs it once on dd.exe (or rustyond with `--ours fast`): its log, the files it left, and whether it exited, crashed or hung. For behaviour a probe cannot hold (dd.exe crashing, files after the world ends). |
 | `tools/scripts/machine_slot.py` | Runs a command while holding one of N machine-wide slots (`build` 3, `suite` 2, `tgboot` 1, `live` 1), so parallel agents queue for RAM-heavy builds, suites and TG boots instead of exhausting the 16 GB machine. |
 | `tools/scripts/watch_boot.py` | Headless boot (TG by default) with a status line every few seconds, ETA from the last run, and an automatic stop on stall or MC init. `--profile` adds the profiler. |
 | `tools/scripts/serve.py` | Starts dd.exe or rustyond servers with no window and a pidfile; `stop` ends only what it started; a watchdog ends forgotten servers. |

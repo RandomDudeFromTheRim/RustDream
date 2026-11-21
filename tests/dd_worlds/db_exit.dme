@@ -1,0 +1,21 @@
+// A /database still open when the world ends. Run on both runtimes and compare the
+// files left: python tools/scripts/dd_world.py tests/dd_worlds/db_exit.dme [--ours fast]
+// dd.exe 516.1667 closes the connection at exit, so SQLite checkpoints the WAL and
+// removes db_exit.db-wal and db_exit.db-shm.
+
+var/database/kept
+
+/proc/out(t)
+	text2file(t, "log.txt")
+
+/world/New()
+	..()
+	for(var/f in list("db_exit.db", "db_exit.db-wal", "db_exit.db-shm"))
+		fdel(f)
+	kept = new("db_exit.db")
+	var/database/query/q = new("CREATE TABLE a (v)")
+	q.Execute(kept)
+	q.Add("INSERT INTO a VALUES (1)")
+	q.Execute(kept)
+	out("wrote: [q.Error()] wal=[fexists("db_exit.db-wal")]")
+	shutdown()
