@@ -105,6 +105,10 @@ impl<'a> Vm<'a> {
         if v.tag == 0x06 {
             return !self.string_of(v.data).is_empty();
         }
+        // A deleted object's references read as null.
+        if v.tag == 0x29 {
+            return self.objects.borrow().get(v.data as usize).is_some_and(|slot| slot.class_id != DELETED_CLASS);
+        }
         v.truthy()
     }
 

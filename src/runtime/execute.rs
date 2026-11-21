@@ -3689,8 +3689,8 @@ impl<'a> Vm<'a> {
                 }
                 0x0c => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    if v.tag == 0x29 && matches!(object_tag(f, v.data), 0x08 | 0x09) {
-                        self.delete_movable(f, v.data);
+                    if v.tag == 0x29 {
+                        self.delete_object(f, v, depth)?;
                     }
                 }
                 0xf6 => {
