@@ -40,6 +40,8 @@ param(
     [int]$Jobs = [Environment]::ProcessorCount,
     [int]$OracleTimeoutSec = 20,
     [int]$OursTimeoutSec = 30,
+    # Print only the summary and the failing checks (per-check lines are skipped).
+    [switch]$Quiet,
     # Internal: a parallel child writes its rows here instead of results.tsv.
     [string]$RowsPath
 )
@@ -82,6 +84,11 @@ $seqSpecs = @{
 }
 
 $results = [System.Collections.Generic.List[object]]::new()
+
+# Progress output; -Quiet keeps only the summary and the failure list.
+function Say {
+    if (-not $Quiet) { Write-Host @args }
+}
 
 # The oracle key: the BYOND version plus every source file of a probe (what git tracks
 # or would track in its folder; generated output is gitignored, so it never counts).
@@ -377,7 +384,7 @@ if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
     foreach ($pd in $probeDirs) { $queue.Enqueue($pd) }
     $running = @{}
     $rowsByProbe = @{}
-    Write-Host ("running {0} probes, {1} at a time" -f $probeDirs.Count, $Jobs)
+    Say ("running {0} probes, {1} at a time" -f $probeDirs.Count, $Jobs)
     while ($queue.Count -gt 0 -or $running.Count -gt 0) {
         while ($queue.Count -gt 0 -and $running.Count -lt $Jobs) {
             $pd = $queue.Dequeue()
@@ -413,7 +420,7 @@ if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
                 Get-Content -LiteralPath $job.Log -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch '^\s*$' } | ForEach-Object { Write-Host "     $_" }
                 Get-Content -LiteralPath "$($job.Log).err" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "     $_" -ForegroundColor DarkYellow }
             } else {
-                Write-Host $line -ForegroundColor Cyan
+                Say $line -ForegroundColor Cyan
             }
         }
     }
@@ -427,20 +434,20 @@ if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
 foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
     $name = $pd.Name
     $dir = $pd.FullName
-    Write-Host ""
-    Write-Host ("=" * 100)
-    Write-Host "PROBE $name" -ForegroundColor Cyan
-    Write-Host ("=" * 100)
+    Say ""
+    Say ("=" * 100)
+    Say "PROBE $name" -ForegroundColor Cyan
+    Say ("=" * 100)
 
     # --- 1. compile ---
     $cmp = Compile-Probe -dir $dir -name $name
     $compileTail = (($cmp.Text -split "`r?`n") | Where-Object { $_ -match 'error|warning' } | Select-Object -Last 3) -join ' / '
     if (-not $cmp.Ok) {
-        Write-Host "  COMPILE FAILED: $compileTail" -ForegroundColor Red
+        Say "  COMPILE FAILED: $compileTail" -ForegroundColor Red
         $table.Add([pscustomobject]@{ Probe = $name; Check = '<compile>'; Status = 'COMPILE_ERR'; Oracle = ''; Ours = ''; Note = (Shorten $compileTail) })
         continue
     }
-    Write-Host "  compiled ok    $compileTail"
+    Say "  compiled ok    $compileTail"
 
     # --- 2. oracle ---
     $probeKey = Get-ProbeKey $name
@@ -455,7 +462,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
             StdOut = (Get-Text (Join-Path $dir 'dd_stdout.txt'))
             StdErr = (Get-Text (Join-Path $dir 'dd_stderr.txt'))
         }
-        Write-Host "  oracle reused  $oracleFile"
+        Say "  oracle reused  $oracleFile"
     } else {
         $oracle = Invoke-Oracle -dir $dir -name $name
         if ($oracle.Ok) {
@@ -463,9 +470,9 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         } elseif (Test-Path -LiteralPath $keyFile) {
             Remove-Item -LiteralPath $keyFile -Force
         }
-        if ($ReuseOracle) { Write-Host "  oracle rerun   (no oracle for this probe source yet)" }
+        if ($ReuseOracle) { Say "  oracle rerun   (no oracle for this probe source yet)" }
         $ddTail =((($oracle.StdOut + "`n" + $oracle.StdErr) -split "`r?`n") | Where-Object { $_ -match 'DONE' } | Select-Object -First 1)
-        Write-Host "  oracle         ok=$($oracle.Ok) file=$([System.IO.Path]::GetFileName($oracle.File)) marker=[$ddTail]"
+        Say "  oracle         ok=$($oracle.Ok) file=$([System.IO.Path]::GetFileName($oracle.File)) marker=[$ddTail]"
     }
     $ora = ConvertFrom-OracleText $oracle.Text
     $oracleErrors = @{}
@@ -474,7 +481,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
             $oracleErrors[$m.Groups[2].Value.ToLowerInvariant()] = $m.Groups[1].Value.Trim()
         }
         if ($oracleErrors.Count -gt 0) {
-            Write-Host ("  oracle rt-errs  " + (($oracleErrors.Keys | ForEach-Object { "$_=$($oracleErrors[$_])" }) -join '; ')) -ForegroundColor DarkYellow
+            Say ("  oracle rt-errs  " + (($oracleErrors.Keys | ForEach-Object { "$_=$($oracleErrors[$_])" }) -join '; ')) -ForegroundColor DarkYellow
         }
     }
 
@@ -482,7 +489,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
     $procMap = $null
     if (-not $NoOurs) {
         $procMap = Get-OursProcMap -dmb $cmp.Dmb -dir $dir
-        Write-Host "  ours procs     $(($procMap.Keys | Sort-Object) -join ', ')"
+        Say "  ours procs     $(($procMap.Keys | Sort-Object) -join ', ')"
     }
 
     $specs = @{}
@@ -581,7 +588,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         }
         $col = switch ($status) { 'PASS' { 'Green' } 'PASS_NUM' { 'DarkGreen' } 'FAIL' { 'Red' } 'ORACLE_MISSING' { 'Yellow' } 'ORACLE_ERR' { 'Yellow' } 'DRIVER' { 'DarkYellow' } 'OURS_NOPROC' { 'Magenta' } default { 'DarkYellow' } }
         $color = $col
-        Write-Host ("  {0,-16} {1,-14} oracle=[{2}]  ours=[{3}] {4}" -f $label, $status, (Shorten $oracleValue 60), (Shorten $oursValue 60), $note) -ForegroundColor $color
+        Say ("  {0,-16} {1,-14} oracle=[{2}]  ours=[{3}] {4}" -f $label, $status, (Shorten $oracleValue 60), (Shorten $oursValue 60), $note) -ForegroundColor $color
         $table.Add([pscustomobject]@{
                 Probe  = $name
                 Check  = $label
@@ -597,7 +604,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         $hdr = @("# ours runtime run log for probe '$name'", "# generated $(Get-Date -Format u)")
         Set-Content -LiteralPath $logPath -Value (($hdr + $logLines) -join "`n") -Encoding utf8
     }
-    Write-Host ("  -> {0}: PASS={1} PASS_NUM-included FAIL={2} NA={3}" -f $name, $probePass, $probeFail, $probeNa) -ForegroundColor Cyan
+    Say ("  -> {0}: PASS={1} PASS_NUM-included FAIL={2} NA={3}" -f $name, $probePass, $probeFail, $probeNa) -ForegroundColor Cyan
 }
 
 # A parallel child hands its rows to the parent, which prints the summary.
@@ -612,7 +619,7 @@ if ($RowsPath) {
 # ---------------------------------------------------------------------------
 $total = $table.Count
 $pass = @($table | Where-Object { $_.Status -eq 'PASS' -or $_.Status -eq 'PASS_NUM' }).Count
-$fail = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC') }).Count
+$fail = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') }).Count
 $na = @($table | Where-Object { $_.Status -like 'ORACLE*' -or $_.Status -eq 'DRIVER' -or $_.Status -eq 'ORACLE_ERR' }).Count
 $other = $total - $pass - $fail - $na
 
@@ -623,9 +630,18 @@ Write-Host ("=" * 100)
 $byProbe = $table | Group-Object Probe | Sort-Object Name
 foreach ($g in $byProbe) {
     $p = @($g.Group | Where-Object { $_.Status -in @('PASS', 'PASS_NUM') }).Count
-    $f = @($g.Group | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC') }).Count
+    $f = @($g.Group | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') }).Count
     $n = @($g.Group | Where-Object { $_.Status -like 'ORACLE*' -or $_.Status -eq 'DRIVER' -or $_.Status -eq 'ORACLE_ERR' }).Count
-    Write-Host ("  {0,-16} pass={1,-3} fail={2,-3} na={3}" -f $g.Name, $p, $f, $n)
+    Say ("  {0,-16} pass={1,-3} fail={2,-3} na={3}" -f $g.Name, $p, $f, $n)
+}
+
+$failRows = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') })
+if ($failRows.Count -gt 0) {
+    Write-Host ""
+    Write-Host "FAILURES:" -ForegroundColor Red
+    foreach ($r in $failRows) {
+        Write-Host ("  {0} {1} {2} | dd=[{3}] ours=[{4}] {5}" -f $r.Probe, $r.Check, $r.Status, (Shorten $r.Oracle 70), (Shorten $r.Ours 70), $r.Note) -ForegroundColor Red
+    }
 }
 
 $tsvPath = Join-Path $root 'results.tsv'
