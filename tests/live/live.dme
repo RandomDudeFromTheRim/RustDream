@@ -1,0 +1,74 @@
+// Live client smoke-test world: a walled 15x15 room, a red player mob, blue
+// boxes and a green NPC that wanders, so a DreamSeeker screenshot shows map,
+// movables, movement and other atoms moving.
+
+/world
+	name = "Live Test"
+	maxx = 15
+	maxy = 15
+	maxz = 1
+	view = 5
+	mob = /mob/player
+	turf = /turf/floor
+	fps = 10
+
+/turf/floor
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/turf/wall
+	icon = 'live.dmi'
+	icon_state = "wall"
+	density = 1
+	opacity = 1
+
+/obj/box
+	icon = 'live.dmi'
+	icon_state = "box"
+	name = "box"
+
+/mob/player
+	icon = 'live.dmi'
+	icon_state = "player"
+
+/mob/player/Login()
+	..()
+	if (!loc)
+		loc = locate(8, 8, 1)
+	src << "LIVE: logged in as [key] at [x],[y]"
+	world.log << "LIVE: login [key] at [x],[y]"
+
+/mob/player/Move()
+	. = ..()
+	world.log << "LIVE: moved to [x],[y] result=[.]"
+
+/mob/player/verb/where()
+	set name = "Where"
+	usr << "LIVE: you are at [usr.x],[usr.y]"
+	world.log << "LIVE: where verb [usr.x],[usr.y]"
+
+/mob/npc
+	icon = 'live.dmi'
+	icon_state = "npc"
+
+/mob/npc/New()
+	..()
+	spawn(10)
+		wander()
+
+/mob/npc/proc/wander()
+	while (src)
+		step(src, pick(NORTH, SOUTH, EAST, WEST))
+		sleep(10)
+
+/world/New()
+	..()
+	for (var/x in 1 to 15)
+		for (var/y in 1 to 15)
+			if (x == 1 || y == 1 || x == 15 || y == 15)
+				new /turf/wall(locate(x, y, 1))
+	new /obj/box(locate(6, 8, 1))
+	new /obj/box(locate(10, 9, 1))
+	new /obj/box(locate(8, 5, 1))
+	new /mob/npc(locate(11, 11, 1))
+	world.log << "LIVE: world ready"
