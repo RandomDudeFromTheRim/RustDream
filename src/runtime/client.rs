@@ -10,7 +10,7 @@ use super::state::*;
 use std::collections::HashMap;
 
 fn wire_log() -> bool {
-    crate::net::trace("ui")
+    crate::net::trace("net")
 }
 
 impl<'a> Vm<'a> {

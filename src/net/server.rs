@@ -2088,9 +2088,11 @@ impl Server {
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().map(|r| (r.id, r.kind)).collect();
         let verb_frames = self.config.verb_frames.clone();
+        // A reboot re-handshake starts the client's list over, so reset even
+        // when there is no static list.
+        self.clients[idx].res_sent = res_entries.len();
         if !res_entries.is_empty() {
             let c = &mut self.clients[idx];
-            c.res_sent = res_entries.len();
             // Split large lists so each frame stays well below the extended-escape threshold.
             for chunk in res_entries.chunks(1000) {
                 c.send(S2C_RESLIST, &res_list(chunk));

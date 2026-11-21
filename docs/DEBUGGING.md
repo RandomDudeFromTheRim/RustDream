@@ -19,6 +19,7 @@ move it here.
 | `tools/scripts/at_rev.py` | Builds any revision once into `.worktrees/` and prints (or runs a command with) its binary, for before/after comparisons. |
 | `tools/scripts/dead_code.py` | Splits compiler warnings into dead code (delete) and code only tests use (`#[cfg(test)]`). |
 | `tools/scripts/checkout.py` | `sibling("tgstation")`: the repositories next to the main checkout, also from a git worktree. |
+| `tools/scripts/resolve_conflicts.py` | Resolves a file's merge-conflict hunks by choosing `ours`/`theirs`/`both` per hunk, in order (read the hunks first). |
 | `tools/scripts/replace.py` | Exact-text multi-file edits from a JSON spec, all or nothing, line endings kept. |
 | `tools/cargo.ps1` | cargo for Windows PowerShell 5.1 with the real exit code (5.1 reports stderr output as failure). |
 | `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |
@@ -33,7 +34,7 @@ Set to any value to enable unless noted.
 |---|---|
 | `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`) and self (`[proself]`) time and per-opcode time (`[profop]`, `[proftarget]`), printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, at MC init, and with the memory log. Roughly doubles run time. |
 | `RUSTYOND_MEM_LOG` | Periodic `[mem]` lines: object/list/field counts and the top classes. |
-| `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot). `1` means `net,ui`; `all` adds `map`. |
+| `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |
 | `RUSTYOND_FORCE_DEBUG` | Extra output from the Voidcrew `--force-weird-route` path. |
 | `DM_DEBUG_LAYOUT` | DMB layout parsing: offsets, view size, icon size, map format. |
 | `DM_DEBUG_CLS` | Class table parsing and class defaults. |

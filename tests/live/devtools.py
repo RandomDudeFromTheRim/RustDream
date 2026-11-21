@@ -11,6 +11,7 @@ talks to that port. Standard library only.
 <page> matches a target's URL or title (substring, case-insensitive), e.g.
 `statbrowser`. `console` prints the buffered console messages and exceptions
 the page has logged so far, then whatever arrives within --sec seconds.
+An expression that starts with `-` goes after `--`.
 """
 
 import argparse
@@ -82,21 +83,35 @@ class Socket:
                 n = struct.unpack(">H", self._read(2))[0]
             elif n == 127:
                 n = struct.unpack(">Q", self._read(8))[0]
-            message += self._read(n)
+            payload = self._read(n)
+            opcode = b0 & 0x0F
+            if opcode == 0x8:
+                raise EOFError("DevTools closed the connection")
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            message += payload
             if b0 & 0x80:
                 return json.loads(message)
 
     def send(self, method, params=None):
         mid = self.next_id
         self.next_id += 1
-        data = json.dumps({"id": mid, "method": method, "params": params or {}}).encode()
+        self._send_frame(0x1, json.dumps({"id": mid, "method": method, "params": params or {}}).encode())
+        return mid
+
+    def _send_frame(self, opcode, data):
         mask = os.urandom(4)
         n = len(data)
-        head = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else
-                                bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536 else
-                                bytes([0x80 | 127]) + struct.pack(">Q", n))
-        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
-        return mid
+        if n < 126:
+            length = bytes([0x80 | n])
+        elif n < 65536:
+            length = bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            length = bytes([0x80 | 127]) + struct.pack(">Q", n)
+        self.sock.sendall(bytes([0x80 | opcode]) + length + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
     def call(self, method, params=None, events=None):
         mid = self.send(method, params)
@@ -155,7 +170,10 @@ def main():
     end = time.time() + a.sec
     while time.time() < end:
         if ws.buf or select.select([ws.sock], [], [], 0.2)[0]:
-            events.append(ws.recv())
+            try:
+                events.append(ws.recv())
+            except (socket.timeout, TimeoutError, EOFError):
+                break
     for e in events:
         line = describe(e)
         if line:

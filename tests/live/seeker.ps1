@@ -158,6 +158,7 @@ switch ($Action) {
         for ($i = 0; $i -lt 20 -and (Test-Path $webviewRoot); $i++) {
             try { Remove-Item -LiteralPath $webviewRoot -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 250 }
         }
+        if (Test-Path $webviewRoot) { "warning: could not remove $webviewRoot (a browser process still holds it)" }
         "ended $ended DreamSeeker process(es) on $Desktop"
     }
 }
