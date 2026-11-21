@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Generate runtime/src/opcodes.rs from dmasm/src/instructions.rs."""
+"""Generate src/opcodes.rs from dmasm/src/instructions.rs.
+
+OpKind lists only the operand kinds some opcode uses, so the output builds
+without dead-code warnings.
+"""
 import re
 import sys
 
@@ -54,7 +58,9 @@ def main():
     lines = []
     lines.append("// Generated from dmasm/src/instructions.rs — do not edit by hand.")
     lines.append("#[derive(Copy, Clone, PartialEq, Eq, Debug)]")
-    lines.append("pub enum OpKind { U32, I32, F32, Label, Proc, DmString, Value, Variable, Opaque }")
+    order = ["U32", "I32", "F32", "Label", "Proc", "DmString", "Value", "Variable", "Opaque"]
+    used = {k for _, _, kinds in entries for k in kinds}
+    lines.append("pub enum OpKind { " + ", ".join(k for k in order if k in used) + " }")
     lines.append("")
     lines.append("pub fn opcode(op: u32) -> Option<(&'static str, &'static [OpKind])> {")
     lines.append("    match op {")
@@ -64,8 +70,6 @@ def main():
     lines.append("        _ => None,")
     lines.append("    }")
     lines.append("}")
-    lines.append("")
-    lines.append(f"pub const OPCODE_COUNT: usize = {len(entries)};")
     with open(OUT, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     print(f"wrote {len(entries)} opcodes to {OUT}")

@@ -4,7 +4,6 @@ use super::icons::PIXELS;
 use super::state::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use crate::opcodes::{opcode, OpKind};
 
 /// Split a `shell()` command into an executable and arguments. dd.exe starts
 /// the executable directly, so a missing program returns null instead of a
@@ -1513,7 +1512,6 @@ impl<'a> Vm<'a> {
                         table.push((thr, lbl));
                     }
                     let default = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
                     let mut seed = self.rng.get();
                     seed = seed
                         .wrapping_mul(6364136223846793005)
@@ -2453,8 +2451,6 @@ impl<'a> Vm<'a> {
                         pairs.push((v, label));
                     }
                     let default = *words.get(k).unwrap_or(&0) as usize;
-                    k += 1;
-                    pc = k;
                     let subject = stack.pop().unwrap_or(Val::null());
                     let mut target = default;
                     for (v, label) in &pairs {
@@ -3744,8 +3740,6 @@ impl<'a> Vm<'a> {
                         exact.push((v, label));
                     }
                     let default = *words.get(k).unwrap_or(&0) as usize;
-                    k += 1;
-                    pc = k;
                     let subject = stack.pop().unwrap_or(Val::null());
                     let x = subject.as_f32();
                     let mut target = default;

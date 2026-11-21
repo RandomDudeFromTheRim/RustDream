@@ -1,6 +1,6 @@
 // Generated from dmasm/src/instructions.rs — do not edit by hand.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum OpKind { U32, I32, F32, Label, Proc, DmString, Value, Variable, Opaque }
+pub enum OpKind { U32, I32, Label, Proc, DmString, Value, Variable, Opaque }
 
 pub fn opcode(op: u32) -> Option<(&'static str, &'static [OpKind])> {
     match op {
@@ -396,5 +396,3 @@ pub fn opcode(op: u32) -> Option<(&'static str, &'static [OpKind])> {
         _ => None,
     }
 }
-
-pub const OPCODE_COUNT: usize = 389;

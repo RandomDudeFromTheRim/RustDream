@@ -46,11 +46,42 @@ wait for `LIVE: login` and allow a moment.
 `start` refuses to run while a DreamSeeker is open on the user's desktop: a new
 instance might hand its connection to that one and show it there.
 
+Each client gets its own WebView2 profile under `%TEMP%\rustyond-live-webview`
+(`cleanup` deletes them). DreamSeeker's default profile is shared with the
+BYOND pager, whose browser process runs on the user's desktop; a hidden client
+that joins it gets no working browser controls, so every HTML pane (TG's Status
+tab, chat, lobby) stays blank or on "Loading..." and no page sends a Topic.
+
+## Several clients, browser panes and captures
+
+```bash
+$S -Action start -Port 26002 -DevTools 9333         # prints the client's pid
+$S -Action start -Port 26002 -DevTools 9334         # a second client, its own port
+$S -Action keys -ClientPid <pid> -Keys up,right     # act on one of them
+$S -Action shot -ClientPid <pid> -Out "$TEMP/b.png"
+
+python -I tests/live/devtools.py list --port 9333                 # the client's pages
+python -I tests/live/devtools.py console --port 9333 statbrowser  # console + network errors
+python -I tests/live/devtools.py eval --port 9333 statbrowser "status_tab_parts"
+
+# Wire capture: point the client at the relay instead of the server.
+python -I tools/proxy/wire_relay.py 26012 26002 cap.txt          # cap.txt, cap.txt.2, ...
+python -I tools/proxy/decode_capture.py cap.txt --hex 32
+```
+
+For TG, pass `-Title 'Station 13'` (from Git Bash a leading `/` in `-Title`
+is rewritten into a path).
+
 What to compare against dd.exe: the room and floor are drawn, the player is
 red at 2,2 (the first turf it can enter), the boxes and the wandering NPC are
 visible and the NPC moves, arrow keys move the player one tile with a `LIVE:
-moved` line each, the `Where` verb is listed and answers. rustyond logs in as
-`Guest` because it does not authenticate BYOND keys.
+moved` line each, the `Where` verb is listed and answers. With two clients,
+each sees the other's mob and its moves.
+
+Keys differ by design: dd.exe logs the client in with the BYOND account the
+pager is signed in to (both clients get that key, and the second connection
+ends the first), while rustyond does not authenticate and makes each
+connection its own `Guest-<id>`.
 
 Generated files (`live.dmi`, `live.dmb`, `live.rsc`, screenshots, logs) are not
 committed.

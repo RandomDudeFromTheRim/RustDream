@@ -51,3 +51,13 @@ __pycache__/
 /tests/live/*.png
 /tests/live/*.txt
 /tests/probes_diff/textfilenl/nl_*.txt
+
+# Ad-hoc run output under the early probe worlds (tests/probes): never committed.
+/tests/probes/*.out
+/tests/probes/*.err
+/tests/probes/*/oracle_*.txt
+/tests/probes/*/ours*.txt
+/tests/probes/*/dd_result.txt
+/tests/probes/*/result.txt
+/tests/probes/*/*.out
+/tests/probes/callext/ce_out/

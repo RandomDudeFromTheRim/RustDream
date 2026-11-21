@@ -22,6 +22,7 @@ pub const DIR_EAST: u8 = 4;
 pub const DIR_WEST: u8 = 8;
 
 /// `world.map_format` constants as stored in the DMB tail.
+#[cfg(test)]
 pub const MAP_TOPDOWN: u16 = 0;
 pub const MAP_ISOMETRIC: u16 = 1;
 
@@ -178,6 +179,7 @@ impl WireHudPlacement {
         w.buf[start + 1..start + 3].copy_from_slice(&end.to_le_bytes());
     }
 
+    #[cfg(test)]
     pub(crate) fn body(&self, op: u8) -> Vec<u8> {
         let mut w = Writer::with_capacity(14);
         self.append_body(&mut w, op);
@@ -217,6 +219,7 @@ impl WireHud {
 
     /// Build `0x0076` op 1 records. The index is a list position, not a ref, so
     /// callers remove positions in descending order to keep earlier ones valid.
+    #[cfg(test)]
     pub fn removal_body(positions: &[usize]) -> Vec<u8> {
         let mut w = Writer::with_capacity(positions.len() * 9);
         for &position in positions {
@@ -455,18 +458,6 @@ fn num_of(value: Option<Val>, default: f32) -> f32 {
         .filter(|v| v.tag == 0x2a)
         .map(|v| v.as_f32())
         .filter(|v| v.is_finite())
-        .unwrap_or(default)
-}
-
-/// Read a numeric `world` var, falling back to `default` when the DMB does not
-/// define it or holds a non-finite value.
-fn world_num(vm: &Vm<'_>, name: &str, default: f32) -> f32 {
-    field_id(vm, name)
-        .map(|id| vm.world.get(id))
-        .and_then(|value| {
-            let n = num_of(Some(value), default);
-            n.is_finite().then_some(n)
-        })
         .unwrap_or(default)
 }
 
@@ -1761,6 +1752,7 @@ impl WireWorld {
 
     /// 0x003e map/view bounds. `second` is the post-refresh expansion stock DD
     /// sends after the client has loaded its resources.
+    #[cfg(test)]
     pub fn bounds_body(&self, second: bool) -> Vec<u8> {
         self.bounds_body_with(second, self.viewport())
     }
@@ -1786,6 +1778,7 @@ impl WireWorld {
 
     /// Side of the square map cache Stock DD sends in `0x0061`/`0x0020`.
     /// Kept for the capture tests; live bodies use the rectangular `Viewport`.
+    #[cfg(test)]
     fn map_span(&self) -> u16 {
         self.view_w.saturating_add(10)
     }
@@ -1827,6 +1820,7 @@ impl WireWorld {
     }
 
     /// 0x0061: y-outer/x-inner RLE of turf appearance ids.
+    #[cfg(test)]
     pub fn map_grid_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
         self.map_grid_body_with(x, y, z, self.viewport())
     }
@@ -1842,6 +1836,7 @@ impl WireWorld {
     }
 
     /// 0x0020: terrain overlay indices plus area appearance bindings.
+    #[cfg(test)]
     pub fn turf_grid_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
         self.turf_grid_body_with(x, y, z, self.viewport())
     }
@@ -1880,6 +1875,7 @@ impl WireWorld {
     ///
     /// `appearances` now contains every visual key in the snapshot, but a login
     /// or viewport refresh must only publish the subset this client can see.
+    #[cfg(test)]
     pub fn view_appids(&self, x: u16, y: u16, z: u16) -> HashSet<u32> {
         self.view_appids_with(x, y, z, self.viewport())
     }
@@ -2201,16 +2197,10 @@ impl WireWorld {
             .collect()
     }
 
-    /// Compact `0x0007` for a teleport: X axis and eye only, the flags&0x08
-    /// camera extra, then a position/bind-only object array pair. No direction or
-    /// appearance change is sent; the client keeps the sprite it already has.
-    pub fn teleport_worldstate_body(&self, x: u16, y: u16, z: u16, key: u16) -> Vec<u8> {
-        let me = SelfRec { reference: self.player.reference, key };
-        self.teleport_worldstate_body_with_eye(x, y, z, me, &self.eye_state())
-    }
-
-    /// As `teleport_worldstate_body`, with the eye values of the client's bound
-    /// mob rather than the boot snapshot's preview mob.
+    /// Compact `0x0007` for a teleport: X axis and eye only (with the eye
+    /// values of the client's bound mob), the flags&0x08 camera extra, then a
+    /// position/bind-only object array pair. No direction or appearance change
+    /// is sent; the client keeps the sprite it already has.
     pub fn teleport_worldstate_body_with_eye(
         &self,
         x: u16,
@@ -2328,25 +2318,15 @@ impl WireWorld {
     ///
     /// The initial frame carries the full eye/vision block; a movement frame
     /// carries only the changed axis plus the player's object record.
+    #[cfg(test)]
     pub fn worldstate_body(&self, x: u16, y: u16, z: u16, dir: u8, initial: bool) -> Vec<u8> {
         self.worldstate_body_with_eye(x, y, z, dir, initial, self.viewport(), &self.eye_state())
     }
 
-    /// As `worldstate_body`, but for a runtime-negotiated viewport.
-    pub fn worldstate_body_with(
-        &self,
-        x: u16,
-        y: u16,
-        z: u16,
-        dir: u8,
-        initial: bool,
-        view: Viewport,
-    ) -> Vec<u8> {
-        self.worldstate_body_with_eye(x, y, z, dir, initial, view, &self.eye_state())
-    }
-
-    /// As `worldstate_body_with`, but with the eye/vision of the client's bound
-    /// mob rather than the boot snapshot's preview mob.
+    /// As `worldstate_body`, for a runtime-negotiated viewport and with the
+    /// eye/vision of the client's bound mob rather than the boot snapshot's
+    /// preview mob.
+    #[cfg(test)]
     pub fn worldstate_body_with_eye(
         &self,
         x: u16,
@@ -2403,6 +2383,7 @@ impl WireWorld {
     }
 
     /// As `worldstate_body`, with an explicit eye position in window tiles.
+    #[cfg(test)]
     pub fn worldstate_body_at(
         &self,
         x: u16,
@@ -2415,21 +2396,8 @@ impl WireWorld {
         self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &self.eye_state(), self.preview_self())
     }
 
-    /// As `worldstate_body_at`, for a runtime-negotiated viewport.
-    pub fn worldstate_body_at_with(
-        &self,
-        x: u16,
-        y: u16,
-        z: u16,
-        dir: u8,
-        initial: bool,
-        eye: (u16, u16),
-        view: Viewport,
-    ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, view, &self.eye_state(), self.preview_self())
-    }
-
-    /// As `worldstate_body_at_with`, but with the bound mob's eye/vision state.
+    /// As `worldstate_body_at`, for a runtime-negotiated viewport and with the
+    /// bound mob's eye/vision state.
     fn worldstate_body_at_with_eye(
         &self,
         x: u16,
@@ -2537,10 +2505,12 @@ impl WireWorld {
 
     /// The first `0x0008` for the objs around `(x, y, z)`. Only the capture
     /// tests use this; live sends go through `object_frames`.
+    #[cfg(test)]
     pub fn inview_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
         self.inview_body_with(x, y, z, self.viewport())
     }
 
+    #[cfg(test)]
     pub fn inview_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
         let items = self.visible_objects_with(x, y, z, view);
         Self::object_frames(&items)
@@ -2566,21 +2536,13 @@ impl WireWorld {
         out
     }
 
-    /// Boot-only variant of `0x0008`. Stock DD's first inview frame declares
-    /// the eye's two camera arrays before the ordinary movable records; later
-    /// movement frames use the shorter form. An empty boot frame still carries
-    /// those declarations followed by eleven zero bytes.
-    pub fn initial_inview_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
-        self.initial_inview_body_with(x, y, z, self.viewport())
-    }
-
-    pub fn initial_inview_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
-        let items = self.visible_objects_with(x, y, z, view);
-        self.initial_inview_frames(x, y, &items, view).remove(0).1
-    }
-
-    /// As `initial_inview_body`, with an explicit item list. Boot HUD atoms are
-    /// appended to the map movables here so one frame declares both.
+    /// Boot-only variant of `0x0008` for an explicit item list. Stock DD's first
+    /// inview frame declares the eye's two camera arrays before the ordinary
+    /// movable records; later movement frames use the shorter form. An empty
+    /// boot frame still carries those declarations followed by eleven zero
+    /// bytes. Boot HUD atoms are appended to the map movables here so one frame
+    /// declares both.
+    #[cfg(test)]
     pub fn initial_inview_body_for(&self, x: u16, y: u16, items: &[&WireObject]) -> Vec<u8> {
         self.initial_inview_frames(x, y, items, self.viewport()).remove(0).1
     }
@@ -2647,6 +2609,7 @@ impl WireWorld {
         out
     }
 
+    #[cfg(test)]
     pub fn visible_objects(&self, x: u16, y: u16, z: u16) -> Vec<&WireObject> {
         self.visible_objects_with(x, y, z, self.viewport())
     }
@@ -2665,14 +2628,6 @@ impl WireWorld {
         (ox, oy, cache_w, cache_h)
     }
 
-    /// Raw `0x0008` record frames for `items`, ignoring tables. The capture
-    /// tests use it; live code uses `object_frames`.
-    pub fn inview_frames(&self, items: &[&WireObject]) -> Vec<Vec<u8>> {
-        if items.is_empty() {
-            return vec![EMPTY_ARRAYS.to_vec()];
-        }
-        record_frames(items)
-    }
 }
 
 /// Header-less object arrays with every count zero.

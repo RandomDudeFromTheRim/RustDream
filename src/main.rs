@@ -71,7 +71,7 @@ fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::se
 
     let mut static_records: Vec<RscResource> = Vec::new();
     let mut extra_records: Vec<RscResource> = Vec::new();
-    let mut load = |archive: &std::path::Path, into: &mut Vec<RscResource>| {
+    let load = |archive: &std::path::Path, into: &mut Vec<RscResource>| {
         match fs::read(archive).map_err(|e| e.to_string()).and_then(|b| parse_rsc(&b)) {
             Ok(records) => into.extend(records),
             Err(e) => eprintln!("[net] cannot load rsc {:?}: {e}", archive),
@@ -271,8 +271,8 @@ fn start_client(
         // BYOND normalizes ckey to lowercase alphanumerics. TG indexes
         // GLOB.directory by ckey(), so leaving the guest ckey as "Guest" made
         // is_banned_from() miss the connected client and hit the SQL fallback.
-        ("ckey", text(&runtime::ckey(&login.ckey))),
-        ("key", text(&login.ckey)),
+        ("ckey", text(&runtime::ckey(&login.key))),
+        ("key", text(&login.key)),
         ("connection", text("seeker")),
         ("address", text(&login.addr.ip().to_string())),
         ("computer_id", text(&login.computer_id)),
@@ -459,7 +459,7 @@ fn dispatch_topics(
         let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
         let href_list = vm.params2list(&topic.href);
         let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list, client, player);
-        if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+        if net::trace("ui") {
             eprintln!(
                 "[topic] client={} proc={} href={:?} hsrc={} cmd={:?}",
                 client_id,
@@ -629,7 +629,7 @@ fn refresh_client_huds(
 
 fn dispatch_verbs(
     vm: &Vm<'_>,
-    verbs: Vec<net::server::VerbIvocation>,
+    verbs: Vec<net::server::VerbInvocation>,
     server: &net::server::Server,
     verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
@@ -694,7 +694,7 @@ fn dispatch_verbs(
                 &verb.refs,
             ),
         }).collect();
-        if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+        if net::trace("ui") {
             let ready = vm.field_by_name(client, "fully_created")
                 .map(|v| v.truthy())
                 .unwrap_or(false);
@@ -810,7 +810,7 @@ fn report_mouse_result(
     name: &str,
     result: &Result<Val, String>,
 ) {
-    if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+    if net::trace("ui") {
         let ready = vm.field_by_name(client, "fully_created")
             .map(|v| v.truthy())
             .unwrap_or(false);
@@ -905,7 +905,7 @@ fn dispatch_mouse(
             5 => "MouseUp",
             6 => "MouseDown",
             other => {
-                if std::env::var_os("RUSTYOND_WIRE_LOG").is_some() {
+                if net::trace("ui") {
                     eprintln!("[mouse] unhandled subtype {other:#x}");
                 }
                 continue;
@@ -933,7 +933,7 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
     if updates.is_empty() {
         return;
     }
-    let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
+    let trace = net::trace("net");
     let mut prepared = Vec::new();
     for object in updates {
         let client = Val { tag: 0x29, data: object };
@@ -962,7 +962,7 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
 fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
     let mutations = vm.take_map_mutations();
     if !mutations.is_empty() {
-        let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
+        let trace = net::trace("map");
         for mutation in mutations {
             if trace {
                 eprintln!("[journal] {mutation:?}");
@@ -981,7 +981,7 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
-    let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
+    let trace = net::trace("ui");
     for action in vm.take_outbound() {
         if trace {
             let preview = |s: &str| -> String {
@@ -1059,9 +1059,6 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
             // Recursive delivery: the common case is a resumed proc with no new
             // frames; calling once more keeps this function the single send path.
             deliver_outbound(server, action);
-            if trace {
-                // Already traced when queued; no duplicate line here.
-            }
         }
     }
 }
@@ -1100,18 +1097,8 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
         }
         Outbound::BrowseRsc { clients, data, name } => {
             let file = net::server::ResourceFile::new(&name, data);
-            let ordinal = match server.resource_ordinal(file.id) {
-                Some(ordinal) => ordinal,
-                None => {
-                    let ordinal = server.add_dynamic_resource(&file);
-                    // Stock DD appends the new resource to the client's list
-                    // immediately before naming it in browse_rsc. Without this
-                    // 0x000e the client has no ordinal to declare and never
-                    // pulls the file, leaving tgui's bundle missing.
-                    server.send_resource_declaration(&clients, file.id, file.kind);
-                    ordinal
-                }
-            };
+            let ordinal = server.resource_ordinal(file.id)
+                .unwrap_or_else(|| server.add_dynamic_resource(&file));
             server.send_browse_rsc(&clients, ordinal, &name);
         }
         Outbound::WinSet { clients, control, params } => {
@@ -1604,14 +1591,12 @@ fn run() {
                     sum += 0xFFFF;
                 }
                 if !ok || len > 8192 || p + len > data.len() {
-                    ok = false;
                     break;
                 }
                 p += len;
                 sum += len + 1;
                 n += 1;
                 if sum > total + 1024 {
-                    ok = false;
                     break;
                 }
             }
@@ -2219,7 +2204,6 @@ fn run() {
         .as_ref()
         .map(|l| l.class_list.iter().map(|c| c.initializer).collect())
         .unwrap_or_default();
-    let mut defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(Vec::new());
     // Structural DMB class defaults, kept separate from the runtime defaults
     // above because changing those also changes map/object initialization. The
     // net layer consults these when a HUD atom leaves a var at its class value.
@@ -2498,7 +2482,7 @@ fn run() {
             }
         }
     }
-    defaults_rc = Rc::new(defaults.clone());
+    let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
     let list_defaults_rc: Rc<Vec<Vec<(u32, u32)>>> = Rc::new(list_defaults.clone());
     let class_index: HashMap<String, u32> = class_paths
         .iter()
@@ -2976,14 +2960,12 @@ fn run() {
             shared_transform: Cell::new(identity_matrix),
             transform_id,
             savefiles: RefCell::new(HashMap::new()),
-            savefile_paths: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
-            missing: RefCell::new(std::collections::HashSet::new()),
         };
         intern_world_text(&vm, &world_text_fields);
         vm.lenient = lenient;
@@ -3178,8 +3160,7 @@ fn run() {
                         eprintln!("[force] diagnostic local login after master_completed");
                         let login = net::server::ClientLogin {
                             connection: u64::MAX,
-                            index: usize::MAX,
-                            ckey: "Guest".to_owned(),
+                            key: "Guest-0".to_owned(),
                             addr: "127.0.0.1:0".parse().unwrap(),
                             build: 516,
                             computer_id: "0".to_owned(),
@@ -3499,14 +3480,12 @@ fn run() {
             shared_transform: Cell::new(identity_matrix),
             transform_id,
             savefiles: RefCell::new(HashMap::new()),
-            savefile_paths: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
-            missing: RefCell::new(std::collections::HashSet::new()),
         };
         intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {
