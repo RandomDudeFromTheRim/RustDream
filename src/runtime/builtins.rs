@@ -611,6 +611,48 @@ impl<'a> Vm<'a> {
         Val::null()
     }
 
+    /// Default `/world/IsBanned()`. BYOND looks in the `ban` config set and
+    /// returns `params2list()` of a matching entry, or null when there is none.
+    /// The same in-memory store backs `GetConfig`/`SetConfig`, so stickybans
+    /// installed by DM are visible here too.
+    pub(crate) fn world_builtin(
+        &self,
+        cname: &str,
+        target: Val,
+        argv: &[Val],
+        _f: &Frame,
+    ) -> Option<Result<Val, String>> {
+        if target != WORLD || cname != "IsBanned" {
+            return None;
+        }
+        Some(Ok(self.is_banned_from_config(argv)))
+    }
+
+    fn is_banned_from_config(&self, argv: &[Val]) -> Val {
+        let bans = self.config_sets.borrow();
+        let Some(entries) = bans.get("ban") else {
+            return Val::null();
+        };
+        let key = argv.first().map(|v| self.render_val(v)).unwrap_or_default();
+        let address = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
+        let computer_id = argv.get(2).map(|v| self.render_val(v)).unwrap_or_default();
+        let ckey = super::text::ckey(&key);
+        for param in [key.as_str(), ckey.as_str(), address.as_str(), computer_id.as_str()] {
+            if param.is_empty() {
+                continue;
+            }
+            let Some(value) = entries.get(param) else {
+                continue;
+            };
+            return match value.tag {
+                0x00 => Val::null(),
+                0x28 => *value,
+                _ => self.params2list(&self.render_val(value)),
+            };
+        }
+        Val::null()
+    }
+
     pub(crate) fn builtin_call(
         &self,
         cname: &str,
@@ -621,6 +663,9 @@ impl<'a> Vm<'a> {
         // Native icon values are not DMB objects, but DM still calls their
         // built-in procs with ordinary method-call syntax in some contexts.
         if let Some(result) = self.icon_method_call(target, cname, argv) {
+            return Some(result);
+        }
+        if let Some(result) = self.world_builtin(cname, target, argv, f) {
             return Some(result);
         }
         // A list method on a value that is not a list is a runtime error in

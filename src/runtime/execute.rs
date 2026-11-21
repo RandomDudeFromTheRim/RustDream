@@ -1296,6 +1296,9 @@ impl<'a> Vm<'a> {
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
+                        } else if let Some(result) = self.world_builtin(name, f.src, &argv, f) {
+                            out = result?;
+                            f.flag = self.truthy(&out);
                         } else {
                             self.unresolved_parent_call(f, name);
                             if self.debug.parent {
