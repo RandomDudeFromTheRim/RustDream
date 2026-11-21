@@ -71,7 +71,7 @@ fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::se
 
     let mut static_records: Vec<RscResource> = Vec::new();
     let mut extra_records: Vec<RscResource> = Vec::new();
-    let mut load = |archive: &std::path::Path, into: &mut Vec<RscResource>| {
+    let load = |archive: &std::path::Path, into: &mut Vec<RscResource>| {
         match fs::read(archive).map_err(|e| e.to_string()).and_then(|b| parse_rsc(&b)) {
             Ok(records) => into.extend(records),
             Err(e) => eprintln!("[net] cannot load rsc {:?}: {e}", archive),
@@ -629,7 +629,7 @@ fn refresh_client_huds(
 
 fn dispatch_verbs(
     vm: &Vm<'_>,
-    verbs: Vec<net::server::VerbIvocation>,
+    verbs: Vec<net::server::VerbInvocation>,
     server: &net::server::Server,
     verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
@@ -1604,14 +1604,12 @@ fn run() {
                     sum += 0xFFFF;
                 }
                 if !ok || len > 8192 || p + len > data.len() {
-                    ok = false;
                     break;
                 }
                 p += len;
                 sum += len + 1;
                 n += 1;
                 if sum > total + 1024 {
-                    ok = false;
                     break;
                 }
             }
@@ -2219,7 +2217,6 @@ fn run() {
         .as_ref()
         .map(|l| l.class_list.iter().map(|c| c.initializer).collect())
         .unwrap_or_default();
-    let mut defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(Vec::new());
     // Structural DMB class defaults, kept separate from the runtime defaults
     // above because changing those also changes map/object initialization. The
     // net layer consults these when a HUD atom leaves a var at its class value.
@@ -2498,7 +2495,7 @@ fn run() {
             }
         }
     }
-    defaults_rc = Rc::new(defaults.clone());
+    let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
     let list_defaults_rc: Rc<Vec<Vec<(u32, u32)>>> = Rc::new(list_defaults.clone());
     let class_index: HashMap<String, u32> = class_paths
         .iter()
@@ -2976,14 +2973,12 @@ fn run() {
             shared_transform: Cell::new(identity_matrix),
             transform_id,
             savefiles: RefCell::new(HashMap::new()),
-            savefile_paths: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
-            missing: RefCell::new(std::collections::HashSet::new()),
         };
         intern_world_text(&vm, &world_text_fields);
         vm.lenient = lenient;
@@ -3178,7 +3173,6 @@ fn run() {
                         eprintln!("[force] diagnostic local login after master_completed");
                         let login = net::server::ClientLogin {
                             connection: u64::MAX,
-                            index: usize::MAX,
                             ckey: "Guest".to_owned(),
                             addr: "127.0.0.1:0".parse().unwrap(),
                             build: 516,
@@ -3499,14 +3493,12 @@ fn run() {
             shared_transform: Cell::new(identity_matrix),
             transform_id,
             savefiles: RefCell::new(HashMap::new()),
-            savefile_paths: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
-            missing: RefCell::new(std::collections::HashSet::new()),
         };
         intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {

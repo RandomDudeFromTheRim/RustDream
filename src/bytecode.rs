@@ -165,7 +165,7 @@ pub(crate) fn disasm(words: &[u32]) -> Vec<String> {
         let mut ok = true;
         for k in kinds {
             match k {
-                OpKind::U32 | OpKind::I32 | OpKind::F32 | OpKind::Label | OpKind::Proc
+                OpKind::U32 | OpKind::I32 | OpKind::Label | OpKind::Proc
                 | OpKind::DmString => {
                     if i >= words.len() {
                         ok = false;

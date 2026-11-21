@@ -38,7 +38,6 @@ use std::collections::HashMap;
 pub(crate) struct TraceFrame {
     pub(crate) proc: usize,
     pub(crate) src: Val,
-    pub(crate) usr: Val,
     pub(crate) args: Vec<Val>,
     pub(crate) file: u32,
     pub(crate) line: u32,
@@ -53,7 +52,6 @@ impl TraceFrame {
         Self {
             proc,
             src: f.src,
-            usr: f.usr,
             args: f.args.clone(),
             file: f.dbg_file,
             line: f.dbg_line,
