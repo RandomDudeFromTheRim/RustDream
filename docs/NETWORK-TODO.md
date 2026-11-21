@@ -63,8 +63,19 @@ unverified.
 
 ### P1 — `0x000a`/`0x006d` are unimplemented or untested
 
-- `0x006d` sound is sent (`Outbound::Sound`, encoded by
-  `net::messages::sound_play`) but has not been compared with a capture.
+- `0x006d` sound follows DD's builder (`net::messages::sound_play`): every flag block
+  (echo, environment, wide channel, extra files, offset, flag word, pitch, params, atom,
+  transform), DD's pan/volume/status byte conversion and the clamp tables. Not yet
+  compared with a capture; the atom block's last u16 is taken to be the record's
+  generation key (as in flick), and a client that holds no record of the atom gets the
+  play without that block. DD sends sounds only to links whose rsc-accept flags allow
+  them (`& 0xc`); rustyond doesn't track those flags and always sends.
+- `link()` (s2c 0x0079), `winclone` (0x00b1) and `winshow` (0x00b2) use Fugue's layouts;
+  the s2c ids are not in the annotated DD set.
+- c2s 0x0002 subtype 7 (MouseDrag 0x93, MouseDrop 0x92, MouseWheel 0x10a) is dispatched
+  with the client's argument list; a `/client` override gets all of it, the default
+  forwards to the first argument's atom proc. DD's own subtype-7 handler is not
+  decompiled, so other proc ids are dropped with a `[rustyond]` line.
 - `0x000a` (the `usr.contents` delta) is never sent.
 - `0x00c7` (flick target) and `0x006c` (flick state) are sent by `send_flick`
   for screen atoms and for map records the client holds; `aux` is the record's

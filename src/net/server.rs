@@ -184,6 +184,16 @@ pub struct MouseInvocation {
     pub refs: WireRefMap,
 }
 
+/// A decoded c2s `0x0002` subtype 7 call waiting for its `/client` proc.
+#[derive(Clone, Debug)]
+pub struct MouseExtInvocation {
+    pub connection: u64,
+    pub self_ref: u32,
+    pub command: MouseExtCommand,
+    /// Wire refs this client was sent, mapped back to VM object ids.
+    pub refs: WireRefMap,
+}
+
 /// A decoded c2s `0x0081` topic href waiting for `/client/Topic` dispatch.
 #[derive(Clone, Debug)]
 pub struct TopicInvocation {
@@ -281,6 +291,9 @@ enum Phase {
 struct Transfer {
     total: u32,
     payload: Vec<u8>,
+    /// Bytes per data packet: `RES_CHUNK` for load_rsc bundles,
+    /// `FILE_PACKET` for whole-file pushes.
+    chunk: usize,
 }
 
 struct Client {
@@ -722,6 +735,8 @@ pub struct Server {
     moves: Vec<MoveIntent>,
     /// Decoded mouse commands waiting for the VM's `/client` mouse procs.
     mouse: Vec<MouseInvocation>,
+    /// Decoded c2s 0x0002 subtype 7 calls (MouseDrag/MouseDrop/MouseWheel).
+    mouse_ext: Vec<MouseExtInvocation>,
     /// Decoded topic hrefs waiting for the VM's `/client/Topic`.
     topics: Vec<TopicInvocation>,
     /// Completed logins waiting for the VM to start their `/client/New`.
@@ -803,7 +818,7 @@ impl Server {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
-            verbs: Vec::new(), moves: Vec::new(), mouse: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            verbs: Vec::new(), moves: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
@@ -892,6 +907,11 @@ impl Server {
     /// Mouse commands decoded since the previous poll, for the main thread.
     pub fn take_mouse(&mut self) -> Vec<MouseInvocation> {
         std::mem::take(&mut self.mouse)
+    }
+
+    /// Subtype 7 mouse calls decoded since the previous poll.
+    pub fn take_mouse_ext(&mut self) -> Vec<MouseExtInvocation> {
+        std::mem::take(&mut self.mouse_ext)
     }
 
     /// Topic hrefs decoded since the previous poll, for `/client/Topic`.
@@ -1699,6 +1719,52 @@ impl Server {
             }
             let state_kind = if target_kind == 3 { 0 } else { target_kind };
             c.send(S2C_FLICK_STATE, &flick_state(state, state_kind, ref_id, icon, aux));
+        }
+    }
+
+    /// s2c 0x006d to each target. A sound that follows an atom names it by
+    /// this client's own ref; a client that holds no record of the atom gets
+    /// the play without the 0x400 atom block (DD writes its own id for every
+    /// link).
+    pub fn send_sound(&mut self, targets: &[u32], sound: &SoundFields) {
+        for c in &mut self.clients {
+            if c.phase != Phase::Active {
+                continue;
+            }
+            if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                continue;
+            }
+            let atom = sound.atom.and_then(|(object, kind)| {
+                if c.self_mob == Some(object) {
+                    return Some(SoundAtomRef { kind, ref_id: c.self_rec.reference, key: c.self_rec.key });
+                }
+                if let Some(p) = c.hud.as_ref().and_then(|h| h.placements.iter().find(|p| p.object_id == object)) {
+                    return Some(SoundAtomRef { kind: p.kind, ref_id: p.ref_id, key: p.ver });
+                }
+                c.held_by_object.get(&object)
+                    .and_then(|k| c.held.get(k).map(|h| SoundAtomRef { kind, ref_id: k.1, key: h.key }))
+            });
+            if sound.atom.is_some() && atom.is_none() && wire_log_enabled() {
+                c.log("[rustyond] sound atom unknown to this client; 0x400 block omitted".to_string());
+            }
+            c.send(S2C_SOUND, &sound_play(sound, atom));
+        }
+    }
+
+    /// A whole-file push (`ftp`, `run`, `<< file`): the 0x009f offer now, the
+    /// data packets as the client pulls them, like DD's FileSender.
+    pub fn send_file(&mut self, targets: &[u32], res_id: u32, file_type: u8, name: &str, params: &str, data: Vec<u8>) {
+        let offer = file_offer(res_id, data.len(), file_type, name, params);
+        let total = file_packet_count(data.len());
+        for c in &mut self.clients {
+            if c.phase != Phase::Active {
+                continue;
+            }
+            if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                continue;
+            }
+            c.send(S2C_RESOURCE, &offer);
+            c.transfers.insert(res_id, Transfer { total, payload: data.clone(), chunk: FILE_PACKET });
         }
     }
 
@@ -2771,6 +2837,13 @@ impl Server {
                                 }
                             }
                         }
+                        InputCommand::MouseExt(command) => {
+                            for value in &command.args {
+                                if let MouseValue::Atom { kind, ref_id, .. } = value {
+                                    wanted.push((*kind, *ref_id));
+                                }
+                            }
+                        }
                         InputCommand::Verb { src_kind, src_ref, args, .. } => {
                             wanted.push((*src_kind, *src_ref));
                             for arg in args {
@@ -2786,6 +2859,14 @@ impl Server {
                         InputCommand::Move { dir } => self.move_player(idx, dir),
                         InputCommand::Mouse(command) => {
                             self.mouse.push(MouseInvocation {
+                                connection: self.clients[idx].conn_id,
+                                self_ref: self.clients[idx].self_rec.reference,
+                                command,
+                                refs,
+                            });
+                        }
+                        InputCommand::MouseExt(command) => {
+                            self.mouse_ext.push(MouseExtInvocation {
                                 connection: self.clients[idx].conn_id,
                                 self_ref: self.clients[idx].self_rec.reference,
                                 command,
@@ -2860,7 +2941,7 @@ impl Server {
                 payload.len() as u32,
             ),
         );
-        c.transfers.insert(rid, Transfer { total, payload });
+        c.transfers.insert(rid, Transfer { total, payload, chunk: RES_CHUNK });
     }
 
     fn answer_pull(&mut self, idx: usize, pull: &ResourcePull) {
@@ -2872,8 +2953,8 @@ impl Server {
             return;
         }
         let pkt = pull.next_pkt;
-        let off = ((pkt - 1) as usize) * RES_CHUNK;
-        let end = (off + RES_CHUNK).min(payload_len);
+        let off = ((pkt - 1) as usize) * t.chunk;
+        let end = (off + t.chunk).min(payload_len);
         if off >= payload_len {
             return;
         }

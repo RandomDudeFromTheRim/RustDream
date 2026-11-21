@@ -101,6 +101,14 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   and gets a 404; not yet compared with dd.exe.
 - TG's first chat message per ckey has an empty `sequence` and fails to parse in the
   page. That is TG's (`SSchat` starts the counter at null), so dd.exe does the same.
+- `client.MeasureText()` is estimated server-side; DD sends s2c 0x00fc and sleeps the
+  proc until the client's c2s 0x00fc answer. `client.SoundQuery()` (s2c 0x00fd) and the
+  verb-argument resolve messages (c2s 0x0039 / 0x003f) are not implemented.
+- A `/sound` whose `file` is a path or string (not a cached resource) is not sent: DD
+  copies it into the cache first, rustyond prints a `[rustyond]` line instead.
+- `ftp()`, `run()` and `target << file` push the file as an uncompressed whole-file
+  0x009f offer (DD's FileSender layout); not yet checked against a stock DreamSeeker, and
+  icon or savefile values (DD accepts both) print a `[rustyond]` line and send nothing.
 
 Performance: memory keeps growing after MC init (persistent subsystem work), so a long-
 running served TG round hasn't been tried. Profile with `watch_boot.py --profile` and
