@@ -902,7 +902,7 @@ impl<'a> Vm<'a> {
                     // already does.
                     let case_insensitive = matches!(op, 0x130 | 0x151);
                     let out = self.replace_text_impl(&self.render_val(&hay), &self.render_val(&needle),
-                        &self.render_val(&repl), start.as_f32() as i64, end.as_f32() as i64, case_insensitive);
+                        &self.render_val(&repl), start.as_f32() as i64, end.as_f32() as i64, case_insensitive, op >= 0x151);
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -1341,6 +1341,10 @@ impl<'a> Vm<'a> {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
                     let symbol = match op { 0x3e => "+", 0x3f => "-", 0x40 => "*", 0x41 => "/", 0x42 => "%", _ => "**" };
+                    if let Some(result) = self.call_operator(f, a, symbol, b, depth)? {
+                        stack.push(result);
+                        continue;
+                    }
                     if let Some(rule) = self.arith_rule(symbol, a, b) {
                         if let Some(error) = self.arith_error(f, symbol, a, b, &rule) {
                             return Err(error);
@@ -2658,6 +2662,10 @@ impl<'a> Vm<'a> {
                         stack.push(self.list_bitwise(f, symbol, av, bv));
                         continue;
                     }
+                    if let Some(result) = self.call_operator(f, av, symbol, bv, depth)? {
+                        stack.push(result);
+                        continue;
+                    }
                     if let Some(rule) = self.arith_rule(symbol, av, bv) {
                         if let Some(error) = self.arith_error(f, symbol, av, bv, &rule) {
                             return Err(error);
@@ -3329,6 +3337,25 @@ impl<'a> Vm<'a> {
                     if op == 0x45 && self.is_filters_var(f, &var) && a.tag == 0x28 {
                         if let Some(owner) = field_target(f) {
                             self.add_filters(f, owner as u32, a, b);
+                            continue;
+                        }
+                    }
+                    // A datum's own operator+= (and so on) runs first; its non-null return
+                    // value becomes the new A. Without one, operator+ gives A = A + B
+                    // (DM reference, operator overloading; tests/probes_diff/lowprio).
+                    if a.tag == 0x29 {
+                        let symbol = match op {
+                            0x45 => "+", 0x46 => "-", 0x47 => "*", 0x48 => "/", 0x49 => "%",
+                            0x4a => "&", 0x4b => "|", 0x4c => "^", 0x4d => "<<", 0x4e => ">>", _ => "%%",
+                        };
+                        if let Some(r) = self.call_operator(f, a, &format!("{symbol}="), b, depth)? {
+                            if r.tag != 0x00 && r != a {
+                                self.assign(f, var, r, depth)?;
+                            }
+                            continue;
+                        }
+                        if let Some(r) = self.call_operator(f, a, symbol, b, depth)? {
+                            self.assign(f, var, r, depth)?;
                             continue;
                         }
                     }
@@ -4861,6 +4888,18 @@ impl<'a> Vm<'a> {
             self.write_appearance(f, owner as u32, value);
             return Ok(());
         }
+        // `A.transform = M` stores a copy, so changing M later leaves A alone
+        // (dd.exe). Reads still hand out the stored matrix; see lowprio T4.
+        let value = if matches!(var, Var::Field(id) if id == self.transform_id)
+            && let Some(owner) = field_target(f)
+            && self.has_appearance_var(f, Val::object(owner as u32))
+            && let Some(m) = self.matrix_components(f, value)
+            && let Some(copy) = self.new_matrix(f, m)
+        {
+            copy
+        } else {
+            value
+        };
         // `A.filters = x` keeps a list of copies; null empties it (dd.exe).
         if self.is_filters_var(f, &var)
             && let Some(owner) = field_target(f)

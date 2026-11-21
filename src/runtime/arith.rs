@@ -114,6 +114,30 @@ pub(crate) fn rule(op: &str, a: Val, b: Val) -> Option<Arith> {
 }
 
 impl<'a> Vm<'a> {
+    /// `A <op> B` through a datum's own `operator<op>` proc (`symbol` is e.g. "|" or
+    /// "|="): `Some(result)` when A's type defines one. Built-in datums (/matrix,
+    /// /icon, /sound, ...) keep their built-in arithmetic.
+    pub(crate) fn call_operator(&self, f: &Frame, a: Val, symbol: &str, b: Val, depth: usize) -> Result<Option<Val>, String> {
+        if a.tag != 0x29 || self.builtin_types.borrow().contains_key(&a.data) {
+            return Ok(None);
+        }
+        let Some(class) = self.objects.borrow().get(a.data as usize).map(|slot| slot.class_id) else {
+            return Ok(None);
+        };
+        if class == DELETED_CLASS
+            || self.class_paths.get(class as usize).is_some_and(|p| p == "/icon" || p == "/matrix" || p == "/sound")
+        {
+            return Ok(None);
+        }
+        let Some(proc) = self.class_method(class as usize, &format!("operator{symbol}")) else {
+            return Ok(None);
+        };
+        let suspended = self.suspended.replace(false);
+        let result = self.call_frame(proc, vec![b], depth + 1, a, f);
+        self.suspended.set(suspended);
+        result.map(Some)
+    }
+
     /// `rule`, except for objects with operators of their own: `/matrix` and `/icon`
     /// arithmetic is built in, and any datum can overload an operator.
     pub(crate) fn arith_rule(&self, op: &str, a: Val, b: Val) -> Option<Arith> {
