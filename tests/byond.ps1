@@ -6,6 +6,15 @@
 
 $ExpectedByondVersion = '516.1667'
 
+# A repository next to the main rustyond checkout (tgstation, OpenDream). From a git
+# worktree under .claude/worktrees the script's own parent folder is not that place.
+function Get-SiblingRepo([string]$Name) {
+    $common = & git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir 2>$null
+    if ($LASTEXITCODE -eq 0 -and $common) { $main = Split-Path -Parent $common }
+    else { $main = Split-Path -Parent $PSScriptRoot }
+    return Join-Path (Split-Path -Parent $main) $Name
+}
+
 function Get-ByondBin {
     if ($env:BYOND_BIN) { return $env:BYOND_BIN }
     return 'C:\Program Files (x86)\BYOND\bin'

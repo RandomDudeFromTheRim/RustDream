@@ -21,7 +21,7 @@ this table, when a change moves any of them.
 | `cargo build --release` | 0 warnings |
 | `cargo test --release` | 84 passed |
 | Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests (166 skipped by their OpenDream flags, 42 that dm.exe rejects, 1 with no oracle) |
+| OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb |
 
@@ -47,7 +47,7 @@ this table, when a change moves any of them.
   long-lived and patched from the VM's map journal, which is on only while serving. A
   client logs in with the key in its login body; a guest gets `Guest-<computer id>`.
   Served TG shows the lobby, HUD, statpanel tabs and tgui chat; the stat panel's `who`,
-  OOC and a Restart vote work.
+  OOC and starting a Restart vote work.
 
 ## Known gaps
 
@@ -60,8 +60,8 @@ VM:
 - `refcount()` doesn't count references held on outer frames' operand stacks. On worlds
   with 200k+ objects and lists it reuses a reachability snapshot until the snapshot is 20
   walk-times old, so it can be stale.
-- `/world/Reboot()` has no built-in behind `..()`. A TG restart vote leaves the world in
-  its ending state.
+- `/world/Reboot()` has no built-in behind `..()`, so a passed TG restart vote leaves the
+  world in its ending state instead of rebooting.
 - `json_encode` prints floats at shortest round-trip precision; dd.exe uses 6 significant
   figures.
 - Opcode `0x105` (IconDrawBox) is unimplemented.
@@ -77,6 +77,11 @@ VM:
 - The `findtext` family ignores negative `Start`/`End`.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
+- Older items, not re-checked against current code: in large-id DMBs (TG) the class
+  overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
+  `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
+  are dropped (a probe needs a DMB with header `rhs >= 516`); slide/glide results assume a
+  32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
 - Numeric HTML entities decode as Windows-1252; dd.exe uses the machine's ANSI code page,
   so on a non-1252 machine the two `textmath` HTML checks fail.
 
@@ -103,7 +108,8 @@ from the tgstation folder:
 count, first tick, a sample report and the call chain. Build TG with `dm.exe -DCBT
 tgstation.dme`; without `CBT`, `MAP_SWITCH` compiles to map-editor values.
 `tools/fullserver/` compares the same DMB headless under dd.exe and rustyond, error site by
-error site.
+error site. dd.exe has crashed in `navmap_pathfinder.dll` before MC init there, which
+limits the oracle to subsystem init.
 
 ## Environment
 

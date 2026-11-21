@@ -6,10 +6,9 @@ param(
     [string]$RustGDll,
     [switch]$ReuseOracle
 )
-if (-not $RustGDll) { $RustGDll = "$PSScriptRoot\..\..\..\..\tgstation\rust_g.dll" }
-
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\..\..\byond.ps1"
+if (-not $RustGDll) { $RustGDll = Join-Path (Get-SiblingRepo 'tgstation') 'rust_g.dll' }
 $byond = Assert-Byond
 $cached = Join-Path $PSScriptRoot 'oracle_resource.txt'
 if ($ReuseOracle -and -not (Test-Path -LiteralPath $cached)) { $ReuseOracle = $false }
