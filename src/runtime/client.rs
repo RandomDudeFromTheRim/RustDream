@@ -265,11 +265,10 @@ impl<'a> Vm<'a> {
             if wire_log() {
                 eprintln!("[client] built-in mob Login object={}", src.data);
             }
-            // `/mob/Login`'s built-in parent points the stat panel at this mob
-            // and puts a locationless mob near (1,1,1).
+            // `/mob/Login`'s built-in parent places a locationless mob and
+            // points the stat panel at it (see `builtin_login_basics`).
             let client = self.field_by_name(src, "client").unwrap_or(Val::null());
-            self.builtin_login_basics(client, src, f);
-            return Some(Ok(Val::null()));
+            return Some(self.builtin_login_basics(client, src, f, depth).map(|()| Val::null()));
         }
         if name == "Logout" && self.class_is_mob(class) {
             let null = Val::null();
@@ -401,23 +400,43 @@ impl<'a> Vm<'a> {
         result
     }
 
-    /// The body of BYOND's built-in `/mob/Login`: `client.statobj = src`, and a
-    /// locationless mob is placed near (1,1,1).
-    fn builtin_login_basics(&self, client: Val, mob: Val, f: &Frame) {
-        if client.tag == 0x29 {
-            self.set_field_by_name(client, "statobj", mob);
+    /// The body of BYOND's built-in `/mob/Login`. Nothing happens for a mob with
+    /// no client. A locationless mob is placed "near (1,1,1)": the turfs are
+    /// scanned in map order (x fastest, then y, then z, across every z level),
+    /// dense turfs are skipped, and each candidate is tried with the mob's own
+    /// `Move()`, so Enter/Entered and dense contents apply. The scan stops once
+    /// a move succeeds or the mob has a location; if nothing takes the mob it
+    /// stays in nullspace. Then `client.statobj = src`.
+    fn builtin_login_basics(&self, client: Val, mob: Val, f: &Frame, depth: usize) -> Result<(), String> {
+        if client.tag != 0x29 {
+            return Ok(());
         }
-        if self.field_by_name(mob, "loc").is_none_or(|v| v.tag == 0x00)
-            && let Some(turf) = self.turf_at(1, 1, 1)
-        {
-            set_loc(f, mob.data, Val::object(turf));
+        let unplaced = |vm: &Self| vm.field_by_name(mob, "loc").is_none_or(|v| v.tag == 0x00);
+        if unplaced(self) {
+            let turfs: Vec<u32> = self.world.grid.borrow().turfs.clone();
+            for turf in turfs {
+                if turf == u32::MAX || self.atom_flag(f, turf, self.density_id) {
+                    continue;
+                }
+                let moved = self.call_hook(mob, "Move", vec![Val::object(turf)], f, depth)?;
+                if self.truthy(&moved) || !unplaced(self) {
+                    break;
+                }
+                if self.objects.borrow().get(mob.data as usize)
+                    .is_none_or(|slot| slot.class_id == super::state::DELETED_CLASS)
+                {
+                    return Ok(());
+                }
+            }
         }
+        self.set_field_by_name(client, "statobj", mob);
+        Ok(())
     }
 
     fn finish_mob_login(&self, client: Val, mob: Val, depth: usize, f: &Frame) -> Result<Val, String> {
         let class = self.objects.borrow().get(mob.data as usize).map(|slot| slot.class_id as usize);
         let Some(proc) = class.and_then(|class| self.class_method(class, "Login")) else {
-            self.builtin_login_basics(client, mob, f);
+            self.builtin_login_basics(client, mob, f, depth)?;
             return Ok(Val::null());
         };
         if wire_log() {
