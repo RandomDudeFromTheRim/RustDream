@@ -208,6 +208,15 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     Some(id)
 }
 
+/// dd.exe reports a rectangular compile-time `world.view` as `"WxH"` text. When
+/// the DMB never interned that text, allocate it once the VM exists.
+fn intern_world_view(vm: &Vm<'_>, view_id: u32, text: Option<&str>) {
+    if let Some(text) = text {
+        let id = vm.alloc_string(text.to_owned());
+        vm.world.set(view_id, Val { tag: 0x06, data: id });
+    }
+}
+
 /// Create an object from its DMB class defaults and run its field initializers,
 /// without calling New. The engine uses this for the `/client` instance before
 /// invoking the DMB's real `/client/New`.
@@ -1838,6 +1847,9 @@ fn run() {
         ("pixel_y", 0.0),
         ("pixel_z", 0.0),
         ("mouse_opacity", 1.0),
+    ];
+    // Built-in vars that only `/atom/movable` declares; turfs and areas have none.
+    let movable_num_defaults: &[(&str, f32)] = &[
         ("glide_size", 0.0),
         ("step_size", 32.0),
         ("step_x", 0.0),
@@ -1955,7 +1967,11 @@ fn run() {
                 let is_area = class_paths
                     .get(i)
                     .is_some_and(|p| p == "/area" || p.starts_with("/area/"));
-                for (name, value) in engine_num_defaults {
+                let is_movable = class_paths
+                    .get(i)
+                    .is_some_and(|p| matches!(class_type_tag(p), 0x08 | 0x09));
+                let movable_defaults: &[(&str, f32)] = if is_movable { movable_num_defaults } else { &[] };
+                for (name, value) in engine_num_defaults.iter().chain(movable_defaults) {
                     let id = id_of(name);
                     if id != 0xFFFF {
                         map.entry(id).or_insert(Val::num(*value));
@@ -1964,11 +1980,14 @@ fn run() {
                 for (id, value) in [
                     (id_of("luminosity"), Val::num(if is_area { 1.0 } else { 0.0 })),
                     (id_of("gender"), neutral_gender),
-                    (id_of("bounds"), default_bounds),
                 ] {
                     if id != 0xFFFF {
                         map.entry(id).or_insert(value);
                     }
+                }
+                let bounds_id = id_of("bounds");
+                if is_movable && bounds_id != 0xFFFF {
+                    map.entry(bounds_id).or_insert(default_bounds);
                 }
                 if dir_id != 0xFFFF {
                     // The class entry's own dir; SOUTH (2) is the default.
@@ -2631,11 +2650,16 @@ fn run() {
         } else {
             // DD reports a rectangular compile-time view as text; a square one
             // is normalized to its tile radius.
+            // When the DMB didn't intern that text, the VM allocates it below
+            // (`intern_world_view`); null here just marks it pending.
             let text = format!("{w}x{h}");
             strings.iter().position(|s| s == &text)
-                .map(|id| Val { tag: 0x06, data: id as u32 })
-                .unwrap_or_else(|| Val::num(((w.max(h) - 1) / 2) as f32))
+                .map_or(Val::null(), |id| Val { tag: 0x06, data: id as u32 })
         }
+    });
+    let pending_view_text = layout.as_ref().and_then(|l| {
+        let (w, h) = l.view_size;
+        (w != h && world_view.is_some_and(|v| v.tag == 0x00)).then(|| format!("{w}x{h}"))
     });
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
@@ -2853,6 +2877,7 @@ fn run() {
             err_log: RefCell::new(Vec::new()),
             missing: RefCell::new(std::collections::HashSet::new()),
         };
+        intern_world_view(&vm, view_id, pending_view_text.as_deref());
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
@@ -3371,6 +3396,7 @@ fn run() {
             err_log: RefCell::new(Vec::new()),
             missing: RefCell::new(std::collections::HashSet::new()),
         };
+        intern_world_view(&vm, view_id, pending_view_text.as_deref());
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
         }

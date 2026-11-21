@@ -2,13 +2,28 @@
 
 use crate::binary::{parse_grid, Header, Reader};
 
-/// Locate the odd view diameter stored just after the world header. The number
-/// of fields between `tick_millis` and `view_size` varies with the DMB profile
-/// (small-ID and large-ID 516 builds differ by eleven bytes), so scan the short
-/// window for the characteristic duplicated odd byte pair instead of using a
-/// fixed offset. Values of 0/1 and `0xff` are header Sentinels, not view sizes.
+/// Locate the view size stored just after the world header, as `(width, height)`.
+/// The number of fields between `tick_millis` and `view_size` varies with the
+/// DMB profile (small-ID and large-ID 516 builds differ by eleven bytes), so scan
+/// a short window instead of using a fixed offset.
+///
+/// The view is two bytes, height then width, between a zero word and a 0xffff
+/// sentinel (`00 00 H W ff ff`); a `"19x13"` view is stored as `0d 13`. Older
+/// DMBs that don't show that frame fall back to the duplicated odd byte pair of
+/// a square view. Values of 0/1 and `0xff` are header sentinels, not sizes.
 fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (usize, (i32, i32)) {
     let end = start.saturating_add(64).min(data.len());
+    for at in start..end.saturating_sub(5) {
+        if let [0x00, 0x00, height, width, 0xff, 0xff] = data[at..at + 6]
+            && (1..0xff).contains(&height)
+            && (1..0xff).contains(&width)
+        {
+            if debug {
+                eprintln!("[layout] view_offset=0x{:x} view_size=({width},{height})", at + 2);
+            }
+            return (at + 2, (i32::from(width), i32::from(height)));
+        }
+    }
     for at in start..end.saturating_sub(1) {
         let diameter = data[at];
         if (3..=101).contains(&diameter)
