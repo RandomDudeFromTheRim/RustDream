@@ -19,8 +19,8 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 89 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1330 PASS=1290 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
@@ -85,6 +85,9 @@ VM:
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
   are dropped (a probe needs a DMB with header `rhs >= 516`); slide/glide results assume a
   32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
+- A DMB whose line ends were converted to CRLF is refused with a message; dd.exe converts
+  it and loads. An even square compile-time view (`"14x14"`) reads back as a number, while
+  dd.exe's loader sets `"WxH"` text for it (from the decompiled loader, not probed).
 - Numeric HTML entities decode as Windows-1252; dd.exe uses the machine's ANSI code page,
   so on a non-1252 machine the two `textmath` HTML checks fail.
 
