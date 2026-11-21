@@ -1912,23 +1912,66 @@ impl<'a> Vm<'a> {
                         .unwrap_or(Val::null());
                     stack.push(out);
                 }
-                0x86 => {
-                    let dir = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
-                    let from = stack.pop().unwrap_or(Val::null());
-                    f.flag = false;
-                    if from.tag == 0x29 && matches!(object_tag(f, from.data), 0x08 | 0x09) {
-                        // step() moves through the Move proc, so overrides and the built-in
-                        // Enter/Exit/Cross checks all run (checked against dd.exe).
-                        let target = self.step_dir(f, from, dir);
-                        if target.tag != 0 {
-                            let moved = self.call_hook(from, "Move", vec![target, Val::num(dir as f32)], f, depth)?;
-                            if self.suspended.get() {
-                                self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
-                                return Ok(Outcome::Yielded);
-                            }
-                            f.flag = self.truthy(&moved);
-                        }
+                // step() and walk() built-ins and their *Speed forms (0x11e..0x127
+                // mirror 0x86..0x8f with a trailing Speed). Operands: step(Ref, Dir),
+                // step_to(Ref, Trg, Min), step_away(Ref, Trg, Max),
+                // step_towards(Ref, Trg), step_rand(Ref); each walk* takes the same
+                // plus Lag. A step sets the flag (the call site reads it with
+                // GetFlag); a walk pushes nothing. Speed is in pixels and does not
+                // change a tile move.
+                0x86..=0x8f | 0x11e..=0x127 => {
+                    let base = if op >= 0x11e { op - 0x11e + 0x86 } else { op };
+                    if op >= 0x11e {
+                        stack.pop();
                     }
+                    let is_walk = base >= 0x8b;
+                    if is_walk {
+                        stack.pop();
+                    }
+                    let kind = if is_walk { base - 5 } else { base };
+                    let mut pop = || stack.pop().unwrap_or(Val::null());
+                    let (from, target, extra) = match kind {
+                        0x86 | 0x89 => {
+                            let target = pop();
+                            (pop(), target, Val::null())
+                        }
+                        0x87 | 0x88 => {
+                            let extra = pop();
+                            let target = pop();
+                            (pop(), target, extra)
+                        }
+                        _ => (pop(), Val::null(), Val::null()),
+                    };
+                    if is_walk {
+                        // Walking is not driven: walk(Ref, 0) and every walk start
+                        // are accepted and do nothing.
+                        continue;
+                    }
+                    f.flag = false;
+                    if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) {
+                        continue;
+                    }
+                    let dest = match kind {
+                        0x86 => self.step_dir(f, from, target.as_f32() as i32),
+                        0x87 => self.step_to(f, from, target, extra),
+                        0x88 => self.step_away(f, from, target, extra),
+                        // dd.exe: step_towards does not step onto Trg's own turf.
+                        0x89 if self.dist_between(f, from, target) <= 1.0 => Val::null(),
+                        0x89 => self.step_towards(f, from, target),
+                        _ => self.step_random(f, from),
+                    };
+                    if dest.tag == 0 {
+                        continue;
+                    }
+                    let dir = if kind == 0x86 { target.as_f32() } else { self.dir_between(f, from, dest) };
+                    // Moves go through the Move proc, so overrides and the built-in
+                    // Enter/Exit/Cross checks all run (checked against dd.exe).
+                    let moved = self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth)?;
+                    if self.suspended.get() {
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
+                        return Ok(Outcome::Yielded);
+                    }
+                    f.flag = self.truthy(&moved);
                 }
                 0x90 => {
                     let dir = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
@@ -1949,47 +1992,6 @@ impl<'a> Vm<'a> {
                 0x94 => {
                     let from = stack.pop().unwrap_or(Val::null());
                     stack.push(self.step_random(f, from));
-                }
-                // get_step_to/away/towards/rand returned a "did we take a step"
-                // flag plus the turf; the *Speed* forms return the move delay the
-                // same lookup implies (0 when no step is possible), so they reuse
-                // the same step with the flag discarded.
-                0x11e..=0x127 => {
-                    let is_step = matches!(op, 0x11e | 0x11f | 0x120 | 0x121 | 0x122);
-                    let is_walk = !is_step;
-                    if op == 0x11e || op == 0x123 {
-                        // step_speed(ref) / walk_speed(ref): current glide timing.
-                        let from = stack.pop().unwrap_or(Val::null());
-                        stack.push(Val::num(self.move_speed(f, from)));
-                        continue;
-                    }
-                    if matches!(op, 0x120 | 0x125) {
-                        // step_away_speed / walk_away_speed.
-                        let limit = stack.pop().unwrap_or(Val::null());
-                        let target = stack.pop().unwrap_or(Val::null());
-                        let from = stack.pop().unwrap_or(Val::null());
-                        let stepped = self.step_away(f, from, target, limit);
-                        stack.push(Val::num(if stepped.tag == 0 { 0.0 } else { self.move_speed(f, from) }));
-                        continue;
-                    }
-                    if matches!(op, 0x122 | 0x127) {
-                        // step_rand_speed / walk_rand_speed.
-                        let from = stack.pop().unwrap_or(Val::null());
-                        let stepped = self.step_random(f, from);
-                        stack.push(Val::num(if stepped.tag == 0 { 0.0 } else { self.move_speed(f, from) }));
-                        continue;
-                    }
-                    // step_to/towards and walk_to/towards share a shape.
-                    let _ = is_walk;
-                    let limit = if matches!(op, 0x11f | 0x124) { Val::null() } else { stack.pop().unwrap_or(Val::null()) };
-                    let target = stack.pop().unwrap_or(Val::null());
-                    let from = stack.pop().unwrap_or(Val::null());
-                    let stepped = if matches!(op, 0x11f | 0x124) {
-                        self.step_to(f, from, target, limit)
-                    } else {
-                        self.step_towards(f, from, target)
-                    };
-                    stack.push(Val::num(if stepped.tag == 0 { 0.0 } else { self.move_speed(f, from) }));
                 }
                 0x95 => {
                     let b = stack.pop().unwrap_or(Val::null());
@@ -2729,22 +2731,6 @@ impl<'a> Vm<'a> {
                     let line = *words.get(pc).unwrap_or(&0);
                     pc += 1;
                     self.note_dbg_line(f, line);
-                }
-                0x87 | 0x88 | 0x89 => {
-                    stack.pop();
-                    stack.pop();
-                    stack.push(Val::num(0.0));
-                }
-                0x8a => {
-                    stack.pop();
-                    stack.push(Val::num(0.0));
-                }
-                0x8b | 0x8c | 0x8d | 0x8e => {
-                    stack.pop();
-                    stack.pop();
-                }
-                0x8f => {
-                    stack.pop();
                 }
                 0x9a => {
                     let name = stack.pop().unwrap_or(Val::null());
