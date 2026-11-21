@@ -200,8 +200,14 @@ impl<'a> Vm<'a> {
         let text = if matches!(marker, Some(0x15 | 0x16)) {
             text.trim_start_matches('\u{fffd}').trim_start_matches(['\u{15}', '\u{16}'])
         } else { &text };
-        let proper = marker == Some(&0x15) || marker != Some(&0x16)
-            && text.chars().next().is_some_and(char::is_uppercase);
+        // BYOND only inserts an article before alphabetic names it reads as
+        // improper. A leading digit or punctuation (the ticket statclick's
+        // dynamic "0" name is the live example) is treated as proper, so even
+        // an explicit `\the`/`\a` prints it bare. `\improper` still overrides.
+        let first = text.chars().next();
+        let proper = marker == Some(&0x15)
+            || marker != Some(&0x16)
+                && first.is_some_and(|c| c.is_uppercase() || !c.is_alphabetic());
         if proper || text.is_empty() {
             return text.to_owned();
         }
