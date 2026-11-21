@@ -98,6 +98,10 @@ dd.exe returns an empty list for `splittext(null, "x")` and
   grey because the grids named appids whose `0x0026` bodies were never sent.
   `resync_view` now publishes those cached bodies first, but the scene is still
   the snapshot: a turf or object changed after the snapshot is not re-extracted.
+- A viewport on `z > 1` used to receive an all-`0xffff` map grid: `turf_appid()`
+  rejected nonzero z and always indexed layer 0. It now indexes the requested
+  level in the z-major `turf_appids` table, which is why an observer placed at
+  `observer_start` on an upper level saw only void while the lobby (z=1) worked.
 
 Fix shape: a live scene extractor (`MapGrid` + `ContentsIndex` + atom fields)
 that produces the per-client visible set, plus a delta builder that compares

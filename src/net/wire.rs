@@ -1596,10 +1596,13 @@ impl WireWorld {
     }
 
     fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
-        if z != 0 || x >= self.width || y >= self.height {
+        if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
         }
-        let index = grid_index(x as usize, y as usize, 0, self.width as usize, self.height as usize);
+        // `turf_appids` is z-major over the same grid the VM loaded. A client
+        // whose eye is on a mapped upper level must reference that level's
+        // appearances, not layer 0's (or the `0xffff` empty sentinel).
+        let index = grid_index(x as usize, y as usize, z as usize, self.width as usize, self.height as usize);
         self.turf_appids.get(index).copied().unwrap_or(0xffff)
     }
 
@@ -2367,5 +2370,33 @@ mod tests {
         assert!(ids.contains(&2), "turf appid missing: {ids:?}");
         assert!(ids.contains(&3), "object appid missing: {ids:?}");
         assert!(!ids.contains(&0xffff), "sentinel must not be published");
+    }
+
+    #[test]
+    fn turf_appids_come_from_the_requested_z_level() {
+        // grid_index is x + y * width + z * width * height. Keep the layers
+        // distinct so a layer-0 regression cannot pass by accident.
+        let world = WireWorld {
+            width: 2,
+            height: 1,
+            depth: 2,
+            view_w: 3,
+            view_h: 3,
+            win_w: 5,
+            win_h: 5,
+            turf_ids: vec![1, 2, 3, 4],
+            turf_appids: vec![10, 20, 30, 40],
+            turf_area_index: vec![0; 4],
+            ..capture_defaults()
+        };
+        assert_eq!(world.turf_appid(0, 0, 0), 10);
+        assert_eq!(world.turf_appid(1, 0, 0), 20);
+        assert_eq!(world.turf_appid(0, 0, 1), 30);
+        assert_eq!(world.turf_appid(1, 0, 1), 40);
+        assert_eq!(world.turf_appid(0, 0, 2), 0xffff);
+        let ids = world.view_appids(0, 0, 1);
+        assert!(ids.contains(&30), "upper-level turf missing: {ids:?}");
+        assert!(ids.contains(&40), "upper-level turf missing: {ids:?}");
+        assert!(!ids.contains(&10), "layer-0 turf leaked into z=1: {ids:?}");
     }
 }
