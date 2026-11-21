@@ -53,3 +53,35 @@ reproductions.
 The prior full DD comparison stopped in `navmap_pathfinder.dll` before
 Master completed. It cannot establish parity for the live portion of this
 capture. No raw server or oracle output is included here.
+
+## Follow-up after the live run
+
+Merged `origin/main` at `41eaf7d` and stopped the tracked server on port
+25566. The later runtime list includes a repeatable failure in the
+stutter status effect. The Rust regex parser interpreted the literal
+opening bracket inside its character class as a nested set. The
+translator now escapes that bracket. The exact game pattern, a bracket
+at the start of a class, and the POSIX-looking spelling are covered by
+the DreamDaemon `regexclass` probe.
+
+The aquarium failure reproduces without the game. Fresh objects have
+empty `vis_contents` and `vis_locs` lists in DreamDaemon. Adding an object
+to one list updates the reciprocal list. Assigning null clears both
+sides and updates a previously fetched list reference. Rust errors on
+the first union because its receiver is unset. The probe isolates the
+required list semantics from wire delivery and applies to the parallax
+and cryo paths as well.
+
+The later log has 50 pipeline gasmix errors, 50 outlet injector
+temperature errors, 21 component bounds errors, and 13 shuttle rotation
+bounds errors. Compare the node, parent and gasmix lists at their first
+failure and across a shuttle rotation. Prior DreamDaemon reductions
+confirm several component errors. Full game parity for this later run
+remains open.
+
+The remaining listed sites include the preview icon producer, default
+transforms on grown items, health HUD lists, movement and signal
+callbacks, and round-start shuttle configuration. The TGS revision,
+missing font, legacy signal warning, absent TTS endpoint, invalid decal
+locations, and profiler warnings each have distinct game, environment,
+or runtime entry points. They remain tracked individually.
