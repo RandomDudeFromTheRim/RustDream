@@ -1,3 +1,4 @@
 #define PROBE "generator"
 #include "generator.dm"
+#include "generator_edges.dm"
 #include "../_shared/oracle.dm"
