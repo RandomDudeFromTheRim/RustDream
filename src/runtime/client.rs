@@ -218,6 +218,8 @@ impl<'a> Vm<'a> {
                     return Some(self.call_hook(mob, "Move", vec![new_loc, dir], f, depth + 1));
                 }
                 "Logout" => return Some(Ok(Val::null())),
+                // The built-in `client/Stat()` calls `statobj.Stat()`.
+                "Stat" => return Some(self.client_builtin_stat(src, f, depth)),
                 "MeasureText" => {
                     // Maptext measurement is client-side in BYOND. The server
                     // only needs a plausible size so TG can lay out chat and
@@ -400,6 +402,7 @@ impl<'a> Vm<'a> {
         // Login() runs, and does not wait for a sleeping Login(): the code that
         // triggered the login (client/New, a transfer) keeps running.
         self.set_field_by_name(client, "statobj", mob);
+        self.stat_statobj_reset(client, mob);
         self.set_field_by_name(client, "eye", mob);
         let suspended = self.suspended.replace(false);
         let result = self.finish_mob_login(client, mob, depth, f);
@@ -470,6 +473,11 @@ impl<'a> Vm<'a> {
             if self.mob_ids.contains(&field) {
                 self.assign_client_mob(f, owner, value, depth)?;
                 return Ok(true);
+            }
+            // `statobj`/`statpanel` also reset the stat panels; the value is stored as usual.
+            let name = self.string_of(field);
+            if matches!(name.as_str(), "statobj" | "statpanel") {
+                self.stat_client_var_written(owner, &name, value);
             }
             return Ok(false);
         }

@@ -461,6 +461,12 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        // The whole chain returned: a `Stat()` that slept ends its stat cycle now.
+        if let Some(outer) = frames.last()
+            && !self.stat.borrow().links.is_empty()
+        {
+            self.stat_chain_done(outer.proc, outer.f.src);
+        }
     }
 
     pub(crate) fn drain(&self) {

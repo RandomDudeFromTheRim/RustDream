@@ -1037,6 +1037,12 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                         preview(state)
                     );
                 }
+                Outbound::StatPanel { client, frame } => {
+                    eprintln!(
+                        "[out] stat flags={:#x} token={} tabs={:?} selected={:?} rows={} clears={:?} target={client}",
+                        frame.flags, frame.token, frame.tabs, frame.selected, frame.rows.len(), frame.clears
+                    );
+                }
             }
         }
         deliver_outbound(server, action);
@@ -1125,6 +1131,16 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
         Outbound::Flick { clients, object, kind, state } => {
             server.send_flick(&clients, object, kind, &state);
         }
+        Outbound::StatPanel { client, frame } => {
+            server.send_stat_frame(client, &frame);
+        }
+    }
+}
+
+/// Tab selections (`0x006b`) start a stat cycle for the new panel at once.
+fn dispatch_stat_tabs(server: &mut net::server::Server, vm: &Vm<'_>) {
+    for (client, index, token, name) in server.take_stat_tabs() {
+        vm.stat_tab_selected(client, index, token, name.as_deref());
     }
 }
 
@@ -2917,6 +2933,7 @@ fn run() {
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
+            stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
             winget_next: Cell::new(0),
@@ -3134,6 +3151,8 @@ fn run() {
                         vm.drain();
                         vm.advance_tick();
                         vm.drain();
+                        // DD's per-tick client update runs the due `client/Stat` cycles.
+                        vm.run_stat_cycles();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
                         flush_map_mutations(&mut server, &vm);
@@ -3260,6 +3279,11 @@ fn run() {
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
+                    }
+                    // A tab select runs Stat for the new panel when it arrives.
+                    if server.has_stat_tabs() {
+                        dispatch_stat_tabs(&mut server, &vm);
+                        flush_outbound(&mut server, &vm);
                     }
                 }
                 return;
@@ -3437,6 +3461,7 @@ fn run() {
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
+            stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
             winget_next: Cell::new(0),

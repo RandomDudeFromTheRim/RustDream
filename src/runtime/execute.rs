@@ -2785,13 +2785,24 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     stack.push(Val::num(if v.tag == 0x06 { 1.0 } else { 0.0 }));
                 }
+                0x05 => {
+                    // stat(name, value): a line on usr's current stat panel.
+                    let value = stack.pop().unwrap_or(Val::null());
+                    let name = stack.pop().unwrap_or(Val::null());
+                    self.op_stat(f, name, value)?;
+                }
                 0xa1 => {
-                    stack.pop();
-                    stack.pop();
+                    // statpanel(panel, name, value): one line on that panel.
+                    let value = stack.pop().unwrap_or(Val::null());
+                    let name = stack.pop().unwrap_or(Val::null());
+                    let panel = stack.pop().unwrap_or(Val::null());
+                    self.op_statpanel(f, panel, name, value)?;
                 }
                 0xa2 => {
-                    let v = stack.pop().unwrap_or(Val::null());
-                    stack.push(Val::num(if v.tag == 0x00 { 0.0 } else { 1.0 }));
+                    // statpanel(panel): switch the default panel; the test
+                    // flag says whether usr is looking at it. Pushes nothing.
+                    let panel = stack.pop().unwrap_or(Val::null());
+                    f.flag = self.op_statpanel_check(f, panel)?;
                 }
                 0xa3 => {
                     pc += 1;

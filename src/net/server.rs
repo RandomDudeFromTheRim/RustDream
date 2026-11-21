@@ -8,7 +8,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::bytes::le32;
+use super::bytes::{le32, Writer};
 use super::cipher::{decrypt_body, encrypt_body};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
@@ -695,6 +695,8 @@ pub struct Server {
     next_conn_id: u64,
     /// c2s 0x00a9 winget answers: (req id, decoded value), oldest first.
     winget_replies: Vec<(u32, String)>,
+    /// c2s 0x006b stat tab selections: (VM client, index, token, name).
+    stat_tabs: Vec<(u32, u16, u8, Option<String>)>,
     /// Outstanding s2c winget queries and when each was sent, for the refusal
     /// deadline in `poll`.
     winget_sent: Vec<(u32, Instant)>,
@@ -754,6 +756,98 @@ fn vm_dir(vm: &Vm<'_>, object: u32) -> Option<u8> {
         .map(|v| v.as_f32() as u8)
 }
 
+/// One stat-panel value in DD's `0x006a` value grammar: `[06][text\0]`,
+/// `[2a][f32]`, `[01][turf][appid]`, `[02|03][ref][key u16][appid]`,
+/// `[0f][u16 n][values]`, else `[00]`. An atom's appearance is sent first.
+fn put_stat_value(c: &mut Client, world: Option<&WireWorld>, w: &mut Writer, v: &crate::runtime::statpanel::StatValue) {
+    use crate::runtime::statpanel::StatValue;
+    match v {
+        StatValue::Null => {
+            w.u8(0);
+        }
+        StatValue::Text(text) => {
+            w.u8(0x06).raw(text.as_bytes()).u8(0);
+        }
+        StatValue::Num(n) => {
+            w.u8(0x2a).f32le(*n);
+        }
+        StatValue::Turf { cell } => {
+            let appid = world.and_then(|w| w.turf_appids.get(*cell as usize).copied()).unwrap_or(0);
+            if let Some(world) = world {
+                c.ensure_appid(world, appid);
+            }
+            w.u8(0x01).u32le(*cell).u32le(appid);
+        }
+        StatValue::Movable { object, kind } => {
+            let mapped = if c.self_mob == Some(*object) {
+                let appid = c.identity_appid
+                    .or_else(|| world.map(|w| w.player_appid(c.player_dir)))
+                    .unwrap_or(0xffff);
+                Some((3u8, c.self_rec.reference, c.self_rec.key, appid))
+            } else if let Some(&(table, reference)) = c.held_by_object.get(object) {
+                c.held.get(&(table, reference)).map(|h| {
+                    (if table == Table::Mob { 3 } else { 2 }, reference, h.key, h.appid)
+                })
+            } else {
+                c.hud.as_ref()
+                    .and_then(|hud| hud.placements.iter().find(|p| p.object_id == *object))
+                    .map(|p| (*kind, p.ref_id, p.ver, p.appid))
+            };
+            match mapped {
+                Some((kind, reference, key, appid)) => {
+                    if let Some(world) = world {
+                        c.ensure_appid(world, appid);
+                    }
+                    w.u8(kind).u32le(reference).u16le(key).u32le(appid);
+                }
+                None => {
+                    // DD would send the atom's record first; rustyond has no
+                    // wire ref for an atom this connection does not hold.
+                    if wire_log_enabled() {
+                        c.log(format!("[rustyond] stat value object={object} not held by this client; sent as null"));
+                    }
+                    w.u8(0);
+                }
+            }
+        }
+        StatValue::List(items) => {
+            w.u8(0x0f).u16le(items.len() as u16);
+            for item in items {
+                put_stat_value(c, world, w, item);
+            }
+        }
+    }
+}
+
+/// The `0x006a` body of a finished stat cycle.
+fn stat_frame_body(c: &mut Client, world: Option<&WireWorld>, frame: &crate::runtime::statpanel::StatFrame) -> Vec<u8> {
+    let mut w = Writer::with_capacity(64);
+    w.u8(frame.flags).u8(frame.token);
+    if let Some(statobj) = &frame.statobj {
+        put_stat_value(c, world, &mut w, statobj);
+    }
+    if let Some(tabs) = &frame.tabs {
+        w.u16le(tabs.len() as u16);
+        for tab in tabs {
+            w.raw(tab.as_bytes()).u8(0);
+        }
+    }
+    if let Some(selected) = frame.selected {
+        w.u16le(selected);
+    }
+    w.u16le(frame.rows.len() as u16);
+    for (name, value, ordinal) in &frame.rows {
+        w.raw(name.as_bytes()).u8(0);
+        put_stat_value(c, world, &mut w, value);
+        w.u16le(*ordinal);
+    }
+    w.u16le(if frame.clears_uncounted { 0 } else { frame.clears.len() as u16 });
+    for ordinal in &frame.clears {
+        w.u16le(*ordinal);
+    }
+    w.into_vec()
+}
+
 /// Sort and dedup the closed-connection list so removal in descending order
 /// never shifts an index that is still to be removed.
 fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
@@ -770,7 +864,7 @@ impl Server {
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             verbs: Vec::new(), moves: Vec::new(), mouse: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
-            winget_replies: Vec::new(), winget_sent: Vec::new(),
+            winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
             deleted_objects: Vec::new(),
@@ -868,6 +962,26 @@ impl Server {
     /// Winget answers decoded since the previous poll: (req id, value).
     pub fn take_winget_replies(&mut self) -> Vec<(u32, String)> {
         std::mem::take(&mut self.winget_replies)
+    }
+
+    pub fn has_stat_tabs(&self) -> bool {
+        !self.stat_tabs.is_empty()
+    }
+
+    /// Stat tab selections since the previous poll: (VM client, index, token, name).
+    pub fn take_stat_tabs(&mut self) -> Vec<(u32, u16, u8, Option<String>)> {
+        std::mem::take(&mut self.stat_tabs)
+    }
+
+    /// Send the `0x006a` frame of a finished stat cycle to that client.
+    pub fn send_stat_frame(&mut self, client: u32, frame: &crate::runtime::statpanel::StatFrame) {
+        let world = self.world.as_ref();
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        if !c.sent_refresh {
+            return;
+        }
+        let body = stat_frame_body(c, world, frame);
+        c.send(S2C_STAT_PANEL, &body);
     }
 
     /// `input()`/`alert()` answers decoded since the previous poll.
@@ -2666,6 +2780,17 @@ impl Server {
                 }
             }
             C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
+            C2S_STAT_TAB => {
+                // [u16 index][u8 token][name\0]: the player picked a stat tab.
+                if let (Some(client), Some((index, token, name))) =
+                    (self.clients[idx].vm_client, parse_stat_tab(body))
+                {
+                    if wire_log_enabled() {
+                        self.clients[idx].log(format!("stat tab index={index} token={token} name={name:?}"));
+                    }
+                    self.stat_tabs.push((client, index, token, name));
+                }
+            }
             _ => {
                 if wire_log_enabled() {
                     self.clients[idx].log(format!("unhandled c2s type=0x{typ:04x} len={}", body.len()));
@@ -2784,6 +2909,52 @@ mod tests {
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
         (Client::new(stream, addr, 1), peer)
+    }
+
+    #[test]
+    fn stat_frame_follows_the_stock_grammar() {
+        use crate::runtime::statpanel::{StatFrame, StatValue};
+        let (mut c, _peer) = loopback_client();
+        c.self_mob = Some(900);
+        c.self_rec = SelfRec { reference: 4, key: 7 };
+        c.identity_appid = Some(0x20);
+        let obj = WireObject { object_id: 501, appid: 0xffff, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference: 9, key: 1 };
+        c.hold(Table::Obj, &obj);
+        let frame = StatFrame {
+            flags: 2 | 4,
+            token: 3,
+            statobj: None,
+            tabs: Some(vec!["Status".into(), "Inventory".into()]),
+            selected: Some(1),
+            rows: vec![
+                ("Health".into(), StatValue::Num(1.0), 0),
+                ("".into(), StatValue::Movable { object: 501, kind: 2 }, 1),
+                ("Me".into(), StatValue::Movable { object: 900, kind: 3 }, 2),
+                ("Unheld".into(), StatValue::Movable { object: 777, kind: 2 }, 3),
+                ("L".into(), StatValue::List(vec![StatValue::Text("a".into())]), 4),
+            ],
+            clears: vec![6, 5],
+            clears_uncounted: false,
+        };
+        let body = stat_frame_body(&mut c, None, &frame);
+        let mut want = vec![6, 3, 2, 0];
+        want.extend_from_slice(b"Status\0Inventory\0");
+        want.extend_from_slice(&[1, 0, 5, 0]);
+        want.extend_from_slice(b"Health\0");
+        want.extend_from_slice(&[0x2a, 0, 0, 0x80, 0x3f, 0, 0]);
+        want.extend_from_slice(b"\0");
+        want.extend_from_slice(&[2, 9, 0, 0, 0, 1, 0, 0xff, 0xff, 0, 0, 1, 0]);
+        want.extend_from_slice(b"Me\0");
+        want.extend_from_slice(&[3, 4, 0, 0, 0, 7, 0, 0x20, 0, 0, 0, 2, 0]);
+        want.extend_from_slice(b"Unheld\0");
+        want.extend_from_slice(&[0, 3, 0]);
+        want.extend_from_slice(b"L\0");
+        want.extend_from_slice(&[0x0f, 1, 0, 6, b'a', 0, 4, 0]);
+        want.extend_from_slice(&[2, 0, 6, 0, 5, 0]);
+        assert_eq!(body, want);
+        assert_eq!(parse_stat_tab(&[1, 0, 7, b'v', b'e', b'r', b'b', b's', 0]), Some((1, 7, Some("verbs".into()))));
+        assert_eq!(parse_stat_tab(&[2, 0]), Some((2, 0, None)));
+        assert_eq!(parse_stat_tab(&[2]), None);
     }
 
     #[test]

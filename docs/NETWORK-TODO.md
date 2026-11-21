@@ -70,6 +70,18 @@ unverified.
   for screen atoms and for map records the client holds; `aux` is the record's
   generation key.
 
+### P1 — stat panels
+
+- `0x006a` stat-cycle frames (tabs, selected tab, rows, clears; statobj after a DM
+  `client.statobj` write) and c2s `0x006b` tab selects follow the decompiled server
+  (`runtime/statpanel.rs`, `Server::send_stat_frame`) but are not yet compared with a
+  live DreamSeeker.
+- The statobj `loc` section (flag 8) is never built from the cycle; the login burst and
+  teleport still replay captured frames with a fixed turf.
+- A row naming an atom this connection does not hold (inventory items off the map) is
+  sent as null; dd.exe sends the atom's record first. c2s `0x006a`/`0x0078` (the client
+  changing or resetting statobj) are not handled.
+
 ### Captured constants still replayed
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are

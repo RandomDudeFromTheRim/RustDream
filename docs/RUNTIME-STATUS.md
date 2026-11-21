@@ -20,7 +20,7 @@ this table, when a change moves any of them.
 |---|---|
 | `cargo build --release` | 0 warnings |
 | `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1328 PASS=1288 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| Differential suite (`run_diff.ps1`) | `checks=1343 PASS=1300 FAIL=0 N-A=43`. N/A is 41 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=327` of 509 tests run (139 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
@@ -98,6 +98,12 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   implemented.
 - TG's verb panel asks for `spawn_menu_atom_data.json` before its asset mapping arrives
   and gets a 404; not yet compared with dd.exe.
+- Legacy stat panels (`client/Stat`, `stat()`, `statpanel()`, `runtime/statpanel.rs`) are
+  not yet checked with a live client. Their `0x006a` frames leave out the statobj `loc`
+  section (flag 8; the login burst and teleport still send captured frames), and send as
+  null: atoms the connection does not hold (inventory off the map), areas, datums (dd.exe
+  calls their to-text proc), icons and resources. Link indexes, which stagger the
+  8-tick cadence, are the lowest free index; dd.exe's link numbering is unverified.
 - TG's first chat message per ckey has an empty `sequence` and fails to parse in the
   page. That is TG's (`SSchat` starts the counter at null), so dd.exe does the same.
 
