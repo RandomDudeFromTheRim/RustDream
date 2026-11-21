@@ -76,9 +76,8 @@ VM:
 - Compiled overrides of built-in atom vars kept in a DMB class's override list by
   built-in var number (`luminosity`, `invisibility`, `see_in_dark` outside the mob type
   table, ...) read as the engine default: `/obj/x luminosity = 3` reads 0 and an area's
-  `luminosity = 0` reads 1. Run-time assignments work. A plain `/mob` reads
-  `see_in_dark`/`see_invisible`/`sight` as null (dd.exe: 2/0/0); view() uses the right
-  defaults.
+  `luminosity = 0` reads 1. Run-time assignments work. (Mob `sight`,
+  `see_in_dark` and `see_invisible` come from the DMB mob type table and are read.)
 - `bound_width`/`bound_height` read 32 whatever `world.icon_size` is (bounds() uses the
   icon size).
 - A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists

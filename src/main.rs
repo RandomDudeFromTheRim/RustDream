@@ -2106,6 +2106,24 @@ fn run() {
                 let movable_defaults: &[(&str, f32)] = if is_movable { movable_num_defaults } else { &[] };
                 let is_mob = class_paths.get(i).is_some_and(|p| class_type_tag(p) == 0x08);
                 let mob_defaults: &[(&str, f32)] = if is_mob { mob_num_defaults } else { &[] };
+                // A compiled sight/see_in_dark/see_invisible lives in the DMB mob type
+                // table, not the override list: seed it (from the nearest class that
+                // has an entry) before the engine defaults, or `/mob/x see_in_dark = 0`
+                // would read 2 (probe viewrules T33, viewrules2 T14/T15).
+                if is_mob
+                    && let Some(vision) = chain.iter().rev().find_map(|&ci| l.mob_vision.get(ci).copied().flatten())
+                {
+                    for (name, value) in [
+                        ("sight", vision.sight as f32),
+                        ("see_in_dark", f32::from(vision.see_in_dark)),
+                        ("see_invisible", f32::from(vision.see_invisible)),
+                    ] {
+                        let id = id_of(name);
+                        if id != 0xFFFF {
+                            map.entry(id).or_insert(Val::num(value));
+                        }
+                    }
+                }
                 // vis_flags exists on movables and turfs, not areas (builtinwrites T17).
                 let vis_flags: &[(&str, f32)] = if is_area { &[] } else { &[("vis_flags", 0.0)] };
                 let maptext_size = [("maptext_width", f32::from(l.tile_w)), ("maptext_height", f32::from(l.tile_h))];
