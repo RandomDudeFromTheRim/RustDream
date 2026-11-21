@@ -311,3 +311,52 @@
 	A.vis_contents += B
 	del A
 	return "bl=[refs(B.vis_locs)]"
+
+// ^= on a vis_contents: a toggle, or a number?
+/proc/t25()
+	var/obj/A = mk("a")
+	var/obj/B = mk("b")
+	var/obj/C = mk("c")
+	A.vis_contents += B
+	var/r = ""
+	try
+		A.vis_contents ^= list(B, C)
+		r = "l=[islist(A.vis_contents)]|[refs(A.vis_contents)]|bl=[refs(B.vis_locs)]|cl=[refs(C.vis_locs)]"
+	catch (var/exception/e)
+		r = "E:[e.name]|[refs(A.vis_contents)]"
+	return r
+
+// Swap on a vis_locs.
+/proc/t26()
+	var/obj/A = mk("a")
+	var/obj/B = mk("b")
+	var/obj/C = mk("c")
+	A.vis_contents += C
+	B.vis_contents += C
+	var/r = refs(C.vis_locs)
+	try
+		C.vis_locs.Swap(1, 2)
+		r += "|[refs(C.vis_locs)]"
+	catch (var/exception/e)
+		r += "|E:[e.name]"
+	return r + "|a=[refs(A.vis_contents)]|b=[refs(B.vis_contents)]"
+
+// A class default vis_contents holds only constants, which are not atoms.
+/obj/vd
+	vis_contents = list(/obj/v, 3, "x")
+
+/proc/t27()
+	var/obj/vd/D = new
+	return "[islist(D.vis_contents)],[length(D.vis_contents)]"
+
+// Swap on a vis_contents, then the order a later add sees.
+/proc/t28()
+	var/obj/A = mk("a")
+	var/obj/B = mk("b")
+	var/obj/C = mk("c")
+	var/obj/D = mk("d")
+	A.vis_contents += list(B, C)
+	A.vis_contents.Swap(1, 2)
+	A.vis_contents += D
+	A.vis_contents.Swap(1, 3)
+	return refs(A.vis_contents)

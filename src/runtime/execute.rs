@@ -3428,6 +3428,8 @@ impl<'a> Vm<'a> {
                         self.dm_band(f, a, b)
                     } else if op == 0x4b {
                         self.dm_bor(f, a, b)
+                    } else if op == 0x4c && self.vis_toggle_value(a, b) {
+                        a
                     } else {
                         let (x, y) = (a.as_f32(), b.as_f32());
                         match op {

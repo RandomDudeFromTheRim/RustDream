@@ -95,8 +95,8 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - vis_contents reaches clients only for entries the client already holds a record for
-  (map objs and mobs in its view) and turfs; images, nullspace or off-view atoms and the
-  appearances of remote turfs are not sent yet (`docs/NETWORK-TODO.md`).
+  (map objs and mobs in its view) and turfs inside its map cache; images, nullspace or
+  off-view atoms and remote turfs are not sent yet (`docs/NETWORK-TODO.md`).
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
   dd.exe gives a machine one stable key and, when a second connection uses a key, ends

@@ -9,10 +9,13 @@
 //!   except that a turf entry skips that check.
 //! - `vis_locs` is kept sorted the way BYOND keeps it (by atom type, then id), not in
 //!   insertion order. `B.vis_locs += A` is `A.vis_contents += B`.
-//! - `+=`, `-=`, `|=`, `&=`, `Add`, `Remove`, `Insert`, `Cut`, `Splice` and `len` shrinking
-//!   change both sides; `L[i] = x` is "cannot write to indexed value in this type of list"
-//!   and growing `len` is "list index out of bounds". Assigning replaces the contents
-//!   (a non-list clears it).
+//! - `+=`, `-=`, `|=`, `&=`, `^=` (toggles each entry), `Add`, `Remove`, `Insert`, `Cut`,
+//!   `Splice` and `len` shrinking change both sides; `L[i] = x` is "cannot write to
+//!   indexed value in this type of list" and growing `len` is "list index out of bounds".
+//!   `Swap` reorders a `vis_contents`; on a `vis_locs` it is "swap not allowed for this
+//!   list". Assigning replaces the contents (a non-list clears it). A class default
+//!   such as `vis_contents = list(/obj/x)` can only hold constants, none of them atoms,
+//!   so it always reads as an empty list.
 //! - deleting an atom drops it from every `vis_contents` and `vis_locs`.
 //! - `vis_flags` is an unsigned 16-bit number: truncated, clamped to 0..65535.
 //!
@@ -320,6 +323,30 @@ impl Vm<'_> {
         true
     }
 
+    /// `L ^= x` on a vis list: entries of x already there leave, the others join.
+    pub(crate) fn vis_toggle_value(&self, list: Val, v: Val) -> bool {
+        let Some((owner, side)) = self.vis_view(list) else { return false };
+        let present = self.vis_items(list.data);
+        let mut toggled: Vec<Val> = Vec::new();
+        for item in self.vis_spread(v) {
+            if toggled.iter().any(|t| val_eq(t, &item)) {
+                continue;
+            }
+            toggled.push(item);
+        }
+        for item in &toggled {
+            if present.iter().any(|p| val_eq(p, item)) {
+                self.vis_remove_side(owner, side, *item);
+            }
+        }
+        for item in toggled {
+            if !present.iter().any(|p| val_eq(p, &item)) {
+                self.vis_add_side(owner, side, item, None);
+            }
+        }
+        true
+    }
+
     /// Drops every visual-contents relation of an atom that is being deleted.
     pub(crate) fn vis_forget(&self, id: u32) {
         let (contents, locs) = {
@@ -353,7 +380,10 @@ impl Vm<'_> {
         if let Some(list) = index.vis.locs.remove(&id) {
             index.vis.views.remove(&list);
         }
-        index.vis.dirty.remove(&id);
+        // The wire still has to drop what it knew of this holder.
+        if contents.is_some() {
+            index.vis.dirty.insert(id);
+        }
     }
 
     /// On a read of `vis_contents`, `vis_locs` or `vis_flags` of an atom: make sure the
@@ -439,7 +469,12 @@ impl Vm<'_> {
                 Ok(VisWrite::Done)
             }
             Var::Field(id) => {
+                // Every field write comes through here: settle the common case on the
+                // id alone.
                 let ids = self.vis_ids();
+                if id != ids.flags && id != ids.contents && id != ids.locs {
+                    return Ok(VisWrite::Pass);
+                }
                 let Some(owner) = field_target(f).map(|o| o as u32) else { return Ok(VisWrite::Pass) };
                 let Some(kind) = self.vis_kind(owner) else { return Ok(VisWrite::Pass) };
                 if id == ids.flags && kind != VisKind::Image {
@@ -468,7 +503,7 @@ impl Vm<'_> {
     }
 
     /// The list procs that change a vis list. `None` leaves the call to the ordinary list
-    /// code (reads, and Swap, which only reorders).
+    /// code (reads, and the reordering itself of a `vis_contents` Swap).
     pub(crate) fn vis_list_method(&self, name: &str, id: u32, argv: &[Val]) -> Result<Option<Val>, String> {
         let list = Val { tag: 0x28, data: id };
         let Some((owner, side)) = self.vis_view(list) else { return Ok(None) };
@@ -509,6 +544,14 @@ impl Vm<'_> {
                 }
                 Ok(Some(Val::null()))
             }
+            "Swap" => match side {
+                VisSide::Locs => Err("swap not allowed for this list".into()),
+                VisSide::Contents => {
+                    // The order is on the wire.
+                    self.vis_mark(owner);
+                    Ok(None)
+                }
+            },
             "Insert" => {
                 let len = self.vis_items(id).len();
                 let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0) as i64;
