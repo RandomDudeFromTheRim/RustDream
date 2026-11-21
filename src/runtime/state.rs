@@ -87,10 +87,36 @@ pub(crate) enum MapMutation {
     WorldResized,
 }
 
+/// Dedupe key for the map journal: the mutation kind and the atom it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MutationKey {
+    Created(u32),
+    Deleted(u32),
+    Moved(u32),
+    Visual(u32),
+    WorldResized,
+}
+
+impl MutationKey {
+    fn of(mutation: &MapMutation) -> Self {
+        match *mutation {
+            MapMutation::Created(id) => Self::Created(id),
+            MapMutation::Deleted(id) => Self::Deleted(id),
+            MapMutation::Moved { id, .. } => Self::Moved(id),
+            MapMutation::Visual(id) => Self::Visual(id),
+            MapMutation::WorldResized => Self::WorldResized,
+        }
+    }
+}
+
 pub(crate) struct WorldState {
     pub(crate) grid: RefCell<MapGrid>,
     /// VM-owned journal drained by the net layer after each VM quiescence.
     pub(crate) mutations: RefCell<Vec<MapMutation>>,
+    /// Journal position of each recorded (kind, atom), for O(1) dedupe.
+    pub(crate) mutation_index: RefCell<HashMap<MutationKey, usize>>,
+    /// Set by the serve loop; nothing is recorded until something drains it.
+    pub(crate) journal_enabled: Cell<bool>,
     pub(crate) time: Cell<f64>,
     pub(crate) tick_lag: Cell<f32>,
     /// Wall-clock start of the current tick, used to synthesize
@@ -130,13 +156,44 @@ pub(crate) struct MapGrid {
 
 impl WorldState {
     pub(crate) fn note_mutation(&self, mutation: MapMutation) {
-        let mut mutations = self.mutations.borrow_mut();
-        // A tick can touch the same atom many times while a proc initialises it.
-        // Keeping the first event is enough: spatial state is read live when the
-        // net layer drains the journal, and duplicate bodies would desync ids.
-        if !mutations.contains(&mutation) {
-            mutations.push(mutation);
+        // Only the serve loop drains the journal. A headless boot or round has no
+        // consumer, and recording there would grow without bound.
+        if !self.journal_enabled.get() {
+            return;
         }
+        let mut mutations = self.mutations.borrow_mut();
+        let mut index = self.mutation_index.borrow_mut();
+        // The net layer took the journal since the last event: the index is stale.
+        if mutations.is_empty() {
+            index.clear();
+        }
+        // A tick can touch the same atom many times while a proc initialises it.
+        // One entry per (kind, atom) is enough, since spatial state is read live
+        // when the net layer drains the journal, and duplicate bodies would
+        // desync ids. Moves coalesce to the first origin and the latest
+        // destination, so `A->B, B->A, A->B` drains as `A->B`, not as a move
+        // back to A.
+        let key = MutationKey::of(&mutation);
+        if let Some(&slot) = index.get(&key) {
+            if let (
+                Some(MapMutation::Moved { to: old_to, .. }),
+                MapMutation::Moved { to, .. },
+            ) = (mutations.get_mut(slot), mutation)
+            {
+                *old_to = to;
+            }
+            return;
+        }
+        index.insert(key, mutations.len());
+        mutations.push(mutation);
+    }
+
+    /// Start recording map mutations for the net layer, discarding anything
+    /// noted before (the caller's snapshot already reflects it).
+    pub(crate) fn enable_journal(&self) {
+        self.journal_enabled.set(true);
+        self.mutations.borrow_mut().clear();
+        self.mutation_index.borrow_mut().clear();
     }
 
     /// BYOND's `world.timeofday`: deciseconds since midnight. TG uses it for
