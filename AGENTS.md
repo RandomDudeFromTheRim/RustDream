@@ -83,8 +83,9 @@ code.
 ## Line endings
 
 `.gitattributes` stores all text as LF (`.cmd`/`.bat` keep CRLF for cmd.exe). Git
-normalizes on commit, so a tool writing CRLF causes no diff. When scripting edits on
-Windows, write files in binary mode; Python text mode writes CRLF. Merge a branch made
+normalizes on commit, so a tool writing CRLF (Python text mode on Windows, say) causes no
+diff. The exception is `tests/probes_diff/files/tree/`, which is `-text` because probes
+measure its exact bytes: edit those files in binary mode only. Merge a branch made
 before the LF change (`335f604`) with `git merge -X renormalize <branch>`, then run
 `git add --renormalize .`.
 
