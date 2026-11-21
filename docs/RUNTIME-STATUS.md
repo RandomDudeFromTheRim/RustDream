@@ -51,9 +51,29 @@ and runtime errors on indexing and list procs. See `defaults2`, `defaults3`,
 cannot start) and `0xd9` (the no-argument permission probe). `shellop` is 4/4 against
 dd.exe, and `instancelists` is 5/5 for real per-instance list defaults.
 
-Full differential suite after these changes: `checks=1133 PASS=1093 FAIL=0 N-A=39 OTHER=1`.
+Full differential suite after these changes: `checks=1137 PASS=1097 FAIL=0 N-A=39 OTHER=1`.
 The `OTHER` is the compile-only `assethash` probe. `cargo test --release` is green at
-63/63.
+68/68, including the DMB tail-layout and shared appid allocator regressions.
+
+The wire scene is now long-lived: the VM records `MapMutation`s for atom
+creation/deletion, movement and visual changes, and `flush_map_mutations` applies
+them as targeted deltas instead of replacing the world with a post-MC VM rescan.
+`WorldResized` rebases the existing map cache in place when TG expands
+`world.maxx/maxy/maxz`, preserving published appids and invalidating client view
+bounds; it does not take a fresh VM snapshot. The deltas are stock-shaped:
+`0x0026` plus `0x00f1` for turf/area visuals, `0x0008` for object add/remove, and
+compact `0x0008`/`0x0007`/`0x006a` for a teleport. All six minimal `mapupd_*`
+DMBs match stock post-login frames byte-for-byte in fresh DreamSeeker captures.
+
+Post-login appearance ids now come from one high-water allocator shared by screen
+atoms and map deltas. A minimal collision world that previously sent HUD appid `8`
+and dynamic turfs `6,8,9` now matches stock with HUD `8` and turfs `9,10,11`;
+unchanged HUD bodies stay cached across ticks so their ids do not churn. The same
+capture exposed a shifted DMB defaults tail that made `0x00c8` advertise a `768x0`
+tile size and crash DreamSeeker; `world_defaults` now searches a short backward
+window for the plausible `[tile_w, tile_h, map_format]` triple, and the repaired
+capture sends stock's `20 00 20 00 00 00`. TG wire validation is authorized and
+resuming.
 
 `tools/fullserver/` now provides a repeatable headless DD-vs-rustyond comparison on the
 same DMB, with normalized `file:line + message template` error sites, process cadence,

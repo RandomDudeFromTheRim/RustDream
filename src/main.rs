@@ -662,7 +662,7 @@ fn dispatch_moves(
 fn sync_client_views(vm: &Vm<'_>, server: &mut net::server::Server) {
     for (connection, client_id) in server.active_vm_clients() {
         if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
-            server.resync_view(connection, mob, x, y, z, dir);
+            server.resync_view(vm, connection, mob, x, y, z, dir);
         }
     }
 }
@@ -1006,6 +1006,32 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
             eprintln!("[verb] refreshed client={object} appid={appid} verbs={count}");
         }
     }
+}
+
+/// Apply VM map/appearance mutations to the long-lived wire scene. This is the
+/// only path that patches geometry after boot; it never rescans the VM into a
+/// full `WireWorld`.
+fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
+    let mutations = vm.take_map_mutations();
+    if !mutations.is_empty() {
+        let trace = std::env::var_os("RUSTYOND_WIRE_LOG").is_some();
+        for mutation in mutations {
+            match &mutation {
+                // Arrow-key movement has already sent its own four frames.
+                MapMutation::Moved { id, .. } if server.take_key_move(*id) => continue,
+                // Placement on creation and detachment on deletion are covered by
+                // the create/delete record; only a later move is a camera change.
+                MapMutation::Moved { from: None, .. } => continue,
+                MapMutation::Moved { to: None, .. } => continue,
+                _ => {}
+            }
+            if trace {
+                eprintln!("[journal] {mutation:?}");
+            }
+            server.apply_map_mutation(vm, mutation);
+        }
+    }
+    server.clear_key_moves();
 }
 
 /// Deliver the VM's queued client messages (browse, winset, output, ...) to the
@@ -1804,8 +1830,9 @@ fn run() {
                     || (!path.is_empty() && path.starts_with("/datum/controller/subsystem") && n < 6)
                 {
                     eprintln!(
-                        "[cls] idx={} path={} init={} ivars={} vtable={} var_list={} ov={}",
-                        i, path, c.initializer, c.initialized_vars, c.var_table, c.var_list, c.overrides
+                        "[cls] idx={} path={} init={} ivars={} vtable={} var_list={} ov={} wdef={}",
+                        i, path, c.initializer, c.initialized_vars, c.var_table, c.var_list, c.overrides,
+                        c.wire_defaults
                     );
                     n += 1;
                 }
@@ -2207,6 +2234,9 @@ fn run() {
             .map(|l| l.class_list.iter().map(|c| c.flags).collect())
             .unwrap_or_default(),
     );
+    let mob_vision_rc: Rc<Vec<Option<MobVision>>> = Rc::new(
+        layout.as_ref().map(|l| l.mob_vision.clone()).unwrap_or_default(),
+    );
     let class_tags_rc: Rc<Vec<u8>> = Rc::new(
         class_paths
             .iter()
@@ -2286,6 +2316,10 @@ fn run() {
                 let mut map: HashMap<u32, Val> = HashMap::new();
                 for ci in chain {
                     let c = &l.class_list[ci];
+                    // Parsed before the DM tables so an explicit class value wins
+                    // while a built-in wire value still survives when nothing
+                    // materialised it on the live instance.
+                    parse_table(c.wire_defaults, false, &mut map);
                     parse_table(c.initialized_vars, false, &mut map);
                     parse_table(c.var_table, true, &mut map);
                     parse_table(c.overrides, false, &mut map);
@@ -2305,6 +2339,7 @@ fn run() {
     } else {
         Vec::new()
     });
+
     if let Some(p) = &progress { p.report("map_load", true, || serde_json::Value::Null); }
     let mut grid_turfs: Vec<u32> = Vec::new();
     let mut mapped_areas = Vec::new();
@@ -2771,6 +2806,7 @@ fn run() {
     }
     let world = Rc::new(WorldState {
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
+        mutations: RefCell::new(Vec::new()),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
         tick_started: Cell::new(std::time::Instant::now()),
@@ -2859,7 +2895,9 @@ fn run() {
             boot_audit: (headless_round.is_some() || !queue_trace.is_empty() || args.iter().any(|a| a == "--boot-audit")).then(Default::default),
             var_names: &var_names,
             world: world.clone(),
+            large_ids: h.large,
             mob_classes,
+            mob_vision: mob_vision_rc.clone(),
             lists: &lists,
             procs: &proc_infos,
             len_id: strings
@@ -3088,6 +3126,9 @@ fn run() {
                     }
                 };
                 server.set_world(snapshot);
+                // World creation and boot defaults are already represented by
+                // the snapshot; only later VM work belongs to the journal.
+                let _ = vm.take_map_mutations();
                 // A client proc error is reported like a normal runtime error,
                 // not used to tear down the server.
                 vm.serve = true;
@@ -3095,9 +3136,9 @@ fn run() {
                 // A full DM tick on tgstation is far slower than a network poll
                 // and would starve the handshake/world burst, so ticks are
                 // opt-in. The first snapshot is taken before MC initialization,
-                // when TG has only its static 17x30 DMB grid; once MC completes
-                // it expands world.maxx/maxy, so refresh the wire snapshot for
-                // clients that log in after that point.
+                // when TG has only its static 17x30 DMB grid; later
+                // `world.maxx/maxy/maxz` changes are journaled and rebase that
+                // same wire scene in place.
                 let drive_vm_ticks = args.iter().any(|a| a == "--ticks");
                 // Diagnostic harness: create one synthetic forced client after MC
                 // completes, so the Weird Route can be checked without a live
@@ -3107,7 +3148,6 @@ fn run() {
                 let mut local_login_done = false;
                 let mut pending_force_routes: Vec<(Val, Val)> = Vec::new();
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
-                let mut world_refreshed = false;
                 let mut last_tick = std::time::Instant::now();
                 loop {
                     if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
@@ -3120,18 +3160,8 @@ fn run() {
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
+                        flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server);
-                        if !world_refreshed && vm.master_completed.get().is_some() {
-                            let fresh = net::wire::from_vm(&vm, &wire_resources);
-                            eprintln!(
-                                "[net] VM snapshot refreshed after MC: {}x{}x{} with {} appearances, {} movables; player ({},{},{}) appid={}",
-                                fresh.width, fresh.height, fresh.depth,
-                                fresh.appearances.len(), fresh.objects.len(),
-                                fresh.player.x, fresh.player.y, fresh.player.z, fresh.player.appid
-                            );
-                            server.set_world(fresh);
-                            world_refreshed = true;
-                        }
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3146,6 +3176,7 @@ fn run() {
                             vm.client_gone(client);
                         }
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
                     }
                     if local_force_login && !local_login_done && vm.master_completed.get().is_some() {
@@ -3160,6 +3191,7 @@ fn run() {
                         };
                         let _ = start_client(&vm, &login, true, true);
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -3189,12 +3221,13 @@ fn run() {
                             if !server.bind_vm_client(login.connection, client_id) {
                                 eprintln!("[net] connection={} gone before client bind", login.connection);
                             } else if let Some((mob, x, y, z, dir)) = vm.client_view_target(client_id) {
-                                server.bind_vm_mob(login.connection, mob, x, y, z, dir);
+                                server.bind_vm_mob(&vm, login.connection, mob, x, y, z, dir);
                             }
                         } else {
                             eprintln!("[net] no /client class for connection={}", login.connection);
                         }
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -3205,6 +3238,7 @@ fn run() {
                         for (req, value) in replies {
                             vm.resolve_winget(req, &value);
                         }
+                        flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
@@ -3213,6 +3247,7 @@ fn run() {
                     if !moves.is_empty() {
                         dispatch_moves(&vm, moves, &mut server);
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
@@ -3221,6 +3256,7 @@ fn run() {
                     let verbs = server.take_verbs();
                     if !verbs.is_empty() {
                         dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
+                        flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
@@ -3230,6 +3266,7 @@ fn run() {
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3238,6 +3275,7 @@ fn run() {
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
+                        flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
@@ -3249,18 +3287,8 @@ fn run() {
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
+                        flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server);
-                        if !world_refreshed && vm.master_completed.get().is_some() {
-                            let fresh = net::wire::from_vm(&vm, &wire_resources);
-                            eprintln!(
-                                "[net] VM snapshot refreshed after MC: {}x{}x{} with {} appearances, {} movables; player ({},{},{}) appid={}",
-                                fresh.width, fresh.height, fresh.depth,
-                                fresh.appearances.len(), fresh.objects.len(),
-                                fresh.player.x, fresh.player.y, fresh.player.z, fresh.player.appid
-                            );
-                            server.set_world(fresh);
-                            world_refreshed = true;
-                        }
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3386,7 +3414,9 @@ fn run() {
             boot_audit: None,
             var_names: &var_names,
             world,
+            large_ids: h.large,
             mob_classes,
+            mob_vision: mob_vision_rc.clone(),
             lists: &lists,
             procs: &proc_infos,
             len_id: strings

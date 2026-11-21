@@ -538,6 +538,11 @@ impl<'a> Vm<'a> {
         std::mem::take(&mut *self.verb_updates.borrow_mut())
     }
 
+    /// Remove and return map/appearance changes recorded since the last drain.
+    pub(crate) fn take_map_mutations(&self) -> Vec<MapMutation> {
+        std::mem::take(&mut *self.world.mutations.borrow_mut())
+    }
+
     /// Deliver a client's `winget` answer: pushes the reply string onto the parked
     /// frame's stack and resumes the whole suspended call chain.
     pub(crate) fn resolve_winget(&self, req: u32, value: &str) {

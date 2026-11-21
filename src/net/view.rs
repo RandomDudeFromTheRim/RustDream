@@ -6,7 +6,7 @@
 //! avoids baking the lobby fixture's coordinates into movement and refresh
 //! packets.
 
-use super::wire::WireWorld;
+use super::wire::{EyeState, WireWorld};
 
 /// What one connection currently believes about its place in the map.
 ///
@@ -23,6 +23,10 @@ pub struct ClientView {
     pub y: u16,
     pub z: u16,
     pub dir: u8,
+    /// Eye/vision values of the mob this connection is bound to. The boot
+    /// snapshot may describe a different preview mob, especially on TG where
+    /// `/client/New` swaps the player after the snapshot was built.
+    pub eye_state: EyeState,
     /// The viewport dimensions from `world.view` plus stock's border.
     pub view_w: u16,
     pub view_h: u16,
@@ -40,6 +44,7 @@ impl ClientView {
             y: world.player.y,
             z: world.player.z,
             dir: world.player.dir,
+            eye_state: world.eye_state(),
             view_w: world.view_w,
             view_h: world.view_h,
             win_w: world.win_w,

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::bytecode::*;
+use crate::format::MobVision;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Val {
@@ -69,8 +70,27 @@ impl DebugFlags {
     }
 }
 
+/// A visual/map change the network scene must apply without rebuilding the
+/// whole VM snapshot. Only high-level facts are recorded; appearance bodies and
+/// client-specific deltas are built later on the single VM/net thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MapMutation {
+    /// A potentially visible atom was instantiated.
+    Created(u32),
+    /// A potentially visible atom was destroyed.
+    Deleted(u32),
+    /// A movable changed container/turf. `from` is `None` for initial placement.
+    Moved { id: u32, from: Option<u32>, to: Option<u32> },
+    /// A visual var (icon, color, dir, ...) changed on an atom.
+    Visual(u32),
+    /// `world.maxx`/`maxy`/`maxz` changed.
+    WorldResized,
+}
+
 pub(crate) struct WorldState {
     pub(crate) grid: RefCell<MapGrid>,
+    /// VM-owned journal drained by the net layer after each VM quiescence.
+    pub(crate) mutations: RefCell<Vec<MapMutation>>,
     pub(crate) time: Cell<f64>,
     pub(crate) tick_lag: Cell<f32>,
     /// Wall-clock start of the current tick, used to synthesize
@@ -109,6 +129,16 @@ pub(crate) struct MapGrid {
 }
 
 impl WorldState {
+    pub(crate) fn note_mutation(&self, mutation: MapMutation) {
+        let mut mutations = self.mutations.borrow_mut();
+        // A tick can touch the same atom many times while a proc initialises it.
+        // Keeping the first event is enough: spatial state is read live when the
+        // net layer drains the journal, and duplicate bodies would desync ids.
+        if !mutations.contains(&mutation) {
+            mutations.push(mutation);
+        }
+    }
+
     /// BYOND's `world.timeofday`: deciseconds since midnight. TG uses it for
     /// `REALTIMEOFDAY` (ban caches, cooldowns), so a constant zero makes those
     /// wait loops never expire.
@@ -452,16 +482,27 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     let previous = object_loc(f, id);
-    let mut objects = f.objects.borrow_mut();
-    if let Some(slot) = objects.get_mut(id as usize) {
-        slot.fields.insert(f.loc_id_spatial, loc);
-        let mut contents = f.contents.borrow_mut();
-        if let Some(previous) = previous {
-            contents.remove(previous, id);
+    let previous_data = previous;
+    let next_data = (loc.tag == 0x29).then_some(loc.data);
+    {
+        let mut objects = f.objects.borrow_mut();
+        if let Some(slot) = objects.get_mut(id as usize) {
+            slot.fields.insert(f.loc_id_spatial, loc);
+            let mut contents = f.contents.borrow_mut();
+            if let Some(previous) = previous {
+                contents.remove(previous, id);
+            }
+            if let Some(next) = next_data {
+                contents.insert(next, id);
+            }
         }
-        if loc.tag == 0x29 {
-            contents.insert(loc.data, id);
-        }
+    }
+    if previous_data != next_data && matches!(object_tag(f, id), 0x08 | 0x09) {
+        f.world.note_mutation(MapMutation::Moved {
+            id,
+            from: previous_data,
+            to: next_data,
+        });
     }
 }
 
@@ -1087,6 +1128,20 @@ pub(crate) fn set_mob_identity(
     }
 }
 
+/// Var ids that can change an atom's `0x0026` appearance or its map placement.
+fn is_visual_field(f: &Frame, id: u32) -> bool {
+    const NAMES: &[&str] = &[
+        "name", "icon", "icon_state", "dir", "layer", "color", "alpha",
+        "invisibility", "pixel_x", "pixel_y", "pixel_w", "pixel_z",
+        "glide_size", "plane", "blend_mode", "render_source", "render_target",
+        "appearance_flags", "verbs",
+    ];
+    let Some(name) = f.strings.get(id as usize).map(String::as_str) else {
+        return false;
+    };
+    NAMES.contains(&name)
+}
+
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
     match v {
         Var::SetCache(lhs, rhs) => {
@@ -1173,9 +1228,17 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     );
                     return;
                 }
+                let old = f.objects.borrow().get(o).and_then(|slot| object_field(f, slot, id));
                 let mut objs = f.objects.borrow_mut();
                 if let Some(slot) = objs.get_mut(o) {
                     slot.fields.insert(id, val);
+                }
+                drop(objs);
+                if is_visual_field(f, id)
+                    && matches!(object_tag(f, o as u32), 0x08 | 0x09 | 0x0a | 0x0b)
+                    && old != Some(val)
+                {
+                    f.world.note_mutation(MapMutation::Visual(o as u32));
                 }
             }
         }
@@ -1565,7 +1628,11 @@ pub(crate) struct Vm<'a> {
     pub(crate) boot_audit: Option<RefCell<super::scheduler::BootAudit>>,
     pub(crate) var_names: &'a [u32],
     pub(crate) world: Rc<WorldState>,
+    /// DMB id width. Small-ID worlds reserve `0x86` atom bits on the wire;
+    /// large-ID worlds reserve `0x200` instead.
+    pub(crate) large_ids: bool,
     pub(crate) mob_classes: &'a [u32],
+    pub(crate) mob_vision: Rc<Vec<Option<MobVision>>>,
     pub(crate) lists: &'a [Vec<u32>],
     pub(crate) procs: &'a [ProcInfo],
     /// Interned string id of `len` (built-in list length var).

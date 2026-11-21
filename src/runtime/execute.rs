@@ -519,6 +519,13 @@ impl<'a> Vm<'a> {
                         }
                     };
                     let obj = Val { tag: 0x29, data: id };
+                    if matches!(tag, 0x08 | 0x09 | 0x0a | 0x0b) {
+                        if replaced_turf {
+                            f.world.note_mutation(MapMutation::Visual(id));
+                        } else {
+                            f.world.note_mutation(MapMutation::Created(id));
+                        }
+                    }
                     if matches!(tag, 0x08 | 0x09) {
                         set_loc(f, id, location);
                     }

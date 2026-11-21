@@ -27,6 +27,16 @@ fn discover_view_size(data: &[u8], start: usize, debug: bool) -> (usize, (i32, i
     (start, (15, 15))
 }
 
+/// Eye/vision metadata from DMB sub-block 2 (the mob type table). BYOND stores
+/// these built-in vars here rather than in any class var list, so a VM that only
+/// reads class defaults sees an unmaterialised `sight = 0`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MobVision {
+    pub(crate) sight: u8,
+    pub(crate) see_in_dark: u8,
+    pub(crate) see_invisible: u8,
+}
+
 pub(crate) struct ClassInfo {
     pub(crate) name: u32,
     pub(crate) parent: u32,
@@ -48,6 +58,11 @@ pub(crate) struct ClassInfo {
     pub(crate) initializer: u32,
     pub(crate) var_list: u32,
     pub(crate) overrides: u32,
+    /// Small-ID 516 class records carry a second defaults list at `+0x36`. It
+    /// holds built-in values such as `glide_size` that DD sends on the wire but
+    /// that are not part of the runtime override table. Only the net layer may
+    /// consult it; applying it to object initialization changes map/boot state.
+    pub(crate) wire_defaults: u32,
     pub(crate) entry_off: usize,
 }
 
@@ -84,9 +99,10 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
     let initializer = u16at(0x28 + shift)?;
     let layer = f32::from_bits(u32at(0x30 + shift)?);
     // +0x2A is the per-type override list (var index followed by DM value
-    // words). The trailing +0x36 word is something else; reading overrides
+    // words). The trailing +0x36 word is a different table; reading overrides
     // there loses subclass assignments such as `x = 7`.
     let overrides = u16at(0x2A + shift)?;
+    let wire_defaults = u16at(0x36 + shift)?;
     Some((
         ClassInfo {
             name,
@@ -107,6 +123,7 @@ fn parse_class_small_516(data: &[u8], start: usize) -> Option<(ClassInfo, usize)
             // `varTable`.
             var_list: u16at(0x2C + shift)?,
             overrides,
+            wire_defaults,
             entry_off: start,
         },
         start + 0x38 + shift,
@@ -186,7 +203,7 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
         if r.p > data.len() {
             return None;
         }
-        out.push(ClassInfo { name, parent, obj_name, flags, atom_flags: 0, dir: 0, icon: 0xFFFF, icon_state: 0xFFFF, layer: 0.0, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, entry_off: 0 });
+        out.push(ClassInfo { name, parent, obj_name, flags, atom_flags: 0, dir: 0, icon: 0xFFFF, icon_state: 0xFFFF, layer: 0.0, var_table, initialized_vars: 0, initializer: 0, var_list: 0xFFFF, overrides: 0xFFFF, wire_defaults: 0xFFFF, entry_off: 0 });
     }
     Some((out, r.p))
 }
@@ -199,6 +216,9 @@ pub(crate) struct Layout {
     pub(crate) mobtypes: usize,
     pub(crate) mobtype_count: usize,
     pub(crate) mob_classes: Vec<u32>,
+    /// Extended sight/see_in_dark/see_invisible values, indexed by class id.
+    /// Only classes with DMB mob-type entries are present.
+    pub(crate) mob_vision: Vec<Option<MobVision>>,
     pub(crate) strings: usize,
     pub(crate) string_count: usize,
     pub(crate) lists: usize,
@@ -264,10 +284,29 @@ fn world_defaults(data: &[u8]) -> (u16, u16, u16) {
         let bytes = data.get(p..p + 2)?;
         Some(u16::from_le_bytes([bytes[0], bytes[1]]))
     };
-    match (read(8), read(6), read(4)) {
-        (Some(tile_w), Some(tile_h), Some(map_format)) => (tile_w, tile_h, map_format),
-        _ => (32, 32, 0),
+    let plausible = |value: u16| (1..=1024).contains(&value);
+    if let (Some(tile_w), Some(tile_h), Some(map_format)) = (read(8), read(6), read(4)) {
+        if plausible(tile_w) && plausible(tile_h) {
+            return (tile_w, tile_h, map_format);
+        }
     }
+    // Some 516 DMBs carry a few extra bytes between the world defaults and the
+    // signature, so the fixed offsets land on padding. Walk back a short window
+    // for the last plausible `[tile_w, tile_h, map_format]` triple before it.
+    // Accept only a small trailing tag to avoid matching arbitrary icon data.
+    let start = at.saturating_sub(64);
+    let end = at.saturating_sub(8);
+    for p in (start..=end).rev() {
+        let Some(bytes) = data.get(p..p + 8) else { continue };
+        let tile_w = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let tile_h = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let map_format = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let tag = u16::from_le_bytes([bytes[6], bytes[7]]);
+        if plausible(tile_w) && plausible(tile_h) && matches!(tag, 0 | 2 | 3) {
+            return (tile_w, tile_h, map_format);
+        }
+    }
+    (32, 32, 0)
 }
 
 pub(crate) fn skip_string_entry(data: &[u8], base: usize, p: &mut usize) -> Option<()> {
@@ -410,6 +449,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
                 initializer,
                 var_list,
                 overrides,
+                wire_defaults: 0xFFFF,
                 entry_off: entry_start,
             });
             continue;
@@ -511,6 +551,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
             initializer,
             var_list,
             overrides,
+            wire_defaults: 0xFFFF,
             entry_off: 0,
         });
     }
@@ -524,14 +565,25 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         return None;
     }
     let mut mob_classes = Vec::with_capacity(mobtype_count);
+    let mut mob_vision = vec![None; class_list.len()];
     for _ in 0..mobtype_count {
-        mob_classes.push(r.id(h.large));
-        r.id(h.large);
+        let clazz = r.id(h.large);
+        mob_classes.push(clazz);
+        r.id(h.large); // key
         let sf = r.u8();
-        if sf >= 0x80 {
-            r.u32();
-            r.u8();
-            r.u8();
+        if sf & 0x80 != 0 {
+            let _sight_flags_ex = r.u32();
+            let see_in_dark = r.u8();
+            let see_invisible = r.u8();
+            if let Some(entry) = mob_vision.get_mut(clazz as usize) {
+                *entry = Some(MobVision {
+                    // The extended bit is a presence marker, not part of sight.
+                    // 0xbc in the DMB is stock's sight mask 0x3c (60).
+                    sight: sf & 0x7f,
+                    see_in_dark,
+                    see_invisible,
+                });
+            }
         }
         if r.p > data.len() {
             return None;
@@ -703,6 +755,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         mobtypes,
         mobtype_count,
         mob_classes,
+        mob_vision,
         strings,
         string_count,
         lists,
@@ -878,6 +931,7 @@ pub(crate) fn compute_layout_from_offsets(
         mobtypes: 0,
         mobtype_count: 0,
         mob_classes: Vec::new(),
+        mob_vision: Vec::new(),
         strings: string_start.saturating_sub(id_bytes),
         string_count,
         lists,
@@ -924,6 +978,17 @@ mod tests {
         data[10..20].copy_from_slice(WORLD_DEFAULTS_SIGNATURE);
         assert_eq!(world_defaults(&data), (32, 48, 0x8000));
         assert_eq!(world_defaults(&[0u8; 20]), (32, 32, 0));
+    }
+
+    #[test]
+    fn world_defaults_skip_extra_tail_bytes() {
+        let mut data = vec![0u8; 27];
+        data[2..4].copy_from_slice(&32u16.to_le_bytes());
+        data[4..6].copy_from_slice(&32u16.to_le_bytes());
+        data[6..8].copy_from_slice(&0u16.to_le_bytes());
+        data[8..10].copy_from_slice(&3u16.to_le_bytes());
+        data[17..27].copy_from_slice(WORLD_DEFAULTS_SIGNATURE);
+        assert_eq!(world_defaults(&data), (32, 32, 0));
     }
 
     #[test]

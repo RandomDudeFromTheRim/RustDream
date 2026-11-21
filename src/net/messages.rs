@@ -15,6 +15,8 @@ pub const S2C_APPEARANCE: u16 = 0x0026;
 /// Plain `target << text` output: [value\n\0], with no skin control.
 pub const S2C_TEXT_OUTPUT: u16 = 0x0027;
 pub const S2C_TURFGRID: u16 = 0x0020;
+/// Targeted turf/area cell refresh: `[count][cells][looks RLE][regs RLE]`.
+pub const S2C_CELL_REFRESH: u16 = 0x00f1;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
 pub const S2C_FLICK_STATE: u16 = 0x006c;

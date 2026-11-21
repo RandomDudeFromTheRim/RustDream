@@ -45,6 +45,7 @@ impl Vm<'_> {
             for id in removed.into_iter().filter(|&id| id != u32::MAX) {
                 self.delete_movable(f, id);
             }
+            f.world.note_mutation(MapMutation::WorldResized);
             return Ok(());
         }
 
@@ -89,6 +90,7 @@ impl Vm<'_> {
             set_loc(f, id, Val::object(area));
         }
         self.boot_progress("z_allocated", true, None);
+        f.world.note_mutation(MapMutation::WorldResized);
         let initialize = |class, id| -> Result<(), String> {
             let obj = Val::object(id);
             self.run_initializers(class, obj, depth)?;
@@ -202,6 +204,7 @@ impl Vm<'_> {
             set_loc(f, *turf, Val::object(area));
         }
         self.world.set(id, value);
+        f.world.note_mutation(MapMutation::WorldResized);
         let initialize = |class, id| -> Result<(), String> {
             let obj = Val::object(id);
             self.run_initializers(class, obj, depth)?;
@@ -265,6 +268,7 @@ impl Vm<'_> {
 
     pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
         self.regex_store.remove(id);
+        f.world.note_mutation(MapMutation::Deleted(id));
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
