@@ -17,7 +17,7 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    eye_state_for_vm, live_object_kind, map_appearance_body, EyeState, SelfRec, Viewport,
+    client_pixel_offset, eye_state_for_vm, live_object_kind, map_appearance_body, EyeState, SelfRec, Viewport,
     WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
 use super::world;
@@ -69,65 +69,78 @@ fn hex_dump(b: &[u8]) -> String {
 }
 
 /// Read the icon resource ordinal from a generated `0x0026` record:
-/// `[id u32][name\0][mouse u8][icon u32]`. Used as the fallback when a
+/// `[id u32][name\0][suffix\0][icon u32]`. Used as the fallback when a
 /// flick target is a map atom with no `client.screen` placement.
 fn appearance_icon(body: &[u8]) -> u32 {
     let Some(rest) = body.get(4..) else { return 0xffff };
     let Some(name_end) = rest.iter().position(|&b| b == 0) else { return 0xffff };
-    let icon_at = 4 + name_end + 2;
+    let after_name = 4 + name_end + 1;
+    let Some(suffix_len) = body.get(after_name..).and_then(|r| r.iter().position(|&b| b == 0)) else {
+        return 0xffff;
+    };
+    let icon_at = after_name + suffix_len + 1;
     body.get(icon_at..icon_at + 4).and_then(le32).unwrap_or(0xffff)
+}
+
+/// DD drops one leading `#` or `?` from a topic href (c2s `0x0081`) and from
+/// the connect URL's query in the login body before `client/Topic` sees it.
+fn strip_topic_lead(s: &str) -> &str {
+    s.strip_prefix(|c| c == '#' || c == '?').unwrap_or(s)
 }
 
 /// The `0x0081` body is a NUL-terminated href. Keep it as text; the VM's
 /// `params2list` performs BYOND's percent/plus decoding when it builds href_list.
 fn topic_href(body: &[u8]) -> String {
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-    String::from_utf8_lossy(&body[..end]).into_owned()
+    strip_topic_lead(&String::from_utf8_lossy(&body[..end])).to_owned()
 }
 
-/// The 0x001a body starts with the client's cstring key. An unauthenticated
-/// stock DreamSeeker sends an empty one (older captures showed `/`); both mean
-/// a guest, whose key `login_display_key` makes `Guest-<computer id>`.
-fn login_ckey(body: &[u8]) -> String {
+/// What a `0x001a` login body says about the connecting client.
+#[derive(Debug, PartialEq)]
+struct LoginCredential {
+    /// The connect URL's query (`byond://host:port?TopicData`), with one
+    /// leading `#`/`?` dropped. DD hands it to `client/New(TopicData)` and on
+    /// to `client/Topic`; it is never the key.
+    topic: String,
+    /// `client.computer_id`: the resource CRC (CRC-32/XFER) of the lowercase
+    /// hex of the credential's machine digest.
+    computer_id: u32,
+    /// The credential's guest check word equals `CRC("Guest" + hex)`. DD
+    /// refuses a guest key record without it (`0x0000` reason 6).
+    guest_check: bool,
+}
+
+/// Parse a login body the way DD's key handler does: a cstring (the connect
+/// query), the key record, and a tail whose length is coded by the byte six
+/// from the end (0 -> 6 bytes, 1..5 -> 12, n -> n + 6). The tail is
+/// `[u8][u32 window][u8 resource flags]`, then, when it is long enough, a
+/// 16-byte machine digest and the guest check word.
+fn parse_login(body: &[u8]) -> LoginCredential {
+    use super::resource::res_id;
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-    let key = String::from_utf8_lossy(&body[..end]).trim().to_string();
-    if key.is_empty() || key == "/" { "Guest".to_owned() } else { key }
-}
-
-/// The computer id a guest `0x001a` credential carries. Fugue's guest minter
-/// (`net/guest.h`), which follows stock DreamSeeker, lays the body out as a
-/// 16-byte scaffold, a 4-byte window, `0x7f`, a 16-byte machine digest, then
-/// `computer_id ^ 0x3C201960` as a little-endian u32 and a `0x1a` marker.
-fn guest_computer_id(body: &[u8]) -> Option<u32> {
-    if body.len() < 42 || body[20] != 0x7f || body[41] != 0x1a {
-        return None;
+    let topic = strip_topic_lead(&String::from_utf8_lossy(&body[..end])).to_owned();
+    let len = body.len();
+    let tail_len = match len.checked_sub(6).map(|at| body[at]) {
+        None => 0,
+        Some(0) => 6,
+        Some(1..=5) => 12,
+        Some(n) => usize::from(n) + 6,
+    };
+    let tail = (tail_len > 0 && tail_len <= len).then(|| &body[len - tail_len..]);
+    let mut hex = String::new();
+    if let Some(digest) = tail.filter(|t| t.len() >= 22).map(|t| &t[6..22]) {
+        // Hex up to and including the digest's last nonzero byte.
+        let used = digest.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        for b in &digest[..used] {
+            hex.push_str(&format!("{b:02x}"));
+        }
     }
-    le32(&body[37..41]).map(|word| word ^ 0x3C20_1960)
-}
-
-/// A per-connection stand-in when the login body does not carry a computer id
-/// in the guest layout. Stock DreamSeeker 516 sends a 56-byte guest body that
-/// does not hold its computer id in plain form, so every stock guest gets one
-/// of these: two clients are two distinct guests (dd.exe would give one
-/// machine a single stable key and drop the older connection).
-fn fallback_computer_id(conn_id: u64, addr: SocketAddr) -> u32 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    conn_id.hash(&mut h);
-    addr.hash(&mut h);
-    Instant::now().hash(&mut h);
-    // Stock computer ids are ten-digit decimals; keep the same width.
-    (h.finish() as u32) | 0x4000_0000
-}
-
-/// DreamSeeker's unauthenticated key is `Guest-<computer id>`; named accounts
-/// keep their key.
-fn login_display_key(ckey: &str, computer_id: &str) -> String {
-    if ckey == "Guest" {
-        format!("Guest-{computer_id}")
-    } else {
-        ckey.to_owned()
-    }
+    let computer_id = res_id(hex.as_bytes());
+    let guest_check = tail
+        .filter(|t| t.len() >= 32)
+        .and_then(|t| le32(&t[22..26]))
+        .is_some_and(|word| word == res_id(format!("Guest{hex}").as_bytes()));
+    LoginCredential { topic, computer_id, guest_check }
 }
 
 #[derive(Clone, Debug)]
@@ -337,7 +350,10 @@ struct Client {
     /// This connection's own mob (`client.mob`) and its mob-table record.
     self_mob: Option<u32>,
     self_rec: SelfRec,
-    ckey: String,
+    /// The login body's TopicData (connect URL query), for `client/New`.
+    login_topic: String,
+    /// c2s `0x0017` client rate, clamped to 1..255 as DD stores it.
+    client_rate: u8,
     /// The key DS uses as the mob's display name in `0x0026`.
     display_key: String,
     computer_id: String,
@@ -414,7 +430,8 @@ impl Client {
             world_requested: None,
             self_mob: None,
             self_rec: SelfRec { reference: 0, key: 1 },
-            ckey: String::new(),
+            login_topic: String::new(),
+            client_rate: 0,
             display_key: String::new(),
             computer_id: String::new(),
             build: 0,
@@ -427,6 +444,23 @@ impl Client {
         if wire_log_enabled() {
             eprintln!("[net] {}: {}", self.addr, s.into());
         }
+    }
+
+    /// Queue DD's `0x0000` quit message: `[reason u16]`, plus the version word
+    /// for reasons 4 and 5. The caller then ends the link (DD deallocates it
+    /// right after sending), so the frame is flushed and the socket closed.
+    fn send_quit(&mut self, reason: QuitReason, version: u32) -> String {
+        let mut body = (reason as u16).to_le_bytes().to_vec();
+        if matches!(reason, QuitReason::VersionTooNew | QuitReason::VersionTooOld) {
+            body.extend_from_slice(&version.to_le_bytes());
+        }
+        if self.key.is_some() {
+            self.send(S2C_QUIT, &body);
+        } else {
+            // Before the 0x0001 reply there is no link key yet.
+            self.send_raw_frame(S2C_QUIT, body);
+        }
+        format!("quit reason {}", reason as u16)
     }
 
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
@@ -1148,7 +1182,10 @@ impl Server {
         let view = c.view.get_or_insert_with(|| ClientView::from_viewport(target.mob, x, y, z, dir, viewport));
         view.mob = target.mob;
         view.eye = target.eye;
-        if let Some(eye) = eye_state_for_vm(vm, target.mob, world.view_mode) {
+        if let Some(mut eye) = eye_state_for_vm(vm, target.mob, world.view_mode) {
+            if let Some(client) = c.vm_client {
+                eye.pixel = client_pixel_offset(vm, client);
+            }
             view.eye_state = eye;
         }
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
@@ -1211,8 +1248,15 @@ impl Server {
     /// its burst (skin, UI, HUD and the map at the fallback position) rather
     /// than waiting forever.
     pub fn bind_vm_mob(&mut self, vm: &Vm<'_>, connection: u64, target: ViewTarget) -> bool {
+        let client = self.vm_client_for(connection);
         let eye = self.world.as_ref()
-            .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode));
+            .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode))
+            .map(|mut eye| {
+                if let Some(client) = client {
+                    eye.pixel = client_pixel_offset(vm, client);
+                }
+                eye
+            });
         self.bind_target(connection, target, eye)
     }
 
@@ -1266,6 +1310,14 @@ impl Server {
         self.clients.iter().find(|c| c.conn_id == connection)?.vm_client
     }
 
+    /// The TopicData a connection logged in with (the connect URL's query, one
+    /// leading `#`/`?` dropped). DD passes it to `client/New(TopicData)`,
+    /// whose default calls `client/Topic` with it when it is set.
+    #[allow(dead_code)] // The VM side (`client/New(TopicData)`) is not wired yet.
+    pub fn login_topic(&self, connection: u64) -> Option<&str> {
+        self.clients.iter().find(|c| c.conn_id == connection).map(|c| c.login_topic.as_str())
+    }
+
     /// VM clients whose connection closed since the previous call.
     pub fn take_closed_clients(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.closed_clients)
@@ -1277,9 +1329,12 @@ impl Server {
         let Some(i) = self.clients.iter().position(|c| c.vm_client == Some(object)) else {
             return false;
         };
+        // DD's `del client` deallocates the link and shuts the socket down: the
+        // client sees EOF, no message. (s2c 0x001e is the world-reboot frame,
+        // which makes DreamSeeker reconnect.)
         let mut client = self.clients.remove(i);
-        client.send(S2C_DISCONNECT, &[]);
         let _ = client.flush();
+        let _ = client.stream.shutdown(std::net::Shutdown::Both);
         eprintln!("[net] kicked {} ({:?})", client.addr, client.connected.elapsed());
         true
     }
@@ -1977,6 +2032,9 @@ impl Server {
         // The first handshake is unsequenced and unencrypted. C2sFrameReader
         // strips the 2-byte sequence from every later frame.
         if self.clients[idx].phase == Phase::Handshake {
+            if typ == C2S_CONNECTION_TEST {
+                return Err(self.answer_connection_test(idx));
+            }
             if typ != C2S_HANDSHAKE {
                 return Err(format!("expected handshake, got 0x{typ:04x}"));
             }
@@ -1984,13 +2042,17 @@ impl Server {
             return Ok(());
         }
 
-        // All other bodies are encrypted with K_login, including a reboot
-        // re-handshake (0x0001) on the same connection.
+        // All other bodies are encrypted with K_login.
         let key = self.clients[idx].key.ok_or("no session key")?;
         let plain = decrypt_body(&f.payload, key).map_err(|_| "bad body checksum".to_string())?;
+        if typ == C2S_CONNECTION_TEST {
+            return Err(self.answer_connection_test(idx));
+        }
         if typ == C2S_HANDSHAKE {
-            self.on_rehandshake(idx, &plain);
-            return Ok(());
+            // DD accepts a second version message only on a link a world
+            // reboot recycled. rustyond has no `world.Reboot()` yet, so every
+            // repeat is "unexpected".
+            return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
         }
         if self.clients[idx].phase == Phase::AwaitingLogin {
             if typ != C2S_LOGIN {
@@ -2000,12 +2062,32 @@ impl Server {
             return Ok(());
         }
 
-        self.on_command(idx, typ, &plain);
-        Ok(())
+        self.on_command(idx, typ, &plain)
+    }
+
+    /// c2s `0x00bf`, a hub/host connection test, valid on a link in any
+    /// state: DD answers `0x00bf [1]` and ends the link.
+    fn answer_connection_test(&mut self, idx: usize) -> String {
+        let c = &mut self.clients[idx];
+        if c.key.is_some() {
+            c.send(S2C_CONNECTION_TEST, &[1]);
+        } else {
+            c.send_raw_frame(S2C_CONNECTION_TEST, vec![1]);
+        }
+        "connection test answered".to_owned()
     }
 
     fn on_handshake(&mut self, idx: usize, seq: u16, body: &[u8]) -> Result<(), String> {
         let hs = Handshake::decode(body).ok_or("malformed handshake body")?;
+        // DD's version gate: a client below protocol 490 is told the version
+        // it needs; one whose second word is 0x205 or more is told it is too
+        // new. Both end the link.
+        if hs.proto < MIN_CLIENT_VERSION {
+            return Err(self.clients[idx].send_quit(QuitReason::VersionTooOld, MIN_CLIENT_VERSION));
+        }
+        if hs.field2 >= 0x205 {
+            return Err(self.clients[idx].send_quit(QuitReason::VersionTooNew, hs.field2));
+        }
         let base = session_key(&hs);
         let seq = if seq != 0 { seq } else { hs.first_seq().max(1) };
         self.establish_key(idx, &hs, seq);
@@ -2037,31 +2119,27 @@ impl Server {
         c.phase = Phase::AwaitingLogin;
     }
 
-    /// World reboot: Fugue re-handshakes on the same connection, with the
-    /// 0x0001 body encrypted under the previous K_login.
-    fn on_rehandshake(&mut self, idx: usize, plain: &[u8]) {
-        let Some(hs) = Handshake::decode(plain) else {
-            self.clients[idx].log("malformed reboot handshake");
-            return;
-        };
-        let seq = self.clients[idx].seq;
-        self.establish_key(idx, &hs, seq);
-        self.clients[idx].sent_refresh = false;
-        self.clients[idx].vm_bound = false;
-        self.clients[idx].transfers.clear();
-        self.clients[idx].log("re-handshake (reboot)");
-        self.send_init_burst(idx);
-    }
-
     fn on_login(&mut self, idx: usize, body: &[u8]) {
         {
             let c = &mut self.clients[idx];
             c.phase = Phase::Active;
-            c.ckey = login_ckey(body);
-            let id = guest_computer_id(body).unwrap_or_else(|| fallback_computer_id(c.conn_id, c.addr));
-            c.computer_id = id.to_string();
-            c.display_key = login_display_key(&c.ckey, &c.computer_id);
-            c.log(format!("login 0x1a ckey={:?} ({} bytes)", c.ckey, body.len()));
+            let login = parse_login(body);
+            // rustyond has no hub, so it cannot open a member's key record:
+            // every player is a guest, keyed by computer id as DD keys one.
+            c.computer_id = login.computer_id.to_string();
+            c.display_key = format!("Guest-{}", c.computer_id);
+            if !login.guest_check {
+                // DD refuses a *guest* key record whose check word is missing
+                // or wrong (reason 6); a member record skips the check. The
+                // record is not decoded here, so the login is kept.
+                eprintln!(
+                    "[net] {} login credential has no valid guest check ({} bytes); DD would refuse a guest record",
+                    c.addr,
+                    body.len()
+                );
+            }
+            c.log(format!("login 0x1a key={:?} topic={:?} ({} bytes)", c.display_key, login.topic, body.len()));
+            c.login_topic = login.topic;
         }
         let c = &self.clients[idx];
         self.logins.push(ClientLogin {
@@ -2082,7 +2160,11 @@ impl Server {
             let c = &mut self.clients[idx];
             // The skin resource id is handshake metadata: the desktop client
             // needs it before it will declare resources and send 0x00b7.
-            c.send(S2C_CONFIG, &self.config.config_body);
+            // DD's local/listed byte: a loopback peer is the host's own
+            // machine. (Config-listed addresses are not modelled.)
+            let mut config_body = self.config.config_body.clone();
+            set_link_local(&mut config_body, c.addr.ip().is_loopback());
+            c.send(S2C_CONFIG, &config_body);
             let hub_flags = skin_hub_flags(&self.config.hub);
             c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, hub_flags));
         }
@@ -2452,7 +2534,44 @@ impl Server {
         }
     }
 
-    fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) {
+    /// Answer c2s `0x0085`: bare u32 area ids. A known area gets its
+    /// appearance (when not yet sent) and `0x0086 [area][appid]`; an unknown
+    /// one `0x0087 [area]`.
+    fn answer_area_query(&mut self, idx: usize, body: &[u8]) {
+        let world = self.world.as_ref();
+        let c = &mut self.clients[idx];
+        for id in body.chunks_exact(4).filter_map(le32) {
+            let appid = world.and_then(|w| w.area_appids.iter().find(|&&(area, _)| area == id).map(|&(_, a)| a));
+            match (world, appid) {
+                (Some(world), Some(appid)) => {
+                    c.ensure_appid(world, appid);
+                    let mut reply = id.to_le_bytes().to_vec();
+                    reply.extend_from_slice(&appid.to_le_bytes());
+                    c.send(S2C_AREA_APPEARANCE, &reply);
+                }
+                _ => c.send(S2C_AREA_GONE, &id.to_le_bytes()),
+            }
+        }
+    }
+
+    /// c2s `0x000c` / `0x0023`: the client lacks these appearances; DD resends
+    /// each one even if it was sent before.
+    fn resend_appearances(&mut self, idx: usize, body: &[u8]) {
+        let Some(world) = self.world.as_ref() else { return };
+        let c = &mut self.clients[idx];
+        for appid in body.chunks_exact(4).filter_map(le32) {
+            if c.identity_appid == Some(appid) {
+                if let Some(identity) = c.identity_body.clone() {
+                    c.send(S2C_APPEARANCE, &identity);
+                    continue;
+                }
+            }
+            c.sent_appids.remove(&appid);
+            c.ensure_appid(world, appid);
+        }
+    }
+
+    fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) -> Result<(), String> {
         match typ {
             C2S_RESDECLARE => {
                 let ords = parse_res_declare(body);
@@ -2483,27 +2602,54 @@ impl Server {
                     ));
                 }
             }
-            C2S_KEEPALIVE => { /* 0x16 echoes keepalive state; nothing to send */ }
+            // DD echoes an empty 0x0016, which clears the client's
+            // ping-outstanding flag.
+            C2S_KEEPALIVE => self.clients[idx].send(S2C_KEEPALIVE, &[]),
+            // The prompt sync marker: DD sends the body back unchanged as 0x0090.
+            C2S_SYNC_MARKER => self.clients[idx].send(S2C_SYNC_MARKER, body),
             C2S_IDLE_REPLY => { /* 0x90 answers our 0x8f */ }
+            C2S_APPEARANCE_REQUEST | C2S_APPEARANCE_REQUEST_ONE => {
+                let ids = if typ == C2S_APPEARANCE_REQUEST_ONE { body.get(..4).unwrap_or(&[]) } else { body };
+                self.resend_appearances(idx, ids);
+            }
+            C2S_APPEARANCE_DROPPED => {
+                // The client freed these; resend each the next time it is named.
+                let c = &mut self.clients[idx];
+                for appid in body.chunks_exact(4).filter_map(le32) {
+                    c.sent_appids.remove(&appid);
+                }
+            }
+            C2S_RESYNC_MOB => self.answer_poll(idx, Table::Mob, body.get(..4).unwrap_or(&[])),
+            C2S_RESYNC_OBJ => self.answer_poll(idx, Table::Obj, body.get(..4).unwrap_or(&[])),
+            C2S_GROUP_REQUEST => {
+                // DD answers with one u32 per member of the client mob's group
+                // list. rustyond does not model `mob.group` on the wire yet, so
+                // the list is always empty. DD sends nothing without a mob.
+                let has_world = self.world.is_some();
+                let c = &mut self.clients[idx];
+                if c.self_mob.is_some() || !has_world {
+                    c.send(S2C_GROUP, &[]);
+                }
+            }
+            C2S_CLIENT_RATE => {
+                let rate = body.get(..2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                let c = &mut self.clients[idx];
+                c.client_rate = rate.clamp(1, 255) as u8;
+                c.log(format!("client rate {}", c.client_rate));
+            }
+            C2S_AREA_QUERY => self.answer_area_query(idx, body),
             C2S_PRODUCED => {
                 // Stock DD waits for this before continuing world init.
                 self.send_world_burst(idx);
             }
             0x000d => {
-                // Stock DD repeats the self mob binding once the client reports
-                // itself ready. The no-VM fixture uses a captured body; a live
-                // world uses the player appid from its own snapshot.
-                let has_world = self.world.is_some();
-                let c = &mut self.clients[idx];
-                if let Some(world) = self.world.as_ref().filter(|_| c.sent_refresh) {
-                    let appid = c.identity_appid.unwrap_or(world.player.appid);
-                    c.send(S2C_REFBIND, &WireWorld::refbind_body(c.self_rec.reference, appid));
-                } else if !has_world {
-                    c.send(S2C_REFBIND, world::BIND_MOB);
-                } else {
-                    return;
+                // DD stores this u16 on the link and sends nothing. (The 0x0009
+                // and 0x0018 that follow it in captures answer the client's
+                // 0x000b poll and 0x0019 group request.)
+                if wire_log_enabled() {
+                    let value = body.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                    self.clients[idx].log(format!("0x000d value={value:?}"));
                 }
-                c.send(0x0018, &[]);
             }
             C2S_TOPIC => {
                 let href = topic_href(body);
@@ -2604,10 +2750,12 @@ impl Server {
                 }
             }
             0x00fc => {
-                if let Some(req) = parse_measure_text(body) {
-                    let w = (req.text.chars().count() * 8).min(req.width.max(1) as usize).min(0xffff) as u16;
-                    self.clients[idx].send(S2C_MEASURE_TEXT, &measure_text_reply(w, 16, req.id));
-                }
+                // The client's MeasureText answer, `[w u16][h u16][id u32]`. DD
+                // resolves the pending request with that id and ends the link
+                // for an id it never asked about. rustyond still estimates
+                // MeasureText server-side and sends no queries, so every id is
+                // unknown.
+                return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
             }
             C2S_POLL_MOBS => self.answer_poll(idx, Table::Mob, body),
             C2S_POLL_OBJS => self.answer_poll(idx, Table::Obj, body),
@@ -2666,12 +2814,21 @@ impl Server {
                 }
             }
             C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
-            _ => {
+            _ if dd_handles_c2s(typ) => {
+                // DD has a handler for this id that rustyond does not implement
+                // yet; keep the link.
                 if wire_log_enabled() {
                     self.clients[idx].log(format!("unhandled c2s type=0x{typ:04x} len={}", body.len()));
                 }
             }
+            _ => {
+                // DD's in-game dispatcher logs "Unexpected message", sends
+                // reason 2 and drops the link for any other id.
+                eprintln!("[net] {} unexpected c2s type=0x{typ:04x}; ending the link", self.clients[idx].addr);
+                return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
+            }
         }
+        Ok(())
     }
 
     fn answer_declaration(&mut self, idx: usize, ords: &[u32]) {
@@ -2766,17 +2923,51 @@ mod tests {
 
     #[test]
     fn guest_credential_carries_the_computer_id() {
+        use crate::net::resource::res_id;
+        // Fugue's 47-byte guest body: [query\0][mode][13-byte record], then a
+        // 32-byte tail coded by 0x1a six bytes from the end: [u8][window u32]
+        // [0x7f][digest 16][check u32][0x1a][5 x 00].
+        let digest: [u8; 16] = *b"\x12\x34\x56\x78\x9a\xbc\xde\xf0\x01\x23\x45\x67\x89\xab\xcd\xef";
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let cid = res_id(hex.as_bytes());
+        // Fugue mints the check word as computer_id ^ 0x3C201960; with a full
+        // 32-character hex that equals DD's CRC("Guest" + hex).
+        assert_eq!(res_id(format!("Guest{hex}").as_bytes()), cid ^ 0x3C20_1960);
         let mut body = vec![0u8; 47];
         body[20] = 0x7f;
-        body[37..41].copy_from_slice(&(3_600_859_478u32 ^ 0x3C20_1960).to_le_bytes());
+        body[21..37].copy_from_slice(&digest);
+        body[37..41].copy_from_slice(&(cid ^ 0x3C20_1960).to_le_bytes());
         body[41] = 0x1a;
-        assert_eq!(guest_computer_id(&body), Some(3_600_859_478));
-        assert_eq!(guest_computer_id(b"guest"), None);
-        assert_eq!(login_display_key("Guest", "3600859478"), "Guest-3600859478");
-        assert_eq!(login_display_key("Someone", "1"), "Someone");
-        let a = fallback_computer_id(1, "127.0.0.1:1".parse().unwrap());
-        let b = fallback_computer_id(2, "127.0.0.1:1".parse().unwrap());
-        assert_ne!(a, b);
+        let login = parse_login(&body);
+        assert_eq!(login, LoginCredential { topic: String::new(), computer_id: cid, guest_check: true });
+
+        // The leading cstring is TopicData with one `?`/`#` dropped, never a key.
+        let mut with_topic = b"?SomeAdmin\0".to_vec();
+        with_topic.extend_from_slice(&body[1..]);
+        let login = parse_login(&with_topic);
+        assert_eq!(login.topic, "SomeAdmin");
+        assert_eq!(login.computer_id, cid);
+
+        // The hex stops at the digest's last nonzero byte.
+        let mut short = body.clone();
+        short[29..37].fill(0);
+        let trimmed: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let login = parse_login(&short);
+        assert_eq!(login.computer_id, res_id(trimmed.as_bytes()));
+        assert!(!login.guest_check);
+
+        // No digest: the CRC of an empty hex, and no guest check.
+        let login = parse_login(b"guest");
+        assert_eq!(login.computer_id, res_id(b""));
+        assert!(!login.guest_check);
+    }
+
+    #[test]
+    fn topic_href_drops_one_leading_marker() {
+        assert_eq!(topic_href(b"?src=1;a=b\0"), "src=1;a=b");
+        assert_eq!(topic_href(b"#x\0"), "x");
+        assert_eq!(topic_href(b"??x\0"), "?x");
+        assert_eq!(topic_href(b"x=1\0"), "x=1");
     }
 
     fn loopback_client() -> (Client, TcpStream) {

@@ -24,7 +24,18 @@ pub const S2C_CELL_REFRESH: u16 = 0x00f1;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
 pub const S2C_FLICK_STATE: u16 = 0x006c;
-pub const S2C_DISCONNECT: u16 = 0x001e;
+// s2c 0x001e is the world-reboot frame (DreamSeeker reconnects on it); a kick
+// is a plain socket shutdown.
+/// `[reason u16]` (+ `[version u32]` for reasons 4 and 5), then DD ends the link.
+pub const S2C_QUIT: u16 = 0x0000;
+pub const S2C_KEEPALIVE: u16 = 0x0016;
+/// `[u32 per member of the client mob's group]`, answering c2s 0x0019.
+pub const S2C_GROUP: u16 = 0x0018;
+/// `[area u32][appid u32]` / `[area u32]`, answering c2s 0x0085.
+pub const S2C_AREA_APPEARANCE: u16 = 0x0086;
+pub const S2C_AREA_GONE: u16 = 0x0087;
+pub const S2C_SYNC_MARKER: u16 = 0x0090;
+pub const S2C_CONNECTION_TEST: u16 = 0x00bf;
 pub const S2C_INPUT_RESOLVED: u16 = 0x0039;
 pub const S2C_INPUT_CHOICES: u16 = 0x003f;
 pub const S2C_INPUT_PROMPT: u16 = 0x0062;
@@ -43,7 +54,6 @@ pub const S2C_SKIN_RES: u16 = 0x00ef;
 pub const S2C_CLIENT_READY: u16 = 0x00cd;
 pub const S2C_FLICK_TARGET: u16 = 0x00c7;
 pub const S2C_HUD: u16 = 0x0076;
-pub const S2C_MEASURE_TEXT: u16 = 0x00fc;
 pub const S2C_BROWSE_RSC: u16 = 0x00fe;
 
 pub const C2S_HANDSHAKE: u16 = 0x0001;
@@ -65,6 +75,52 @@ pub const C2S_RESOURCE: u16 = 0x009f;
 pub const C2S_TOPIC: u16 = 0x0081;
 pub const C2S_IDLE_REPLY: u16 = 0x0090;
 pub const C2S_PRODUCED: u16 = 0x00b7;
+/// Single mob / obj resync: one u32 id, answered like the 0x000b/0x003d poll.
+pub const C2S_RESYNC_MOB: u16 = 0x0004;
+pub const C2S_RESYNC_OBJ: u16 = 0x0005;
+/// Bare u32 appearance ids the client lacks (0x000c), or one id (0x0023).
+pub const C2S_APPEARANCE_REQUEST: u16 = 0x000c;
+pub const C2S_APPEARANCE_REQUEST_ONE: u16 = 0x0023;
+/// Bare u32 appearance ids the client dropped from its cache.
+pub const C2S_APPEARANCE_DROPPED: u16 = 0x0073;
+pub const C2S_CLIENT_RATE: u16 = 0x0017;
+pub const C2S_GROUP_REQUEST: u16 = 0x0019;
+pub const C2S_AREA_QUERY: u16 = 0x0085;
+/// Prompt sync marker, echoed back as s2c 0x0090.
+pub const C2S_SYNC_MARKER: u16 = 0x008f;
+pub const C2S_CONNECTION_TEST: u16 = 0x00bf;
+
+/// Server protocol version and minimum client version DD 516 reports (the
+/// `0x0204` / `0x01ea` words of `0x003b`); a client below the minimum is
+/// refused at its `0x0001`.
+pub const SERVER_PROTOCOL_VERSION: u16 = 516;
+pub const MIN_CLIENT_VERSION: u32 = 490;
+
+/// DD's `0x0000` quit reasons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum QuitReason {
+    Unexpected = 2,
+    VersionTooNew = 4,
+    VersionTooOld = 5,
+}
+
+/// Whether DD 516 has a handler for this c2s id on a logged-in link (its
+/// in-game dispatcher plus the link-level ids). Any other id ends the link
+/// with reason 2.
+pub fn dd_handles_c2s(typ: u16) -> bool {
+    matches!(
+        typ,
+        // In-game dispatcher.
+        0x02 | 0x03 | 0x04 | 0x05 | 0x0b | 0x0c | 0x0d | 0x10 | 0x16 | 0x17 | 0x19 | 0x1d | 0x1e
+            | 0x23 | 0x2a | 0x2d | 0x39 | 0x3a | 0x3c | 0x3d | 0x3f | 0x5f | 0x62 | 0x63 | 0x64
+            | 0x67 | 0x69 | 0x6a | 0x6b | 0x73 | 0x77 | 0x78 | 0x7c | 0x81 | 0x85 | 0x8f | 0x90
+            | 0x92 | 0x9b | 0xa9 | 0xb5 | 0xb7 | 0xfc | 0xfd | 0x100 | 0x101
+            // (0xd1, 0xd7 and 0xf5 are accepted only on web-client links.)
+            // Link level, any login state.
+            | 0x00 | 0x01 | 0x15 | 0x36 | 0x42 | 0x82 | 0x1f | 0x28 | 0x9e | 0x9f | 0xbf | 0xc2
+    )
+}
 
 // ---------------------------------------------------------------------------
 // s2c builders
@@ -102,12 +158,22 @@ pub const BYOND_BUILD: u32 = 1667;
 
 /// 0x003b: global config.
 ///
-/// Layout: `[0:8]` per-flag bytes, `[8:12]` resource count, `[12:16]`
-/// FormatFlags (the DMB header flags), `[16:20]` the config word (`0x01ea`),
-/// `[20:23]` view flags, then the `/client` `default_verb_category` cstring,
-/// with byte 5 carrying `client.show_verb_panel` (DMB flag `0x0400` clears it),
-/// an optional is-null byte (only when that cstring is empty), the protocol
-/// marker `0xff`, the BYOND build and the client word.
+/// Layout (DD's `ServerSendClientFlags`): `[0:8]` per-flag bytes, `[8:12]`
+/// resource count, `[12:16]` FormatFlags (the DMB header flags), `[16:20]` the
+/// server protocol version (516) and minimum client version (490) as u16s,
+/// then the link's local/listed byte, that byte and FormatFlags `0x20000`,
+/// the `client.command_text` cstring, the `/client` `default_verb_category`
+/// cstring, an optional is-null byte (only when that cstring is empty), the
+/// marker `0xff`, the BYOND build and the DMB compile version.
+///
+/// Flag bytes 3, 6 and 7 are `!(flags bit 6)`, `flags bit 11` and `flags bit
+/// 12`; byte 5 carries `client.show_verb_panel` (DMB flag `0x0400` clears it).
+/// Not derived yet: bytes 0-1 (set by flag bits 2/3, else whether `/client`
+/// overrides two built-in procs), bytes 2 and 4 (unnamed link fields), the
+/// extra flags word DD writes when bit 31 is set, the live command text and
+/// the DMB version, which is written as 516.
+///
+/// The local byte is written as 1; `set_link_local` patches it per connection.
 ///
 /// `None` means the DM value is `null`; `Some("")` means an empty string. Stock
 /// DD distinguishes them with the extra byte before `0xff`. Fugue only decodes
@@ -122,19 +188,22 @@ pub fn world_config(
     // DMB FormatFlags bit 0x0400 is `client.show_verb_panel = 0`; stock sends
     // byte 5 as 0 in that case and 1 when the panel is shown.
     let show_verb_panel = flags & 0x0400 == 0;
+    let bit = |n: u32| ((flags >> n) & 1) as u8;
     w.raw(&[
-        0x01, 0x01, 0x01, 0x01, 0x00,
+        0x01, 0x01, 0x01,
+        bit(6) ^ 1,
+        0x00,
         if show_verb_panel { 1 } else { 0 },
-        0x00, 0x00,
+        bit(11),
+        bit(12),
     ])
         .u32le(resource_count)
         .u32le(flags)
-        // Captured from stock 516.1667 and replayed: neither Fugue nor the
-        // RE notes decode these two words, and the DMB has no field that
-        // matches them, so they are not derived.
-        .u16le(0x0204)
-        .u16le(0x01ea)
-        .raw(&[0x01, 0x01, 0x00]);
+        .u16le(SERVER_PROTOCOL_VERSION)
+        .u16le(MIN_CLIENT_VERSION as u16)
+        .u8(1)
+        .u8(bit(17))
+        .cstr("");
     let category = default_verb_category.unwrap_or("");
     w.cstr(category);
     if category.is_empty() {
@@ -144,6 +213,18 @@ pub fn world_config(
         .u32le(build)
         .raw(&[0x04, 0x02, 0x00, 0x00]);
     w.into_vec()
+}
+
+/// Patch a `world_config` body for one link. DD's local byte is 1 for a
+/// local host link (or an address listed in its config) and 0 otherwise; the
+/// byte after it repeats it when FormatFlags `0x20000` is set.
+pub fn set_link_local(body: &mut [u8], local: bool) {
+    let Some(flags) = body.get(12..16).and_then(le32) else { return };
+    if body.len() < 22 {
+        return;
+    }
+    body[20] = u8::from(local);
+    body[21] = u8::from(local && flags & 0x20000 != 0);
 }
 
 /// 0x00c8: `[icon_w u16][icon_h u16][map_format u16]`. The map format is the
@@ -386,13 +467,6 @@ pub fn input_choice_text(choice: &str) -> String {
     named
 }
 
-/// Reply to a c2s measure-text request: [w u16][h u16][id u32].
-pub fn measure_text_reply(w: u16, h: u16, id: u32) -> Vec<u8> {
-    let mut w2 = Writer::with_capacity(8);
-    w2.u16le(w).u16le(h).u32le(id);
-    w2.finish()
-}
-
 // ---------------------------------------------------------------------------
 // c2s parsers
 // ---------------------------------------------------------------------------
@@ -431,22 +505,6 @@ pub fn parse_resource_pull(body: &[u8]) -> Option<ResourcePull> {
     } else {
         Some(ResourcePull { rid, next_pkt: r.u8()? as u32 })
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct MeasureTextRequest {
-    pub text: String,
-    pub width: u16,
-    pub id: u32,
-}
-
-pub fn parse_measure_text(body: &[u8]) -> Option<MeasureTextRequest> {
-    let mut r = Reader::new(body);
-    let text = r.cstr_lossy()?;
-    r.cstr_lossy()?; // style
-    let width = r.u16le()?;
-    let id = r.u32le()?;
-    Some(MeasureTextRequest { text, width, id })
 }
 
 #[derive(Clone, Debug)]
@@ -790,6 +848,29 @@ mod tests {
         assert_eq!(shown[5], 1);
         let hidden = world_config(0x0700, 0, BYOND_BUILD, Some("Commands"));
         assert_eq!(hidden[5], 0);
+    }
+
+    #[test]
+    fn world_config_derives_flag_bytes_and_local() {
+        // Bytes 3, 6, 7: !bit6, bit11, bit12. The second local byte needs 0x20000.
+        let b = world_config(0x0040 | 0x0800 | 0x1000, 0, BYOND_BUILD, Some(""));
+        assert_eq!((b[3], b[6], b[7]), (0, 1, 1));
+        assert_eq!(&b[16..22], &[0x04, 0x02, 0xea, 0x01, 1, 0]);
+        let mut tg = world_config(0x61e7_252d, 0, BYOND_BUILD, Some("Commands"));
+        assert_eq!(&tg[20..23], &[1, 1, 0]);
+        set_link_local(&mut tg, false);
+        assert_eq!(&tg[20..23], &[0, 0, 0]);
+        set_link_local(&mut tg, true);
+        assert_eq!(&tg[20..23], &[1, 1, 0]);
+    }
+
+    #[test]
+    fn unexpected_c2s_ids() {
+        assert!(dd_handles_c2s(0x0016));
+        assert!(dd_handles_c2s(0x0101));
+        assert!(!dd_handles_c2s(0x001a)); // login is only valid before login
+        assert!(!dd_handles_c2s(0x00d1)); // web-client links only
+        assert!(!dd_handles_c2s(0x0007));
     }
 
     #[test]

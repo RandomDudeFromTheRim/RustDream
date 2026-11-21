@@ -45,8 +45,9 @@ this table, when a change moves any of them.
   resource bundles are generated from the DMB, RSC, skin and VM state; nothing is replayed
   from a captured session except a few constants (`docs/NETWORK-TODO.md`). The scene is
   long-lived and patched from the VM's map journal, which is on only while serving. A
-  client logs in with the key in its login body; a guest gets `Guest-<computer id>` as
-  `client.key`, and a fresh `world.mob` is named after the key. Every client is caught up
+  client logs in as `Guest-<computer id>` (`client.key`; the computer id comes from the
+  login body's machine digest, as on dd.exe, and there is no hub for member keys), and a
+  fresh `world.mob` is named after the key. Every client is caught up
   on runtime resources (`browse_rsc`) it has not been sent, including ones created for
   another client. Served TG shows the lobby, HUD, the Status tab and fancy tgui chat to
   every client; the stat panel's `who`, OOC and starting a Restart vote work.
