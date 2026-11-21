@@ -54,6 +54,24 @@ fn shell_command(text: &str) -> Option<std::process::Command> {
     }
 }
 
+/// Map pixels per tile edge (world.icon_size 32).
+const PIXELS_PER_TILE: i32 = 32;
+
+/// A half-open pixel box `[x0, x1) x [y0, y1)`.
+#[derive(Clone, Copy)]
+struct PixelBox {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl PixelBox {
+    fn overlaps(&self, other: &PixelBox) -> bool {
+        self.x0 < other.x1 && other.x0 < self.x1 && self.y0 < other.y1 && other.y0 < self.y1
+    }
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 fn split_shell_command(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1748,7 +1766,7 @@ impl<'a> Vm<'a> {
                     let start = stack.len().checked_sub(argc).ok_or("missing bounds arguments")?;
                     let args: Vec<Val> = stack.split_off(start);
                     let outer = op == 0x11c;
-                    let items = self.bounds_items(f, &args, outer);
+                    let items = self.bounds_items(f, &args, outer)?;
                     let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
                 }
@@ -1758,7 +1776,7 @@ impl<'a> Vm<'a> {
                     // the same metric as get_dist scaled to 0 when they touch.
                     let target = stack.pop().unwrap_or(Val::null());
                     let reference = stack.pop().unwrap_or(Val::null());
-                    stack.push(Val::num(self.bounds_distance(f, reference, target)));
+                    stack.push(Val::num(self.bounds_distance(f, reference, target)?));
                 }
                 // viewers/oviewers/hearers/ohearers(depth, center): the mobs that
                 // can see (or hear) the centre, rather than what it can see. Built
@@ -4443,107 +4461,113 @@ impl<'a> Vm<'a> {
 
     /// Render a value as a wire text argument (control id, prop list, cache name):
     /// null becomes empty, everything else renders as DM would.
-    /// `bounds()`/`obounds()`: atoms inside a box around a reference. The
-    /// one/two argument form is a range-shaped box (reference plus distance);
-    /// five arguments are absolute `(x, y, width, height, z)`. A turf, obj or mob
-    /// reference contributes every atom standing on its tile.
-    fn bounds_items(&self, f: &Frame, args: &[Val], outer: bool) -> Vec<Val> {
+    /// `bounds()`/`obounds()`: the turfs, objs and mobs whose pixel boxes overlap a
+    /// box (touching edges don't count). Forms: `(Ref, Dist)` grows Ref's box by
+    /// Dist pixels on every side; `(Ref, x_off, y_off, extra_w, extra_h)` shifts and
+    /// resizes it; `(x, y, width, height, z)` is absolute, with x=1,y=1 the map's
+    /// lower-left pixel. obounds leaves Ref out. Results run turf by turf (rows
+    /// from the bottom), each turf followed by its overlapping contents
+    /// (tests/probes_diff/boundsprobe).
+    fn bounds_items(&self, f: &Frame, args: &[Val], outer: bool) -> Result<Vec<Val>, String> {
+        let num = |i: usize| args.get(i).map_or(0, |v| v.as_f32() as i32);
         let first = args.first().copied().unwrap_or_else(Val::null);
-        // Absolute form: x, y, width, height, z.
-        if args.len() >= 5
-            && args[..4].iter().all(|v| v.tag == 0x2a)
-            && args[..4].iter().all(|v| v.as_f32().is_finite())
-        {
-            let x = args[0].as_f32() as i32;
-            let y = args[1].as_f32() as i32;
-            let w = args[2].as_f32() as i32;
-            let h = args[3].as_f32() as i32;
-            let z = if args[4].tag == 0x2a { args[4].as_f32() as i32 } else { 1 };
-            return self.box_items(f, x, y, w.max(0), h.max(0), z, None);
-        }
-        // Reference form: (ref[, dist]) or (ref, x_off, y_off, w, h).
-        if first.tag != 0x29 {
-            return Vec::new();
-        }
-        let dist = args.get(1).filter(|v| v.tag == 0x2a).map_or(0, |v| v.as_f32().max(0.0) as i32);
-        let Some((cx, cy, cz)) = self.atom_tile(f, first) else {
-            return Vec::new();
+        let (query, z, skip) = if first.tag == 0x29 {
+            let (mut b, z) = self.pixel_box(f, first).ok_or("invalid bounds")?;
+            if args.len() >= 3 {
+                b.x0 += num(1);
+                b.y0 += num(2);
+                b.x1 += num(1) + num(3);
+                b.y1 += num(2) + num(4);
+            } else {
+                let dist = num(1);
+                b = PixelBox { x0: b.x0 - dist, y0: b.y0 - dist, x1: b.x1 + dist, y1: b.y1 + dist };
+            }
+            (b, z, outer.then_some(first.data))
+        } else if args.len() >= 5 && args[..4].iter().all(|v| v.tag == 0x2a) {
+            let (x0, y0) = (num(0) - 1, num(1) - 1);
+            (PixelBox { x0, y0, x1: x0 + num(2), y1: y0 + num(3) }, num(4), None)
+        } else {
+            return Err("invalid bounds".into());
         };
-        let skip = outer.then_some(first.data);
-        self.box_items(f, cx - dist, cy - dist, dist * 2 + 1, dist * 2 + 1, cz, skip)
+        let size = PIXELS_PER_TILE;
+        // Movables can hang a tile past their own turf through step and bound
+        // offsets, so look one tile wider than the box for them.
+        let (tx0, tx1) = (query.x0.div_euclid(size), (query.x1 - 1).div_euclid(size) + 2);
+        let (ty0, ty1) = (query.y0.div_euclid(size), (query.y1 - 1).div_euclid(size) + 2);
+        let mut out = Vec::new();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let Some(turf) = self.turf_at(tx, ty, z) else { continue };
+                let turf_box = PixelBox { x0: (tx - 1) * size, y0: (ty - 1) * size, x1: tx * size, y1: ty * size };
+                if turf_box.overlaps(&query) && Some(turf) != skip {
+                    out.push(Val::object(turf));
+                }
+                let members: Vec<u32> = f.contents.borrow().get(turf).to_vec();
+                for item in members {
+                    if Some(item) == skip || !matches!(object_tag(f, item), 0x08 | 0x09) {
+                        continue;
+                    }
+                    if self.pixel_box(f, Val::object(item)).is_some_and(|(b, _)| b.overlaps(&query)) {
+                        out.push(Val::object(item));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
-    /// Tile coordinates of an atom, through the turf it stands on.
-    fn atom_tile(&self, f: &Frame, atom: Val) -> Option<(i32, i32, i32)> {
+    /// An atom's bounding box in map pixels and its z: a turf's tile, or a movable's
+    /// `bound_*` box offset by `step_x`/`step_y` from the turf it stands on. Movables
+    /// off the map or inside another object have none.
+    fn pixel_box(&self, f: &Frame, atom: Val) -> Option<(PixelBox, i32)> {
         if atom.tag != 0x29 {
             return None;
         }
-        let turf = super::state::atom_turf(f, atom.data)?;
-        f.world.grid.borrow().positions.get(&turf).copied()
-    }
-
-    /// Atoms standing on the turfs of a box. `skip` omits one object, which is
-    /// what makes `obounds` exclude its own reference.
-    fn box_items(
-        &self,
-        f: &Frame,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        z: i32,
-        skip: Option<u32>,
-    ) -> Vec<Val> {
-        let contents = f.contents.borrow();
-        let mut out = Vec::new();
-        for dy in 0..h {
-            for dx in 0..w {
-                let Some(turf) = self.turf_at(x + dx, y + dy, z) else { continue };
-                for &item in contents.get(turf) {
-                    if Some(item) == skip {
-                        continue;
-                    }
-                    out.push(Val::object(item));
-                }
+        let kind = object_tag(f, atom.data);
+        let turf = match kind {
+            0x0A => atom.data,
+            0x08 | 0x09 => {
+                let loc = object_loc(f, atom.data)?;
+                (object_tag(f, loc) == 0x0A).then_some(loc)?
             }
-        }
-        out
-    }
-
-    /// `bounds_dist(ref, target)`: 0 when the two boxes touch, otherwise the gap
-    /// in tiles. Atoms here occupy one tile and have no pixel offsets, so the
-    /// Chebyshev gap is exact for our geometry.
-    fn bounds_distance(&self, f: &Frame, a: Val, b: Val) -> f32 {
-        let (Some((ax, ay, az)), Some((bx, by, bz))) =
-            (self.atom_tile(f, a), self.atom_tile(f, b))
-        else {
-            return -1.0;
+            _ => return None,
         };
-        if az != bz {
-            return -1.0;
+        let (x, y, z) = f.world.grid.borrow().positions.get(&turf).copied()?;
+        let size = PIXELS_PER_TILE;
+        let (x0, y0) = ((x - 1) * size, (y - 1) * size);
+        if kind == 0x0A {
+            return Some((PixelBox { x0, y0, x1: x0 + size, y1: y0 + size }, z));
         }
-        let gap_x = (ax - bx).abs().saturating_sub(1);
-        let gap_y = (ay - by).abs().saturating_sub(1);
-        gap_x.max(gap_y) as f32
+        let var = |name: &str, default: i32| {
+            self.field_by_name(atom, name).filter(|v| v.tag == 0x2a).map_or(default, |v| v.as_f32() as i32)
+        };
+        let left = x0 + var("step_x", 0) + var("bound_x", 0);
+        let bottom = y0 + var("step_y", 0) + var("bound_y", 0);
+        Some((
+            PixelBox {
+                x0: left,
+                y0: bottom,
+                x1: left + var("bound_width", size),
+                y1: bottom + var("bound_height", size),
+            },
+            z,
+        ))
     }
 
-    /// The delay a `step_speed`/`walk_speed` family lookup reports: the mover's
-    /// `move_delay`/`glide_size` when set, otherwise 0. Non-atoms have no speed.
-    fn move_speed(&self, _f: &Frame, from: Val) -> f32 {
-        if from.tag != 0x29 {
-            return 0.0;
+    /// `bounds_dist(Ref, Target)`: pixels the boxes would have to close to touch;
+    /// negative when they overlap (two objects on one turf are -32). It is the larger
+    /// of the x and y gaps, so diagonal neighbours one tile apart are 32.
+    fn bounds_distance(&self, f: &Frame, a: Val, b: Val) -> Result<f32, String> {
+        let ((ba, za), (bb, zb)) = (
+            self.pixel_box(f, a).ok_or("invalid bounds")?,
+            self.pixel_box(f, b).ok_or("invalid bounds")?,
+        );
+        if za != zb {
+            return Ok(f32::INFINITY);
         }
-        for name in ["move_delay", "glide_size"] {
-            if let Some(v) = self.field_by_name(from, name) {
-                if v.tag == 0x2a {
-                    let n = v.as_f32();
-                    if n.is_finite() && n > 0.0 {
-                        return n;
-                    }
-                }
-            }
-        }
-        0.0
+        let gap_x = (bb.x0 - ba.x1).max(ba.x0 - bb.x1);
+        let gap_y = (bb.y0 - ba.y1).max(ba.y0 - bb.y1);
+        Ok(gap_x.max(gap_y) as f32)
     }
 
     fn wire_text(&self, v: Val) -> String {
