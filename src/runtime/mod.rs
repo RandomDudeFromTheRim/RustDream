@@ -15,6 +15,7 @@ mod native;
 mod pure;
 pub(crate) mod progress;
 mod refcount;
+pub(crate) mod security;
 mod regex;
 mod round;
 mod scheduler;

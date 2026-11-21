@@ -14,5 +14,20 @@
 	var/r = shell()
 	return "r=[r]"
 
+// The command line reaches the program unchanged: a backslash path and cmd's own
+// && and quotes work. (run_diff.ps1 runs dd.exe with -trusted; without it shell()
+// raises "Safety violation: tried to use shell()" and shell() is 0.)
+/proc/t5()
+	var/BS = ascii2text(92)
+	var/r = shell("cmd /c if exist .[BS]shellop.dme exit /b 5")
+	var/q = shell("cmd /c \"exit /b 4\"")
+	var/c = shell("cmd /c exit /b 2 && exit /b 9")
+	return "[r]|[q]|[c]"
+
+/proc/t6()
+	var/BS = ascii2text(92)
+	var/r = shell("\"C:[BS]Windows[BS]System32[BS]cmd.exe\" /c exit /b 6")
+	return "[r]"
+
 /world/New()
-	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_shellop.txt")
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\n", "oracle_shellop.txt")

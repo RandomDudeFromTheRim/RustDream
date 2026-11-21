@@ -19,6 +19,42 @@ fn int_mod(x: f32, y: f32) -> Val {
     Val::num((a % b) as f32)
 }
 
+/// The process `shell(text)` starts. On Windows the command line goes to the
+/// program unchanged, as CreateProcess gives it, so backslashes in paths and the
+/// program's own quoting rules survive (`cmd /c if exist .\x exit /b 5` works);
+/// only the program name (quoted or the first word) is split off to find it.
+fn shell_command(text: &str) -> Option<std::process::Command> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let text = text.trim_start();
+        let (program, rest) = if let Some(quoted) = text.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            (&quoted[..end], &quoted[end + 1..])
+        } else {
+            let end = text.find(char::is_whitespace).unwrap_or(text.len());
+            (&text[..end], &text[end..])
+        };
+        if program.is_empty() {
+            return None;
+        }
+        let mut command = std::process::Command::new(program);
+        let rest = rest.trim_start();
+        if !rest.is_empty() {
+            command.raw_arg(rest);
+        }
+        Some(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let parts = split_shell_command(text);
+        let mut command = std::process::Command::new(parts.first()?);
+        command.args(&parts[1..]);
+        Some(command)
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn split_shell_command(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -1649,24 +1685,23 @@ impl<'a> Vm<'a> {
                 0x98 => {
                     // shell(): null when the process could not be started,
                     // otherwise the child's exit code. dd.exe starts the
-                    // executable directly; TG passes `cmd /c` explicitly.
+                    // executable directly (a missing program is null, not a
+                    // shell's 9009); TG passes `cmd /c` explicitly. Only trusted
+                    // mode allows it. The whole VM waits for the command, where
+                    // dd.exe sleeps only the calling proc.
                     let command = stack.pop().unwrap_or_else(Val::null);
+                    if !super::security::trusted() {
+                        return Err(super::security::SHELL_VIOLATION.into());
+                    }
                     let text = self.render_val(&command);
-                    let parts = split_shell_command(&text);
-                    let Some(program) = parts.first().cloned() else {
-                        stack.push(Val::null());
-                        continue;
-                    };
-                    let code = std::process::Command::new(program)
-                        .args(&parts[1..])
-                        .status()
-                        .ok()
+                    let code = shell_command(&text)
+                        .and_then(|mut command| command.status().ok())
                         .and_then(|status| status.code());
                     stack.push(code.map_or_else(Val::null, |code| Val::num(code as f32)));
                 }
                 0xd9 => {
-                    // shell() with no arguments: DD in trusted mode allows it.
-                    stack.push(Val::num(1.0));
+                    // shell() with no arguments: whether shell() is allowed.
+                    stack.push(Val::num(f32::from(super::security::trusted())));
                 }
                 0x99 => {
                     let file = stack.pop().unwrap_or(Val::null());
