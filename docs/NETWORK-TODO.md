@@ -73,9 +73,13 @@ unverified.
 ### Captured constants still replayed
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are
-commented at their definition: the `0x003b` words `0x0204`/`0x01ea`, the
-`0x0072` digest and process word, the teleport `0x0008` preamble and `0x006a`
-stat body.
+commented at their definition: the `0x0072` digest and process word, the
+teleport `0x0008` preamble and `0x006a` stat body. (The `0x003b` words
+`0x0204`/`0x01ea` are explained: DD's server protocol version 516 and minimum
+client version 490, `SERVER_PROTOCOL_VERSION` / `MIN_CLIENT_VERSION`.) Still
+constant in `0x003b`: flag bytes 0-2 and 4, the bit-31 extra flags word,
+`client.command_text` (always empty) and the trailing DMB compile version
+(always 516).
 
 ## How the wire layer keeps state
 
@@ -156,13 +160,16 @@ fallback view. If the mob is still not placed `BURST_WAIT` (10 s) after the
 client asked for the world, the burst goes out anyway. Pre-skin UI buffering is
 capped at 16 MiB. What stock DD sends for a nullspace eye is not captured.
 
-A guest's computer id comes from its `0x001a` credential when it has Fugue's
-layout (`net/guest.h`). Stock DreamSeeker 516 sends a different 56-byte body,
-the same on every connection, that doesn't hold the computer id in plain form
-(dd.exe reports this machine's real id), so a stock guest gets a
-per-connection id. Either way the VM sees `Guest-<id>` as `client.key`. Two
-clients on one machine are therefore two players here; on dd.exe they share
-one key and the newer connection ends the older.
+A login's computer id follows DD's key handler: the byte six from the end of
+the `0x001a` body codes the tail length, the tail holds a 16-byte machine
+digest, and the id is the resource CRC of the digest's lowercase hex (up to its
+last nonzero byte). The leading cstring is the connect URL's TopicData, never
+the key (`Server::login_topic`; not yet passed to `client/New`). With no hub,
+every player is `Guest-<computer id>`. Two clients on one machine therefore
+share one key, as on dd.exe; dd.exe then ends the older connection
+(`Login_KickDuplicateKey`), which rustyond does not do yet. A body without a
+valid guest check word is logged (dd.exe refuses a guest record with reason 6)
+but kept, because rustyond cannot tell a guest record from a member's.
 
 ## Things that are correct but look wrong
 
