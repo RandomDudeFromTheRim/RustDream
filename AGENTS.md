@@ -11,6 +11,9 @@ DreamDaemon (`dd.exe`). `docs/RUNTIME-STATUS.md` ("START HERE") has the current 
 - The /tg/station checkout next to this repository (`..\tgstation`). It provides the boot
   target, and the 32-bit `rust_g.dll` plus 64-bit `rust_g64.dll` some probes load.
 - `..\OpenDream` (MIT) for the OpenDream corpus.
+- The 32-bit Rust target, for the byondapi probe's test library (dd.exe is 32-bit):
+  `rustup target add i686-pc-windows-msvc`. Without it `run_diff.ps1` skips that probe
+  (`SKIPPED`) and says so.
 
 ## Build and test
 

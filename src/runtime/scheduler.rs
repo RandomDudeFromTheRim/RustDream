@@ -349,6 +349,7 @@ impl<'a> Vm<'a> {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
         self.world.tick_started.set(std::time::Instant::now());
+        super::byondapi::end_tick();
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
         self.maybe_dump_proc_profile();
     }
@@ -460,6 +461,22 @@ impl<'a> Vm<'a> {
                     }
                     value = Some(v);
                     k += 1;
+                    // The first return after a Byondapi await also ends the caller,
+                    // which hands on its own `.` (runtime/byondapi.rs).
+                    if super::byondapi::take_extra_return() {
+                        if k < frames.len() {
+                            value = Some(frames[k].f.dot);
+                            k += 1;
+                        } else {
+                            // dd.exe disturbs the spawning procs here (not measured).
+                            self.diagnose(&c.f, "byondapi: the extra return after an await reached the top of a spawned chain; dd.exe's effect on the spawner is not reproduced".into());
+                        }
+                    }
+                }
+                // This frame's callee was that first return: it ends with its `.`.
+                Err(e) if super::byondapi::is_extra_return(&e) => {
+                    value = Some(c.f.dot);
+                    k += 1;
                 }
                 Ok(Outcome::Yielded) => {
                     // Slept again: the sleep op pushed a fresh task containing the current
@@ -487,6 +504,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn drain(&self) {
+        self.byondapi_pump();
         let now = self.now.get();
         for _ in 0..50_000 {
             let next = {

@@ -44,6 +44,18 @@ compiles it, takes the dd.exe oracle, runs rustyond and compares. Its last line 
 `SUMMARY: checks=… PASS=… FAIL=… N-A=… OTHER=…`; the per-check table is the generated
 `results.tsv` (`pack / case / status / oracle / ours`). Commit only the sources.
 
+A probe that needs other build output first ships `prepare.ps1` in its folder; the harness
+runs it before compiling. Exit code 1 counts as a compile error; exit code 2 means an
+optional prerequisite is missing, and the probe is reported `SKIPPED` with the script's
+last line (not a failure). The `byondapi` probe uses it to build its test library twice
+(`lib/`, i686 for the 32-bit dd.exe as `byondapi_test.dll`, x86_64 for rustyond as
+`byondapi_test64.dll`) when either DLL is older than the library's sources. That needs
+`rustup target add i686-pc-windows-msvc`; without it the probe is skipped.
+
+Checks that sleep (the byondapi await and worker-thread checks) are listed in
+`run_diff.ps1`'s `$seqSpecs`: rustyond runs them as a start proc, a few `aw_tick` procs
+(one tick each) and a read proc, since `--exec` does not wait for a sleeping proc.
+
 ## Probe traps
 
 - **ASCII only.** `dm.exe` rejects non-ASCII UTF-8 (Cyrillic, for example) in a `.dme`.

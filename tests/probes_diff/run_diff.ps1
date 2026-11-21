@@ -78,6 +78,16 @@ $seqSpecs = @{
         'tr3' = @('sp_go')
         'tr4' = @('sp_go', 'sp_get')
     }
+    'byondapi' = @{
+        't37' = @('aw_go37', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't38' = @('aw_go38', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't39' = @('aw_go39', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't40' = @('aw_go40', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't44' = @('aw_go44', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't42' = @('th_go42', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
+        't45' = @('th_go45', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
+        't46' = @('th_go46', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
+    }
     'lifecycle2' = @{
         't2' = @('lc_del_start', 'lc_del_read')
         't3' = @('lc_tick_start', 'lc_tick_read')
@@ -174,6 +184,19 @@ function Compile-Probe([string]$dir, [string]$name) {
     $dme = Join-Path $dir "$name.dme"
     $dmb = Join-Path $dir "$name.dmb"
     if (Test-Path -LiteralPath $dmb) { Remove-Item -LiteralPath $dmb -Force }
+    # A probe that needs build output besides its .dmb (the byondapi probe's test
+    # library) ships prepare.ps1; a failing prepare step fails the compile, and exit
+    # code 2 (a missing optional prerequisite, named in its output) skips the probe.
+    $prepare = Join-Path $dir 'prepare.ps1'
+    if (Test-Path -LiteralPath $prepare) {
+        $prepOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepare 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        if ($LASTEXITCODE -eq 2) {
+            return [pscustomobject]@{ Ok = $false; Skipped = $true; Text = $prepOut; ExitCode = 2; Dmb = $dmb }
+        }
+        if ($LASTEXITCODE -ne 0) {
+            return [pscustomobject]@{ Ok = $false; Text = "error: prepare.ps1 failed:`n$prepOut"; ExitCode = $LASTEXITCODE; Dmb = $dmb }
+        }
+    }
     $so = Join-Path $dir 'compile_stdout.txt'
     $se = Join-Path $dir 'compile_stderr.txt'
     $r = Invoke-Native -File $dmExe -Argv @("$name.dme") -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec 120
@@ -445,6 +468,12 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
 
     # --- 1. compile ---
     $cmp = Compile-Probe -dir $dir -name $name
+    if ($cmp.PSObject.Properties['Skipped'] -and $cmp.Skipped) {
+        $why = (($cmp.Text -split "`r?`n") | Where-Object { $_ } | Select-Object -Last 1)
+        Write-Host "  SKIPPED ${name}: $why" -ForegroundColor Yellow
+        $table.Add([pscustomobject]@{ Probe = $name; Check = '<prepare>'; Status = 'SKIPPED'; Oracle = ''; Ours = ''; Note = (Shorten $why) })
+        continue
+    }
     $compileTail = (($cmp.Text -split "`r?`n") | Where-Object { $_ -match 'error|warning' } | Select-Object -Last 3) -join ' / '
     if (-not $cmp.Ok) {
         Say "  COMPILE FAILED: $compileTail" -ForegroundColor Red

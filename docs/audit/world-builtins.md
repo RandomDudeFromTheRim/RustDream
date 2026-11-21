@@ -65,9 +65,9 @@ line-of-sight and lighting rules are open questions. Rows marked *dup* are also 
 | `file2text` of a missing file | Returns null (to confirm) | Returns "" (`execute.rs:2765`) | unverified | SS13 | S |
 | `load_resource()` | Preloads a resource on clients | Opcode 0x165 unimplemented | missing | rare | M |
 | `shell()` blocking | Parks only the calling proc | Whole VM waits (`execute.rs:1719`). Known gap | wrong | TG | M |
-| `call_ext("byond:...")` | byondapi call | Not implemented (`native.rs:140`). Known gap | missing | SS13 | L |
-| `load_ext()` / `call_ext(...)(arglist())` | Loaded-function handles; arglist form | Opcodes 0x179-0x17b and 0x117 unimplemented | missing | SS13 | M |
-| `call_ext` load failure | Probably a runtime error (to confirm) | Warns once and returns null (`execute.rs:826`) | unverified | SS13 | S |
+| `call_ext("byond:...")` | byondapi call | Implemented (`runtime/byondapi.rs`, probe `byondapi`: values, vars, procs, lists, refs, await, worker threads, forged refs); the deferred abort is a Known gap | done | SS13 | L |
+| `load_ext()` / `call_ext(...)(arglist())` | Loaded-function handles; arglist form | 0x117 (arglist form) goes through `Vm::call_ext` with 0x116, Byondapi included; opcodes 0x179-0x17b (`load_ext`) unimplemented | partial | SS13 | M |
+| `call_ext` load failure | Runtime error. For `byond:` functions dd.exe says `The specified procedure could not be found.` for a missing library and a missing function alike (probe `byondapi` t31/t32) | Both interfaces raise it; the shimmed libraries (`native::shimmed_library`: rust_g's fallback, auxlua/dreamluau, whose 32-bit TG DLL a 64-bit rustyond can't load) give null with a one-time warning | done | SS13 | S |
 | `link()` output | `target << link(url)` opens the URL in the client. TG wiki/forum/rules verbs | Opcode 0x07 unimplemented (runtime error) | missing | TG | M |
 | `ftp()` / `run()` output | Sends a file to save or run. TG `getlogs.dm` | Opcodes 0x08, 0x09 (and 0x0a key) unimplemented | missing | TG | M |
 | `target << image` | Shows the image to those players | Renders `/image` as chat text (`execute.rs:3633`) | wrong | SS13 | M |
@@ -204,7 +204,8 @@ browse/browse_rsc/output, sound(), input()/alert() round trip: 40 items.
 - `turn(0, 0)` and `turn(UP, 0)`: 0 or the dir itself?
 - time2text on 0..864000 values: is the zone offset applied? Is `world.timeofday` local?
 - `sleep(0)` placement inside the tick relative to other sleepers and spawns.
-- `file2text` of a missing file: null or ""? `call_ext` with a missing DLL: error or null?
+- `file2text` of a missing file: null or ""? `call_ext` (string interface) with a missing
+  DLL: error or null? (The `byond:` form is a runtime error.)
 - `step_away` default distance when Max is 0 (the field read at +0x60), and whether
   get_step_away avoids dense turfs.
 - `target << 'file.ogg'`: does it play?

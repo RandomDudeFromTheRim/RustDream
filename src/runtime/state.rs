@@ -685,7 +685,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     list
 }
 
-fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
+pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
     if id == f.vars_id {
         return true;
     }

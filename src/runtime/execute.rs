@@ -58,11 +58,11 @@ const PIXELS_PER_TILE: i32 = 32;
 
 /// A half-open pixel box `[x0, x1) x [y0, y1)`.
 #[derive(Clone, Copy)]
-struct PixelBox {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+pub(crate) struct PixelBox {
+    pub(crate) x0: i32,
+    pub(crate) y0: i32,
+    pub(crate) x1: i32,
+    pub(crate) y1: i32,
 }
 
 impl PixelBox {
@@ -175,11 +175,15 @@ impl<'a> Vm<'a> {
         }
         loop {
             let out = self.exec_body(words, f, depth, stack, pc);
-            if let Err(e) = &out {
+            // Byondapi's extra return after an await is not an error: no origin, no catch.
+            let extra = matches!(&out, Err(e) if super::byondapi::is_extra_return(e));
+            if let Err(e) = &out
+                && !extra
+            {
                 self.capture_error_origin(f, e);
             }
             match out {
-                Err(e) if !f.tries.is_empty() => {
+                Err(e) if !f.tries.is_empty() && !extra => {
                     self.open_tries.set(self.open_tries.get() - 1);
                     pc = self.enter_catch(f, stack, &e);
                 }
@@ -469,10 +473,15 @@ impl<'a> Vm<'a> {
         self.outbound.borrow_mut().push(Outbound::Sound { clients, sound: fields });
     }
 
-    /// `call_ext(lib, func)(args)` (0x116, and 0x117 with an arglist's items).
-    fn call_ext(&self, library: Val, function: Val, args: &[Val]) -> Result<Val, String> {
+    /// `call_ext(lib, func)(args)` (0x116, and 0x117 with an arglist's items). A
+    /// Byondapi function (`byond:` / `byond,await:`, runtime/byondapi.rs) takes values
+    /// instead of text and may park the proc on an await.
+    fn call_ext(&self, f: &Frame, depth: usize, library: Val, function: Val, args: &[Val]) -> Result<super::byondapi::ApiCall, String> {
         let function = self.render_val(&function);
         let library = self.render_val(&library);
+        if super::byondapi::parse_function(&function).is_some() {
+            return self.byondapi_call(f, depth, &library, &function, args.to_vec());
+        }
         let file_name = library.rsplit(['/', '\\']).next().unwrap_or("");
         let debug_callext = self.debug.callext;
         let val_path = |v: &Val| -> String {
@@ -518,12 +527,8 @@ impl<'a> Vm<'a> {
         // A library or function that can't be loaded is a runtime error in dd.exe, with
         // the Windows text below (probe `worldfix`). The libraries covered by the listed
         // compatibility shims (rust_g's fallback, the Lua libraries fexists() reports)
-        // keep returning null, and byondapi calls are a rustyond gap, not a load failure.
-        let shimmed = matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so")
-            || matches!(
-                file_name.trim_end_matches(".dll").trim_end_matches(".so"),
-                "auxlua" | "dreamluau" | "libauxlua" | "libdreamluau"
-            );
+        // keep returning null.
+        let shimmed = super::native::shimmed_library(&library);
         if !shimmed
             && matches!(
                 native_result,
@@ -578,7 +583,7 @@ impl<'a> Vm<'a> {
         } else {
             Val::null()
         };
-        Ok(result)
+        Ok(super::byondapi::ApiCall::Value(result))
     }
 
     /// `world.loop_checks`, which defaults to on.
@@ -1055,7 +1060,13 @@ impl<'a> Vm<'a> {
                     let args = stack.split_off(start);
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
-                    stack.push(self.call_ext(library, function, &args)?);
+                    match self.call_ext(f, depth, library, function, &args)? {
+                        super::byondapi::ApiCall::Value(v) => stack.push(v),
+                        super::byondapi::ApiCall::Await(id) => {
+                            self.byondapi_park(words, pc, stack, f, id);
+                            return Ok(Outcome::Yielded);
+                        }
+                    }
                 }
                 0x12 => return Ok(Outcome::Done(stack.pop().unwrap_or(Val::null()))),
                 0x12a => {
@@ -4648,7 +4659,13 @@ impl<'a> Vm<'a> {
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
                     let args = if list.tag == 0x28 { f.list_items(list.data) } else { Vec::new() };
-                    stack.push(self.call_ext(library, function, &args)?);
+                    match self.call_ext(f, depth, library, function, &args)? {
+                        super::byondapi::ApiCall::Value(v) => stack.push(v),
+                        super::byondapi::ApiCall::Await(id) => {
+                            self.byondapi_park(words, pc, stack, f, id);
+                            return Ok(Outcome::Yielded);
+                        }
+                    }
                 }
                 // `A := B`: A's operator:=(B) when A is a datum that has one, keeping A
                 // (or the non-null result); otherwise a plain assignment.
@@ -5057,7 +5074,7 @@ impl<'a> Vm<'a> {
     /// An atom's bounding box in map pixels and its z: a turf's tile, or a movable's
     /// `bound_*` box offset by `step_x`/`step_y` from the turf it stands on. Movables
     /// off the map or inside another object have none.
-    fn pixel_box(&self, f: &Frame, atom: Val) -> Option<(PixelBox, i32)> {
+    pub(crate) fn pixel_box(&self, f: &Frame, atom: Val) -> Option<(PixelBox, i32)> {
         if atom.tag != 0x29 {
             return None;
         }
@@ -5481,7 +5498,7 @@ impl<'a> Vm<'a> {
         Ok(var)
     }
 
-    fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+    pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
         if f.cache.get() == WORLD {
             if matches!(var, Var::Field(id) if id == f.world.maxz_id) {

@@ -86,8 +86,9 @@ codebases).
 
 ### 4. Needed by other codebases (not reached by a TG boot)
 
-15. **byondapi** (`call_ext("byond:…")`): hard blocker for Paradise (atmos, DB, HTTP) and
-    Aurora (map loading); optional for tg (dreamluau, pathfinder). **L.**
+15. **byondapi** (`call_ext("byond:…")`): implemented (`src/runtime/byondapi.rs`, probe
+    `byondapi`); not yet run against Paradise's rustlibs or Aurora's bapi, which need
+    64-bit builds. Remaining differences are in RUNTIME-STATUS Known gaps. **L.**
 16. **Legacy stat panels**: `stat()` is unimplemented, `client/Stat` is never called,
     `statpanel` is a stub (goon, bay, vg, cm, aurora). **M.**
 17. **Database**: `/database` (SQLite) and the legacy MySQL `_dm_db_*` built-ins (Bay, Aurora).

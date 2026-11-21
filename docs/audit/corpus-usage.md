@@ -48,17 +48,17 @@ not treated as a use of the built-in.
 
 | codebase | required at runtime | optional / gated | interface | blocker on rustyond |
 |---|---|---|---|---|
-| tg | rust_g (`RUSTG_CALL` = call_ext) | dreamluau (admin Lua), navmap_pathfinder (native pathfinder; falls back to DM when its version check throws), byond-tracy (`prof.dll`, define), auxtools debugger (env var) | rust_g: C ABI. dreamluau and navmap: **byondapi** (`"byond:..."`). tracy and auxtools: **hook BYOND internals** | byondapi isn't implemented, so dreamluau and the native pathfinder are unavailable. TG falls back to DM pathfinding. |
+| tg | rust_g (`RUSTG_CALL` = call_ext) | dreamluau (admin Lua), navmap_pathfinder (native pathfinder; falls back to DM when its version check throws), byond-tracy (`prof.dll`, define), auxtools debugger (env var) | rust_g: C ABI. dreamluau and navmap: **byondapi** (`"byond:..."`). tracy and auxtools: **hook BYOND internals** | byondapi is implemented, but tg ships 32-bit builds of dreamluau and the native pathfinder; with 64-bit builds (`*64.dll`) they load. Otherwise TG falls back to DM pathfinding. |
 | monke | rust_g | dreamluau, **byond-memorystats** (`memorystats.dll`), tracy, auxtools debugger | memorystats calls functions exported from byondcore.dll, as its own comment says, so it **needs BYOND internals** | memorystats can't work. It is optional: SSmemory_stats is config-gated and goes no-fire when the DLL is missing, but on rustyond the DLL is present and its call would fail. |
 | void | rust_g | dreamluau, tracy, auxtools debugger | as tg | as tg |
 | nova | rust_g | dreamluau, navmap_pathfinder, tracy, auxtools debugger | as tg | as tg |
 | bee | rust_g | auxtools debugger (`AUXTOOLS_CHECK` macros, unused by gameplay), tracy | C ABI, plus internals hooks for the optional ones | none required |
 | goon | rust_g (`call()` and call_ext) | tracy (`TRACY_DLL_PATH`), auxtools debugger | C ABI | none required |
-| paradise | **rustlibs** (MILLA atmos, DB, HTTP, redis, logging) | tracy (`ENABLE_BYOND_TRACY`) | **byondapi only**: `RUSTLIB_CALL` is `call_ext(RUSTLIB, "byond:[func]_ffi")` | **Hard blocker.** Atmos, SQL, HTTP and config all go through byondapi. |
+| paradise | **rustlibs** (MILLA atmos, DB, HTTP, redis, logging) | tracy (`ENABLE_BYOND_TRACY`) | **byondapi only**: `RUSTLIB_CALL` is `call_ext(RUSTLIB, "byond:[func]_ffi")` | byondapi is implemented (needs a 64-bit rustlibs build); not yet run against rustlibs. |
 | cm | rust_g | tracy, auxtools debugger | C ABI | none required |
 | bay | byhttp (`call()`, webhooks), libmysql through the legacy `_dm_db_*` built-ins | tracy (`tracy.dll`), auxtools debugger | byhttp: C ABI. MySQL: the BYOND Db opcodes (0xe9-0xf4) | The legacy DB opcodes are unhandled, so the database layer fails. byhttp works. |
 | vg | rust_g | tracy (`lib_path` init), auxtools debugger | C ABI | none required |
-| aurora | rust_g (through `dll_call` -> `call_ext(dll, func)(arglist(...))`), **bapi** (`read_dmm_file` in the map reader), libmysql through `_dm_db_*` | tracy-disk, auxtools debugger | bapi: **byondapi**. rust_g through `dll_call` probably compiles to `CallLibArgList` (0x117), which is unhandled. MySQL: Db opcodes. | **Hard blocker.** Maps load through bapi (byondapi), and the DB is legacy Db. |
+| aurora | rust_g (through `dll_call` -> `call_ext(dll, func)(arglist(...))`), **bapi** (`read_dmm_file` in the map reader), libmysql through `_dm_db_*` | tracy-disk, auxtools debugger | bapi: **byondapi**. rust_g through `dll_call` probably compiles to `CallLibArgList` (0x117), which is unhandled. MySQL: Db opcodes. | **Hard blocker.** The DB is legacy Db and `dll_call` needs 0x117. bapi (byondapi) is implemented but not yet run (needs a 64-bit build). |
 
 The TGS DMAPI is pure DM in every codebase (world.Topic and world.Export), not a DLL. Nothing
 in this corpus loads auxmos, extools, auxlua, auxcleanup or dmjit at runtime. The `auxlua.dll`
@@ -91,7 +91,7 @@ Total = uses summed over all 11 codebases. "cb" = how many of the 11 use it.
 | `/database` (native SQLite: 60 type refs; vg 32, aurora 15, cm 5) | SQLite database | `Database` (0x12b) and every `Db*` opcode (0xe9-0xf4) unhandled | missing | SS13 | L |
 | Legacy `_dm_db_*` MySQL built-ins (bay, aurora: whole DB layer) | Dantom.DB MySQL through libmysql | The same Db opcodes, unhandled | missing | SS13 | L |
 | `call_ext(lib, fn)(arglist(L))` (aurora's `dll_call` wrapper for rust_g) | Calls the native function with list args | `CallLibArgList` (0x117) unhandled | missing | SS13 | S |
-| byondapi `call_ext(lib, "byond:fn")` (tg 12, nova 12, monke 2, void 2, paradise 2 macro sites, aurora 1 macro) | byondapi call | `runtime/native.rs:14,30`: "not implemented yet" | missing | TG (optional), SS13 (paradise and aurora hard) | L |
+| byondapi `call_ext(lib, "byond:fn")` (tg 12, nova 12, monke 2, void 2, paradise 2 macro sites, aurora 1 macro) | byondapi call | `runtime/byondapi.rs` (probe `byondapi`); Known gaps list the differences | done | TG (optional), SS13 (paradise and aurora hard) | L |
 | `client.MouseDrop/MouseDrag/MouseWheel` default through `..()` (219 / 28 / 16) | Passes the event on to the atom procs | In `BUILTIN_PROCS` but not `NOOP_BUILTINS`, and no other code in `src/` names them, so the call is diagnosed "unimplemented built-in" | missing | TG | S |
 | `client.Export()/Import()` (client-side savefiles; `Export(` 193 includes world.Export; Import vg 31) | Stores a savefile on the client | Diagnosed "unimplemented built-in" | missing | SS13 | M |
 | `world.Export()` (57 calls, 11 cb; TGS bridge, HTTP GETs) | HTTP or byond:// request | Diagnosed "unimplemented built-in" | missing | TG | M |
