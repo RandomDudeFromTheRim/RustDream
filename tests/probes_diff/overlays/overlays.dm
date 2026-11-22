@@ -541,3 +541,11 @@
 	var/obj/o = new
 	o.overlays += image(null, null, "s", 5, 0)
 	return d(o.overlays[1])
+
+// A runtime dir write after an explicit image dir keeps the explicit dir.
+/proc/t64()
+	var/obj/o = new
+	var/image/i = image(null, null, "s", 5, 4)
+	i.dir = 8
+	o.overlays += i
+	return d(o.overlays[1])
