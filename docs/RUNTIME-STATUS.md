@@ -74,7 +74,7 @@ this table, when a change moves any of them.
 |---|---|
 | `cargo build --release` | 0 warnings |
 | `cargo test --release` | 203 passed; 4 pre-existing flaky loopback socket tests failed |
-| Differential suite (`run_diff.ps1`) | `checks=2233 PASS=2180 FAIL=2 N-A=51` (fresh oracles, 2026-11-22, fix/screen-overlays). The FAILs are the pre-existing `worldstate sleep_order` and `builtintypes t23`, whose dd.exe oracle came back empty while a TG boot ran beside the suite (it passes 23/23 alone). N/A is 49 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| Differential suite (`run_diff.ps1`) | `checks=2233 PASS=2181 FAIL=1 N-A=51` (fresh oracles, 2026-11-22, fix/vision-follow). The FAIL is the pre-existing `worldstate sleep_order`. N/A is 49 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=441` of 509 tests run (25 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines |
@@ -139,6 +139,13 @@ VM:
   one, BLIND together with SEE_MOBS|SEE_OBJS|SEE_TURFS, and SEE_MOBS/OBJS/TURFS viewers()
   in the dark. Light sources farther away than the brightest one near the view are not
   counted.
+- Client vision: the `0x0007` vision fields (sight, see_in_dark, see_invisible,
+  client.pixel_*) follow `client.mob` live, and the map cache follows the eye
+  (`0x0014`), both matched byte for byte with dd.exe by `tests/live/check_vision.py`.
+  Not done: client.eye on another atom (eye kind 0), perspective, lazy_eye, and DD's
+  smaller movable window. TG lighting on a joined human is not yet compared with
+  dd.exe (the 0x0007 vision fields don't gate it: see_invisible 25 still shows
+  INVISIBILITY_LIGHTING 20 objects).
 - A probe that includes a `.dmm` must not set `world.maxx`/`maxy`/`maxz`: dd.exe then
   starts with a blank map of default turfs and areas (rustyond too).
 - A colour matrix assigned at run time (`A.color = list(...)`) is kept as given; dd.exe

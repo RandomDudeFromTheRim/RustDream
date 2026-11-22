@@ -89,6 +89,16 @@ connection its own `Guest-<id>`.
 Generated files (`live.dmi`, `live.dmb`, `live.rsc`, screenshots, logs) are not
 committed.
 
+## Vision and map follow
+
+`python tools/scripts/machine_slot.py live -- python -I tests/live/check_vision.py`
+runs `vision.dme` on dd.exe and rustyond behind the wire relay: login with TG's lobby
+vision, a `Join` verb (sight 0, see_invisible 25), twelve steps east past the map
+cache, and a `Wide` verb (SEE_BLACKNESS). It prints each engine's `0x0007` vision
+fields, map refreshes (`0x0061`/`0x0014`/`0x0020`) and origin-only `0x0008`s, and
+compares the four screenshots' map area. `--engines ours` reruns one side;
+`--summarize cap.txt` decodes saved captures (under `logs/`).
+
 ## Map planes and offsets
 
 The `client_new.py` fixture compares `/client/New` return values with DD. Run

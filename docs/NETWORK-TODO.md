@@ -47,8 +47,16 @@ view()/viewers() follow dd.exe's line of sight, lighting, invisibility and sight
 client's view rectangle is sent and DreamSeeker is left to darken and hide. Whether dd.exe
 leaves out atoms behind walls, on dark tiles or with invisibility above the mob's
 `see_invisible` has not been captured (needs a wire log of a client next to a wall, a
-dark area and an invisibility 101 obj). A `sight`, `see_invisible` or `see_in_dark`
-change after login is not sent; dd.exe's message for it has not been captured either.
+dark area and an invisibility 101 obj). The engine source (101d6d30, MapObjectBag::Add)
+has no opacity, light or invisibility test in the map send, and a live capture
+(`tests/live/check_vision.py`) shows dd.exe sending an invisibility-30 obj to a client
+with see_invisible 25. `sight`, `see_invisible`, `see_in_dark` and `client.pixel_*`
+changes after login are sent as dd.exe sends them (per-client diff, `VisionSent`).
+
+Movables: DD collects them each tick from a window of view+2 (plus margins) around the
+view centre and names an obj that leaves it in the `new` array of the next `0x0008`
+(captured: the obj behind the player when the origin passes it). rustyond keeps every
+record inside the whole map cache instead.
 
 ### P1 — viewport eye position is guessed for large worlds
 
@@ -194,9 +202,11 @@ journal (`MapMutation`). What that covers now:
 - Area appearance changes only refresh the cached body (no capture of a live area
   change exists).
 
-Still not covered: area membership changes of a cell, `0x0020` area binds outside
-the boot footprint, and `0x0061` re-sends on plain arrow-key movement (the map
-cache is re-armed only by a view resync, so a long walk can leave the cache).
+The map cache follows the eye: past 4 tiles of drift from the centre it was sent for,
+a `0x0014` carries only the new cells and a `0x0020` binds only the areas new to the
+client (`Client::follow_eye`, matched with dd.exe by `tests/live/check_vision.py`).
+Still not covered: area membership changes of a cell, and the cache margins DD derives
+from client pixel offsets and dir (`0x003e` re-sends).
 
 ### Per-connection object state
 
