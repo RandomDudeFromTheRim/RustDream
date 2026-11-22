@@ -2179,10 +2179,15 @@ fn run() {
     // proc paths. A proc path `/mob/verb/foo` belongs to the `/mob` class.
     let mut verb_groups: HashMap<&str, Vec<u32>> = HashMap::new();
     for (i, path) in proc_paths.iter().enumerate() {
-        if let Some((owner, _)) = path.rsplit_once("/verb/") {
-            if !owner.is_empty() {
-                verb_groups.entry(owner).or_default().push(i as u32);
-            }
+        // `set popup_menu = TRUE` (flags 0x20) is how a /client/proc can be a
+        // verb without /verb/ in its path or a category, as TG's View Variables
+        // does. It seeds that owner's compiled verbs list just like a /verb/ path.
+        let verb_proc = proc_infos.get(i).is_some_and(|info| info.flags & 0x20 != 0);
+        let owner = path.rsplit_once("/verb/").or_else(|| {
+            if verb_proc { path.rsplit_once("/proc/") } else { None }
+        }).map(|(owner, _)| owner);
+        if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
+            verb_groups.entry(owner).or_default().push(i as u32);
         }
     }
     if let Some(l) = &layout {
@@ -3164,15 +3169,35 @@ fn run() {
     // TG declares many verbs as ordinary procs with `set category = "..."`, so
     // path matching alone misses them. DMB proc metadata carries the category
     // for every verb; use both sources to build the client's verb table.
-    let verb_proc_ids: std::collections::HashSet<usize> = proc_infos
+    let mut verb_proc_ids: std::collections::HashSet<usize> = proc_infos
         .iter()
         .enumerate()
         .filter(|(i, info)| {
             proc_paths.get(*i).is_some_and(|p| p.contains("/verb/"))
                 || strings.get(info.verb_cat as usize).is_some_and(|s| !s.is_empty())
+                // Context-menu verbs on ordinary procs are marked by
+                // `set popup_menu = TRUE`; TG's View Variables is one.
+                || info.flags & 0x20 != 0
         })
         .map(|(i, _)| i)
         .collect();
+    // dd.exe also advertises proc ids named in a compiled class `verbs` list,
+    // even when the proc has no category and no `/verb/` in its path (TG's
+    // /client/proc/__avd_debug_variables is one). Those lists are DMB list ids
+    // recorded in `list_defaults`; DreamSeeker sends the same ids back in c2s
+    // verb frames, so the dispatcher must accept them too.
+    if verbs_id != 0xFFFF {
+        for fields in &list_defaults {
+            if let Some(&(_, list_id)) = fields.iter().find(|(field, _)| *field == verbs_id) {
+                for &item in lists.get(list_id as usize).into_iter().flatten() {
+                    let id = item as usize;
+                    if id < proc_infos.len() {
+                        verb_proc_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
     let mut proc_index = HashMap::new();
     let previous_proc: Vec<_> = proc_paths.iter().enumerate().map(|(i, path)| {
         let previous = proc_index.insert(path.clone(), i);
