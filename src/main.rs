@@ -506,7 +506,6 @@ fn run_commands(
     vm: &Vm<'_>,
     server: &mut net::server::Server,
     ready: Vec<commands::Command>,
-    verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
     if ready.is_empty() {
         return;
@@ -514,7 +513,7 @@ fn run_commands(
     for command in ready {
         match command {
             commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
-            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server, verb_proc_ids),
+            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
         }
     }
     vm.drain();
@@ -671,7 +670,6 @@ fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbInvocation>,
     server: &net::server::Server,
-    verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
     for verb in verbs {
         let Some(client_id) = server.vm_client_for(verb.connection) else {
@@ -688,10 +686,9 @@ fn dispatch_verbs(
             eprintln!("[verb] id={} outside DMB proc table", verb.id);
             continue;
         };
-        if !verb_proc_ids.contains(&proc_id) {
-            eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
-            continue;
-        }
+        // Any proc can be a verb: the engine checks no flag, category or path,
+        // only that src (or the client) has it in `verbs` (MobCommand runs it by
+        // name from src's verbs list), which `resolve_verb_src` enforces.
         let sent_src = verb_ref_val(
             vm,
             verb.src_kind,
@@ -3555,7 +3552,7 @@ fn run() {
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         let ready = commands.take_ready();
-                        run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                        run_commands(&vm, &mut server, ready);
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
@@ -3696,7 +3693,7 @@ fn run() {
                         }
                     }
                     let ready = commands.take_ready();
-                    run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                    run_commands(&vm, &mut server, ready);
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
