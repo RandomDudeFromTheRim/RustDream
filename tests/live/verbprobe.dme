@@ -1,0 +1,59 @@
+// Minimal live world for right-click verb dispatch.
+//
+// It tests three cases without TG:
+//   * "Where" is a normal category verb;
+//   * "Debug Probe" is a /client/proc listed in /client.verbs with no category
+//     (the __avd_debug_variables shape);
+//   * "Probe Target" takes the right-clicked atom as an obj/mob/turf argument.
+// Each successful call writes a LIVE: line to the server log.
+
+/world
+	name = "Verb Probe"
+	maxx = 9
+	maxy = 9
+	maxz = 1
+	view = 5
+	mob = /mob/player
+	turf = /turf/floor
+	fps = 10
+
+/turf/floor
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/obj/target
+	icon = 'live.dmi'
+	icon_state = "box"
+	name = "verb target"
+
+/client/proc/debug_probe()
+	set name = "Debug Probe"
+	set desc = ""
+	set hidden = FALSE
+	set popup_menu = TRUE
+	set category = null
+	world.log << "LIVE: client debug verb key=[src.key]"
+
+/mob/player
+	icon = 'live.dmi'
+	icon_state = "player"
+
+/mob/player/Login()
+	..()
+	if (!loc)
+		loc = locate(4, 5, 1)
+	world.log << "LIVE: login [key] at [x],[y]"
+
+/mob/player/verb/where()
+	set name = "Where"
+	set category = "Verb Probe"
+	world.log << "LIVE: where verb [usr.x],[usr.y]"
+
+/mob/player/verb/probe_target(T as mob|obj|turf in view())
+	set name = "Probe Target"
+	world.log << "LIVE: probe target [T] ref=[ref(T)]"
+
+/world/New()
+	..()
+	new /obj/target(locate(5, 5, 1))
+	world.log << "LIVE: world ready"

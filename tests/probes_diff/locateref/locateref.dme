@@ -1,0 +1,3 @@
+#define PROBE "locateref"
+#include "locateref.dm"
+#include "../_shared/oracle.dm"

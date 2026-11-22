@@ -68,7 +68,7 @@ const HARD_RECURSION_LIMIT: usize = 1000;
 impl<'a> Vm<'a> {
     /// The classes `v` dispatches through, nearest first: an object's class chain, or
     /// the type itself for a type value.
-    fn dispatch_classes(&self, v: Val) -> Option<usize> {
+    pub(crate) fn dispatch_classes(&self, v: Val) -> Option<usize> {
         if v.tag == 0x29 {
             self.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize)
         } else if matches!(v.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
@@ -90,7 +90,7 @@ impl<'a> Vm<'a> {
             let cp = self.class_paths.get(c)?;
             [format!("{cp}/proc/{name}"), format!("{cp}/verb/{name}"), format!("{cp}/{name}")]
                 .iter()
-                .find_map(|path| self.proc_index.get(path).copied())
+                .filter_map(|path| self.proc_index.get(path).copied()).max()
         })
     }
 

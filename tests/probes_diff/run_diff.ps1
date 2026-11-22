@@ -349,7 +349,7 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
         if ($err.Success) { $result.Status = 'OURS_ERR'; $result.Detail = $err.Groups[2].Value; return $result }
         return $result
     }
-    $m = [regex]::Match($out, '(?m)^EXEC ok result="(.*)" \(string\)\s*$')
+    $m = [regex]::Match($out, '(?ms)^EXEC ok result="(.*?)" \(string\)\s*$')
     if ($m.Success) {
         $result.Status = 'OK'
         $result.Value = $m.Groups[1].Value

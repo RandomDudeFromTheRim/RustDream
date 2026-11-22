@@ -60,7 +60,10 @@ def main():
 
     exe = Path(args.exe) if args.exe else REPO / "target" / args.build / "byond-dmb.exe"
     dmb = Path(args.dmb).resolve()
-    cmd = [str(exe), dmb.name, "--auto", "--boot", "--boot-progress", "--until-mc", "3000", "--quiet", "--error-sites", *args.extra]
+    if not dmb.is_file():
+        sys.exit(f"no such .dmb: {dmb}")
+    tick_limit = [] if "--until-mc" in args.extra else ["--until-mc", "3000"]
+    cmd = [str(exe), dmb.name, "--auto", "--boot", "--boot-progress", *tick_limit, "--quiet", "--error-sites", *args.extra]
     logs = Path(args.logs)
     logs.mkdir(parents=True, exist_ok=True)
     out_path, err_path = logs / "stdout.txt", logs / "stderr.txt"
@@ -166,6 +169,9 @@ def main():
         proc.wait()
     for t in threads:
         t.join(timeout=5)
+    mc = state["mc"]
+    if code == 0 and not mc:
+        verdict, code = "MC initialization did not complete", 2
     wall = time.monotonic() - start
     print(f"result: {verdict}  ({wall:.0f} s, {state['errors']} runtime error lines)")
     if code == 0 and mc:

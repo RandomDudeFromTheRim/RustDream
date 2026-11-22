@@ -176,30 +176,35 @@ impl<'a> Vm<'a> {
         self.proc_paths.get(proc).and_then(|p| p.rsplit('/').next()).unwrap_or("")
     }
 
-    /// Whether `src` has the verb `proc`: its `verbs` list holds that proc, or
-    /// a verb of the same name that `proc` overrides or that overrides `proc`.
-    /// (rustyond's class `verbs` lists omit override entries that dd.exe lists,
-    /// see verbaccess probe, so an override is matched to its base verb.)
+    /// Whether `src` has a verb named like `proc` in its `verbs` list.
     pub(crate) fn object_has_verb(&self, src: Val, proc: usize) -> bool {
-        let Some(list) = self.field_by_name(src, "verbs").filter(|v| v.tag == 0x28) else {
-            return false;
-        };
-        let items = self.dmlists.borrow().get(list.data as usize).cloned().unwrap_or_default();
+        self.verb_to_run(src, proc).is_some()
+    }
+
+    /// The proc a client's call of verb `proc` on `src` runs. The engine keeps
+    /// only the sent proc's name and runs the first entry of that name in src's
+    /// own `verbs` list (MobCommand, Value_FindProcByName), whatever its class;
+    /// new verbs go to the front there, so the most recently added one wins, and
+    /// with no such entry nothing runs. rustyond appends, so the newest is the
+    /// last. rustyond's compiled class `verbs` lists also omit override entries
+    /// dd.exe lists (verbaccess probe), so the entry's override on src's type,
+    /// if there is one, is what dd.exe's list would hold and what runs.
+    pub(crate) fn verb_to_run(&self, src: Val, proc: usize) -> Option<usize> {
+        let list = self.field_by_name(src, "verbs").filter(|v| v.tag == 0x28)?;
         let name = self.verb_name(proc);
-        let class = self.verb_class(proc);
-        items.iter().filter(|v| v.tag == 0x26).any(|v| {
-            let other = v.data as usize;
-            if other == proc {
-                return true;
-            }
-            if self.verb_name(other) != name {
-                return false;
-            }
-            match (class, self.verb_class(other)) {
-                (Some(a), Some(b)) => self.class_inherits(a, b) || self.class_inherits(b, a),
+        let entry = self.lists().items(list.data).into_iter().rev()
+            .filter(|v| v.tag == 0x26)
+            .map(|v| v.data as usize)
+            .find(|&other| self.verb_name(other) == name)?;
+        let overrider = (src.tag == 0x29)
+            .then(|| self.dispatch_classes(src))
+            .flatten()
+            .and_then(|class| self.class_method(class, name))
+            .filter(|&found| match (self.verb_class(found), self.verb_class(entry)) {
+                (Some(a), Some(b)) => a != b && self.class_inherits(a, b),
                 _ => false,
-            }
-        })
+            });
+        Some(overrider.unwrap_or(entry))
     }
 
     /// The atoms a range clause covers for `usr`. `None` means every atom
@@ -297,14 +302,9 @@ impl<'a> Vm<'a> {
         // `in usr` and `in world` mean their contents.
         let clause = if !equals && clause.kind == src_kind::USR { RangeClause::usr_contents() } else { clause };
         let candidates = self.range_clause_items(clause, usr);
-        let class = self.verb_class(proc);
-        let usable = |v: Val| {
-            v.tag == 0x29
-                && class.is_none_or(|c| {
-                    self.objects.borrow().get(v.data as usize).is_some_and(|slot| self.class_inherits(slot.class_id, c))
-                })
-                && self.object_has_verb(v, proc)
-        };
+        // The engine tests src against the sent proc's src setting and then
+        // looks the verb up by name in src's verbs; src's type plays no part.
+        let usable = |v: Val| v.tag == 0x29 && self.object_has_verb(v, proc);
         pick_src(equals, candidates.as_deref(), sent, usable)
     }
 

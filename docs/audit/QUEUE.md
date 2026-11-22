@@ -9,8 +9,8 @@ decompiled C in `ghidra/raw/`, so read it first.
 
 ## Live, served TG on the integrated build (top priority)
 - The whole map is washed out white, as if fully lit. Likely TG's lighting planes: plane
-  masters with blend modes, render targets and filters; filters (0x0026 bit 0x800) are not
-  sent (see "0x0026 appearance record review" item 2). Confirm with a dd.exe capture.
+  masters with blend modes, render targets and filters. Filters (0x0026 bit 0x800) are sent
+  since the contributor merge of 2026-11-22; recheck live on TG before looking further.
 - Player mobs are invisible (also before this push). Likely human sprites built from
   overlays and KEEP_TOGETHER render targets; check what the mob's 0x0026 records carry.
 
@@ -49,12 +49,17 @@ decompiled C in `ghidra/raw/`, so read it first.
 - step_away / walk_away max 0 -> world-derived value (probably world.view+1?), rustyond hardcodes 5. Probe with world.view = 7.
 - Most world/map helpers were implemented from probes; read their source (view family first, `vision.rs` line of sight and lighting).
 
-## Dispatch bug (network integrator)
-- A type declaring `proc/x` and overriding it later on the same type: dd.exe uses the last definition, rustyond the first (TG markings_bodypart_overlay.dm get_accessory; 40 [crash] lines at boot).
+## Left open by the contributor merge (2026-11-22)
+- Tag lookup walks every object (`client.rs` `locate_by_tag`), for `locate(tag)` and now also for a Topic href's `[tag]` or `src=[tag]`. The engine keeps an index: a two-way tree keyed by the interned tag string, updated by SetTag on every tag write by an atom, datum or client (an empty tag unregisters it) and on deletion. Which object wins when two share a tag is not read yet (the tree insert, FUN_10229c50).
+- A bare `src=tag` in a Topic href (no brackets) gives a null hsrc on the engine (LocateTextRef needs a `]`); not probed.
+- `animate()` of filter vars reaches clients as the end state; the engine sends an interpolated animate frame (SetSrc_Animate).
+- Verb definitions (`0x0011`) go out at login for `/verb/` procs, categorised or 0x20-flagged procs and compiled class verbs lists; the engine sends them lazily for any proc in a sent appearance's verbs (ServerSendAppearanceMsg -> ServerSendVerbMsg).
+- No dd.exe byte capture of filter records yet; HUD/screen objects keep their pixel offsets in their appearance (unchecked against the source).
+- No live TG Topic href check; the engine-level path is checked by `tests/live/topic_ref.py`.
+- A damaged savefile whose first use is a read (savefileedge T19) is read-only on both engines when no backup exists. When `<name>_bad_000.sav`/`.txt` already exist, dd.exe recovers it (backs it up under the next free number) and later writes succeed, while rustyond stays read-only. Read the engine's recovery condition (`savefile_vm.rs` `resolve_damage`).
 
 ## 0x0026 appearance record review (Sonnet reviewer, 11158cf as merged in a91d10a) — 7 blocking
 1. Boot map records (wire.rs put_visual) send template tails; visual_key ignores tail vars -> atoms differing only in plane/colour/pixel_x share an appid. Build boot records via fill_live_record + live_record_body; key by encoded body.
-2. Filters (0x800) never sent; FilterRecord::write is byte-correct (Fugue misframes 0x4000). Missing: DM param -> slot map and filter type numbers.
 3. live_word: luminosity bits 3-5 never set (DD writes both payload and word bits, clamp 0..7; negative -> 0xffffffff in second flag word).
 4. live_word / map_appearance_body: visible bit 0x4 not cleared when invisibility > 0 (HUD path does it). Ghosts etc.
 5. hud_number drops explicit 0 (plane/pixel/glide/blend fall back to class default). Use number_any; fix materialisation.

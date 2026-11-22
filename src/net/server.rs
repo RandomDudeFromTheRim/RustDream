@@ -18,7 +18,7 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    client_pixel_offset, eye_state_for_vm, live_object_kind, map_appearance_body,
+    eye_state_for_vm, live_object_kind, map_appearance_body,
     screen_appearance_body, EyeState, LiveOverlays, SelfRec, Viewport,
     WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
@@ -1632,13 +1632,31 @@ impl Server {
     }
 
     /// Resolve the table refs one input command names, against what this
-    /// connection holds. Unknown refs are simply absent from the map.
+    /// connection holds or what an atom-table poll just re-bound. Unknown refs
+    /// are simply absent from the map.
     fn client_ref_map(&self, idx: usize, wanted: &[(u8, u32)]) -> WireRefMap {
         let mut map = WireRefMap::new();
         let Some(c) = self.clients.get(idx) else { return map };
+        let world = self.world.as_ref();
         for &(kind, reference) in wanted {
             let Some(table) = Table::for_input_kind(kind) else { continue };
-            if let Some(object) = c.resolve_ref(table, reference) {
+            let mut object = c.resolve_ref(table, reference);
+            if object.is_none() {
+                // `answer_poll` sends a 0x0009/0x0024 bind for any ref the world
+                // still owns, even when this connection no longer holds the map
+                // record. A right-click verb on such a cached atom names that
+                // ref, so it must resolve here instead of arriving as null.
+                if let Some(world) = world {
+                    object = world.refs.owner(table, reference);
+                    if object.is_none()
+                        && table == Table::Mob
+                        && world.refs.is_reserved(Table::Mob, reference)
+                    {
+                        object = c.self_mob;
+                    }
+                }
+            }
+            if let Some(object) = object {
                 map.insert((table, reference), object);
             }
         }
@@ -1783,7 +1801,7 @@ impl Server {
         view.eye = target.eye;
         if let Some(mut eye) = eye_state_for_vm(vm, target.mob, world.view_mode) {
             if let Some(client) = c.vm_client {
-                eye.pixel = client_pixel_offset(vm, client);
+                eye.pixel = super::wire::pixel_offsets(vm, client);
             }
             view.eye_state = eye;
         }
@@ -1852,7 +1870,7 @@ impl Server {
             .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode))
             .map(|mut eye| {
                 if let Some(client) = client {
-                    eye.pixel = client_pixel_offset(vm, client);
+                    eye.pixel = super::wire::pixel_offsets(vm, client);
                 }
                 eye
             });
@@ -2123,6 +2141,7 @@ impl Server {
         let mut fresh = Vec::new();
         let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
         let dir = vm_dir(vm, object).unwrap_or(current.dir);
+        let pixel = super::wire::pixel_offsets(vm, object);
         let (appid, _, recycled) = world.intern_appearance(probe);
         for id in fresh {
             self.invalidate_appid(id);
@@ -2130,7 +2149,7 @@ impl Server {
         let Some(world) = self.world.as_mut() else { return };
         if appid == current.appid {
             world.release_appearance(appid);
-            if dir == current.dir {
+            if dir == current.dir && pixel == current.pixel {
                 return;
             }
         } else {
@@ -2139,6 +2158,7 @@ impl Server {
         world.objects.update(object, |o| {
             o.appid = appid;
             o.dir = dir;
+            o.pixel = pixel;
         });
         if recycled {
             self.invalidate_appid(appid);
@@ -2173,13 +2193,15 @@ impl Server {
             return;
         };
         let dir = vm_dir(vm, object).unwrap_or(2);
+        let pixel = super::wire::pixel_offsets(vm, object);
         if let Some(current) = world.objects.get(object) {
-            if (current.x, current.y, current.z, current.dir) != (x, y, z, dir) {
+            if (current.x, current.y, current.z, current.dir, current.pixel) != (x, y, z, dir, pixel) {
                 world.objects.update(object, |o| {
                     o.x = x;
                     o.y = y;
                     o.z = z;
                     o.dir = dir;
+                    o.pixel = pixel;
                 });
                 self.changed_objects.push(object);
             }
@@ -2193,7 +2215,7 @@ impl Server {
         }
         let Some(world) = self.world.as_mut() else { return };
         let (reference, key) = world.refs.ensure(Table::for_kind(kind), object);
-        world.objects.insert(WireObject { object_id: object, appid, x, y, z, dir, kind, reference, key });
+        world.objects.insert(WireObject { pixel, object_id: object, appid, x, y, z, dir, kind, reference, key });
         if recycled {
             self.invalidate_appid(appid);
         }
@@ -3111,6 +3133,7 @@ impl Server {
         // their sentinel-position inview records share the first 0x0008 frame.
         let hud_objects: Vec<WireObject> = c.hud.as_ref()
             .map(|hud| hud.placements.iter().map(|p| WireObject {
+                pixel: [0; 4],
                 object_id: p.object_id,
                 reference: p.ref_id,
                 key: p.key,
@@ -3164,7 +3187,7 @@ impl Server {
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(0x0037, &init_timing(snapshot.tick_ms, 10));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
-        if let Some(body) = snapshot.appearance_body(player_appid) {
+        if let Some(body) = c.identity_body.as_deref().or_else(|| snapshot.appearance_body(player_appid)) {
             let body = WireWorld::appearance_with_name(body, &display_key);
             c.send(S2C_APPEARANCE, &body);
             c.sent_appids.insert(player_appid);
@@ -3848,7 +3871,7 @@ mod tests {
     }
 
     fn vis_obj(object_id: u32, reference: u32, key: u16) -> WireObject {
-        WireObject { object_id, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference, key }
+        WireObject { pixel: [0; 4], object_id, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference, key }
     }
 
     fn vis_movable_holder(holder: u32, items: &[u32]) -> VisHolder {
@@ -3966,7 +3989,7 @@ mod tests {
         c.self_mob = Some(900);
         c.self_rec = SelfRec { reference: 4, key: 7 };
         c.identity_appid = Some(0x20);
-        let obj = WireObject { object_id: 501, appid: 0xffff, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference: 9, key: 1 };
+        let obj = WireObject { pixel: [0; 4], object_id: 501, appid: 0xffff, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference: 9, key: 1 };
         c.hold(Table::Obj, &obj);
         let frame = StatFrame {
             flags: 2 | 4 | 8,
@@ -4015,8 +4038,8 @@ mod tests {
         let (mut c, _peer) = loopback_client();
         c.self_mob = Some(900);
         c.self_rec = SelfRec { reference: 4, key: 7 };
-        let obj = WireObject { object_id: 501, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference: 4, key: 1 };
-        let mob = WireObject { object_id: 502, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x08, reference: 2, key: 2 };
+        let obj = WireObject { pixel: [0; 4], object_id: 501, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference: 4, key: 1 };
+        let mob = WireObject { pixel: [0; 4], object_id: 502, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x08, reference: 2, key: 2 };
         c.hold(Table::Obj, &obj);
         c.hold(Table::Mob, &mob);
         // Obj ref 4 and the self mob ref 4 are different atoms: lookups carry
@@ -4030,6 +4053,25 @@ mod tests {
         // A retracted record can no longer be named.
         assert_eq!(c.unhold(501), Some((Table::Obj, 4, 1)));
         assert_eq!(c.resolve_ref(Table::Obj, 4), None);
+    }
+
+    #[test]
+    fn poll_bound_refs_resolve_for_verbs() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        let (reference, _) = world.refs.ensure(Table::Obj, 903);
+        server.set_world(world);
+        let (c, _peer) = loopback_client();
+        server.clients.push(c);
+
+        // The client does not hold a map record for 903, but an atom-table poll
+        // re-bound its ref. A verb that names it still needs the VM object.
+        let map = server.client_ref_map(0, &[(1, reference)]);
+        assert_eq!(map.get(&(Table::Obj, reference)), Some(&903));
+        assert!(server.client_ref_map(0, &[(1, reference.wrapping_add(1000))]).is_empty());
     }
 
     pub(super) struct MockClient {
@@ -4131,7 +4173,7 @@ mod tests {
         // it (a header-less 0x0007), A gets nothing for its own mob.
         let (reference, key) = server.world.as_mut().unwrap().refs.ensure(Table::Mob, 900);
         assert_eq!(reference, ref_a);
-        server.world.as_mut().unwrap().objects.insert(WireObject {
+        server.world.as_mut().unwrap().objects.insert(WireObject { pixel: [0; 4],
             object_id: 900, appid: 3, x: 5, y: 5, z: 0, dir: 2, kind: 0x08, reference, key,
         });
         server.changed_objects.push(900);
@@ -4211,7 +4253,7 @@ mod tests {
         let place = |server: &mut Server, object: u32, x: u16| {
             let world = server.world.as_mut().unwrap();
             let (reference, key) = world.refs.ensure(Table::Obj, object);
-            world.objects.insert(WireObject {
+            world.objects.insert(WireObject { pixel: [0; 4],
                 object_id: object, appid: 3, x, y: 5, z: 0, dir: 2, kind: 0x09, reference, key,
             });
             server.changed_objects.push(object);
@@ -4270,7 +4312,7 @@ mod tests {
         // with the delay measured from the send time.
         let world = server.world.as_mut().unwrap();
         let (far_ref, _) = world.refs.ensure(Table::Obj, 951);
-        world.objects.insert(WireObject {
+        world.objects.insert(WireObject { pixel: [0; 4],
             object_id: 951, appid: 3, x: 200, y: 5, z: 0, dir: 2, kind: 0x09, reference: far_ref, key: 1,
         });
         server.send_animation_frames(vec![anim_input(951, &[(4, b"S", b"T")])], 10.0);

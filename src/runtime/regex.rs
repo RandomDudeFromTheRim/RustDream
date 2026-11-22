@@ -79,7 +79,7 @@ impl Vm<'_> {
         }
         let flags_value = flags;
         let flags = self.render_val(&flags);
-        let engine_pattern = translate_letter_classes(&pattern);
+        let engine_pattern = translate_pattern(&pattern);
         let engine = RegexBuilder::new(&engine_pattern)
             .case_insensitive(flags.contains('i'))
             .multi_line(flags.contains('m'))
@@ -363,26 +363,84 @@ impl Vm<'_> {
     }
 }
 
-// BYOND uses ASCII letters for these two escapes, including inside classes.
-fn translate_letter_classes(pattern: &str) -> String {
-    let mut translated = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
+/// Rewrite a DM pattern into the Rust regex dialect.
+///
+/// BYOND's class parser (the `[` case of its regex atom parser) differs from Rust's:
+/// a `]` or `-` right after `[` or `[^` is a literal member; `[`, `&` and `~` are plain
+/// characters, never a nested class or a set operation; a `-` is a range only between
+/// a member and a following character other than `]`, and a range ends the run, so the
+/// next `-` is literal. `\l`/`\L` use ASCII letters, inside classes too. A reversed
+/// range is a compile error in both dialects.
+fn translate_pattern(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars().peekable();
+    // Inside a class: whether the previous member can start a range.
+    let mut in_class = false;
+    let mut pending = false;
+    let escape = |out: &mut String, c: char| {
+        out.push('\\');
+        out.push(c);
+    };
     while let Some(c) = chars.next() {
         if c == '\\' {
-            match chars.next() {
-                Some('l') => translated.push_str("[A-Za-z]"),
-                Some('L') => translated.push_str("[^A-Za-z]"),
-                Some(escaped) => {
-                    translated.push('\\');
-                    translated.push(escaped);
-                }
-                None => translated.push('\\'),
+            let next = chars.next();
+            match next {
+                Some('l') => out.push_str("[A-Za-z]"),
+                Some('L') => out.push_str("[^A-Za-z]"),
+                Some(e) => escape(&mut out, e),
+                None => out.push('\\'),
             }
-        } else {
-            translated.push(c);
+            // A shorthand set cannot start a range; an escaped character can.
+            pending = in_class && !matches!(next, Some('d' | 'D' | 's' | 'S' | 'w' | 'W' | 'l' | 'L'));
+            continue;
+        }
+        if !in_class {
+            out.push(c);
+            if c == '[' {
+                in_class = true;
+                if chars.peek() == Some(&'^') {
+                    out.push(chars.next().unwrap_or('^'));
+                }
+                if let Some(&first @ (']' | '-')) = chars.peek() {
+                    chars.next();
+                    escape(&mut out, first);
+                }
+                pending = out.ends_with("\\]") || out.ends_with("\\-");
+            }
+            continue;
+        }
+        match c {
+            ']' => {
+                in_class = false;
+                out.push(']');
+            }
+            '-' if pending && !matches!(chars.peek(), None | Some(']')) => {
+                out.push('-');
+                // The range end is one character (or an escape); it closes the run.
+                match chars.next() {
+                    Some('\\') => {
+                        out.push('\\');
+                        if let Some(e) = chars.next() {
+                            out.push(e);
+                        }
+                    }
+                    Some(e @ ('[' | '-' | '&' | '~')) => escape(&mut out, e),
+                    Some(e) => out.push(e),
+                    None => {}
+                }
+                pending = false;
+            }
+            '[' | '-' | '&' | '~' => {
+                escape(&mut out, c);
+                pending = true;
+            }
+            _ => {
+                out.push(c);
+                pending = true;
+            }
         }
     }
-    translated
+    out
 }
 
 fn advance(text: &str, byte: usize) -> usize {

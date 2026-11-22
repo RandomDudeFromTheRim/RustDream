@@ -380,8 +380,10 @@ impl<'a> Vm<'a> {
             v.tag == 0x28 && !f.lists().is_alist(v.data)
         } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             self.is_object_type(f, v, ty)
+        } else if let Some(matched) = self.istype_instance_or_appearance(f, v, ty) {
+            matched
         } else {
-            v.tag != 0
+            false
         }
     }
 
@@ -525,7 +527,7 @@ impl<'a> Vm<'a> {
                 Err(super::native::NativeError::Load(_) | super::native::NativeError::MissingFunction { .. })
             )
         {
-            return Err("The specified procedure could not be found.".into());
+            return Err(super::native::missing_procedure_error());
         }
         let result = if let Ok(text) = native_result {
             Val { tag: 0x06, data: self.alloc_string(text) }
@@ -1261,8 +1263,7 @@ impl<'a> Vm<'a> {
                 }
                 0x148 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = format!("[0x{:x}]", ((v.tag as u32) << 24) | v.data);
-                    let id = self.alloc_string(text);
+                    let id = self.alloc_string(self.ref_text(v));
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x14e => {
@@ -2506,7 +2507,7 @@ impl<'a> Vm<'a> {
                 0x5b => {
                     let tp = stack.pop().unwrap_or(Val::null());
                     let found = if tp.tag == 0x06 {
-                        self.locate_text(f, &self.string_of(tp.data))
+                        self.locate_text(&self.string_of(tp.data))
                     } else {
                         self.locate_type(f, tp, WORLD)
                     };
@@ -2859,6 +2860,11 @@ impl<'a> Vm<'a> {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
+                                if let VarProxy::Obj(owner) = proxy {
+                                    let cache = f.cache.replace(Val::object(owner));
+                                    self.ensure_vis_field(f, idx.data);
+                                    f.cache.set(cache);
+                                }
                                 out = match proxy {
                                     VarProxy::Obj(owner) if idx.data == f.parent_type_id => self
                                         .root_parented_datum(f, owner)
@@ -3835,10 +3841,15 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                     }
-                    // `A.filters += filter(...)` stores copies (dd.exe).
-                    if op == 0x45 && self.is_filters_var(f, &var) && a.tag == 0x28 {
+                    // `A.filters += filter(...)` stores copies (dd.exe); `-=`
+                    // matches by identity, name, type and tag, or parameters.
+                    if matches!(op, 0x45 | 0x46) && self.is_filters_var(f, &var) && a.tag == 0x28 {
                         if let Some(owner) = field_target(f) {
-                            self.add_filters(f, owner as u32, a, b);
+                            if op == 0x45 {
+                                self.add_filters(f, owner as u32, a, b);
+                            } else {
+                                self.remove_filters(f, owner as u32, a, b);
+                            }
                             continue;
                         }
                     }
@@ -4045,7 +4056,7 @@ impl<'a> Vm<'a> {
                     }
                     argv.reverse();
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article));
+                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(v));
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -4114,7 +4125,7 @@ impl<'a> Vm<'a> {
                     argv.reverse();
                     let target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article));
+                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(v));
                     self.output(target, &out)?;
                 }
                 0x71 | 0x72 | 0x73 => {
@@ -4940,7 +4951,8 @@ impl<'a> Vm<'a> {
         Val::null()
     }
 
-    fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
+    pub(crate) fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
+        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             return false;
         }
         // A built-in datum (`/sound`, `/savefile`, ...) has no class id; its
@@ -4980,19 +4992,7 @@ impl<'a> Vm<'a> {
 
     /// True when the class is `/client` or derives from it.
     pub(crate) fn class_is_client(&self, class: u32) -> bool {
-        if class == super::state::BUILTIN_CLIENT_CLASS {
-            return true;
-        }
-        let mut class = class;
-        for _ in 0..64 {
-            if self.class_paths.get(class as usize).is_some_and(|p| p == "/client") {
-                return true;
-            }
-            let Some(&parent) = self.class_parents.get(class as usize) else { break };
-            if parent == class || parent == 0xFFFF { break; }
-            class = parent;
-        }
-        false
+        class == super::state::BUILTIN_CLIENT_CLASS || self.world.dir_set.is_client_class(class)
     }
 
     /// Resolve a `flick()` target to its object id and wire atom kind. Stock
@@ -5567,46 +5567,40 @@ impl<'a> Vm<'a> {
         Val { tag: 0x28, data: id }
     }
 
-    /// locate(text): a `[0x29......]` ref, a `[tag]` ref, or a bare tag.
-    fn locate_text(&self, f: &Frame, text: &str) -> Val {
-        if let Some(value) = text.strip_prefix("[0x").and_then(|s| s.strip_suffix(']'))
-            .and_then(|s| u32::from_str_radix(s, 16).ok())
-            && value >> 24 == 0x29
-        {
-            let id = value & 0x00ff_ffff;
-            if object_tag(f, id) != 0 {
-                return Val::object(id);
-            }
-        } else if let Some(tag) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            // TG's REF() returns a tag-backed ref such as
-            // `[mob_2540]` for objects with DF_USE_TAG. BYOND's
-            // locate() resolves those by matching the datum tag.
-            return self.locate_by_tag(f, tag);
-        } else {
-            // A bare tag string. `get_armor_by_type()` builds one
-            // with `replacetext("[type]", "/", "-")` and passes it
-            // to `locate()` unwrapped; dd.exe matches any datum
-            // whose `tag` var equals it. Without this branch every
-            // armor lookup returned null, so
-            // `get_armor().generate_new_with_multipliers(...)`
-            // ran on null.
-            return self.locate_by_tag(f, text);
-        }
-        Val::null()
+    /// istype(v, Type) where Type is an object instance (its class: TG's
+    /// isappearance() passes its magic /image instance) or an appearance (matches
+    /// /image values in dd.exe). None for any other Type.
+    pub(crate) fn istype_instance_or_appearance(&self, f: &Frame, v: Val, ty: Val) -> Option<bool> {
+        let class = match ty.tag {
+            0x29 => f.objects.borrow().get(ty.data as usize).map(|o| o.class_id),
+            super::appearance::APPEARANCE => self.world.dir_set.image_class(),
+            _ => return None,
+        };
+        let expected = class.map_or_else(Val::null, |class| Val { tag: 0x20, data: class });
+        Some(self.is_object_type(f, v, expected))
+    }
+
+    /// locate(text): a BYOND text ref, a `[tag]` ref, or a bare tag (TG's
+    /// `get_armor_by_type()` passes one unwrapped). `runtime/textref.rs`.
+    fn locate_text(&self, text: &str) -> Val {
+        self.locate_text_ref(text, true).0
     }
 
     fn locate_type(&self, f: &Frame, kind: Val, container: Val) -> Val {
         // locate(ref or tag) in container: the value it names, only when it is in
         // the container (OpenDream `Builtins/LocateIn.dm`; dd.exe, probe `worldfix`).
         if kind.tag == 0x06 {
-            let found = self.locate_text(f, &self.string_of(kind.data));
-            if found.tag != 0x29 {
+            let found = self.locate_text(&self.string_of(kind.data));
+            if found.tag == 0x00 {
                 return Val::null();
             }
+            // A text ref names a datum or a list. Both can appear in a plain
+            // list (TG's VV list links use list refs); only datums can appear
+            // in an atom's contents.
             let inside = match container {
                 WORLD => true,
                 Val { tag: 0x28, data } => f.list_items(data).iter().any(|item| val_eq(item, &found)),
-                Val { tag: 0x29, data } => {
+                Val { tag: 0x29, data } if found.tag == 0x29 => {
                     let contents = f.contents.borrow();
                     let direct = contents.get(data);
                     if object_tag(f, data) == 0x0b {
@@ -5875,10 +5869,14 @@ impl<'a> Vm<'a> {
         let value = if matches!(var, Var::Field(id) if id == self.transform_id)
             && let Some(owner) = field_target(f)
             && self.has_appearance_var(f, Val::object(owner as u32))
-            && let Some(m) = self.matrix_components(f, value)
-            && let Some(copy) = self.new_matrix(f, m)
         {
-            copy
+            if value.tag == 0 || (value.tag == 0x2a && value.as_f32() == 0.0) {
+                Val::object(self.shared_transform.get())
+            } else {
+                self.matrix_components(f, value)
+                    .and_then(|m| self.new_matrix(f, m))
+                    .unwrap_or(value)
+            }
         } else {
             value
         };
@@ -6075,6 +6073,10 @@ impl<'a> Vm<'a> {
         }
         let is_transform = matches!(var, Var::Field(id) if *id == self.transform_id);
         let out = get_var(f, var);
+        // A list that died with its owner reads as null (dd.exe, probe vislists).
+        if out.tag == 0x28 && f.lists().is_dead(out.data) {
+            return Ok(Val::null());
+        }
         if is_transform && out.tag == 0x29 && self.is_shared_transform(out.data)
             && let Some(copy) = self.copy_matrix_value(f, out)
         {

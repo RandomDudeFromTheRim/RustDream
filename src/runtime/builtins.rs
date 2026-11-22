@@ -241,10 +241,15 @@ impl<'a> Vm<'a> {
         let text = if matches!(marker, Some(0x15 | 0x16)) {
             text.trim_start_matches('\u{fffd}').trim_start_matches(['\u{15}', '\u{16}'])
         } else { &text };
-        // A name that starts with whitespace gets no article either (OpenDream
-        // Text/StringInterpolation3 against dd.exe: `\the` of "   " is "   ").
-        let proper = marker == Some(&0x15) || marker != Some(&0x16)
-            && text.chars().next().is_some_and(|c| c.is_uppercase() || c.is_whitespace());
+        // BYOND only inserts an article before alphabetic names it reads as
+        // improper. A leading digit or punctuation (the ticket statclick's
+        // dynamic "0" name is the live example), and leading whitespace
+        // (OpenDream Text/StringInterpolation3), are treated as proper, so even
+        // an explicit `\the`/`\a` prints them bare. `\improper` still overrides.
+        let first = text.chars().next();
+        let proper = marker == Some(&0x15)
+            || marker != Some(&0x16)
+                && first.is_some_and(|c| c.is_uppercase() || !c.is_alphabetic());
         if proper || text.is_empty() {
             return text.to_owned();
         }
@@ -266,6 +271,10 @@ impl<'a> Vm<'a> {
 
         if target.tag == 0x27 && target != CONSOLE_LOG {
             let path = self.resolve_path(&self.string_of(target.data));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("output to {}: {err}", path.display()))?;
+            }
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .map_err(|err| format!("output to {}: {err}", path.display()))?;
             file.write_all(&disk_text(text)).map_err(|err| format!("output to {}: {err}", path.display()))?;
@@ -1038,7 +1047,9 @@ impl<'a> Vm<'a> {
                         } else {
                             v.tag == 0x3b && v.data == 0
                         };
-                    } else if type_tags.contains(&ty.tag) || ty.tag == 0x29 {
+                    } else if let Some(matched) = self.istype_instance_or_appearance(f, v, ty) {
+                        return Some(Ok(Val::num(f32::from(u8::from(matched)))));
+                    } else if type_tags.contains(&ty.tag) {
                         let target = ty.data as usize;
                         let subj = if v.tag == 0x29 {
                             f.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize)
@@ -1061,7 +1072,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                     } else {
-                        ok = v.tag != 0x00;
+                        ok = false;
                     }
                     ok
                 }
@@ -1117,6 +1128,10 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
+        // A list that died with its owner acts as null (lists.rs `kill`).
+        if f.lists().is_dead(id) {
+            return Err(format!("Cannot execute null.{name}()."));
+        }
         if self.client_image_list_owner(id).is_some()
             && let Some(result) = self.client_images_method(name, id, argv, f)
         {

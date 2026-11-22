@@ -235,6 +235,10 @@ pub(crate) struct Lists<'a> {
     pub(crate) items: &'a RefCell<Vec<Vec<Val>>>,
     pub(crate) assoc: &'a RefCell<Vec<Assoc>>,
     pub(crate) alists: &'a RefCell<HashSet<u32>>,
+    /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
+    /// a held reference to one reads as null, its procs fail as on null, and
+    /// `locate()` no longer finds it. A bitset keeps the read-time test to a bit.
+    pub(crate) dead: &'a RefCell<Vec<u64>>,
     pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
     pub(crate) class_tags: &'a [u8],
 }
@@ -258,6 +262,31 @@ impl Lists<'_> {
 
     pub(crate) fn is_alist(&self, id: u32) -> bool {
         self.alists.borrow().contains(&id)
+    }
+
+    /// A list that exists and has not been killed.
+    pub(crate) fn is_live(&self, id: u32) -> bool {
+        (id as usize) < self.items.borrow().len() && !self.is_dead(id)
+    }
+
+    pub(crate) fn is_dead(&self, id: u32) -> bool {
+        self.dead.borrow().get(id as usize / 64).is_some_and(|word| word >> (id % 64) & 1 != 0)
+    }
+
+    /// The owner of this list went away: empty it and mark it dead.
+    pub(crate) fn kill(&self, id: u32) {
+        if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
+            items.clear();
+        }
+        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
+            *assoc = Assoc::default();
+        }
+        let mut dead = self.dead.borrow_mut();
+        let word = id as usize / 64;
+        if dead.len() <= word {
+            dead.resize(word + 1, 0);
+        }
+        dead[word] |= 1 << (id % 64);
     }
 
     fn ensure(&self, id: u32) {
@@ -514,6 +543,7 @@ impl Frame {
             items: &self.dmlists,
             assoc: &self.assoc,
             alists: &self.alist_ids,
+            dead: &self.world.dead_lists,
             objects: &self.objects,
             class_tags: &self.class_tags,
         }
@@ -526,6 +556,7 @@ impl Vm<'_> {
             items: &self.dmlists,
             assoc: &self.assoc,
             alists: &self.alist_ids,
+            dead: &self.world.dead_lists,
             objects: &self.objects,
             class_tags: &self.class_tags_rc,
         }

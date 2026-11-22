@@ -1,0 +1,13 @@
+/datum/dispatch_latest/proc/check()
+	return "first"
+
+/datum/dispatch_latest/check()
+	return "last:[..()]"
+
+/proc/dispatchlatest()
+	var/datum/D = new /datum/dispatch_latest
+	return call(D, "check")()
+
+/world/New()
+	text2file("dispatchlatest=[dispatchlatest()]", "oracle_dispatchlatest.txt")
+	shutdown()

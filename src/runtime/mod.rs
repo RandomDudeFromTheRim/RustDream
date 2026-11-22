@@ -33,6 +33,7 @@ mod spatial;
 mod state;
 pub(crate) mod statpanel;
 mod text;
+mod textref;
 mod vision;
 pub(crate) mod ticker;
 mod vis;

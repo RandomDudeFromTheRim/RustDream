@@ -86,26 +86,51 @@ pub(crate) struct DirSet {
     dir_id: u32,
     /// Per class: `/image`, `/mutable_appearance` or a subtype.
     image_classes: Vec<bool>,
+    image_class: Option<u32>,
+    /// Per class: `/client` or a subtype (`Vm::class_is_client`, `ref()` type 0x05).
+    client_classes: Vec<bool>,
     set: RefCell<HashSet<u32>>,
+}
+
+/// Per class: whether it or an ancestor has one of `roots` as its path.
+fn classes_under(class_paths: &[String], class_parents: &[u32], roots: &[&str]) -> Vec<bool> {
+    (0..class_paths.len())
+        .map(|class| {
+            let mut c = Some(class);
+            for _ in 0..64 {
+                let Some(id) = c else { return false };
+                if roots.contains(&class_paths[id].as_str()) {
+                    return true;
+                }
+                c = class_parents.get(id).copied().filter(|&p| p != 0xFFFF)
+                    .map(|p| p as usize).filter(|&p| p < class_paths.len() && p != id);
+            }
+            false
+        })
+        .collect()
 }
 
 impl DirSet {
     pub(crate) fn new(dir_id: u32, class_paths: &[String], class_parents: &[u32]) -> Self {
-        let image_classes = (0..class_paths.len())
-            .map(|class| {
-                let mut c = Some(class);
-                for _ in 0..64 {
-                    let Some(id) = c else { return false };
-                    if matches!(class_paths[id].as_str(), "/image" | "/mutable_appearance") {
-                        return true;
-                    }
-                    c = class_parents.get(id).copied().filter(|&p| p != 0xFFFF)
-                        .map(|p| p as usize).filter(|&p| p < class_paths.len());
-                }
-                false
-            })
-            .collect();
-        Self { dir_id, image_classes, set: RefCell::new(HashSet::new()) }
+        let image_classes = classes_under(class_paths, class_parents, &["/image", "/mutable_appearance"]);
+        let client_classes = classes_under(class_paths, class_parents, &["/client"]);
+        let image_class = class_paths.iter().position(|p| p == "/image").map(|c| c as u32);
+        Self { dir_id, image_classes, image_class, client_classes, set: RefCell::new(HashSet::new()) }
+    }
+
+    /// Whether the class is `/client` or a subtype of it.
+    pub(crate) fn is_client_class(&self, class_id: u32) -> bool {
+        self.client_classes.get(class_id as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether the class is `/image`, `/mutable_appearance` or a subtype.
+    pub(crate) fn is_image_class(&self, class_id: u32) -> bool {
+        self.image_classes.get(class_id as usize).copied().unwrap_or(false)
+    }
+
+    /// The `/image` class itself, if the DMB has one.
+    pub(crate) fn image_class(&self) -> Option<u32> {
+        self.image_class
     }
 
     /// Whether var `id` is `dir`.
@@ -120,7 +145,7 @@ impl DirSet {
         let record = match tag {
             0x08 | 0x09 => old != Some(new) && new.as_f32() != 0.0,
             0x0a | 0x0b => false,
-            _ => self.image_classes.get(class_id as usize).copied().unwrap_or(false),
+            _ => self.is_image_class(class_id),
         };
         if record {
             self.set.borrow_mut().insert(object);
@@ -202,17 +227,7 @@ impl<'a> Vm<'a> {
 
     /// `/image`, `/mutable_appearance` and their subtypes.
     pub(crate) fn is_image_family(&self, class_id: u32) -> bool {
-        let mut c = Some(class_id as usize);
-        for _ in 0..64 {
-            let Some(id) = c else { return false };
-            match self.class_paths.get(id).map(String::as_str) {
-                Some("/image" | "/mutable_appearance") => return true,
-                None => return false,
-                _ => {}
-            }
-            c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
-        }
-        false
+        self.world.dir_set.is_image_class(class_id)
     }
 
     fn is_mutable_appearance(&self, f: &Frame, v: Val) -> bool {

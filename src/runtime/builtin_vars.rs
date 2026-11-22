@@ -67,6 +67,14 @@ impl Vm<'_> {
 
     /// `D.vars[name] = value` (ListSet on a `vars` list): the same rules.
     pub(crate) fn builtin_vars_write(&self, f: &Frame, proxy: VarProxy, id: u32, value: Val) -> Result<bool, String> {
+        if let VarProxy::Obj(object) = proxy {
+            let cache = f.cache.replace(Val::object(object));
+            let result = self.vis_assign(f, &Var::Field(id), value);
+            f.cache.set(cache);
+            if matches!(result?, super::vis::VisWrite::Done) {
+                return Ok(true);
+            }
+        }
         let owner = match proxy {
             VarProxy::World => WORLD,
             VarProxy::Obj(object) => Val::object(object),

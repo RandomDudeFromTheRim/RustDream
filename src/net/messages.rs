@@ -1081,12 +1081,14 @@ pub fn parse_input(body: &[u8], wide: bool) -> Option<InputCommand> {
             let argc = r.u8()? as usize;
             let mut args = Vec::with_capacity(argc);
             for _ in 0..argc {
-                let tag = r.u8()?;
-                args.push(match tag {
-                    0x02 => VerbArg::Text(r.cstr_lossy()?),
-                    0x01 => VerbArg::Number(f32::from_bits(r.u32le()?)),
-                    0x03 => VerbArg::Atom { kind: tag, ref_id: 0, x: r.u16le()?, y: r.u16le()? },
-                    kind => VerbArg::Atom { kind, ref_id: r.u32le()?, x: 0, y: 0 },
+                // Verb arguments use the same tagged values as mouse commands:
+                // [0] is an atom ref, whose kind is a second byte. Reading the
+                // tag as the kind shifts every following byte by one and turns
+                // a valid obj ref into null on the VM side.
+                args.push(match read_mouse_value(&mut r)? {
+                    MouseValue::Text(text) => VerbArg::Text(text),
+                    MouseValue::Number(number) => VerbArg::Number(number),
+                    MouseValue::Atom { kind, ref_id, x, y } => VerbArg::Atom { kind, ref_id, x, y },
                 });
             }
             Some(InputCommand::Verb { id, src_kind, src_ref, args })
@@ -1324,6 +1326,32 @@ mod tests {
                     other => panic!("expected text, got {other:?}"),
                 }
             }
+            other => panic!("expected verb, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verb_input_atom_ref_layout() {
+        // dd.exe on the minimal right-click probe: one obj argument, ref 0.
+        let frame = [0x02, 0x00, 0x04, 0x00, 0x02, 0, 0, 0, 0, 0x01, 0x00, 0x01, 0, 0, 0, 0];
+        match parse_input(&frame, false).unwrap() {
+            InputCommand::Verb { args, .. } => match &args[0] {
+                VerbArg::Atom { kind, ref_id, x, y } => {
+                    assert_eq!((*kind, *ref_id, *x, *y), (1, 0, 0, 0));
+                }
+                other => panic!("expected atom ref, got {other:?}"),
+            },
+            other => panic!("expected verb, got {other:?}"),
+        }
+
+        // TG's obj argument names a live ref; the kind byte must not be read as
+        // the first byte of the u32.
+        let frame = [0x02, 0x00, 0x04, 0x00, 0x02, 0, 0, 0, 0, 0x01, 0x00, 0x01, 0x92, 0x20, 0, 0];
+        match parse_input(&frame, false).unwrap() {
+            InputCommand::Verb { args, .. } => match &args[0] {
+                VerbArg::Atom { kind, ref_id, .. } => assert_eq!((*kind, *ref_id), (1, 0x2092)),
+                other => panic!("expected atom ref, got {other:?}"),
+            },
             other => panic!("expected verb, got {other:?}"),
         }
     }

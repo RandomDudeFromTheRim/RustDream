@@ -417,39 +417,33 @@ fn topic_list_value(vm: &Vm<'_>, list: Val, key: &str) -> Option<String> {
         .map(|value| vm.string_of(value.data))
 }
 
-/// BYOND textual refs are `[0x29xxxxxx]`; anything after `]` is hsrc_command.
-fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
-    let rest = text.strip_prefix("[0x").or_else(|| text.strip_prefix("[0X"))?;
-    let end = rest.find(']')?;
-    let packed = u32::from_str_radix(&rest[..end], 16).ok()?;
-    if packed >> 24 != 0x29 {
-        return None;
-    }
-    let id = packed & 0x00ff_ffff;
-    if vm.objects.borrow().get(id as usize).is_none() {
-        return None;
-    }
-    Some((Val::object(id), rest[end + 1..].to_string()))
-}
-
-/// Build the undocumented `hsrc` and `hsrc_command` arguments. A leading
-/// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. Those
-/// are the only two the engine reads (Client_CallTopic); `_src_` aliases are the
-/// world's own business (TG's `/client/Topic` handles them).
-pub(crate) fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
+/// The arguments of `client.Topic()` for an href (Client_CallTopic): `href,
+/// href_list`, then `hsrc` when one is named, then `hsrc_command` when the href's
+/// leading ref named it. An href starting `[ref]` names hsrc through the same
+/// text-ref reader as `locate()` (any type id, or a `[tag]`), and the text after
+/// its first `]` is the command. Otherwise `src` in href_list is read the same way,
+/// with no command. `_src_` aliases are the world's own business (TG's
+/// `/client/Topic`). tests/live/topic_ref.py.
+pub(crate) fn topic_args(vm: &Vm<'_>, href: Val, href_list: Val) -> Vec<Val> {
+    let text = vm.string_of(href.data);
+    let leading = params_decode(text.strip_prefix('?').unwrap_or(&text));
     let mut hsrc = Val::null();
-    let mut command = String::new();
-    let leading = href.strip_prefix('?').unwrap_or(href);
-    if let Some((target, rest)) = topic_ref_value(vm, &params_decode(leading)) {
-        hsrc = target;
-        command = rest;
-    } else if let Some(src) = topic_list_value(vm, href_list, "src")
-        && let Some((target, rest)) = topic_ref_value(vm, &src)
-    {
-        hsrc = target;
-        command = rest;
+    let mut command = None;
+    if leading.starts_with('[') && let Some(end) = leading.find(']') {
+        hsrc = vm.locate_text_ref(&leading, false).0;
+        if hsrc.tag != 0 {
+            command = Some(Val { tag: 0x06, data: vm.alloc_string(leading[end + 1..].to_string()) });
+        }
     }
-    (hsrc, Val { tag: 0x06, data: vm.alloc_string(command) })
+    if hsrc.tag == 0 && let Some(src) = topic_list_value(vm, href_list, "src") {
+        hsrc = vm.locate_text_ref(&src, false).0;
+    }
+    let mut args = vec![href, href_list];
+    if hsrc.tag != 0 {
+        args.push(hsrc);
+        args.extend(command);
+    }
+    args
 }
 
 /// Deliver c2s `0x0081` topics to the real DMB `/client/Topic`. `src` is the
@@ -473,18 +467,18 @@ fn dispatch_topics(
         let proc = class.and_then(|class| vm.class_method(class, "Topic"));
         let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
         let href_list = vm.params2list(&topic.href);
-        let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list);
+        let args = topic_args(vm, href, href_list);
         if net::trace("ui") {
+            let hsrc = args.get(2).copied().unwrap_or(Val::null());
             eprintln!(
                 "[topic] client={} proc={} href={:?} hsrc={} cmd={:?}",
                 client_id,
                 proc.and_then(|proc| vm.proc_paths.get(proc)).map_or("<built-in>", String::as_str),
                 topic.href,
                 if hsrc.tag == 0x29 { hsrc.data as i64 } else { -1 },
-                vm.string_of(hsrc_command.data),
+                args.get(3).map(|cmd| vm.string_of(cmd.data)),
             );
         }
-        let args = vec![href, href_list, hsrc, hsrc_command];
         let result = match proc {
             Some(proc) => vm.call_as(proc, args, 0, client, player),
             // No DM override: the built-in redirects to `hsrc.Topic()`.
@@ -506,7 +500,6 @@ fn run_commands(
     vm: &Vm<'_>,
     server: &mut net::server::Server,
     ready: Vec<commands::Command>,
-    verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
     if ready.is_empty() {
         return;
@@ -514,7 +507,7 @@ fn run_commands(
     for command in ready {
         match command {
             commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
-            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server, verb_proc_ids),
+            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
         }
     }
     vm.drain();
@@ -671,7 +664,6 @@ fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbInvocation>,
     server: &net::server::Server,
-    verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
     for verb in verbs {
         let Some(client_id) = server.vm_client_for(verb.connection) else {
@@ -688,10 +680,9 @@ fn dispatch_verbs(
             eprintln!("[verb] id={} outside DMB proc table", verb.id);
             continue;
         };
-        if !verb_proc_ids.contains(&proc_id) {
-            eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
-            continue;
-        }
+        // Any proc can be a verb: the engine checks no flag, category or path,
+        // only that src (or the client) has it in `verbs` (MobCommand runs it by
+        // name from src's verbs list), which `resolve_verb_src` enforces.
         let sent_src = verb_ref_val(
             vm,
             verb.src_kind,
@@ -762,7 +753,13 @@ fn dispatch_verbs(
                 verb.client, verb.id, verb.src_kind, verb.src_ref, player.tag
             );
         }
-        match vm.call_as(proc_id, args, 0, src, player) {
+        // The checks above use the sent proc's settings; what runs is src's own
+        // verb of that name (MobCommand calls it by name on src).
+        let Some(run) = vm.verb_to_run(src, proc_id) else {
+            eprintln!("[verb] client={} id={} {path}: src has no verb of that name", verb.client, verb.id);
+            continue;
+        };
+        match vm.call_as(run, args, 0, src, player) {
             Ok(_) => {}
             Err(error) => eprintln!("[verb] {path} error: {error}"),
         }
@@ -2179,10 +2176,11 @@ fn run() {
     // proc paths. A proc path `/mob/verb/foo` belongs to the `/mob` class.
     let mut verb_groups: HashMap<&str, Vec<u32>> = HashMap::new();
     for (i, path) in proc_paths.iter().enumerate() {
-        if let Some((owner, _)) = path.rsplit_once("/verb/") {
-            if !owner.is_empty() {
-                verb_groups.entry(owner).or_default().push(i as u32);
-            }
+        // Only `/verb/` procs seed a class's compiled verbs. A `/client/proc`
+        // becomes a verb only through `verbs += ...` (TG's admin verbs).
+        let owner = path.rsplit_once("/verb/").map(|(owner, _)| owner);
+        if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
+            verb_groups.entry(owner).or_default().push(i as u32);
         }
     }
     if let Some(l) = &layout {
@@ -3155,6 +3153,8 @@ fn run() {
             ..Default::default()
         },
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
+        dead_lists: Default::default(),
+        lent_ids: Default::default(),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -3164,18 +3164,43 @@ fn run() {
     // TG declares many verbs as ordinary procs with `set category = "..."`, so
     // path matching alone misses them. DMB proc metadata carries the category
     // for every verb; use both sources to build the client's verb table.
-    let verb_proc_ids: std::collections::HashSet<usize> = proc_infos
+    let mut verb_proc_ids: std::collections::HashSet<usize> = proc_infos
         .iter()
         .enumerate()
         .filter(|(i, info)| {
             proc_paths.get(*i).is_some_and(|p| p.contains("/verb/"))
                 || strings.get(info.verb_cat as usize).is_some_and(|s| !s.is_empty())
+                // Proc flag 0x20 is `set category = null` (hidden from the
+                // panels, still in right-click menus; 0x40 is `popup_menu = 0`).
+                // Such a proc can still be added to `verbs`, so the client needs
+                // its definition. Defining a verb is not giving it to anyone:
+                // dispatch still requires it in src's `verbs`.
+                || info.flags & 0x20 != 0
         })
         .map(|(i, _)| i)
         .collect();
+    // A proc named in a compiled class `verbs` list is a verb of that class
+    // whatever its path (the engine builds an object's initial verbs from the
+    // class verb arrays, MakeProtoObjAppearance). Those lists are DMB list ids
+    // recorded in `list_defaults`; their procs need definitions too.
+    if verbs_id != 0xFFFF {
+        for fields in &list_defaults {
+            if let Some(&(_, list_id)) = fields.iter().find(|(field, _)| *field == verbs_id) {
+                for &item in lists.get(list_id as usize).into_iter().flatten() {
+                    let id = item as usize;
+                    if id < proc_infos.len() {
+                        verb_proc_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
     let mut proc_index = HashMap::new();
+    let mut previous_by_name = HashMap::new();
     let previous_proc: Vec<_> = proc_paths.iter().enumerate().map(|(i, path)| {
-        let previous = proc_index.insert(path.clone(), i);
+        proc_index.insert(path.clone(), i);
+        let name = path.replace("/proc/", "/").replace("/verb/", "/");
+        let previous = previous_by_name.insert(name, i);
         if path.starts_with('/') { previous } else { None }
     }).collect();
     let mut type_ranks = HashMap::new();
@@ -3529,7 +3554,7 @@ fn run() {
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         let ready = commands.take_ready();
-                        run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                        run_commands(&vm, &mut server, ready);
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
@@ -3670,7 +3695,7 @@ fn run() {
                         }
                     }
                     let ready = commands.take_ready();
-                    run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                    run_commands(&vm, &mut server, ready);
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
