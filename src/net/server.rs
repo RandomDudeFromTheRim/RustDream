@@ -333,6 +333,9 @@ struct Client {
     /// client's own list, so a client that missed an entry would number every
     /// later resource one short.
     res_sent: usize,
+    /// The login burst's resource list has gone out, so later entries reach
+    /// this connection as incremental `0x000e` frames.
+    res_listed: bool,
     transfers: HashMap<u32, Transfer>,
     sent_refresh: bool,
     vm_bound: bool,
@@ -445,6 +448,7 @@ impl Client {
             key: None,
             seq: 1,
             res_sent: 0,
+            res_listed: false,
             transfers: HashMap::new(),
             sent_refresh: false,
             vm_bound: false,
@@ -2623,27 +2627,62 @@ impl Server {
     /// connected (tgui's bundle for every client after the first).
     pub fn send_browse_rsc(&mut self, targets: &[u32], ordinal: u32, name: &str) {
         let body = browse_rsc(&[(ordinal, name)]);
-        let statics = &self.config.resources;
-        let dynamics = &self.dynamic_resources;
-        let total = statics.len() + dynamics.len();
+        self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
             if c.phase != Phase::Active {
                 continue;
             }
             if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
-                if c.res_sent < total {
-                    let missing: Vec<(u32, u8)> = statics.iter().chain(dynamics)
-                        .skip(c.res_sent)
-                        .map(|r| (r.id, r.kind))
-                        .collect();
-                    for chunk in missing.chunks(1000) {
-                        c.send(S2C_RESLIST, &res_list(chunk));
-                    }
-                    c.res_sent = total;
-                }
                 c.send(S2C_BROWSE_RSC, &body);
             }
         }
+    }
+
+    /// Send each listed connection (`targets` names VM `/client`s; empty means
+    /// all) the resource-list entries it has not seen, as incremental `0x000e`
+    /// frames. A connection still in its login sequence gets them too once its
+    /// burst's list went out, so its first map can name a resource made while
+    /// `Login()` ran.
+    fn catch_up_resource_lists(&mut self, targets: &[u32]) {
+        let statics = &self.config.resources;
+        let dynamics = &self.dynamic_resources;
+        let total = statics.len() + dynamics.len();
+        for c in &mut self.clients {
+            let listed = c.phase == Phase::Active || (c.phase == Phase::AwaitingLogin && c.res_listed);
+            if !listed || c.res_sent >= total {
+                continue;
+            }
+            if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
+                let missing: Vec<(u32, u8)> = statics.iter().chain(dynamics)
+                    .skip(c.res_sent)
+                    .map(|r| (r.id, r.kind))
+                    .collect();
+                for chunk in missing.chunks(1000) {
+                    c.send(S2C_RESLIST, &res_list(chunk));
+                }
+                c.res_sent = total;
+            }
+        }
+    }
+
+    /// Give every run-time icon the VM's appearances started using an ordinal
+    /// in the resource list, and send the new entries to the clients before any
+    /// appearance that names one goes out. The bytes are the icon's rendered
+    /// DMI (kind 3); the engine sends a short DDMI operation string instead when
+    /// it can (IconMath::SaveIcon), which rustyond does not build yet.
+    pub fn declare_vm_resources(&mut self, vm: &Vm<'_>) {
+        let pending = vm.icon_store.take_client_pending();
+        if pending.is_empty() {
+            return;
+        }
+        for (id, data) in pending {
+            let mut file = ResourceFile::new("", data);
+            file.kind = 3;
+            let ordinal = self.resource_ordinal(file.id)
+                .unwrap_or_else(|| self.add_dynamic_resource(&file));
+            vm.icon_store.set_client_ordinal(id, ordinal);
+        }
+        self.catch_up_resource_lists(&[]);
     }
 
     /// s2c 0x00a9 winget/winexists query; the client's answer resumes the parked
@@ -3032,11 +3071,13 @@ impl Server {
             let hub_flags = skin_hub_flags(&self.config.hub);
             c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, hub_flags));
         }
-        let res_entries: Vec<(u32, u8)> = self.config.resources.iter().map(|r| (r.id, r.kind)).collect();
+        let res_entries: Vec<(u32, u8)> = self.config.resources.iter().chain(&self.dynamic_resources)
+            .map(|r| (r.id, r.kind)).collect();
         let verb_frames = self.config.verb_frames.clone();
         // A reboot re-handshake starts the client's list over, so reset even
         // when there is no static list.
         self.clients[idx].res_sent = res_entries.len();
+        self.clients[idx].res_listed = true;
         if !res_entries.is_empty() {
             let c = &mut self.clients[idx];
             // Split large lists so each frame stays well below the extended-escape threshold.
