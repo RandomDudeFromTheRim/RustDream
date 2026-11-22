@@ -4987,19 +4987,7 @@ impl<'a> Vm<'a> {
 
     /// True when the class is `/client` or derives from it.
     pub(crate) fn class_is_client(&self, class: u32) -> bool {
-        if class == super::state::BUILTIN_CLIENT_CLASS {
-            return true;
-        }
-        let mut class = class;
-        for _ in 0..64 {
-            if self.class_paths.get(class as usize).is_some_and(|p| p == "/client") {
-                return true;
-            }
-            let Some(&parent) = self.class_parents.get(class as usize) else { break };
-            if parent == class || parent == 0xFFFF { break; }
-            class = parent;
-        }
-        false
+        class == super::state::BUILTIN_CLIENT_CLASS || self.world.dir_set.is_client_class(class)
     }
 
     /// Resolve a `flick()` target to its object id and wire atom kind. Stock

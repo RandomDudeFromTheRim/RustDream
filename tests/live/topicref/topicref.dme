@@ -30,5 +30,6 @@ var/datum/target/target
 /client/Topic(href, href_list, hsrc)
 	var/cmd = length(args) >= 4 ? args[4] : "(none)"
 	tr("client Topic case=[href_list["case"]] hsrc=[hsrc == global.target ? "target" : (isnull(hsrc) ? "null" : "other")] cmd=[cmd]")
+	tr("client ref type=[copytext(ref(src), 1, 5)] usr ref type=[copytext(ref(usr), 1, 5)]")
 	..()
 	tr("done case=[href_list["case"]]")
