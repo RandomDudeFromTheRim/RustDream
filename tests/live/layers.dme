@@ -4,8 +4,8 @@
 
 /world
 	name = "Layer Test"
-	maxx = 9
-	maxy = 9
+	maxx = 19
+	maxy = 19
 	view = 4
 	turf = /turf/floor
 	mob = /mob/player
@@ -23,6 +23,12 @@
 	icon = 'live.dmi'
 	icon_state = "npc"
 	layer = 10
+
+/obj/multiply
+	icon = 'live.dmi'
+	icon_state = "npc"
+	blend_mode = BLEND_MULTIPLY
+	layer = 11
 
 /mob/player
 	icon = 'live.dmi'
@@ -42,3 +48,4 @@
 	var/obj/box/lower = new(locate(6, 5, 1))
 	lower.plane = -1
 	new /obj/cover(locate(5, 5, 1))
+	new /obj/multiply(locate(7, 5, 1))

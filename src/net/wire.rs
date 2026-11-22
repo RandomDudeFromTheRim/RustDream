@@ -72,6 +72,7 @@ struct VisualExtra {
 
 #[derive(Clone, Debug)]
 pub struct WireObject {
+    pub pixel: [i16; 4],
     pub object_id: u32,
     pub appid: u32,
     pub x: u16,
@@ -1156,6 +1157,11 @@ fn clamp_i16(v: f32) -> i16 {
 /// Fill an appearance record's text fields, word and variable tail from the
 /// live atom. A var that is not set anywhere (own field or class default)
 /// keeps the record's template value, which is that var's built-in default.
+pub fn pixel_offsets(vm: &Vm<'_>, id: u32) -> [i16; 4] {
+    ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
+        .map(|name| number_any(vm, id, name).map_or(0, clamp_i16))
+}
+
 fn fill_live_record(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, record: &mut AppearanceRecord) {
     record.suffix = text_any(vm, id, "suffix");
     let text = text_any(vm, id, "text");
@@ -1200,7 +1206,7 @@ fn fill_live_record(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, record: &m
         Some(ColorValue::Plain(c)) => v.color = c,
         None => v.color = rgba,
     }
-    if let Some(n) = own_number(vm, id, "blend_mode") {
+    if let Some(n) = number_any(vm, id, "blend_mode") {
         v.blend_mode = n.clamp(0.0, 255.0) as u8;
     }
     if let Some(n) = hud_number(vm, id, "plane") {
@@ -1431,13 +1437,6 @@ impl<'a, 'b> Builder<'a, 'b> {
         appid
     }
 
-    /// The overlay and underlay lists of atom `id`, interning their bodies.
-    fn layered_for(&mut self, id: u32) -> Layered {
-        let (vm, resources) = (self.vm, self.resources);
-        layered_ids(vm, resources, Val::object(id), self)
-    }
-
-
     /// `opaque` sets bit 0 of the appearance word: DreamSeeker computes line
     /// of sight from it. `aflags` is the class word DD compiled into the DMB;
     /// atom appearances start from it instead of the captured template.
@@ -1498,25 +1497,6 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         self.sent_appids.insert(appid);
         appid
-    }
-
-    fn register_visual(
-        &mut self,
-        kind: u8,
-        name: String,
-        icon: u32,
-        icon_state: String,
-        dir: u8,
-        layer: f32,
-        verbs: &[u16],
-        visible: bool,
-        extra: &VisualExtra,
-        aflags: Option<u32>,
-        layered: &Layered,
-    ) -> u32 {
-        let key = Self::visual_key(kind, &name, icon, &icon_state, dir, layer, extra, layered);
-        let appid = self.by_key.get(&key).copied().unwrap_or_else(|| self.alloc_appid());
-        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible, extra, aflags, layered)
     }
 
     /// Appearance 0 is the implicit default `/turf`. Stock only puts its
@@ -1684,32 +1664,13 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(&appid) = self.by_object.get(&id) {
             return appid;
         }
-        let objects = self.vm.objects.borrow();
-        let Some(slot) = objects.get(id as usize) else { return 0xffff };
-        let tag = self.vm.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0x20);
-        let class_flags = self.vm.class_flags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
-        let kind = visual_kind(self.vm, slot.class_id, tag);
-        // Structural reads must use every interned id for a built-in name, not
-        // the first one: DMBs can intern `icon` more than once, and a mapped turf
-        // with the wrong id would get icon 0xffff and render as empty space.
-        let mut name = text_of(self.vm, field_any(self.vm, id, "name"));
-        if name.is_empty() {
-            name = self.vm.class_paths.get(slot.class_id as usize)
-                .and_then(|p| p.rsplit('/').next())
-                .unwrap_or("object")
-                .to_string();
-        }
-        let icon = self.icon_ordinal(field_any(self.vm, id, "icon"));
-        let icon_state = text_of(self.vm, field_any(self.vm, id, "icon_state"));
-        let dir = num_of(field_any(self.vm, id, "dir"), 2.0) as u8;
-        let layer = num_of(field_any(self.vm, id, "layer"), default_layer(kind));
-        let verbs = verb_ids(self.vm, field_any(self.vm, id, "verbs"));
-        drop(objects);
-        let visible = self.visible_objects.contains(&id);
-        let extra = visual_extra(self.vm, id);
-        let layered = self.layered_for(id);
-        let aflags = (kind == 0x09).then_some(class_flags);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible, &extra, aflags, &layered);
+        let (vm, resources) = (self.vm, self.resources);
+        let Some(body) = map_appearance_body(vm, resources, id, 0, self) else {
+            return 0xffff;
+        };
+        // Initial publication and later updates must encode the same appearance.
+        // The complete body includes planes, colours, transforms and filters.
+        let appid = self.intern_layered(body);
         self.by_object.insert(id, appid);
         appid
     }
@@ -1886,7 +1847,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
                             continue;
                         }
                         let dir = num_of(field_any(vm, id, "dir"), 2.0) as u8;
-                        let item = WireObject {
+                        let item = WireObject { pixel: pixel_offsets(vm, id),
                             object_id: id,
                             reference: 0,
                             key: 0,
@@ -1907,7 +1868,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         }
     }
 
-    let mut player = player.unwrap_or_else(|| WireObject {
+    let mut player = player.unwrap_or_else(|| WireObject { pixel: [0; 4],
         // A preview mob in nullspace still names the body; it just has no tile.
         object_id: preview.filter(|&id| object_class_id(vm, id).is_some()).unwrap_or(0),
         reference: 0,
@@ -2161,6 +2122,15 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         aflags: Some(player_flags),
         ..Default::default()
     }).unwrap_or_else(|| world::APP_MOB.to_vec());
+    let player_body = if let Some(mut record) = AppearanceRecord::template(&player_body) {
+        fill_live_record(vm, resources, player.object_id, &mut record);
+        let layered = layered_ids(vm, resources, Val::object(player.object_id), &mut builder);
+        record.overlays = sort_layered(&layered.over, false);
+        record.underlays = sort_layered(&layered.under, true);
+        live_record_body(vm, &record)
+    } else {
+        player_body
+    };
     builder.appearances.push((player_appid, player_body));
     builder.sent_appids.insert(player_appid);
     let mut player_apps = HashMap::new();
@@ -3576,7 +3546,10 @@ fn record_frames(items: &[&WireObject]) -> Vec<Vec<u8>> {
             }
             w.u8(chunk.len() as u8);
             for o in chunk {
-                w.u32le(o.reference).u16le(o.key).u16le(0).u16le(0).u16le(0).u16le(0);
+                w.u32le(o.reference).u16le(o.key);
+                for offset in o.pixel {
+                    w.u16le(offset as u16);
+                }
             }
             w.u8(0).u8(0).u8(0).u8(0).u8(0);
             w.into_vec()
@@ -3732,7 +3705,7 @@ mod tests {
             view_h: 13,
             turf_appids: vec![0xffff; 144],
             area_appids: vec![(0, 1)],
-            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
@@ -3755,7 +3728,7 @@ mod tests {
             view_h: 17,
             turf_appids: vec![0xffff; 25 * 32],
             area_appids: vec![(0, 1)],
-            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
+            player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
             base_appid: 8,
             player_apps: HashMap::from([(DIR_SOUTH, 8)]),
             client_appid: 4,
@@ -3786,7 +3759,7 @@ mod tests {
             view_h: 15,
             turf_appids: vec![0xffff; 144],
             area_appids: vec![(0, 1)],
-            player: WireObject { object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
+            player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
             player_apps: HashMap::from([(DIR_SOUTH, 7)]),
             client_appid: 4,
@@ -3836,7 +3809,7 @@ mod tests {
             turf_area_index: Vec::new(),
             area_appids: Vec::new(),
             area_index: HashMap::new(),
-            player: WireObject {
+            player: WireObject { pixel: [0; 4],
                 object_id: 0, reference: 0, key: 1, appid: 0,
                 x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
             },
@@ -3875,7 +3848,7 @@ mod tests {
             // The stock 0x0020 capture carries an all-default-area run.
             turf_area_index: vec![0; 144],
             area_appids: vec![(0, 1)],
-            objects: ObjectIndex::from_objects(vec![WireObject {
+            objects: ObjectIndex::from_objects(vec![WireObject { pixel: [0; 4],
                 object_id: 1,
                 reference: 0,
                 key: 1,
@@ -3886,7 +3859,7 @@ mod tests {
                 dir: DIR_SOUTH,
                 kind: 0x09,
             }]),
-            player: WireObject { object_id: 0, reference: 0, key: 2, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
+            player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 2, appid: 8, x: 4, y: 5, z: 0, dir: DIR_SOUTH, kind: 0x08 },
             base_appid: 7,
             player_apps: HashMap::from([
                 (DIR_NORTH, 10),
@@ -3941,7 +3914,7 @@ mod tests {
 
     fn many(n: u32, kind: u8) -> Vec<WireObject> {
         (0..n)
-            .map(|i| WireObject {
+            .map(|i| WireObject { pixel: [0; 4],
                 object_id: 1000 + i + u32::from(kind) * 10_000,
                 appid: 3,
                 x: (i % 20) as u16,

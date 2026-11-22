@@ -1,5 +1,34 @@
 # Runtime status (START HERE)
 
+## Voidcrew boot and movement fixes, 2026-11-22
+
+The i686 Rust target is installed. The Byondapi fixture now builds both oracle
+(32-bit DD) and runtime (64-bit Rustyond) DLLs and passes all 45 checks. Full
+differential validation after the dispatch fix reports 2,183 checks, 2,132 passes,
+zero failures, 51 N/A and no skipped fixtures. All 207 Rust tests pass.
+
+Proc lookup now chooses the latest same-type definition across the `/proc/name`
+and `/name` spellings and preserves its predecessor for `..()`. The new
+`dispatchlatest` oracle probe returns `last:first` in both engines. This corrects
+Voidcrew's overridden mapping path. The release reached MC at tick 3,760 in
+87.35 seconds with about 1,911 MiB RSS and a 255x255x2 world. The diagnostic run
+used `--until-mc 300000 --boot-wall-limit 300 --boot-max-rss-mib 4096`.
+The initial tick budget also expired while waiting for native asynchronous TTS
+HTTP completion. Native HTTP uses wall time, whereas this headless driver advances
+simulated ticks as quickly as it can. The boot watcher now honors explicit tick
+limits and fails a run that exits without MC completion.
+
+Map snapshots use the live appearance encoder and deduplicate complete bodies.
+The initial player burst retains the connection's live mob appearance. Movable
+in-view records carry their pixel offsets, and blend modes include class defaults.
+The hidden-client layer fixture includes multiply blending and viewport scrolling;
+its map rectangle matches DD exactly at login, after moving six tiles right, and
+after returning (160,000 pixels per image). Full Voidcrew lighting is still awaiting
+an interactive comparison. MC completion does not imply error-free boot; the raw
+boot logs retain 35 captured VM errors, with two structured error sites. These
+include the absent TTS service, missing font asset, icon-preview errors, and
+remaining runtime semantics requiring separate reductions.
+
 ## Integration on mothgentake2, 2026-11-22
 
 Integrated main `3162af5` through experiments/general `d6b54f0` (87 main

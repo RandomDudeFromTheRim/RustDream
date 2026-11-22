@@ -35,10 +35,38 @@ foreach ($run in $runs) {
         Start-Sleep -Milliseconds 1100
         $capture = Join-Path $output "mothgen-layer-$($run.Label).png"
         & $seeker -Action shot -Title 'Layer Test' -Desktop $desktop -Out $capture
+        & $seeker -Action keys -Title 'Layer Test' -Desktop $desktop -Keys 'right,right,right,right,right,right'
+        Start-Sleep -Milliseconds 1100
+        & $seeker -Action shot -Title 'Layer Test' -Desktop $desktop -Out (Join-Path $output "mothgen-layer-$($run.Label)-moved.png")
+        & $seeker -Action keys -Title 'Layer Test' -Desktop $desktop -Keys 'left,left,left,left,left,left'
+        Start-Sleep -Milliseconds 1100
+        & $seeker -Action shot -Title 'Layer Test' -Desktop $desktop -Out (Join-Path $output "mothgen-layer-$($run.Label)-returned.png")
     } finally {
         if ($started) {
             try { & $seeker -Action cleanup -Desktop $desktop }
             finally { python -I $serve stop --port $run.Port }
         }
+    }
+}
+
+Add-Type -AssemblyName System.Drawing
+foreach ($suffix in @('', '-moved', '-returned')) {
+    $oracle = [System.Drawing.Bitmap]::new((Join-Path $output "mothgen-layer-dd$suffix.png"))
+    $actual = [System.Drawing.Bitmap]::new((Join-Path $output "mothgen-layer-after$suffix.png"))
+    try {
+        $different = 0
+        # Compare the fixture's map rectangle, excluding window chrome and status.
+        for ($y = 31; $y -lt 431; $y++) {
+            for ($x = 8; $x -lt 408; $x++) {
+                if ($oracle.GetPixel($x, $y).ToArgb() -ne $actual.GetPixel($x, $y).ToArgb()) {
+                    $different++
+                }
+            }
+        }
+        if ($different) { throw "Layer parity$suffix differs at $different map pixels" }
+        Write-Host "Layer parity$suffix PASS (160000 map pixels)"
+    } finally {
+        $oracle.Dispose()
+        $actual.Dispose()
     }
 }
