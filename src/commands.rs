@@ -32,21 +32,25 @@ impl Command {
 #[derive(Default)]
 pub(crate) struct CommandQueue {
     /// Connections in arrival order, each with its waiting commands.
-    queues: Vec<(u64, VecDeque<(Command, bool)>)>,
+    queues: Vec<(u64, VecDeque<(Command, bool, Option<std::time::Instant>)>)>,
+    timing: bool,
     /// Connections that already ran their regular command this tick.
     used: HashSet<u64>,
 }
 
 impl CommandQueue {
+    pub(crate) fn enable_timing(&mut self, enabled: bool) { self.timing = enabled; }
+
     /// Queue a command; `instant` marks a `set instant` verb. Returns false
     /// (and drops the command) when its client already has `MAX_BACKLOG`
     /// commands waiting.
     pub(crate) fn push(&mut self, command: Command, instant: bool) -> bool {
         let conn = command.connection();
+        let received = self.timing.then(std::time::Instant::now);
         match self.queues.iter_mut().find(|(c, _)| *c == conn) {
             Some((_, q)) if q.len() >= MAX_BACKLOG => return false,
-            Some((_, q)) => q.push_back((command, instant)),
-            None => self.queues.push((conn, VecDeque::from([(command, instant)]))),
+            Some((_, q)) => q.push_back((command, instant, received)),
+            None => self.queues.push((conn, VecDeque::from([(command, instant, received)]))),
         }
         true
     }
@@ -63,7 +67,10 @@ impl CommandQueue {
         for (conn, queue) in &mut self.queues {
             let mut rest = VecDeque::with_capacity(queue.len());
             let mut regular_taken = self.used.contains(conn);
-            for (command, instant) in queue.drain(..) {
+            for (command, instant, received) in queue.drain(..) {
+                if (instant || !regular_taken) && let Some(received) = received {
+                    eprintln!("[command-wait] connection={conn} queued_us={}", received.elapsed().as_micros());
+                }
                 if instant {
                     out.push(command);
                 } else if !regular_taken {
@@ -71,7 +78,7 @@ impl CommandQueue {
                     self.used.insert(*conn);
                     out.push(command);
                 } else {
-                    rest.push_back((command, instant));
+                    rest.push_back((command, instant, received));
                 }
             }
             *queue = rest;

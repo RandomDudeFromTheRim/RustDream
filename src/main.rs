@@ -500,6 +500,11 @@ fn dispatch_topics(
 
 /// Run client commands the queue released, in order, then let the procs they
 /// woke run.
+fn serve_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTYOND_SERVE_TIMING").is_some())
+}
+
 fn run_commands(
     vm: &Vm<'_>,
     server: &mut net::server::Server,
@@ -508,6 +513,8 @@ fn run_commands(
     if ready.is_empty() {
         return;
     }
+    let started = serve_timing_enabled().then(std::time::Instant::now);
+    let count = ready.len();
     for command in ready {
         match command {
             commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
@@ -515,6 +522,9 @@ fn run_commands(
         }
     }
     vm.drain();
+    if let Some(started) = started {
+        eprintln!("[serve-stage] commands={count} elapsed_us={}", started.elapsed().as_micros());
+    }
 }
 
 /// Run decoded arrow-key steps through the VM's real movement chain, then tell
@@ -3602,6 +3612,8 @@ fn run() {
                 // 17x30 DMB grid; later `world.maxx/maxy/maxz` changes are
                 // journaled and rebase that same wire scene in place.
                 let mut commands = commands::CommandQueue::default();
+                commands.enable_timing(serve_timing_enabled());
+                let mut previous_poll = std::time::Instant::now();
                 // VM and map-send time since the current tick began, for
                 // `world.cpu` and `world.map_cpu`.
                 let mut busy = std::time::Duration::ZERO;
@@ -3624,6 +3636,13 @@ fn run() {
                     let wait = tick_interval
                         .saturating_sub(last_tick.elapsed())
                         .min(std::time::Duration::from_millis(10));
+                    if serve_timing_enabled() {
+                        let gap = previous_poll.elapsed();
+                        if gap.as_millis() >= 100 {
+                            eprintln!("[serve-lag] tick={} poll_gap_us={} tick_lag={}", vm.now.get(), gap.as_micros(), vm.world.tick_lag.get());
+                        }
+                        previous_poll = std::time::Instant::now();
+                    }
                     if let Err(e) = server.poll(wait) {
                         eprintln!("[net] server error: {e}");
                         break;
@@ -3649,6 +3668,7 @@ fn run() {
                         last_tick = std::time::Instant::now();
                         vm.advance_tick();
                         commands.new_tick();
+                        let vm_started = serve_timing_enabled().then(std::time::Instant::now);
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         let ready = commands.take_ready();
@@ -3658,12 +3678,18 @@ fn run() {
                         // cycles, for links that are fully connected.
                         vm.set_stat_ready(server.stat_ready_clients());
                         vm.run_stat_cycles();
+                        if let Some(started) = vm_started && started.elapsed().as_millis() >= 100 {
+                            eprintln!("[serve-stage] tick={} vm_us={}", vm.now.get(), started.elapsed().as_micros());
+                        }
                         vm.log_memory("serve-tick");
                         let map_started = std::time::Instant::now();
                         flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         map_busy += map_started.elapsed();
+                        if serve_timing_enabled() && map_started.elapsed().as_millis() >= 100 {
+                            eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_started.elapsed().as_micros());
+                        }
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
