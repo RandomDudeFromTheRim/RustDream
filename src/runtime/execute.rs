@@ -1415,7 +1415,8 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     let d = raw.max(0.0);
-                    let wake = self.now.get() + ((d / self.world.tick_lag.get()).ceil() as u64).max(1);
+                    let ticks = if raw == 0.0 { 0 } else { ((d / self.world.tick_lag.get()).ceil() as u64).max(1) };
+                    let wake = self.now.get() + ticks;
                     self.audit_master_sleep(here, d, wake);
                     self.pending.borrow_mut().push(TaskState {
                         frames: vec![Cont {
@@ -6158,7 +6159,13 @@ impl<'a> Vm<'a> {
             }
         }
         let is_transform = matches!(var, Var::Field(id) if *id == self.transform_id);
-        let out = get_var(f, var);
+        let mut out = get_var(f, var);
+        if is_transform && out.tag == 0
+            && let Some(owner) = field_target(f)
+            && self.has_appearance_var(f, Val::object(owner as u32))
+        {
+            out = Val::object(self.shared_transform.get());
+        }
         if self.vis_view(out).is_some_and(|(owner, _)| {
             f.objects.borrow().get(owner as usize).is_none_or(|o| o.class_id == DELETED_CLASS)
         }) {

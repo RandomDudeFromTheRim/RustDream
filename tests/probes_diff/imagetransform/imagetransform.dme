@@ -1,0 +1,11 @@
+/proc/imagetransform()
+	var/obj/O = new
+	var/image/I = image(icon=O)
+	var/matrix/M = I.transform
+	M.Scale(0.75)
+	I.transform = M
+	return "[istype(M,/matrix)]|[I.transform.a]|[I.transform.e]|[O.transform.a]"
+
+/world/New()
+	text2file("imagetransform=[imagetransform()]", "oracle_imagetransform.txt")
+	shutdown()
