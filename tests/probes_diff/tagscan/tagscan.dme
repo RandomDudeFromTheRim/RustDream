@@ -1,0 +1,3 @@
+#define PROBE "tagscan"
+#include "tagscan.dm"
+#include "../_shared/oracle.dm"

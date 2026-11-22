@@ -1,5 +1,30 @@
 # Runtime status (START HERE)
 
+## More-parity and live-round investigation, 2026-11-23
+
+Merged experiments/more-parity through `c46cc3b`, including transform copying,
+copy-on-read, client.vars and ordered HUD diffing. Fixed a further client.screen
+insertion discrepancy: repeated +=/Add keeps one keyed screen entry in DD;
+our old ordinary-list append left stale entries after removal. The expanded
+visualgraph fixture now matches DD in three release client images, including
+repeated adds and removal. Raw name captures match four cases. Also repaired
+SQLite's raw marker-string round trip without aliasing real Unicode text.
+
+Release verification: 235 Rust tests pass; differential checks=2292 PASS=2241
+FAIL=0 N-A=51. All testing/performance validation uses release from the user's
+latest instruction onward. The imported live client.vars case matches DD.
+
+[Round findings and diagnostic workflow](audit/MORE-PARITY-2026-11-23.md) records
+the actual 2000-tick playing profile and its limits: weakref.resolve/locate is
+the strongest measured engine-side lead, not a demonstrated diagnosis of FNF
+input lag. A cache experiment measured within noise and was discarded. Live
+command/stage timing is opt-in via RUSTYOND_SERVE_TIMING=1. A separate user-owned
+chat is implementing a Spark-style profiler and game-flow diagnostics.
+
+Player-only FNF animation, portrait motion, death buttons/black body, Weird
+Route teleport, tile targeting and walls remain open pending focused replay.
+Do not treat the log's absence of an FNF exception as proof those paths work.
+
 ## Live visual follow-up, 2026-11-22
 
 Preserved the stopped session in `logs/voidcrew-live-2026-11-22-postmerge`.
