@@ -5657,13 +5657,16 @@ impl<'a> Vm<'a> {
         // the container (OpenDream `Builtins/LocateIn.dm`; dd.exe, probe `worldfix`).
         if kind.tag == 0x06 {
             let found = self.locate_text(f, &self.string_of(kind.data));
-            if found.tag != 0x29 {
+            if found.tag == 0x00 {
                 return Val::null();
             }
+            // A text ref names a datum or a list. Both can appear in a plain
+            // list (TG's VV list links use list refs); only datums can appear
+            // in an atom's contents.
             let inside = match container {
                 WORLD => true,
                 Val { tag: 0x28, data } => f.list_items(data).iter().any(|item| val_eq(item, &found)),
-                Val { tag: 0x29, data } => {
+                Val { tag: 0x29, data } if found.tag == 0x29 => {
                     let contents = f.contents.borrow();
                     let direct = contents.get(data);
                     if object_tag(f, data) == 0x0b {
