@@ -628,6 +628,7 @@ impl<'a> Vm<'a> {
                             f: f.clone(),
                             proc: self.cur_proc.get(),
                             action: ResumeAction::None,
+                            stat_cycle: None,
                         }],
                         wake: self.now.get() + 1,
                         winget: None,
@@ -1398,7 +1399,7 @@ impl<'a> Vm<'a> {
                             stack: stack.clone(),
                             f: f.clone(),
                             proc: self.cur_proc.get(),
-                            action: ResumeAction::None,
+                            action: ResumeAction::None, stat_cycle: None,
                         }],
                         wake,
                         winget: None,
@@ -1432,7 +1433,7 @@ impl<'a> Vm<'a> {
                                 stack: Vec::new(),
                                 f: spawned,
                                 proc: self.cur_proc.get(),
-                                action: ResumeAction::None,
+                                action: ResumeAction::None, stat_cycle: None,
                             }],
                             wake: self.now.get().saturating_add(ticks),
                             winget: None,
@@ -3090,22 +3091,26 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     stack.push(Val::num(if v.tag == 0x06 { 1.0 } else { 0.0 }));
                 }
-                // statpanel(panel, name, value): pops all three. Stat panels aren't sent
-                // yet, so nothing reaches the client; with no usr dd.exe raises `bad usr`.
+                0x05 => {
+                    // stat(name, value): a line on usr's current stat panel.
+                    let value = stack.pop().unwrap_or(Val::null());
+                    let name = stack.pop().unwrap_or(Val::null());
+                    self.op_stat(f, name, value)?;
+                }
                 0xa1 => {
-                    stack.truncate(stack.len().saturating_sub(3));
-                    if f.usr.tag == 0x00 {
-                        return Err("bad usr".into());
-                    }
+                    // statpanel(panel, name, value): one line on that panel.
+                    let value = stack.pop().unwrap_or(Val::null());
+                    let name = stack.pop().unwrap_or(Val::null());
+                    let panel = stack.pop().unwrap_or(Val::null());
+                    self.op_statpanel(f, panel, name, value)?;
                 }
                 // statpanel(panel): sets the test flag when panel is the client's current
-                // one and pushes nothing. With no stat panels it is never current.
+                // one and pushes nothing.
                 0xa2 => {
-                    stack.pop();
-                    if f.usr.tag == 0x00 {
-                        return Err("bad usr".into());
-                    }
-                    f.flag = false;
+                    // statpanel(panel): switch the default panel; the test
+                    // flag says whether usr is looking at it. Pushes nothing.
+                    let panel = stack.pop().unwrap_or(Val::null());
+                    f.flag = self.op_statpanel_check(f, panel)?;
                 }
                 // Legacy markers around a waitfor block: a counter dd.exe no longer reads.
                 0xa3 | 0xa4 => {}
@@ -4417,7 +4422,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4456,7 +4461,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4495,7 +4500,7 @@ impl<'a> Vm<'a> {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
                                     stack: stack.clone(), f: f.clone(),
-                                    proc: self.cur_proc.get(), action: ResumeAction::None,
+                                    proc: self.cur_proc.get(), action: ResumeAction::None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX, winget: None,
                                 prompt: Some(PromptWait {
@@ -4559,7 +4564,7 @@ impl<'a> Vm<'a> {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
                                         stack: stack.clone(), f: f.clone(),
-                                        proc: self.cur_proc.get(), action: ResumeAction::None,
+                                        proc: self.cur_proc.get(), action: ResumeAction::None, stat_cycle: None,
                                     }],
                                     wake: u64::MAX, winget: None,
                                     prompt: Some(PromptWait {

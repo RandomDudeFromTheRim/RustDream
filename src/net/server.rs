@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::appearance::referenced_appids;
-use super::bytes::le32;
+use super::bytes::{le32, Writer};
 use super::cipher::{decrypt_body, encrypt_body};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
@@ -890,6 +890,8 @@ pub struct Server {
     next_conn_id: u64,
     /// c2s 0x00a9 winget answers: (req id, decoded value), oldest first.
     winget_replies: Vec<(u32, String)>,
+    /// c2s 0x006b stat tab selections: (VM client, index, token, name).
+    stat_tabs: Vec<(u32, u16, u8, Option<String>)>,
     /// Outstanding s2c winget queries and when each was sent, for the refusal
     /// deadline in `poll`.
     winget_sent: Vec<(u32, Instant)>,
@@ -1056,6 +1058,105 @@ fn vm_dir(vm: &Vm<'_>, object: u32) -> Option<u8> {
         .map(|v| v.as_f32() as u8)
 }
 
+/// One stat-panel value in DD's `0x006a` value grammar: `[06][text\0]`,
+/// `[2a][f32]`, `[01][turf][appid]`, `[02|03][ref][key u16][appid]`,
+/// `[0f][u16 n][values]`, else `[00]`. An atom's appearance is sent first.
+fn put_stat_value(c: &mut Client, world: Option<&WireWorld>, w: &mut Writer, v: &crate::runtime::statpanel::StatValue) {
+    use crate::runtime::statpanel::StatValue;
+    match v {
+        StatValue::Null => {
+            w.u8(0);
+        }
+        StatValue::Text(text) => {
+            w.u8(0x06).raw(text.as_bytes()).u8(0);
+        }
+        StatValue::Num(n) => {
+            w.u8(0x2a).f32le(*n);
+        }
+        StatValue::Turf { cell } => {
+            let appid = world.and_then(|w| w.turf_appids.get(*cell as usize).copied()).unwrap_or(0);
+            if let Some(world) = world {
+                c.ensure_appid(world, appid);
+            }
+            w.u8(0x01).u32le(*cell).u32le(appid);
+        }
+        StatValue::Movable { object, kind } => {
+            let mapped = if c.self_mob == Some(*object) {
+                let appid = c.identity_appid
+                    .or_else(|| world.map(|w| w.player_appid(c.player_dir)))
+                    .unwrap_or(0xffff);
+                Some((3u8, c.self_rec.reference, c.self_rec.key, appid))
+            } else if let Some(&(table, reference)) = c.held_by_object.get(object) {
+                c.held.get(&(table, reference)).map(|h| {
+                    (if table == Table::Mob { 3 } else { 2 }, reference, h.key, h.appid)
+                })
+            } else {
+                c.hud.as_ref()
+                    .and_then(|hud| hud.placements.iter().find(|p| p.object_id == *object))
+                    .map(|p| (*kind, p.ref_id, p.ver, p.appid))
+            };
+            match mapped {
+                Some((kind, reference, key, appid)) => {
+                    if let Some(world) = world {
+                        c.ensure_appid(world, appid);
+                    }
+                    w.u8(kind).u32le(reference).u16le(key).u32le(appid);
+                }
+                None => {
+                    // DD adds the atom to the link's object bag so its record
+                    // goes out (FUN_101d8480); rustyond has no record path for an
+                    // atom off this connection's map, so the row is null.
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("[rustyond] stat value object={object} is not on this client's map; sent as null (DD sends its record)");
+                    }
+                    w.u8(0);
+                }
+            }
+        }
+        StatValue::List(items) => {
+            // DD back-patches the item count as a u16 after writing every item,
+            // so a list past 65535 items wraps the count (FUN_101d8480).
+            w.u8(0x0f).u16le(items.len() as u16);
+            for item in items {
+                put_stat_value(c, world, w, item);
+            }
+        }
+    }
+}
+
+/// The `0x006a` body of a finished stat cycle.
+fn stat_frame_body(c: &mut Client, world: Option<&WireWorld>, frame: &crate::runtime::statpanel::StatFrame) -> Vec<u8> {
+    let mut w = Writer::with_capacity(64);
+    w.u8(frame.flags).u8(frame.token);
+    if let Some(statobj) = &frame.statobj {
+        put_stat_value(c, world, &mut w, statobj);
+    }
+    if let Some(tabs) = &frame.tabs {
+        w.u16le(tabs.len() as u16);
+        for tab in tabs {
+            w.raw(tab.as_bytes()).u8(0);
+        }
+    }
+    if let Some(selected) = frame.selected {
+        w.u16le(selected);
+    }
+    if let Some(loc) = &frame.loc {
+        put_stat_value(c, world, &mut w, loc);
+    }
+    w.u16le(frame.rows.len() as u16);
+    for (name, value, ordinal) in &frame.rows {
+        w.raw(name.as_bytes()).u8(0);
+        put_stat_value(c, world, &mut w, value);
+        w.u16le(*ordinal);
+    }
+    w.u16le(if frame.clears_uncounted { 0 } else { frame.clears.len() as u16 });
+    for ordinal in &frame.clears {
+        w.u16le(*ordinal);
+    }
+    w.into_vec()
+}
+
 /// Sort and dedup the closed-connection list so removal in descending order
 /// never shifts an index that is still to be removed.
 /// A map atom's live `0x0026`, with the bodies of overlay and underlay appearance
@@ -1090,7 +1191,7 @@ impl Server {
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             verbs: Vec::new(), moves: Vec::new(), mouse: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
-            winget_replies: Vec::new(), winget_sent: Vec::new(),
+            winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
             images: Default::default(),
@@ -1221,6 +1322,34 @@ impl Server {
     /// Winget answers decoded since the previous poll: (req id, value).
     pub fn take_winget_replies(&mut self) -> Vec<(u32, String)> {
         std::mem::take(&mut self.winget_replies)
+    }
+
+    pub fn has_stat_tabs(&self) -> bool {
+        !self.stat_tabs.is_empty()
+    }
+
+    /// Stat tab selections since the previous poll: (VM client, index, token, name).
+    pub fn take_stat_tabs(&mut self) -> Vec<(u32, u16, u8, Option<String>)> {
+        std::mem::take(&mut self.stat_tabs)
+    }
+
+    /// Send the `0x006a` frame of a finished stat cycle to that client. False
+    /// when no connection can take it, so the VM sends its contents again.
+    pub fn send_stat_frame(&mut self, client: u32, frame: &crate::runtime::statpanel::StatFrame) -> bool {
+        let world = self.world.as_ref();
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return false };
+        if !c.sent_refresh {
+            return false;
+        }
+        let body = stat_frame_body(c, world, frame);
+        c.send(S2C_STAT_PANEL, &body);
+        true
+    }
+
+    /// The VM clients whose connections have had the world burst and so can
+    /// take stat frames (DD's logged-in link state).
+    pub fn stat_ready_clients(&self) -> Vec<u32> {
+        self.clients.iter().filter(|c| c.sent_refresh).filter_map(|c| c.vm_client).collect()
     }
 
     /// `input()`/`alert()` answers decoded since the previous poll.
@@ -2052,7 +2181,6 @@ impl Server {
         // Inside a container the view sync follows the outermost turf instead.
         let Some((x, y, z)) = vm_movable_wire_coords(vm, id) else { return };
         let preamble = WireWorld::teleport_preamble_body();
-        let stat = WireWorld::teleport_stat_body();
         for c in &mut self.clients {
             if !c.sent_refresh || c.self_mob != Some(id) {
                 continue;
@@ -2068,7 +2196,6 @@ impl Server {
             }
             c.send(S2C_INVIEW, &preamble);
             c.send(S2C_WORLDSTATE, &worldstate);
-            c.send(S2C_STAT_PANEL, &stat);
             if let Some(view) = c.view.clone() {
                 // The compact frames already moved the camera; do not let the
                 // generic view sync send a second full viewport refresh.
@@ -2983,7 +3110,7 @@ impl Server {
         // Other mobs live in the mob table, which only `0x0007` addresses; send
         // them once the client's own eye frame has gone out.
         c.send_frames(mob_frames);
-        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, player_appid));
+        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, player_appid, snapshot.turf_stat_ref(x, y, z)));
         // One line per connection: the point from which the client has the map,
         // which tests wait for before sending input (tests/live).
         eprintln!("[net] world burst sent to {}", c.addr);
@@ -3090,8 +3217,8 @@ impl Server {
             &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me),
         );
         c.sync_objects(snapshot, None);
-        let stat_appid = c.identity_appid.unwrap_or(appid);
-        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, stat_appid));
+        // The stat panel learns the new loc from the next stat cycle's frame
+        // (section 8): DD sends `0x006a` only at the end of a cycle.
         if let Some(view) = c.view.clone() {
             c.view_sent = Some(view);
         }
@@ -3423,6 +3550,17 @@ impl Server {
                 }
             }
             C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
+            C2S_STAT_TAB => {
+                // [u16 index][u8 token][name\0]: the player picked a stat tab.
+                if let (Some(client), Some((index, token, name))) =
+                    (self.clients[idx].vm_client, parse_stat_tab(body))
+                {
+                    if wire_log_enabled() {
+                        self.clients[idx].log(format!("stat tab index={index} token={token} name={name:?}"));
+                    }
+                    self.stat_tabs.push((client, index, token, name));
+                }
+            }
             _ if dd_handles_c2s(typ) => {
                 // DD has a handler for this id that rustyond does not implement
                 // yet; keep the link.
@@ -3696,6 +3834,57 @@ mod tests {
         state.set(51, None);
         let (out, _) = c.vis_records(&state, &appid);
         assert_eq!(out, vec![VisRecord::Turf { x: 8, y: 8, z: 0, appid: 0xffff, items: Vec::new() }]);
+    }
+
+    #[test]
+    fn stat_frame_follows_the_stock_grammar() {
+        use crate::runtime::statpanel::{StatFrame, StatValue};
+        let (mut c, _peer) = loopback_client();
+        c.self_mob = Some(900);
+        c.self_rec = SelfRec { reference: 4, key: 7 };
+        c.identity_appid = Some(0x20);
+        let obj = WireObject { object_id: 501, appid: 0xffff, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference: 9, key: 1 };
+        c.hold(Table::Obj, &obj);
+        let frame = StatFrame {
+            flags: 2 | 4 | 8,
+            token: 3,
+            statobj: None,
+            tabs: Some(vec!["Status".into(), "Inventory".into()]),
+            selected: Some(1),
+            loc: Some(StatValue::Turf { cell: 0x188 }),
+            rows: vec![
+                ("Health".into(), StatValue::Num(1.0), 0),
+                ("".into(), StatValue::Movable { object: 501, kind: 2 }, 1),
+                ("Me".into(), StatValue::Movable { object: 900, kind: 3 }, 2),
+                ("Unheld".into(), StatValue::Movable { object: 777, kind: 2 }, 3),
+                ("L".into(), StatValue::List(vec![StatValue::Text("a".into())]), 4),
+            ],
+            clears: vec![6, 5],
+            clears_uncounted: false,
+        };
+        let body = stat_frame_body(&mut c, None, &frame);
+        let mut want = vec![0x0e, 3, 2, 0];
+        want.extend_from_slice(b"Status\0Inventory\0");
+        // Selected index, then the section-8 loc (a turf; appid 0 with no world),
+        // laid out like the frame stock sends after a teleport.
+        want.extend_from_slice(&[1, 0]);
+        want.extend_from_slice(&[1, 0x88, 1, 0, 0, 0, 0, 0, 0]);
+        want.extend_from_slice(&[5, 0]);
+        want.extend_from_slice(b"Health\0");
+        want.extend_from_slice(&[0x2a, 0, 0, 0x80, 0x3f, 0, 0]);
+        want.extend_from_slice(b"\0");
+        want.extend_from_slice(&[2, 9, 0, 0, 0, 1, 0, 0xff, 0xff, 0, 0, 1, 0]);
+        want.extend_from_slice(b"Me\0");
+        want.extend_from_slice(&[3, 4, 0, 0, 0, 7, 0, 0x20, 0, 0, 0, 2, 0]);
+        want.extend_from_slice(b"Unheld\0");
+        want.extend_from_slice(&[0, 3, 0]);
+        want.extend_from_slice(b"L\0");
+        want.extend_from_slice(&[0x0f, 1, 0, 6, b'a', 0, 4, 0]);
+        want.extend_from_slice(&[2, 0, 6, 0, 5, 0]);
+        assert_eq!(body, want);
+        assert_eq!(parse_stat_tab(&[1, 0, 7, b'v', b'e', b'r', b'b', b's', 0]), Some((1, 7, Some("verbs".into()))));
+        assert_eq!(parse_stat_tab(&[2, 0]), Some((2, 0, None)));
+        assert_eq!(parse_stat_tab(&[2]), None);
     }
 
     #[test]

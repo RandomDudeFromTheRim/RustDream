@@ -119,6 +119,23 @@ word; index writes, `len`, `Swap`, `Splice`, `&=` and `^=` on `client.images`
 change the list without sending anything (a `[rustyond]` line says so once); an
 area with no map cells has no area id and goes out as a null loc (also reported).
 
+### P1 — stat panels
+
+- `0x006a` stat-cycle frames (statobj, tabs, selected tab, statobj loc, rows, clears) and
+  c2s `0x006b` tab selects follow the decompiled server (`runtime/statpanel.rs`,
+  `Server::send_stat_frame`; functions listed at the top of `statpanel.rs`). PLAUSIBLE:
+  nothing compares them with dd.exe yet. The check needs a harness that injects c2s
+  `0x006b` and records `0x006a` from both servers for one `Stat()`.
+- Moves and teleports no longer send their own `0x006a`. The new loc goes out in the next
+  cycle's frame (section 8), as in dd.exe, where the cycle-end builder is the only sender.
+- A row naming an atom that is not on this connection's map (inventory items) is sent as
+  null; dd.exe sends the atom's record first. Areas, icons and resources are also null.
+  Rows that name atoms are re-sent only when the value changes; dd.exe also re-sends
+  when the atom's appearance changes.
+- Clicking a stat row (c2s `0x0002` with the panel as location, turf rows as `[07][id]`)
+  is not resolved. c2s `0x006a`/`0x0078` (the client changing statobj, or setting it to
+  its loc) are not handled.
+
 ### Captured constants still replayed
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are

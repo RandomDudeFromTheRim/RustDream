@@ -20,7 +20,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 
 | item | DD behaviour (own words, short) | rustyond now (file:line) | status | impact | size |
 |---|---|---|---|---|---|
-| 0x005 Stat | `stat(name, value)`: sets a stat-panel line for usr's client | no arm (`execute.rs:4236`) | missing | SS13 | M |
+| 0x005 Stat | `stat(name, value)`: sets a stat-panel line for usr's client | `Vm::op_stat` (`runtime/statpanel.rs`): stack effect and "bad usr" checked by probe `statpanels`; panel semantics read from the decompilation, no oracle check (needs a client) | partial | SS13 | M |
 | 0x006 OutputSoundOld | legacy `target << sound(file, repeat)` at volume 100 | not decoded, no arm | missing | rare | S |
 | 0x007 Link | `target << link(url)` sends a link (open URL / connect) to the client | no arm. TG 17: wiki/forum/rules/github/reportissue verbs, `/proc/_link`, `server_hop`, `tgui_window/on_message` | missing | TG, client | M |
 | 0x008 OutputFtp | `target << ftp(file, name)` sends a file download | no arm. TG 10: `browseserverlogs`, `browse_files`, outfit/map/json export, `vv_do_topic` | missing | TG, client | M |
@@ -104,8 +104,8 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x013 IsLoc | true only for an existing mob/obj/turf/area | true for any live object id, including datums and clients (`execute.rs:1489`). TG 276 | wrong | TG | S |
 | 0x024 Sleep | n >= 0 reschedules n ticks later (0 runs again this tick after others); -5 < n < 0 continues unless the server is behind; n <= -5 continues | `max(0)` then `max(1)` tick: `sleep(0)` and `sleep(-1)` both wait a full tick (`execute.rs:1140`). TG 2 (`world.dm:331`) | wrong | SS13 | M |
 | 0x0f8 JmpLoop / 0x0f9 / 0x0fa / 0x12f TryJmp | loop budget: with `loop_checks` on, "Infinite loop suspected--switching proc to background..." then background; TG sets `loop_checks = FALSE`, so no limit | no budget on back jumps; instead every `exec_body` run errors `instruction budget exceeded at pc N` after 50M instructions (`execute.rs:351`), which DD never does | wrong | TG | M |
-| 0x0a2 StatPanelCheck | `statpanel(name)`: pops 1, sets the **test flag** (current panel), pushes nothing | pushes 1/0 (non-null) and leaves the flag (`execute.rs:2792`): one extra stack value | wrong | SS13 | S |
-| 0x0a1 StatPanel | `statpanel(panel, name, value)`: pops 3, sends to usr's client | pops 2 (stack leak) and sends nothing (`execute.rs:2788`) | wrong | SS13 | S |
+| 0x0a2 StatPanelCheck | `statpanel(name)`: pops 1, sets the **test flag** (current panel), pushes nothing | sets the flag from `Vm::op_statpanel_check`, pushes nothing; stack effect checked by probe `statpanels`, panel semantics not yet | partial | SS13 | S |
+| 0x0a1 StatPanel | `statpanel(panel, name, value)`: pops 3, sends to usr's client | pops 3, `Vm::op_statpanel`; stack effect checked by probe `statpanels`, panel semantics not yet | partial | SS13 | S |
 | 0x0a3 WaitforBegin | no operand; increments the waitfor counter | skips one extra word (`execute.rs:2796`); the decode table also lists no operand | wrong | rare | S |
 | 0x031 Log10 (1-arg `log`) | natural log; `log(%g) is not computable` for x <= 0 | ln without the error (-inf/NaN) (`execute.rs:3707`). TG 14 | wrong | TG | S |
 | 0x032 Log | `log(base, x)`; error `log(%g,%g) is not computable` for x or base <= 0 or base 1 | NaN, no error; x <= 0 not checked (`execute.rs:3712`). TG 23 | wrong | TG | S |
@@ -201,9 +201,8 @@ All in `src/runtime/execute.rs`, `Vm::exec_body`, unless named.
 12. **0x083 / 0x04e**: shift `(a as u32) >> (b & 31)`. Evidence OPCODES.md 0x083.
 13. **0x013 IsLoc**: `0x13 => matches!(kind, 0x08..=0x0B)`. Evidence OPCODES.md 0x013 + dmref
     `isloc` (mob, obj, turf or area).
-14. **0x0a2 StatPanelCheck**: pop the panel, set `f.flag` (false until stat panels exist), push
-    nothing. Evidence OPCODES.md 0x0a2 "1 -> 0, flag".
-15. **0x0a1 StatPanel**: pop three values. Evidence OPCODES.md 0x0a1 "pops value, name, panel".
+14. **0x0a2 StatPanelCheck**: stack effect done; panel semantics need an oracle check with a client (`runtime/statpanel.rs`).
+15. **0x0a1 StatPanel**: stack effect done; panel semantics need an oracle check with a client (`runtime/statpanel.rs`).
 16. **0x0a3 / 0x0a4**: drop the `pc += 1` in 0x0a3; add `0xa4 => {}`. Evidence OPCODES.md
     0x0a3/0x0a4 (no operand) and `opcodes.rs` (no operand listed).
 17. **0x031/0x032 Log**: return `Err(format!("log({}) is not computable", g(x)))` for x <= 0 and

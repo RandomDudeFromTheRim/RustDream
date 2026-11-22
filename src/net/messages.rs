@@ -124,6 +124,21 @@ pub fn dd_handles_c2s(typ: u16) -> bool {
     )
 }
 
+/// c2s `0x006b`: the player picked a stat tab.
+pub const C2S_STAT_TAB: u16 = 0x006b;
+
+/// `0x006b` body `[u16 index][u8 token][name\0]`. DD reads the token and the
+/// name only while bytes remain, so a short body still selects by index.
+pub fn parse_stat_tab(body: &[u8]) -> Option<(u16, u8, Option<String>)> {
+    let index = u16::from_le_bytes([*body.first()?, *body.get(1)?]);
+    let token = body.get(2).copied().unwrap_or(0);
+    let name = body.get(3..).filter(|rest| !rest.is_empty()).map(|rest| {
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        String::from_utf8_lossy(&rest[..end]).into_owned()
+    });
+    Some((index, token, name))
+}
+
 // ---------------------------------------------------------------------------
 // s2c builders
 // ---------------------------------------------------------------------------

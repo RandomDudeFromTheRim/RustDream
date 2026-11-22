@@ -1782,6 +1782,9 @@ pub(crate) struct Cont {
     pub(crate) f: Frame,
     pub(crate) proc: usize,
     pub(crate) action: ResumeAction,
+    /// On the outermost frame of a sleeping `client/Stat` call: the client whose
+    /// stat cycle ends when this chain returns (DD's Stat completion callback).
+    pub(crate) stat_cycle: Option<u32>,
 }
 
 /// The DM value an `input()`/`alert()` answer resolves to. Wire kinds 2/1/0
@@ -1863,6 +1866,8 @@ pub(crate) enum Outbound {
     /// `kind` is the wire atom kind of `object`; `clients` uses the same
     /// broadcast/`/client` conventions as the other outbound actions.
     Flick { clients: Vec<u32>, object: u32, kind: u8, state: String },
+    /// The `0x006a` frame at the end of a client's stat cycle.
+    StatPanel { client: u32, frame: super::statpanel::StatFrame },
 }
 
 /// The fields `0x006d` carries. Mirrors Fugue's decoder:
@@ -1923,6 +1928,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) wire_field_ids: RefCell<HashMap<String, Vec<u32>>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
+    /// Per-client legacy stat panels (`stat()`/`statpanel()`, `client/Stat`).
+    pub(crate) stat: RefCell<super::statpanel::StatLinks>,
     /// Object ids whose `verbs` list was mutated and whose appearance therefore
     /// needs to be refreshed on the wire.
     pub(crate) verb_updates: RefCell<Vec<u32>>,

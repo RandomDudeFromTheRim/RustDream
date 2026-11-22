@@ -94,8 +94,6 @@ VM:
 - Object refs print as `[0x29…]`; dd.exe prints `[0x<type><id>]` with its own type ids
   (obj 0x02, mob 0x03, datum 0x21, list 0x0f, ...) and per-type id spaces. The topic
   parser in `main.rs` reads the `0x29` form, so the two change together.
-- Stat panels: `stat()` (0x05) is unimplemented, `statpanel(panel, name, value)` sends
-  nothing, and `statpanel(panel)` is never the current panel.
 - `target << link(url)`, `ftp(file, name)` and `run(file)` send nothing: the wire layer has
   no message for them.
 - With `world.loop_checks` on (TG's default), a proc is switched to the background (it
@@ -172,6 +170,13 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   checked on a live client; the remaining differences are listed in `docs/NETWORK-TODO.md`.
 - TG's verb panel asks for `spawn_menu_atom_data.json` before its asset mapping arrives
   and gets a 404; not yet compared with dd.exe.
+- Legacy stat panels (`client/Stat`, `stat()`, `statpanel()`, `runtime/statpanel.rs`) follow
+  the decompiled server but no oracle compares them (PLAUSIBLE). The `statpanels` probe
+  checks only stack effects and "bad usr". These `0x006a` values are sent as null: atoms
+  off the connection's map (inventory), areas, icons and resources. An atom row is not
+  re-sent when only its appearance changes. Link indexes, which stagger the cadence, are
+  the lowest free index. dd.exe's link numbering and its per-link tick divisor (taken as 1)
+  are unverified.
 - TG's first chat message per ckey has an empty `sequence` and fails to parse in the
   page. That is TG's (`SSchat` starts the counter at null), so dd.exe does the same.
 

@@ -122,7 +122,7 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | ftp / run / link / file | 0x009f FileSender modes (ftp, run, addkey, browse_file, browse_rsc, browse_text, load_rsc, output_file) and 0x001b | none (no opcode handlers) | missing | TG | L |
 | client.Export / Import, uploads | c2s 0x0082/0x001f/0x0028 file data, 0x009e/0x009f control | none | missing | SS13 | L |
 | **Stat panel, verbs, prompts, input** ||||||
-| stat panel | `client.Stat()`/`stat()`/`statpanel()` rows in 0x006a; c2s 0x006a [u8][u32] tab select, 0x0078, 0x006b | fixed capture bodies only (`wire.rs:2041`, `server.rs:1573`) | missing | SS13 | L |
+| stat panel | `client.Stat()`/`stat()`/`statpanel()` rows in 0x006a; c2s 0x006a [u8][u32] tab select, 0x0078, 0x006b | `runtime/statpanel.rs` builds the panels and `0x006a` frames from the decompiled server; c2s 0x006b selects a tab; no oracle or live check yet | partial | SS13 | M |
 | verb argument lists | c2s 0x0039 (typed/runtime-list arg) -> s2c 0x0039; c2s 0x003f (arg dialog) -> s2c 0x003f choices; c2s 0x002d (`in world`) | none | missing | TG | M |
 | c2s 0x003a | a command line (CR/LF trimmed) -> `client/Command(text)` | unhandled | missing | rare | S |
 | prompt withdrawal 0x009d | [id u32][u8] when a pending input()/alert() is abandoned | never | missing | client | M |

@@ -374,6 +374,7 @@ impl<'a> Vm<'a> {
             f: f.clone(),
             proc: self.cur_proc.get(),
             action,
+            stat_cycle: None,
         };
         let mut p = self.pending.borrow_mut();
         if let Some(t) = p.last_mut() {
@@ -465,7 +466,11 @@ impl<'a> Vm<'a> {
                     // Slept again: the sleep op pushed a fresh task containing the current
                     // frame; attach the still-suspended outer frames behind it.
                     let rest: Vec<Cont> = frames[k + 1..].to_vec();
+                    let stat_cycle = frames.last().and_then(|outer| outer.stat_cycle);
                     self.append_chain(rest);
+                    if let Some(client) = stat_cycle {
+                        self.tag_stat_chain(client);
+                    }
                     return;
                 }
                 Err(e) => {
@@ -483,6 +488,10 @@ impl<'a> Vm<'a> {
                     k += 1;
                 }
             }
+        }
+        // The whole chain returned: a `Stat()` that slept ends its stat cycle now.
+        if let Some(client) = frames.last().and_then(|outer| outer.stat_cycle) {
+            self.stat_chain_done(client);
         }
     }
 

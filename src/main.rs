@@ -1068,9 +1068,15 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                         preview(state)
                     );
                 }
+                Outbound::StatPanel { client, frame } => {
+                    eprintln!(
+                        "[out] stat flags={:#x} token={} tabs={:?} selected={:?} rows={} clears={:?} target={client}",
+                        frame.flags, frame.token, frame.tabs, frame.selected, frame.rows.len(), frame.clears
+                    );
+                }
             }
         }
-        deliver_outbound(server, action);
+        deliver_outbound(server, vm, action);
     }
     // A prompt answer can resume a proc that immediately queues more output or
     // another prompt, so drain/send until both queues are quiet.
@@ -1089,7 +1095,7 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
         for action in vm.take_outbound() {
             // Recursive delivery: the common case is a resumed proc with no new
             // frames; calling once more keeps this function the single send path.
-            deliver_outbound(server, action);
+            deliver_outbound(server, vm, action);
         }
     }
 }
@@ -1107,7 +1113,7 @@ fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
 
 /// Put one queued VM action on the wire. Kept separate so resumed prompt procs
 /// can reuse the same path without duplicating the resource bookkeeping.
-fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
+fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbound) {
     match action {
         Outbound::Output { clients, text, control } => {
             if let Some(control) = control {
@@ -1156,6 +1162,18 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
         Outbound::Flick { clients, object, kind, state } => {
             server.send_flick(&clients, object, kind, &state);
         }
+        Outbound::StatPanel { client, frame } => {
+            if !server.send_stat_frame(client, &frame) {
+                vm.stat_frame_undelivered(client);
+            }
+        }
+    }
+}
+
+/// Tab selections (`0x006b`) start a stat cycle for the new panel at once.
+fn dispatch_stat_tabs(server: &mut net::server::Server, vm: &Vm<'_>) {
+    for (client, index, token, name) in server.take_stat_tabs() {
+        vm.stat_tab_selected(client, index, token, name.as_deref());
     }
 }
 
@@ -2990,6 +3008,7 @@ fn run() {
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
+            stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
             client_images: RefCell::new(Default::default()),
@@ -3200,6 +3219,10 @@ fn run() {
                         vm.advance_tick();
                         vm.drain();
                         vm.world_tick();
+                        // DD's per-tick client update runs the due `client/Stat`
+                        // cycles, for links that are fully connected.
+                        vm.set_stat_ready(server.stat_ready_clients());
+                        vm.run_stat_cycles();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         vm.log_memory("serve-tick");
                         flush_map_mutations(&mut server, &vm);
@@ -3333,6 +3356,11 @@ fn run() {
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
+                    }
+                    // A tab select runs Stat for the new panel when it arrives.
+                    if server.has_stat_tabs() {
+                        dispatch_stat_tabs(&mut server, &vm);
+                        flush_outbound(&mut server, &vm);
                     }
                 }
                 return;
@@ -3512,6 +3540,7 @@ fn run() {
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
+            stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
             client_images: RefCell::new(Default::default()),

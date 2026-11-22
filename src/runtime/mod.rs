@@ -25,6 +25,7 @@ mod round;
 mod scheduler;
 mod spatial;
 mod state;
+pub(crate) mod statpanel;
 mod text;
 mod vision;
 mod vis;
