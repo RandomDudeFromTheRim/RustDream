@@ -523,7 +523,7 @@ fn eye_values(vm: &Vm<'_>, id: u32, name: &str) -> Vec<f32> {
     let ids = field_ids(vm, name);
     if let Some(vision) = mob_vision(vm, id) {
         let value = match name {
-            "sight" => Some(vision.sight as f32),
+            "sight" => Some(vision.sight() as f32),
             "see_in_dark" => Some(vision.see_in_dark as f32),
             "see_invisible" => Some(vision.see_invisible as f32),
             _ => None,

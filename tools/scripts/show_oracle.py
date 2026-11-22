@@ -4,10 +4,13 @@
     python tools/scripts/show_oracle.py viewrules            # every check
     python tools/scripts/show_oracle.py viewrules T5 T12     # some checks
     python tools/scripts/show_oracle.py viewrules --fail     # only failing checks, ours beside dd
+    python tools/scripts/show_oracle.py builtins --fail --words  # only the differing words
 
 Values are split on "|"; a part with three or more "/" is drawn as a grid, one row per
 "/"-separated piece (the probe helpers in viewrules* write map grids that way). With
 --fail the oracle and rustyond grids are printed side by side, from results.tsv.
+With --words each "|" part is split on spaces and only the words that differ are
+printed (for long `name=value name=value` lines).
 """
 
 import argparse
@@ -23,6 +26,20 @@ def parts(value):
 
 def is_grid(part):
     return part.count("/") >= 3
+
+
+def show_words(label, dd, ours):
+    print(f"== {label}")
+    dd_parts = parts(dd)
+    our_parts = parts(ours) + [""] * max(0, len(dd_parts) - len(parts(ours)))
+    for i, d in enumerate(dd_parts):
+        dw, ow = d.split(), our_parts[i].split()
+        ow += [""] * max(0, len(dw) - len(ow))
+        diffs = [(a, b) for a, b in zip(dw, ow) if a != b] + [("", b) for b in ow[len(dw):] if b]
+        if diffs:
+            print(f"part {i}:")
+            for a, b in diffs:
+                print(f"  dd {a:<40} ours {b}")
 
 
 def show(label, dd, ours=None):
@@ -54,6 +71,7 @@ def main():
     ap.add_argument("probe")
     ap.add_argument("checks", nargs="*")
     ap.add_argument("--fail", action="store_true", help="only failing checks, with rustyond's value")
+    ap.add_argument("--words", action="store_true", help="with --fail: print only the differing words")
     args = ap.parse_args()
     oracle = ROOT / args.probe / f"oracle_{args.probe}.txt"
     rows = {}
@@ -76,7 +94,10 @@ def main():
         if args.fail:
             if status.get(k) != "FAIL":
                 continue
-            show(k, v, ours.get(k, ""))
+            if args.words:
+                show_words(k, v, ours.get(k, ""))
+            else:
+                show(k, v, ours.get(k, ""))
         else:
             show(k, v)
 

@@ -86,11 +86,12 @@ def main():
     sizes = Counter()
     for _ in range(ncls):
         sh = 4 if u8(q + 0x19) == 0x0F else 0
-        # transform flag (+6 f32), then colour-matrix flag (+20 f32), then the var-overrides id
+        # transform flag (+6 f32), then colour-matrix flag (+20 f32), then the
+        # overriding-vars id (built-in var overrides keyed by string id)
         tpos = q + 0x52 + sh
         cpos = tpos + 1 + (24 if u8(tpos) else 0)
         size = cpos + 1 + (80 if u8(cpos) else 0) + 4 - q
-        ents.append((q, sh))
+        ents.append((q, sh, q + size - 4))
         sizes[size] += 1
         q += size
     print(f"classes {ncls} @{class_start:#x}, entry sizes {dict(sizes)}, end {q:#x}")
@@ -216,25 +217,37 @@ def main():
     check(q + 4 + 5 * ncache == len(d), f"cache-file table ({ncache} entries @{q:#x}) ends at EOF")
 
     # class sanity: names are slash paths, parents are valid, flag bytes sit where the doc says
-    bad = [i for i, (e, _) in enumerate(ents)
+    bad = [i for i, (e, _, _) in enumerate(ents)
            if not string(u32(e)).startswith(b"/") or (u32(e + 4) not in (0xFFFF, 0xFFFFFFFF) and u32(e + 4) >= ncls)]
     check(not bad, f"all {ncls} class names are paths and parents are valid class ids")
-    bad_lists = sum(1 for e, sh in ents for off in (0x42, 0x46)
+    bad_lists = sum(1 for e, sh, _ in ents for off in (0x42, 0x46)
                     if u32(e + off + sh) not in (0xFFFF, 0xFFFFFFFF) and u32(e + off + sh) >= nlist)
     check(bad_lists == 0, "every class overrides/var_list id is a valid list index")
 
-    by_name = {string(u32(e)).decode("latin-1"): (e, sh) for e, sh in ents}
+    by_name = {string(u32(e)).decode("latin-1"): (e, sh, bo) for e, sh, bo in ents}
     for path in args.cls:
         if path not in by_name:
             check(False, f"class {path} exists")
             continue
-        e, sh = by_name[path]
+        e, sh, bo_at = by_name[path]
         ov, vl = u32(e + 0x42 + sh), u32(e + 0x46 + sh)
-        print(f"{path}: parent={string(u32(e + 4)).decode('latin-1')} desc={string(u32(e + 0xC))!r} "
+        parent = u32(e + 4)
+        parent = string(u32(ents[parent][0])).decode('latin-1') if parent < ncls else None
+        print(f"{path}: parent={parent} desc={string(u32(e + 0xC))!r} "
               f"icon_state={string(u32(e + 0x14))!r} dir={u8(e + 0x18)} special={u8(e + 0x19):#x} "
               f"atom_flags={u8(e + 0x2E + sh):#x} layer={f32(e + 0x4E + sh)} initializer={u32(e + 0x3E + sh):#x}")
         print(f"  overrides list {ov:#x}: {lists[ov][:12] if ov < nlist else None}")
         print(f"  var_list   list {vl:#x}: {lists[vl][:12] if vl < nlist else None}")
+        bo = u32(bo_at)
+        if bo < nlist:
+            words, k, named = lists[bo], 0, []
+            while k < len(words):
+                # key (string id), then a value: tag word, data word, and a low half for numbers
+                key, tag = words[k], words[k + 1] & 0xFF if k + 1 < len(words) else 0
+                step = 4 if tag == 0x2A else 3
+                named.append(f"{string(key).decode('latin-1')}:{words[k + 1:k + step]}")
+                k += step
+            print(f"  builtin_overrides list {bo:#x}: {named}")
 
     if args.exe:
         env = dict(os.environ, DM_DEBUG_LAYOUT="1")

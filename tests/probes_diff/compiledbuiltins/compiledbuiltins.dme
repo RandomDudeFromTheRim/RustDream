@@ -1,0 +1,4 @@
+#define PROBE "compiledbuiltins"
+#include "compiledbuiltins.dm"
+#include "compiledbuiltins.dmm"
+#include "../_shared/oracle.dm"
