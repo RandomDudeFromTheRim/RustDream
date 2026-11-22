@@ -166,7 +166,7 @@ pub(crate) struct VarIds {
     base: Vec<u32>,
     extra: Vec<u32>,
     defaults: HashMap<u32, Val>,
-    lists: [u32; 4],
+    pub(crate) lists: [u32; 4],
     pub(crate) overlays: u32,
     pub(crate) underlays: u32,
     pub(crate) transform: u32,

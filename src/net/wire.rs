@@ -186,6 +186,10 @@ pub struct WireWorld {
     /// VM appearance value -> appid of its overlay body and the value's layer
     /// (see `LiveOverlays`). Both are fixed for a value.
     pub layered_appids: HashMap<u32, (u32, f32)>,
+    /// The appid an overlay value's last body went out under while it missed
+    /// a run-time icon ordinal; that user is released when the value is
+    /// interned again.
+    pub layered_missed: HashMap<u32, u32>,
 }
 
 /// The eye/vision values a `0x0007` frame carries.
@@ -562,10 +566,15 @@ impl OverlaySink for LiveOverlays<'_> {
         if recycled {
             self.recycled.push(appid);
         }
-        if keep {
+        let stale = if keep {
             self.world.layered_appids.insert(value, (appid, layer));
+            self.world.layered_missed.remove(&value)
         } else {
             self.passing.insert(value, (appid, layer));
+            self.world.layered_missed.insert(value, appid)
+        };
+        if let Some(stale) = stale {
+            self.world.release_appearance(stale);
         }
         appid
     }
@@ -2239,6 +2248,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         see_invisible: if player.object_id != 0 { live_vision(vm, player.object_id).see_invisible } else { 0 },
         eye_flags: player_flags,
         layered_appids: builder.layered_values,
+        layered_missed: HashMap::new(),
     }
 }
 
@@ -2614,51 +2624,79 @@ fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
 
 /// A digest of everything a client's HUD snapshot is built from: the `screen`
 /// list in order and, for each atom on it, its class, creation number and
-/// every stored field.
-/// A list-valued field (overlays, underlays, verbs, filters) adds its items,
-/// and the datums in such a list (filters) and a `transform` matrix add their
-/// own fields. Equal digests mean `hud_from_vm` would build the same snapshot.
+/// every stored field. List-valued fields (overlays, verbs, a `color` matrix
+/// and its rows, filters) add their items two levels deep; the datums in
+/// `filters` and a `transform` matrix add their own fields, with their lists
+/// and matrices. Equal digests mean `hud_from_vm` would build the same
+/// snapshot. Everything is read in place with an Fx-style mix, so an
+/// unchanged HUD costs a walk over its fields.
 pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    fn entry(id: u32, v: Val) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (id, v.tag, v.data).hash(&mut h);
-        h.finish()
+    let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
+    let ids = vm.appearance_var_ids();
+    let digest = Digest { objects: &vm.objects.borrow(), lists: &vm.lists(), transform: ids.transform, filters: ids.lists[3] };
+    let items = digest.lists.items.borrow();
+    let mut h = 0u64;
+    for item in items.get(screen.data as usize).map(Vec::as_slice).unwrap_or_default() {
+        if item.tag == 0x29 {
+            h = mix(h, u64::from(item.data));
+            h = mix(h, digest.object(item.data, 2, true));
+        }
     }
-    // Order-independent: a field map need not iterate in a fixed order.
-    fn fields(vm: &Vm<'_>, object: u32) -> u64 {
-        let objects = vm.objects.borrow();
-        let Some(slot) = objects.get(object as usize) else { return 0 };
-        slot.fields.entries().fold(u64::from(slot.class_id) ^ (u64::from(slot.created) << 32), |acc, (id, v)| acc.wrapping_add(entry(id, v)))
-    }
-    let objects = screen_objects(vm, client_id)?;
-    let transform = vm.appearance_var_ids().transform;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for object in objects {
-        object.hash(&mut h);
-        fields(vm, object).hash(&mut h);
-        let stored: Vec<(u32, Val)> = vm.objects.borrow().get(object as usize)
-            .map(|slot| slot.fields.entries().filter(|(id, v)| v.tag == 0x28 || (*id == transform && v.tag == 0x29)).collect())
-            .unwrap_or_default();
-        let mut extra = 0u64;
-        for (id, v) in stored {
-            if v.tag == 0x29 {
-                extra = extra.wrapping_add(fields(vm, v.data) ^ u64::from(id));
-                continue;
-            }
-            let mut lh = std::collections::hash_map::DefaultHasher::new();
-            id.hash(&mut lh);
-            for item in vm.lists().items(v.data) {
-                (item.tag, item.data).hash(&mut lh);
-                if item.tag == 0x29 {
-                    fields(vm, item.data).hash(&mut lh);
+    Some(h)
+}
+
+/// FxHash's step: rotate, xor, multiply.
+fn mix(h: u64, x: u64) -> u64 {
+    (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+fn val_word(v: Val) -> u64 {
+    (u64::from(v.tag) << 32) | u64::from(v.data)
+}
+
+struct Digest<'a> {
+    objects: &'a [crate::runtime::ObjSlot],
+    lists: &'a crate::runtime::Lists<'a>,
+    transform: u32,
+    filters: u32,
+}
+
+impl Digest<'_> {
+    /// An object's class, creation number and fields, order-independent (a
+    /// field map need not iterate in a fixed order). `atom` marks a screen
+    /// atom, whose `filters` and `transform` datums are followed.
+    fn object(&self, object: u32, depth: u32, atom: bool) -> u64 {
+        let Some(slot) = self.objects.get(object as usize) else { return 0 };
+        let mut sum = mix(u64::from(slot.class_id), u64::from(slot.created));
+        for (id, v) in slot.fields.entries() {
+            let mut e = mix(u64::from(id), val_word(v));
+            if depth > 0 {
+                match v.tag {
+                    0x28 => e = mix(e, self.list(v.data, depth - 1, !atom || id == self.filters)),
+                    0x29 if !atom || id == self.transform => e = mix(e, self.object(v.data, depth - 1, false)),
+                    _ => {}
                 }
             }
-            extra = extra.wrapping_add(lh.finish());
+            sum = sum.wrapping_add(e);
         }
-        extra.hash(&mut h);
+        sum
     }
-    Some(h.finish())
+
+    /// A list's items in order; nested lists to `depth`, and datum items when
+    /// `datums`.
+    fn list(&self, list: u32, depth: u32, datums: bool) -> u64 {
+        let items = self.lists.items.borrow();
+        let mut h = 0u64;
+        for &item in items.get(list as usize).map(Vec::as_slice).unwrap_or_default() {
+            h = mix(h, val_word(item));
+            match item.tag {
+                0x28 if depth > 0 => h = mix(h, self.list(item.data, depth - 1, false)),
+                0x29 if datums => h = mix(h, self.object(item.data, depth, false)),
+                _ => {}
+            }
+        }
+        h
+    }
 }
 
 /// An `OverlaySink` that only reads overlay ids already interned into the scene.
@@ -4147,6 +4185,7 @@ mod tests {
             see_invisible: 0,
             eye_flags: 0x86,
             layered_appids: HashMap::new(),
+            layered_missed: HashMap::new(),
         }
     }
 
