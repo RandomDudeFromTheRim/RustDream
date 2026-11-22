@@ -142,6 +142,16 @@ impl<'a> Vm<'a> {
                     if name == "Login" {
                         return Some(login);
                     }
+                    // A connection topic goes to `client.Topic(TopicData)`
+                    // once the mob is bound.
+                    if let Some(topic) = argv.first().filter(|v| v.tag == 0x06 && self.truthy(v)) {
+                        if let Err(error) = &login {
+                            return Some(Err(error.clone()));
+                        }
+                        if let Err(error) = self.call_connect_topic(src, mob, *topic, depth) {
+                            return Some(Err(error));
+                        }
+                    }
                     // dd.exe's built-in `/client/New` returns the chosen mob
                     // (or null to reject the connection); TG does `. = ..()`
                     // and reads the result.
@@ -671,6 +681,19 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// The built-in `client/New`'s connection topic: `client.Topic(href,
+    /// href_list, hsrc, hsrc_command)` as for a topic link the client follows.
+    fn call_connect_topic(&self, client: Val, mob: Val, href: Val, depth: usize) -> Result<Val, String> {
+        let class = self.objects.borrow().get(client.data as usize).map(|slot| slot.class_id as usize);
+        let Some(proc) = class.and_then(|class| self.class_method(class, "Topic")) else {
+            return Ok(Val::null());
+        };
+        let text = self.string_of(href.data);
+        let href_list = self.params2list(&text);
+        let (hsrc, command) = crate::topic_source_args(self, &text, href_list);
+        self.call_as(proc, vec![href, href_list, hsrc, command], depth + 1, client, mob)
+    }
+
     /// A wire connection went away: run the DMB's `/client/Del` (TG's cleanup),
     /// then the built-in detach, then destroy the VM client object.
     pub(crate) fn client_gone(&self, client: u32) {
@@ -891,7 +914,7 @@ impl<'a> Vm<'a> {
         Some(Ok(object))
     }
 
-    fn string_ids(&self, name: &str) -> Vec<u32> {
+    pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {
         let index = self.static_string_ids.get_or_init(|| {
             let mut index: HashMap<String, Vec<u32>> = HashMap::new();
             for (i, text) in self.strings.iter().enumerate() {

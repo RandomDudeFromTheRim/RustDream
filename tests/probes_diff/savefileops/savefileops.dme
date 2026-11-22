@@ -1,0 +1,3 @@
+#define PROBE "savefileops"
+#include "savefileops.dm"
+#include "../_shared/oracle.dm"

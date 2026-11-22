@@ -183,6 +183,17 @@ impl<'a> Vm<'a> {
         self.print_runtime_error(&origin);
     }
 
+    /// dd.exe's report when a proc runs out of loop budget and is switched to
+    /// background: two lines of advice, then the usual proc description.
+    pub(crate) fn print_loop_warning(&self, f: &Frame) {
+        let origin = self.build_origin(f, "");
+        eprintln!(
+            "Infinite loop suspected--switching proc to background.\n\
+             If it is not an infinite loop, either do 'set background=1' or set world.loop_checks=0.\n{}",
+            origin.desc
+        );
+    }
+
     pub(crate) fn describe_arg(&self, f: &Frame, v: Val) -> String {
         if v.tag == 0x06 {
             return format!("\"{}\"", self.render_val(&v));

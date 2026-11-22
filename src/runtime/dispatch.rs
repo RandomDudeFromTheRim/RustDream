@@ -117,7 +117,13 @@ impl<'a> Vm<'a> {
 
     /// A call that found no DM proc and no rustyond built-in.
     fn unresolved_call(&self, f: &Frame, target: Val, name: &str, argv: &[Val], depth: usize) -> Result<Val, String> {
+        if let Some(result) = self.savefile_datum_builtin(name, target, argv, f, depth) {
+            return result;
+        }
         if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
+            return result;
+        }
+        if let Some(result) = self.world_builtin(name, target, f) {
             return result;
         }
         if let Some(result) = self.matrix_builtin(f, target, name, argv) {
@@ -496,7 +502,9 @@ impl<'a> Vm<'a> {
                 return Err(format!("[rustyond] call depth limit {HARD_RECURSION_LIMIT} reached"));
             }
         }
-        let waitfor = self.procs.get(idx).is_none_or(|proc| proc.waitfor);
+        // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
+        let api_call = super::byondapi::take_nowait();
+        let waitfor = !api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor);
         self.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
         if self.boot_progress.is_some() {
@@ -570,6 +578,10 @@ impl<'a> Vm<'a> {
             tries: Vec::new(),
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
+            loop_slice: LoopSlice::new(
+                self.procs.get(idx).is_some_and(ProcInfo::is_background),
+                self.world.ticker.loop_budget,
+            ),
         };
         self.call_stack.borrow_mut().push(idx);
         self.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
@@ -597,6 +609,10 @@ impl<'a> Vm<'a> {
                 // means the MC is ready. Completion tracking is independent of
                 // whether the caller waits for this proc.
                 self.record_completion(idx);
+                // The first return after a Byondapi await also ends the caller.
+                if super::byondapi::take_extra_return() {
+                    return Err(super::byondapi::EXTRA_RETURN_MARK.into());
+                }
                 Ok(v)
             }
             Ok(Outcome::Yielded) => {
@@ -605,6 +621,8 @@ impl<'a> Vm<'a> {
                 self.suspended.set(waitfor);
                 Ok(if waitfor { Val::null() } else { f.dot })
             }
+            // This proc's callee was that first return: it ends here with its `.`.
+            Err(e) if super::byondapi::is_extra_return(&e) => Ok(f.dot),
             // A caller up the chain has an open `try`: unwind to it unreported.
             Err(e) if self.open_tries.get() > 0 => Err(e),
             Err(e) => {

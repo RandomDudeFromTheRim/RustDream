@@ -1,0 +1,95 @@
+// What the engine does with client/New's return value (DM reference: "the newly
+// connected mob, client.mob, or null to disallow the connection").
+// Each case_X.dme defines CASE and includes this file; tests/live/client_new.py
+// serves each on dd.exe and rustyond, connects one hidden DreamSeeker and
+// compares the CN: lines the world logs.
+//
+//   a  ..() then return null
+//   b  return null without ..()
+//   c  set mob to a new mob itself, no ..(), return null
+//   d  ..() then return a different mob than client.mob
+//   e  control: return ..()
+
+/world
+	name = "Live Test ClientNew"
+	mob = /mob/player
+	maxx = 5
+	maxy = 5
+	maxz = 1
+
+/turf
+/mob/player
+/mob/custom
+/mob/other
+
+/proc/cn(t)
+	world.log << "CN: [t]"
+
+/proc/mobinfo(mob/M)
+	if (!M)
+		return "null"
+	return "[M.type] key=[M.key ? "set" : "none"] client=[M.client ? "yes" : "no"] loc=[M.loc ? "turf" : "null"]"
+
+/world/New()
+	..()
+	cn("world case=[CASE]")
+	spawn(1)
+		report()
+
+// Once a second for 8 s, then "done": the clients, their mobs, and every mob that
+// holds a key.
+/proc/report()
+	for (var/i in 1 to 8)
+		sleep(10)
+		var/list/rows = list()
+		for (var/client/C)
+			rows += "client mob=[mobinfo(C.mob)]"
+		for (var/mob/M in world)
+			if (M.key)
+				rows += "keyed [mobinfo(M)]"
+		var/mobs = 0
+		for (var/mob/M in world)
+			mobs++
+		cn("t=[i] clients=[length(clients_list())] mobs=[mobs] [jointext(rows, "; ")]")
+	cn("done")
+
+/proc/clients_list()
+	var/list/L = list()
+	for (var/client/C)
+		L += C
+	return L
+
+/client/New()
+	cn("client/New mob=[mobinfo(mob)]")
+	switch (CASE)
+		if ("a")
+			var/r = ..()
+			cn("a ..() returned [mobinfo(r)] mob=[mobinfo(mob)]")
+			return null
+		if ("b")
+			return null
+		if ("c")
+			mob = new /mob/custom
+			cn("c set mob=[mobinfo(mob)]")
+			return null
+		if ("d")
+			var/r = ..()
+			var/mob/other/O = new
+			cn("d ..() returned [mobinfo(r)], returning /mob/other")
+			return O
+	var/r = ..()
+	cn("e ..() returned [mobinfo(r)]")
+	return r
+
+/client/Del()
+	cn("client/Del mob=[mobinfo(mob)]")
+	..()
+
+/mob/Login()
+	cn("Login [type]")
+	..()
+	cn("after Login [mobinfo(src)]")
+
+/mob/Logout()
+	cn("Logout [type]")
+	..()

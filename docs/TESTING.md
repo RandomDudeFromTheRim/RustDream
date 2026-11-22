@@ -18,7 +18,7 @@ and test commands, and what results to expect, are in `AGENTS.md`; the tools are
 | `--boot` | Run the global initializer and `/world/New` |
 | `--serve N` | Run the scheduler for N ticks after boot |
 | `--until-mc N` | Keep serving until the Master controller finishes initializing, or tick N |
-| `--listen ADDR` | Serve DreamSeeker on `ADDR` (e.g. `127.0.0.1:25567`); add `--ticks` to run DM ticks while serving |
+| `--listen ADDR` | Serve DreamSeeker on `ADDR` (e.g. `127.0.0.1:25567`); DM ticks run continuously while serving (`--ticks` is accepted and ignored) |
 | `--skin F`, `--rsc F`, `--asset F` | Extra skin, resource archive or asset files to serve |
 | `--disasm N` | Disassemble proc index N (with `--auto --quiet`) |
 | `--error-sites` | `ERROR-SITE {json}` lines per distinct runtime-error site at the end of the run |
@@ -43,6 +43,28 @@ from every `/proc/tN` under dd.exe; add a check by adding a `tN` proc. `run_diff
 compiles it, takes the dd.exe oracle, runs rustyond and compares. Its last line is
 `SUMMARY: checks=… PASS=… FAIL=… N-A=… OTHER=…`; the per-check table is the generated
 `results.tsv` (`pack / case / status / oracle / ours`). Commit only the sources.
+
+### Older DMB versions
+
+dm.exe 516 is the only compiler here, but dd.exe 516 loads worlds built by 514 and 515.
+`run_diff.ps1 -DmbRewrite "<GEN> <LHS> [<RHS>]"` rewrites each compiled probe world with
+`tools/scripts/dmb_rewrite.py` into that version's layout (refusing, as a `REWRITE_SKIP`
+row, when a field has no lossless place) and runs both dd.exe and rustyond on it.
+`python tools/scripts/dmb_versions.py -Probe a,b` runs every layout-changing spec in turn.
+`cargo test` also walks every `.dmb` it finds (probe builds, ../tgstation, `.corpora`,
+which holds real GEN 495 worlds) and checks each walk ends exactly at the cache table.
+
+A probe that needs other build output first ships `prepare.ps1` in its folder; the harness
+runs it before compiling. Exit code 1 counts as a compile error; exit code 2 means an
+optional prerequisite is missing, and the probe is reported `SKIPPED` with the script's
+last line (not a failure). The `byondapi` probe uses it to build its test library twice
+(`lib/`, i686 for the 32-bit dd.exe as `byondapi_test.dll`, x86_64 for rustyond as
+`byondapi_test64.dll`) when either DLL is older than the library's sources. That needs
+`rustup target add i686-pc-windows-msvc`; without it the probe is skipped.
+
+Checks that sleep (the byondapi await and worker-thread checks) are listed in
+`run_diff.ps1`'s `$seqSpecs`: rustyond runs them as a start proc, a few `aw_tick` procs
+(one tick each) and a read proc, since `--exec` does not wait for a sleeping proc.
 
 ## Probe traps
 

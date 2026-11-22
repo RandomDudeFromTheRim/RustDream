@@ -1,0 +1,3 @@
+#define PROBE "worldshutdown"
+#include "worldshutdown.dm"
+#include "../_shared/oracle.dm"

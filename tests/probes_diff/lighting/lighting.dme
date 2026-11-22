@@ -1,0 +1,4 @@
+#define PROBE "lighting"
+#include "lighting.dm"
+#include "lighting.dmm"
+#include "../_shared/oracle.dm"

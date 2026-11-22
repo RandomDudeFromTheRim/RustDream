@@ -263,12 +263,16 @@ fn parse_class(data: &[u8], h: &Header, r: &mut Reader) -> Option<ClassInfo> {
         }
     }
     let suffix = r.id(large);
-    let (flags, flags_hi) = if h.vgen >= 306 {
+    let (mut flags, flags_hi) = if h.vgen >= 306 {
         let low = r.u32();
         (low, if compat >= 514 { r.u32() } else { 0 })
     } else {
         (u32::from(r.u8()), 0)
     };
+    // Files before GEN 318 had one bit where later ones have 0xC000.
+    if h.vgen < 318 && flags & 0x400 != 0 {
+        flags |= 0xC000;
+    }
     r.id(large); // verbs
     r.id(large); // procs
     let initializer = r.id(large);
@@ -360,6 +364,10 @@ pub(crate) struct Layout {
     /// Raw `world.map_format` from the world-defaults tail. `TILED_ICON_MAP`
     /// appears here as `0x8000`.
     pub(crate) map_format: u16,
+    /// Offset of the cache-file table that ends the file (after the world block).
+    /// The corpus test checks it lands exactly on the table.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) cache_table: usize,
 }
 
 pub(crate) fn skip_string_entry(data: &[u8], base: usize, p: &mut usize) -> Option<()> {
@@ -610,6 +618,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         tile_w: world.tile_w,
         tile_h: world.tile_h,
         map_format: world.map_format,
+        cache_table: world.end,
     })
 }
 
@@ -775,12 +784,13 @@ pub(crate) fn compute_layout_from_offsets(
         tile_w: world.tile_w,
         tile_h: world.tile_h,
         map_format: world.map_format,
+        cache_table: world.end,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_class, read_world_settings};
+    use super::{class_compat, parse_class, parse_classes, read_world_settings};
     use crate::binary::{Header, Reader};
 
     /// A GEN 516 class record in DD's order: 56 bytes with small ids, 88 with large
@@ -809,6 +819,118 @@ mod tests {
         }
         b.u8(0).id(25); // no colour matrix, overriding vars
         b
+    }
+
+    /// One class record laid out for `h`, with the optional fields DD's gates admit.
+    /// Ids count up from 1 in record order so every read can be traced to its slot.
+    fn class_record(h: &Header, transform: bool, colour: bool) -> Vec<u8> {
+        let compat = class_compat(h);
+        let mut b = Block(Vec::new(), h.large);
+        let mut next = 0u32;
+        let mut id = |b: &mut Block| {
+            next += 1;
+            b.id(next);
+        };
+        for _ in 0..6 {
+            id(&mut b); // name parent obj_name desc icon icon_state
+        }
+        b.u8(4).u8(0x0F).u32(0x10); // dir, special type escape
+        id(&mut b); // text
+        if compat >= 494 {
+            id(&mut b); // maptext
+            b.u16(32).u16(32);
+            if compat >= 508 {
+                b.u16(0).u16(0);
+            }
+        }
+        id(&mut b); // suffix
+        b.u32(0x0402);
+        if compat >= 514 {
+            b.u32(0x8000_0000);
+        }
+        for _ in 0..5 {
+            id(&mut b); // verbs procs initializer init_vars var_table
+        }
+        if compat >= 514 {
+            b.id(0xFFFF);
+        }
+        b.u32(3.5f32.to_bits());
+        if compat >= 500 {
+            b.u8(transform as u8);
+            if transform {
+                for _ in 0..6 {
+                    b.u32(1.0f32.to_bits());
+                }
+            }
+        }
+        if compat >= 509 {
+            b.u8(colour as u8);
+            if colour {
+                for _ in 0..20 {
+                    b.u32(0);
+                }
+            }
+        }
+        b.id(77); // var overrides
+        b.0
+    }
+
+    #[test]
+    fn class_records_for_every_compat_gate() {
+        // (GEN, LHS, RHS): class compat is RHS for GEN 494..=514, else LHS.
+        for (vgen, lhs, rhs, compat) in [
+            (516, 514, 468, 514),
+            (516, 516, 516, 516),
+            (515, 514, 468, 514),
+            (514, 514, 468, 468),
+            (514, 514, 499, 499),
+            (514, 514, 507, 507),
+            (514, 514, 508, 508),
+            (513, 513, 513, 513),
+            (495, 468, 468, 468),
+            (493, 514, 468, 514),
+        ] {
+            for large in [false, true] {
+                let h = Header { vgen, lhs, rhs, large, ..Header::default() };
+                assert_eq!(class_compat(&h), compat);
+                let mut data = Block(Vec::new(), large);
+                data.id(2);
+                data.0.extend(class_record(&h, true, true));
+                data.0.extend(class_record(&h, false, false));
+                let end = data.0.len();
+                data.0.extend([0xAA; 8]);
+                let (classes, at) = parse_classes(&data.0, &h, 0).unwrap();
+                assert_eq!(at, end, "GEN {vgen} {lhs} {rhs} large={large}");
+                for c in &classes {
+                    let k = if compat >= 494 { 1 } else { 0 };
+                    assert_eq!((c.name, c.parent, c.obj_name, c.desc, c.icon, c.icon_state), (1, 2, 3, 4, 5, 6));
+                    assert_eq!((c.text, c.suffix), (7, 8 + k));
+                    assert_eq!((c.dir, c.flags, c.atom_flags), (4, 0x0402, 2));
+                    assert_eq!((c.initializer, c.overrides, c.var_list), (11 + k, 12 + k, 13 + k));
+                    assert_eq!(c.layer, 3.5);
+                    assert_eq!(c.builtin_overrides, 77);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn old_class_records_widen_the_flag_bit() {
+        // GEN 306..=317 files have one bit (0x400) for what later files store as 0xC000.
+        let h = Header { vgen: 310, lhs: 300, rhs: 300, ..Header::default() };
+        let mut b = Block(Vec::new(), false);
+        b.u16(1);
+        for _ in 0..6 {
+            b.u16(1);
+        }
+        b.u8(0).u8(1).u16(1).u16(1).u32(0x400);
+        for _ in 0..5 {
+            b.u16(1);
+        }
+        b.u32(0).u16(0xFFFF);
+        let (classes, at) = parse_classes(&b.0, &h, 0).unwrap();
+        assert_eq!(at, b.0.len());
+        assert_eq!(classes[0].flags, 0xC400);
     }
 
     #[test]

@@ -226,7 +226,7 @@ fn decode_entity(entity: &str) -> Option<char> {
 }
 
 #[cfg(windows)]
-fn ansi_character(byte: u8) -> char {
+pub(crate) fn ansi_character(byte: u8) -> char {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MultiByteToWideChar(
@@ -249,7 +249,7 @@ fn ansi_character(byte: u8) -> char {
 }
 
 #[cfg(not(windows))]
-fn ansi_character(byte: u8) -> char {
+pub(crate) fn ansi_character(byte: u8) -> char {
     char::from(byte)
 }
 

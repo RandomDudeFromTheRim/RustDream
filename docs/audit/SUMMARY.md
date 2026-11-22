@@ -41,10 +41,11 @@ codebases).
    values (6933 uses, the most-used gap). flick works only for some atoms. **L.**
 3. **client.images and image override** are not sent (`0x0033`-`0x0035`); `client.images` reads
    null (191 TG uses). **M.**
-4. **Visibility.** `view()` and the per-client footprint ignore luminosity/darkness,
-   invisibility/see_invisible and sight flags; later sight/see_invisible changes never reach the
-   client; client.pixel_*/color/perspective are not sent. The exact line-of-sight rule is not in
-   the annotated corpus and needs probes. **L.**
+4. **Visibility.** `view()`/`viewers()`/`hearers()` now follow dd.exe's line of sight,
+   lighting, invisibility and sight flags on every probe layout (`src/runtime/vision.rs`). The
+   per-client footprint still sends everything in the view rectangle (whether dd.exe culls is
+   unverified: needs a wire capture); later sight/see_invisible changes never reach the client;
+   client.pixel_*/color/perspective are not sent. **M.**
 5. **Wire housekeeping.** Appearances the client drops or asks for (`0x0073`, `0x000c`,
    `0x0023`) are ignored, so a dropped appearance never comes back; keepalives get no echo;
    sound `0x006d` fields are wrong; no winclone, link/ftp/run, stat-panel rows, verb-argument
@@ -65,9 +66,9 @@ codebases).
 9. **Var writes are unchecked.** Read-only built-ins accept writes, values aren't converted to
    the var's type, and some appearance/list writes land on `src`. World constants
    (byond_version, cpu, timezone, ...) read null. **M.**
-10. **Savefiles** live in memory only: nothing reaches disk, the binary `.sav` format can't be
-    read, `cd`/`dir`/`eof` and value encoding are missing, ImportText is missing. TG
-    persistence (scars, Poly, Ian, Runtime, Punpun, pAI) never persists. **L.**
+10. **Savefiles** are on disk in dd.exe's `.sav` format, both ways, with `cd`/`dir`/`eof`,
+    objects, ExportText/ImportText (`docs/savefile-format.md`). Left: `dir` order, images,
+    appearances and turfs in savefiles, cross-process locks. **S.**
 11. **Verb dispatch** accepts any `/verb/` id with any src: no check against the client's verbs
     or the `set src` range, no argument type checks. **M.**
 12. **Built-in semantics** across text, math, lists and the map (S each, mostly applied on the
@@ -86,14 +87,16 @@ codebases).
 
 ### 4. Needed by other codebases (not reached by a TG boot)
 
-15. **byondapi** (`call_ext("byond:…")`): hard blocker for Paradise (atmos, DB, HTTP) and
-    Aurora (map loading); optional for tg (dreamluau, pathfinder). **L.**
+15. **byondapi** (`call_ext("byond:…")`): implemented (`src/runtime/byondapi.rs`, probe
+    `byondapi`); not yet run against Paradise's rustlibs or Aurora's bapi, which need
+    64-bit builds. Remaining differences are in RUNTIME-STATUS Known gaps. **L.**
 16. **Legacy stat panels**: `stat()` is unimplemented, `client/Stat` is never called,
     `statpanel` is a stub (goon, bay, vg, cm, aurora). **M.**
-17. **Database**: `/database` (SQLite) and the legacy MySQL `_dm_db_*` built-ins (Bay, Aurora).
+17. **Database**: `/database` (SQLite) is done (`runtime/database.rs`); the legacy MySQL `_dm_db_*` built-ins (Bay, Aurora) remain.
     **L.**
-18. **generator()** (1361 uses), icon Turn/Flip/Blend-short/DrawBox/SwapColor/SetIntensity,
-    `newlist()`, `text()`, `set background`. S/M each.
+18. `newlist()`, `text()`, `set background`. S/M each. (generator(), the icon procs and
+    in-place /icon semantics are implemented; generator arithmetic and icon Turn at
+    non-right angles remain, see `world-builtins.md`.)
 19. **Older DMBs** compiled by 514/515 don't load correctly (class-entry fields, world-settings
     block order). All 11 sampled codebases currently compile as 516. **M.**
 
@@ -112,9 +115,6 @@ Collected in each area file. The ones that block large items:
   as darkness with no data. That is what makes SS13 resistant to information cheats, so
   rustyond must never send what dd.exe culls. The exact rule (what counts as dark, how
   invisibility and sight flags enter) still has to be pinned down for item 4.
-- The exact `view()` line-of-sight and lighting rule.
-- The savefile on-disk layout and ExportText escapes (the decompiled savefile code was only
-  partly read).
 - Whether `sleep(0)` resumes within the same tick, and dd.exe's recursion limit.
 - Several unexplained wire messages (`0x0077`, `0x0068`, `0x0101`, `0x005f`, `0x009b`), the 516
   winclone/winshow ids, sound pan encoding.

@@ -1,44 +1,61 @@
 //! view()/range()/viewers()/hearers(): view sizes, line of sight, darkness and
 //! invisibility.
 //!
-//! None of this is in the annotated decompilation (the view helpers were never
-//! annotated), so every rule here is measured against dd.exe 516.1667 with the probes
-//! `viewrules` and `viewrules2` (map grids of what view() returns around opaque
-//! objects, in lit and dark areas, for turf, obj and mob centres):
+//! Every rule here is measured against dd.exe 516.1667 with map probes: `viewrules`,
+//! `viewrules2`, `visibility` (line of sight, darkness, invisibility, sight flags,
+//! viewers/hearers), `lighting` (when area and atom luminosity apply) and
+//! `lightwalls` (light around walls):
 //!
 //! - Size: a number is a square radius (negative: empty list); text is a view size
 //!   `"WxH"` read like `sscanf("%dx%d")`, covering `W/2` tiles left and `(W-1)/2`
 //!   right (`H` likewise down and up); a size of 0 or less is an empty list and text
 //!   that doesn't parse is the runtime error `invalid view size`. No size is
 //!   `world.view` (or a client centre's `view`).
-//! - Line of sight ([`Los`]): a tile is seen when light reaches it along a monotone
-//!   king-move path toward it from the viewer (each step stays inside the box
-//!   between the viewer and the tile). A diagonal step between two opaque tiles is
-//!   squeezed: the tile it reaches is not seen, but light still passes on through
-//!   it diagonally, or straight on when the neighbour beside the next tile is lit,
-//!   unless the step started on an axis through the viewer. An opaque tile is seen
-//!   when a lit neighbour on its near side reaches it (for a tile on an axis, either
-//!   the near tile or both near diagonals). This reproduces dd.exe on every probe
-//!   layout except a few corners of multi-wall layouts (see RUNTIME-STATUS).
-//! - Darkness: a tile is lit when its area has luminosity, or an atom on the map
-//!   (a turf, or a movable directly on a turf) with luminosity L is fewer than L
-//!   tiles away (Chebyshev; opacity does not stop light). A mob centre also sees
-//!   unlit tiles fewer than `see_in_dark` tiles away; other centres see only lit
-//!   tiles. An unseen tile hides its contents and does not add its area.
+//! - Line of sight ([`Los`]), over the tiles of the view rectangle: a clear tile is
+//!   seen when two paths of clear tiles lead to it from the viewer, one that moves a
+//!   ring outward (Chebyshev) with every king move, and one of orthogonal steps that
+//!   each move one step farther (Manhattan) through seen tiles. An opaque tile is
+//!   seen when either path reaches it, and passes nothing on. Then an unseen opaque
+//!   tile is seen when the tiles on both sides of it along a row or a column are
+//!   seen, and after that when it sits in an inside corner: a seen clear tile
+//!   diagonally past it, with seen opaque tiles on both sides between them.
+//! - Darkness: a tile is lit when its area has luminosity, or light reaches it. Light
+//!   from an atom on the map (a turf, or a movable directly on a turf) with luminosity
+//!   L spreads by king moves, one weaker per step, through clear tiles only, and
+//!   lights the tiles it reaches in fewer than L steps; an opaque tile takes light but
+//!   passes none on. An opaque tile lit only that way shows when the tile in front of
+//!   it (an orthogonal neighbour one step closer to the viewer) is the viewer's own,
+//!   or is clear, seen and lit. A mob centre also sees unlit tiles fewer than
+//!   `see_in_dark` tiles away; other centres see only lit tiles. An unseen tile hides
+//!   its contents and does not add its area. A compiled `luminosity` applies like a
+//!   runtime one. An infrared viewer (`see_infrared`) also sees, on an unlit tile in
+//!   line of sight, the movables whose `infra_luminosity` exceeds their distance.
 //! - Invisibility: an atom shows when its `invisibility` is at most the viewer's
 //!   `see_invisible` (a mob's var; 100 for any other centre, and for range()).
-//! - `sight`: BLIND sees nothing and SEE_THRU ignores opacity; the other flags make
-//!   no difference to view().
+//! - `sight`: BLIND sees nothing, SEE_THRU ignores opacity, and SEE_MOBS, SEE_OBJS
+//!   and SEE_TURFS together see every tile of the size, through walls and darkness.
+//!   Alone, those three (and SEE_SELF, SEE_INFRA, SEE_PIXELS, SEE_BLACKNESS) make no
+//!   difference to view(). Not probed: BLIND together with all three (BLIND wins here).
 //! - viewers()/hearers(): the mobs standing on turfs within the size around a centre
 //!   that is a turf or stands on one (anything else has none), ordered by x then y.
 //!   A viewer must see the centre from its own position with its own sight; a hearer
-//!   only needs line of sight.
+//!   only needs line of sight. A viewer whose SEE_MOBS, SEE_OBJS or SEE_TURFS matches
+//!   the centre's kind sees it past walls and darkness (darkness unprobed).
+//!
+//! What a client is sent is decided in `net`, not here: rustyond sends the whole view
+//! rectangle. Whether dd.exe culls dark, hidden or invisible atoms from the map
+//! messages has not been checked against a wire capture (docs/NETWORK-TODO.md).
 
 use super::state::*;
 use std::collections::HashSet;
 
 const BLIND: i32 = 1;
+const SEE_MOBS: i32 = 4;
+const SEE_OBJS: i32 = 8;
+const SEE_TURFS: i32 = 16;
 const SEE_THRU: i32 = 512;
+/// SEE_MOBS | SEE_OBJS | SEE_TURFS together: every tile, through walls and darkness.
+const SEE_ALL: i32 = SEE_MOBS | SEE_OBJS | SEE_TURFS;
 /// The `see_invisible` of a centre that is not a mob, and of range().
 const PLAIN_SEE_INVISIBLE: f32 = 100.0;
 
@@ -98,90 +115,107 @@ pub(crate) fn parse_view_size(text: &str) -> Option<(i32, i32)> {
 pub(crate) struct Los {
     r: i32,
     side: i32,
-    level: Vec<u8>,
     seen: Vec<bool>,
 }
 
-const DARK: u8 = 0;
-const HALF: u8 = 1;
-const FULL: u8 = 2;
-
 impl Los {
-    pub(crate) fn compute(r: i32, opaque: impl Fn(i32, i32) -> bool) -> Los {
+    /// `inside` limits the tiles taking part (the view rectangle); tiles outside it
+    /// are neither seen nor pass light on.
+    pub(crate) fn compute(r: i32, inside: impl Fn(i32, i32) -> bool, opaque: impl Fn(i32, i32) -> bool) -> Los {
         let r = r.max(0);
         let side = 2 * r + 1;
         let cells = (side * side) as usize;
-        let mut los = Los { r, side, level: vec![DARK; cells], seen: vec![false; cells] };
-        let centre = los.index(0, 0);
-        los.level[centre] = FULL;
-        los.seen[centre] = true;
-        let mut order: Vec<(i32, i32)> = Vec::with_capacity(cells);
+        let mut los = Los { r, side, seen: vec![false; cells] };
+        let index = |x: i32, y: i32| ((y + r) * side + (x + r)) as usize;
+        let within = |x: i32, y: i32| x.abs() <= r && y.abs() <= r && inside(x, y);
+        let blocked: Vec<bool> = (0..cells as i32).map(|i| opaque(i % side - r, i / side - r)).collect();
+        let solid = |x: i32, y: i32| blocked[index(x, y)];
+        // Tiles sorted outward, once by ring and once by steps.
+        let mut tiles: Vec<(i32, i32)> = Vec::with_capacity(cells);
         for y in -r..=r {
             for x in -r..=r {
-                if (x, y) != (0, 0) {
-                    order.push((x, y));
+                if (x, y) != (0, 0) && within(x, y) {
+                    tiles.push((x, y));
                 }
             }
         }
-        order.sort_by_key(|&(x, y)| (x.abs().max(y.abs()), x.abs().min(y.abs())));
-        let sgn = i32::signum;
-        for (x, y) in order {
-            let (ax, ay, sx, sy) = (x.abs(), y.abs(), sgn(x), sgn(y));
-            let mut parents = [(0, 0); 2];
-            let count = if ax > ay {
-                parents[0] = (x - sx, y);
-                parents[1] = (x - sx, y - sy);
-                1 + usize::from(ay > 0)
-            } else if ay > ax {
-                parents[0] = (x, y - sy);
-                parents[1] = (x - sx, y - sy);
-                1 + usize::from(ax > 0)
-            } else {
-                parents[0] = (x - sx, y - sy);
-                1
-            };
-            let parents = &parents[..count];
-            let i = los.index(x, y);
-            if opaque(x, y) {
-                let mut seen = parents.iter().any(|&(px, py)| los.lvl(px, py) == FULL);
-                if !seen && ax == ay {
-                    seen = los.lvl(x - sx, y) == FULL || los.lvl(x, y - sy) == FULL;
-                }
-                if !seen && y == 0 {
-                    seen = los.lvl(x - sx, 1) == FULL && los.lvl(x - sx, -1) == FULL;
-                } else if !seen && x == 0 {
-                    seen = los.lvl(1, y - sy) == FULL && los.lvl(-1, y - sy) == FULL;
-                }
-                los.seen[i] = seen;
+        const ROOK: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        // 1. Outward reach: a tile is reached when a reached clear tile one ring closer
+        //    (Chebyshev) touches it; the viewer's own tile passes light even if opaque.
+        let mut reached = vec![false; cells];
+        let mut passes = vec![false; cells];
+        reached[index(0, 0)] = true;
+        passes[index(0, 0)] = true;
+        tiles.sort_by_key(|&(x, y)| x.abs().max(y.abs()));
+        for &(x, y) in &tiles {
+            let ring = x.abs().max(y.abs());
+            let fed = KING.iter().any(|&(a, b)| {
+                let (px, py) = (x + a, y + b);
+                (px.abs().max(py.abs()) == ring - 1) && (px, py) != (x, y) && within_or_centre(px, py, &within) && passes[index(px, py)]
+            });
+            if fed {
+                reached[index(x, y)] = true;
+                passes[index(x, y)] = !solid(x, y);
+            }
+        }
+        // 2. Visibility: a tile is seen when a seen clear tile one step closer
+        //    (Manhattan, orthogonal neighbour) touches it and it was reached in 1;
+        //    an opaque tile only needs the neighbour, and stops there.
+        let mut open = vec![false; cells];
+        open[index(0, 0)] = true;
+        los.seen[index(0, 0)] = true;
+        tiles.sort_by_key(|&(x, y)| x.abs() + y.abs());
+        for &(x, y) in &tiles {
+            let steps = x.abs() + y.abs();
+            let fed = ROOK.iter().any(|&(a, b)| {
+                let (px, py) = (x + a, y + b);
+                px.abs() + py.abs() == steps - 1 && within_or_centre(px, py, &within) && open[index(px, py)]
+            });
+            if !fed {
                 continue;
             }
-            let mut best = DARK;
-            for &(px, py) in parents {
-                let lp = los.lvl(px, py);
-                if lp == DARK {
-                    continue;
-                }
-                let diagonal = px != x && py != y;
-                let squeezed = diagonal && opaque(x, py) && opaque(px, y);
-                if lp == FULL {
-                    if !squeezed {
-                        best = FULL;
-                    } else if px != 0 && py != 0 {
-                        best = best.max(HALF);
-                    }
-                } else if diagonal {
-                    if !squeezed {
-                        best = FULL;
-                    }
-                } else {
-                    let beside = if ax > ay { (x, y - sy) } else { (x - sx, y) };
-                    if los.lvl(beside.0, beside.1) == FULL {
-                        best = FULL;
-                    }
-                }
+            let i = index(x, y);
+            if solid(x, y) {
+                los.seen[i] = true;
+            } else if reached[i] {
+                los.seen[i] = true;
+                open[i] = true;
             }
-            los.level[i] = best;
-            los.seen[i] = best == FULL;
+        }
+        // 3. Walls between seen tiles: first an unseen opaque tile with seen tiles on
+        //    both sides along a row or a column, then one in an inside corner (a seen
+        //    clear tile diagonally past it with seen opaque tiles on both sides).
+        let seen_at = |seen: &[bool], x: i32, y: i32| within_or_centre(x, y, &within) && seen[index(x, y)];
+        let unseen_wall = |seen: &[bool], x: i32, y: i32| solid(x, y) && !seen[index(x, y)];
+        let marks: Vec<(i32, i32)> = tiles
+            .iter()
+            .copied()
+            .filter(|&(x, y)| {
+                unseen_wall(&los.seen, x, y)
+                    && ((seen_at(&los.seen, x - 1, y) && seen_at(&los.seen, x + 1, y))
+                        || (seen_at(&los.seen, x, y - 1) && seen_at(&los.seen, x, y + 1)))
+            })
+            .collect();
+        for (x, y) in marks {
+            los.seen[index(x, y)] = true;
+        }
+        let marks: Vec<(i32, i32)> = tiles
+            .iter()
+            .copied()
+            .filter(|&(x, y)| {
+                unseen_wall(&los.seen, x, y)
+                    && [(-1, -1), (1, -1), (-1, 1), (1, 1)].iter().any(|&(a, b)| {
+                        seen_at(&los.seen, x + a, y + b)
+                            && !solid(x + a, y + b)
+                            && seen_at(&los.seen, x + a, y)
+                            && solid(x + a, y)
+                            && seen_at(&los.seen, x, y + b)
+                            && solid(x, y + b)
+                    })
+            })
+            .collect();
+        for (x, y) in marks {
+            los.seen[index(x, y)] = true;
         }
         los
     }
@@ -190,16 +224,53 @@ impl Los {
         ((y + self.r) * self.side + (x + self.r)) as usize
     }
 
-    fn lvl(&self, x: i32, y: i32) -> u8 {
-        if x.abs() > self.r || y.abs() > self.r {
-            return DARK;
-        }
-        self.level[self.index(x, y)]
-    }
-
     pub(crate) fn visible(&self, x: i32, y: i32) -> bool {
         x.abs() <= self.r && y.abs() <= self.r && self.seen[self.index(x, y)]
     }
+}
+
+fn within_or_centre(x: i32, y: i32, within: &impl Fn(i32, i32) -> bool) -> bool {
+    (x, y) == (0, 0) || within(x, y)
+}
+
+const KING: [(i32, i32); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)];
+const UNLIT: u8 = 0;
+/// Lit by light spreading from a luminous atom.
+const SPREAD: u8 = 1;
+/// Lit by its area.
+const AREA_LIT: u8 = 2;
+
+/// Light at every tile within `reach` of (0, 0) from `sources` (x, y, luminosity):
+/// a king move per step, one luminosity weaker each step, spreading only out of clear
+/// tiles and the sources themselves. A tile is lit when its value is above 0.
+pub(crate) fn spread_light(reach: i32, sources: &[(i32, i32, f32)], opaque: impl Fn(i32, i32) -> bool) -> Vec<f32> {
+    let span = 2 * reach + 1;
+    let at = |x: i32, y: i32| ((y + reach) * span + (x + reach)) as usize;
+    let mut light = vec![0.0f32; (span * span) as usize];
+    let mut queue = std::collections::VecDeque::new();
+    for &(x, y, lum) in sources {
+        if x.abs() <= reach && y.abs() <= reach && lum > light[at(x, y)] {
+            light[at(x, y)] = lum;
+            queue.push_back((x, y, true));
+        }
+    }
+    while let Some((x, y, source)) = queue.pop_front() {
+        let value = light[at(x, y)] - 1.0;
+        if value <= 0.0 || (!source && opaque(x, y)) {
+            continue;
+        }
+        for (a, b) in KING {
+            let (nx, ny) = (x + a, y + b);
+            if nx.abs() > reach || ny.abs() > reach {
+                continue;
+            }
+            if value > light[at(nx, ny)] {
+                light[at(nx, ny)] = value;
+                queue.push_back((nx, ny, false));
+            }
+        }
+    }
+    light
 }
 
 /// What a centre can see with.
@@ -209,6 +280,30 @@ struct Sight {
     see_invisible: f32,
     thru: bool,
     blind: bool,
+    flags: i32,
+    infrared: bool,
+}
+
+impl Sight {
+    fn plain(see_in_dark: f32, thru: bool) -> Self {
+        Sight { see_in_dark, see_invisible: PLAIN_SEE_INVISIBLE, thru, blind: false, flags: 0, infrared: false }
+    }
+
+    fn sees_all(&self) -> bool {
+        self.flags & SEE_ALL == SEE_ALL
+    }
+
+    /// viewers(): the flag that lets this mob see a centre of type `tag` past walls
+    /// and darkness.
+    fn sees_kind(&self, tag: u8) -> bool {
+        let flag = match tag {
+            0x08 => SEE_MOBS,
+            0x09 => SEE_OBJS,
+            0x0A => SEE_TURFS,
+            _ => 0,
+        };
+        self.sees_all() || self.flags & flag != 0
+    }
 }
 
 /// Opacity of the map tiles in a rectangle, read once per call.
@@ -231,8 +326,15 @@ impl Opacity {
 }
 
 impl Vm<'_> {
-    fn num_var(&self, id: u32, name: &str) -> f32 {
-        self.field_by_name(Val::object(id), name).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+    /// A numeric var through its field ids (resolved once per call with
+    /// `string_ids`, not once per atom); anything else reads 0.
+    fn num_in(&self, id: u32, ids: &[u32]) -> f32 {
+        let objects = self.objects.borrow();
+        let Some(slot) = objects.get(id as usize) else { return 0.0 };
+        ids.iter()
+            .find_map(|&field| object_field_from(slot, field, &self.class_defaults, self.class_tags_rc.as_slice()))
+            .filter(|v| v.tag == 0x2A)
+            .map_or(0.0, |v| v.as_f32())
     }
 
     fn opacity_around(&self, f: &Frame, (cx, cy, z): (i32, i32, i32), r: i32) -> Opacity {
@@ -251,20 +353,24 @@ impl Vm<'_> {
             || f.contents.borrow().get(turf).iter().any(|&id| self.atom_flag(f, id, self.opacity_id))
     }
 
-    /// Which tiles within `r` of the centre are lit. A light source farther away than
-    /// the largest luminosity found near the view is not seen (none is that bright in
-    /// practice); everything else follows the module notes.
-    fn lit_around(&self, f: &Frame, (cx, cy, z): (i32, i32, i32), r: i32) -> Vec<bool> {
+    /// How each tile within `r` of the centre is lit (`UNLIT`, `SPREAD`, `AREA_LIT`).
+    /// A light source farther away than the largest luminosity found near the view is
+    /// not seen (none is that bright in practice); everything else follows the module
+    /// notes.
+    fn lit_around(&self, f: &Frame, (cx, cy, z): (i32, i32, i32), r: i32) -> Vec<u8> {
         let side = 2 * r + 1;
-        let mut lit = vec![false; (side * side) as usize];
+        let luminosity = self.string_ids("luminosity");
+        let mut lit = vec![UNLIT; (side * side) as usize];
         let mut all_lit = true;
         for dy in -r..=r {
             for dx in -r..=r {
                 let i = ((dy + r) * side + (dx + r)) as usize;
-                if let Some(turf) = self.turf_at(cx + dx, cy + dy, z) {
-                    lit[i] = object_loc(f, turf).is_some_and(|area| self.num_var(area, "luminosity") > 0.0);
+                if let Some(turf) = self.turf_at(cx + dx, cy + dy, z)
+                    && object_loc(f, turf).is_some_and(|area| self.num_in(area, &luminosity) > 0.0)
+                {
+                    lit[i] = AREA_LIT;
                 }
-                all_lit &= lit[i];
+                all_lit &= lit[i] == AREA_LIT;
             }
         }
         if all_lit {
@@ -280,9 +386,9 @@ impl Vm<'_> {
                         continue;
                     }
                     let Some(turf) = self.turf_at(x, y, z) else { continue };
-                    let mut lum = self.num_var(turf, "luminosity");
+                    let mut lum = self.num_in(turf, &luminosity);
                     for &id in f.contents.borrow().get(turf) {
-                        lum = lum.max(self.num_var(id, "luminosity"));
+                        lum = lum.max(self.num_in(id, &luminosity));
                     }
                     if lum > 0.0 {
                         sources.push((x, y, lum));
@@ -293,12 +399,23 @@ impl Vm<'_> {
             let brightest = sources.iter().map(|s| s.2).fold(0.0f32, f32::max);
             reach = reach.max(r + (brightest.ceil() as i32 - 1).max(0));
         }
+        if sources.is_empty() {
+            return lit;
+        }
+        // Light spreads a king move per step, one luminosity weaker each step, and
+        // only out of clear tiles (and its source); an opaque tile takes light but
+        // passes none on (probe `lightwalls`). Every path that ends within `r` in
+        // fewer steps than the brightest luminosity stays inside `reach`.
+        let opacity = self.opacity_around(f, (cx, cy, z), reach);
+        let span = 2 * reach + 1;
+        let at = |x: i32, y: i32| ((y - cy + reach) * span + (x - cx + reach)) as usize;
+        let local: Vec<(i32, i32, f32)> = sources.iter().map(|&(x, y, lum)| (x - cx, y - cy, lum)).collect();
+        let light = spread_light(reach, &local, |x, y| opacity.opaque(cx + x, cy + y));
         for dy in -r..=r {
             for dx in -r..=r {
                 let i = ((dy + r) * side + (dx + r)) as usize;
-                if !lit[i] {
-                    let (x, y) = (cx + dx, cy + dy);
-                    lit[i] = sources.iter().any(|&(sx, sy, lum)| ((sx - x).abs().max((sy - y).abs()) as f32) < lum);
+                if lit[i] == UNLIT && light[at(cx + dx, cy + dy)] > 0.0 {
+                    lit[i] = SPREAD;
                 }
             }
         }
@@ -307,7 +424,7 @@ impl Vm<'_> {
 
     fn sight_of(&self, f: &Frame, id: u32) -> Sight {
         if object_tag(f, id) != 0x08 {
-            return Sight { see_in_dark: 0.0, see_invisible: PLAIN_SEE_INVISIBLE, thru: false, blind: false };
+            return Sight::plain(0.0, false);
         }
         // A value set at run time is a field. A compiled one is in the DMB mob type
         // table (inherited); without either the engine defaults are see_in_dark 2,
@@ -326,6 +443,8 @@ impl Vm<'_> {
             see_invisible: var("see_invisible", table.map(|t| u32::from(t.see_invisible)), 0.0),
             thru: sight & SEE_THRU != 0,
             blind: sight & BLIND != 0,
+            flags: sight,
+            infrared: var("see_infrared", table.map(|t| t.see_infrared()), 0.0) != 0.0,
         }
     }
 
@@ -340,8 +459,8 @@ impl Vm<'_> {
         None
     }
 
-    fn shows(&self, id: u32, see_invisible: f32) -> bool {
-        self.num_var(id, "invisibility") <= see_invisible
+    fn shows(&self, id: u32, see_invisible: f32, invisibility: &[u32]) -> bool {
+        self.num_in(id, invisibility) <= see_invisible
     }
 
     /// The tiles a view size covers, or None for an empty list.
@@ -388,13 +507,14 @@ impl Vm<'_> {
         let sight = if visible {
             self.sight_of(f, id)
         } else {
-            Sight { see_in_dark: f32::INFINITY, see_invisible: PLAIN_SEE_INVISIBLE, thru: true, blind: false }
+            Sight::plain(f32::INFINITY, true)
         };
         let mut out = Vec::new();
         if sight.blind {
             return Ok(out);
         }
-        let shown = |item: u32| Some(item) != skip && self.shows(item, sight.see_invisible);
+        let invisibility = self.string_ids("invisibility");
+        let shown = |item: u32| Some(item) != skip && self.shows(item, sight.see_invisible, &invisibility);
         if tag == 0x0B {
             out.push(center);
             let contents = f.contents.borrow();
@@ -416,23 +536,26 @@ impl Vm<'_> {
         let Some((cx, cy, z)) = atom_coords(f, id) else {
             // Inside a container: the container and what else is in it.
             if let Some(parent) = object_loc(f, id) {
-                if self.shows(parent, sight.see_invisible) {
+                if self.shows(parent, sight.see_invisible, &invisibility) {
                     out.push(Val::object(parent));
                 }
                 let items: Vec<u32> = f.contents.borrow().get(parent).to_vec();
                 out.extend(items.into_iter().filter(|&item| shown(item)).map(Val::object));
-            } else if !outer && self.shows(id, sight.see_invisible) {
+            } else if !outer && self.shows(id, sight.see_invisible, &invisibility) {
                 out.push(center);
             }
             return Ok(out);
         };
         let (w, h, _) = self.world.grid.borrow().dimensions;
         let radius = extent.radius().min(w.max(h));
-        let los = (visible && !sight.thru).then(|| {
-            let opacity = self.opacity_around(f, (cx, cy, z), radius);
-            Los::compute(radius, |dx, dy| opacity.opaque(cx + dx, cy + dy))
+        let see_all = sight.sees_all();
+        let infra_luminosity = if sight.infrared { self.string_ids("infra_luminosity") } else { Vec::new() };
+        let opacity = (visible && !see_all).then(|| self.opacity_around(f, (cx, cy, z), radius));
+        let los = opacity.as_ref().filter(|_| !sight.thru).map(|opacity| {
+            Los::compute(radius, |dx, dy| extent.contains(dx, dy), |dx, dy| opacity.opaque(cx + dx, cy + dy))
         });
-        let lit = (visible && sight.see_in_dark <= radius as f32).then(|| self.lit_around(f, (cx, cy, z), radius));
+        let lit = (visible && !see_all && sight.see_in_dark <= radius as f32)
+            .then(|| self.lit_around(f, (cx, cy, z), radius));
         let side = 2 * radius + 1;
         let mut areas = HashSet::new();
         for r in 0..=radius {
@@ -451,15 +574,52 @@ impl Vm<'_> {
                         continue;
                     }
                     if let Some(lit) = &lit {
-                        let near = (dx.abs().max(dy.abs()) as f32) < sight.see_in_dark;
-                        if !near && !lit[((dy + radius) * side + (dx + radius)) as usize] {
+                        let dist = dx.abs().max(dy.abs());
+                        let bright = |dx: i32, dy: i32| {
+                            (dx.abs().max(dy.abs()) as f32) < sight.see_in_dark
+                                || lit[((dy + radius) * side + (dx + radius)) as usize] != UNLIT
+                        };
+                        let mut shows = bright(dx, dy);
+                        // An opaque tile lit only by spreading light shows when the
+                        // tile in front of it (an orthogonal neighbour one step closer
+                        // to the viewer) is the viewer's own, or clear, seen and lit:
+                        // light on its far side alone leaves the face the viewer sees
+                        // dark (probe `lightwalls`).
+                        if shows
+                            && (dist as f32) >= sight.see_in_dark
+                            && lit[((dy + radius) * side + (dx + radius)) as usize] == SPREAD
+                            && let Some(opacity) = opacity.as_ref()
+                            && opacity.opaque(x, y)
+                        {
+                            let steps = dx.abs() + dy.abs();
+                            shows = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(a, b)| {
+                                let (nx, ny) = (dx + a, dy + b);
+                                if nx.abs() + ny.abs() != steps - 1 {
+                                    return false;
+                                }
+                                (nx, ny) == (0, 0)
+                                    || (extent.contains(nx, ny)
+                                        && !opacity.opaque(cx + nx, cy + ny)
+                                        && los.as_ref().is_none_or(|los| los.visible(nx, ny))
+                                        && bright(nx, ny))
+                            });
+                        }
+                        if !shows {
+                            // An unlit tile shows only what glows in infrared to an
+                            // infrared viewer (probe `visibility` T25).
+                            if sight.infrared {
+                                let glowing: Vec<u32> = f.contents.borrow().get(turf).iter().copied()
+                                    .filter(|&item| self.num_in(item, &infra_luminosity) > dist as f32)
+                                    .collect();
+                                out.extend(glowing.into_iter().filter(|&item| shown(item)).map(Val::object));
+                            }
                             continue;
                         }
                     }
                     if Some(turf) == skip {
                         continue;
                     }
-                    if self.shows(turf, sight.see_invisible) {
+                    if self.shows(turf, sight.see_invisible, &invisibility) {
                         out.push(Val::object(turf));
                     }
                     if let Some(area) = object_loc(f, turf)
@@ -516,25 +676,30 @@ impl Vm<'_> {
         }
         // Every path between a candidate and the centre stays inside this square.
         let opacity = self.opacity_around(f, (cx, cy, z), radius + 1);
-        let center_invisibility = self.num_var(center.data, "invisibility");
+        let center_invisibility = self.num_in(center.data, &self.string_ids("invisibility"));
+        let center_tag = object_tag(f, center.data);
         let mut lit_center = None;
         let mut out = Vec::new();
         for (mx, my, id) in mobs {
             let (dx, dy) = (cx - mx, cy - my);
             let dist = dx.abs().max(dy.abs());
             let sight = self.sight_of(f, id);
+            // A SEE_MOBS/SEE_OBJS/SEE_TURFS viewer sees a centre of that kind
+            // past walls (probe `visibility` T36).
+            let flagged = !hearers && sight.sees_kind(center_tag);
             if !hearers {
                 if sight.blind || center_invisibility > sight.see_invisible {
                     continue;
                 }
-                if dist as f32 >= sight.see_in_dark
-                    && !*lit_center.get_or_insert_with(|| self.lit_around(f, (cx, cy, z), 0)[0])
+                if !flagged
+                    && dist as f32 >= sight.see_in_dark
+                    && *lit_center.get_or_insert_with(|| self.lit_around(f, (cx, cy, z), 0)[0]) == UNLIT
                 {
                     continue;
                 }
             }
-            if hearers || !sight.thru {
-                let los = Los::compute(dist, |ox, oy| opacity.opaque(mx + ox, my + oy));
+            if hearers || !(sight.thru || flagged) {
+                let los = Los::compute(dist, |_, _| true, |ox, oy| opacity.opaque(mx + ox, my + oy));
                 if !los.visible(dx, dy) {
                     continue;
                 }
@@ -551,7 +716,7 @@ mod tests {
     use super::*;
 
     fn grid(blockers: &[(i32, i32)]) -> Los {
-        Los::compute(7, |x, y| blockers.contains(&(x, y)))
+        Los::compute(7, |_, _| true, |x, y| blockers.contains(&(x, y)))
     }
 
     #[test]
@@ -591,5 +756,27 @@ mod tests {
         // An opaque tile behind another one on an axis shows (viewrules2 T1).
         let los = grid(&[(1, 0), (3, 0)]);
         assert!(los.visible(3, 0) && !los.visible(2, 0) && !los.visible(4, 0));
+    }
+
+    #[test]
+    fn walls_between_seen_tiles_show() {
+        // visibility T9: a scatter of walls; the corner walls fill in.
+        let blockers = [(-1, 1), (1, -1), (2, 2), (-2, -2), (3, 0), (0, -3), (-3, 1), (-1, 3)];
+        let los = grid(&blockers);
+        assert!(blockers.iter().all(|&(x, y)| los.visible(x, y)));
+        assert!(!los.visible(-2, 2) && !los.visible(-3, 3) && !los.visible(4, 0));
+    }
+
+    #[test]
+    fn light_goes_around_walls_and_not_through() {
+        // lightwalls T8: luminosity 3 at (3, 0) behind a wall column at x = 2.
+        let wall = |x: i32, y: i32| x == 2 && (-1..=1).contains(&y);
+        let light = spread_light(5, &[(3, 0, 3.0)], wall);
+        let lit = |x: i32, y: i32| light[((y + 5) * 11 + (x + 5)) as usize] > 0.0;
+        assert!(lit(3, 0) && lit(2, 0) && lit(2, 2) && lit(4, 2));
+        assert!(!lit(1, 0) && !lit(1, 1) && !lit(1, 2) && !lit(0, 0) && lit(5, 0));
+        // Without the wall a luminosity of 3 lights a 5x5 square.
+        let light = spread_light(5, &[(0, 0, 3.0)], |_, _| false);
+        assert_eq!(light.iter().filter(|&&v| v > 0.0).count(), 25);
     }
 }

@@ -101,6 +101,12 @@ reads every profile this way):
 
 Every class entry carries the full inherited value of these fields (a child of a class with
 a transform has its own transform block), so only the leaf's entry is read for them.
+Older files follow the same order with the gates in the notes column. A GEN 515 world, or
+a GEN 514 world with RHS 514, has the 516 entries; a GEN 514 world with RHS 468 has neither
+maptext nor transform, colour, high flags or extra id. `tools/scripts/dmb_rewrite.py`
+rewrites a world to any of these shapes and `tools/scripts/dmb_versions.py` runs the probe
+suite on dd.exe and rustyond with them; `cargo test` walks every local `.dmb` (probe builds,
+`../tgstation`, `.corpora` GEN 495 worlds) and checks the walk ends on the cache table.
 
 At GEN 516 with class compat 514 an entry is **56 bytes** with small ids and **88 bytes**
 with large ids, plus 4 when `dmSpecialType` is `0x0F`, 24 with a transform and 80 with a
@@ -132,7 +138,8 @@ u32):
 | 18 | (override) | set with `override = 1`; the value is in the overriding vars |
 | 21- | appearance_flags | `appearance_flags << 21`, continuing into the high word |
 
-Bits 11 and 20 are set on tgstation's `/atom` and haven't been tied to a var. The net layer
+Bits 11 and 20 are set on tgstation's `/atom` and haven't been tied to a var. Files before
+GEN 318 have one bit (0x400) where later ones store 0xC000; the loader widens it. The net layer
 sends the low word as the appearance flags.
 
 ### Resolving a class's initial variables

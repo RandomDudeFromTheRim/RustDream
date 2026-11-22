@@ -2,7 +2,9 @@
 
 mod binary;
 mod bytecode;
+mod commands;
 mod force_route;
+mod lifecycle;
 mod format;
 mod net;
 mod opcodes;
@@ -328,28 +330,18 @@ fn start_client(
         .or_else(|| vm.find_new_proc(client_class));
     // Without a DM `/client/New`, BYOND's built-in one still binds the mob and
     // calls its `Login()`.
+    // `client/New(TopicData)`: the connect URL's query, or null without one.
+    let topic_data = if login.topic.is_empty() { Val::null() } else { text(&login.topic) };
     let result = match new_proc {
-        Some(proc) => vm.call_as(proc, vec![Val::null()], 0, client, usr),
+        Some(proc) => vm.call_as(proc, vec![topic_data], 0, client, usr),
         None => {
             let mut frame = vm.standalone_frame(client, 0);
             frame.usr = usr;
-            vm.client_builtin("New", client, &[Val::null()], &frame, 0)
+            vm.client_builtin("New", client, &[topic_data], &frame, 0)
                 .unwrap_or(Ok(Val::null()))
         }
     };
-    let slept = vm.suspended.replace(false);
     match result {
-        // A null return refuses the connection (DM reference, client/New;
-        // DoEventNewLink). One that slept has not returned yet.
-        Ok(value) if value.tag == 0x00 && !slept => {
-            eprintln!("[net] /client/New returned null: refusing connection={} object={client_id}", login.connection);
-            vm.vm_clients.borrow_mut().retain(|&id| id != client_id);
-            if let Some(slot) = vm.objects.borrow_mut().get_mut(client_id as usize) {
-                slot.class_id = runtime::DELETED_CLASS;
-            }
-            // The caller binds the connection to this id and then drops it.
-            return Some(client_id);
-        }
         Ok(_) => eprintln!(
             "[net] /client/New started connection={} object={client_id}",
             login.connection
@@ -444,7 +436,7 @@ fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
 /// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. Those
 /// are the only two the engine reads (Client_CallTopic); `_src_` aliases are the
 /// world's own business (TG's `/client/Topic` handles them).
-fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
+pub(crate) fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
     let mut hsrc = Val::null();
     let mut command = String::new();
     let leading = href.strip_prefix('?').unwrap_or(href);
@@ -506,6 +498,26 @@ fn dispatch_topics(
             eprintln!("[topic] /client/Topic error: {error}");
         }
     }
+}
+
+/// Run client commands the queue released, in order, then let the procs they
+/// woke run.
+fn run_commands(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    ready: Vec<commands::Command>,
+    verb_proc_ids: &std::collections::HashSet<usize>,
+) {
+    if ready.is_empty() {
+        return;
+    }
+    for command in ready {
+        match command {
+            commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
+            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server, verb_proc_ids),
+        }
+    }
+    vm.drain();
 }
 
 /// Run decoded arrow-key steps through the VM's real movement chain, then tell
@@ -679,7 +691,7 @@ fn dispatch_verbs(
             eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
             continue;
         }
-        let mut src = verb_ref_val(
+        let sent_src = verb_ref_val(
             vm,
             verb.src_kind,
             verb.src_ref,
@@ -688,39 +700,58 @@ fn dispatch_verbs(
             player,
             &verb.refs,
         );
-        // A mob verb sent with a `0x02` object src belongs to the client's
-        // current mob. The wire ref names the mob that owned the verb when the
-        // client cached it (often the lobby mob), so resolving it through the
-        // boot snapshot can run `src` against the wrong object. TG's respawn
-        // checks `stat` on `src`; the wrong object reports "must be dead".
-        let mob_verb = vm.proc_class.get(proc_id).copied()
-            .and_then(|class| vm.class_paths.get(class as usize))
-            .is_some_and(|path| path.starts_with("/mob"));
-        if mob_verb && verb.src_kind == 2 && player.tag == 0x29 {
-            src = player;
+        // dd.exe runs a verb only on a src that has it in `verbs` and that its
+        // `set src` setting allows. A `set src = usr` verb (the mob default)
+        // takes usr as src whatever the command names; the wire ref is often
+        // the lobby mob the client cached the verb from.
+        let src = match vm.resolve_verb_src(proc_id, sent_src, client, player) {
+            Ok(src) => src,
+            Err(why) => {
+                eprintln!(
+                    "[verb] client={} id={} {path} refused: {why} (src ref {:#x} kind {})",
+                    verb.client, verb.id, verb.src_ref, verb.src_kind
+                );
+                continue;
+            }
+        };
+        // Each argument must match its `as` type and `in` clause.
+        let descs: Vec<Vec<u32>> = vm.procs.get(proc_id)
+            .and_then(|info| vm.lists.get(info.args))
+            .map(|words| words.chunks_exact(4).map(<[u32]>::to_vec).collect())
+            .unwrap_or_default();
+        let mut args = Vec::with_capacity(verb.args.len());
+        let mut refused = None;
+        for (i, arg) in verb.args.iter().enumerate() {
+            let sent = match arg {
+                net::messages::VerbArg::Text(text) => runtime::ticker::SentArg::Text(
+                    Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
+                ),
+                net::messages::VerbArg::Number(number) => runtime::ticker::SentArg::Number(*number),
+                net::messages::VerbArg::Atom { kind, ref_id, x, y } => runtime::ticker::SentArg::Atom(
+                    wire_atom_val(vm, *kind, *ref_id, *x, *y, player, &verb.refs),
+                ),
+            };
+            let Some(desc) = descs.get(i) else {
+                // dd.exe's handling of surplus arguments is not pinned; they are
+                // passed through as sent.
+                args.push(match sent {
+                    runtime::ticker::SentArg::Text(v) | runtime::ticker::SentArg::Atom(v) => v,
+                    runtime::ticker::SentArg::Number(n) => Val::num(n),
+                });
+                continue;
+            };
+            match vm.convert_verb_arg(desc, sent, player) {
+                Ok(v) => args.push(v),
+                Err(why) => {
+                    refused = Some(format!("argument {}: {why}", i + 1));
+                    break;
+                }
+            }
         }
-        // An obj/mob src the connection was never sent resolves to null; stock
-        // only runs verbs on atoms the client can name.
-        if matches!(verb.src_kind, 0x01 | 0x02) && src.tag != 0x29 {
-            eprintln!(
-                "[verb] client={} id={} refused: unknown src ref {:#x} kind {}",
-                verb.client, verb.id, verb.src_ref, verb.src_kind
-            );
+        if let Some(why) = refused {
+            eprintln!("[verb] client={} id={} {path} refused: {why}", verb.client, verb.id);
             continue;
         }
-        let args = verb.args.iter().map(|arg| match arg {
-            net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
-            net::messages::VerbArg::Number(number) => Val::num(*number),
-            net::messages::VerbArg::Atom { kind, ref_id, x, y } => wire_atom_val(
-                vm,
-                *kind,
-                *ref_id,
-                *x,
-                *y,
-                player,
-                &verb.refs,
-            ),
-        }).collect();
         if net::trace("ui") {
             let ready = vm.field_by_name(client, "fully_created")
                 .map(|v| v.truthy())
@@ -1451,7 +1482,10 @@ fn main() {
         .stack_size(128 * 1024 * 1024)
         .spawn(run)
         .expect("spawn VM worker");
-    worker.join().unwrap();
+    let joined = worker.join();
+    // Library threads still waiting on the world get an error instead of hanging.
+    runtime::byondapi::end_world();
+    joined.unwrap();
 }
 
 fn run() {
@@ -1587,6 +1621,7 @@ fn run() {
         }
         return;
     }    let h = parse_header(&data);
+    runtime::byondapi::set_dmb_version(h.vgen);
     println!(
         "gen={} lhs={} rhs={} flags=0x{:08x} large={} base={}",
         h.vgen, h.lhs, h.rhs, h.flags, h.large, h.base
@@ -1820,13 +1855,17 @@ fn run() {
         let rn = strings.get(name as usize).cloned().unwrap_or_default();
         if !quiet {
             println!(
-                "proc[{i}] path={} name={:?} desc={:?} cat={:?} code={code} locals={locals} args={args_} len={}",
+                "proc[{i}] path={} name={:?} desc={:?} cat={:?} head={head_byte:#04x} src={src:#04x} flags={flags:#04x} ext={flags_ext:#x}/{ext_byte:#04x} code={code} locals={locals} args={args_} len={}",
                 if rp.is_empty() { format!("#{path_id}") } else { rp },
                 if rn.is_empty() { format!("#{name}") } else { rn },
                 strings.get(desc as usize).map_or("", String::as_str),
                 strings.get(verb_cat as usize).map_or("", String::as_str),
                 words.len()
             );
+            // Four words per parameter: input-type mask, then the `in` clause.
+            if let Some(desc) = lists.get(args_ as usize).filter(|d| !d.is_empty()) {
+                println!("      argdesc={desc:x?}");
+            }
         }
         if (i < 3 && !quiet) || disasm_idx.contains(&(i as usize)) {
             for line in disasm(words) {
@@ -1838,7 +1877,9 @@ fn run() {
             code: code as usize,
             locals: locals as usize,
             args: args_ as usize,
-            waitfor: (flags & 0x04) != 0,
+            // `set background`/`set instant` move the settings into the
+            // extended word, waitfor bit included.
+            waitfor: ProcInfo::settings_of(flags, flags_ext) & runtime::proc_flags::WAITFOR != 0,
             name,
             desc,
             verb_cat,
@@ -2136,22 +2177,20 @@ fn run() {
                         }
                     }
                 }
-                if h.vgen >= 516 {
-                    if c.icon != 0xFFFF {
-                        map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
-                    }
-                    if c.icon_state != 0xFFFF {
-                        map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
-                    }
-                    if c.layer.is_finite() {
-                        map.insert(layer_id, Val::num(c.layer));
-                    }
+                // Every class record carries icon, icon_state and (GEN >= 267) layer.
+                if c.icon != 0xFFFF {
+                    map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
+                }
+                if c.icon_state != 0xFFFF {
+                    map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                }
+                if c.layer.is_finite() {
+                    map.insert(layer_id, Val::num(c.layer));
                 }
             }
             // class_paths comes from the primary layout; when only the fallback layout
             // parsed (small map-less worlds), it is empty, so look it up checked.
-            if h.vgen >= 516
-                && class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
+            if class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
             {
                 let name = l.class_list[i].obj_name;
                 if (name as usize) < strings.len() {
@@ -2251,6 +2290,7 @@ fn run() {
                         ("sight", vision.sight() as f32),
                         ("see_in_dark", f32::from(vision.see_in_dark)),
                         ("see_invisible", f32::from(vision.see_invisible)),
+                        ("see_infrared", vision.see_infrared() as f32),
                     ] {
                         let id = id_of(name);
                         if id != 0xFFFF {
@@ -2839,6 +2879,8 @@ fn run() {
         .filter_map(|n| strings.iter().position(|s| s == n).map(|i| i as u32))
         .collect();
     let mut class_var_order: Vec<Vec<u32>> = Vec::new();
+    // Declared vars a savefile's default Write() stores: not tmp, global or const.
+    let mut class_saved_vars: Vec<Vec<u32>> = Vec::new();
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
             let mut chain: Vec<usize> = Vec::new();
@@ -2854,6 +2896,7 @@ fn run() {
             }
             chain.reverse();
             let mut order: Vec<u32> = Vec::new();
+            let mut saved: Vec<u32> = Vec::new();
             let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
             for ci in chain {
                 let c = &l.class_list[ci];
@@ -2866,6 +2909,10 @@ fn run() {
                                 let fid = var_names[vi];
                                 if seen.insert(fid) {
                                     order.push(fid);
+                                    // The pair's flag: 1 global/static, 3 const, 4 tmp.
+                                    if pairs[k + 1] == 0 {
+                                        saved.push(fid);
+                                    }
                                 }
                             }
                             k += 2;
@@ -2890,9 +2937,11 @@ fn run() {
                 }
             }
             class_var_order.push(order);
+            class_saved_vars.push(saved);
         }
     }
     let class_var_order = Rc::new(class_var_order);
+    let class_saved_vars = Rc::new(class_saved_vars);
     let builtin_var_ids = Rc::new(builtin_var_ids);
     let world_var_ids = Rc::new(world_var_ids);
     let vars_proxies = Rc::new(RefCell::new(HashMap::new()));
@@ -3016,6 +3065,12 @@ fn run() {
         tile_h,
         map_format,
         next_object_creation: Cell::new(next_created),
+        ticker: runtime::TickerWorld {
+            loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
+            cpu_id: strings.iter().position(|s| s == "cpu").map_or(u32::MAX, |i| i as u32),
+            map_cpu_id: strings.iter().position(|s| s == "map_cpu").map_or(u32::MAX, |i| i as u32),
+            ..Default::default()
+        },
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -3073,6 +3128,7 @@ fn run() {
         }
         let mut vm = Vm {
             regex_store: RegexStore::new(strings.as_slice()),
+            database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
                 dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
@@ -3179,12 +3235,15 @@ fn run() {
             proc_calls: Cell::new(0),
             type_field,
             builtin_types: RefCell::new(builtin_types_seed.clone()),
+            generators: RefCell::default(),
             shared_transform: Cell::new(identity_matrix),
             shared_transform_end,
             transform_id,
-            savefiles: RefCell::new(HashMap::new()),
+            savefiles: RefCell::new(SavefileStore::new(h.lhs)),
+            class_saved_vars: class_saved_vars.clone(),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
+            lifecycle: Default::default(),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
@@ -3317,14 +3376,22 @@ fn run() {
                 // A client proc error is reported like a normal runtime error,
                 // not used to tear down the server.
                 vm.serve = true;
+                // Logins wait for world/IsBanned; a shutdown closes the links.
+                vm.hand_shutdown_to_serve_loop();
+                server.set_login_gate(true);
+                let serve_started = std::time::Instant::now();
+                let mut pending_logins = lifecycle::PendingLogins::default();
                 eprintln!("[net] listening on {addr}");
-                // A full DM tick on tgstation is far slower than a network poll
-                // and would starve the handshake/world burst, so ticks are
-                // opt-in. The first snapshot is taken before MC initialization,
-                // when TG has only its static 17x30 DMB grid; later
-                // `world.maxx/maxy/maxz` changes are journaled and rebase that
-                // same wire scene in place.
-                let drive_vm_ticks = args.iter().any(|a| a == "--ticks");
+                // Ticks run continuously while serving, as in dd.exe (`--ticks`
+                // is still accepted and changes nothing). The first snapshot is
+                // taken before MC initialization, when TG has only its static
+                // 17x30 DMB grid; later `world.maxx/maxy/maxz` changes are
+                // journaled and rebase that same wire scene in place.
+                let mut commands = commands::CommandQueue::default();
+                // VM and map-send time since the current tick began, for
+                // `world.cpu` and `world.map_cpu`.
+                let mut busy = std::time::Duration::ZERO;
+                let mut map_busy = std::time::Duration::ZERO;
                 // Diagnostic harness: create one synthetic forced client after MC
                 // completes, so the Weird Route can be checked without a live
                 // DreamSeeker. Production logins still come from the wire.
@@ -3335,28 +3402,52 @@ fn run() {
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
                 loop {
-                    if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
-                        eprintln!("[net] server error: {e}");
-                        break;
-                    }
                     // One VM tick per `world.tick_lag` (deciseconds), read each
                     // time because DM code may change `world.fps` at runtime.
                     let tick_interval = std::time::Duration::from_secs_f64(
                         (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
                     );
-                    if drive_vm_ticks && last_tick.elapsed() >= tick_interval {
-                        vm.drain();
+                    let wait = tick_interval
+                        .saturating_sub(last_tick.elapsed())
+                        .min(std::time::Duration::from_millis(10));
+                    if let Err(e) = server.poll(wait) {
+                        eprintln!("[net] server error: {e}");
+                        break;
+                    }
+                    if vm.shutdown_pending() {
+                        lifecycle::shutdown_serve(&vm, &mut server);
+                        break;
+                    }
+                    // DD's tick counter runs on wall time (duplicate-key
+                    // resolution reads it).
+                    server.set_tick((serve_started.elapsed().as_secs_f64() * 10.0
+                        / f64::from(vm.world.tick_lag.get()).max(0.01)) as u64);
+                    lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins);
+                    let work_started = std::time::Instant::now();
+                    if last_tick.elapsed() >= tick_interval {
+                        // dd.exe's tick: sleeping and spawned procs, then the
+                        // queued client commands, then `world/Tick`, then map
+                        // information goes out. Commands that arrive between
+                        // ticks run as they come (below).
+                        vm.record_tick_cpu(busy, map_busy, last_tick.elapsed());
+                        busy = std::time::Duration::ZERO;
+                        map_busy = std::time::Duration::ZERO;
+                        last_tick = std::time::Instant::now();
                         vm.advance_tick();
+                        commands.new_tick();
                         vm.drain();
-                        vm.world_tick();
                         launch_pending_routes(&vm, &mut pending_force_routes);
+                        let ready = commands.take_ready();
+                        run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                        vm.world_tick();
                         vm.log_memory("serve-tick");
+                        let map_started = std::time::Instant::now();
                         flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
+                        map_busy += map_started.elapsed();
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
-                        last_tick = std::time::Instant::now();
                     }
                     // A dropped connection runs the DMB's `/client/Del` and the
                     // built-in detach, which calls `mob.Logout()` and leaves the
@@ -3379,8 +3470,10 @@ fn run() {
                             addr: "127.0.0.1:0".parse().unwrap(),
                             build: 516,
                             computer_id: "0".to_owned(),
+                            topic: String::new(),
                         };
                         let _ = start_client(&vm, &login, true, true);
+                        vm.suspended.set(false);
                         vm.drain();
                         flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
@@ -3389,16 +3482,33 @@ fn run() {
                     // Each login gets its own `/client` and its own mob. Bind the
                     // object before running New so winset/winget output reaches
                     // the connection that asked for it.
+                    // Logins whose sleeping IsBanned has returned go first.
+                    let mut admitted = pending_logins.poll(&vm, &mut server);
                     for login in server.take_logins() {
+                        match lifecycle::gate_login(&vm, &mut server, &login, &mut pending_logins) {
+                            lifecycle::Gate::Admit => admitted.push(login),
+                            lifecycle::Gate::Wait => {}
+                            lifecycle::Gate::Stop => {
+                                vm.drain();
+                                flush_outbound(&mut server, &vm);
+                            }
+                        }
+                    }
+                    for login in admitted {
                         let route_ready = vm.master_completed.get().is_some();
-                        let refused = |id: u32| vm.objects.borrow().get(id as usize)
-                            .is_some_and(|slot| slot.class_id == runtime::DELETED_CLASS);
-                        let started = start_client(&vm, &login, force_weird_route, route_ready);
-                        if let Some(client_id) = started.filter(|&id| refused(id)) {
-                            // `/client/New` returned null: drop the connection.
-                            server.bind_vm_client(login.connection, client_id);
-                            server.disconnect_vm_client(client_id);
-                        } else if let Some(client_id) = started {
+                        let started_client = start_client(&vm, &login, force_weird_route, route_ready);
+                        let new_slept = vm.suspended.replace(false);
+                        if let Some(client_id) = started_client {
+                            // DD checks the mob once New returns, however long it sleeps.
+                            if new_slept {
+                                pending_logins.watch_new(&vm, &login, client_id);
+                            } else if lifecycle::refuse_unbound_client(&vm, &mut server, &login, client_id) {
+                                vm.drain();
+                                flush_outbound(&mut server, &vm);
+                                continue;
+                            }
+                        }
+                        if let Some(client_id) = started_client {
                             if force_weird_route && !route_ready {
                                 let client = Val::object(client_id);
                                 if let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
@@ -3445,25 +3555,27 @@ fn run() {
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
-                    let moves = server.take_moves();
-                    if !moves.is_empty() {
-                        dispatch_moves(&vm, moves, &mut server);
-                        vm.drain();
-                        flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server, &wire_resources);
-                        refresh_client_huds(&vm, &mut server, &wire_resources);
-                        flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
+                    // Movement keys and verbs are commands: one regular command
+                    // per client per tick, `set instant` verbs any time, each
+                    // client's in the order it sent them. What they change goes
+                    // out with the next tick's map information, as in dd.exe.
+                    for command in server.take_commands() {
+                        let instant = match &command {
+                            commands::Command::Verb(verb) => {
+                                vm.procs.get(verb.id as usize).is_some_and(ProcInfo::is_instant)
+                            }
+                            commands::Command::Move(_) => false,
+                        };
+                        let connection = command.connection();
+                        if !commands.push(command, instant) {
+                            eprintln!(
+                                "[rustyond] connection={connection}: more than {} commands waiting; command dropped",
+                                commands::MAX_BACKLOG
+                            );
+                        }
                     }
-                    let verbs = server.take_verbs();
-                    if !verbs.is_empty() {
-                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
-                        flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server, &wire_resources);
-                        refresh_client_huds(&vm, &mut server, &wire_resources);
-                        flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
-                    }
+                    let ready = commands.take_ready();
+                    run_commands(&vm, &mut server, ready, &verb_proc_ids);
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
@@ -3483,6 +3595,7 @@ fn run() {
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
+                    busy += work_started.elapsed();
                 }
                 return;
             }
@@ -3596,6 +3709,7 @@ fn run() {
     if !exec_seq.is_empty() {
         let vm = Vm {
             regex_store: RegexStore::new(strings.as_slice()),
+            database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
                 dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
@@ -3702,12 +3816,15 @@ fn run() {
             proc_calls: Cell::new(0),
             type_field,
             builtin_types: RefCell::new(builtin_types_seed.clone()),
+            generators: RefCell::default(),
             shared_transform: Cell::new(identity_matrix),
             shared_transform_end,
             transform_id,
-            savefiles: RefCell::new(HashMap::new()),
+            savefiles: RefCell::new(SavefileStore::new(h.lhs)),
+            class_saved_vars: class_saved_vars.clone(),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
+            lifecycle: Default::default(),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
@@ -3728,6 +3845,10 @@ fn run() {
                 }
             }
             vm.drain();
+            // One tick of wall time for library threads (Byondapi awaits).
+            runtime::byondapi::wait_for_await_progress(std::time::Duration::from_secs_f64(
+                (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
+            ));
             vm.advance_tick();
             vm.drain();
             vm.world_tick();

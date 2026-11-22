@@ -41,7 +41,7 @@ Line numbers are at `41eaf7d`.
 | weighted `pick(P; a, ...)` (PickProb 0xb1) | Each value weighted by P relative to 100 | no handler: `unimplemented opcode 0xb1` | missing | TG (12 weighted picks, e.g. `effects_explosion.dm:20`, `fantasy/_fantasy.dm:64`) | M |
 | `rand(H)` one argument (0x22) | int(rand * (H+1)): 0 through H | `1 + int(r * H)`: 1 through H; 0 for H <= 0 (execute.rs:3459) | wrong | TG (14 uses, e.g. `rand(100)`, `rand(10)`) | S |
 | `rand(L, H)` with H < L (0x23) | L + int(rand * (H+1-L)), so the range is (H..L] | range clamped to 1, always L (execute.rs:1136) | wrong | rare | S |
-| `rand()` on a generator (0x22) | A /generator (or datum) argument generates from that object | the object is read as a number | missing | rare | M |
+| `rand()` on a generator (0x22) | A /generator (or datum) argument generates from that object | `generator_rand` draws from a generator value or a /generator datum's `_binobj` (probe `generator` T28) | done | rare | - |
 | RNG / `rand_seed` | Mersenne Twister (`MTRand`) seeded by rand_seed | xorshift64 plus an LCG for PickSwitch (builtins.rs:452, execute.rs:705, 1515); same seed gives different sequences | wrong | rare | M |
 | `json_encode` NaN / infinity | `{"__number__":"NaN"}` / `"Infinity"` / `"-Infinity"` objects | NaN is `null`, infinity prints `inf` (invalid JSON) (builtins.rs:1205) | wrong | SS13 | S |
 | `json_encode` float precision | 6 significant figures (Known gaps) | shortest round-trip `{}` (builtins.rs:1210) | wrong | TG | S once pinned (probe) |

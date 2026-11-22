@@ -43,11 +43,11 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x0d5 SoundSendLegacy | legacy `target << sound(file,repeat,wait,channel,volume)` | not decoded, no arm | missing | rare | S |
 | 0x0d6 SoundDatumSendLegacy | legacy `target << /sound` datum | not decoded, no arm | missing | rare | S |
 | 0x0d8 BadInstruction | raises `BYOND Error: bad instruction: %hu` and skips | not decoded; rustyond's text is `unimplemented opcode 0x.. at word ..` | missing | rare | S |
-| 0x0df TurnOrFlipIcon | `icon.Turn()/Flip()` body opcode | no arm. TG 3, only inside `/icon/proc/Turn`/`Flip` stubs; real calls are intercepted natively (`dispatch.rs:34`) | missing | rare | S |
+| 0x0df TurnOrFlipIcon | `icon.Turn()/Flip()` body opcode (mode 5 turn, 9 antialiased turn, 6 flip) | arm in `execute.rs`; the native icon value path is `icon_method_call` (probe `iconproc` T32); mode 9 gives the same pixels as mode 5 in dd.exe | done | rare | - |
 | 0x0e0 IconBlendSimple | `icon.Blend(icon, fn)` at 1,1 | no arm (stub only; natively intercepted) | missing | rare | S |
 | 0x0e1 IconIntensity | `icon.SetIntensity(r,g,b)` | no arm. TG 1 (stub only) | missing | rare | S |
-| 0x0e2 IconSwapColor | `icon.SwapColor(old,new)` | no arm. TG 1 (stub only) | missing | rare | S |
-| 0x0e9..0x0f4 DB* (12 opcodes: DbNewConnection, DbNewQuery, DbConnect, DbExecute, DbNextRow, DbErrorMsg, DbClose, DbIsConnected, DbRowsAffected, DbRowCount, DbQuote, DbColumns) | legacy `_dm_db_*` MySQL built-ins | no arms | missing | SS13 (old codebases' dbcore) | L |
+| 0x0e2 IconSwapColor | `icon.SwapColor(old,new)` | arm in `execute.rs` (probe `iconops` T32) | done | rare | - |
+| 0x0e9..0x0f4 DB* (12 opcodes: DbNewConnection, DbNewQuery, DbConnect, DbExecute, DbNextRow, DbErrorMsg, DbClose, DbIsConnected, DbRowsAffected, DbRowCount, DbQuote, DbColumns) | legacy `_dm_db_*` MySQL built-ins: dd.exe loads `libmariadb.dll` or `libmysql.dll` at run time and resolves 19 C API functions (0x102bbd10 in byond-re's function metadata) | no arms; not investigated to completion. What is known and what an implementation needs is in the `runtime/database.rs` module notes (handlers FUN_10134ee0/FUN_10134f80/FUN_10135010 and the DMDB helpers are not annotated; probing needs a MySQL or MariaDB server) | missing | SS13 (old codebases' dbcore) | L |
 | 0x100 DmsNewKernel | DM Script kernel object | no arm | missing | rare | L |
 | 0x101 DmsParse | DM Script parse | no arm | missing | rare | L |
 | 0x102 DmsExportText | DM Script export | no arm | missing | rare | L |
@@ -55,14 +55,14 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x104 DmsPrepare | DM Script compile | no arm | missing | rare | L |
 | 0x105 IconDrawBox | `icon.DrawBox(...)` | no arm. TG 1 (stub only); known in RUNTIME-STATUS | missing | rare | S |
 | 0x117 CallLibArgList | `call_ext(lib, fn)(arglist(L))` | no arm | missing | SS13 | S |
-| 0x12b Database | `/database` and `/database/query` procs (SQLite) | no arm. TG 15, all inside the `/database` built-in procs; any TG/SS13 use of `/database` errors | missing | SS13 | L |
+| 0x12b Database | `/database` and `/database/query` procs (SQLite) | `execute.rs` arm calls `runtime/database.rs` (probe `dbsqlite`); see loaders.md for the remaining SQLite-version differences | partial | SS13 | S |
 | 0x135 NonSpanText | `nonspantext(T, chars, start)` (bytes) | no arm | missing | SS13 | S |
 | 0x14c Text2AsciiChar | `text2ascii_char(T, pos)` | no arm | missing | SS13 | S |
 | 0x156 NonSpanTextChar | `nonspantext_char` | no arm | missing | rare | S |
 | 0x15a AssignInto | `:=` operator (operator:= overload; vector/pixloc built-ins) | no arm | missing | rare | M |
 | 0x15b PushCacheKey | saves the cache_key register on the operand stack | no arm. TG 1: `/obj/item/seeds/replicapod/harvest` errors when run | missing | TG | S |
 | 0x15c PopCacheKey | restores cache_key | no arm. TG 1 (same proc) | missing | TG | S |
-| 0x15e MakeGenerator | `generator(type, A, B, rand)` object | no arm. TG 1 (`/generator/New`; `new /generator` is special-cased elsewhere) | missing | rare | M |
+| 0x15e MakeGenerator | `MakeGenerator(type, rand, A, B)` from `/generator/New`: a native generator value kept in `_binobj` | arm in `execute.rs`, `runtime/generator.rs`; `generator()` (compiled as `new "/generator"`) now runs `/generator/New`, and `Rand` (0x022) draws from the value (probe `generator`) | done | rare | - |
 | 0x165 LoadResource | `load_resource(target, files...)`: client preload | no arm | missing | SS13, client | M |
 | 0x166 IsPointer | `ispointer(x)` (tag 0x3C) | no arm | missing | rare | S |
 | 0x168 JsonDecodeFlags | `json_decode(T, flags)` (default flags 2 when absent) | no arm | missing | SS13 | S |
@@ -89,7 +89,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 
 | item | DD behaviour (own words, short) | rustyond now (file:line) | status | impact | size |
 |---|---|---|---|---|---|
-| 0x022 Rand | `rand(H)` is `int(r*(H+1))`, so 0..H inclusive (DM ref: L defaults to 0); also works for a negative H; a `/generator` argument draws from the generator | `1 + int(r*H)`, so 1..H; H <= 0 gives 0; generators unsupported (`execute.rs:3453`). TG 78 (e.g. `rot_react`'s `rand(4*strength*...)`) | wrong | TG | S |
+| 0x022 Rand | `rand(H)` is `int(r*(H+1))`, so 0..H inclusive (DM ref: L defaults to 0); also works for a negative H; a `/generator` argument draws from the generator | `1 + int(r*H)`, so 1..H; H <= 0 gives 0 (`execute.rs:3453`). A generator value or /generator datum (subtypes too) draws from the generator (probe `generator` T28). TG 78 (e.g. `rot_react`'s `rand(4*strength*...)`) | wrong | TG | S |
 | 0x145 ArcTan | `arctan(x)` in degrees; a vector argument gives atan2 of its components in degrees (0 below 1e-10); non-number 0 | returns radians, no vector case (`execute.rs:1010`). TG 10 (`get_angle_raw`, `delta_to_angle`, beams, holopads) | wrong | TG | S |
 | 0x146 ArcTan2 | `arctan(x, y)` in degrees; 0 when both are below 1e-10 | radians (`execute.rs:1014`). TG 2 (`/matrix/proc/decompose`) | wrong | TG | S |
 | 0x144 Tan | old-compiler `tan(x)`, degrees | `x.tan()` in radians (`execute.rs:1006`). 516 emits 0x184 instead | wrong | rare | S |
@@ -104,7 +104,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x083 RShift / 0x04e AugRShift | unsigned shift of the int-truncated left operand | arithmetic `i32`/`i64` shift (`execute.rs:2748`, `3448`) | wrong | rare | S |
 | 0x013 IsLoc | true only for an existing mob/obj/turf/area | true for any live object id, including datums and clients (`execute.rs:1489`). TG 276 | wrong | TG | S |
 | 0x024 Sleep | n >= 0 reschedules n ticks later (0 runs again this tick after others); -5 < n < 0 continues unless the server is behind; n <= -5 continues | `max(0)` then `max(1)` tick: `sleep(0)` and `sleep(-1)` both wait a full tick (`execute.rs:1140`). TG 2 (`world.dm:331`) | wrong | SS13 | M |
-| 0x0f8 JmpLoop / 0x0f9 / 0x0fa / 0x12f TryJmp | loop budget: with `loop_checks` on, "Infinite loop suspected--switching proc to background..." then background; TG sets `loop_checks = FALSE`, so no limit | no budget on back jumps; instead every `exec_body` run errors `instruction budget exceeded at pc N` after 50M instructions (`execute.rs:351`), which DD never does | wrong | TG | M |
+| 0x0f8 JmpLoop / 0x0f9 / 0x0fa / 0x12f TryJmp | loop budget: with `loop_checks` on, "Infinite loop suspected--switching proc to background..." then background; TG sets `loop_checks = FALSE`, so no limit | per-frame budget in `runtime/ticker.rs` `loop_back_jump` (0x100000, unlimited with the loop_checks=0 header bit), the warning, the background switch and a park (first park in a tick resumes that tick, a second one next tick); no instruction cap (`loopbudget` probe) | done | TG | M |
 | 0x0a2 StatPanelCheck | `statpanel(name)`: pops 1, sets the **test flag** (current panel), pushes nothing | pushes 1/0 (non-null) and leaves the flag (`execute.rs:2792`): one extra stack value | wrong | SS13 | S |
 | 0x0a1 StatPanel | `statpanel(panel, name, value)`: pops 3, sends to usr's client | pops 2 (stack leak) and sends nothing (`execute.rs:2788`) | wrong | SS13 | S |
 | 0x0a3 WaitforBegin | no operand; increments the waitfor counter | skips one extra word (`execute.rs:2796`); the decode table also lists no operand | wrong | rare | S |
@@ -133,7 +133,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x159 Num2TextRadix | `num2text(n, digits, radix)` with padding to `digits` and fraction digits | `digits` ignored, fraction truncated (`execute.rs:1058`). TG 40 | partial | TG | S |
 | 0x0dd/0x114 IconStates(Mode) | mode 1/2 filter movement/non-movement states | mode popped and ignored (`execute.rs:1815`) | partial | rare | S |
 | 0x0a7 TypesOf | each result keeps its own path tag | every result gets the first argument's tag (`execute.rs:2818`); `typesof(/obj, /mob)` tags mobs as objs | partial | SS13 | S |
-| 0x116 CallLib | non-string lib: `call_ext() must have a library name` unless a proc (`byond:` await path); load failures are runtime errors | proc/byondapi path missing; failure returns null (`execute.rs:785`) | partial | SS13 | M |
+| 0x116 CallLib | non-string lib: `call_ext() must have a library name` unless a proc (`byond:` await path); load failures are runtime errors | byondapi (`byond:`, `byond,await:`) implemented, its load failures are runtime errors; non-string lib check missing; string-interface failure returns null (`execute.rs:785`) | partial | SS13 | M |
 | 0x02b CallPath / 0x0cb | text path through TextToType; external handle raises `call_ext() must be used for external calls` | only `/`-prefixed proc paths; no external check (`execute.rs:1223`, `3017`) | partial | rare | S |
 | 0x039..0x03c Tl/Tg/Tle/Tge | `operator<` etc. overloads (with mirrored fallbacks and `<=>`) before the built-in rules | no overload lookup; an object on the left is `type mismatch` (`arith.rs:245`) | partial | rare | M |
 | 0x03d UnaryNeg | `operator-` overload; `bad object` | numeric/vector only (`execute.rs:3318`) | partial | rare | S |

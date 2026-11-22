@@ -85,3 +85,16 @@ connection its own `Guest-<id>`.
 
 Generated files (`live.dmi`, `live.dmb`, `live.rsc`, screenshots, logs) are not
 committed.
+
+## client/New return value
+
+`client_new.py` serves `clientnew/case_a.dme` .. `case_e.dme` (cases in
+`clientnew/clientnew.dm`) on dd.exe and rustyond, connects one hidden client to
+each and compares what the worlds log:
+
+```bash
+python tools/scripts/machine_slot.py live -- python -I tests/live/client_new.py --build fast
+```
+
+dd.exe ignores the value `client/New` returns; what decides the connection is
+whether the client has a mob afterwards.

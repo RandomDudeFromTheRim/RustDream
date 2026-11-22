@@ -58,11 +58,11 @@ const PIXELS_PER_TILE: i32 = 32;
 
 /// A half-open pixel box `[x0, x1) x [y0, y1)`.
 #[derive(Clone, Copy)]
-struct PixelBox {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+pub(crate) struct PixelBox {
+    pub(crate) x0: i32,
+    pub(crate) y0: i32,
+    pub(crate) x1: i32,
+    pub(crate) y1: i32,
 }
 
 impl PixelBox {
@@ -175,11 +175,15 @@ impl<'a> Vm<'a> {
         }
         loop {
             let out = self.exec_body(words, f, depth, stack, pc);
-            if let Err(e) = &out {
+            // Byondapi's extra return after an await is not an error: no origin, no catch.
+            let extra = matches!(&out, Err(e) if super::byondapi::is_extra_return(e));
+            if let Err(e) = &out
+                && !extra
+            {
                 self.capture_error_origin(f, e);
             }
             match out {
-                Err(e) if !f.tries.is_empty() => {
+                Err(e) if !f.tries.is_empty() && !extra => {
                     self.open_tries.set(self.open_tries.get() - 1);
                     pc = self.enter_catch(f, stack, &e);
                 }
@@ -469,10 +473,15 @@ impl<'a> Vm<'a> {
         self.outbound.borrow_mut().push(Outbound::Sound { clients, sound: fields });
     }
 
-    /// `call_ext(lib, func)(args)` (0x116, and 0x117 with an arglist's items).
-    fn call_ext(&self, library: Val, function: Val, args: &[Val]) -> Result<Val, String> {
+    /// `call_ext(lib, func)(args)` (0x116, and 0x117 with an arglist's items). A
+    /// Byondapi function (`byond:` / `byond,await:`, runtime/byondapi.rs) takes values
+    /// instead of text and may park the proc on an await.
+    fn call_ext(&self, f: &Frame, depth: usize, library: Val, function: Val, args: &[Val]) -> Result<super::byondapi::ApiCall, String> {
         let function = self.render_val(&function);
         let library = self.render_val(&library);
+        if super::byondapi::parse_function(&function).is_some() {
+            return self.byondapi_call(f, depth, &library, &function, args.to_vec());
+        }
         let file_name = library.rsplit(['/', '\\']).next().unwrap_or("");
         let debug_callext = self.debug.callext;
         let val_path = |v: &Val| -> String {
@@ -518,12 +527,8 @@ impl<'a> Vm<'a> {
         // A library or function that can't be loaded is a runtime error in dd.exe, with
         // the Windows text below (probe `worldfix`). The libraries covered by the listed
         // compatibility shims (rust_g's fallback, the Lua libraries fexists() reports)
-        // keep returning null, and byondapi calls are a rustyond gap, not a load failure.
-        let shimmed = matches!(file_name, "rust_g" | "rust_g.dll" | "librust_g.so")
-            || matches!(
-                file_name.trim_end_matches(".dll").trim_end_matches(".so"),
-                "auxlua" | "dreamluau" | "libauxlua" | "libdreamluau"
-            );
+        // keep returning null.
+        let shimmed = super::native::shimmed_library(&library);
         if !shimmed
             && matches!(
                 native_result,
@@ -578,7 +583,7 @@ impl<'a> Vm<'a> {
         } else {
             Val::null()
         };
-        Ok(result)
+        Ok(super::byondapi::ApiCall::Value(result))
     }
 
     /// `world.loop_checks`, which defaults to on.
@@ -606,35 +611,6 @@ impl<'a> Vm<'a> {
             budget += 1;
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
-            }
-            if budget > LOOP_CHECK_BUDGET {
-                budget = 0;
-                // dd.exe has no limit while `world.loop_checks` is off (TG). With it on,
-                // a long-running proc is "switched to background": it reports this and
-                // sleeps, then carries on. dd.exe's own budget is per tick slice; this
-                // one counts instructions (`[rustyond]` difference).
-                if self.loop_checks_on() {
-                    let path = self.proc_paths.get(self.cur_proc.get()).map_or("?", String::as_str);
-                    eprintln!(
-                        "Infinite loop suspected--switching proc to background.\n\
-                         If it is not an infinite loop, either do 'set background=1' or set world.loop_checks=0.\n\
-                         proc name: {path}"
-                    );
-                    self.pending.borrow_mut().push(TaskState {
-                        frames: vec![Cont {
-                            words: words.to_vec(),
-                            pc,
-                            stack: stack.clone(),
-                            f: f.clone(),
-                            proc: self.cur_proc.get(),
-                            action: ResumeAction::None,
-                        }],
-                        wake: self.now.get() + 1,
-                        winget: None,
-                        prompt: None,
-                    });
-                    return Ok(Outcome::Yielded);
-                }
             }
             let here = pc;
             let op = words[pc];
@@ -773,7 +749,10 @@ impl<'a> Vm<'a> {
                             p.as_str(),
                             "/sound" | "/savefile" | "/generator" | "/regex" | "/matrix" | "/database"
                         )
-                    });
+                    })
+                    // `generator()` compiles to `new "/generator"`; with the stddef class
+                    // present it runs /generator/New (MakeGenerator), as dd.exe does.
+                    .filter(|p| p != "/generator" || !self.class_paths.iter().any(|c| c == "/generator"));
                     // `new` on a verb typepath is not an object allocation: dd.exe
                     // returns the verb path itself and, when a location is passed,
                     // adds it to that location's `verbs` list.
@@ -849,6 +828,9 @@ impl<'a> Vm<'a> {
                     let class_id = if tp.tag == 0x06 && self.string_of(tp.data) == "/icon" {
                         self.class_paths.iter().position(|path| path == "/icon")
                             .ok_or("DMB is missing its /icon class")? as u32
+                    } else if tp.tag == 0x06 && self.string_of(tp.data) == "/generator" {
+                        self.class_paths.iter().position(|path| path == "/generator")
+                            .ok_or("DMB is missing its /generator class")? as u32
                     } else if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F)
                         && (tp.data as usize) < self.class_paths.len()
                     {
@@ -974,7 +956,9 @@ impl<'a> Vm<'a> {
                 }
                 0x0b4 => {
                     let p = stack.pop().unwrap_or(Val::null());
-                    let ok = self.delete_path(&self.string_of(p.data));
+                    let raw = self.string_of(p.data);
+                    self.savefile_fdel(f, &self.resolve_path(&raw));
+                    let ok = self.delete_path(&raw);
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }
                 0x0d => {
@@ -994,6 +978,9 @@ impl<'a> Vm<'a> {
                 }
                 0x0f8 => {
                     pc = *words.get(pc).unwrap_or(&0) as usize;
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x0f9 => {
                     let l = *words.get(pc).unwrap_or(&0) as usize;
@@ -1001,12 +988,18 @@ impl<'a> Vm<'a> {
                     if f.flag {
                         pc = l;
                     }
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x0fa => {
                     let l = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     if !f.flag {
                         pc = l;
+                    }
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
                     }
                 }
                 0x0fb => {
@@ -1055,7 +1048,13 @@ impl<'a> Vm<'a> {
                     let args = stack.split_off(start);
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
-                    stack.push(self.call_ext(library, function, &args)?);
+                    match self.call_ext(f, depth, library, function, &args)? {
+                        super::byondapi::ApiCall::Value(v) => stack.push(v),
+                        super::byondapi::ApiCall::Await(id) => {
+                            self.byondapi_park(words, pc, stack, f, id);
+                            return Ok(Outcome::Yielded);
+                        }
+                    }
                 }
                 0x12 => return Ok(Outcome::Done(stack.pop().unwrap_or(Val::null()))),
                 0x12a => {
@@ -1085,6 +1084,9 @@ impl<'a> Vm<'a> {
                     let dest = *words.get(pc).ok_or("missing try jump label")? as usize;
                     self.leave_tries(f, dest);
                     pc = dest;
+                    if op == 0x12f && self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x130 | 0x131 | 0x151 | 0x152 => {
                     let end = stack.pop().unwrap_or_else(Val::null);
@@ -1152,6 +1154,14 @@ impl<'a> Vm<'a> {
                         // dd.exe words its parser errors differently; the prefix matches.
                         Err(error) => return Err(format!("json_decode error: {error}")),
                     }
+                }
+                // `_dm_database(src, op, ...)`: the /database built-in procs (database.rs).
+                0x12b => {
+                    let argc = *words.get(pc).ok_or("missing Database argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing Database arguments")?;
+                    let args: Vec<Val> = stack.split_off(start);
+                    stack.push(self.database_op(f, &args)?);
                 }
                 0x13a => {
                     let count = words[pc];
@@ -1312,6 +1322,14 @@ impl<'a> Vm<'a> {
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }
+                0x15e => {
+                    // MakeGenerator(type, rand, A, B), from /generator/New; no arguments gives null.
+                    let argc = *words.get(pc).ok_or("missing generator argument count")? as usize;
+                    pc += 1;
+                    let start = stack.len().checked_sub(argc).ok_or("missing generator arguments")?;
+                    let args = stack.split_off(start);
+                    stack.push(if argc == 0 { Val::null() } else { self.make_generator(f, &args)? });
+                }
                 0x15d => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
@@ -1394,7 +1412,7 @@ impl<'a> Vm<'a> {
                             stack: stack.clone(),
                             f: f.clone(),
                             proc: self.cur_proc.get(),
-                            action: ResumeAction::None,
+                            action: ResumeAction::None, hook: None,
                         }],
                         wake,
                         winget: None,
@@ -1408,6 +1426,11 @@ impl<'a> Vm<'a> {
                     let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
                     let mut spawned = f.clone();
                     spawned.detached_spawn = true;
+                    // A spawned body starts its own loop budget, as a new frame does.
+                    spawned.loop_slice = LoopSlice::new(
+                        self.procs.get(self.cur_proc.get()).is_some_and(ProcInfo::is_background),
+                        self.world.ticker.loop_budget,
+                    );
                     // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
                     spawned.tries.clear();
                     if delay < 0.0 {
@@ -1428,7 +1451,7 @@ impl<'a> Vm<'a> {
                                 stack: Vec::new(),
                                 f: spawned,
                                 proc: self.cur_proc.get(),
-                                action: ResumeAction::None,
+                                action: ResumeAction::None, hook: None,
                             }],
                             wake: self.now.get().saturating_add(ticks),
                             winget: None,
@@ -1557,12 +1580,18 @@ impl<'a> Vm<'a> {
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v;
                             f.flag = false;
+                        } else if let Some(result) = self.world_builtin(name, f.src, f) {
+                            out = result?;
+                            f.flag = self.truthy(&out);
                         } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
                             if self.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                                 return Ok(Outcome::Yielded);
                             }
+                            f.flag = self.truthy(&out);
+                        } else if let Some(result) = self.savefile_datum_builtin(name, f.src, &argv, f, depth) {
+                            out = result?;
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
@@ -2072,36 +2101,67 @@ impl<'a> Vm<'a> {
                     } else {
                         self.map_icon_colors(&args)?
                     };
-                    self.assign(f, var, transformed, depth)?;
+                    let base = args.first().copied().unwrap_or_else(Val::null);
+                    self.assign(f, var, self.icon_in_place(base, transformed), depth)?;
                     stack.push(transformed);
                 }
                 0xe3 | 0x111 | 0x112 => {
                     let var = decode_var(words, &mut pc);
                     let mut integer = || stack.pop().unwrap_or_else(Val::null).as_f32() as i32;
-                    let transformed = match op {
+                    let (base, transformed) = match op {
                         0xe3 => {
                             let wrap = integer() != 0;
                             let amount = integer();
                             let direction = integer();
-                            self.shift_icon(self.read_var(f, &var)?, direction, amount, wrap)?
+                            let base = self.read_var(f, &var)?;
+                            (base, self.shift_icon(base, direction, amount, wrap)?)
                         }
                         0x111 => {
                             let height = integer();
                             let width = integer();
-                            self.scale_icon(stack.pop().unwrap_or_else(Val::null), width, height)?
+                            let base = stack.pop().unwrap_or_else(Val::null);
+                            (base, self.scale_icon(base, width, height)?)
                         }
                         _ => {
                             let y2 = integer();
                             let x2 = integer();
                             let y1 = integer();
                             let x1 = integer();
-                            self.crop_icon(stack.pop().unwrap_or_else(Val::null), [x1, y1, x2, y2])?
+                            let base = stack.pop().unwrap_or_else(Val::null);
+                            (base, self.crop_icon(base, [x1, y1, x2, y2])?)
                         }
                     };
+                    let transformed = self.icon_in_place(base, transformed);
                     self.assign(f, var, transformed, depth)?;
                     if op != 0xe3 {
                         stack.push(transformed);
                     }
+                }
+                0xdf | 0xe2 => {
+                    // TurnOrFlipIcon (mode 5 turn, 9 antialiased turn, 6 flip) and
+                    // SwapColor on the icon in a variable (/icon/proc/Turn, Flip, SwapColor).
+                    let mode = if op == 0xdf {
+                        let mode = *words.get(pc).ok_or("missing TurnOrFlipIcon mode")?;
+                        pc += 1;
+                        mode
+                    } else {
+                        0
+                    };
+                    let var = decode_var(words, &mut pc);
+                    let icon = self.read_var(f, &var)?;
+                    let transformed = if op == 0xe2 {
+                        let new = stack.pop().unwrap_or_else(Val::null);
+                        let old = stack.pop().unwrap_or_else(Val::null);
+                        self.swap_icon_color(icon, old, new)?
+                    } else {
+                        let arg = stack.pop().unwrap_or_else(Val::null);
+                        match mode {
+                            5 | 9 => self.turn_icon_mode(f, icon, arg, mode == 9)?,
+                            6 => self.flip_icon(icon, arg.as_f32() as i32)?,
+                            _ => return Err(format!("unknown TurnOrFlipIcon mode {mode}")),
+                        }
+                    };
+                    self.assign(f, var, self.icon_in_place(icon, transformed), depth)?;
                 }
                 0x119 => {
                     let var = decode_var(words, &mut pc);
@@ -2111,7 +2171,7 @@ impl<'a> Vm<'a> {
                     let source = stack.pop().unwrap_or_else(Val::null);
                     let base = self.read_var(f, &var)?;
                     let blended = self.icon_blend(base, source, mode, x, y)?;
-                    self.assign(f, var, blended, depth)?;
+                    self.assign(f, var, self.icon_in_place(base, blended), depth)?;
                 }
                 // icon.DrawBox(rgb, x1, y1, x2, y2) on the icon in a variable (OPCODES 0x105).
                 0x105 => {
@@ -2120,7 +2180,7 @@ impl<'a> Vm<'a> {
                     let (y2, x2, y1, x1, color) = (pop(), pop(), pop(), pop(), pop());
                     let base = self.read_var(f, &var)?;
                     let drawn = self.draw_box(base, color, [x1, y1, x2, y2])?;
-                    self.assign(f, var, drawn, depth)?;
+                    self.assign(f, var, self.icon_in_place(base, drawn), depth)?;
                 }
                 // icon.Blend(other, function) at 1,1 (OPCODES 0x0e0).
                 0xe0 => {
@@ -2129,7 +2189,7 @@ impl<'a> Vm<'a> {
                     let source = stack.pop().unwrap_or_else(Val::null);
                     let base = self.read_var(f, &var)?;
                     let blended = self.icon_blend(base, source, mode, Val::num(1.0), Val::num(1.0))?;
-                    self.assign(f, var, blended, depth)?;
+                    self.assign(f, var, self.icon_in_place(base, blended), depth)?;
                 }
                 // icon.SetIntensity(r, g, b) (OPCODES 0x0e1).
                 0xe1 => {
@@ -2138,7 +2198,7 @@ impl<'a> Vm<'a> {
                     let (b, g, r) = (pop(), pop(), pop());
                     let base = self.read_var(f, &var)?;
                     let scaled = self.set_intensity(base, r, g, b)?;
-                    self.assign(f, var, scaled, depth)?;
+                    self.assign(f, var, self.icon_in_place(base, scaled), depth)?;
                 }
                 0x11a => {
                     let axis = stack.pop().unwrap_or_else(Val::null);
@@ -2300,7 +2360,19 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let filter = *words.get(pc).unwrap_or(&0);
                     pc += 1;
-                    let top = stack.pop().unwrap_or(Val::null());
+                    let mut top = stack.pop().unwrap_or(Val::null());
+                    // `for (var/datum/T)` and `for (var/client/C)` with no `in`: the
+                    // compiler pushes `world` and then the loop var's type, and the
+                    // loop visits every instance of that type, datums and clients
+                    // included (dd.exe; tests/dd_worlds/typed_loops.dme). Atom types
+                    // use the filter bits on `world` instead.
+                    let typed = (kind == 5
+                        && matches!(top.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F)
+                        && stack.last() == Some(&WORLD))
+                        .then(|| {
+                            stack.pop();
+                            std::mem::replace(&mut top, WORLD)
+                        });
                     // `for (k, v in X)` over anything but a list iterates X like
                     // `for (k in X)`; KeyValueIter then gives v null (dd.exe).
                     let kind = if kind == 20 && top.tag != 0x28 { 5 } else { kind };
@@ -2330,6 +2402,21 @@ impl<'a> Vm<'a> {
                         _ if atom_contents => {
                             items = f.contained_atoms(top.data);
                         }
+                        _ if typed.is_some() => {
+                            let ty = typed.unwrap_or_else(Val::null);
+                            items = if ty.tag == 0x3b {
+                                self.vm_clients.borrow().iter().copied().map(Val::object).collect()
+                            } else {
+                                let count = f.objects.borrow().len();
+                                (0..count as u32)
+                                    .map(Val::object)
+                                    .filter(|&v| {
+                                        f.objects.borrow().get(v.data as usize).is_some_and(|o| o.class_id != DELETED_CLASS)
+                                            && self.istype_value(f, v, ty)
+                                    })
+                                    .collect()
+                            };
+                        }
                         _ if world_atoms => {
                             items = f.list_items(WORLD_CONTENTS.data);
                         }
@@ -2349,7 +2436,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    if (atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19)) && filter != 0 && filter & 0x1000 == 0 {
+                    if typed.is_none() && (atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19)) && filter != 0 && filter & 0x1000 == 0 {
                         items.retain(|item| {
                             let bit = match object_tag(f, item.data) {
                                 0x08 => 0x1,
@@ -2772,7 +2859,12 @@ impl<'a> Vm<'a> {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
-                                out = vars_value(f, proxy, idx.data);
+                                out = match proxy {
+                                    VarProxy::Obj(owner) if idx.data == f.parent_type_id => self
+                                        .root_parented_datum(f, owner)
+                                        .unwrap_or_else(|| vars_value(f, proxy, idx.data)),
+                                    _ => vars_value(f, proxy, idx.data),
+                                };
                             }
                         } else {
                             out = f.lists().index_get(lst.data, idx);
@@ -2794,7 +2886,7 @@ impl<'a> Vm<'a> {
                         // A plain `F["key"]` read compiles to ListGet on dm.exe 516;
                         // only `F["key"] <<`/`>>` use Index and bind the slot.
                         let key = self.render_val(&idx);
-                        out = self.savefile_read(lst.data, &key);
+                        out = self.savefile_read(f, lst.data, &key, depth)?;
                     }
                     stack.push(out);
                 }
@@ -2835,7 +2927,7 @@ impl<'a> Vm<'a> {
                         // `F["key"] = v` compiles to ListSet, so the savefile write
                         // belongs here alongside ListGet's read.
                         let key = self.render_val(&idx);
-                        self.savefile_write(lst.data, &key, value);
+                        self.savefile_write(f, lst.data, &key, value, depth)?;
                     }
                 }
                 // rgb(r, g, b, a) the compiler couldn't fold.
@@ -3855,6 +3947,10 @@ impl<'a> Vm<'a> {
                 0x22 => {
                     // rand() is [0, 1); rand(H) is int(r * (H + 1)), 0 through H.
                     let n = stack.pop().unwrap_or(Val::null());
+                    if let Some(value) = self.generator_rand(f, n) {
+                        stack.push(value);
+                        continue;
+                    }
                     if n.tag == 0x00 {
                         // 24 bits: the top of the next output over 2^24.
                         let bits = self.rng.borrow_mut().next_u32() >> 8;
@@ -3930,7 +4026,12 @@ impl<'a> Vm<'a> {
                     let value = stack.pop().unwrap_or(Val::null());
                     let target = stack.pop().unwrap_or(Val::null());
                     if let Some((savefile, key)) = slot {
-                        self.savefile_write(savefile, &key, value);
+                        self.savefile_write(f, savefile, &key, value, depth)?;
+                        continue;
+                    }
+                    // `F << value` writes into the savefile's current buffer.
+                    if self.is_savefile(target) {
+                        self.savefile_output(f, target.data, value, depth)?;
                         continue;
                     }
                     // `target << sound(...)` plays a sound; it is not text.
@@ -3961,10 +4062,11 @@ impl<'a> Vm<'a> {
                     let slot = self.take_savefile_slot(f, stack.len().saturating_sub(1));
                     let source = stack.pop().unwrap_or(Val::null());
                     let value = match slot {
-                        Some((savefile, key)) => self.savefile_read(savefile, &key),
+                        Some((savefile, key)) => self.savefile_read(f, savefile, &key, depth)?,
+                        // `F >> var` reads the next value of the current buffer.
+                        None if self.is_savefile(source) => self.savefile_input(f, source.data, depth)?,
                         None => Val::null(),
                     };
-                    let _ = source;
                     stack.push(value);
                 }
                 0x04 => {
@@ -4094,6 +4196,9 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     if v.tag == 0x29 {
                         self.delete_object(f, v, depth)?;
+                    } else if v == WORLD {
+                        // `del world` is ShutdownWorld: deferred, the proc carries on.
+                        self.request_shutdown();
                     } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
                         // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
                         // probe `worldfix`).
@@ -4382,7 +4487,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4421,7 +4526,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4460,7 +4565,7 @@ impl<'a> Vm<'a> {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
                                     stack: stack.clone(), f: f.clone(),
-                                    proc: self.cur_proc.get(), action: ResumeAction::None,
+                                    proc: self.cur_proc.get(), action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX, winget: None,
                                 prompt: Some(PromptWait {
@@ -4524,7 +4629,7 @@ impl<'a> Vm<'a> {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
                                         stack: stack.clone(), f: f.clone(),
-                                        proc: self.cur_proc.get(), action: ResumeAction::None,
+                                        proc: self.cur_proc.get(), action: ResumeAction::None, hook: None,
                                     }],
                                     wake: u64::MAX, winget: None,
                                     prompt: Some(PromptWait {
@@ -4648,7 +4753,13 @@ impl<'a> Vm<'a> {
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
                     let args = if list.tag == 0x28 { f.list_items(list.data) } else { Vec::new() };
-                    stack.push(self.call_ext(library, function, &args)?);
+                    match self.call_ext(f, depth, library, function, &args)? {
+                        super::byondapi::ApiCall::Value(v) => stack.push(v),
+                        super::byondapi::ApiCall::Await(id) => {
+                            self.byondapi_park(words, pc, stack, f, id);
+                            return Ok(Outcome::Yielded);
+                        }
+                    }
                 }
                 // `A := B`: A's operator:=(B) when A is a datum that has one, keeping A
                 // (or the non-null result); otherwise a plain assignment.
@@ -4688,6 +4799,19 @@ impl<'a> Vm<'a> {
                         std::cmp::Ordering::Greater => 1.0,
                     }));
                 }
+                // shutdown(): DD's ShutdownWorld, deferred; the proc carries on.
+                0x5d => self.request_shutdown(),
+                // shutdown(addr, natural): a null address is this world.
+                0xb6 => {
+                    let _natural = stack.pop().unwrap_or_else(Val::null);
+                    let addr = stack.pop().unwrap_or_else(Val::null);
+                    if addr.tag == 0x00 {
+                        self.request_shutdown();
+                    } else {
+                        self.diagnose(f, "shutdown() of a child world: startup() worlds are not supported".to_owned());
+                    }
+                    stack.push(Val::null());
+                }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }
         }
@@ -4704,31 +4828,6 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// `savefile.ExportText(key)`: BYOND's serialisation of one entry.
-    ///
-    /// The real format wraps the value in the savefile's own text syntax
-    /// (`{"..."}` for a string, a bare number for a number, and a base64 block
-    /// for an icon). TG's `icon2base64()` splits on `{` and takes the rest, so
-    /// the opening brace and a trailing newline are the parts it depends on.
-    pub(crate) fn export_text(&self, value: &Val) -> String {
-        match value.tag {
-            0x06 => format!("{{\"{}\"}}\n", self.string_of(value.data).replace('"', "\\\"")),
-            0x2a => format!("{}\n", self.render_val(value)),
-            0x0c | 0x29 | 0xFE => {
-                if let Some(text) = self.icon_export_text(*value) {
-                    return text;
-                }
-                format!("{{\"{}\"}}\n", self.icon_store.resource_name(value.data).unwrap_or_default())
-            }
-            0x00 => "null\n".to_string(),
-            _ => format!("{{\"{}\"}}\n", self.render_val(value).replace('"', "\\\"")),
-        }
-    }
-
-    fn is_savefile(&self, v: Val) -> bool {
-        v.tag == 0x29 && self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == "/savefile")
-    }
-
     /// Takes the savefile slot an `Index` left at stack position `pos` of frame `f`
     /// (`F["k"] << x` and `F["k"] >> v` compile `F["k"]` as `Index`). A slot left
     /// anywhere else is stale and dropped, so a plain `F["k"]` read or an unrelated
@@ -4738,18 +4837,10 @@ impl<'a> Vm<'a> {
         (slot.2 == f as *const Frame as usize && slot.3 == pos).then_some((slot.0, slot.1))
     }
 
-    /// `container[index]` as `Index` (0xB0) reads it. A savefile answers from its
-    /// key store; a list answers by 1-based position; anything else is null.
+    /// `container[index]` as `Index` (0xB0) reads it. A list answers by 1-based
+    /// position; anything else is null. On a savefile, `Index` only names the
+    /// buffer the following `<<` or `>>` uses (`take_savefile_slot`).
     fn index_value(&self, f: &Frame, container: Val, index: Val) -> Val {
-        if self.is_savefile(container) {
-            let key = self.render_val(&index);
-            return self
-                .savefiles
-                .borrow()
-                .get(&container.data)
-                .and_then(|entries| entries.get(&key).copied())
-                .unwrap_or_else(Val::null);
-        }
         if container.tag == 0x28 {
             let position = index.as_f32();
             if position >= 1.0 && position.fract() == 0.0 {
@@ -4760,24 +4851,6 @@ impl<'a> Vm<'a> {
             }
         }
         Val::null()
-    }
-
-    /// Store one value into a savefile key, as `f["key"] << value` does.
-    pub(crate) fn savefile_write(&self, savefile: u32, key: &str, value: Val) {
-        self.savefiles
-            .borrow_mut()
-            .entry(savefile)
-            .or_default()
-            .insert(key.to_owned(), value);
-    }
-
-    /// Read a savefile key, as `f["key"] >> var` and `ExportText` do.
-    pub(crate) fn savefile_read(&self, savefile: u32, key: &str) -> Val {
-        self.savefiles
-            .borrow()
-            .get(&savefile)
-            .and_then(|entries| entries.get(key).copied())
-            .unwrap_or_else(Val::null)
     }
 
     fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
@@ -5057,7 +5130,7 @@ impl<'a> Vm<'a> {
     /// An atom's bounding box in map pixels and its z: a turf's tile, or a movable's
     /// `bound_*` box offset by `step_x`/`step_y` from the turf it stands on. Movables
     /// off the map or inside another object have none.
-    fn pixel_box(&self, f: &Frame, atom: Val) -> Option<(PixelBox, i32)> {
+    pub(crate) fn pixel_box(&self, f: &Frame, atom: Val) -> Option<(PixelBox, i32)> {
         if atom.tag != 0x29 {
             return None;
         }
@@ -5481,7 +5554,7 @@ impl<'a> Vm<'a> {
         Ok(var)
     }
 
-    fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+    pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
         if f.cache.get() == WORLD {
             if matches!(var, Var::Field(id) if id == f.world.maxz_id) {
@@ -5553,6 +5626,16 @@ impl<'a> Vm<'a> {
         } else {
             value
         };
+        // `A.icon = I` keeps I's pixels as they are now (iconproc T36).
+        let value = if matches!(value.tag, PIXELS | 0x29)
+            && matches!(var, Var::Field(id) if id == self.icon_field)
+            && let Some(owner) = field_target(f)
+            && self.has_appearance_var(f, Val::object(owner as u32))
+        {
+            self.icon_snapshot(value)
+        } else {
+            value
+        };
         // `A.filters = x` keeps a list of copies; null empties it (dd.exe).
         if self.is_filters_var(f, &var)
             && let Some(owner) = field_target(f)
@@ -5581,6 +5664,14 @@ impl<'a> Vm<'a> {
                     return Ok(());
                 }
             }
+        }
+        if let Var::Field(id) = var
+            && self.any_savefile()
+            && let Some(owner) = field_target(f)
+            && self.is_savefile(Val::object(owner as u32))
+            && self.savefile_set_var(owner as u32, id, value)
+        {
+            return Ok(());
         }
         set_var(f, var, value);
         Ok(())
@@ -5672,8 +5763,18 @@ impl<'a> Vm<'a> {
             return Ok(value);
         }
         self.ensure_overlay_list(f, var);
+        if let Var::Field(id) = *var
+            && id == f.parent_type_id
+            && f.cache.get().tag == 0x29
+            && let Some(datum) = self.root_parented_datum(f, f.cache.get().data)
+        {
+            return Ok(datum);
+        }
         if let Var::Field(id) = *var {
             let cache = f.cache.get();
+            if self.is_savefile(cache) && let Some(v) = self.savefile_var(f, cache.data, id) {
+                return Ok(v);
+            }
             if id == f.vars_id && cache.tag == 0x29 {
                 let path = self.builtin_types.borrow().get(&cache.data).map(|t| t.path.clone()).or_else(|| {
                     let class = f.objects.borrow().get(cache.data as usize)?.class_id;
@@ -5723,6 +5824,24 @@ impl<'a> Vm<'a> {
             return Ok(Val { tag: 0x28, data: f.lists().copy(out.data, None) });
         }
         Ok(out)
+    }
+
+    /// `x.parent_type` of an instance of a built-in datum class the DMB parents to the
+    /// root. dd.exe reports /datum for the classes in `ROOT_PARENTED_DATUMS`
+    /// (tests/probes_diff/generator T1, T26, particlesdefaults T3); /savefile and
+    /// /datum itself report null, and other root classes are left alone.
+    fn root_parented_datum(&self, f: &Frame, object: u32) -> Option<Val> {
+        let class = f.objects.borrow().get(object as usize)?.class_id as usize;
+        let path = self.class_paths.get(class)?;
+        if !ROOT_PARENTED_DATUMS.contains(&path.as_str()) {
+            return None;
+        }
+        let parent = *self.class_parents.get(class)?;
+        if !(parent == 0 || parent == 0xFFFF) {
+            return None;
+        }
+        let datum = self.class_paths.iter().position(|p| p == "/datum")?;
+        Some(Val { tag: 0x20, data: datum as u32 })
     }
 
     /// `initial()` of built-in atom vars whose class value is not what an instance
@@ -6143,8 +6262,11 @@ fn text_index_write_error(index: Val) -> &'static str {
     if index.tag == 0x2A { "cannot write to indexed value in this type of list" } else { "bad index" }
 }
 
-/// Instructions one `exec_body` run may execute before the `world.loop_checks` check.
-const LOOP_CHECK_BUDGET: u64 = 50_000_000;
+
+/// Built-in datum classes whose instances report `parent_type` /datum (dd.exe,
+/// tests/probes_diff/generator T26).
+const ROOT_PARENTED_DATUMS: &[&str] =
+    &["/generator", "/particles", "/sound", "/regex", "/database", "/exception", "/image"];
 
 fn push_vector(vm: &Vm<'_>, dim: u8, coords: [f32; 3]) -> Val {
     let mut vecs = vm.vectors.borrow_mut();
