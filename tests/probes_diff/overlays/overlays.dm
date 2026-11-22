@@ -524,8 +524,7 @@
 	X.Scale(3)
 	var/obj/p = new
 	p.overlays += m
-	// Not checked: p. dd.exe copies m.transform on read, so X.Scale leaves m alone;
-	// rustyond hands out the stored matrix (lowprio T4).
+	// X.Scale leaves m alone as dd.exe does; transformread T1-T11 pins the copy.
 	return "[o.overlays[1]:transform:a]"
 
 // An explicit image dir survives a mutable-appearance copy.

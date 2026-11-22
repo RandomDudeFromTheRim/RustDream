@@ -1,0 +1,3 @@
+#define PROBE "transformread"
+#include "transformread.dm"
+#include "../_shared/oracle.dm"

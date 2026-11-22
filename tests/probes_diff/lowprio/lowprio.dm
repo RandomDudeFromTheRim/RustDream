@@ -41,8 +41,7 @@
 	T.Scale(3)
 	A.transform = T
 	. = "[M.a]|[A.transform.a]|[T == M]"
-	// Not checked: dd.exe also copies on read (T.Scale(3) alone leaves A.transform.a
-	// at 1, and T == A.transform is 0); rustyond hands out the stored matrix.
+	// The read now copies as dd.exe does; transformread T1-T11 pins the behaviour.
 	del(A)
 
 /proc/t5()

@@ -1,0 +1,4 @@
+#define CASE "v"
+#include "clientnew.dm"
+
+/client/var/probe_client_var = 1

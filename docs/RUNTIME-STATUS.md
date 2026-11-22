@@ -413,9 +413,6 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   luminosity, glide_size, filters or icon_w/icon_z (`wire.rs` `appearance_value_body`
   has its own filler). Overlay ids are never recycled (appearance values are never
   freed).
-- Reading `transform` hands out the stored matrix, not a copy, so editing it changes the
-  atom or mutable appearance (lowprio T4, overlays T61). Overlay snapshots keep their own
-  copy.
 - vis_contents reaches clients only for entries the client already holds a record for
   (map objs and mobs in its view) and turfs inside its map cache; images, nullspace or
   off-view atoms and remote turfs are not sent yet (`docs/NETWORK-TODO.md`).

@@ -1473,29 +1473,35 @@ impl<'a> Vm<'a> {
             .is_some_and(|path| path == "/matrix")
     }
 
-    /// BYOND returns a fresh matrix when an atom's `transform` var is read, so
-    /// `A.transform.Scale(2)` mutates only the temporary and leaves `A` alone.
-    /// The identity matrix or a class's compiled `transform`: shared by every atom
-    /// that still has its class value.
+    /// Whether an id is one of the internally shared `/matrix` values (the
+    /// identity or a class's compiled transform). BYOND never hands those out
+    /// from a transform read; `copy_matrix_value` materialises a fresh matrix
+    /// first. This only guards a matrix proc that is still called on a shared
+    /// stored value through an internal path.
     pub(crate) fn is_shared_transform(&self, id: u32) -> bool {
         (self.shared_transform.get()..self.shared_transform_end.max(self.shared_transform.get() + 1)).contains(&id)
     }
 
+    /// BYOND materialises a fresh `/matrix` when a transform is read: the omitted
+    /// default is an identity, a six-element list is converted, and an existing
+    /// matrix is copied. Mutating the result (`transform.Scale()`) must not reach
+    /// the atom or the interned appearance the value came from.
     pub(crate) fn copy_matrix_value(&self, f: &Frame, v: Val) -> Option<Val> {
-        if v.tag != 0x29 {
-            return None;
-        }
-        let source = f.objects.borrow().get(v.data as usize)?.fields.clone();
-        let created = self.builtin_datum_new_named("/matrix", &[], &[], f)?;
-        let mut objects = f.objects.borrow_mut();
-        let slot = objects.get_mut(created.data as usize)?;
-        for name in ["a", "b", "c", "d", "e", "f"] {
-            let id = self.alloc_string(name.to_owned());
-            if let Some(value) = source.get(&id) {
-                slot.fields.insert(id, *value);
+        let m = match v.tag {
+            0x00 => MATRIX_IDENTITY,
+            0x2a if v.as_f32() == 0.0 => MATRIX_IDENTITY,
+            0x28 => {
+                let mut m = MATRIX_IDENTITY;
+                let items = f.lists().items(v.data);
+                for (slot, item) in m.iter_mut().zip(items.iter().take(6)) {
+                    *slot = if item.tag == 0x2a { item.as_f32() } else { 0.0 };
+                }
+                m
             }
-        }
-        Some(created)
+            0x29 => self.matrix_components(f, v)?,
+            _ => return None,
+        };
+        self.new_matrix(f, m)
     }
 
     /// A matrix value's six components, or None for anything that isn't a matrix.
@@ -1643,9 +1649,9 @@ impl<'a> Vm<'a> {
         if op == 8 {
             return self.new_matrix(f, result).map(Ok);
         }
-        // Every atom's default `transform` points at one identity matrix. Copy
-        // it before a mutating proc so `atom.transform.Scale(x)` gives that atom
-        // its own matrix instead of rescaling the whole map.
+        // A stored default or class transform can still be one shared matrix.
+        // A mutating matrix proc must not change that internal value; normal DM
+        // transform reads are copied earlier by `copy_matrix_value`.
         if self.is_shared_transform(src.data) {
             return self.new_matrix(f, result).map(Ok);
         }

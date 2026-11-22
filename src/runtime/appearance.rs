@@ -346,6 +346,11 @@ impl<'a> Vm<'a> {
                 let slot = objects.get(source.data as usize)?;
                 object_field_from(slot, id, &self.class_defaults, self.class_tags_rc.as_slice())
             }
+            // The default identity transform is omitted from an interned
+            // appearance, but a copy into an object must get a matrix it owns.
+            APPEARANCE if id == self.transform_id => {
+                Some(self.appearance_field_owned(f, source, id))
+            }
             APPEARANCE => self.appearances.borrow().entries.get(source.data as usize)?.get(&id).copied(),
             _ => None,
         }
@@ -426,7 +431,7 @@ impl<'a> Vm<'a> {
         let ids = self.appearance_var_ids();
         let mut owned: Vec<(u32, Val)> = Vec::new();
         for &id in ids.base.iter().chain(&ids.extra) {
-            let v = self.appearance_field(app, id);
+            let v = self.appearance_field_owned(f, app, id);
             let v = if (id == ids.overlays || id == ids.underlays) && v.tag == 0x28 {
                 let items = self.lists().items(v.data);
                 Val { tag: 0x28, data: self.new_overlay_list(f, image, id == ids.underlays, items) }
@@ -595,6 +600,17 @@ impl<'a> Vm<'a> {
             None if ids.lists.contains(&id) => Val { tag: 0x28, data: self.lists().create(Vec::new(), false) },
             None => ids.defaults.get(&id).copied().unwrap_or_else(Val::null),
         }
+    }
+
+    /// A var read on an appearance value that is copied into an object. A matrix
+    /// is mutable, so the caller gets its own copy; the omitted default transform
+    /// becomes a fresh identity matrix (dd.exe, imagevars T11/T15).
+    pub(crate) fn appearance_field_owned(&self, f: &Frame, value: Val, id: u32) -> Val {
+        let v = self.appearance_field(value, id);
+        if id == self.transform_id {
+            return self.copy_matrix_value(f, v).unwrap_or(v);
+        }
+        v
     }
 
     pub(crate) fn appearance_id(&self) -> u32 {

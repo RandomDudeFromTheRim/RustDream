@@ -10,6 +10,8 @@
 //   d  ..() then return a different mob than client.mob
 //   e  ..() then return 1
 //   f  sleep(10), then return ..()
+//   v  (case_v.dme) the same default admission, plus client.vars membership and
+//      the ordered var-name list on each engine.
 //   seq  (case_seq.dme) one connection after another in one session, taking
 //        b, c, d, e, f in turn; 3 s after each New the world logs whether the
 //        client is still there and its mob ("conn N settled").
@@ -68,6 +70,8 @@ var/global/list/seq_order = list("b", "c", "d", "e", "f")
 
 /client/New()
 	var/which = CASE
+	cn("client vars len=[src.vars.len] screen=[("screen" in src.vars)] mob=[("mob" in src.vars)] verbs=[("verbs" in src.vars)] images=[("images" in src.vars)] key=[("key" in src.vars)] ckey=[("ckey" in src.vars)] view=[("view" in src.vars)] eye=[("eye" in src.vars)] statobj=[("statobj" in src.vars)] type=[("type" in src.vars)] parent_type=[("parent_type" in src.vars)] vars=[("vars" in src.vars)]")
+	cn("client vars list=[jointext(src.vars, ",")]")
 	if (which == "seq")
 		conn_n++
 		which = conn_n <= seq_order.len ? seq_order[conn_n] : "e"
