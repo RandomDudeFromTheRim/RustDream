@@ -4067,43 +4067,6 @@ mod tests {
     }
 
     #[test]
-    fn hud_diff_keeps_duplicate_and_reordered_screen_entries() {
-        let p = |id: u32, ver: u16, appid: u32| WireHudPlacement {
-            object_id: id,
-            ref_id: id,
-            key: id as u16 + 2,
-            ver,
-            appid,
-            kind: 2,
-            icon: 0,
-        };
-
-        // A screen atom can appear twice, as TG's click_catcher does. The
-        // second entry is a separate client node even though the wire ref and
-        // appearance are identical; dropping it shifts every later removal.
-        let a = p(1, 2, 6);
-        let old = WireHud { placements: vec![a], ..WireHud::default() };
-        let new = WireHud { placements: vec![a, a], ..WireHud::default() };
-        let diff = WireHudDiff::between(Some(&old), &new);
-        assert_eq!((diff.updates, diff.removals, diff.adds), (0, 0, 1));
-        let mut w = Writer::new();
-        a.append_body(&mut w, 2);
-        assert_eq!(diff.body, w.into_vec());
-
-        // DD also preserves screen order: moving an entry past an unmatched
-        // one removes it from its old slot and appends it at the new end.
-        let b = p(2, 3, 7);
-        let old2 = WireHud { placements: vec![a, b], ..WireHud::default() };
-        let new2 = WireHud { placements: vec![b, a], ..WireHud::default() };
-        let diff2 = WireHudDiff::between(Some(&old2), &new2);
-        assert_eq!((diff2.updates, diff2.removals, diff2.adds), (0, 1, 1));
-        let mut w2 = Writer::new();
-        append_removal(&mut w2, 0);
-        a.append_body(&mut w2, 2);
-        assert_eq!(diff2.body, w2.into_vec());
-    }
-
-    #[test]
     fn hud_diff_readds_trailing_items_after_ui_block_replacement() {
         let p = |id: u32, appid: u32| WireHudPlacement {
             object_id: id,
