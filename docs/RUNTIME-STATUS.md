@@ -18,6 +18,8 @@ change is not part of the RustDream commit. A hidden stock DreamSeeker connects
 as a Guest and shows the lobby with Admin, Debug and Mapping tabs. Authenticated
 BYOND account identity remains future work. The runtime's guest ban gate continues
 to obey the game's configuration.
+The final release passed the watched Voidcrew boot, reaching MC at tick 4,877
+in 78.57 seconds (about 1.92 GiB RSS, two structured runtime error sites).
 
 ## Voidcrew boot and movement fixes, 2026-11-22
 
