@@ -381,6 +381,10 @@ fn wire_atom_val(
             .map(Val::object)
             .unwrap_or(Val::null());
     }
+    if kind == 7 {
+        // `in world` verbs name a turf by its flat cell id, not coordinates.
+        return vm.turf_by_cell(ref_id).map(Val::object).unwrap_or(Val::null());
+    }
     let Some(table) = net::ids::Table::for_input_kind(kind) else { return Val::null() };
     match refs.get(&(table, ref_id)) {
         Some(&object_id) if vm.objects.borrow().get(object_id as usize).is_some() => Val::object(object_id),
@@ -1454,9 +1458,14 @@ fn build_verb_frames(
         for arg in args.chunks_exact(4).take(argc) {
             // Each DMB argument descriptor is four words; the first is the
             // client's type mask (`as text` = 4, `as num` = 8, atoms = 1/2/32).
-            // With no explicit `in` clause stock sends the default view filter.
+            // The second packs the `in` clause: high byte range, low byte kind.
+            // Stock sends those bytes verbatim; TG's VV arg is `in world`
+            // (0x7f10), not the default `in view()` (0x7d01). The clause tells
+            // DreamSeeker how to encode a turf: coordinates for view(), a turf
+            // ref id for world().
             body.extend_from_slice(&(arg[0] as u32).to_le_bytes());
-            body.extend_from_slice(&[0x7d, 0x01]);
+            let clause = arg[1];
+            body.extend_from_slice(&[(clause >> 8) as u8, clause as u8]);
         }
         frames.push(body);
     }
@@ -1526,6 +1535,30 @@ mod verb_frame_tests {
             0x08, 0x00, 0x00, 0x00, 0x7d, 0x01, // sizey
         ]);
         assert_eq!(frames[0], expected);
+    }
+
+    #[test]
+    fn generated_world_arg_matches_stock_descriptor() {
+        let strings = vec![
+            String::new(),
+            "View Variables".into(),
+            String::new(),
+            String::new(),
+        ];
+        let mut info = key_down_info();
+        info.flags = 0x24; // popup menu, no extended flags
+        info.args = 2;
+        // TG's __avd_debug_variables: `datum/thing in world`.
+        let args = vec![0x123, 0x7f10, 0, 0];
+        let lists = vec![Vec::new(), Vec::new(), args];
+        let ids: HashSet<usize> = [0].into_iter().collect();
+        let frames = build_verb_frames(&[info], &strings, &lists, &ids, false);
+        assert_eq!(frames.len(), 1);
+        assert!(
+            frames[0].ends_with(&[0x24, 0x01, 0x23, 0x01, 0x00, 0x00, 0x7f, 0x10]),
+            "wrong tail: {:02x?}",
+            &frames[0][frames[0].len().saturating_sub(8)..]
+        );
     }
 }
 

@@ -73,6 +73,10 @@ pub const C2S_VERB_REQUEST: u16 = 0x0010;
 pub const C2S_KEEPALIVE: u16 = 0x0016;
 pub const C2S_LOGIN: u16 = 0x001a;
 pub const C2S_CERT_ANSWER: u16 = 0x0036;
+/// Resolve a right-click verb's atom argument: `[type mask u32][name.0xref\0]`.
+/// Answered with `S2C_INPUT_RESOLVED`; turfs use it because they have no atom
+/// table ref and are named to the client by cell id.
+pub const C2S_ATOM_ARG_RESOLVE: u16 = 0x002d;
 pub const C2S_INPUT_RESOLVE: u16 = 0x0063;
 pub const C2S_INPUT_EXPAND: u16 = 0x0064;
 pub const C2S_RESDECLARE: u16 = 0x003c;
@@ -884,6 +888,30 @@ pub fn parse_input_resolve(body: &[u8]) -> Option<InputResolveRequest> {
     Some(InputResolveRequest { choice, id })
 }
 
+/// c2s 0x002d: `[type mask u32][name.0xref\0]`. DS sends this when a verb
+/// offered by right-click takes an `in world` atom it cannot encode directly:
+/// a turf has no atom-table ref, so its text name carries the DM ref whose low
+/// bits are the flat cell id.
+pub fn parse_atom_arg_resolve(body: &[u8]) -> Option<(u32, String)> {
+    let mut r = Reader::new(body);
+    Some((r.u32le()?, r.cstr_lossy()?))
+}
+
+/// Turn the `.0x...` suffix DreamSeeker sends into a c2s atom ref. The high
+/// byte is BYOND's ref type id; the remaining bits are the wire value: a flat
+/// cell for turfs, an atom-table ref for mobs/objs.
+pub fn atom_arg_ref_from_text(text: &str) -> Option<(u8, u32)> {
+    let hex = text.rsplit_once(".0x")?.1;
+    let raw = u32::from_str_radix(hex, 16).ok()?;
+    let value = raw & 0x00ff_ffff;
+    match raw >> 24 {
+        0x01 => Some((7, value)), // /turf: kind 7 carries the cell id
+        0x02 => Some((1, value)), // /obj
+        0x03 => Some((2, value)), // /mob
+        _ => None,
+    }
+}
+
 /// Reverse of `encodeInputText`: stock DreamSeeker escapes backslash, quotes,
 /// tab and newline; any other backslash pair drops the backslash.
 fn unescape_input_text(raw: &str) -> String {
@@ -1357,6 +1385,19 @@ mod tests {
             },
             other => panic!("expected verb, got {other:?}"),
         }
+
+        // TG's View Variables is `in world`, so the client sends a turf cell id
+        // (kind 7) rather than wire coordinates.
+        let frame = [0x02, 0x00, 0x73, 0x70, 0x08, 0, 0, 0, 0, 0x01, 0x00, 0x07, 0xfe, 0x89, 0x01, 0x00];
+        match parse_input(&frame, false).unwrap() {
+            InputCommand::Verb { args, .. } => match &args[0] {
+                VerbArg::Atom { kind, ref_id, x, y } => {
+                    assert_eq!((*kind, *ref_id, *x, *y), (7, 0x189fe, 0, 0));
+                }
+                other => panic!("expected turf ref, got {other:?}"),
+            },
+            other => panic!("expected verb, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1472,6 +1513,21 @@ mod tests {
 
         assert_eq!(input_resolved(0x04, 1), [4, 1, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(input_resolved(0, 0xffff), [0, 0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn atom_arg_resolve_matches_stock() {
+        // Captured from dd.exe on the minimal `T as turf in world` probe.
+        let mut body = 0x20u32.to_le_bytes().to_vec();
+        body.extend_from_slice(b"probe-wall.0x1000029\0");
+        assert_eq!(
+            parse_atom_arg_resolve(&body),
+            Some((0x20, "probe-wall.0x1000029".to_owned()))
+        );
+        assert_eq!(atom_arg_ref_from_text("probe-wall.0x1000029"), Some((7, 0x29)));
+        assert_eq!(input_resolved(7, 0x29), [7, 0x29, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(atom_arg_ref_from_text("obj.0x2002092"), Some((1, 0x2092)));
+        assert_eq!(atom_arg_ref_from_text("datum.0x21000001"), None);
     }
 
     #[test]
