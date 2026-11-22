@@ -478,6 +478,44 @@ pub struct AppearanceParams<'a> {
     pub screen_loc: Option<&'a str>,
     /// Replace the template's variable tail.
     pub vars: Option<&'a AppearanceVars>,
+    /// `(appid, layer)` of each overlay, in the atom's list order. The record
+    /// sorts them by layer itself; every one must reach the client first. A null
+    /// entry is `(0xffff, NaN)`.
+    pub overlays: &'a [(u32, f32)],
+    /// `(appid, layer)` of each underlay, in the atom's list order.
+    pub underlays: &'a [(u32, f32)],
+}
+
+/// One overlay or underlay id list in the order DD writes it: ascending layer.
+/// DD bubble-sorts a copy of the list, swapping only on a strictly lower layer,
+/// so equal layers keep their order; the underlay copy is taken back to front
+/// before sorting. A NaN layer (a null entry) never compares lower.
+pub fn sort_layered(items: &[(u32, f32)], reversed: bool) -> Vec<u32> {
+    let mut ids: Vec<(u32, f32)> = items.to_vec();
+    if reversed {
+        ids.reverse();
+    }
+    loop {
+        let mut moved = false;
+        for i in (1..ids.len()).rev() {
+            if ids[i].1 < ids[i - 1].1 {
+                ids.swap(i, i - 1);
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    ids.into_iter().map(|(id, _)| id).collect()
+}
+
+/// The appearance ids a built `0x0026` body names in its overlay and underlay
+/// lists. A client must have every one before the record itself.
+pub fn referenced_appids(body: &[u8]) -> Vec<u32> {
+    AppearanceRecord::decode(body, wide_verb_ids())
+        .map(|r| r.overlays.into_iter().chain(r.underlays).collect())
+        .unwrap_or_default()
 }
 
 /// Build one 0x0026 body from a captured stock template plus head fields.
@@ -506,6 +544,10 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     }
     if let Some(vars) = p.vars {
         record.vars = vars.clone();
+    }
+    if !p.overlays.is_empty() || !p.underlays.is_empty() {
+        record.overlays = sort_layered(p.overlays, false);
+        record.underlays = sort_layered(p.underlays, true);
     }
     Some(record.encode(template_maptext))
 }
@@ -747,6 +789,44 @@ mod tests {
         // Opacity is bit 0 of the flags word (obstacle template word 0x06).
         let text_end = 4 + 5 + 2 + 4 + 1 + 2;
         assert_eq!(got[text_end + 10], 0x07);
+    }
+
+    #[test]
+    fn overlays_are_layer_sorted_and_parsed_back() {
+        let overlays = [(20, 5.0), (21, -1.0), (22, 5.0), (23, -2.0)];
+        let underlays = [(30, 1.0), (31, 1.0), (32, 0.5)];
+        let got = appearance(&AppearanceParams {
+            template: world::APP_OBSTACLE,
+            id: 9,
+            name: "player",
+            icon: 1,
+            icon_state: "player",
+            short: "p",
+            dir: 2,
+            layer: Some(3.0),
+            verbs: &[7],
+            overlays: &overlays,
+            underlays: &underlays,
+            ..Default::default()
+        }).unwrap();
+        // Stable by layer; underlays are taken back to front first.
+        assert_eq!(referenced_appids(&got), vec![23, 21, 20, 22, 32, 31, 30]);
+        let plain = appearance(&AppearanceParams {
+            template: world::APP_OBSTACLE,
+            id: 9,
+            name: "player",
+            icon: 1,
+            icon_state: "player",
+            short: "p",
+            dir: 2,
+            layer: Some(3.0),
+            verbs: &[7],
+            ..Default::default()
+        }).unwrap();
+        assert!(referenced_appids(&plain).is_empty());
+        assert_eq!(got.len(), plain.len() + 7 * 4);
+        // The layer, screen_loc and var mask follow the lists unchanged.
+        assert!(got.ends_with(&plain[plain.len() - 6..]));
     }
 
     #[test]

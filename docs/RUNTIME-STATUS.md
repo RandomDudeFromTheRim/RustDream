@@ -113,6 +113,10 @@ VM:
   ("Undefined variable /T/var/type"); rustyond allows it.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
+- A compiled override of a built-in appearance var on an `/obj` subtype (`pixel_x = 3`)
+  reads 0 on instances, `initial()` and overlay snapshots; dd.exe gives 3. Found by
+  `tests/probes_diff/overlays`, not yet probed on its own.
+- `"[M]"` for a `/mutable_appearance` with no name prints its type; dd.exe prints "".
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
@@ -129,9 +133,15 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - The `/sound` `environment` var isn't sent (the wire message has no field for it yet).
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - `0x0026` records carry every var-tail field DD sends except `filters` (the parameter
-  slots are not mapped yet; a one-time `[rustyond]` warning says so), overlays/underlays
-  and mouse pointers. Boot map records still send only the head and the opacity bit; the
-  full tail appears after the atom's first appearance change.
+  slots are not mapped yet; a one-time `[rustyond]` warning says so) and mouse pointers. Boot map records send
+  the head (suffix and text included), the overlay lists and the opacity bit but not the
+  var tail; the full tail appears after the atom's first appearance change.
+- Overlays and underlays reach the client for map atoms only: screen objects and the
+  live player mob still send empty lists. Overlay ids are never recycled (appearance
+  values are never freed).
+- Reading `transform` hands out the stored matrix, not a copy, so editing it changes the
+  atom or mutable appearance (lowprio T4, overlays T61). Overlay snapshots keep their own
+  copy.
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
   dd.exe gives a machine one stable key and, when a second connection uses a key, ends

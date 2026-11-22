@@ -147,6 +147,8 @@ pub(crate) struct WorldState {
     /// `new /turf/...` allocates a new number even though it reuses the slot.
     /// The wire layer needs this order to match stock appearance ids.
     pub(crate) next_object_creation: Cell<u32>,
+    /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
+    pub(crate) dir_set: super::appearance::DirSet,
 }
 
 pub(crate) struct MapGrid {
@@ -490,6 +492,13 @@ pub(crate) fn object_loc(f: &Frame, id: u32) -> Option<u32> {
     let objects = f.objects.borrow();
     let loc = objects.get(id as usize)?.fields.get(&f.loc_id_spatial)?;
     (loc.tag == 0x29).then_some(loc.data)
+}
+
+/// Record a runtime `dir` write for dd.exe's "dir set" appearance bit.
+pub(crate) fn note_dir_write(f: &Frame, object: u32, old: Option<Val>, new: Val) {
+    let Some(class_id) = f.objects.borrow().get(object as usize).map(|slot| slot.class_id) else { return };
+    let tag = f.class_tags.get(class_id as usize).copied().unwrap_or(0);
+    f.world.dir_set.note_write(object, class_id, tag, old, new);
 }
 
 pub(crate) fn object_tag(f: &Frame, id: u32) -> u8 {
@@ -1463,6 +1472,9 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     slot.fields.insert(id, val);
                 }
                 drop(objs);
+                if f.world.dir_set.is_dir(id) {
+                    note_dir_write(f, o as u32, old, val);
+                }
                 if f.world.journal_enabled.get()
                     && old != Some(val)
                     && is_visual_field(f, id)

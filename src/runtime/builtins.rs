@@ -1102,6 +1102,9 @@ impl<'a> Vm<'a> {
                 self.mark_verbs_dirty(owner);
             }
         }
+        if let Some(result) = self.overlay_list_method(name, id, argv, f) {
+            return result;
+        }
         if id == WORLD_CONTENTS.data {
             match name {
                 "Join" | "Find" | "Copy" => {}

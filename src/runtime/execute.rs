@@ -882,7 +882,7 @@ impl<'a> Vm<'a> {
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
                     fields.insert(self.type_field, Val { tag: type_tag, data: class_id });
                     if tp.tag == 0x3F {
-                        self.image_defaults(&mut fields);
+                        self.image_defaults(class_id, &mut fields);
                     }
                     let location = nargs.first().copied().unwrap_or_else(Val::null);
                     let replaced_turf = tag == 0x0a && location.tag == 0x29
@@ -2812,6 +2812,7 @@ impl<'a> Vm<'a> {
                     if lst.tag == 0x06 {
                         return Err(text_index_write_error(idx).into());
                     }
+                    self.overlay_index_write(lst)?;
                     list_index_in_bounds(f, lst, idx)?;
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
@@ -3727,6 +3728,17 @@ impl<'a> Vm<'a> {
                     }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
+                    // `overlays += x` / `|=` / `-=` convert x to appearances (dd.exe).
+                    if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
+                        let edit = if op == 0x46 {
+                            super::appearance::OverlayOp::Remove
+                        } else {
+                            super::appearance::OverlayOp::Add
+                        };
+                        if self.overlay_list_edit(f, a.data, edit, b) {
+                            continue;
+                        }
+                    }
                     // `A.filters += filter(...)` stores copies (dd.exe).
                     if op == 0x45 && self.is_filters_var(f, &var) && a.tag == 0x28 {
                         if let Some(owner) = field_target(f) {
@@ -5518,6 +5530,15 @@ impl<'a> Vm<'a> {
         if f.cache.get().tag == 0x06 && matches!(var, Var::CacheIndex) {
             return Err(text_index_write_error(f.cache_key.get()).into());
         }
+        // Overlays lists: no indexed writes, and `len` may only shrink (dd.exe).
+        if matches!(var, Var::CacheIndex) {
+            self.overlay_index_write(f.cache.get())?;
+        }
+        if matches!(var, Var::Field(id) if id == f.len_id)
+            && self.overlay_len_write(f, f.cache.get(), value)?
+        {
+            return Ok(());
+        }
         // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
         let cache = f.cache.get();
         if let Var::Field(id) = var
@@ -5553,6 +5574,11 @@ impl<'a> Vm<'a> {
         } else {
             value
         };
+        // `A.overlays = x` keeps converted copies; null empties it (dd.exe).
+        if let Some(list) = self.overlay_assign(f, &var, value) {
+            set_var(f, var, list);
+            return Ok(());
+        }
         // `A.filters = x` keeps a list of copies; null empties it (dd.exe).
         if self.is_filters_var(f, &var)
             && let Some(owner) = field_target(f)

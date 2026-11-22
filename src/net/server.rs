@@ -8,6 +8,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::appearance::referenced_appids;
 use super::bytes::le32;
 use super::cipher::{decrypt_body, encrypt_body};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
@@ -17,7 +18,8 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    client_pixel_offset, eye_state_for_vm, live_object_kind, map_appearance_body, EyeState, SelfRec, Viewport,
+    client_pixel_offset, eye_state_for_vm, live_object_kind, map_appearance_body, EyeState, LiveOverlays,
+    SelfRec, Viewport,
     WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
 use super::world;
@@ -515,6 +517,12 @@ impl Client {
             return;
         }
         if let Some(body) = world.appearance_body(appid) {
+            // DD sends an appearance's overlays and underlays before it.
+            for child in referenced_appids(body) {
+                if child != appid {
+                    self.ensure_appid(world, child);
+                }
+            }
             self.send(S2C_APPEARANCE, body);
             self.sent_appids.insert(appid);
         }
@@ -790,6 +798,24 @@ fn vm_dir(vm: &Vm<'_>, object: u32) -> Option<u8> {
 
 /// Sort and dedup the closed-connection list so removal in descending order
 /// never shifts an index that is still to be removed.
+/// A map atom's live `0x0026`, with the bodies of overlay and underlay appearance
+/// values not yet on the scene interned into `world` first (once per value). Ids
+/// that interning recycled from another body are pushed to `recycled`, so the
+/// caller can make clients take them again.
+fn map_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    world: &mut WireWorld,
+    object: u32,
+    appid: u32,
+    recycled: &mut Vec<u32>,
+) -> Option<Vec<u8>> {
+    let mut sink = LiveOverlays { world, recycled: Vec::new() };
+    let body = map_appearance_body(vm, resources, object, appid, &mut sink);
+    recycled.append(&mut sink.recycled);
+    body
+}
+
 fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
     closed.sort_unstable();
     closed.dedup();
@@ -1459,14 +1485,25 @@ impl Server {
         // visible area cells; there is no post-login frame for the minimal area
         // probe, so keep its id stable and only refresh the cached body.
         if kind == 0x0b {
-            if let Some(body) = map_appearance_body(vm, &config.resources, object, old_appid) {
+            let mut fresh = Vec::new();
+            if let Some(body) = map_body(vm, &config.resources, world, object, old_appid, &mut fresh) {
                 world.set_appearance_body(old_appid, body);
+            }
+            for id in fresh {
+                self.invalidate_appid(id);
             }
             return;
         }
         let Some(cell) = cell else { return };
-        let Some(probe) = map_appearance_body(vm, &config.resources, object, 0) else { return };
+        let mut fresh = Vec::new();
+        let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
         let (appid, _, recycled) = world.intern_appearance(probe);
+        if !fresh.is_empty() {
+            for id in fresh {
+                self.invalidate_appid(id);
+            }
+        }
+        let Some(world) = self.world.as_mut() else { return };
         // A turf replaced in place (ChangeTurf) is a new object in the same cell.
         if let Some(id) = world.turf_ids.get_mut(cell) {
             *id = object;
@@ -1510,9 +1547,14 @@ impl Server {
         let config = Arc::clone(&self.config);
         let Some(world) = self.world.as_mut() else { return };
         let Some(current) = world.objects.get(object).cloned() else { return };
-        let Some(probe) = map_appearance_body(vm, &config.resources, object, 0) else { return };
+        let mut fresh = Vec::new();
+        let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
         let dir = vm_dir(vm, object).unwrap_or(current.dir);
         let (appid, _, recycled) = world.intern_appearance(probe);
+        for id in fresh {
+            self.invalidate_appid(id);
+        }
+        let Some(world) = self.world.as_mut() else { return };
         if appid == current.appid {
             world.release_appearance(appid);
             if dir == current.dir {
@@ -1570,8 +1612,13 @@ impl Server {
             }
             return;
         }
-        let Some(probe) = map_appearance_body(vm, &config.resources, object, 0) else { return };
+        let mut fresh = Vec::new();
+        let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
         let (appid, _, recycled) = world.intern_appearance(probe);
+        for id in fresh {
+            self.invalidate_appid(id);
+        }
+        let Some(world) = self.world.as_mut() else { return };
         let (reference, key) = world.refs.ensure(Table::for_kind(kind), object);
         world.objects.insert(WireObject { object_id: object, appid, x, y, z, dir, kind, reference, key });
         if recycled {

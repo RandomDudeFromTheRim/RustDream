@@ -2863,6 +2863,7 @@ fn run() {
         tile_h,
         map_format,
         next_object_creation: Cell::new(next_created),
+        dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
