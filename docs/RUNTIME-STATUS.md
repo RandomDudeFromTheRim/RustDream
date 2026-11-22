@@ -74,7 +74,7 @@ this table, when a change moves any of them.
 |---|---|
 | `cargo build --release` | 0 warnings |
 | `cargo test --release` | 203 passed; 4 pre-existing flaky loopback socket tests failed |
-| Differential suite (`run_diff.ps1`) | `checks=2215 PASS=2163 FAIL=1 N-A=51` (fresh oracles, 2026-11-22, fix/contrib-vm). The FAIL is the pre-existing `worldstate sleep_order`. N/A is 49 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| Differential suite (`run_diff.ps1`) | `checks=2233 PASS=2180 FAIL=2 N-A=51` (fresh oracles, 2026-11-22, fix/screen-overlays). The FAILs are the pre-existing `worldstate sleep_order` and `builtintypes t23`, whose dd.exe oracle came back empty while a TG boot ran beside the suite (it passes 23/23 alone). N/A is 49 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=441` of 509 tests run (25 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines |
@@ -314,9 +314,10 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   sends them lazily for any proc in a sent appearance's verbs, so a plain `/client/proc`
   with no category, added at runtime, can't be invoked here (TG's admin verbs all set
   a category, so they work).
-- Overlays and underlays reach the client for map atoms only: screen objects and the
-  live player mob still send empty lists. Overlay ids are never recycled (appearance
-  values are never freed).
+- Overlay and underlay bodies carry fewer vars than atom records: no maptext,
+  luminosity, glide_size, filters or icon_w/icon_z (`wire.rs` `appearance_value_body`
+  has its own filler). Overlay ids are never recycled (appearance values are never
+  freed).
 - Reading `transform` hands out the stored matrix, not a copy, so editing it changes the
   atom or mutable appearance (lowprio T4, overlays T61). Overlay snapshots keep their own
   copy.
