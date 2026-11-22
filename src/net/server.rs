@@ -1632,13 +1632,31 @@ impl Server {
     }
 
     /// Resolve the table refs one input command names, against what this
-    /// connection holds. Unknown refs are simply absent from the map.
+    /// connection holds or what an atom-table poll just re-bound. Unknown refs
+    /// are simply absent from the map.
     fn client_ref_map(&self, idx: usize, wanted: &[(u8, u32)]) -> WireRefMap {
         let mut map = WireRefMap::new();
         let Some(c) = self.clients.get(idx) else { return map };
+        let world = self.world.as_ref();
         for &(kind, reference) in wanted {
             let Some(table) = Table::for_input_kind(kind) else { continue };
-            if let Some(object) = c.resolve_ref(table, reference) {
+            let mut object = c.resolve_ref(table, reference);
+            if object.is_none() {
+                // `answer_poll` sends a 0x0009/0x0024 bind for any ref the world
+                // still owns, even when this connection no longer holds the map
+                // record. A right-click verb on such a cached atom names that
+                // ref, so it must resolve here instead of arriving as null.
+                if let Some(world) = world {
+                    object = world.refs.owner(table, reference);
+                    if object.is_none()
+                        && table == Table::Mob
+                        && world.refs.is_reserved(Table::Mob, reference)
+                    {
+                        object = c.self_mob;
+                    }
+                }
+            }
+            if let Some(object) = object {
                 map.insert((table, reference), object);
             }
         }
@@ -4035,6 +4053,25 @@ mod tests {
         // A retracted record can no longer be named.
         assert_eq!(c.unhold(501), Some((Table::Obj, 4, 1)));
         assert_eq!(c.resolve_ref(Table::Obj, 4), None);
+    }
+
+    #[test]
+    fn poll_bound_refs_resolve_for_verbs() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        let (reference, _) = world.refs.ensure(Table::Obj, 903);
+        server.set_world(world);
+        let (c, _peer) = loopback_client();
+        server.clients.push(c);
+
+        // The client does not hold a map record for 903, but an atom-table poll
+        // re-bound its ref. A verb that names it still needs the VM object.
+        let map = server.client_ref_map(0, &[(1, reference)]);
+        assert_eq!(map.get(&(Table::Obj, reference)), Some(&903));
+        assert!(server.client_ref_map(0, &[(1, reference.wrapping_add(1000))]).is_empty());
     }
 
     pub(super) struct MockClient {
