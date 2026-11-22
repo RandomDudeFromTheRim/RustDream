@@ -160,6 +160,19 @@ impl Vm<'_> {
                 );
                 Some(Ok(Val::null()))
             }
+            // Default action: look the key up in the host's "ban" config set and
+            // return its parameters as a list, else null (DM reference). With no
+            // ban entries (a fresh host, and every rustyond run that has not
+            // called SetConfig("ban", ...)) the answer is null, as on dd.exe.
+            "IsBanned" => {
+                if self.config_sets.borrow().get("ban").is_some_and(|set| !set.is_empty()) {
+                    self.diagnose(
+                        f,
+                        "world/IsBanned's default does not evaluate \"ban\" config entries; it returns null".to_owned(),
+                    );
+                }
+                Some(Ok(Val::null()))
+            }
             _ => None,
         }
     }
