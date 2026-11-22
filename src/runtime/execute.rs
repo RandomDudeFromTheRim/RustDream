@@ -5566,7 +5566,7 @@ impl<'a> Vm<'a> {
         Val { tag: 0x28, data: id }
     }
 
-    /// locate(text): a `[0x29......]` ref, a `[tag]` ref, or a bare tag.
+    /// locate(text): a BYOND text ref, a `[tag]` ref, or a bare tag.
     fn locate_text(&self, f: &Frame, text: &str) -> Val {
         if let Some(value) = self.text_ref_value(f, text) {
             return value;
@@ -5585,7 +5585,6 @@ impl<'a> Vm<'a> {
             // ran on null.
             return self.locate_by_tag(f, text);
         }
-        Val::null()
     }
 
     /// BYOND's text refs use an internal type id in the high byte. TG's
