@@ -95,39 +95,40 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | c2s 0x0067 | per id: s2c 0x0068 [id][appid...] plus those appearances | ignored | missing | client | M |
 | c2s 0x0085 | per area: s2c 0x0086 [area][appid] (appearance first) or 0x0087 [id] when gone | ignored | missing | client | S |
 | c2s 0x0077 | s2c 0x0077 [name][u32 id] per name (a name-to-id lookup) | ignored | missing | rare | S |
-| 0x0026 overlays / underlays | layer-sorted overlay and underlay appid lists, each sent first | counts copied from the capture template, always empty (`appearance.rs:155`) | missing | TG | L |
-| 0x0026 maptext | maptext + width/height (+x/y on 508+) | template's empty maptext | missing | TG | M |
-| 0x0026 other vars | mask bits 0x2, 0x80, 0x400 colour matrix, 0x800 filters, 0x2000, 0x8000 | only 0x1/0x4/0x8/0x10/0x20/0x40/0x100/0x200/0x1000/0x4000 (`appearance.rs:55`) | partial | TG | L |
+| 0x0026 overlays / underlays | layer-sorted overlay and underlay appid lists, each sent first | written for map atoms, nested appearances interned and sent first (`appearance.rs` `sort_layered`, `referenced_appids`); screen objects and the live mob send empty lists | partial | TG | M |
+| 0x0026 maptext | maptext + width/height (+x/y on 508+) | live records carry maptext and its box; boot map records send the template's empty maptext | partial | TG | M |
+| 0x0026 other vars | every mask bit 0x1..0x8000 | all encoded with DD's conditions (`AppearanceVars`); 0x800 filters are encoded (`FilterRecord`) but not filled from DM filters | partial | TG | L |
 | object arrays 7-10 | bounds, step (step_x/y), vis_contents, particles per record | always zero counts (`wire.rs:3109`) | missing | TG | L |
-| 0x00d8 / 0x00f1 | Fugue: 0x00d8 refreshes a turf's appearance and vis_contents; 0x00f1 names remote turfs for a vis_contents | 0x00f1 is used for turf appearance changes (`messages.rs:23`) | unverified | client | M |
+| 0x00d8 / 0x00f1 | 0x00d8 carries turf (tag 1) and obj/mob (tag 2/3) vis_contents; stock captures also send 0x00f1 for the holder turfs first | 0x00d8 sent (`src/net/vis.rs`, byte tests from the visanim/zas/dragout captures), turf entries only inside the client's cache; the preceding 0x00f1 is not | partial | client | S |
 | 0x000a usr.contents | add/remove/bind deltas of `usr.contents` (verbs and `in usr` arguments) | never sent | missing | TG | M |
 | 0x0012 / 0x0014 | map refresh when the window origin moves | re-sends 0x0061 only on a view resync | partial | client | M |
-| images 0x0033-0x0035 | create / delete (deferred, flushed per link) / modify for `client.images` | none | missing | TG | L |
-| animate 0x00f0 | per step from/to appid, time, loop, easing, flags; chain flag; version-gated fields | opcode consumes its args and returns null (`execute.rs:1536`) | missing | TG | L |
+| images 0x0033-0x0035 | create / delete (deferred, flushed per link) / modify for `client.images` | VM add/remove/update events replayed in order: removals queued and flushed before the next `0x0033` or at tick end (`src/net/images.rs`); not yet checked live, remaining differences in `docs/NETWORK-TODO.md` | partial | TG | S |
+| animate 0x00f0 | per step from/to appid, time, loop, easing, flags; chain flag; version-gated fields | `net/animate.rs` builds the 516.1667 layout (checked against a decoder that follows Fugue's); sent for held map obj/mob records, the client's own mob and screen atoms, and on entering view; never compared with a DD capture | partial | TG | M |
 | flick 0x00c7 / 0x006c | flick target and state | implemented for screen atoms and held records | unverified | client | S |
 | 0x0101 | [arg][type][data] about an atom, deferred until the client can see it | none | missing | rare | M |
 | **Sound 0x006d** ||||||
-| channel | channel >= 128: byte `(ch-1)%127+1` plus flag 0x10 and the u16 channel; below -127: 0xff | byte clamped to 0..255, wide only above 255 (`execute.rs:4668`) | wrong | TG | S |
-| flag 0x01 | set when pan != default, frequency != 0, priority, status, or environment != -1; writes the stored environment | ignores environment, writes 0; turns frequency 0 into 1.0 (`execute.rs:4673`, `messages.rs:338-359`) | wrong | TG | S |
-| flag 0x02 | set only when x, y or z is nonzero | falloff alone also sets it (`messages.rs:341`) | wrong | TG | S |
-| other flags | 0x04 echo (18 f32), 0x08 environment block (23 f32), 0x20 extra files, 0x40/0x100 floats, 0x200 params, 0x400 atom, 0x800 transform, 0x80 u32 flag word | none | missing | SS13 | M |
+| channel | channel >= 128: byte `(ch-1)%127+1` plus flag 0x10 and the u16 channel; below -127: 0xff | matches (`messages.rs sound_play`) | done | TG | S |
+| flag 0x01 | set when pan != 0x80, frequency != 0, priority, status, or environment != -1; writes the stored environment | matches; pan/volume/status bytes converted as DD does (`execute.rs sound_fields`) | done | TG | S |
+| flag 0x02 | set only when x, y or z is nonzero | matches | done | TG | S |
+| other flags | 0x04 echo (18 f32), 0x08 environment block (23 f32), 0x20 extra files, 0x40/0x100 floats, 0x200 params, 0x400 atom, 0x800 transform, 0x80 u32 flag word | all written in DD's order; the atom block's u16 is assumed to be the generation key; no flag byte when no flag is set | unverified | SS13 | M |
 | client sound prefs | sent only when the link's pref flags & 0xc | always sent | unverified | client | S |
+| `<< 'x.ogg'` | a music/sound resource plays with the plain Sound state (pan 0xffff, volume 0xff, env -1) | matches; other files are pushed as `##action=output_file` | done | TG | S |
 | **Text, browse and skin** ||||||
 | 0x0027 / 0x00a7 newline | text ending in the `\...` macro (0xff 0x12) is sent without the trailing newline | the macro is dropped by `dm_format_str` (`state.rs:1964`) and a newline is always added (`messages.rs:209`) | wrong | SS13 | M |
 | c2s 0x0081 | leading `#` or `?` stripped before `client/Topic` | href passed with the `?`; only `params2list` strips it (`server.rs:83`) | wrong | TG | S |
-| winclone | sends a clone message to the client | dropped (`execute.rs:3995`); TG `map_popups.dm:79` | missing | TG | M |
-| winshow | its own message (500 symbol `ServerSendWinshowMsg`) | sent as a winset of `is-visible` (`execute.rs:4002`) | unverified | client | S |
+| winclone | sends a clone message to the client; "bad client" unless `player` is one connected client | s2c 0x00b1 [template][clone] (Fugue layout); bad client per probe `clientui` | unverified | TG | M |
+| winshow | its own message (500 symbol `ServerSendWinshowMsg`) | s2c 0x00b2 [window][u8] (Fugue layout); bad client per probe `clientui` | unverified | client | S |
 | window clear 0x00b4 | [window name] | none | unverified | rare | S |
 | MeasureText | s2c 0x00fc query; the proc sleeps until c2s 0x00fc [w][h][id] ("WxH", null for 0xffff) | estimated server-side (`client.rs:221`); the c2s 0x00fc handler parses a query and answers with an s2c 0x00fc (`server.rs:2606`), the client's role | wrong | TG | M |
-| ftp / run / link / file | 0x009f FileSender modes (ftp, run, addkey, browse_file, browse_rsc, browse_text, load_rsc, output_file) and 0x001b | none (no opcode handlers) | missing | TG | L |
+| ftp / run / link / file | 0x009f FileSender modes (ftp, run, addkey, browse_file, browse_rsc, browse_text, load_rsc, output_file) and 0x001b | link: s2c 0x0079 [url]; ftp/run/`<< file`: whole-file 0x009f offer `[id][-1][0][count][1][len][type][name][##action=...][0]`, 0x7fe00-byte packets, "bad file" for numbers/lists (probe `clientui`); key(), browse_file/browse_text and icon/savefile sources not done | partial | TG | L |
 | client.Export / Import, uploads | c2s 0x0082/0x001f/0x0028 file data, 0x009e/0x009f control | none | missing | SS13 | L |
 | **Stat panel, verbs, prompts, input** ||||||
-| stat panel | `client.Stat()`/`stat()`/`statpanel()` rows in 0x006a; c2s 0x006a [u8][u32] tab select, 0x0078, 0x006b | fixed capture bodies only (`wire.rs:2041`, `server.rs:1573`) | missing | SS13 | L |
+| stat panel | `client.Stat()`/`stat()`/`statpanel()` rows in 0x006a; c2s 0x006a [u8][u32] tab select, 0x0078, 0x006b | `runtime/statpanel.rs` builds the panels and `0x006a` frames from the decompiled server; c2s 0x006b selects a tab; no oracle or live check yet | partial | SS13 | M |
 | verb argument lists | c2s 0x0039 (typed/runtime-list arg) -> s2c 0x0039; c2s 0x003f (arg dialog) -> s2c 0x003f choices; c2s 0x002d (`in world`) | none | missing | TG | M |
 | c2s 0x003a | a command line (CR/LF trimmed) -> `client/Command(text)` | unhandled | missing | rare | S |
 | prompt withdrawal 0x009d | [id u32][u8] when a pending input()/alert() is abandoned | never | missing | client | M |
 | 0x005f / 0x009b | list prompt s2c 0x005f; numeric answer c2s 0x005f [i16][id]; c2s 0x009b [id][i8][wide str] | none | missing | rare | M |
-| c2s 0x0002 sub 7 | MouseDrag / MouseDrop / MouseWheel | parsed as `Other` and dropped (`messages.rs:708`) | missing | TG | M |
+| c2s 0x0002 sub 7 | MouseDrag / MouseDrop / MouseWheel | `[07 00][proc u16][00 ff ff 00 00][argc][values]` parsed (`messages.rs parse_mouse_ext`), client proc or atom default called (`main.rs dispatch_mouse_ext`) | unverified | TG | M |
 | verb src for mob verbs | (NETWORK-TODO P1) | dispatches to the current mob | unverified | TG | M |
 | debug topics | c2s 0x001d / 0x00b5, `byond://?debug=profile` report | none | missing | rare | M |
 

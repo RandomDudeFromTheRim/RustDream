@@ -76,8 +76,7 @@ line-of-sight and lighting rules are open questions. Rows marked *dup* are also 
 | `winset()` on a non-client | Raises `bad client` in some cases | Silently dropped (`execute.rs:3984`) | unverified | rare | S |
 | `alert`/`input` recipient | Defaults to `usr` only | Falls back to `src` too (`execute.rs:4461`) | wrong | rare | S |
 | `alert` with no client | Returns at once (value to confirm) | Returns the first button | unverified | SS13 | S |
-| `animate()` *dup* | Sets the end vars at once, sends the animation, errors on a non-atom | Pops the args, pushes null (`execute.rs:1535`); OD `animate_bad_obj.dm` fails | missing | TG | L |
-| `flick(icon_value, obj)` *dup* | An icon value flicks that icon | Sends the rendered text as a state name (`execute.rs:4231`) | partial | SS13 | M |
+| `flick(icon_value, obj)` *dup* | An icon value flicks that icon | Diagnoses and sends nothing (the icon form of `0x006c` is not decoded yet) | missing | SS13 | M |
 | `generator()` | Builds a /generator datum (TG particle definitions, 77 uses) | Implemented (`runtime/generator.rs`, probe `generator`): every type and distribution, ranges crossing zero, the draws degenerate ranges skip, descriptions, errors, `rand(G)`, subtypes. Gap: generator arithmetic and `turn()` | partial | TG | S |
 | `icon.DrawBox()` | Fills a box (null clears). TG `beam.dm`, `event_logger.dm` | Implemented, method and opcode 0x105 (probe `iconops`) | done | TG | - |
 | `icon.SwapColor()` | Replaces one colour. TG `wanted_poster.dm` | Implemented, method and opcode 0xe2 (probe `iconproc`) | done | TG | - |

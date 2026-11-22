@@ -32,30 +32,36 @@ codebases).
 ### 1. What DreamSeeker is shown (client-visible on every server)
 
 1. **The appearance record is a template slice** (`appearance.md`, `wire-protocol.md`). Overlays
-   and underlays are never converted to appearances or sent; vis_contents (1665 uses), filters
+   and underlays are converted and sent for map atoms, not yet for screen objects or the
+   live mob; vis_contents (1665 uses: only entries the client already holds reach it), filters
    (622), particles (1609), colour matrices, transform, maptext, alpha (sent in the wrong
    field), appearance_flags and the opacity bit are missing or wrong. Without the opacity bit
    DreamSeeker shows everything behind walls. TG's plane masters, lighting and every layered
    sprite depend on this. **L.**
-2. **animate()** is a no-op: no `0x00f0` frame, and the vars aren't even set to their final
-   values (6933 uses, the most-used gap). flick works only for some atoms. **L.**
-3. **client.images and image override** are not sent (`0x0033`-`0x0035`); `client.images` reads
-   null (191 TG uses). **M.**
+2. **animate()** sets the final values and keeps DD's step list (`runtime/animate.rs`).
+   `0x00f0` reaches the map objs/mobs a client holds, its own mob and its screen atoms, at
+   animate time and again when one comes into view; turfs, areas, images, client.color and
+   filters get no frame, and the layout is not yet compared with a DD capture or checked
+   live (6933 uses). flick is not covered by this work: it sends state names for screen
+   atoms and held records only, and diagnoses icon values. **M.**
+3. **client.images and image override** are sent (`0x0033`-`0x0035`, `src/net/images.rs`) in
+   dd.exe's event order and `client.images` is a real special list; not yet checked on a live
+   client. **S.**
 4. **Visibility.** `view()`/`viewers()`/`hearers()` now follow dd.exe's line of sight,
    lighting, invisibility and sight flags on every probe layout (`src/runtime/vision.rs`). The
    per-client footprint still sends everything in the view rectangle (whether dd.exe culls is
    unverified: needs a wire capture); later sight/see_invisible changes never reach the client;
    client.pixel_*/color/perspective are not sent. **M.**
-5. **Wire housekeeping.** Appearances the client drops or asks for (`0x0073`, `0x000c`,
-   `0x0023`) are ignored, so a dropped appearance never comes back; keepalives get no echo;
-   sound `0x006d` fields are wrong; no winclone, link/ftp/run, stat-panel rows, verb-argument
-   resolve, or drag/drop/wheel. Mostly S/M each.
+5. **Wire housekeeping.** Dropped/requested appearances (`0x0073`, `0x000c`, `0x0023`),
+   keepalive echoes, sound `0x006d` (DD's layout), winclone/winshow, link/ftp/run, stat-panel
+   rows and drag/drop/wheel are now handled; winclone/winshow layouts and the stat panel are
+   not yet checked against a capture, and verb-argument resolve is still missing. Mostly S/M.
 
 ### 2. Engine semantics TG gameplay hits
 
 6. **Lists that should be live.** `contents` of obj/mob/turf is a snapshot (`+=`/`-=` do
-   nothing, 328 TG uses); `vis_contents`, `vis_locs`, `locs` (407 TG uses) read null; overlay
-   lists alias instead of copying. **M.**
+   nothing, 328 TG uses); `locs` (407 TG uses) reads null (`vis_contents`/`vis_locs` are
+   now special lists, `src/runtime/vis.rs`). **M.**
 7. **Tick loop.** Input runs between ticks as it is polled (no one-verb-per-tick, no
    `set instant`); ticks only run with `--ticks` while serving; `world/Tick` is never called;
    `world.cpu`/`map_cpu`/`tick_usage` and `world.Profile` aren't computed; a 50M-instruction cap
@@ -90,8 +96,9 @@ codebases).
 15. **byondapi** (`call_ext("byond:…")`): implemented (`src/runtime/byondapi.rs`, probe
     `byondapi`); not yet run against Paradise's rustlibs or Aurora's bapi, which need
     64-bit builds. Remaining differences are in RUNTIME-STATUS Known gaps. **L.**
-16. **Legacy stat panels**: `stat()` is unimplemented, `client/Stat` is never called,
-    `statpanel` is a stub (goon, bay, vg, cm, aurora). **M.**
+16. **Legacy stat panels**: implemented from the decompiled server, with no oracle check
+    yet. Values for atoms off the client's map (inventory) are sent as null (goon, bay, vg,
+    cm, aurora). **S.**
 17. **Database**: `/database` (SQLite) is done (`runtime/database.rs`); the legacy MySQL `_dm_db_*` built-ins (Bay, Aurora) remain.
     **L.**
 18. `newlist()`, `text()`, `set background`. S/M each. (generator(), the icon procs and

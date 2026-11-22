@@ -147,6 +147,8 @@ pub(crate) struct WorldState {
     /// `new /turf/...` allocates a new number even though it reuses the slot.
     /// The wire layer needs this order to match stock appearance ids.
     pub(crate) next_object_creation: Cell<u32>,
+    /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
+    pub(crate) dir_set: super::appearance::DirSet,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
     pub(crate) ticker: TickerWorld,
 }
@@ -576,6 +578,13 @@ pub(crate) fn object_loc(f: &Frame, id: u32) -> Option<u32> {
     let objects = f.objects.borrow();
     let loc = objects.get(id as usize)?.fields.get(&f.loc_id_spatial)?;
     (loc.tag == 0x29).then_some(loc.data)
+}
+
+/// Record a runtime `dir` write for dd.exe's "dir set" appearance bit.
+pub(crate) fn note_dir_write(f: &Frame, object: u32, old: Option<Val>, new: Val) {
+    let Some(class_id) = f.objects.borrow().get(object as usize).map(|slot| slot.class_id) else { return };
+    let tag = f.class_tags.get(class_id as usize).copied().unwrap_or(0);
+    f.world.dir_set.note_write(object, class_id, tag, old, new);
 }
 
 pub(crate) fn object_tag(f: &Frame, id: u32) -> u8 {
@@ -1553,6 +1562,9 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     slot.fields.insert(id, val);
                 }
                 drop(objs);
+                if f.world.dir_set.is_dir(id) {
+                    note_dir_write(f, o as u32, old, val);
+                }
                 if f.world.journal_enabled.get()
                     && old != Some(val)
                     && is_visual_field(f, id)
@@ -1744,15 +1756,6 @@ pub(crate) fn alloc_creation_seq(world: &WorldState) -> u32 {
     seq
 }
 
-/// `vis_contents` bookkeeping (appearance.rs, builtin_vars.rs).
-#[derive(Default)]
-pub(crate) struct VisLists {
-    /// Atom -> the list id of its `vis_contents`, for atoms that stored into it.
-    pub(crate) lists: HashMap<u32, u32>,
-    /// Every atom ever put in a `vis_contents`; anything else has no `vis_locs`.
-    pub(crate) members: std::collections::HashSet<u32>,
-}
-
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 
 /// Class id of a `/client` in a world whose DMB never declares `/client` (no
@@ -1776,6 +1779,8 @@ pub(crate) struct ContentsIndex {
     members: HashMap<u32, Vec<u32>>,
     area_views: HashMap<u32, u32>,
     view_areas: HashMap<u32, u32>,
+    /// `vis_contents` / `vis_locs` relations (`super::vis`).
+    pub(crate) vis: super::vis::VisIndex,
 }
 
 impl ContentsIndex {
@@ -1902,6 +1907,9 @@ pub(crate) struct Cont {
     /// Set on the outermost frame of an engine call that slept
     /// (`runtime/lifecycle.rs`): its return value is reported under this id.
     pub(crate) hook: Option<u32>,
+    /// On the outermost frame of a sleeping `client/Stat` call: the client whose
+    /// stat cycle ends when this chain returns (DD's Stat completion callback).
+    pub(crate) stat_cycle: Option<u32>,
 }
 
 /// The DM value an `input()`/`alert()` answer resolves to. Wire kinds 2/1/0
@@ -1983,6 +1991,15 @@ pub(crate) enum Outbound {
     /// `kind` is the wire atom kind of `object`; `clients` uses the same
     /// broadcast/`/client` conventions as the other outbound actions.
     Flick { clients: Vec<u32>, object: u32, kind: u8, state: String },
+    /// The `0x006a` frame at the end of a client's stat cycle.
+    StatPanel { client: u32, frame: super::statpanel::StatFrame },
+    /// An already-encoded client frame (`link()` 0x0079, `winclone` 0x00b1,
+    /// `winshow` 0x00b2): sent unchanged to every target.
+    Frame { clients: Vec<u32>, typ: u16, body: Vec<u8> },
+    /// A whole-file push (`ftp()`, `run()`, `target << file`): a 0x009f
+    /// offer carrying `params` (`##action=...`), then the bytes as the
+    /// client pulls them.
+    FileSend { clients: Vec<u32>, res_id: u32, file_type: u8, name: String, params: String, data: Vec<u8> },
 }
 
 /// The fields `0x006d` carries. Mirrors Fugue's decoder:
@@ -2044,12 +2061,17 @@ pub(crate) struct Vm<'a> {
     pub(crate) wire_field_ids: RefCell<HashMap<String, Vec<u32>>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
+    /// Per-client legacy stat panels (`stat()`/`statpanel()`, `client/Stat`).
+    pub(crate) stat: RefCell<super::statpanel::StatLinks>,
     /// Object ids whose `verbs` list was mutated and whose appearance therefore
     /// needs to be refreshed on the wire.
     pub(crate) verb_updates: RefCell<Vec<u32>>,
     /// Map from a DM list id to the object whose `verbs` field holds it. Populated
     /// when clients are created so `list.Add`/`Remove` can flag appearance changes.
     pub(crate) verb_list_owners: RefCell<HashMap<u32, u32>>,
+    /// Each client's `images` list and the changes waiting for the net layer
+    /// (client_images.rs).
+    pub(crate) client_images: RefCell<super::client_images::ClientImages>,
     /// Last winget request id handed out (monotonic, never 0).
     pub(crate) winget_next: Cell<u32>,
     /// Interned string id of the `client` field, for mob → client routing.
@@ -2107,8 +2129,6 @@ pub(crate) struct Vm<'a> {
     pub(crate) appearance_var: Cell<u32>,
     /// String ids of `overlays`, `underlays` and `verbs`, resolved on first use.
     pub(crate) overlay_vars: Cell<Option<[u32; 8]>>,
-    /// Atoms that own a `vis_contents` list, and the list (builtin_vars.rs).
-    pub(crate) vis_lists: RefCell<VisLists>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_completed: Cell<Option<u64>>,

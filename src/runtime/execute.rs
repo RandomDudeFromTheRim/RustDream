@@ -454,22 +454,12 @@ impl<'a> Vm<'a> {
             return;
         }
         let Some(clients) = self.wire_targets(&target) else { return };
-        let fields = SoundFields {
-            resource_id: file.data,
-            repeat: u8::from(repeat),
-            wait: u8::from(wait),
-            channel: channel.clamp(0.0, 255.0) as u8,
-            channel_wide: (channel > 255.0).then(|| channel.clamp(0.0, 1024.0) as u16),
-            volume: volume.clamp(0.0, 1024.0) as u16,
-            pan: 0,
-            frequency: 0.0,
-            priority: 0,
-            status: 0,
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-            falloff: 0.0,
-        };
+        // DD's plain Sound state, then the opcode's own arguments.
+        let mut fields = SoundFields::plain(file.data);
+        fields.repeat = u8::from(repeat);
+        fields.wait = u8::from(wait);
+        fields.channel = channel.clamp(-32768.0, 32767.0) as i16;
+        fields.volume = super::super::net::messages::sound_volume_byte(volume);
         self.outbound.borrow_mut().push(Outbound::Sound { clients, sound: fields });
     }
 
@@ -669,8 +659,14 @@ impl<'a> Vm<'a> {
                             }
                         }
                         if positional.is_empty() {
-                            // `new T(arglist(L))` passes a plain list.
-                            f.list_items(list.data)
+                            // `new T(arglist(L))` passes a plain list: its unkeyed
+                            // items are positional. A keyed item is a named
+                            // argument, not a value (`sound(volume = 40)` has no
+                            // file; probe soundargs T3).
+                            let lists = f.lists();
+                            lists.items(list.data).into_iter()
+                                .filter(|item| lists.get(list.data, *item).is_none())
+                                .collect()
                         } else {
                             positional.sort_by_key(|(slot, _)| *slot);
                             let mut args = Vec::new();
@@ -864,7 +860,7 @@ impl<'a> Vm<'a> {
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
                     fields.insert(self.type_field, Val { tag: type_tag, data: class_id });
                     if tp.tag == 0x3F {
-                        self.image_defaults(&mut fields);
+                        self.image_defaults(class_id, &mut fields);
                     }
                     let location = nargs.first().copied().unwrap_or_else(Val::null);
                     let replaced_turf = tag == 0x0a && location.tag == 0x29
@@ -919,8 +915,12 @@ impl<'a> Vm<'a> {
                             return Err("new depth exceeded".into());
                         }
                         self.call_frame(proc, nargs, depth + 1, obj, f)?;
+                    } else if self.is_image_value(f, obj) {
+                        self.apply_image_args(f, id, &nargs, &named)?;
                     } else {
-                        self.image_builtin_new(obj, &nargs, f);
+                        if let Some(result) = self.image_builtin_new(obj, &nargs, f) {
+                            result?;
+                        }
                     }
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
@@ -1412,7 +1412,7 @@ impl<'a> Vm<'a> {
                             stack: stack.clone(),
                             f: f.clone(),
                             proc: self.cur_proc.get(),
-                            action: ResumeAction::None, hook: None,
+                            action: ResumeAction::None, hook: None, stat_cycle: None,
                         }],
                         wake,
                         winget: None,
@@ -1451,7 +1451,7 @@ impl<'a> Vm<'a> {
                                 stack: Vec::new(),
                                 f: spawned,
                                 proc: self.cur_proc.get(),
-                                action: ResumeAction::None, hook: None,
+                                action: ResumeAction::None, hook: None, stat_cycle: None,
                             }],
                             wake: self.now.get().saturating_add(ticks),
                             winget: None,
@@ -1578,7 +1578,7 @@ impl<'a> Vm<'a> {
                             None => argv,
                         };
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
-                            out = v;
+                            out = v?;
                             f.flag = false;
                         } else if let Some(result) = self.world_builtin(name, f.src, f) {
                             out = result?;
@@ -1791,8 +1791,8 @@ impl<'a> Vm<'a> {
                     stack.push(self.locate_type(f, kind, container));
                 }
                 0x128 => {
-                    // Animate: not implemented; it consumed its argument list and pushed null.
-                    stack.pop();
+                    let args = stack.pop().unwrap_or_else(Val::null);
+                    self.animate_op(f, args, depth)?;
                     stack.push(Val::null());
                 }
                 0x14a => {
@@ -2898,12 +2898,13 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
-                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) {
+                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some() {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
                     if lst.tag == 0x06 {
                         return Err(text_index_write_error(idx).into());
                     }
+                    self.overlay_index_write(lst)?;
                     list_index_in_bounds(f, lst, idx)?;
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
@@ -3177,22 +3178,26 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     stack.push(Val::num(if v.tag == 0x06 { 1.0 } else { 0.0 }));
                 }
-                // statpanel(panel, name, value): pops all three. Stat panels aren't sent
-                // yet, so nothing reaches the client; with no usr dd.exe raises `bad usr`.
+                0x05 => {
+                    // stat(name, value): a line on usr's current stat panel.
+                    let value = stack.pop().unwrap_or(Val::null());
+                    let name = stack.pop().unwrap_or(Val::null());
+                    self.op_stat(f, name, value)?;
+                }
                 0xa1 => {
-                    stack.truncate(stack.len().saturating_sub(3));
-                    if f.usr.tag == 0x00 {
-                        return Err("bad usr".into());
-                    }
+                    // statpanel(panel, name, value): one line on that panel.
+                    let value = stack.pop().unwrap_or(Val::null());
+                    let name = stack.pop().unwrap_or(Val::null());
+                    let panel = stack.pop().unwrap_or(Val::null());
+                    self.op_statpanel(f, panel, name, value)?;
                 }
                 // statpanel(panel): sets the test flag when panel is the client's current
-                // one and pushes nothing. With no stat panels it is never current.
+                // one and pushes nothing.
                 0xa2 => {
-                    stack.pop();
-                    if f.usr.tag == 0x00 {
-                        return Err("bad usr".into());
-                    }
-                    f.flag = false;
+                    // statpanel(panel): switch the default panel; the test
+                    // flag says whether usr is looking at it. Pushes nothing.
+                    let panel = stack.pop().unwrap_or(Val::null());
+                    f.flag = self.op_statpanel_check(f, panel)?;
                 }
                 // Legacy markers around a waitfor block: a counter dd.exe no longer reads.
                 0xa3 | 0xa4 => {}
@@ -3819,6 +3824,17 @@ impl<'a> Vm<'a> {
                     }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
+                    // `overlays += x` / `|=` / `-=` convert x to appearances (dd.exe).
+                    if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
+                        let edit = if op == 0x46 {
+                            super::appearance::OverlayOp::Remove
+                        } else {
+                            super::appearance::OverlayOp::Add
+                        };
+                        if self.overlay_list_edit(f, a.data, edit, b) {
+                            continue;
+                        }
+                    }
                     // `A.filters += filter(...)` stores copies (dd.exe).
                     if op == 0x45 && self.is_filters_var(f, &var) && a.tag == 0x28 {
                         if let Some(owner) = field_target(f) {
@@ -3912,7 +3928,19 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    let r = if op == 0x45 {
+                    let image_list = if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
+                        self.client_image_list_owner(a.data).map(|_| a.data)
+                    } else {
+                        None
+                    };
+                    let r = if let Some(list) = image_list {
+                        if op == 0x46 {
+                            self.client_images_remove(f, list, b);
+                        } else {
+                            self.client_images_add(f, list, b)?;
+                        }
+                        a
+                    } else if op == 0x45 {
                         self.dm_add_inplace(f, a, b)
                     } else if op == 0x46 {
                         self.dm_sub_inplace(f, a, b)
@@ -3920,6 +3948,8 @@ impl<'a> Vm<'a> {
                         self.dm_band(f, a, b)
                     } else if op == 0x4b {
                         self.dm_bor(f, a, b)
+                    } else if op == 0x4c && self.vis_toggle_value(a, b) {
+                        a
                     } else if op == 0x4c && a.tag == 0x28 && !f.lists().is_alist(a.data) {
                         self.list_xor_inplace(f, a, b)
                     } else {
@@ -4047,11 +4077,14 @@ impl<'a> Vm<'a> {
                         }
                         continue;
                     }
-                    // A file value is a resource handle, not text. `target << file`
-                    // does nothing in BYOND; rendering it printed the file's path
-                    // into chat, which is how escape-menu sounds leaked as
-                    // "sound/misc/escape_menu/esc_open.ogg".
+                    if self.is_image_value(f, value) {
+                        self.output_image(f, target, value)?;
+                        continue;
+                    }
+                    // A file value is a resource handle, not text: a sound file
+                    // plays, any other file is pushed to the client.
                     if value.tag == 0x27 || value.tag == 0x0c {
+                        self.output_file(target, value);
                         continue;
                     }
                     self.output(target, &self.render_val(&value))?;
@@ -4192,6 +4225,44 @@ impl<'a> Vm<'a> {
                     }
                     pc = target;
                 }
+                // `target << link(url)`: s2c 0x0079 with the url text.
+                0x07 => {
+                    let url = stack.pop().unwrap_or(Val::null());
+                    let target = stack.pop().unwrap_or(Val::null());
+                    if let Some(clients) = self.wire_targets(&target) {
+                        let body = super::super::net::messages::link(&self.wire_text(url));
+                        self.outbound.borrow_mut().push(Outbound::Frame {
+                            clients,
+                            typ: super::super::net::messages::S2C_LINK,
+                            body,
+                        });
+                    }
+                }
+                // `target << ftp(file, name)` (mode 0) and `target << run(file)`
+                // (mode 1): a FileSender push with `##action=ftp` / `run`.
+                0x08 | 0x09 => {
+                    let name = if op == 0x08 { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
+                    let file = stack.pop().unwrap_or(Val::null());
+                    let target = stack.pop().unwrap_or(Val::null());
+                    // DD takes null, text, cache files, file paths, savefile-like
+                    // datums and icons; numbers and lists are "bad file".
+                    if matches!(file.tag, 0x2a | 0x28) {
+                        return Err("bad file".into());
+                    }
+                    if !matches!(file.tag, 0x00 | 0x06 | 0x0c | 0x27) {
+                        eprintln!(
+                            "[rustyond] {} of a {:#x} value is not sent (only files and cache resources)",
+                            if op == 0x08 { "ftp()" } else { "run()" },
+                            file.tag
+                        );
+                    } else if file.tag != 0x00
+                        && let Some(clients) = self.wire_targets(&target)
+                    {
+                        let params = if op == 0x08 { "##action=ftp" } else { "##action=run" };
+                        let name = (name.tag == 0x06).then(|| self.string_of(name.data));
+                        self.queue_file_send(clients, file, name, params.to_owned());
+                    }
+                }
                 0x0c => {
                     let v = stack.pop().unwrap_or(Val::null());
                     if v.tag == 0x29 {
@@ -4265,7 +4336,8 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(n));
                 }
                 0x129 => {
-                    let _ = stack.pop();
+                    let object = stack.pop().unwrap_or_else(Val::null);
+                    self.null_animate_op(f, object)?;
                     stack.push(Val::null());
                 }
                 0x56 => {
@@ -4429,15 +4501,28 @@ impl<'a> Vm<'a> {
                         });
                     }
                 }
-                // winclone(player, window, new_id): duplicate a control.
-                // Our skin is a static .dmf, so a clone cannot be synthesized; the
-                // call still has to consume its three operands and succeed.
+                // winclone(player, window_name, clone_name): s2c 0x00b1
+                // [template][clone]; the client builds the clone.
                 0x10e => {
-                    stack.pop();
-                    stack.pop();
-                    stack.pop();
+                    let clone = stack.pop().unwrap_or(Val::null());
+                    let window = stack.pop().unwrap_or(Val::null());
+                    let player = stack.pop().unwrap_or(Val::null());
+                    // DD resolves `player` to one client link (a /client or a
+                    // mob with one); anything else is "bad client".
+                    let Some(client) = self.player_client(&player) else {
+                        return Err("bad client".into());
+                    };
+                    {
+                        let clients = vec![client];
+                        let body = super::super::net::messages::winclone(&self.wire_text(window), &self.wire_text(clone));
+                        self.outbound.borrow_mut().push(Outbound::Frame {
+                            clients,
+                            typ: super::super::net::messages::S2C_WINCLONE,
+                            body,
+                        });
+                    }
                 }
-                // winshow(player, window, show=1): a winset of is-visible.
+                // winshow(player, window, show=1): s2c 0x00b2 [window][show u8].
                 // stack is player, window, show.
                 0x10f => {
                     let show = stack.pop().unwrap_or(Val::null());
@@ -4451,11 +4536,16 @@ impl<'a> Vm<'a> {
                         // A non-number is false by DM truthiness.
                         if self.truthy(&show) { 1.0 } else { 0.0 }
                     };
-                    if let Some(clients) = self.wire_targets(&player) {
-                        self.outbound.borrow_mut().push(Outbound::WinSet {
+                    let Some(client) = self.player_client(&player) else {
+                        return Err("bad client".into());
+                    };
+                    {
+                        let clients = vec![client];
+                        let body = super::super::net::messages::winshow(&self.wire_text(window), visible != 0.0);
+                        self.outbound.borrow_mut().push(Outbound::Frame {
                             clients,
-                            control: self.wire_text(window),
-                            params: format!("is-visible={}", if visible != 0.0 { 1 } else { 0 }),
+                            typ: super::super::net::messages::S2C_WINSHOW,
+                            body,
                         });
                     }
                 }
@@ -4487,7 +4577,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None, hook: None,
+                                    action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4526,7 +4616,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None, hook: None,
+                                    action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4565,7 +4655,7 @@ impl<'a> Vm<'a> {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
                                     stack: stack.clone(), f: f.clone(),
-                                    proc: self.cur_proc.get(), action: ResumeAction::None, hook: None,
+                                    proc: self.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX, winget: None,
                                 prompt: Some(PromptWait {
@@ -4629,7 +4719,7 @@ impl<'a> Vm<'a> {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
                                         stack: stack.clone(), f: f.clone(),
-                                        proc: self.cur_proc.get(), action: ResumeAction::None, hook: None,
+                                        proc: self.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                     }],
                                     wake: u64::MAX, winget: None,
                                     prompt: Some(PromptWait {
@@ -4665,12 +4755,18 @@ impl<'a> Vm<'a> {
                     let object = stack.pop().unwrap_or_else(Val::null);
                     let icon = stack.pop().unwrap_or_else(Val::null);
                     if let Some((object, kind)) = self.flick_target(object) {
-                        self.outbound.borrow_mut().push(Outbound::Flick {
-                            clients: Vec::new(),
-                            object,
-                            kind,
-                            state: self.wire_text(icon),
-                        });
+                        if icon.tag != 0x06 && icon.tag != 0x00 {
+                            // DD sends an icon value as an icon resource (a 0x006c variant
+                            // whose layout is not known yet), not as a state name.
+                            self.diagnose(f, "flick() with an icon value is not sent to clients".into());
+                        } else {
+                            self.outbound.borrow_mut().push(Outbound::Flick {
+                                clients: Vec::new(),
+                                object,
+                                kind,
+                                state: self.wire_text(icon),
+                            });
+                        }
                     }
                 }
                 // NOP.
@@ -4692,15 +4788,6 @@ impl<'a> Vm<'a> {
                     let items = stack.split_off(start);
                     let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
-                }
-                // `target << link(url)`, `target << ftp(file, name)`, `target << run(file)`.
-                // The wire layer has no message for these yet, so nothing is sent; they
-                // raise nothing, as in dd.exe when the target has no client.
-                0x07 | 0x09 => {
-                    stack.truncate(stack.len().saturating_sub(2));
-                }
-                0x08 => {
-                    stack.truncate(stack.len().saturating_sub(3));
                 }
                 // Legacy `target << sound(file, repeat)` at volume 100 (no 516 compiler
                 // path emits it).
@@ -5228,53 +5315,190 @@ impl<'a> Vm<'a> {
             .is_some_and(|t| t.path == "/sound")
     }
 
-    /// Read a `/sound` datum's vars into the `0x006d` payload. Absent vars fall
-    /// back to the DM reference default (`volume` 100, everything else 0).
+    /// Read a `/sound` datum's vars into DD's stored sound form, the way DD's
+    /// `target << sound` does: numbers convert as `Value2Num` (non-numbers are
+    /// 0), pan/volume/status become bytes, `environment`/`echo`/`transform`
+    /// lists fill fixed float blocks, and `offset`/`pitch`/`params`/`atom`
+    /// set their flag only when given. `None` when `file` is a value rustyond
+    /// cannot send (a path or string needs a runtime cache transfer).
     fn sound_fields(&self, v: Val) -> Option<super::super::net::messages::SoundFields> {
-        use super::super::net::messages::SoundFields;
+        use super::super::net::messages::*;
+        let var = |name: &str| self.field_by_name(v, name).unwrap_or(Val::null());
         let num = |name: &str| -> f32 {
-            self.field_by_name(v, name)
-                .filter(|x| x.tag == 0x2a)
-                .map(|x| x.as_f32())
-                .unwrap_or(0.0)
+            let x = var(name);
+            if x.tag == 0x2a { x.as_f32() } else { 0.0 }
         };
-        // A `/sound.file` is a resource value (`0x27`) whose data word already
-        // holds the manifest id; `0x0c` is the same id in icon form.
-        let resource_id = match self.field_by_name(v, "file") {
-            Some(val) if val.tag == 0x27 || val.tag == 0x0c => val.data,
-            _ => 0,
+        let to_s1 = |n: f32| (n as i32) as i8;
+        let mut s = SoundFields::plain(SOUND_NO_FILE);
+        // `file`: a resource, or a list whose first three entries are the main
+        // file and two alternates. A null file stays the null ref.
+        let file = var("file");
+        let as_ref = |x: Val| -> Option<u32> {
+            match x.tag {
+                0x00 => Some(SOUND_NO_FILE),
+                0x0c => Some(x.data),
+                _ => None,
+            }
         };
-        // ServerMakeSoundMsg: a channel below 128 is sent as its byte (anything
-        // below -127 as 0xff); a wide one as ((ch - 1) % 127) + 1 plus the u16.
-        let channel = num("channel") as i32;
-        let (channel_byte, channel_wide) = if channel >= 128 {
-            ((((channel - 1) % 127) + 1) as u8, Some(channel.min(i32::from(u16::MAX)) as u16))
-        } else if channel < -127 {
-            (0xff, None)
+        if file.tag == 0x28 {
+            let items = self.lists().items(file.data);
+            let mut refs = [SOUND_NO_FILE; 3];
+            for (slot, item) in items.iter().take(3).enumerate() {
+                refs[slot] = as_ref(*item)?;
+            }
+            s.resource_id = refs[0];
+            s.extra_files = [refs[1], refs[2]];
         } else {
-            (channel as i8 as u8, None)
+            match as_ref(file) {
+                Some(id) => s.resource_id = id,
+                None => {
+                    eprintln!(
+                        "[rustyond] sound file {} (type {:#x}) is not a cached resource; DD copies it to the cache and plays it, rustyond does not send it",
+                        self.render_val(&file), file.tag
+                    );
+                    return None;
+                }
+            }
+        }
+        let repeat = to_s1(num("repeat"));
+        s.repeat = if repeat as i32 > 2 { 1 } else { repeat as u8 };
+        s.wait = self.truthy(&var("wait")) as u8;
+        s.channel = num("channel") as i32 as i16;
+        s.frequency = num("frequency");
+        s.pan = sound_pan_byte(num("pan"));
+        s.volume = sound_volume_byte(num("volume"));
+        s.priority = to_s1(num("priority")) as u8;
+        s.status = ((num("status") as f64 + 0.5) as i32).clamp(0, 0xff) as u8;
+        let env = var("environment");
+        s.environment = match env.tag {
+            0x28 => {
+                let items = self.lists().items(env.data);
+                if items.is_empty() {
+                    -2
+                } else {
+                    let mut block = SOUND_ENV_DEFAULT;
+                    for (i, item) in items.iter().take(23).enumerate() {
+                        if item.tag != 0x00 {
+                            let x = if item.tag == 0x2a { item.as_f32() } else { 0.0 };
+                            block[i] = if x < SOUND_ENV_MIN[i] {
+                                SOUND_ENV_MIN[i]
+                            } else if x > SOUND_ENV_MAX[i] {
+                                SOUND_ENV_MAX[i]
+                            } else {
+                                x
+                            };
+                        }
+                    }
+                    s.env_params = Some(block);
+                    -1
+                }
+            }
+            0x2a => to_s1(env.as_f32()),
+            _ => -1,
         };
-        let volume = {
-            let vol = if self.field_by_name(v, "volume").is_some() { num("volume") } else { 100.0 };
-            vol.clamp(0.0, 1024.0) as u16
+        s.x = num("x");
+        s.y = num("y");
+        s.z = num("z");
+        s.falloff = num("falloff");
+        let echo = var("echo");
+        if echo.tag == 0x28 {
+            let mut block = SOUND_ECHO_DEFAULT;
+            for (i, item) in self.lists().items(echo.data).iter().take(18).enumerate() {
+                if item.tag != 0x00 {
+                    let x = if item.tag == 0x2a { item.as_f32() } else { 0.0 };
+                    block[i] = if x < SOUND_ECHO_MIN[i] {
+                        SOUND_ECHO_MIN[i]
+                    } else if x > SOUND_ECHO_MAX[i] {
+                        SOUND_ECHO_MAX[i]
+                    } else {
+                        x
+                    };
+                }
+            }
+            s.echo = Some(block);
+        }
+        let offset = var("offset");
+        s.offset = (offset.tag == 0x2a).then(|| offset.as_f32());
+        let pitch = var("pitch");
+        s.pitch = (pitch.tag == 0x2a && pitch.as_f32() != 0.0).then(|| pitch.as_f32());
+        let params = var("params");
+        s.params = match params.tag {
+            0x06 => Some(self.string_of(params.data)),
+            0x28 => Some(self.winset_params(params)),
+            _ => None,
         };
-        Some(SoundFields {
-            resource_id,
-            repeat: if num("repeat") != 0.0 { 1 } else { 0 },
-            wait: if num("wait") != 0.0 { 1 } else { 0 },
-            channel: channel_byte,
-            channel_wide,
-            volume,
-            pan: num("pan").clamp(-100.0, 100.0) as i16,
-            // Sent raw; the default is 0 (no change).
-            frequency: num("frequency"),
-            priority: num("priority").clamp(0.0, 255.0) as u8,
-            status: num("status").clamp(0.0, 255.0) as u8,
-            x: num("x"),
-            y: num("y"),
-            z: num("z"),
-            falloff: num("falloff"),
-        })
+        s.atom = self.flick_target(var("atom"));
+        let transform = var("transform");
+        if transform.tag == 0x28 {
+            let mut m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+            for (i, item) in self.lists().items(transform.data).iter().take(9).enumerate() {
+                m[i] = if item.tag == 0x2a { item.as_f32() } else { 0.0 };
+            }
+            s.transform = Some(m);
+        }
+        Some(s)
+    }
+
+    /// The one connected client a `player` argument names: a `/client`, or a
+    /// mob whose client is connected. World, lists and client-less mobs name
+    /// none (DD's "bad client").
+    fn player_client(&self, player: &Val) -> Option<u32> {
+        if player.tag != 0x29 {
+            return None;
+        }
+        match self.wire_targets(player) {
+            Some(clients) if clients.len() == 1 => Some(clients[0]),
+            _ => None,
+        }
+    }
+
+    /// `target << file` for a cached resource: a music or sound file (DD type
+    /// 1 or 2 by the cache entry's name) plays with DD's plain Sound state;
+    /// any other file is pushed with `##action=output_file`.
+    fn output_file(&self, target: Val, file: Val) {
+        use super::super::net::messages::{file_name_type, SoundFields};
+        let name = match file.tag {
+            0x0c => self.icon_store.resource_name(file.data).unwrap_or_default(),
+            _ => self.render_val(&file),
+        };
+        let Some(clients) = self.wire_targets(&target) else { return };
+        if file.tag == 0x0c && matches!(file_name_type(&name), 1 | 2) {
+            self.outbound.borrow_mut().push(Outbound::Sound { clients, sound: SoundFields::plain(file.data) });
+            return;
+        }
+        self.queue_file_send(clients, file, None, "##action=output_file".to_owned());
+    }
+
+    /// `ftp(file, name)` (mode 0), `run(file)` (mode 1) and `<< file`
+    /// (output_file): DD's FileSender push. The display name is the file
+    /// part of `name` when given, else of the file's own name; the type byte
+    /// is the cache entry's (here: by that name's extension).
+    fn queue_file_send(&self, clients: Vec<u32>, file: Val, name: Option<String>, params: String) {
+        use super::super::net::messages::{file_name_type, file_push_blocked};
+        use super::super::net::resource::res_id;
+        let own = match file.tag {
+            0x0c => self.icon_store.resource_name(file.data).unwrap_or_default(),
+            0x06 | 0x27 => self.string_of(file.data),
+            _ => String::new(),
+        };
+        let base = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string();
+        let display = name.filter(|n| !n.is_empty()).map(|n| base(&n)).unwrap_or_else(|| base(&own));
+        if file_push_blocked(&display) || file_push_blocked(&own) {
+            return;
+        }
+        let Some(data) = self.file_bytes(file).map(|b| b.to_vec()) else {
+            eprintln!("[file] {} is not readable; nothing sent", self.render_val(&file));
+            return;
+        };
+        let file_type = file_name_type(&own);
+        self.outbound.borrow_mut().push(Outbound::FileSend {
+            clients,
+            res_id: res_id(&data),
+            file_type,
+            name: display,
+            params,
+            data,
+        });
     }
 
     fn winset_params(&self, v: Val) -> String {        match v.tag {
@@ -5554,8 +5778,23 @@ impl<'a> Vm<'a> {
         Ok(var)
     }
 
+    /// The normal var write, for runtime modules outside this file (animate()).
+    pub(crate) fn assign_var(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        self.assign(f, var, value, depth)
+    }
+
     pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
+        // An image a client shows sends 0x0035 when a visual var changes.
+        let image_write = self.image_write_watch(f, &var);
+        self.assign_resolved(f, var, value, depth)?;
+        if let Some(write) = image_write {
+            self.image_write_done(f, write);
+        }
+        Ok(())
+    }
+
+    fn assign_resolved(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         if f.cache.get() == WORLD {
             if matches!(var, Var::Field(id) if id == f.world.maxz_id) {
                 return self.resize_z(f, value, depth);
@@ -5590,6 +5829,23 @@ impl<'a> Vm<'a> {
         }
         if f.cache.get().tag == 0x06 && matches!(var, Var::CacheIndex) {
             return Err(text_index_write_error(f.cache_key.get()).into());
+        }
+        // Overlays lists: no indexed writes, and `len` may only shrink (dd.exe).
+        if matches!(var, Var::CacheIndex) {
+            self.overlay_index_write(f.cache.get())?;
+        }
+        if matches!(var, Var::Field(id) if id == f.len_id)
+            && self.overlay_len_write(f, f.cache.get(), value)?
+        {
+            return Ok(());
+        }
+        match self.vis_assign(f, &var, value)? {
+            super::vis::VisWrite::Pass => {}
+            super::vis::VisWrite::Done => return Ok(()),
+            super::vis::VisWrite::Store(normalized) => {
+                set_var(f, var, normalized);
+                return Ok(());
+            }
         }
         // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
         let cache = f.cache.get();
@@ -5636,6 +5892,11 @@ impl<'a> Vm<'a> {
         } else {
             value
         };
+        // `A.overlays = x` keeps converted copies; null empties it (dd.exe).
+        if let Some(list) = self.overlay_assign(f, &var, value) {
+            set_var(f, var, list);
+            return Ok(());
+        }
         // `A.filters = x` keeps a list of copies; null empties it (dd.exe).
         if self.is_filters_var(f, &var)
             && let Some(owner) = field_target(f)
@@ -5644,6 +5905,12 @@ impl<'a> Vm<'a> {
             let list = self.filters_list_for(f, owner as u32, value);
             set_var(f, var, list);
             return Ok(());
+        }
+        if let Var::Field(id) = var
+            && let Some(owner) = field_target(f)
+            && let Some(list) = self.client_images_field(f, owner as u32, id)
+        {
+            return self.assign_client_images(f, list, value);
         }
         if let Var::Field(id) = var
             && let Some(owner) = field_target(f)

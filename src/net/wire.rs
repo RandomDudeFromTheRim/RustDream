@@ -7,14 +7,17 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::appearance::{appearance, short_label, AppearanceParams, AppearanceVars};
+use super::appearance::{
+    appearance, color_matrix, short_label, sort_layered, AppearanceParams, AppearanceRecord, ColorValue,
+    MatrixEntry, IDENTITY_TRANSFORM,
+};
 use super::bytes::Writer;
 use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
 use super::resource::res_id;
 use super::server::ResourceFile;
 use super::world;
 use crate::format::MobVision;
-use crate::runtime::{class_default_value, Val, Vm};
+use crate::runtime::{class_default_value, Val, Vm, APPEARANCE};
 
 pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
@@ -35,6 +38,27 @@ struct VisualKey {
     dir: u8,
     layer_bits: u32,
     extra: VisualExtra,
+    /// Overlay then underlay appids (with a separator), so atoms that differ
+    /// only in their overlays get their own appearance.
+    layered: Vec<u32>,
+}
+
+/// An atom's overlay and underlay `(appid, layer)` lists for its record.
+#[derive(Clone, Debug, Default)]
+struct Layered {
+    over: Vec<(u32, f32)>,
+    under: Vec<(u32, f32)>,
+}
+
+impl Layered {
+    fn key(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.over.iter().map(|e| e.0).collect();
+        if !self.under.is_empty() {
+            out.push(u32::MAX);
+            out.extend(self.under.iter().map(|e| e.0));
+        }
+        out
+    }
 }
 
 /// Appearance fields beyond the visual basics that still change the body.
@@ -116,6 +140,8 @@ pub struct WireWorld {
     pub turf_area_index: Vec<u32>,
     /// `(compact area index, appearance id)` bindings sent by `0x0020`.
     pub area_appids: Vec<(u32, u32)>,
+    /// Compact area index (the area's wire id) per VM area object.
+    pub area_index: HashMap<u32, u32>,
     /// Every map movable on a turf, keyed by VM object id. The boot preview
     /// player is kept in `player` instead.
     pub objects: ObjectIndex,
@@ -157,6 +183,8 @@ pub struct WireWorld {
     /// The player's `appearance_flags` for the initial frame: the same word its
     /// `0x0026` record carries (minimal world 0x86, stock TG 0x60200000).
     pub eye_flags: u32,
+    /// VM appearance value -> appid of its overlay body (see `LiveOverlays`).
+    pub layered_appids: HashMap<u32, u32>,
 }
 
 /// The eye/vision values a `0x0007` frame carries.
@@ -341,7 +369,59 @@ struct Builder<'a, 'b> {
     /// A map cell holding the world's default turf (`world.turf`), whose look
     /// the implicit appearance 0 carries.
     default_turf_instance: Option<u32>,
+    /// Overlay appearance bodies (without their id) already given an appid.
+    layered_bodies: HashMap<Vec<u8>, u32>,
+    /// VM appearance value -> the appid its overlay body went out under.
+    layered_values: HashMap<u32, u32>,
 }
+
+impl OverlaySink for Builder<'_, '_> {
+    fn known(&self, value: u32) -> Option<u32> {
+        self.layered_values.get(&value).copied()
+    }
+
+    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32 {
+        let appid = self.intern_layered(body);
+        self.layered_values.insert(value, appid);
+        appid
+    }
+}
+
+/// Where the overlay and underlay bodies of a `0x0026` record go. An appearance
+/// value is immutable, so its body is built and interned once and later records
+/// find it by the value's id.
+pub trait OverlaySink {
+    /// The appid appearance value `value` already went out under.
+    fn known(&self, value: u32) -> Option<u32>;
+    /// Intern `body` (built with id 0) for appearance value `value`; returns its appid.
+    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32;
+}
+
+/// The live scene's `OverlaySink`. Each appearance value holds one user of its
+/// appid for as long as the VM keeps the value (rustyond never frees appearance
+/// values), so overlay ids are bounded by the VM's distinct appearances rather
+/// than growing per atom or per rebuild.
+pub struct LiveOverlays<'w> {
+    pub world: &'w mut WireWorld,
+    /// Ids interning recycled from another body: clients must take them again.
+    pub recycled: Vec<u32>,
+}
+
+impl OverlaySink for LiveOverlays<'_> {
+    fn known(&self, value: u32) -> Option<u32> {
+        self.world.layered_appids.get(&value).copied()
+    }
+
+    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32 {
+        let (appid, _, recycled) = self.world.intern_appearance(body);
+        if recycled {
+            self.recycled.push(appid);
+        }
+        self.world.layered_appids.insert(value, appid);
+        appid
+    }
+}
+
 
 fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
     vm.strings.iter().position(|s| s == name).map(|i| i as u32)
@@ -645,36 +725,178 @@ fn text_any_live(vm: &Vm<'_>, id: u32, name: &str) -> String {
     text_of(vm, field_any_live(vm, id, name))
 }
 
-fn color_any(vm: &Vm<'_>, id: u32) -> Option<[u8; 4]> {
+/// The plain colour word an atom's `color` and `alpha` give: RGB from a colour
+/// string (any form `rgb()` and the colour names accept), alpha from `alpha`
+/// when it is set, else from the string's alpha, else opaque.
+fn color_any(vm: &Vm<'_>, id: u32) -> [u8; 4] {
+    let mut rgba = [255u8; 4];
     let text = text_any(vm, id, "color");
-    let hex = text.strip_prefix('#')?;
-    let byte = |at: usize| -> Option<u8> { u8::from_str_radix(hex.get(at..at + 2)?, 16).ok() };
-    match hex.len() {
-        6 => Some([byte(0)?, byte(2)?, byte(4)?, 255]),
-        8 => Some([byte(0)?, byte(2)?, byte(4)?, byte(6)?]),
-        _ => None,
-    }
-}
-
-/// The atom's `transform`: a `/matrix` datum whose six components live on it
-/// under single-letter names. A component the matrix does not hold keeps its
-/// identity value.
-fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
-    let matrix = field_any(vm, id, "transform").filter(|v| v.tag == 0x29)?;
-    let mut out = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-    for (slot, name) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
-        if let Some(value) = number_any(vm, matrix.data, name) {
-            out[slot] = value;
+    if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
+        rgba[..3].copy_from_slice(&rgb.to_be_bytes()[1..]);
+        if let Some(alpha) = alpha {
+            rgba[3] = alpha;
         }
     }
-    Some(out)
+    if let Some(alpha) = number_any(vm, id, "alpha") {
+        rgba[3] = alpha.clamp(0.0, 255.0) as u8;
+    }
+    rgba
 }
 
-/// The appearance's `text` string: the atom's own `text` var when set, else
-/// the label stock derives when it is not.
-fn text_or(vm: &Vm<'_>, id: u32, fallback: String) -> String {
+/// `color = list(...)`: the colour matrix (or the plain colour it reduces to).
+fn color_value_any(vm: &Vm<'_>, id: u32, rgba: [u8; 4]) -> Option<ColorValue> {
+    let value = field_any(vm, id, "color").filter(|v| v.tag == 0x28)?;
+    let lists = vm.dmlists.borrow();
+    let items = lists.get(value.data as usize)?;
+    let entries: Vec<MatrixEntry> = items.iter().map(|item| match item.tag {
+        0x2a => MatrixEntry::Num(item.as_f32()),
+        0x06 | 0x0d => MatrixEntry::Color(crate::runtime::colors::parse(&vm.string_of(item.data))
+            .map(|(rgb, alpha)| {
+                let b = rgb.to_be_bytes();
+                ([b[1], b[2], b[3]], alpha)
+            })),
+        0x28 => MatrixEntry::Row(lists.get(item.data as usize).map(|row| row.iter()
+            .map(|v| if v.tag == 0x2a { v.as_f32() } else { 0.0 }).collect()).unwrap_or_default()),
+        _ => MatrixEntry::Other,
+    }).collect();
+    color_matrix(&entries, rgba)
+}
+
+/// The atom's `transform`: the six components (a..f) of its `/matrix`, or
+/// `None` for the identity, which the record does not send.
+fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
+    let matrix = field_any(vm, id, "transform").filter(|v| v.tag == 0x29)?;
+    let mut out = IDENTITY_TRANSFORM;
+    for (slot, name) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
+        if let Some(value) = number_any(vm, matrix.data, name) {
+            *slot = value;
+        }
+    }
+    (out != IDENTITY_TRANSFORM).then_some(out)
+}
+
+fn clamp_i8(v: f32) -> i8 {
+    v.clamp(-128.0, 127.0) as i8
+}
+
+fn clamp_i16(v: f32) -> i16 {
+    v.clamp(-32768.0, 32767.0) as i16
+}
+
+/// Fill an appearance record's text fields, word and variable tail from the
+/// live atom. A var that is not set anywhere (own field or class default)
+/// keeps the record's template value, which is that var's built-in default.
+fn fill_live_record(vm: &Vm<'_>, id: u32, record: &mut AppearanceRecord) {
+    record.suffix = text_any(vm, id, "suffix");
     let text = text_any(vm, id, "text");
-    if text.is_empty() { fallback } else { text }
+    if !text.is_empty() {
+        record.text = text;
+    }
+    record.maptext = text_any(vm, id, "maptext");
+    for (slot, name) in record.maptext_size.iter_mut().zip(["maptext_width", "maptext_height"]) {
+        if let Some(v) = number_any(vm, id, name) {
+            *slot = v.clamp(0.0, 65535.0) as u16;
+        }
+    }
+    for (slot, name) in record.maptext_offset.iter_mut().zip(["maptext_x", "maptext_y"]) {
+        if let Some(v) = number_any(vm, id, name) {
+            *slot = clamp_i16(v);
+        }
+    }
+    record.word = live_word(vm, id, record.word);
+
+    let v = &mut record.vars;
+    if let Some(n) = number_any(vm, id, "infra_luminosity") {
+        v.infra_luminosity = clamp_i8(n) as u8;
+    }
+    if let Some(n) = number_any(vm, id, "luminosity") {
+        v.luminosity = clamp_i8(n);
+    }
+    if let Some(n) = number_any(vm, id, "invisibility") {
+        v.invisibility = clamp_i8(n) as u8;
+    }
+    v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
+        .map(|name| hud_number(vm, id, name).map_or(0, clamp_i16));
+    if let Some(glide) = hud_number(vm, id, "glide_size") {
+        v.glide_size = glide.abs();
+    }
+    v.transform = transform_any(vm, id);
+    let rgba = color_any(vm, id);
+    match color_value_any(vm, id, rgba) {
+        Some(ColorValue::Matrix(m)) => {
+            v.color = [255, 255, 255, rgba[3]];
+            v.color_matrix = Some(m);
+        }
+        Some(ColorValue::Plain(c)) => v.color = c,
+        None => v.color = rgba,
+    }
+    if let Some(n) = hud_number(vm, id, "blend_mode") {
+        v.blend_mode = n.clamp(0.0, 255.0) as u8;
+    }
+    if let Some(n) = hud_number(vm, id, "plane") {
+        v.plane = clamp_i16(n);
+    }
+    v.render_source = text_any(vm, id, "render_source");
+    v.render_target = text_any(vm, id, "render_target");
+    if let Some(n) = number_any(vm, id, "vis_flags") {
+        v.vis_flags = n.clamp(0.0, 65535.0) as u16;
+    }
+    if let Some(n) = number_any(vm, id, "appearance_flags") {
+        v.flags2 = (v.flags2 & !1) | ((n.clamp(0.0, 65535.0) as u32 >> 11) & 1);
+    }
+    for (slot, name) in v.icon_wz.iter_mut().zip(["icon_w", "icon_z"]) {
+        if let Some(n) = number_any(vm, id, name) {
+            *slot = clamp_i16(n);
+        }
+    }
+    if has_filters(vm, id) {
+        warn_filters_unsent();
+    }
+}
+
+fn has_filters(vm: &Vm<'_>, id: u32) -> bool {
+    field_any(vm, id, "filters")
+        .filter(|v| v.tag == 0x28)
+        .is_some_and(|v| vm.dmlists.borrow().get(v.data as usize).is_some_and(|l| !l.is_empty()))
+}
+
+fn warn_filters_unsent() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| eprintln!(
+        "[rustyond] atom filters are not sent in 0x0026 yet (filter parameter slots unmapped); \
+         DreamSeeker draws these atoms unfiltered"
+    ));
+}
+
+/// The appearance word bits a live atom's vars set: bit 0 from `opacity`,
+/// bit 1 from `density`, bits 12-13 from `mouse_opacity` (stored as value - 1), bits 21-31 from
+/// `appearance_flags` bits 0-10. A var that is not set keeps `base`.
+///
+/// `appearance_flags` is ORed in rather than replacing bits 21-31: a screen
+/// object's base is its compiled class word, whose flag bits rustyond's class
+/// defaults do not always carry in large-id DMBs. [rustyond] A runtime clear
+/// of a compiled flag on a screen object therefore still shows the flag.
+fn live_word(vm: &Vm<'_>, id: u32, base: u32) -> u32 {
+    let mut word = base;
+    if let Some(opacity) = number_any(vm, id, "opacity") {
+        word = (word & !1) | u32::from(opacity != 0.0);
+    }
+    if let Some(density) = number_any(vm, id, "density") {
+        word = (word & !2) | (u32::from(density != 0.0) << 1);
+    }
+    if let Some(mouse) = number_any(vm, id, "mouse_opacity") {
+        let encoded = (i32::from(clamp_i8(mouse)) - 1) as u32 & 3;
+        word = (word & !0x3000) | (encoded << 12);
+    }
+    if let Some(flags) = number_any(vm, id, "appearance_flags") {
+        word |= (flags.clamp(0.0, 65535.0) as u32 & 0x7ff) << 21;
+    }
+    word
+}
+
+/// Encode a live atom's record over a kind template.
+fn live_record_body(vm: &Vm<'_>, record: &AppearanceRecord) -> Vec<u8> {
+    record.encode([vm.world.tile_w, vm.world.tile_h])
 }
 
 fn opaque_any(vm: &Vm<'_>, id: u32) -> bool {
@@ -686,42 +908,6 @@ fn visual_extra(vm: &Vm<'_>, id: u32) -> VisualExtra {
         suffix: text_any(vm, id, "suffix"),
         text: text_any(vm, id, "text"),
         opaque: opaque_any(vm, id),
-    }
-}
-
-/// The variable-tail vars of one atom's appearance.
-fn atom_vars<'a>(vm: &Vm<'_>, id: u32, render_source: &'a str, render_target: &'a str) -> AppearanceVars<'a> {
-    let pixel = [
-        hud_number(vm, id, "pixel_x").unwrap_or(0.0) as i16,
-        hud_number(vm, id, "pixel_y").unwrap_or(0.0) as i16,
-        hud_number(vm, id, "pixel_w").unwrap_or(0.0) as i16,
-        hud_number(vm, id, "pixel_z").unwrap_or(0.0) as i16,
-    ];
-    // `alpha` is the top byte of the colour word: RGB from `color` (white
-    // when unset), alpha from `alpha` when it is not the default.
-    let mut color = color_any(vm, id).unwrap_or([255; 4]);
-    if let Some(alpha) = hud_number(vm, id, "alpha").filter(|&v| v != 255.0) {
-        color[3] = alpha.clamp(0.0, 255.0) as u8;
-    }
-    let icon_wz = [
-        hud_number(vm, id, "icon_w").unwrap_or(0.0) as i16,
-        hud_number(vm, id, "icon_z").unwrap_or(0.0) as i16,
-    ];
-    AppearanceVars {
-        // DD sends the raw signed byte when it is nonzero.
-        luminosity: hud_number(vm, id, "luminosity").map(|v| v as i8 as u8).filter(|&v| v != 0),
-        invisibility: number_any(vm, id, "invisibility").map(|v| v as u8).filter(|&v| v != 0),
-        pixel: (pixel != [0; 4]).then_some(pixel),
-        glide_size: hud_number(vm, id, "glide_size"),
-        transform: transform_any(vm, id).filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-        color: (color != [255; 4]).then_some(color),
-        blend_mode: hud_number(vm, id, "blend_mode").map(|v| v as u8).filter(|&v| v != 0),
-        plane: hud_number(vm, id, "plane").map(|v| v as i16).filter(|&v| v != 0),
-        tile_mover: number_any(vm, id, "appearance_flags")
-            .map(|v| (v as u32) & 0x800 != 0).unwrap_or(false),
-        render_source,
-        render_target,
-        icon_wz: (icon_wz != [0; 2]).then_some(icon_wz),
     }
 }
 
@@ -859,6 +1045,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         dir: u8,
         layer: f32,
         extra: &VisualExtra,
+        layered: &Layered,
     ) -> VisualKey {
         VisualKey {
             kind,
@@ -868,9 +1055,36 @@ impl<'a, 'b> Builder<'a, 'b> {
             dir,
             layer_bits: layer.to_bits(),
             extra: extra.clone(),
+            layered: layered.key(),
         }
     }
 
+    /// Give an overlay body an appid (one per distinct body) and keep it with
+    /// the snapshot's appearances.
+    fn intern_layered(&mut self, mut body: Vec<u8>) -> u32 {
+        if body.len() < 4 {
+            return 0xffff;
+        }
+        if let Some(&appid) = self.layered_bodies.get(&body[4..]) {
+            return appid;
+        }
+        let appid = self.alloc_appid();
+        self.layered_bodies.insert(body[4..].to_vec(), appid);
+        body[..4].copy_from_slice(&appid.to_le_bytes());
+        self.appearances.push((appid, body));
+        self.sent_appids.insert(appid);
+        appid
+    }
+
+    /// The overlay and underlay lists of atom `id`, interning their bodies.
+    fn layered_for(&mut self, id: u32) -> Layered {
+        let (vm, resources) = (self.vm, self.resources);
+        layered_ids(vm, resources, Val::object(id), self)
+    }
+
+
+    /// `opaque` sets bit 0 of the appearance word: DreamSeeker computes line
+    /// of sight from it.
     fn put_visual(
         &mut self,
         appid: u32,
@@ -883,9 +1097,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         verbs: &[u16],
         visible: bool,
         extra: &VisualExtra,
+        layered: &Layered,
     ) -> u32 {
         self.by_key.insert(
-            Self::visual_key(kind, &name, icon, &icon_state, dir, layer, extra),
+            Self::visual_key(kind, &name, icon, &icon_state, dir, layer, extra, layered),
             appid,
         );
         // Every visual key owns one body. Hidden atoms keep theirs in the
@@ -914,6 +1129,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             dir,
             layer: Some(layer),
             verbs,
+            overlays: &layered.over,
+            underlays: &layered.under,
             ..Default::default()
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
         if let Some(slot) = self.appearances.iter_mut().find(|(id, _)| *id == appid) {
@@ -936,10 +1153,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         verbs: &[u16],
         visible: bool,
         extra: &VisualExtra,
+        layered: &Layered,
     ) -> u32 {
-        let key = Self::visual_key(kind, &name, icon, &icon_state, dir, layer, extra);
+        let key = Self::visual_key(kind, &name, icon, &icon_state, dir, layer, extra, layered);
         let appid = self.by_key.get(&key).copied().unwrap_or_else(|| self.alloc_appid());
-        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible, extra)
+        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible, extra, layered)
     }
 
     /// Appearance 0 is the implicit default `/turf`. Stock only puts its
@@ -975,7 +1193,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let extra = self.default_turf_instance
             .map(|id| visual_extra(self.vm, id))
             .unwrap_or_default();
-        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible, &extra)
+        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible, &extra, &Layered::default())
     }
 
     /// Appearance 1 is always the implicit default `/area`, even when no cell
@@ -994,6 +1212,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     &[],
                     true,
                     &VisualExtra::default(),
+                    &Layered::default(),
                 );
             }
             return 1;
@@ -1010,6 +1229,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             &[],
             visible,
             &VisualExtra::default(),
+            &Layered::default(),
         )
     }
 
@@ -1049,31 +1269,21 @@ impl<'a, 'b> Builder<'a, 'b> {
         if invisibility.map(|v| v != 0.0).unwrap_or(false) {
             wire_flags &= !0x4;
         }
-        let aflags = Some(wire_flags);
+        let mut record = AppearanceRecord::template(template(kind, dir))?;
+        record.id = appid;
+        record.name = name;
+        record.icon = icon;
+        record.icon_state = icon_state;
+        record.text = short;
+        record.dir = dir;
+        record.layer = layer;
+        record.word = wire_flags;
         // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
-        let screen_loc = text_any_live(self.vm, object_id, "screen_loc");
-        let render_source = text_any(self.vm, object_id, "render_source");
-        let render_target = text_any(self.vm, object_id, "render_target");
-        let vars = atom_vars(self.vm, object_id, &render_source, &render_target);
-        let short = text_or(self.vm, object_id, short);
-        let suffix = text_any(self.vm, object_id, "suffix");
-        let verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"));
-        appearance(&AppearanceParams {
-            template: template(kind, dir),
-            id: appid,
-            name: &name,
-            icon,
-            icon_state: &icon_state,
-            short: &short,
-            dir,
-            layer: Some(layer),
-            verbs: &verbs,
-            aflags,
-            screen_loc: Some(&screen_loc),
-            vars: Some(&vars),
-            suffix: &suffix,
-            opaque: false,
-        })
+        record.screen_loc = text_any_live(self.vm, object_id, "screen_loc");
+        record.verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"))
+            .into_iter().map(u32::from).collect();
+        fill_live_record(self.vm, object_id, &mut record);
+        Some(live_record_body(self.vm, &record))
     }
 
     /// Build one live `/client/screen` entry. Stock DD keeps a fresh appid for
@@ -1135,7 +1345,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         drop(objects);
         let visible = self.visible_objects.contains(&id);
         let extra = visual_extra(self.vm, id);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible, &extra);
+        let layered = self.layered_for(id);
+        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible, &extra, &layered);
         self.by_object.insert(id, appid);
         appid
     }
@@ -1259,6 +1470,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     let tile_w = vm.world.tile_w;
     let tile_h = vm.world.tile_h;
     let map_format = vm.world.map_format;
+    // DD fixes the record's verb id width once, when the DMB loads.
+    super::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
     // Stock uses the lazy-eye camera descriptor (48) only when the map fits
     // the viewport. Isometric maps suppress inview camera extras, but keep the
     // normal projection descriptor (3) on a scrolling grid.
@@ -1442,6 +1655,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         by_area: HashMap::from([(0, 0)]),
         next_area_index: 1,
         default_turf_instance: None,
+        layered_bodies: HashMap::new(),
+        layered_values: HashMap::new(),
     };
     builder.default_turf_instance = turfs.iter().enumerate()
         .find(|&(index, &id)| turf_default[index] && id != 0 && id != u32::MAX
@@ -1549,6 +1764,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         &client_verbs,
         true,
         &VisualExtra::default(),
+        &Layered::default(),
     );
     // Stock reserves two ids between the client and the player's boot
     // appearance. The first is also the allocator's first post-login id (6 in a
@@ -1622,6 +1838,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         turf_appids,
         turf_area_index,
         area_appids: builder.area_appids,
+        area_index: builder.by_area,
         objects: ObjectIndex::from_objects(objects),
         player: player.clone(),
         base_appid: player_appid,
@@ -1656,6 +1873,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
             0
         },
         eye_flags: player_flags,
+        layered_appids: builder.layered_values,
     }
 }
 
@@ -1687,6 +1905,7 @@ pub fn map_appearance_body(
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
@@ -1702,31 +1921,199 @@ pub fn map_appearance_body(
     let icon_state = text_any(vm, object_id, "icon_state");
     let dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
     let layer = number_any(vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
-    let short = text_or(vm, object_id, short_label(kind, &icon_state, &name));
-    let suffix = text_any(vm, object_id, "suffix");
-    let verbs = verb_ids(vm, field_any(vm, object_id, "verbs"));
-    let render_source = text_any(vm, object_id, "render_source");
-    let render_target = text_any(vm, object_id, "render_target");
-    let vars = atom_vars(vm, object_id, &render_source, &render_target);
-    let has_vars = vars.any();
-    appearance(&AppearanceParams {
-        template: template(kind, dir),
-        id: appid,
-        name: &name,
-        suffix: &suffix,
-        opaque: opaque_any(vm, object_id),
-        icon,
-        icon_state: &icon_state,
-        short: &short,
-        dir,
-        layer: Some(layer),
-        verbs: &verbs,
-        // The obstacle template carries a direction bit that stock's live map
-        // `/obj` appearances do not set; captured adds use the plain atom flags.
-        aflags: (kind == 0x09).then_some(0x04),
-        vars: has_vars.then_some(&vars),
-        ..Default::default()
-    })
+    let short = short_label(kind, &icon_state, &name);
+    let mut record = AppearanceRecord::template(template(kind, dir))?;
+    record.id = appid;
+    record.name = name;
+    record.icon = icon;
+    record.icon_state = icon_state;
+    record.text = short;
+    record.dir = dir;
+    record.layer = layer;
+    record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs")).into_iter().map(u32::from).collect();
+    // The obstacle template's word carries a density bit that stock's live map
+    // `/obj` appearances do not have by default; captured adds use the plain
+    // visible word, and the live vars add the rest.
+    if kind == 0x09 {
+        record.word = 0x04;
+    }
+    fill_live_record(vm, object_id, &mut record);
+    let layered = layered_ids(vm, resources, Val::object(object_id), sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
+    Some(live_record_body(vm, &record))
+}
+
+fn appearance_var(vm: &Vm<'_>, value: Val, name: &str) -> Val {
+    vm.appearance_field(value, vm.alloc_string(name.to_owned()))
+}
+
+fn appearance_number(vm: &Vm<'_>, value: Val, name: &str) -> Option<f32> {
+    Some(appearance_var(vm, value, name))
+        .filter(|v| v.tag == 0x2a)
+        .map(|v| v.as_f32())
+        .filter(|v| v.is_finite())
+}
+
+/// The `(appid, layer)` lists for the overlays and underlays of `source` (an atom
+/// or an appearance value). Each entry's body is built (its own overlays first)
+/// and handed to `intern`, which returns the appid it goes out under. A null
+/// entry is sent as 0xffff, as DD does.
+fn layered_ids(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    source: Val,
+    sink: &mut dyn OverlaySink,
+) -> Layered {
+    let (over, under) = vm.layered_appearances(source);
+    let one = |entry: Val, sink: &mut dyn OverlaySink| -> (u32, f32) {
+        if entry.tag != APPEARANCE {
+            return (0xffff, f32::NAN);
+        }
+        let layer = appearance_number(vm, entry, "layer").unwrap_or(-1.0);
+        if let Some(appid) = sink.known(entry.data) {
+            return (appid, layer);
+        }
+        match appearance_value_body(vm, resources, entry, sink) {
+            Some(body) => (sink.intern(entry.data, body), layer),
+            None => (0xffff, f32::NAN),
+        }
+    };
+    let over = over.into_iter().map(|e| one(e, &mut *sink)).collect();
+    let under = under.into_iter().map(|e| one(e, &mut *sink)).collect();
+    Layered { over, under }
+}
+
+/// The appearance word (the u32 after `dir`) of an overlay or underlay appearance:
+/// `appearance_flags` in bits 21 and up, above the low bits a default appearance
+/// has (4). TILE_MOVER (0x800) does not fit; it travels in the variable tail
+/// (ServerSendAppearanceMsg, MakeProtoObjAppearance).
+fn overlay_word(appearance_flags: u32) -> u32 {
+    0x04 | ((appearance_flags & 0x7ff) << 21)
+}
+
+/// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
+/// goes out as. Its own overlays are interned first.
+fn appearance_value_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    value: Val,
+    sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
+    let text = |name: &str| text_of(vm, Some(appearance_var(vm, value, name)));
+    let num = |name: &str| appearance_number(vm, value, name);
+    let name = text("name");
+    let icon_state = text("icon_state");
+    let icon = icon_ordinal_value(vm, resources, non_null(appearance_var(vm, value, "icon")));
+    let dir = num("dir").unwrap_or(2.0) as u8;
+    let mut record = AppearanceRecord::template(template(0x09, dir))?;
+    record.id = 0;
+    record.text = short_label(0x09, &icon_state, &name);
+    let own_text = text("text");
+    if !own_text.is_empty() {
+        record.text = own_text;
+    }
+    record.name = name;
+    record.suffix = text("suffix");
+    record.icon = icon;
+    record.icon_state = icon_state;
+    record.dir = dir;
+    // DD writes any negative (floating) layer as -1; the client resolves it.
+    record.layer = num("layer").unwrap_or(-1.0);
+    let flags = num("appearance_flags").map_or(0, |v| v as u32);
+    record.word = overlay_word(flags);
+    let v = &mut record.vars;
+    v.invisibility = num("invisibility").map_or(0, |n| clamp_i8(n) as u8);
+    v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"].map(|n| num(n).map_or(0, clamp_i16));
+    let transform = Some(appearance_var(vm, value, "transform")).filter(|m| m.tag == 0x29).map(|m| {
+        let mut out = IDENTITY_TRANSFORM;
+        for (slot, cell) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
+            if let Some(n) = number_any(vm, m.data, cell) {
+                *slot = n;
+            }
+        }
+        out
+    });
+    v.transform = transform.filter(|m| *m != IDENTITY_TRANSFORM);
+    let mut rgba = [255u8; 4];
+    if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text("color")) {
+        rgba[..3].copy_from_slice(&rgb.to_be_bytes()[1..]);
+        if let Some(alpha) = alpha {
+            rgba[3] = alpha;
+        }
+    }
+    if let Some(alpha) = num("alpha") {
+        rgba[3] = alpha.clamp(0.0, 255.0) as u8;
+    }
+    v.color = rgba;
+    v.blend_mode = num("blend_mode").map_or(0, |n| n.clamp(0.0, 255.0) as u8);
+    v.plane = num("plane").map_or(0, clamp_i16);
+    v.render_source = text("render_source");
+    v.render_target = text("render_target");
+    v.vis_flags = num("vis_flags").map_or(0, |n| n.clamp(0.0, 65535.0) as u16);
+    // TILE_MOVER does not fit the word; it is bit 0 of the second flag word.
+    v.flags2 = (flags >> 11) & 1;
+    let layered = layered_ids(vm, resources, value, sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
+    Some(live_record_body(vm, &record))
+}
+
+/// Appearance-word bit for `image.override` (the image replaces its loc's own
+/// appearance on that client).
+pub const IMAGE_OVERRIDE_BIT: u32 = 0x40000;
+
+/// The `0x0026` body of a `/image`. An image is not an atom: no name fallback
+/// to the type, no density, opacity, verbs or mouse-proc bits, so its word is
+/// the visible bit plus `override`. `text` is only what the image sets.
+pub fn image_appearance_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    appid: u32,
+) -> Option<Vec<u8>> {
+    let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
+    record.id = appid;
+    record.name = text_any(vm, object_id, "name");
+    record.icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
+    record.icon_state = text_any(vm, object_id, "icon_state");
+    record.dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
+    record.layer = number_any(vm, object_id, "layer").unwrap_or(-1.0);
+    // No derived label: `text` is only what the image sets (filled below).
+    record.text = String::new();
+    let overrides = field_any(vm, object_id, "override").is_some_and(|v| v.truthy());
+    record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
+    fill_live_record(vm, object_id, &mut record);
+    Some(live_record_body(vm, &record))
+}
+
+/// Build one screen atom's `0x0026` body (id 0) from the live VM, as the HUD
+/// builder does, for appearances that live outside a client's HUD table
+/// (animate() steps).
+pub fn screen_appearance_body(vm: &Vm<'_>, resources: &[ResourceFile], object_id: u32) -> Option<Vec<u8>> {
+    let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
+    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+    let kind = visual_kind(vm, class_id, tag);
+    let builder = Builder {
+        vm,
+        resources,
+        next_appid: 0,
+        by_object: HashMap::new(),
+        old_bodies: HashMap::new(),
+        by_key: HashMap::new(),
+        sent_appids: HashSet::new(),
+        default_turf_registered: false,
+        default_area_registered: false,
+        appearances: Vec::new(),
+        visible_objects: HashSet::new(),
+        area_appids: Vec::new(),
+        by_area: HashMap::new(),
+        next_area_index: 1,
+        default_turf_instance: None,
+        layered_bodies: HashMap::new(),
+        layered_values: HashMap::new(),
+    };
+    builder.hud_appearance_body(object_id, class_id as usize, kind, 0)
 }
 
 /// Read one client's live `screen` list into generated HUD frames.
@@ -1773,6 +2160,8 @@ pub fn hud_from_vm_with(
         by_area: HashMap::new(),
         next_area_index: 1,
         default_turf_instance: None,
+        layered_bodies: HashMap::new(),
+        layered_values: HashMap::new(),
     };
     let Some(screen) = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28) else {
         return WireHud::default();
@@ -1848,26 +2237,20 @@ pub fn live_mob_appearance(
     let icon_state = text_of(vm, field_any(vm, mob, "icon_state"));
     let icon = icon_ordinal_for(vm, resources, field_any(vm, mob, "icon"));
     let layer = num_of(field_any(vm, mob, "layer"), 4.0);
-    let verbs = verb_ids(vm, field_any(vm, mob, "verbs"));
-    // The wire flags word, not the raw DM `appearance_flags` (those occupy
-    // bits 21 and up of it). The boot player record uses the same word.
-    let flags = eye_flags(vm, mob);
-    let short = text_or(vm, mob, short_label(0x08, &icon_state, &name));
-    let suffix = text_any(vm, mob, "suffix");
-    appearance(&AppearanceParams {
-        template: world::APP_MOB,
-        id: appid,
-        name: &name,
-        suffix: &suffix,
-        icon,
-        icon_state: &icon_state,
-        short: &short,
-        dir,
-        layer: Some(layer),
-        verbs: &verbs,
-        aflags: Some(flags),
-        ..Default::default()
-    })
+    let short = short_label(0x08, &icon_state, &name);
+    let mut record = AppearanceRecord::template(world::APP_MOB)?;
+    record.id = appid;
+    record.name = name;
+    record.icon = icon;
+    record.icon_state = icon_state;
+    record.text = short;
+    record.dir = dir;
+    record.layer = layer;
+    record.verbs = verb_ids(vm, field_any(vm, mob, "verbs")).into_iter().map(u32::from).collect();
+    // The same word the boot player record and the `0x0007` eye block use.
+    record.word = eye_flags(vm, mob);
+    fill_live_record(vm, mob, &mut record);
+    Some(live_record_body(vm, &record))
 }
 
 impl WireWorld {
@@ -1933,7 +2316,7 @@ impl WireWorld {
         )
     }
 
-    fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
+    pub(crate) fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
         if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
         }
@@ -2081,17 +2464,24 @@ impl WireWorld {
     }
 
     /// `0x006a` statpanel naming the client's own mob, as dd.exe sends it in
-    /// the login burst: flags `0x09` (sections 1 and 8), token 1, then a kind-3
-    /// value `[ref u32][key u16][appid u32]` for the mob (Fugue's statpanel
-    /// grammar), no rows and no clears. The section-8 value (kind 1, words
-    /// `0x10`, `0`) is copied from that capture; what it names is not decoded.
-    pub fn stat_panel_body(me: SelfRec, appid: u32) -> Vec<u8> {
+    /// the login burst: flags `0x09` (section 1, the statobj, and section 8,
+    /// the statobj's loc), token 1, then a kind-3 value
+    /// `[ref u32][key u16][appid u32]` for the mob and a kind-1 turf value
+    /// `[cell u32][appid u32]` for its loc, no rows and no clears.
+    pub fn stat_panel_body(me: SelfRec, appid: u32, loc: (u32, u32)) -> Vec<u8> {
         let mut w = Writer::with_capacity(26);
         w.u8(0x09).u8(0x01);
         w.u8(0x03).u32le(me.reference).u16le(me.key).u32le(appid);
-        w.u8(0x01).u32le(0x10).u32le(0);
+        w.u8(0x01).u32le(loc.0).u32le(loc.1);
         w.u16le(0).u16le(0);
         w.into_vec()
+    }
+
+    /// A turf as a stat-panel value: its flat cell (the turf id; the index
+    /// `turf_appids` uses) and its appearance.
+    pub fn turf_stat_ref(&self, x: u16, y: u16, z: u16) -> (u32, u32) {
+        let index = grid_index(x as usize, y as usize, z as usize, self.width as usize, self.height as usize);
+        (index as u32, self.turf_appid(x, y, z))
     }
 
     /// `0x0071`: the client's own mob-table ref.
@@ -2366,12 +2756,6 @@ impl WireWorld {
             w.u8(0);
         }
         w.into_vec()
-    }
-
-    /// The `0x006a` stat-panel frame stock sends after a teleport. Taken from a
-    /// capture and replayed literally; its fields are not decoded.
-    pub fn teleport_stat_body() -> Vec<u8> {
-        vec![8, 1, 1, 0x88, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     }
 
     /// Generate one client's HUD snapshot in this world's id space. Screen atoms
@@ -3067,6 +3451,7 @@ mod tests {
             turf_appids: Vec::new(),
             turf_area_index: Vec::new(),
             area_appids: Vec::new(),
+            area_index: HashMap::new(),
             player: WireObject {
                 object_id: 0, reference: 0, key: 1, appid: 0,
                 x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
@@ -3088,6 +3473,7 @@ mod tests {
             see_in_dark: 2,
             see_invisible: 0,
             eye_flags: 0x86,
+            layered_appids: HashMap::new(),
         }
     }
 
@@ -3318,5 +3704,60 @@ mod tests {
         assert!(ids.contains(&30), "upper-level turf missing: {ids:?}");
         assert!(ids.contains(&40), "upper-level turf missing: {ids:?}");
         assert!(!ids.contains(&10), "layer-0 turf leaked into z=1: {ids:?}");
+    }
+
+    #[test]
+    fn overlay_word_carries_appearance_flags() {
+        // RESET_COLOR | KEEP_TOGETHER
+        assert_eq!(overlay_word(2 | 32), 0x0440_0004);
+        // TILE_BOUND | PIXEL_SCALE | LONG_GLIDE: the stock TG mob word's high bits.
+        assert_eq!(overlay_word(0x301) & !0x1f_ffff, 0x6020_0000);
+        // TILE_MOVER is not in the word.
+        assert_eq!(overlay_word(0x800), 0x04);
+        let body = appearance(&AppearanceParams {
+            template: template(0x09, DIR_SOUTH),
+            name: "o",
+            icon: 0xffff,
+            dir: DIR_SOUTH,
+            aflags: Some(overlay_word(2 | 32)),
+            ..Default::default()
+        })
+        .unwrap();
+        // id, name, suffix, icon, icon_state, text, maptext, 8 maptext bytes, dir.
+        let mut r = super::super::bytes::Reader::new(&body);
+        r.u32le().unwrap();
+        for _ in 0..2 { r.cstr().unwrap(); }
+        r.u32le().unwrap();
+        for _ in 0..3 { r.cstr().unwrap(); }
+        r.take(8).unwrap();
+        assert_eq!(r.u8(), Some(DIR_SOUTH));
+        assert_eq!(r.u32le(), Some(0x0440_0004));
+    }
+
+    #[test]
+    fn live_overlays_intern_each_value_once() {
+        let mut world = capture_defaults();
+        let body = |state: &str| appearance(&AppearanceParams {
+            template: template(0x09, DIR_SOUTH),
+            name: "o",
+            icon: 0xffff,
+            icon_state: state,
+            dir: DIR_SOUTH,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut sink = LiveOverlays { world: &mut world, recycled: Vec::new() };
+        assert_eq!(sink.known(7), None);
+        let a = sink.intern(7, body("a"));
+        assert_eq!(sink.known(7), Some(a));
+        // A second value with the same body shares the id.
+        assert_eq!(sink.intern(8, body("a")), a);
+        let b = sink.intern(9, body("b"));
+        assert_ne!(a, b);
+        assert!(sink.recycled.is_empty());
+        // Ids held by the cache survive an atom releasing them once each.
+        world.release_appearance(a);
+        assert!(world.appearance_body(a).is_some());
+        assert_eq!(world.layered_appids.len(), 3);
     }
 }

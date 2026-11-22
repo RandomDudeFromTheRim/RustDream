@@ -106,11 +106,10 @@ VM:
 - Object refs print as `[0x29…]`; dd.exe prints `[0x<type><id>]` with its own type ids
   (obj 0x02, mob 0x03, datum 0x21, list 0x0f, ...) and per-type id spaces. The topic
   parser in `main.rs` reads the `0x29` form, so the two change together.
-- Stat panels: `stat()` (0x05) is unimplemented, `statpanel(panel, name, value)` sends
-  nothing, and `statpanel(panel)` is never the current panel.
-- `target << link(url)`, `ftp(file, name)` and `run(file)` send nothing: the wire layer has
-  no message for them.
 - `json_decode(T, flags)` ignores the flags.
+- `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probe `viscontents`): a kept reference
+  to a deleted atom's `vis_contents` stays an empty list; dd.exe reads it as null. `L.type`
+  on any list reads as empty text (dd.exe: `/list`).
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
 - Byondapi (`src/runtime/byondapi.rs`) runs on 64-bit Windows only (no `libbyond.so`
   exports on Linux; there a `byond:` call gives null with a one-time warning). A runtime
@@ -181,6 +180,17 @@ VM:
 - Generator values, like lists, objects and vectors, are never freed. An object nothing
   refers to is not collected either: dd.exe deletes a new mob with no loc and no
   reference (`tests/live/client_new.py` case d), rustyond keeps it.
+- `"[M]"` for a `/mutable_appearance` with no name prints its type; dd.exe prints "".
+- `animate()`: `ANIMATION_SLICE` writes no vars, as dd.exe does, but keeps no slice node
+  and sends nothing for it (diagnosed); a relative `color` with a list of color strings
+  diagnoses and uses the new color; filter steps set the filter's vars but record no step.
+  The step-list bookkeeping is approximate: finished sequences are dropped by end time plus
+  DD's 3.5-tick grace, and superseded ones once their successor has started, rather than
+  by DD's per-step finish test (which also merges appearances); `ANIMATION_END_NOW` clears
+  the earlier steps where DD skips them to their end; the list is always re-sent whole
+  (`fresh` 1). None of this is compared with a DD capture yet.
+- `flick()` is outside the animate work: with an icon value (not a state name) it diagnoses
+  and sends nothing, and only screen atoms and held obj/mob records get the state frames.
 - Older items, not re-checked against current code: glide results assume a 32-pixel
   `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
 - Bits 11 and 20 of the class flags word (set on tgstation's `/atom`) aren't tied to a
@@ -218,20 +228,55 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 
 - `/world/IsBanned` isn't called at login, and the connect topic isn't passed to
   `/client/New`.
-- The `/sound` `environment` var isn't sent (the wire message has no field for it yet).
+- `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
+- `0x00f0` (animate) is sent for map objs and mobs a client holds, its own mob and its
+  screen atoms, and again when one comes into view; turfs, areas, images, `client.color`
+  and filters get no frame (`[rustyond] animate(): no 0x00f0 frame ...`, once). The frame
+  is not yet compared with a DD capture or checked on a live client.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
-- Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
-  its computer id in plain form, so every connection is a new guest with its own id.
-  When a second connection uses a ckey, rustyond ends the one with the older input
-  with `0x0000` reason 3 as dd.exe does ("Another connection has been made using your
-  login key"); the initial input tick of a link is unverified.
+- `0x0026` records carry every var-tail field DD sends except `filters` (the parameter
+  slots are not mapped yet; a one-time `[rustyond]` warning says so) and mouse pointers. Boot map records send
+  the head (suffix and text included), the overlay lists and the opacity bit but not the
+  var tail; the full tail appears after the atom's first appearance change.
+- Overlays and underlays reach the client for map atoms only: screen objects and the
+  live player mob still send empty lists. Overlay ids are never recycled (appearance
+  values are never freed).
+- Reading `transform` hands out the stored matrix, not a copy, so editing it changes the
+  atom or mutable appearance (lowprio T4, overlays T61). Overlay snapshots keep their own
+  copy.
+- vis_contents reaches clients only for entries the client already holds a record for
+  (map objs and mobs in its view) and turfs inside its map cache; images, nullspace or
+  off-view atoms and remote turfs are not sent yet (`docs/NETWORK-TODO.md`).
+- Keys are not authenticated. A machine gets one stable guest key from its computer id,
+  as on dd.exe, and when a second connection uses a ckey rustyond ends the one with the
+  older input with `0x0000` reason 3 as dd.exe does ("Another connection has been made
+  using your login key"), so two DreamSeekers on one machine cannot both stay connected
+  (the live kit gives each client its own key); the initial input tick of a link is
+  unverified.
 - `world/Reboot()`'s built-in (s2c `0x001e`, recycled links, an in-process DMB reload)
   and `world.Export` are missing; inbound world Topic (`0x0083`) answers number and text
   results only, and what dd.exe sends for other results is not known.
+- `client.images` changes are replayed as dd.exe sends them (`0x0033`-`0x0035`) but not yet
+  checked on a live client; the remaining differences are listed in `docs/NETWORK-TODO.md`.
 - TG's verb panel asks for `spawn_menu_atom_data.json` before its asset mapping arrives
   and gets a 404; not yet compared with dd.exe.
+- Legacy stat panels (`client/Stat`, `stat()`, `statpanel()`, `runtime/statpanel.rs`) follow
+  the decompiled server but no oracle compares them (PLAUSIBLE). The `statpanels` probe
+  checks only stack effects and "bad usr". These `0x006a` values are sent as null: atoms
+  off the connection's map (inventory), areas, icons and resources. An atom row is not
+  re-sent when only its appearance changes. Link indexes, which stagger the cadence, are
+  the lowest free index. dd.exe's link numbering and its per-link tick divisor (taken as 1)
+  are unverified.
 - TG's first chat message per ckey has an empty `sequence` and fails to parse in the
   page. That is TG's (`SSchat` starts the counter at null), so dd.exe does the same.
+- `client.MeasureText()` is estimated server-side; DD sends s2c 0x00fc and sleeps the
+  proc until the client's c2s 0x00fc answer. `client.SoundQuery()` (s2c 0x00fd) and the
+  verb-argument resolve messages (c2s 0x0039 / 0x003f) are not implemented.
+- A `/sound` whose `file` is a path or string (not a cached resource) is not sent: DD
+  copies it into the cache first, rustyond prints a `[rustyond]` line instead.
+- `ftp()`, `run()` and `target << file` push the file as an uncompressed whole-file
+  0x009f offer (DD's FileSender layout); not yet checked against a stock DreamSeeker, and
+  icon or savefile values (DD accepts both) print a `[rustyond]` line and send nothing.
 
 Performance: memory keeps growing after MC init (persistent subsystem work), so a long-
 running served TG round hasn't been tried. Profile with `watch_boot.py --profile` and

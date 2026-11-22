@@ -664,6 +664,7 @@ fn refresh_client_huds(
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
+    server.refresh_client_images(vm, resources);
 }
 
 fn dispatch_verbs(
@@ -984,6 +985,49 @@ fn dispatch_mouse(
     }
 }
 
+/// c2s 0x0002 subtype 7: MouseDrag / MouseDrop / MouseWheel with the
+/// client's own argument list. A `/client` override gets every argument; the
+/// built-in default forwards to the first argument's atom proc with the rest,
+/// as DD's client mouse defaults do.
+fn dispatch_mouse_ext(
+    vm: &Vm<'_>,
+    calls: Vec<net::server::MouseExtInvocation>,
+    server: &net::server::Server,
+) {
+    for invocation in calls {
+        let Some(client_id) = server.vm_client_for(invocation.connection) else {
+            continue;
+        };
+        let Some(name) = invocation.command.proc_name() else {
+            eprintln!(
+                "[rustyond] mouse subtype 7 names proc {:#x}, which rustyond does not map; dropped",
+                invocation.command.proc_id
+            );
+            continue;
+        };
+        let client = Val::object(client_id);
+        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+            .unwrap_or(Val::null());
+        let args: Vec<Val> = invocation.command.args.iter().cloned()
+            .map(|value| mouse_value_val(vm, value, invocation.self_ref, client, player, &invocation.refs))
+            .collect();
+        let object = args.first().copied().unwrap_or(Val::null());
+        if let Some(net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. }) = invocation.command.args.first() {
+            if object.tag != 0x29 {
+                eprintln!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}");
+                continue;
+            }
+        }
+        let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+        let result = if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
+            vm.call_as(proc, args, 0, client, player)
+        } else {
+            atom_mouse_proc(vm, name, object, args.get(1..).unwrap_or(&[]).to_vec(), player)
+        };
+        report_mouse_result(vm, client, client_id, name, &result);
+    }
+}
+
 /// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
@@ -1032,6 +1076,7 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
         }
     }
     server.flush_object_deltas();
+    server.flush_vis_contents(vm);
     server.clear_key_moves();
 }
 
@@ -1039,6 +1084,8 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    // After the map flush, so the clients hold the records the frames name.
+    server.send_animations(vm, vm.take_animations());
     let trace = net::trace("ui");
     for action in vm.take_outbound() {
         if trace {
@@ -1089,15 +1136,30 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                         sound.resource_id, sound.channel, sound.volume
                     );
                 }
+                Outbound::Frame { clients, typ, body } => {
+                    eprintln!("[out] frame type={typ:#06x} len={} targets={clients:?}", body.len());
+                }
+                Outbound::FileSend { clients, name, params, data, .. } => {
+                    eprintln!(
+                        "[out] file name={} params={} len={} targets={clients:?}",
+                        preview(name), preview(params), data.len()
+                    );
+                }
                 Outbound::Flick { clients, object, kind, state } => {
                     eprintln!(
                         "[out] flick kind={kind} object={object} state={} targets={clients:?}",
                         preview(state)
                     );
                 }
+                Outbound::StatPanel { client, frame } => {
+                    eprintln!(
+                        "[out] stat flags={:#x} token={} tabs={:?} selected={:?} rows={} clears={:?} target={client}",
+                        frame.flags, frame.token, frame.tabs, frame.selected, frame.rows.len(), frame.clears
+                    );
+                }
             }
         }
-        deliver_outbound(server, action);
+        deliver_outbound(server, vm, action);
     }
     // A prompt answer can resume a proc that immediately queues more output or
     // another prompt, so drain/send until both queues are quiet.
@@ -1116,7 +1178,7 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
         for action in vm.take_outbound() {
             // Recursive delivery: the common case is a resumed proc with no new
             // frames; calling once more keeps this function the single send path.
-            deliver_outbound(server, action);
+            deliver_outbound(server, vm, action);
         }
     }
 }
@@ -1134,7 +1196,7 @@ fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
 
 /// Put one queued VM action on the wire. Kept separate so resumed prompt procs
 /// can reuse the same path without duplicating the resource bookkeeping.
-fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
+fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbound) {
     match action {
         Outbound::Output { clients, text, control } => {
             if let Some(control) = control {
@@ -1174,8 +1236,13 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
             server.send_alert_request(client, id, &message, &title, &buttons);
         }
         Outbound::Sound { clients, sound } => {
-            let body = net::messages::sound_play(&sound);
-            server.send_to_clients(&clients, net::messages::S2C_SOUND, &body);
+            server.send_sound(&clients, &sound);
+        }
+        Outbound::Frame { clients, typ, body } => {
+            server.send_to_clients(&clients, typ, &body);
+        }
+        Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
+            server.send_file(&clients, res_id, file_type, &name, &params, data);
         }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
@@ -1183,6 +1250,18 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
         Outbound::Flick { clients, object, kind, state } => {
             server.send_flick(&clients, object, kind, &state);
         }
+        Outbound::StatPanel { client, frame } => {
+            if !server.send_stat_frame(client, &frame) {
+                vm.stat_frame_undelivered(client);
+            }
+        }
+    }
+}
+
+/// Tab selections (`0x006b`) start a stat cycle for the new panel at once.
+fn dispatch_stat_tabs(server: &mut net::server::Server, vm: &Vm<'_>) {
+    for (client, index, token, name) in server.take_stat_tabs() {
+        vm.stat_tab_selected(client, index, token, name.as_deref());
     }
 }
 
@@ -1319,6 +1398,7 @@ fn build_verb_frames(
     strings: &[String],
     lists: &[Vec<u32>],
     verb_proc_ids: &std::collections::HashSet<usize>,
+    wide_ids: bool,
 ) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     for (index, info) in proc_infos.iter().enumerate() {
@@ -1333,8 +1413,11 @@ fn build_verb_frames(
         let desc = strings.get(info.desc as usize).map_or("", String::as_str);
         let category = strings.get(info.verb_cat as usize).map_or("", String::as_str);
         let mut body = Vec::with_capacity(name.len() + desc.len() + category.len() + 12);
+        // The proc id, 4 bytes in a wide-id world (DD's Put2or4c).
         body.extend_from_slice(&id.to_le_bytes());
-        body.extend_from_slice(&[0, 0]);
+        if wide_ids {
+            body.extend_from_slice(&[0, 0]);
+        }
         cstr_append(&mut body, name);
         cstr_append(&mut body, desc);
         cstr_append(&mut body, category);
@@ -1409,7 +1492,7 @@ mod verb_frame_tests {
         .concat();
         let lists = vec![Vec::new(), Vec::new(), args];
         let ids: HashSet<usize> = [0].into_iter().collect();
-        let frames = build_verb_frames(&[key_down_info()], &strings, &lists, &ids);
+        let frames = build_verb_frames(&[key_down_info()], &strings, &lists, &ids, true);
         assert_eq!(frames.len(), 1);
 
         let mut expected = vec![
@@ -3071,6 +3154,7 @@ fn run() {
             map_cpu_id: strings.iter().position(|s| s == "map_cpu").map_or(u32::MAX, |i| i as u32),
             ..Default::default()
         },
+        dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -3194,8 +3278,10 @@ fn run() {
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
+            stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
+            client_images: RefCell::new(Default::default()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
@@ -3228,7 +3314,6 @@ fn run() {
             appearances: RefCell::new(Default::default()),
             appearance_var: Cell::new(u32::MAX),
             overlay_vars: Cell::new(None),
-            vis_lists: RefCell::default(),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_completed: Cell::new(None),
@@ -3318,11 +3403,16 @@ fn run() {
                 );
                 let Some(mut config) = build_server_config(path, &args, listen, default_verb_category)
                 else { return };
+                // DD fixes the proc id width once, when the DMB loads; the
+                // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
+                net::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
+                let wide_ids = net::appearance::wide_verb_ids();
                 config.verb_frames = build_verb_frames(
                     &proc_infos,
                     strings.as_slice(),
                     &lists,
                     &verb_proc_ids,
+                    wide_ids,
                 );
                 let all_proc_ids: std::collections::HashSet<usize> = (0..proc_infos.len()).collect();
                 config.verb_definitions = build_verb_frames(
@@ -3330,6 +3420,7 @@ fn run() {
                     strings.as_slice(),
                     &lists,
                     &all_proc_ids,
+                    wide_ids,
                 ).into_iter().filter_map(|frame| {
                     let id = u16::from_le_bytes([frame[0], frame[1]]);
                     Some((id, frame))
@@ -3440,6 +3531,10 @@ fn run() {
                         let ready = commands.take_ready();
                         run_commands(&vm, &mut server, ready, &verb_proc_ids);
                         vm.world_tick();
+                        // DD's per-tick client update runs the due `client/Stat`
+                        // cycles, for links that are fully connected.
+                        vm.set_stat_ready(server.stat_ready_clients());
+                        vm.run_stat_cycles();
                         vm.log_memory("serve-tick");
                         let map_started = std::time::Instant::now();
                         flush_map_mutations(&mut server, &vm);
@@ -3585,6 +3680,15 @@ fn run() {
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
+                    let mouse_ext = server.take_mouse_ext();
+                    if !mouse_ext.is_empty() {
+                        dispatch_mouse_ext(&vm, mouse_ext, &server);
+                        vm.drain();
+                        flush_map_mutations(&mut server, &vm);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
+                    }
                     let topics = server.take_topics();
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
@@ -3594,6 +3698,11 @@ fn run() {
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
+                    }
+                    // A tab select runs Stat for the new panel when it arrives.
+                    if server.has_stat_tabs() {
+                        dispatch_stat_tabs(&mut server, &vm);
+                        flush_outbound(&mut server, &vm);
                     }
                     busy += work_started.elapsed();
                 }
@@ -3775,8 +3884,10 @@ fn run() {
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
+            stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
+            client_images: RefCell::new(Default::default()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
@@ -3809,7 +3920,6 @@ fn run() {
             appearances: RefCell::new(Default::default()),
             appearance_var: Cell::new(u32::MAX),
             overlay_vars: Cell::new(None),
-            vis_lists: RefCell::default(),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_completed: Cell::new(None),

@@ -9,7 +9,7 @@ state and suite results).
 |---|---|
 | `/world/Error` for uncaught errors and `throw` | `tests/probes_diff/worlderror` 4/4 vs dd.exe |
 | Movement through `Move()`/`step()` | `tests/probes_diff/moveprobe` 7/7 vs dd.exe |
-| `0x0026` appearance layout | 9 captured records rebuilt byte-for-byte (`src/net/appearance.rs` tests) |
+| `0x0026` appearance layout | 9 captured records decoded and re-encoded byte-for-byte; every field and var-tail bit in DD's order and send conditions (`src/net/appearance.rs` tests) |
 | `0x0007` initial frame | byte-for-byte vs `WORLDSTATE_INIT` |
 | `0x0007` movement frames (4 dirs) | byte-for-byte vs the four captures |
 | `0x0061` / `0x0020` framing | byte-for-byte vs captures; `0x0020` cells are area **indices** |
@@ -64,12 +64,102 @@ unverified.
 
 ### P1 — `0x000a`/`0x006d` are unimplemented or untested
 
-- `0x006d` sound is sent (`Outbound::Sound`, encoded by
-  `net::messages::sound_play`) but has not been compared with a capture.
+- `0x006d` sound follows DD's builder (`net::messages::sound_play`): every flag block
+  (echo, environment, wide channel, extra files, offset, flag word, pitch, params, atom,
+  transform), DD's pan/volume/status byte conversion and the clamp tables. Not yet
+  compared with a capture; the atom block's last u16 is taken to be the record's
+  generation key (as in flick), and a client that holds no record of the atom gets the
+  play without that block. DD sends sounds only to links whose rsc-accept flags allow
+  them (`& 0xc`); rustyond doesn't track those flags and always sends.
+- `link()` (s2c 0x0079), `winclone` (0x00b1) and `winshow` (0x00b2) use Fugue's layouts;
+  the s2c ids are not in the annotated DD set.
+- c2s 0x0002 subtype 7 (MouseDrag 0x93, MouseDrop 0x92, MouseWheel 0x10a) is dispatched
+  with the client's argument list; a `/client` override gets all of it, the default
+  forwards to the first argument's atom proc. DD's own subtype-7 handler is not
+  decompiled, so other proc ids are dropped with a `[rustyond]` line.
 - `0x000a` (the `usr.contents` delta) is never sent.
 - `0x00c7` (flick target) and `0x006c` (flick state) are sent by `send_flick`
   for screen atoms and for map records the client holds; `aux` is the record's
-  generation key.
+  generation key. Icon-value flicks (the other `0x006c` variants) are not sent.
+- `0x00f0` (animate) is built by `net/animate.rs` from DD's sender layout for a
+  516.1667 client (a unit test decodes it the way Fugue's decoder does; Fugue's u16
+  `tag` is DD's sequence id and its u32 `TimeBase` the tag string). `Server::send_animations`
+  sends it to clients holding the obj/mob record, to the client whose own mob it is
+  (`self_rec`) and for a screen atom (HUD placement ref and ver, bodies from the HUD
+  builder), and again when a record, self binding or placement is first sent, as DD
+  does from Obj_AddUniqueValueRef. Each step's bodies are built once from the VM fields
+  recorded at that step and their ids kept per step until it leaves the list; a
+  recycled id is invalidated first. Not yet compared with a capture or checked live.
+  Missing: turfs/areas (kind 1/4), images (kind 0x0d), `client.color` (kind 5),
+  filters, the slice node, and the append form (`fresh` 0).
+  The own mob's frame names map-builder bodies, not its identity body.
+
+### P2 — overlays on screen objects and the live mob
+
+Map atoms send their overlay and underlay lists in `0x0026` (see "Appearance ids"
+below). The HUD builder (`hud_appearance_body`) and `live_mob_appearance` still write
+empty lists, so TG's HUD buttons and the player's own worn items are drawn without
+overlays. Both need the overlay bodies built first and given lower ids than the parent
+(the HUD burst sends bodies in id order), and the HUD rebuild must reuse the previous
+build's overlay ids so an unchanged screen object keeps its appid.
+
+### P1 — vis_contents records for atoms the client has not been sent
+
+`Server::flush_vis_contents` sends `0x00d8` (`src/net/vis.rs`, byte-checked against the
+stock captures in Fugue's `visanim-world`, `zas-world` and `dragout-world`) for turf
+holders in a client's map cache and for obj/mob holders it holds, whenever the VM's
+vis_contents change (`Swap` included), a holder or item record is gained, lost or
+re-keyed, or the cache moves; an emptied or deleted holder is cleared on clients that
+still have its record, and leaves the server's state. Still missing, all seen in those
+captures:
+
+- an entry the client holds no record for is left out (a one-time `[rustyond]` line says
+  how many). dd.exe first sends such atoms as records of their own (`0x0026`, then
+  `0x0008` `pos` `ffff,ffff,ffff`): TG's nullspace effects and plane relays need this;
+- a turf entry outside the client's map cache is left out (counted in the same line).
+  dd.exe sends that turf first (`0x00f1`, its own `0x00d8` record) and the movables on it;
+- the per-record array 9 of `0x0008`/`0x0007` stays empty; dd.exe repeats the list there
+  when it first sends a holder's record;
+- image holders and image entries (wire type unknown), and screen-object holders (HUD
+  records are a separate path);
+- the `0x00f1` dd.exe sends for a holder turf just before its `0x00d8`.
+
+### P2 — `client.images` (`0x0033`-`0x0035`) is untested live
+
+The VM records each `client.images` change as an event (`src/runtime/client_images.rs`):
+an add, a removal (`-=`, `Remove`, `Cut`, `client.images = L`, deleting the image),
+and an update when an image's visual var or loc changes or its loc obj/mob is
+deleted. `src/net/images.rs` replays them in order the way byond-re's senders do:
+an add publishes the `0x0026`, flushes the client's pending removals as one
+`0x0034` (newest first), then sends `0x0033`; an update sends `0x0035` to every
+client holding the image; what is still queued goes out at the end of the tick.
+The loc and vis_contents use `NetRef_EncodeTypeId` / raw value types (area: kind 4
+with its area id). The image's `0x0026` has no name fallback, no verbs and the
+word `0x04` plus `override` (`0x40000`). Not yet seen by a stock DreamSeeker.
+Known differences from dd.exe: every frame carries the image as it is after the
+tick's VM work, so two writes in one tick give two identical `0x0035`; image ids
+are handed out at first send, not at image creation; `animate()` on an image is
+not replayed on `0x0033`; a non-default image `mouse_opacity` is not encoded in the
+word; index writes, `len`, `Swap`, `Splice`, `&=` and `^=` on `client.images`
+change the list without sending anything (a `[rustyond]` line says so once); an
+area with no map cells has no area id and goes out as a null loc (also reported).
+
+### P1 — stat panels
+
+- `0x006a` stat-cycle frames (statobj, tabs, selected tab, statobj loc, rows, clears) and
+  c2s `0x006b` tab selects follow the decompiled server (`runtime/statpanel.rs`,
+  `Server::send_stat_frame`; functions listed at the top of `statpanel.rs`). PLAUSIBLE:
+  nothing compares them with dd.exe yet. The check needs a harness that injects c2s
+  `0x006b` and records `0x006a` from both servers for one `Stat()`.
+- Moves and teleports no longer send their own `0x006a`. The new loc goes out in the next
+  cycle's frame (section 8), as in dd.exe, where the cycle-end builder is the only sender.
+- A row naming an atom that is not on this connection's map (inventory items) is sent as
+  null; dd.exe sends the atom's record first. Areas, icons and resources are also null.
+  Rows that name atoms are re-sent only when the value changes; dd.exe also re-sends
+  when the atom's appearance changes.
+- Clicking a stat row (c2s `0x0002` with the panel as location, turf rows as `[07][id]`)
+  is not resolved. c2s `0x006a`/`0x0078` (the client changing statobj, or setting it to
+  its loc) are not handled.
 
 ### Captured constants still replayed
 
@@ -152,6 +242,19 @@ as stock's first post-login id does and skips reserved ids; HUD runs start at th
 high-water mark. Map bodies are interned (identical bodies share an id) and
 reference counted; an id with no users is recycled, and every connection is made
 to receive its new body before a frame names it.
+
+Overlays and underlays: building a map atom's body first builds the body of each
+appearance in its `overlays`/`underlays` (recursively) and interns it the same way;
+the parent body names those ids, layer-sorted the way DD sorts them, and
+`ensure_appid` sends every id a body names (`appearance::referenced_appids`) before
+the body. Overlay bodies are cached by VM appearance value (`WireWorld::layered_appids`,
+seeded by the boot snapshot): each value is built and interned once and holds one user
+of its id, so a rebuild or another atom with the same overlay costs a lookup. Overlay
+records carry the appearance's `appearance_flags` in bits 21 and up of the appearance
+word (TILE_MOVER in the variable tail), as `MakeProtoObjAppearance` packs them.
+Known difference: rustyond never frees appearance values, so their overlay ids are never
+recycled either; dd.exe refcounts appearances and frees an overlay id with its last
+user. The cache is bounded by the VM's distinct appearances, not by atoms or rebuilds.
 
 ### Login
 

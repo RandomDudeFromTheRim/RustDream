@@ -1,12 +1,14 @@
 //! Runtime values, VM execution, and scheduling.
 
+pub(crate) mod animate;
 mod appearance;
 mod arith;
 mod builtin_vars;
 mod builtins;
 pub(crate) mod byondapi;
 mod client;
-mod colors;
+mod client_images;
+pub(crate) mod colors;
 mod database;
 mod dispatch;
 mod errors;
@@ -29,9 +31,11 @@ mod savefile_vm;
 mod scheduler;
 mod spatial;
 mod state;
+pub(crate) mod statpanel;
 mod text;
 mod vision;
 pub(crate) mod ticker;
+mod vis;
 mod walk;
 
 pub(crate) use state::*;
@@ -40,6 +44,8 @@ pub(crate) use lifecycle::BanVerdict;
 pub(crate) use execute::{local_utc_offset_hours, params_decode};
 pub(crate) use text::ckey;
 pub(crate) use icons::IconStore;
+pub(crate) use appearance::{DirSet, APPEARANCE};
 pub(crate) use regex::RegexStore;
 pub(crate) use pure::MtRand;
 pub(crate) use savefile_vm::SavefileStore;
+pub(crate) use client_images::ImageEvent;

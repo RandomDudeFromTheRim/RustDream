@@ -1,0 +1,345 @@
+//! `client.images`: the per-client list of `/image` objects the client is shown.
+//!
+//! In dd.exe this is a special list backed by the client's link (list type 0x46),
+//! not an ordinary `/list`. byond-re `List_AppendValue`, `List_AddAll`,
+//! `List_Insert`, `List_Cut`, `List_RemoveOne`, `Interp_AssignListVar`,
+//! `DelImageFromClient` and `ServerSendDelImageMsg` give its rules:
+//!
+//! - Adding takes image values only; anything else is the runtime error "wrong
+//!   type of value for list". A list operand is added item by item, so the items
+//!   before a bad one stay added. An image already in the list is skipped.
+//! - `Insert(i, ...)` ignores the index and adds each item like `Add`.
+//! - `Remove`, `-=` and `Cut` remove items; `Cut` goes from the last item back.
+//! - `client.images = L` copies `L`, cuts the whole list and adds the copy's items.
+//! - Deleting an image removes it from every client's list.
+//!
+//! rustyond keeps it as a real DM list (so reads, `in`, `len` and iteration work
+//! unchanged) and runs those rules on every path that changes it. Each change
+//! that dd.exe turns into a message is recorded as an [`ImageEvent`]; the net
+//! layer replays them in order after VM work (`src/net/images.rs`).
+
+use std::collections::HashMap;
+
+use super::state::*;
+
+/// One change dd.exe sends to a client, in the order the VM made them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageEvent {
+    /// `image` entered `client`'s list (dd.exe sends `0x0033`).
+    Add { client: u32, image: u32 },
+    /// `image` left `client`'s list (dd.exe queues it for `0x0034`).
+    Remove { client: u32, image: u32 },
+    /// `image`'s appearance or loc changed (`0x0035` to every client holding it).
+    Update { image: u32 },
+}
+
+/// The clients' `images` lists and the changes waiting for the net layer.
+#[derive(Debug, Default)]
+pub(crate) struct ClientImages {
+    by_list: HashMap<u32, u32>,
+    by_client: HashMap<u32, u32>,
+    events: Vec<ImageEvent>,
+}
+
+/// The image vars whose writes change what a client draws (DM reference
+/// `/image/var`, plus the appearance vars an image also carries). dd.exe's
+/// `Image_WriteVar` sends `0x0035` when one of these changes.
+const IMAGE_VISUAL_VARS: &[&str] = &[
+    "alpha", "appearance", "appearance_flags", "blend_mode", "color", "desc", "dir",
+    "filters", "icon", "icon_state", "icon_w", "icon_z", "invisibility", "layer", "loc",
+    "maptext", "maptext_height", "maptext_width", "maptext_x", "maptext_y",
+    "mouse_opacity", "name", "overlays", "override", "pixel_w", "pixel_x", "pixel_y",
+    "pixel_z", "plane", "render_source", "render_target", "suffix", "text", "transform",
+    "underlays", "vis_contents", "vis_flags",
+];
+
+/// A pending image var write: the image, the field and its value before.
+pub(crate) struct ImageWrite {
+    image: u32,
+    field: u32,
+    before: Option<Val>,
+}
+
+impl<'a> Vm<'a> {
+    /// Register `list` as `client`'s `images` list (client creation).
+    pub(crate) fn register_client_images(&self, client: u32, list: u32) {
+        let mut images = self.client_images.borrow_mut();
+        images.by_list.insert(list, client);
+        images.by_client.insert(client, list);
+    }
+
+    /// The client is gone: its list is an ordinary dead list from now on, and
+    /// nothing queued for it is sent.
+    pub(crate) fn forget_client_images(&self, client: u32) {
+        let mut images = self.client_images.borrow_mut();
+        if let Some(list) = images.by_client.remove(&client) {
+            images.by_list.remove(&list);
+        }
+        images.events.retain(|event| !matches!(event,
+            ImageEvent::Add { client: c, .. } | ImageEvent::Remove { client: c, .. } if *c == client));
+    }
+
+    /// The client owning `list` when it is a client's `images` list.
+    pub(crate) fn client_image_list_owner(&self, list: u32) -> Option<u32> {
+        self.client_images.borrow().by_list.get(&list).copied()
+    }
+
+    /// The `images` list of VM client `client`, if it is a live client.
+    pub(crate) fn client_images_list(&self, client: u32) -> Option<u32> {
+        self.client_images.borrow().by_client.get(&client).copied()
+    }
+
+    /// Hand the recorded changes to the net layer, oldest first.
+    pub(crate) fn take_image_events(&self) -> Vec<ImageEvent> {
+        std::mem::take(&mut self.client_images.borrow_mut().events)
+    }
+
+    fn push_image_event(&self, event: ImageEvent) {
+        self.client_images.borrow_mut().events.push(event);
+    }
+
+    /// A value `client.images` accepts: an object of `/image` or a subtype. A
+    /// `/mutable_appearance` is an appearance in dd.exe, not an image.
+    pub(crate) fn is_image_value(&self, f: &Frame, v: Val) -> bool {
+        if v.tag != 0x29 {
+            return false;
+        }
+        let slot = f.objects.borrow().get(v.data as usize).map(|slot| (slot.class_id, slot.fields.get(&self.type_field).copied()));
+        slot.is_some_and(|(class, ty)| self.image_family(ty) && self.is_image_class(class))
+    }
+
+    /// Whether VM object `id` is a live `/image` (used by the net layer).
+    pub(crate) fn is_image_object(&self, id: u32) -> bool {
+        let slot = self.objects.borrow().get(id as usize).map(|slot| (slot.class_id, slot.fields.get(&self.type_field).copied()));
+        slot.is_some_and(|(class, ty)| self.image_family(ty) && self.is_image_class(class))
+    }
+
+    /// Image-family objects (/image, /mutable_appearance) are created with a
+    /// type value tagged 0x3F; checking it first keeps the common case cheap.
+    fn image_family(&self, ty: Option<Val>) -> bool {
+        ty.is_some_and(|ty| ty.tag == 0x3F)
+    }
+
+    pub(crate) fn is_image_class(&self, class: u32) -> bool {
+        let mut c = Some(class as usize);
+        for _ in 0..64 {
+            let Some(id) = c else { return false };
+            match self.class_paths.get(id).map(String::as_str) {
+                Some("/image") => return true,
+                None => return false,
+                _ => {}
+            }
+            c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
+        }
+        false
+    }
+
+    /// `client.images += x`, `|= x`, `Add(x)` and `Insert(i, x)`: add each
+    /// image not already present. A list operand adds its items one by one, and
+    /// the first non-image stops with an error after the earlier items went in
+    /// (dd.exe `List_AddAll`). Null adds nothing.
+    pub(crate) fn client_images_add(&self, f: &Frame, list: u32, value: Val) -> Result<(), String> {
+        let Some(client) = self.client_image_list_owner(list) else { return Ok(()) };
+        let items = if value.tag == 0x28 { f.lists().items(value.data) } else { vec![value] };
+        for item in items {
+            if item.tag == 0x00 {
+                continue;
+            }
+            if !self.is_image_value(f, item) {
+                return Err("wrong type of value for list".into());
+            }
+            let lists = f.lists();
+            if !lists.contains(list, item) {
+                lists.append(list, &[item], &[]);
+                self.push_image_event(ImageEvent::Add { client, image: item.data });
+            }
+        }
+        Ok(())
+    }
+
+    /// `client.images -= x` and `Remove(x)`: remove each image present; other
+    /// values are ignored (dd.exe `List_RemoveOne`).
+    pub(crate) fn client_images_remove(&self, f: &Frame, list: u32, value: Val) -> bool {
+        let items = if value.tag == 0x28 { f.lists().items(value.data) } else { vec![value] };
+        let mut removed = false;
+        for item in items {
+            removed |= self.client_images_remove_one(f, list, item);
+        }
+        removed
+    }
+
+    fn client_images_remove_one(&self, f: &Frame, list: u32, item: Val) -> bool {
+        let Some(client) = self.client_image_list_owner(list) else { return false };
+        let lists = f.lists();
+        let items = lists.items(list);
+        let Some(at) = items.iter().position(|v| *v == item) else { return false };
+        lists.cut(list, at..at + 1);
+        self.push_image_event(ImageEvent::Remove { client, image: item.data });
+        true
+    }
+
+    /// `client.images.Cut(start, end)`: remove the range from its last item
+    /// back to its first (dd.exe `List_Cut` on a link list).
+    pub(crate) fn client_images_cut(&self, f: &Frame, list: u32, range: std::ops::Range<usize>) {
+        let items = f.lists().items(list);
+        let range = range.start.min(items.len())..range.end.min(items.len());
+        for &item in items[range].iter().rev() {
+            self.client_images_remove_one(f, list, item);
+        }
+    }
+
+    /// The list procs that change `client.images`. None leaves the call to the
+    /// ordinary list code (reads like `Find` and `Copy`; `Swap` and `Splice`,
+    /// which rustyond does not send).
+    pub(crate) fn client_images_method(&self, name: &str, list: u32, argv: &[Val], f: &Frame) -> Option<Result<Val, String>> {
+        let add_all = |items: &[Val]| -> Result<(), String> {
+            for &value in items {
+                self.client_images_add(f, list, value)?;
+            }
+            Ok(())
+        };
+        Some(match name {
+            "Add" => add_all(argv).map(|()| Val::null()),
+            // dd.exe `List_Insert`: a link list ignores the index, adds each
+            // item and returns the new length.
+            "Insert" => add_all(argv.get(1..).unwrap_or(&[]))
+                .map(|()| Val::num(f.lists().len(list) as f32)),
+            "Remove" | "RemoveAll" => {
+                let mut removed = false;
+                for &value in argv {
+                    removed |= self.client_images_remove(f, list, value);
+                }
+                Ok(Val::num(if removed { 1.0 } else { 0.0 }))
+            }
+            "Cut" => {
+                let len = f.lists().len(list);
+                let number = |i: usize, default: f32| argv.get(i).filter(|v| v.tag == 0x2A).map_or(default, |v| v.as_f32());
+                let start = number(0, 1.0).max(1.0) as usize;
+                let end = number(1, 0.0) as usize;
+                let end = if end == 0 { len + 1 } else { end };
+                self.client_images_cut(f, list, start - 1..end.saturating_sub(1));
+                Ok(Val::null())
+            }
+            _ => return None,
+        })
+    }
+
+    /// `client.images = L` (TG's `mob/Login` does `client.images = list()`): the
+    /// client keeps its own special list. dd.exe copies `L`, cuts the whole list
+    /// and adds the copy's items, so even `client.images = client.images`
+    /// removes and re-adds everything. A single image value is one item; null
+    /// just empties the list.
+    pub(crate) fn assign_client_images(&self, f: &Frame, list: u32, value: Val) -> Result<(), String> {
+        if value.tag != 0x00 && value.tag != 0x28 && !self.is_image_value(f, value) {
+            return Err("wrong type of value for list".into());
+        }
+        let source = match value.tag {
+            0x28 => f.lists().items(value.data),
+            0x00 => Vec::new(),
+            _ => vec![value],
+        };
+        self.client_images_cut(f, list, 0..usize::MAX);
+        for item in source {
+            self.client_images_add(f, list, item)?;
+        }
+        Ok(())
+    }
+
+    /// The client `images` list a field write on `owner` would replace, if any.
+    pub(crate) fn client_images_field(&self, f: &Frame, owner: u32, field: u32) -> Option<u32> {
+        let list = self.client_images_list(owner)?;
+        let current = f.objects.borrow().get(owner as usize)
+            .and_then(|slot| slot.fields.get(&field).copied())?;
+        (current.tag == 0x28 && current.data == list).then_some(list)
+    }
+
+    /// A deleted image leaves every client's `images` list (dd.exe
+    /// `ServerSendDelImageMsg`, links in ascending order; the net layer then
+    /// sends `0x0034`).
+    pub(crate) fn forget_client_image(&self, f: &Frame, image: u32) {
+        let mut lists: Vec<(u32, u32)> = self.client_images.borrow().by_client.iter()
+            .map(|(&client, &list)| (client, list))
+            .collect();
+        lists.sort_unstable();
+        for (_, list) in lists {
+            self.client_images_remove_one(f, list, Val::object(image));
+        }
+    }
+
+    /// An obj or mob is being deleted: dd.exe clears the loc of every image on
+    /// it and sends `0x0035` for each (`DeallocateObj`, `DeallocateMob`).
+    /// rustyond reads a deleted loc as null already; this records the update
+    /// for the images a client holds.
+    pub(crate) fn image_loc_deleted(&self, f: &Frame, atom: u32) {
+        let lists: Vec<u32> = {
+            let images = self.client_images.borrow();
+            if images.by_list.is_empty() {
+                return;
+            }
+            images.by_list.keys().copied().collect()
+        };
+        let loc_id = self.alloc_string("loc".to_owned());
+        let mut seen: Vec<u32> = Vec::new();
+        for list in lists {
+            for item in f.lists().items(list) {
+                if item.tag != 0x29 || seen.contains(&item.data) {
+                    continue;
+                }
+                let on_atom = f.objects.borrow().get(item.data as usize)
+                    .and_then(|slot| slot.fields.get(&loc_id).copied())
+                    == Some(Val::object(atom));
+                if on_atom {
+                    seen.push(item.data);
+                    if let Some(slot) = f.objects.borrow_mut().get_mut(item.data as usize) {
+                        slot.fields.insert(loc_id, Val::null());
+                    }
+                    self.push_image_event(ImageEvent::Update { image: item.data });
+                }
+            }
+        }
+    }
+
+    /// Before an assignment: note an image var write that may change what a
+    /// client draws. Cheap when no client exists (headless runs).
+    pub(crate) fn image_write_watch(&self, f: &Frame, var: &Var) -> Option<ImageWrite> {
+        if self.client_images.borrow().by_client.is_empty() {
+            return None;
+        }
+        let Var::Field(field) = *var else { return None };
+        let owner = field_target(f)? as u32;
+        if !self.is_image_value(f, Val::object(owner)) {
+            return None;
+        }
+        if !IMAGE_VISUAL_VARS.contains(&self.string_of(field).as_str()) {
+            return None;
+        }
+        let before = f.objects.borrow().get(owner as usize).and_then(|slot| slot.fields.get(&field).copied());
+        Some(ImageWrite { image: owner, field, before })
+    }
+
+    /// After the assignment: record an update when the value changed. A list
+    /// var (overlays, filters, ...) keeps its list id, so any write counts.
+    pub(crate) fn image_write_done(&self, f: &Frame, write: ImageWrite) {
+        let after = f.objects.borrow().get(write.image as usize).and_then(|slot| slot.fields.get(&write.field).copied());
+        let changed = after != write.before || write.before.is_some_and(|v| v.tag == 0x28);
+        if changed {
+            self.push_image_event(ImageEvent::Update { image: write.image });
+        }
+    }
+
+    /// `target << image`: the DM reference's other way to show an image; it
+    /// adds the image to the `images` list of every client `target` reaches
+    /// (`world` reaches all of them).
+    pub(crate) fn output_image(&self, f: &Frame, target: Val, image: Val) -> Result<(), String> {
+        let Some(clients) = self.wire_targets(&target) else { return Ok(()) };
+        let mut lists: Vec<(u32, u32)> = self.client_images.borrow().by_client.iter()
+            .filter(|(client, _)| clients.is_empty() || clients.contains(*client))
+            .map(|(&client, &list)| (client, list))
+            .collect();
+        lists.sort_unstable();
+        for (_, list) in lists {
+            self.client_images_add(f, list, image)?;
+        }
+        Ok(())
+    }
+}

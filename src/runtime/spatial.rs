@@ -307,6 +307,9 @@ impl Vm<'_> {
         if self.database_store.delete_crashes(v.data) {
             self.diagnose(f, super::database::SECOND_CLOSE.into());
         }
+        if self.is_image_value(f, v) {
+            self.forget_client_image(f, v.data);
+        }
         if matches!(kind, 0x08 | 0x09) {
             self.delete_movable(f, v.data);
         } else {
@@ -321,6 +324,7 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        self.vis_forget(id);
         self.regex_store.remove(id);
         self.database_store.forget(id);
         self.builtin_types.borrow_mut().remove(&id);
@@ -333,6 +337,8 @@ impl Vm<'_> {
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
+            self.vis_forget(id);
+            self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[id as usize];

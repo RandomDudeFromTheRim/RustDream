@@ -1,0 +1,3 @@
+#define PROBE "statpanels"
+#include "statpanels.dm"
+#include "../_shared/oracle.dm"

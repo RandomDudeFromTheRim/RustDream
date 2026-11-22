@@ -145,6 +145,7 @@ impl<'a> Vm<'a> {
                 proc: self.cur_proc.get(),
                 action: ResumeAction::None,
                 hook: None,
+                stat_cycle: None,
             }],
             wake,
             winget: None,

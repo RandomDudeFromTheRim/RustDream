@@ -43,6 +43,11 @@ impl Vm<'_> {
         field_target(f).is_some_and(|owner| self.has_appearance_var(f, Val::object(owner as u32)))
     }
 
+    /// The atom whose `filters` holds this attached filter.
+    pub(crate) fn filter_owner(&self, v: Val) -> Option<u32> {
+        OWNERS.with(|o| o.borrow().get(&v.data).copied())
+    }
+
     pub(crate) fn is_filter(&self, v: Val) -> bool {
         v.tag == 0x29 && self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == FILTER_PATH)
     }

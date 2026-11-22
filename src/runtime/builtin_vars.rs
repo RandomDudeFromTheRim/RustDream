@@ -127,18 +127,6 @@ impl Vm<'_> {
                 self.replace_contents(f, owner.data, value)?;
                 Ok(true)
             }
-            "vis_contents" if tag != 0x0B && self.has_appearance_var(f, owner) => {
-                self.assign_vis_contents(f, owner.data, id, value);
-                Ok(true)
-            }
-            "vis_locs" if self.has_appearance_var(f, owner) => {
-                if value.tag == 0x00 {
-                    self.clear_vis_locs(f, owner.data);
-                } else {
-                    self.diagnose(f, "vis_locs can only be set to null".into());
-                }
-                Ok(true)
-            }
             _ => Ok(false),
         }
     }
@@ -166,28 +154,5 @@ impl Vm<'_> {
             }
         }
         Ok(())
-    }
-
-    /// `A.vis_contents = value` (also the store after `vis_contents += x`).
-    fn assign_vis_contents(&self, f: &Frame, owner: u32, id: u32, value: Val) {
-        let own = f.objects.borrow().get(owner as usize)
-            .and_then(|slot| slot.fields.get(&id).copied())
-            .filter(|v| v.tag == 0x28);
-        let own = own.unwrap_or_else(|| {
-            let list = Val { tag: 0x28, data: f.push_list(Vec::new()) };
-            if let Some(slot) = f.objects.borrow_mut().get_mut(owner as usize) {
-                slot.fields.insert(id, list);
-            }
-            list
-        });
-        let items = match value.tag {
-            0x28 => f.list_items(value.data),
-            0x00 => Vec::new(),
-            _ => vec![value],
-        };
-        let items = self.vis_contents_items(f, items);
-        self.register_vis_list(owner, own.data, &items);
-        f.lists().replace_items(own.data, items);
-        f.world.note_mutation(MapMutation::Visual(owner));
     }
 }
