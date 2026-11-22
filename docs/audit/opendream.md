@@ -6,7 +6,7 @@ failing test's existing `od.dmb` was re-run on the 2026-11-21 release binary. Th
 140 differ (119 FAIL_ERR, 18 FAIL_MSG, 2 FAIL_NO_OUTPUT, and `Database/open_and_open` with no oracle), 42
 are rejected by dm.exe and 166 are skipped by OpenDream flags. That matches `docs/RUNTIME-STATUS.md`. For
 each test, read the DM source, the oracle row, rustyond's output and log, and `byond-dmb --disasm` of the
-procs involved. Correct behaviour came from the DM reference, `../byond-re/ghidra/annotated/interp/` and
+procs involved. Correct behaviour came from the DM reference, the `subsys_interp` functions in `../byond-re/ghidra/raw/byondcore.dll/` and
 OPCODES.md. Small scratch probes run under both dd.exe and rustyond (about 30 of them, about 500
 observations) settled what those left open.
 
