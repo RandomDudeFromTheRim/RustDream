@@ -2248,7 +2248,7 @@ fn run() {
                     && let Some(vision) = chain.iter().rev().find_map(|&ci| l.mob_vision.get(ci).copied().flatten())
                 {
                     for (name, value) in [
-                        ("sight", vision.sight as f32),
+                        ("sight", vision.sight() as f32),
                         ("see_in_dark", f32::from(vision.see_in_dark)),
                         ("see_invisible", f32::from(vision.see_invisible)),
                     ] {
