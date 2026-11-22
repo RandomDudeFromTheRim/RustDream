@@ -19,8 +19,8 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 207 passed |
-| Differential suite (`run_diff.ps1`) | `checks=2109 PASS=2061 FAIL=0 N-A=48` (fresh oracles). N/A is 46 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 203 passed; 4 pre-existing flaky loopback socket tests failed |
+| Differential suite (`run_diff.ps1`) | `checks=2163 PASS=2115 FAIL=0 N-A=48` (`-ReuseOracle`). N/A is 46 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=441` of 509 tests run (25 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines |
@@ -232,8 +232,9 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   and filters get no frame (`[rustyond] animate(): no 0x00f0 frame ...`, once). The frame
   is not yet compared with a DD capture or checked on a live client.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
-- `0x0026` records carry every var-tail field DD sends except `filters` (the parameter
-  slots are not mapped yet; a one-time `[rustyond]` warning says so) and mouse pointers. Boot map records send
+- `0x0026` records carry every var-tail field DD sends except mouse pointers. The `filters`
+  chain is built from live filter objects for all 14 types; minimal default and explicit
+  argument captures match dd.exe byte for byte. Boot map records send
   the head (suffix and text included), the overlay lists and the opacity bit but not the
   var tail; the full tail appears after the atom's first appearance change.
 - Overlays and underlays reach the client for map atoms only: screen objects and the

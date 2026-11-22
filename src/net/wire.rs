@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::appearance::{
     appearance, color_matrix, short_label, sort_layered, AppearanceParams, AppearanceRecord, ColorValue,
-    MatrixEntry, IDENTITY_TRANSFORM,
+    FilterRecord, MatrixEntry, IDENTITY_COLOR_MATRIX, IDENTITY_TRANSFORM,
 };
 use super::bytes::Writer;
 use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
@@ -451,6 +451,23 @@ fn non_null(value: Val) -> Option<Val> {
     (value.tag != 0).then_some(value)
 }
 
+/// A value set on the instance itself, without falling back to inherited class
+/// defaults. dd.exe's appearance snapshot omits several compiled defaults
+/// (notably TG plane masters' `blend_mode` and `color` matrices).
+fn own_field(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
+    let ids = field_ids(vm, name);
+    let objects = vm.objects.borrow();
+    let slot = objects.get(id as usize)?;
+    ids.iter().find_map(|&field| slot.fields.get(&field).copied()).and_then(non_null)
+}
+
+fn own_number(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
+    own_field(vm, id, name)
+        .filter(|v| v.tag == 0x2a)
+        .map(|v| v.as_f32())
+        .filter(|v| v.is_finite())
+}
+
 fn field_any_ex(vm: &Vm<'_>, id: u32, name: &str, honor_null_own: bool) -> Option<Val> {
     let ids = field_ids(vm, name);
     let class_id = {
@@ -744,8 +761,10 @@ fn color_any(vm: &Vm<'_>, id: u32) -> [u8; 4] {
 }
 
 /// `color = list(...)`: the colour matrix (or the plain colour it reduces to).
-fn color_value_any(vm: &Vm<'_>, id: u32, rgba: [u8; 4]) -> Option<ColorValue> {
-    let value = field_any(vm, id, "color").filter(|v| v.tag == 0x28)?;
+fn color_value_from(vm: &Vm<'_>, value: Val, rgba: [u8; 4]) -> Option<ColorValue> {
+    if value.tag != 0x28 {
+        return None;
+    }
     let lists = vm.dmlists.borrow();
     let items = lists.get(value.data as usize)?;
     let entries: Vec<MatrixEntry> = items.iter().map(|item| match item.tag {
@@ -762,6 +781,11 @@ fn color_value_any(vm: &Vm<'_>, id: u32, rgba: [u8; 4]) -> Option<ColorValue> {
     color_matrix(&entries, rgba)
 }
 
+fn color_value_own(vm: &Vm<'_>, id: u32, rgba: [u8; 4]) -> Option<ColorValue> {
+    let value = own_field(vm, id, "color")?;
+    color_value_from(vm, value, rgba)
+}
+
 /// The atom's `transform`: the six components (a..f) of its `/matrix`, or
 /// `None` for the identity, which the record does not send.
 fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
@@ -775,6 +799,341 @@ fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
     (out != IDENTITY_TRANSFORM).then_some(out)
 }
 
+/// The wire's filter kind for a DM `filter(type = ...)` string.
+fn filter_kind(name: &str) -> Option<u8> {
+    Some(match name {
+        "blur" => 1,
+        "outline" => 2,
+        "drop_shadow" => 3,
+        "motion_blur" => 4,
+        "wave" => 5,
+        "ripple" => 6,
+        "alpha" => 7,
+        "displace" => 8,
+        "color" => 9,
+        "radial_blur" => 10,
+        "angular_blur" => 11,
+        "rays" => 12,
+        "layer" => 13,
+        "bloom" => 14,
+        _ => return None,
+    })
+}
+
+fn filter_num(rec: &mut Option<f32>, value: Option<f32>) {
+    if let Some(value) = value {
+        *rec = Some(value);
+    }
+}
+
+fn filter_u16(rec: &mut Option<u16>, value: Option<f32>) {
+    if let Some(value) = value {
+        *rec = Some(value.clamp(0.0, 65535.0) as u16);
+    }
+}
+
+fn filter_u8(rec: &mut Option<u8>, value: Option<f32>) {
+    if let Some(value) = value {
+        *rec = Some(value.clamp(0.0, 255.0) as u8);
+    }
+}
+
+/// A direct filter colour slot, as little-endian RGBA. `alpha` is a separate
+/// parameter on `bloom`, so it overrides the alpha parsed from the colour.
+fn filter_color_word(vm: &Vm<'_>, id: u32, name: &str, alpha: Option<f32>) -> Option<u32> {
+    let value = field_any(vm, id, name)?;
+    let (rgb, parsed_alpha) = crate::runtime::colors::parse(&text_of(vm, Some(value)))?;
+    let bytes = rgb.to_be_bytes();
+    let alpha = alpha
+        .map(|a| a.clamp(0.0, 255.0) as u8)
+        .or(parsed_alpha)
+        .unwrap_or(255);
+    Some(u32::from_le_bytes([bytes[1], bytes[2], bytes[3], alpha]))
+}
+
+fn filter_matrix_entries(vm: &Vm<'_>, value: Val) -> Vec<MatrixEntry> {
+    if value.tag != 0x28 {
+        return Vec::new();
+    }
+    let lists = vm.dmlists.borrow();
+    let Some(items) = lists.get(value.data as usize) else { return Vec::new() };
+    items.iter().map(|item| match item.tag {
+        0x2a => MatrixEntry::Num(item.as_f32()),
+        0x06 | 0x0d => MatrixEntry::Color(crate::runtime::colors::parse(&vm.string_of(item.data))
+            .map(|(rgb, alpha)| {
+                let b = rgb.to_be_bytes();
+                ([b[1], b[2], b[3]], alpha)
+            })),
+        0x28 => MatrixEntry::Row(lists.get(item.data as usize).map(|row| row.iter()
+            .map(|v| if v.tag == 0x2a { v.as_f32() } else { 0.0 }).collect()).unwrap_or_default()),
+        _ => MatrixEntry::Other,
+    }).collect()
+}
+
+fn plain_color_matrix(c: [u8; 4]) -> [f32; 20] {
+    let mut matrix = [0.0; 20];
+    for (row, value) in c.iter().enumerate() {
+        matrix[row * 5] = f32::from(*value) / 255.0;
+    }
+    matrix
+}
+
+/// The 20-float matrix carried by a filter's `color` slot. A plain colour is
+/// expanded to its diagonal matrix; unlike an atom's `color`, a filter matrix
+/// is always sent even when it is the identity.
+fn filter_color_matrix(vm: &Vm<'_>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
+    let Some(value) = field_any(vm, id, "color") else { return fallback };
+    let text = text_of(vm, Some(value));
+    if !text.is_empty() {
+        if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
+            let b = rgb.to_be_bytes();
+            return plain_color_matrix([b[1], b[2], b[3], alpha.unwrap_or(255)]);
+        }
+    }
+    let entries = filter_matrix_entries(vm, value);
+    match color_matrix(&entries, [255; 4]) {
+        Some(ColorValue::Matrix(m)) => m,
+        Some(ColorValue::Plain(c)) => plain_color_matrix(c),
+        None => fallback,
+    }
+}
+
+fn filter_icon(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, default: u32) -> u32 {
+    match field_any(vm, id, "icon") {
+        Some(value) => icon_ordinal_for(vm, resources, Some(value)),
+        None => default,
+    }
+}
+
+fn filter_transform(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
+    let matrix = field_any(vm, id, "transform").filter(|v| v.tag == 0x29)?;
+    let mut out = IDENTITY_TRANSFORM;
+    for (slot, name) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
+        if let Some(value) = number_any(vm, matrix.data, name) {
+            *slot = value;
+        }
+    }
+    Some(out)
+}
+
+fn filters_any(vm: &Vm<'_>, resources: &[ResourceFile], id: u32) -> Option<Vec<FilterRecord>> {
+    let items = {
+        let list = field_any(vm, id, "filters").filter(|v| v.tag == 0x28)?;
+        vm.dmlists.borrow().get(list.data as usize)?.to_vec()
+    };
+    let records: Vec<FilterRecord> = items.into_iter()
+        .filter_map(|value| filter_record(vm, resources, value))
+        .collect();
+    (!records.is_empty()).then_some(records)
+}
+
+/// One attached filter: DD sends every parameter the type supports, using the
+/// engine defaults for parameters the DM filter object does not set.
+fn filter_record(vm: &Vm<'_>, resources: &[ResourceFile], value: Val) -> Option<FilterRecord> {
+    if !vm.is_filter(value) {
+        return None;
+    }
+    let kind = filter_kind(&text_any(vm, value.data, "type"))?;
+    let mut rec = FilterRecord::new(kind);
+    rec.flags = 1;
+    rec.id = 0;
+
+    match kind {
+        1 => { // blur
+            rec.num_1 = Some(1.0);
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+        }
+        2 => { // outline
+            rec.num_1 = Some(1.0);
+            rec.color_2 = Some(color_word([0, 0, 0, 255]));
+            rec.flags_20 = Some(0);
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+            if let Some(color) = filter_color_word(vm, value.data, "color", None) {
+                rec.color_2 = Some(color);
+            }
+            filter_u16(&mut rec.flags_20, number_any(vm, value.data, "flags"));
+        }
+        3 => { // drop_shadow
+            rec.num_1 = Some(0.0);
+            rec.color_2 = Some(color_word([0, 0, 0, 128]));
+            rec.num_4 = Some(1.0);
+            rec.num_8 = Some(-1.0);
+            rec.num_10 = Some(0.0);
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+            if let Some(color) = filter_color_word(vm, value.data, "color", None) {
+                rec.color_2 = Some(color);
+            }
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+            filter_num(&mut rec.num_10, number_any(vm, value.data, "offset"));
+        }
+        4 => { // motion_blur
+            rec.num_4 = Some(0.0);
+            rec.num_8 = Some(0.0);
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+        }
+        5 => { // wave
+            rec.num_1 = Some(1.0);
+            rec.num_4 = Some(0.0);
+            rec.num_8 = Some(0.0);
+            rec.num_10 = Some(0.0);
+            rec.flags_20 = Some(0);
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+            filter_num(&mut rec.num_10, number_any(vm, value.data, "offset"));
+            filter_u16(&mut rec.flags_20, number_any(vm, value.data, "flags"));
+        }
+        6 => { // ripple
+            rec.num_1 = Some(1.0);
+            rec.num_4 = Some(0.0);
+            rec.num_8 = Some(0.0);
+            rec.num_10 = Some(0.0);
+            rec.flags_20 = Some(0);
+            rec.num_40 = Some(2.0);
+            rec.num_800 = Some(1.0);
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+            filter_num(&mut rec.num_10, number_any(vm, value.data, "offset"));
+            filter_u16(&mut rec.flags_20, number_any(vm, value.data, "flags"));
+            filter_num(&mut rec.num_40, number_any(vm, value.data, "repeat"));
+            filter_num(&mut rec.num_800, number_any(vm, value.data, "falloff"));
+        }
+        7 => { // alpha
+            rec.num_4 = Some(0.0);
+            rec.num_8 = Some(0.0);
+            rec.flags_20 = Some(0);
+            rec.icon_100 = Some(65535);
+            rec.name_200 = Some(text_any(vm, value.data, "render_source"));
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+            filter_u16(&mut rec.flags_20, number_any(vm, value.data, "flags"));
+            rec.icon_100 = Some(filter_icon(vm, resources, value.data, 65535));
+        }
+        8 => { // displace
+            rec.num_1 = Some(0.0);
+            rec.num_4 = Some(0.0);
+            rec.num_8 = Some(0.0);
+            rec.flags_20 = Some(0);
+            rec.icon_100 = Some(0);
+            rec.name_200 = Some(text_any(vm, value.data, "render_source"));
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+            filter_u16(&mut rec.flags_20, number_any(vm, value.data, "flags"));
+            rec.icon_100 = Some(filter_icon(vm, resources, value.data, 0));
+        }
+        9 => { // color
+            rec.flags_20 = Some(0);
+            rec.matrix_400 = Some(Some(IDENTITY_COLOR_MATRIX));
+            filter_u16(&mut rec.flags_20, number_any(vm, value.data, "space"));
+            rec.matrix_400 = Some(Some(filter_color_matrix(vm, value.data, IDENTITY_COLOR_MATRIX)));
+        }
+        10 | 11 => { // radial_blur, angular_blur
+            rec.num_1 = Some(1.0);
+            rec.num_4 = Some(0.0);
+            rec.num_8 = Some(0.0);
+            rec.num_10 = Some(0.0);
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+            filter_num(&mut rec.num_10, number_any(vm, value.data, "offset"));
+        }
+        12 => { // rays
+            rec.num_1 = Some(16.0);
+            rec.num_4 = Some(0.0);
+            rec.num_8 = Some(0.0);
+            rec.num_10 = Some(0.0);
+            rec.flags_20 = Some(3);
+            rec.num_40 = Some(20.0);
+            rec.matrix_400 = Some(Some(IDENTITY_COLOR_MATRIX));
+            rec.num_800 = Some(0.5);
+            rec.num_1000 = Some(0.0);
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+            filter_num(&mut rec.num_10, number_any(vm, value.data, "offset"));
+            filter_u16(&mut rec.flags_20, number_any(vm, value.data, "flags"));
+            filter_num(&mut rec.num_40, number_any(vm, value.data, "density"));
+            rec.matrix_400 = Some(Some(filter_color_matrix(vm, value.data, IDENTITY_COLOR_MATRIX)));
+            filter_num(&mut rec.num_800, number_any(vm, value.data, "threshold"));
+            filter_num(&mut rec.num_1000, number_any(vm, value.data, "factor"));
+        }
+        13 => { // layer
+            rec.num_4 = Some(0.0);
+            rec.num_8 = Some(0.0);
+            rec.flags_20 = Some(0);
+            rec.icon_100 = Some(65535);
+            rec.name_200 = Some(text_any(vm, value.data, "render_source"));
+            rec.matrix_400 = Some(Some(IDENTITY_COLOR_MATRIX));
+            rec.byte_2000 = Some(0);
+            rec.transform_4000 = Some(None);
+            if vm.filter_has_param(value, "x") {
+                filter_num(&mut rec.num_4, number_any(vm, value.data, "x"));
+            }
+            if vm.filter_has_param(value, "y") {
+                filter_num(&mut rec.num_8, number_any(vm, value.data, "y"));
+            }
+            filter_u16(&mut rec.flags_20, number_any(vm, value.data, "flags"));
+            rec.icon_100 = Some(filter_icon(vm, resources, value.data, 65535));
+            rec.matrix_400 = Some(Some(filter_color_matrix(vm, value.data, IDENTITY_COLOR_MATRIX)));
+            filter_u8(&mut rec.byte_2000, number_any(vm, value.data, "blend_mode"));
+            rec.transform_4000 = Some(filter_transform(vm, value.data));
+        }
+        14 => { // bloom
+            rec.num_1 = Some(0.0);
+            rec.color_2 = Some(color_word([0, 0, 0, 0]));
+            rec.num_10 = Some(0.0);
+            filter_num(&mut rec.num_1, number_any(vm, value.data, "size"));
+            let alpha = number_any(vm, value.data, "alpha");
+            if let Some(color) = filter_color_word(vm, value.data, "threshold", alpha) {
+                rec.color_2 = Some(color);
+            }
+            filter_num(&mut rec.num_10, number_any(vm, value.data, "offset"));
+        }
+        _ => return None,
+    }
+    Some(rec)
+}
+
+fn color_word(rgba: [u8; 4]) -> u32 {
+    u32::from_le_bytes(rgba)
+}
+
 fn clamp_i8(v: f32) -> i8 {
     v.clamp(-128.0, 127.0) as i8
 }
@@ -786,7 +1145,7 @@ fn clamp_i16(v: f32) -> i16 {
 /// Fill an appearance record's text fields, word and variable tail from the
 /// live atom. A var that is not set anywhere (own field or class default)
 /// keeps the record's template value, which is that var's built-in default.
-fn fill_live_record(vm: &Vm<'_>, id: u32, record: &mut AppearanceRecord) {
+fn fill_live_record(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, record: &mut AppearanceRecord) {
     record.suffix = text_any(vm, id, "suffix");
     let text = text_any(vm, id, "text");
     if !text.is_empty() {
@@ -822,7 +1181,7 @@ fn fill_live_record(vm: &Vm<'_>, id: u32, record: &mut AppearanceRecord) {
     }
     v.transform = transform_any(vm, id);
     let rgba = color_any(vm, id);
-    match color_value_any(vm, id, rgba) {
+    match color_value_own(vm, id, rgba) {
         Some(ColorValue::Matrix(m)) => {
             v.color = [255, 255, 255, rgba[3]];
             v.color_matrix = Some(m);
@@ -830,7 +1189,7 @@ fn fill_live_record(vm: &Vm<'_>, id: u32, record: &mut AppearanceRecord) {
         Some(ColorValue::Plain(c)) => v.color = c,
         None => v.color = rgba,
     }
-    if let Some(n) = hud_number(vm, id, "blend_mode") {
+    if let Some(n) = own_number(vm, id, "blend_mode") {
         v.blend_mode = n.clamp(0.0, 255.0) as u8;
     }
     if let Some(n) = hud_number(vm, id, "plane") {
@@ -849,23 +1208,7 @@ fn fill_live_record(vm: &Vm<'_>, id: u32, record: &mut AppearanceRecord) {
             *slot = clamp_i16(n);
         }
     }
-    if has_filters(vm, id) {
-        warn_filters_unsent();
-    }
-}
-
-fn has_filters(vm: &Vm<'_>, id: u32) -> bool {
-    field_any(vm, id, "filters")
-        .filter(|v| v.tag == 0x28)
-        .is_some_and(|v| vm.dmlists.borrow().get(v.data as usize).is_some_and(|l| !l.is_empty()))
-}
-
-fn warn_filters_unsent() {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| eprintln!(
-        "[rustyond] atom filters are not sent in 0x0026 yet (filter parameter slots unmapped); \
-         DreamSeeker draws these atoms unfiltered"
-    ));
+    v.filters = filters_any(vm, resources, id);
 }
 
 /// The appearance word bits a live atom's vars set: bit 0 from `opacity`,
@@ -1282,7 +1625,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         record.screen_loc = text_any_live(self.vm, object_id, "screen_loc");
         record.verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"))
             .into_iter().map(u32::from).collect();
-        fill_live_record(self.vm, object_id, &mut record);
+        fill_live_record(self.vm, self.resources, object_id, &mut record);
         Some(live_record_body(self.vm, &record))
     }
 
@@ -1937,7 +2280,7 @@ pub fn map_appearance_body(
     if kind == 0x09 {
         record.word = 0x04;
     }
-    fill_live_record(vm, object_id, &mut record);
+    fill_live_record(vm, resources, object_id, &mut record);
     let layered = layered_ids(vm, resources, Val::object(object_id), sink);
     record.overlays = sort_layered(&layered.over, false);
     record.underlays = sort_layered(&layered.under, true);
@@ -2083,7 +2426,7 @@ pub fn image_appearance_body(
     record.text = String::new();
     let overrides = field_any(vm, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
-    fill_live_record(vm, object_id, &mut record);
+    fill_live_record(vm, resources, object_id, &mut record);
     Some(live_record_body(vm, &record))
 }
 
@@ -2249,7 +2592,7 @@ pub fn live_mob_appearance(
     record.verbs = verb_ids(vm, field_any(vm, mob, "verbs")).into_iter().map(u32::from).collect();
     // The same word the boot player record and the `0x0007` eye block use.
     record.word = eye_flags(vm, mob);
-    fill_live_record(vm, mob, &mut record);
+    fill_live_record(vm, resources, mob, &mut record);
     Some(live_record_body(vm, &record))
 }
 

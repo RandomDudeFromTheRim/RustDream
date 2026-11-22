@@ -9,7 +9,7 @@
 //! replaces the whole list with copies; `A.filters = null` leaves an empty list.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::state::*;
 
@@ -31,6 +31,10 @@ const XY_TYPES: &[&str] = &[
 thread_local! {
     /// Attached filter object -> the atom whose `filters` holds it.
     static OWNERS: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
+    /// Params named by the original `filter()` call. `filter()` materialises x/y
+    /// zeros for server-side reads, but the wire still needs the engine's
+    /// defaults for a drop shadow that did not name them.
+    static EXPLICIT: RefCell<HashMap<u32, HashSet<String>>> = RefCell::new(HashMap::new());
 }
 
 impl Vm<'_> {
@@ -52,7 +56,13 @@ impl Vm<'_> {
         v.tag == 0x29 && self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == FILTER_PATH)
     }
 
-    fn filter_object(&self, f: &Frame, params: Vec<(u32, Val)>) -> Val {
+    /// Whether the DM `filter()` call named this parameter. Materialised x/y
+    /// zeros are deliberately not treated as explicit.
+    pub(crate) fn filter_has_param(&self, v: Val, name: &str) -> bool {
+        EXPLICIT.with(|e| e.borrow().get(&v.data).is_some_and(|params| params.contains(name)))
+    }
+
+    fn filter_object(&self, f: &Frame, params: Vec<(u32, Val)>, explicit: HashSet<String>) -> Val {
         let mut fields = Fields::default();
         for (id, value) in params {
             fields.insert(id, value);
@@ -63,6 +73,7 @@ impl Vm<'_> {
         objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
         drop(objects);
         self.register_builtin(id, FILTER_PATH);
+        EXPLICIT.with(|e| { e.borrow_mut().insert(id, explicit); });
         Val::object(id)
     }
 
@@ -73,6 +84,7 @@ impl Vm<'_> {
         }
         let lists = f.lists();
         let mut params: Vec<(u32, Val)> = Vec::new();
+        let mut explicit = HashSet::new();
         let mut kind = None;
         for key in lists.items(args.data) {
             let Some(value) = lists.get(args.data, key) else { continue };
@@ -81,8 +93,9 @@ impl Vm<'_> {
                 kind = Some(self.render_val(&value));
                 params.push((self.type_field, value));
             } else {
-                params.push((self.alloc_string(name), value));
+                params.push((self.alloc_string(name.clone()), value));
             }
+            explicit.insert(name);
         }
         let Some(kind) = kind.filter(|k| TYPES.contains(&k.as_str())) else {
             return Val::null();
@@ -95,7 +108,7 @@ impl Vm<'_> {
                 }
             }
         }
-        self.filter_object(f, params)
+        self.filter_object(f, params, explicit)
     }
 
     /// A copy of filter `v` held by `owner`'s filters list.
@@ -103,7 +116,8 @@ impl Vm<'_> {
         let params: Vec<(u32, Val)> = f.objects.borrow().get(v.data as usize)
             .map(|slot| slot.fields.entries().collect())
             .unwrap_or_default();
-        let copy = self.filter_object(f, params);
+        let explicit = EXPLICIT.with(|e| e.borrow().get(&v.data).cloned().unwrap_or_default());
+        let copy = self.filter_object(f, params, explicit);
         OWNERS.with(|o| o.borrow_mut().insert(copy.data, owner));
         copy
     }

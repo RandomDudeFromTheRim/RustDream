@@ -44,9 +44,9 @@ pub enum Pointer {
 /// filter type, a flag byte, a u32 id, a parameter mask and one payload per
 /// set bit; the slots are named by the bit they travel under.
 ///
-/// Which DM filter parameter lands in which slot is not wired yet (rustyond
-/// does not know the engine's parameter-to-slot table), so no builder fills
-/// these from DM `filters`; see `docs/audit/appearance.md`.
+/// `wire::filters_any` fills these from the live DM `filters` list. The type
+/// numbering, parameter slots and per-type defaults were recovered from
+/// dd.exe captures of `filterwire` and compared byte for byte.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterRecord {
     /// Filter type, 1..=14. 0 writes the single "no filter" byte.

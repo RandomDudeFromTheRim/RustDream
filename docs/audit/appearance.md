@@ -40,7 +40,7 @@ appearances (Fugue `render/scene.cpp`).
 | appearance word, screen objects | as above, from live vars | compiled class word plus 0x200, with opacity, density and mouse_opacity from the live vars and appearance_flags ORed in; [rustyond] a runtime clear of a compiled flag bit is not seen | partial | TG, client | M |
 | mouse pointer slots | mouse_over/drag/drop_pointer: number, or 2 plus the pointer icon's appearance | encoded by `AppearanceRecord` (`Pointer`), but builders still send the template's 0,0,1 | missing | SS13 (TG `obj/item` drag pointer) | M |
 | overlays / underlays on the wire | lists of appids, sorted by layer (underlays taken back to front first), each sent before the parent; a null entry is 0xffff | map atoms (boot snapshot and live changes) send both lists, layer-sorted as DD's bubble sort, with each overlay body interned first and sent first by `ensure_appid` (`src/net/appearance.rs` `sort_layered`, `wire.rs` `layered_ids`); overlay bodies are cached per appearance value and carry their own `appearance_flags` in the word; screen objects and the live player mob still send empty lists | partial | TG, client | M |
-| filters | bit 0x800: count plus one record per filter (type, flag byte, u32 id, param mask, one payload per set param bit) | `FilterRecord` encodes the record exactly as the writer does, but the DM-parameter-to-slot table (engine FUN_101eca70, not decompiled) and the filter type numbering are unknown, so no builder fills it; atoms with filters print a one-time `[rustyond]` warning | missing | TG (HUD plane masters), client | L |
+| filters | bit 0x800: count plus one record per filter (type, flag byte, u32 id, param mask, one payload per set param bit) | live DM `filters` are built into `FilterRecord`s from the filter type/parameter table; all 14 types, explicit args and per-type defaults match dd.exe byte for byte in the `filterwire` captures (`wire.rs:filters_any`) | done | TG (HUD plane masters), client | - |
 | explicit zero values | a live `pixel_x = 0`, `plane = 0`, `blend_mode = 0`, `glide_size = 0` is what is drawn | `hud_number` still drops zeros for pixel, plane, blend_mode and glide and falls back to a nonzero class default; `alpha` now reads the live value, 0 included | partial | TG, client | M |
 | boot map appearances | full record with every var | name/icon/state/dir/layer and the opacity bit only; plane, pixel offsets, colour, alpha, glide appear only after a mutation; the visual key merges atoms that differ in them (`wire.rs:put_visual`, `appid_for`) | wrong | TG, client | M |
 | visual-change trigger | any appearance var change gives a new appearance | `is_visual_field` misses transform, opacity, density, mouse_opacity, maptext*, suffix, text, luminosity, mouse pointers, icon_w/z, vis_flags, list edits of overlays/underlays/filters (`src/runtime/state.rs:1224-1236`) | partial | TG | S |
@@ -73,13 +73,14 @@ appearances (Fugue `render/scene.cpp`).
 | ISOMETRIC bounds | extent in Y shrinks to half a tile for isometric (Map_IsRectOutsideViewBounds) | only camera extras special-case it | unverified | rare | M |
 | eye step size | eye descriptor step size | world tile width (`wire.rs:2520`) | unverified | client | S |
 
-Counts: 40 rows; missing 14, wrong 5, partial 12, unverified 9 (flick is listed for
+Counts: 37 rows; missing 7, wrong 5, partial 13, unverified 9, done 3 (flick is listed for
 completeness). Checked OK: name, icon and icon_state ordinals, dir, pixel offset order (x, y, w,
 z), glide_size on live bodies (sent as its absolute value), blend_mode, plane (int16,
 FLOAT_PLANE-relative), render_source / render_target order, screen_loc (including `null`
 hiding), invisibility byte, screen-list diff (`0x0076`), `0x003e` bounds, `0x0061`/`0x0020` RLE
 grids, `"WxH"` client.view, see_in_dark and see_invisible bytes in the initial frame,
-mutable_appearance defaults, `filter()` object semantics, appearance id interning by body: 18.
+mutable_appearance defaults, `filter()` object semantics, the `0x800` filter chain for all 14 types,
+appearance id interning by body: 19.
 Closed by the full `0x0026` record (`src/net/appearance.rs` `AppearanceRecord`/`AppearanceVars`,
 unit tests there): field order and every var-tail bit with DD's send conditions, the opacity bit
 (map and screen atoms), the live mob word (`eye_flags`), negative layer as -1, verb id width (4
@@ -117,8 +118,6 @@ rule (exact multiples of 1/255) is ours; the engine's MatrixToColor is not decom
   when does DD set them? A capture of a SLIDE_STEPS obj and a directional obj.
 - Does a mid-session change of sight, see_invisible or client.pixel_x send a `0x0007` vision
   block, and how does sight above 0xff split between flag 0x20 and sub-bit 0x4?
-- The filter parameter-to-slot table (FUN_101eca70) and the filter type order (the 14 names
-  at DAT_1040ba14): decompile both, then fill `FilterRecord` from DM `filters`.
 - Read-back of `color` (`"red"` vs `"#ff0000"`) and the alpha/colour interplay for
   `"#rrggbbaa"`; clamp of luminosity and alpha on plain var writes.
 - Default view clamping at the world edge without EDGE_PERSPECTIVE, and SIDE_MAP camera extras.
