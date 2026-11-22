@@ -1645,8 +1645,8 @@ fn run() {
         println!("classes={} classes_end=0x{:x}", classes.len(), cend);
         for (i, c) in classes.iter().take(10).enumerate() {
             println!(
-                "  class[{i}] name={} parent={} objName={} flags=0x{:x} varTable={}",
-                c.name, c.parent, c.obj_name, c.flags, c.var_table
+                "  class[{i}] name={} parent={} objName={} flags=0x{:x} builtinOverrides={}",
+                c.name, c.parent, c.obj_name, c.flags, c.builtin_overrides
             );
         }
     }
@@ -1656,8 +1656,8 @@ fn run() {
     if let Some(l) = &layout {
         for (i, c) in l.class_list.iter().take(8).enumerate() {
             println!(
-                "CLS[{i}] nameId={} varTable={} initVars={} initializer={}",
-                c.name, c.var_table, c.initialized_vars, c.initializer
+                "CLS[{i}] nameId={} builtinOverrides={} initVars={} initializer={}",
+                c.name, c.builtin_overrides, c.overrides, c.initializer
             );
         }
         println!(
@@ -1749,10 +1749,10 @@ fn run() {
             eprintln!("[cls-discover] class_end=0x{cend:x} count={}", classes.len());
             for (i, c) in classes.iter().enumerate() {
                 eprintln!(
-                    "[cls-discover] {i} name={:?} obj={:?} parent={} varTable={} init={} ivars={}",
+                    "[cls-discover] {i} name={:?} obj={:?} parent={} builtin_overrides={} init={} ivars={}",
                     strings.get(c.name as usize).map(String::as_str).unwrap_or("?"),
                     strings.get(c.obj_name as usize).map(String::as_str).unwrap_or("?"),
-                    c.parent, c.var_table, c.initializer, c.initialized_vars
+                    c.parent, c.builtin_overrides, c.initializer, c.overrides
                 );
             }
         }
@@ -1777,24 +1777,6 @@ fn run() {
         .as_ref()
         .map(|l| l.class_list.iter().map(|c| c.parent).collect())
         .unwrap_or_default();
-    if std::env::var("DM_DEBUG_CLS").is_ok() {
-        if let Some(l) = layout.as_ref() {
-            let mut n = 0;
-            for (i, c) in l.class_list.iter().enumerate() {
-                let path = class_paths.get(i).cloned().unwrap_or_default();
-                if path.starts_with("/datum/foo")
-                    || (!path.is_empty() && path.starts_with("/datum/controller/subsystem") && n < 6)
-                {
-                    eprintln!(
-                        "[cls] idx={} path={} init={} ivars={} vtable={} var_list={} ov={} wdef={}",
-                        i, path, c.initializer, c.initialized_vars, c.var_table, c.var_list, c.overrides,
-                        c.wire_defaults
-                    );
-                    n += 1;
-                }
-            }
-        }
-    }
     let mut proc_infos: Vec<ProcInfo> = Vec::new();
     let mut proc_paths: Vec<String> = Vec::new();
 
@@ -1923,7 +1905,7 @@ fn run() {
     }
     // Engine defaults for built-in atom vars that the DMB doesn't carry as class
     // overrides. Appending keeps every compiled string id stable.
-    for text in ["neuter", "32,32"] {
+    for text in ["neuter", "male", "female", "plural", "32,32"] {
         if !strings.iter().any(|s| s == text) {
             strings.push(text.to_string());
             string_raw.push(text.as_bytes().to_vec());
@@ -1932,6 +1914,69 @@ fn run() {
     // Frames share the immutable string table and the dynamic-string interner, so
     // field-level built-ins (mob key/ckey) can canonicalize text without a Vm.
     let strings = Rc::new(strings);
+
+    // DM_DUMP_CLASS=/obj/x[,/mob/y]: print the named classes' entry fields, raw entry
+    // bytes and the lists they reference, decoded to names and values.
+    if let (Ok(want), Some(l)) = (std::env::var("DM_DUMP_CLASS"), layout.as_ref()) {
+        let want: Vec<&str> = want.split(',').collect();
+        for (i, c) in l.class_list.iter().enumerate() {
+            let path = class_paths.get(i).map_or("", String::as_str);
+            if !want.contains(&path) {
+                continue;
+            }
+            eprintln!(
+                "[class] {i} {path} parent={} flags=0x{:x}:{:08x} layer={} dir={} text={:?} desc={:?} \
+                 suffix={:?} maptext={:?} size={:?} offset={:?} init_proc={} overrides={} var_list={} \
+                 builtin_overrides={} mob={:?}",
+                c.parent, c.flags_hi, c.flags, c.layer, c.dir, strings.get(c.text as usize),
+                strings.get(c.desc as usize), strings.get(c.suffix as usize), strings.get(c.maptext as usize),
+                c.maptext_size, c.maptext_offset, c.initializer, c.overrides, c.var_list, c.builtin_overrides,
+                l.mob_vision.get(i).copied().flatten()
+            );
+            let raw = data.get(c.entry_off..(c.entry_off + 0x60).min(data.len())).unwrap_or(&[]);
+            let hex: Vec<String> = raw.chunks(16).enumerate()
+                .map(|(row, b)| format!("{:02x}: {}", row * 16, b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")))
+                .collect();
+            eprintln!("  entry bytes\n    {}", hex.join("\n    "));
+            let mut seen = Vec::new();
+            for (label, id) in [
+                ("overrides", c.overrides),
+                ("var_list", c.var_list),
+                ("builtin_overrides", c.builtin_overrides),
+            ] {
+                if id == 0xFFFF || seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+                let words = lists.get(id as usize).cloned().unwrap_or_default();
+                let var_name = |w: u32| var_names.get(w as usize).and_then(|&s| strings.get(s as usize));
+                let mut named: Vec<String> = Vec::new();
+                let mut k = 0usize;
+                while k < words.len() {
+                    let key = words[k];
+                    k += 1;
+                    // var_list pairs a vars-table index with a flag; the other two
+                    // lists pair a key (vars-table index / string id) with a value.
+                    let name = if label == "builtin_overrides" { strings.get(key as usize) } else { var_name(key) };
+                    let name = name.map_or_else(|| format!("#{key}"), Clone::clone);
+                    if label == "var_list" {
+                        named.push(format!("{name}:{}", words.get(k).copied().unwrap_or(0)));
+                        k += 1;
+                        continue;
+                    }
+                    let v = decode_value_val(&words, &mut k);
+                    let shown = match v.tag {
+                        0x2A => format!("{}", v.as_f32()),
+                        0x06 => format!("{:?}", strings.get(v.data as usize).map_or("?", String::as_str)),
+                        0x00 => "null".to_string(),
+                        t => format!("tag 0x{t:02x} {}", v.data),
+                    };
+                    named.push(format!("{name}={shown}"));
+                }
+                eprintln!("  {label} list {id}: [{}]", named.join(", "));
+            }
+        }
+    }
 
     let mut defaults: Vec<Vec<(u32, Val)>> = Vec::new();
     // DMB encodes a list-valued class default as tag 0x3E carrying the class id of
@@ -1955,6 +2000,15 @@ fn run() {
     let verbs_id = id_of("verbs");
     // Built-in atom vars whose defaults come from the engine rather than the DMB.
     let neutral_gender = Val { tag: 0x06, data: id_of("neuter") };
+    // The class flags word's gender field (bits 6-7).
+    let genders = ["neuter", "male", "female", "plural"].map(|g| Val { tag: 0x06, data: id_of(g) });
+    // Ids of the built-in vars read from a class entry's own fields.
+    let entry_text_ids = ["text", "desc", "suffix", "maptext"].map(|n| id_of(n));
+    let maptext_ids = ["maptext_width", "maptext_height", "maptext_x", "maptext_y"].map(|n| id_of(n));
+    let flag_var_ids = ["mouse_opacity", "mouse_drop_zone", "appearance_flags", "animate_movement", "gender"]
+        .map(|n| id_of(n));
+    let vision_ids = ["sight", "see_infrared", "see_in_dark", "see_invisible"].map(|n| id_of(n));
+    let color_id = id_of("color");
     let default_bounds = Val { tag: 0x06, data: id_of("32,32") };
     let engine_num_defaults: &[(&str, f32)] = &[
         ("invisibility", 0.0),
@@ -1971,6 +2025,8 @@ fn run() {
         ("maptext_y", 0.0),
         ("override", 0.0),
         ("mouse_drop_zone", 0.0),
+        // MOUSE_ACTIVE_POINTER; mouse_over/drag_pointer are null (compiledbuiltins T5).
+        ("mouse_drop_pointer", 1.0),
         ("icon_w", 0.0),
         ("icon_z", 0.0),
     ];
@@ -2060,6 +2116,26 @@ fn run() {
                         }
                     }
                 }
+                // Compiled values of built-in vars with no class entry field, keyed by
+                // the var's name (string id).
+                if c.builtin_overrides != 0xFFFF {
+                    if let Some(ov) = lists.get(c.builtin_overrides as usize) {
+                        let mut k = 0usize;
+                        while k < ov.len() {
+                            let sid = ov[k];
+                            k += 1;
+                            let val = remap_mob_type(decode_value_val(ov, &mut k), &l.mob_classes);
+                            if (sid as usize) < strings.len() {
+                                if val.tag == 0x3E {
+                                    list_fields.insert(sid, val.data);
+                                } else {
+                                    list_fields.remove(&sid);
+                                }
+                                map.insert(sid, val);
+                            }
+                        }
+                    }
+                }
                 if h.vgen >= 516 {
                     if c.icon != 0xFFFF {
                         map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
@@ -2085,6 +2161,64 @@ fn run() {
                 for (id, mask) in [(density_id, 2), (opacity_id, 1)] {
                     if id != 0xFFFF {
                         map.insert(id, Val::num(f32::from(flags & mask != 0)));
+                    }
+                }
+                // The other built-in vars the class entry carries itself (each class
+                // entry holds its full inherited value). `docs/dmb-format.md`.
+                let c = &l.class_list[i];
+                for (id, sid) in entry_text_ids.into_iter().zip([c.text, c.desc, c.suffix, c.maptext]) {
+                    if id != 0xFFFF && (sid as usize) < strings.len() {
+                        map.insert(id, Val { tag: 0x06, data: sid });
+                    }
+                }
+                let sizes = [
+                    c.maptext_size.map(|(w, h)| [(maptext_ids[0], w), (maptext_ids[1], h)]),
+                    c.maptext_offset.map(|(x, y)| [(maptext_ids[2], x), (maptext_ids[3], y)]),
+                ];
+                for (id, value) in sizes.into_iter().flatten().flatten() {
+                    if id != 0xFFFF {
+                        map.insert(id, Val::num(f32::from(value)));
+                    }
+                }
+                // A compiled colour matrix reads as its 20-number list.
+                if let (Some(m), true) = (c.color_matrix, color_id != 0xFFFF) {
+                    let list_id = {
+                        let mut lists = lists_h.borrow_mut();
+                        let id = lists.len() as u32;
+                        lists.push(m.iter().map(|&v| Val::num(v)).collect());
+                        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
+                        id
+                    };
+                    map.insert(color_id, Val { tag: 0x28, data: list_id });
+                }
+                let f = c.flags64();
+                let is_movable_class = class_paths
+                    .get(i)
+                    .is_some_and(|p| matches!(class_type_tag(p), 0x08 | 0x09));
+                // mouse_opacity and animate_movement are stored as (value - 1) & 3.
+                let flag_vars = [
+                    (flag_var_ids[0], ((f >> 12) + 1) & 3),
+                    (flag_var_ids[1], (f >> 8) & 1),
+                    (flag_var_ids[2], (f >> 21) & 0xFFF),
+                    (if is_movable_class { flag_var_ids[3] } else { 0xFFFF }, ((f >> 14) + 1) & 3),
+                ];
+                for (id, value) in flag_vars {
+                    if id != 0xFFFF {
+                        map.insert(id, Val::num(value as f32));
+                    }
+                }
+                let gender_id = flag_var_ids[4];
+                let gender = genders[((f >> 6) & 3) as usize];
+                if gender_id != 0xFFFF && gender.data != 0xFFFF {
+                    map.insert(gender_id, gender);
+                }
+                // Mob vision vars live in the mob type table.
+                if let Some(v) = l.mob_vision.get(i).copied().flatten() {
+                    let values = [v.sight(), v.see_infrared(), u32::from(v.see_in_dark), u32::from(v.see_invisible)];
+                    for (id, value) in vision_ids.into_iter().zip(values) {
+                        if id != 0xFFFF {
+                            map.insert(id, Val::num(value as f32));
+                        }
                     }
                 }
                 // Built-in defaults the class entry doesn't carry (dd.exe: alpha 255,
@@ -2244,10 +2378,8 @@ fn run() {
     // above because changing those also changes map/object initialization. The
     // net layer consults these when a HUD atom leaves a var at its class value.
     let dmb_defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(if let Some(l) = &layout {
-        // `initialized_vars` and `overrides` index the global var table. The
-        // class-local `var_table` instead stores string ids directly; TG keeps
-        // screen vars such as plane, glide_size and screen_loc there even when
-        // the other two tables are empty.
+        // `overrides` indexes the global var table; `builtin_overrides` stores
+        // string ids directly (plane, glide_size, screen_loc, ...).
         let var_name_id = |vi: usize| -> Option<u32> {
             var_names.get(vi).copied()
                 .filter(|&sid| (sid as usize) < strings.len())
@@ -2290,12 +2422,7 @@ fn run() {
                 let mut map: HashMap<u32, Val> = HashMap::new();
                 for ci in chain {
                     let c = &l.class_list[ci];
-                    // Parsed before the DM tables so an explicit class value wins
-                    // while a built-in wire value still survives when nothing
-                    // materialised it on the live instance.
-                    parse_table(c.wire_defaults, false, &mut map);
-                    parse_table(c.initialized_vars, false, &mut map);
-                    parse_table(c.var_table, true, &mut map);
+                    parse_table(c.builtin_overrides, true, &mut map);
                     parse_table(c.overrides, false, &mut map);
                     if c.icon != 0xFFFF {
                         map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
@@ -2503,6 +2630,32 @@ fn run() {
         BuiltinType { tag: 0x24, path: "/matrix".to_owned() },
     );
     let transform_id = id_of("transform");
+    // A class's compiled transform is its own shared matrix, allocated right after
+    // the identity one so reads copy it the same way (`Vm::is_shared_transform`).
+    if transform_id != 0xFFFF && let Some(l) = &layout {
+        for (i, c) in l.class_list.iter().enumerate() {
+            let (Some(m), Some(row)) = (c.transform, defaults.get_mut(i)) else { continue };
+            let mut fields = HashMap::new();
+            for (id, value) in matrix_ids.iter().zip(m) {
+                if *id != 0xFFFF {
+                    fields.insert(*id, Val::num(value));
+                }
+            }
+            let id = {
+                let mut o = objects.borrow_mut();
+                let id = o.len() as u32;
+                o.push(ObjSlot { class_id: 0, fields: fields.into(), created: next_created });
+                next_created += 1;
+                id
+            };
+            builtin_types_seed.insert(id, BuiltinType { tag: 0x24, path: "/matrix".to_owned() });
+            match row.binary_search_by_key(&transform_id, |(k, _)| *k) {
+                Ok(at) => row[at].1 = Val::object(id),
+                Err(at) => row.insert(at, (transform_id, Val::object(id))),
+            }
+        }
+    }
+    let shared_transform_end = objects.borrow().len() as u32;
     if transform_id != 0xFFFF {
         for (i, row) in defaults.iter_mut().enumerate() {
             let appearance_default = class_paths.get(i).is_some_and(|p| {
@@ -3009,6 +3162,7 @@ fn run() {
             type_field,
             builtin_types: RefCell::new(builtin_types_seed.clone()),
             shared_transform: Cell::new(identity_matrix),
+            shared_transform_end,
             transform_id,
             savefiles: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
@@ -3531,6 +3685,7 @@ fn run() {
             type_field,
             builtin_types: RefCell::new(builtin_types_seed.clone()),
             shared_transform: Cell::new(identity_matrix),
+            shared_transform_end,
             transform_id,
             savefiles: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
