@@ -7,12 +7,20 @@ rule, then confirm with one probe (`docs/FAITHFULNESS.md`). Items that say "prob
 written when only the annotated subset of byond-re existed; every function now has
 decompiled C in `ghidra/raw/`, so read it first.
 
-## Live, served TG on the integrated build (top priority)
-- The whole map is washed out white, as if fully lit. Likely TG's lighting planes: plane
-  masters with blend modes, render targets and filters. Filters (0x0026 bit 0x800) are sent
-  since the contributor merge of 2026-11-22; recheck live on TG before looking further.
-- Player mobs are invisible (also before this push). Likely human sprites built from
-  overlays and KEEP_TOGETHER render targets; check what the mob's 0x0026 records carry.
+## Live, served TG (top priority)
+Seen by the user on 2026-11-22 with a stock DreamSeeker on rustyond serving TG's Runtime
+Station (`build_tg.py LOW_MEMORY`, main at 92e1cc7):
+- Fixed: the map is no longer washed out white (filters are sent).
+- The player's own mob and the character-setup preview mob are invisible; mobs placed on the
+  map render. Overlays and underlays reach the client for map atoms only; screen objects and
+  the live player mob send empty overlay lists, and a TG human is built from overlays.
+- Lighting does nothing: everything is fully lit. Likely the same cause: TG's lighting runs
+  through plane masters and render relays, screen objects built from overlays.
+- Walking past the received view range leaves a patch of darkness instead of new map: the
+  client's map cache is re-armed only by a view resync, not as the eye moves.
+- Walls don't block line of sight, although wall turfs should send the opacity bit (class
+  word since the contributor merge). Check what the wall records carry on the wire against
+  dd.exe on the same world, and the eye/vision block.
 
 ## Client UI messages review (Sonnet reviewer, a91d10a)
 1. SECURITY: ftp()/run()/<< file read any host path (absolute, ..). DD runs a path-safety check (MakeFtpToClientMsg -> ServerCheckPathSafety) and sends nothing on failure. Probe what dd.exe accepts; reject paths resolving outside base_dir. execute.rs queue_file_send, builtins.rs file_bytes.
