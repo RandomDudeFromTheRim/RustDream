@@ -112,6 +112,7 @@ $seqSpecs = @{
     }
     'worldstate' = @{
         'sleep_time' = @('measure', 'read_measurement', 'read_measurement', 'read_measurement')
+        'sleep_order' = @('so_go', 'so_get', 'so_get', 'so_get', 'so_get')
     }
 }
 

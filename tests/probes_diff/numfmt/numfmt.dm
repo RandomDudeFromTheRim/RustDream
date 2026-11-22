@@ -180,6 +180,11 @@
 			out += "ERR:[e.name]"
 	return jointext(out, ",")
 
+// Embedded-expression formatting of a fraction, 1e7, -0, a list and null
+// (ported from byond-re tests/smoke-sleep-order).
+/proc/t26()
+	return "num [1/3] [1e7] [-0] [list(1,2)] [null]|"
+
 // num2text radix saturation and padding of the minus
 /proc/t25()
 	return "[num2text(id(999.23), 4, 10)],[num2text(id(-20), 5, 16)],[num2text(id(1e10), 0, 16)],[num2text(id(-1e10), 0, 16)],[num2text(id(-0.5), 3, 10)],[num2text(id(255), -3, 16)]"

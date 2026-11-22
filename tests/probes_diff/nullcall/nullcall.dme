@@ -44,6 +44,17 @@
 	catch(var/exception/e)
 		return "err:[e.name]"
 
+// Join() on a null typed list argument (ported from byond-re tests/istype-implicit-null).
+/proc/nullcall_join_arg(list/L)
+	return L.Join()
+
+/proc/nullcall_null_join()
+	try
+		var/r = nullcall_join_arg(null)
+		return "ok:[isnull(r) ? "null" : r]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
 /proc/nullcall_implicit_null_src()
 	try
 		return "ok:[call(/datum/nullcall_probe/proc/via_src)()]"
@@ -77,6 +88,7 @@
 	out += "nullcall_num_dot=[nullcall_num_dot()]\n"
 	out += "nullcall_text_dot=[nullcall_text_dot()]\n"
 	out += "nullcall_null_list=[nullcall_null_list()]\n"
+	out += "nullcall_null_join=[nullcall_null_join()]\n"
 	out += "nullcall_implicit_null_src=[nullcall_implicit_null_src()]\n"
 	out += "nullcall_by_name=[nullcall_by_name()]\n"
 	out += "nullcall_verb_by_name=[nullcall_verb_by_name()]\n"
