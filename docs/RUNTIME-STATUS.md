@@ -1,5 +1,22 @@
 # Runtime status (START HERE)
 
+## FNF and Overanimated review, 2026-11-22
+
+Merged main through `968507d` (new notes and oracle probes). The
+[FNF runtime audit](audit/VOIDCREW-FNF-2026-11-22.md) covers the 304 rendered
+reports at 25 sites from the retained live stdout. Corrected matrix/list
+arithmetic, null `list2params`, invalid movable locations, image identity
+transforms and zero-sleep ordering with DD probes. The pose test includes a
+three-segment update and matrix composition. These are semantic fixes; a full
+live Overanimated/FNF movement replay remains required.
+
+Final validation: differential checks=2,198 PASS=2,147 FAIL=0 N-A=51; 209 Rust
+tests pass. The release reaches MC at tick 4,428 after 85.28 seconds. The boot
+audit records 15 errors at ten distinct messages through MC plus four ticks,
+including the known profiling, font, TTS, metadata and game-validation sites.
+It contains no rig-chain matrix, signal-index, invalid-location Exit or pickup
+transform failures. This window is shorter than the user's played session.
+
 ## Local login, Spawn and right-click verbs, 2026-11-22
 
 Merged experiments/general `f3f086b` for popup-menu verb discovery and tagged
