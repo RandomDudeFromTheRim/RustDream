@@ -816,7 +816,13 @@ impl Vm<'_> {
                     let text = ffi::sqlite3_column_text(stmt, i);
                     let len = ffi::sqlite3_column_bytes(stmt, i).max(0) as usize;
                     let bytes = if text.is_null() { &[][..] } else { std::slice::from_raw_parts(text, len) };
-                    let (text, lossy) = text_from_dd_bytes(&dd_text_bytes(bytes));
+                    let raw = dd_text_bytes(bytes);
+                    let (text, lossy) = text_from_dd_bytes(&raw);
+                    if !lossy && let Some(id) = self.string_ids(&text).into_iter()
+                        .find(|&id| self.string_raw.get(id as usize).is_some_and(|known| *known == raw))
+                    {
+                        return Val { tag: 0x06, data: id };
+                    }
                     if lossy {
                         self.diagnose(
                             f,
