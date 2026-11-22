@@ -2849,6 +2849,7 @@ impl<'a> Vm<'a> {
                         return Err("cannot read from list".into());
                     }
                     let mut out = Val::null();
+                    let mut vars_transform_owner = None;
                     if lst.tag == 0x06 {
                         out = self.text_index(lst, idx)?;
                     } else if lst == WORLD_CONTENTS {
@@ -2859,6 +2860,12 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
+                        if idx.tag == 0x06
+                            && idx.data == self.transform_id
+                            && matches!(proxy_opt, Some(VarProxy::Obj(_)))
+                        {
+                            vars_transform_owner = proxy_opt;
+                        }
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
                                 if let VarProxy::Obj(owner) = proxy {
@@ -2894,6 +2901,14 @@ impl<'a> Vm<'a> {
                         // only `F["key"] <<`/`>>` use Index and bind the slot.
                         let key = self.render_val(&idx);
                         out = self.savefile_read(f, lst.data, &key, depth)?;
+                    }
+                    // `A.vars["transform"]` compiles to ListGet, not a Var read.
+                    // Apply the same copy-on-read rule as `A.transform`.
+                    if let Some(VarProxy::Obj(owner)) = vars_transform_owner
+                        && self.has_appearance_var(f, Val::object(owner))
+                        && let Some(copy) = self.copy_matrix_value(f, out)
+                    {
+                        out = copy;
                     }
                     stack.push(out);
                 }
@@ -5875,7 +5890,7 @@ impl<'a> Vm<'a> {
             return Ok(());
         }
         // `A.transform = M` stores a copy, so changing M later leaves A alone
-        // (dd.exe). Reads still hand out the stored matrix; see lowprio T4.
+        // (dd.exe). Reads hand out a fresh copy too (transformread T1).
         let value = if matches!(var, Var::Field(id) if id == self.transform_id)
             && let Some(owner) = field_target(f)
             && self.has_appearance_var(f, Val::object(owner as u32))
@@ -6082,13 +6097,43 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        let is_transform = matches!(var, Var::Field(id) if *id == self.transform_id);
+        let field_id = match var {
+            Var::Field(id) => Some(*id),
+            Var::Initial(inner) => match &**inner {
+                Var::Field(id) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        };
+        // `A.vars["transform"]` reaches get_var through the vars proxy, so it has
+        // neither a Field id nor a field target. Recover the owner from the proxy.
+        let vars_transform = matches!(var, Var::CacheIndex)
+            && f.cache.get().tag == 0x28
+            && f.cache_key.get().tag == 0x06
+            && f.cache_key.get().data == self.transform_id
+            && f.vars_proxies.borrow().get(&f.cache.get().data).copied().is_some();
+        let is_transform = field_id == Some(self.transform_id) || vars_transform;
+        let transform_owner = if vars_transform {
+            f.vars_proxies.borrow().get(&f.cache.get().data).copied().and_then(|proxy| match proxy {
+                VarProxy::Obj(owner) => Some(Val::object(owner)),
+                VarProxy::World => None,
+            })
+        } else {
+            is_transform
+                .then(|| field_target(f).map(|owner| Val::object(owner as u32)))
+                .flatten()
+        };
         let out = get_var(f, var);
         // A list that died with its owner reads as null (dd.exe, probe vislists).
         if out.tag == 0x28 && f.lists().is_dead(out.data) {
             return Ok(Val::null());
         }
-        if is_transform && out.tag == 0x29 && self.is_shared_transform(out.data)
+        // An appearance var read returns a new matrix every time (dd.exe,
+        // transformread T1-T11). The old shared-range check only covered the
+        // identity and compiled class transforms, so TG's storage animation
+        // mutated the atom's own matrix instead of a temporary.
+        if is_transform
+            && transform_owner.is_some_and(|owner| self.has_appearance_var(f, owner))
             && let Some(copy) = self.copy_matrix_value(f, out)
         {
             return Ok(copy);

@@ -2787,7 +2787,8 @@ fn run() {
     );
     let transform_id = id_of("transform");
     // A class's compiled transform is its own shared matrix, allocated right after
-    // the identity one so reads copy it the same way (`Vm::is_shared_transform`).
+    // the identity one so internal matrix procs can avoid mutating it in place
+    // (`Vm::is_shared_transform`). DM transform reads copy it instead.
     if transform_id != 0xFFFF && let Some(l) = &layout {
         for (i, c) in l.class_list.iter().enumerate() {
             let (Some(m), Some(row)) = (c.transform, defaults.get_mut(i)) else { continue };

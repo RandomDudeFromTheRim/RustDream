@@ -39,7 +39,6 @@
 //!
 //! Appearance values use the `APPEARANCE` tag and index `Vm::appearances`.
 
-use super::builtins::MATRIX_IDENTITY;
 use super::state::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -609,18 +608,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn appearance_field_owned(&self, f: &Frame, value: Val, id: u32) -> Val {
         let v = self.appearance_field(value, id);
         if id == self.transform_id {
-            let m = if v.tag == 0x28 {
-                // A six-element list is a legal transform assignment; reading it
-                // back gives a matrix (dd.exe, imagevars T15).
-                let mut m = MATRIX_IDENTITY;
-                for (slot, item) in m.iter_mut().zip(self.lists().items(v.data).iter().take(6)) {
-                    *slot = if item.tag == 0x2a { item.as_f32() } else { 0.0 };
-                }
-                m
-            } else {
-                self.matrix_components(f, v).unwrap_or(MATRIX_IDENTITY)
-            };
-            return self.new_matrix(f, m).unwrap_or(v);
+            return self.copy_matrix_value(f, v).unwrap_or(v);
         }
         v
     }
