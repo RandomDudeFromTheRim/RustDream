@@ -800,6 +800,18 @@ impl<'a> Vm<'a> {
                     }
                     if let Some(path) = builtin_path {
                         if let Some(builtin) = self.builtin_datum_new_named(&path, &nargs, &named, f) {
+                            // stddef's /sound/New copies scalar files into the resource
+                            // cache, but deliberately preserves a file list as supplied.
+                            if path == "/sound" && let Some(&proc) = self.proc_index.get("/sound/New") {
+                                if let Some(list) = arglist {
+                                    nargs = self.bind_arglist(proc, list, f)?;
+                                }
+                                self.call_frame(proc, nargs, depth + 1, builtin, f)?;
+                                if self.suspended.get() {
+                                    self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(builtin));
+                                    return Ok(Outcome::Yielded);
+                                }
+                            }
                             stack.push(builtin);
                         } else {
                             self.diagnose(f, format!("new on unsupported built-in type {path}"));
@@ -3558,7 +3570,7 @@ impl<'a> Vm<'a> {
                     let value = stack.pop().unwrap_or_else(Val::null);
                     let resource = if matches!(value.tag, 0x06 | 0x27) {
                         self.file_bytes(value).map(|bytes| {
-                            self.icon_store.cache_resource(self.render_val(&value), bytes.into_owned())
+                            self.icon_store.cache_file_resource(self.render_val(&value), bytes.into_owned())
                         }).unwrap_or_else(Val::null)
                     } else if matches!(value.tag, PIXELS | 0x29) {
                         // fcopy_rsc(icon) makes a cache entry that stringifies to
@@ -5329,8 +5341,8 @@ impl<'a> Vm<'a> {
     /// `target << sound` does: numbers convert as `Value2Num` (non-numbers are
     /// 0), pan/volume/status become bytes, `environment`/`echo`/`transform`
     /// lists fill fixed float blocks, and `offset`/`pitch`/`params`/`atom`
-    /// set their flag only when given. `None` when `file` is a value rustyond
-    /// cannot send (a path or string needs a runtime cache transfer).
+    /// set their flag only when given. A non-resource file slot sends no file;
+    /// /sound/New, rather than output, caches scalar text/file arguments.
     fn sound_fields(&self, v: Val) -> Option<super::super::net::messages::SoundFields> {
         use super::super::net::messages::*;
         let var = |name: &str| self.field_by_name(v, name).unwrap_or(Val::null());
@@ -5343,32 +5355,19 @@ impl<'a> Vm<'a> {
         // `file`: a resource, or a list whose first three entries are the main
         // file and two alternates. A null file stays the null ref.
         let file = var("file");
-        let as_ref = |x: Val| -> Option<u32> {
-            match x.tag {
-                0x00 => Some(SOUND_NO_FILE),
-                0x0c => Some(x.data),
-                _ => None,
-            }
+        let as_ref = |x: Val| -> u32 {
+            if x.tag == 0x0c { x.data } else { SOUND_NO_FILE }
         };
         if file.tag == 0x28 {
             let items = self.lists().items(file.data);
             let mut refs = [SOUND_NO_FILE; 3];
             for (slot, item) in items.iter().take(3).enumerate() {
-                refs[slot] = as_ref(*item)?;
+                refs[slot] = as_ref(*item);
             }
             s.resource_id = refs[0];
             s.extra_files = [refs[1], refs[2]];
         } else {
-            match as_ref(file) {
-                Some(id) => s.resource_id = id,
-                None => {
-                    eprintln!(
-                        "[rustyond] sound file {} (type {:#x}) is not a cached resource; DD copies it to the cache and plays it, rustyond does not send it",
-                        self.render_val(&file), file.tag
-                    );
-                    return None;
-                }
-            }
+            s.resource_id = as_ref(file);
         }
         let repeat = to_s1(num("repeat"));
         s.repeat = if repeat as i32 > 2 { 1 } else { repeat as u8 };

@@ -390,6 +390,24 @@ impl IconStore<'_> {
         self.resources().ok()?.name(id).map(str::to_owned)
     }
 
+    /// File copies reuse a resource-table identity, including compiled entries.
+    pub(crate) fn cache_file_resource(&self, name: String, data: Vec<u8>) -> Val {
+        let kind = crate::net::messages::file_name_type(&name);
+        let key = (crate::net::resource::res_id(&data), kind);
+        if let Ok(resources) = self.resources()
+            && let Some((id, _)) = resources.cache_entries().iter().enumerate()
+                .find(|(id, entry)| **entry == key && resources.get(*id as u32) == Some(data.as_slice()))
+        {
+            return Val { tag: 0x0c, data: id as u32 };
+        }
+        if let Some((id, _)) = self.dynamic.borrow().iter().enumerate().find(|(_, (old_name, bytes))| {
+            crate::net::messages::file_name_type(old_name) == kind && **bytes == data[..]
+        }) {
+            return Val { tag: 0x0c, data: id as u32 | DYNAMIC_RESOURCE };
+        }
+        self.cache_resource(name, data)
+    }
+
     pub(crate) fn cache_resource(&self, name: String, data: Vec<u8>) -> Val {
         let mut resources = self.dynamic.borrow_mut();
         let data_id = resources.len() as u32 | DYNAMIC_RESOURCE;
@@ -2033,6 +2051,17 @@ mod client_ordinal_tests {
             dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
             appearance: Default::default(),
         }
+    }
+
+    #[test]
+    fn repeated_file_copies_share_bytes_and_identity() {
+        let store = store();
+        let a = store.cache_file_resource("one.wav".into(), vec![1, 2, 3]);
+        let b = store.cache_file_resource("two.wav".into(), vec![1, 2, 3]);
+        let c = store.cache_file_resource("three.wav".into(), vec![1, 2, 4]);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(store.dynamic.borrow().len(), 2);
     }
 
     #[test]

@@ -1253,7 +1253,29 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         Outbound::AlertRequest { client, id, message, title, buttons } => {
             server.send_alert_request(client, id, &message, &title, &buttons);
         }
-        Outbound::Sound { clients, sound } => {
+        Outbound::Sound { clients, mut sound } => {
+            for id in std::iter::once(&mut sound.resource_id).chain(sound.extra_files.iter_mut()) {
+                if *id == net::messages::SOUND_NO_FILE {
+                    continue;
+                }
+                let ordinal = if *id & 0x8000_0000 != 0 {
+                    vm.icon_store.dynamic_bytes(*id).map(|data| {
+                        let name = vm.icon_store.resource_name(*id).unwrap_or_default();
+                        let mut file = net::server::ResourceFile::new(&name, data);
+                        file.kind = net::messages::file_name_type(&name);
+                        server.resource_ordinal(file.id)
+                            .unwrap_or_else(|| server.add_dynamic_resource(&file))
+                    })
+                } else {
+                    vm.icon_store.resources().ok().and_then(|r| r.cache_key(*id))
+                        .and_then(|(crc, _)| server.resource_ordinal(crc))
+                };
+                let Some(ordinal) = ordinal else {
+                    eprintln!("[rustyond] cannot send missing cached sound resource {id:#x}");
+                    return;
+                };
+                *id = ordinal;
+            }
             server.send_sound(&clients, &sound);
         }
         Outbound::Frame { clients, typ, body } => {

@@ -2812,6 +2812,7 @@ impl Server {
     /// the play without the 0x400 atom block (DD writes its own id for every
     /// link).
     pub fn send_sound(&mut self, targets: &[u32], sound: &SoundFields) {
+        self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
             if c.phase != Phase::Active {
                 continue;
@@ -4230,6 +4231,36 @@ mod tests {
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
         (Client::new(stream, addr, 1), peer)
+    }
+
+    #[test]
+    fn dynamic_sound_declares_resource_before_play_and_reuses_it() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let (mut client, _peer) = loopback_client();
+        client.phase = Phase::Active;
+        client.key = Some(123);
+        server.clients.push(client);
+        let mut file = ResourceFile::new("tone.wav", vec![1, 2, 3]);
+        file.kind = 2;
+        let ordinal = server.add_dynamic_resource(&file);
+        let sound = SoundFields::plain(ordinal);
+        server.send_sound(&[], &sound);
+        let mut reader = FrameReader::new();
+        reader.feed(&server.clients[0].out);
+        let declaration = reader.next().unwrap().unwrap();
+        assert_eq!(declaration.typ, S2C_RESLIST);
+        assert_eq!(decrypt_body(&declaration.payload, 123).unwrap(), res_list(&[(file.id, 2)]));
+        let play = reader.next().unwrap().unwrap();
+        assert_eq!(play.typ, S2C_SOUND);
+        assert_eq!(decrypt_body(&play.payload, 123).unwrap(), sound_play(&sound, None));
+        assert!(reader.next().unwrap().is_none());
+        server.clients[0].out.clear();
+        server.send_sound(&[], &sound);
+        let mut reader = FrameReader::new();
+        reader.feed(&server.clients[0].out);
+        assert_eq!(reader.next().unwrap().unwrap().typ, S2C_SOUND);
+        assert!(reader.next().unwrap().is_none());
     }
 
     fn vis_obj(object_id: u32, reference: u32, key: u16) -> WireObject {
