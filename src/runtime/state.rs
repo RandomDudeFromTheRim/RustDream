@@ -1868,6 +1868,13 @@ pub(crate) enum Outbound {
     Flick { clients: Vec<u32>, object: u32, kind: u8, state: String },
     /// The `0x006a` frame at the end of a client's stat cycle.
     StatPanel { client: u32, frame: super::statpanel::StatFrame },
+    /// An already-encoded client frame (`link()` 0x0079, `winclone` 0x00b1,
+    /// `winshow` 0x00b2): sent unchanged to every target.
+    Frame { clients: Vec<u32>, typ: u16, body: Vec<u8> },
+    /// A whole-file push (`ftp()`, `run()`, `target << file`): a 0x009f
+    /// offer carrying `params` (`##action=...`), then the bytes as the
+    /// client pulls them.
+    FileSend { clients: Vec<u32>, res_id: u32, file_type: u8, name: String, params: String, data: Vec<u8> },
 }
 
 /// The fields `0x006d` carries. Mirrors Fugue's decoder:

@@ -954,6 +954,49 @@ fn dispatch_mouse(
     }
 }
 
+/// c2s 0x0002 subtype 7: MouseDrag / MouseDrop / MouseWheel with the
+/// client's own argument list. A `/client` override gets every argument; the
+/// built-in default forwards to the first argument's atom proc with the rest,
+/// as DD's client mouse defaults do.
+fn dispatch_mouse_ext(
+    vm: &Vm<'_>,
+    calls: Vec<net::server::MouseExtInvocation>,
+    server: &net::server::Server,
+) {
+    for invocation in calls {
+        let Some(client_id) = server.vm_client_for(invocation.connection) else {
+            continue;
+        };
+        let Some(name) = invocation.command.proc_name() else {
+            eprintln!(
+                "[rustyond] mouse subtype 7 names proc {:#x}, which rustyond does not map; dropped",
+                invocation.command.proc_id
+            );
+            continue;
+        };
+        let client = Val::object(client_id);
+        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+            .unwrap_or(Val::null());
+        let args: Vec<Val> = invocation.command.args.iter().cloned()
+            .map(|value| mouse_value_val(vm, value, invocation.self_ref, client, player, &invocation.refs))
+            .collect();
+        let object = args.first().copied().unwrap_or(Val::null());
+        if let Some(net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. }) = invocation.command.args.first() {
+            if object.tag != 0x29 {
+                eprintln!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}");
+                continue;
+            }
+        }
+        let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+        let result = if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
+            vm.call_as(proc, args, 0, client, player)
+        } else {
+            atom_mouse_proc(vm, name, object, args.get(1..).unwrap_or(&[]).to_vec(), player)
+        };
+        report_mouse_result(vm, client, client_id, name, &result);
+    }
+}
+
 /// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
@@ -1062,6 +1105,15 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                         sound.resource_id, sound.channel, sound.volume
                     );
                 }
+                Outbound::Frame { clients, typ, body } => {
+                    eprintln!("[out] frame type={typ:#06x} len={} targets={clients:?}", body.len());
+                }
+                Outbound::FileSend { clients, name, params, data, .. } => {
+                    eprintln!(
+                        "[out] file name={} params={} len={} targets={clients:?}",
+                        preview(name), preview(params), data.len()
+                    );
+                }
                 Outbound::Flick { clients, object, kind, state } => {
                     eprintln!(
                         "[out] flick kind={kind} object={object} state={} targets={clients:?}",
@@ -1153,8 +1205,13 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             server.send_alert_request(client, id, &message, &title, &buttons);
         }
         Outbound::Sound { clients, sound } => {
-            let body = net::messages::sound_play(&sound);
-            server.send_to_clients(&clients, net::messages::S2C_SOUND, &body);
+            server.send_sound(&clients, &sound);
+        }
+        Outbound::Frame { clients, typ, body } => {
+            server.send_to_clients(&clients, typ, &body);
+        }
+        Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
+            server.send_file(&clients, res_id, file_type, &name, &params, data);
         }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
@@ -3341,6 +3398,15 @@ fn run() {
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
+                        vm.drain();
+                        flush_map_mutations(&mut server, &vm);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
+                    }
+                    let mouse_ext = server.take_mouse_ext();
+                    if !mouse_ext.is_empty() {
+                        dispatch_mouse_ext(&vm, mouse_ext, &server);
                         vm.drain();
                         flush_map_mutations(&mut server, &vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);

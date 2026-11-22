@@ -51,10 +51,10 @@ codebases).
    invisibility/see_invisible and sight flags; later sight/see_invisible changes never reach the
    client; client.pixel_*/color/perspective are not sent. The exact line-of-sight rule is not in
    the annotated corpus and needs probes. **L.**
-5. **Wire housekeeping.** Appearances the client drops or asks for (`0x0073`, `0x000c`,
-   `0x0023`) are ignored, so a dropped appearance never comes back; keepalives get no echo;
-   sound `0x006d` fields are wrong; no winclone, link/ftp/run, stat-panel rows, verb-argument
-   resolve, or drag/drop/wheel. Mostly S/M each.
+5. **Wire housekeeping.** Dropped/requested appearances (`0x0073`, `0x000c`, `0x0023`),
+   keepalive echoes, sound `0x006d` (DD's layout), winclone/winshow, link/ftp/run, stat-panel
+   rows and drag/drop/wheel are now handled; winclone/winshow layouts and the stat panel are
+   not yet checked against a capture, and verb-argument resolve is still missing. Mostly S/M.
 
 ### 2. Engine semantics TG gameplay hits
 

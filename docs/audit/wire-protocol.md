@@ -107,19 +107,20 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | flick 0x00c7 / 0x006c | flick target and state | implemented for screen atoms and held records | unverified | client | S |
 | 0x0101 | [arg][type][data] about an atom, deferred until the client can see it | none | missing | rare | M |
 | **Sound 0x006d** ||||||
-| channel | channel >= 128: byte `(ch-1)%127+1` plus flag 0x10 and the u16 channel; below -127: 0xff | byte clamped to 0..255, wide only above 255 (`execute.rs:4668`) | wrong | TG | S |
-| flag 0x01 | set when pan != default, frequency != 0, priority, status, or environment != -1; writes the stored environment | ignores environment, writes 0; turns frequency 0 into 1.0 (`execute.rs:4673`, `messages.rs:338-359`) | wrong | TG | S |
-| flag 0x02 | set only when x, y or z is nonzero | falloff alone also sets it (`messages.rs:341`) | wrong | TG | S |
-| other flags | 0x04 echo (18 f32), 0x08 environment block (23 f32), 0x20 extra files, 0x40/0x100 floats, 0x200 params, 0x400 atom, 0x800 transform, 0x80 u32 flag word | none | missing | SS13 | M |
+| channel | channel >= 128: byte `(ch-1)%127+1` plus flag 0x10 and the u16 channel; below -127: 0xff | matches (`messages.rs sound_play`) | done | TG | S |
+| flag 0x01 | set when pan != 0x80, frequency != 0, priority, status, or environment != -1; writes the stored environment | matches; pan/volume/status bytes converted as DD does (`execute.rs sound_fields`) | done | TG | S |
+| flag 0x02 | set only when x, y or z is nonzero | matches | done | TG | S |
+| other flags | 0x04 echo (18 f32), 0x08 environment block (23 f32), 0x20 extra files, 0x40/0x100 floats, 0x200 params, 0x400 atom, 0x800 transform, 0x80 u32 flag word | all written in DD's order; the atom block's u16 is assumed to be the generation key; no flag byte when no flag is set | unverified | SS13 | M |
 | client sound prefs | sent only when the link's pref flags & 0xc | always sent | unverified | client | S |
+| `<< 'x.ogg'` | a music/sound resource plays with the plain Sound state (pan 0xffff, volume 0xff, env -1) | matches; other files are pushed as `##action=output_file` | done | TG | S |
 | **Text, browse and skin** ||||||
 | 0x0027 / 0x00a7 newline | text ending in the `\...` macro (0xff 0x12) is sent without the trailing newline | the macro is dropped by `dm_format_str` (`state.rs:1964`) and a newline is always added (`messages.rs:209`) | wrong | SS13 | M |
 | c2s 0x0081 | leading `#` or `?` stripped before `client/Topic` | href passed with the `?`; only `params2list` strips it (`server.rs:83`) | wrong | TG | S |
-| winclone | sends a clone message to the client | dropped (`execute.rs:3995`); TG `map_popups.dm:79` | missing | TG | M |
-| winshow | its own message (500 symbol `ServerSendWinshowMsg`) | sent as a winset of `is-visible` (`execute.rs:4002`) | unverified | client | S |
+| winclone | sends a clone message to the client; "bad client" unless `player` is one connected client | s2c 0x00b1 [template][clone] (Fugue layout); bad client per probe `clientui` | unverified | TG | M |
+| winshow | its own message (500 symbol `ServerSendWinshowMsg`) | s2c 0x00b2 [window][u8] (Fugue layout); bad client per probe `clientui` | unverified | client | S |
 | window clear 0x00b4 | [window name] | none | unverified | rare | S |
 | MeasureText | s2c 0x00fc query; the proc sleeps until c2s 0x00fc [w][h][id] ("WxH", null for 0xffff) | estimated server-side (`client.rs:221`); the c2s 0x00fc handler parses a query and answers with an s2c 0x00fc (`server.rs:2606`), the client's role | wrong | TG | M |
-| ftp / run / link / file | 0x009f FileSender modes (ftp, run, addkey, browse_file, browse_rsc, browse_text, load_rsc, output_file) and 0x001b | none (no opcode handlers) | missing | TG | L |
+| ftp / run / link / file | 0x009f FileSender modes (ftp, run, addkey, browse_file, browse_rsc, browse_text, load_rsc, output_file) and 0x001b | link: s2c 0x0079 [url]; ftp/run/`<< file`: whole-file 0x009f offer `[id][-1][0][count][1][len][type][name][##action=...][0]`, 0x7fe00-byte packets, "bad file" for numbers/lists (probe `clientui`); key(), browse_file/browse_text and icon/savefile sources not done | partial | TG | L |
 | client.Export / Import, uploads | c2s 0x0082/0x001f/0x0028 file data, 0x009e/0x009f control | none | missing | SS13 | L |
 | **Stat panel, verbs, prompts, input** ||||||
 | stat panel | `client.Stat()`/`stat()`/`statpanel()` rows in 0x006a; c2s 0x006a [u8][u32] tab select, 0x0078, 0x006b | `runtime/statpanel.rs` builds the panels and `0x006a` frames from the decompiled server; c2s 0x006b selects a tab; no oracle or live check yet | partial | SS13 | M |
@@ -127,7 +128,7 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | c2s 0x003a | a command line (CR/LF trimmed) -> `client/Command(text)` | unhandled | missing | rare | S |
 | prompt withdrawal 0x009d | [id u32][u8] when a pending input()/alert() is abandoned | never | missing | client | M |
 | 0x005f / 0x009b | list prompt s2c 0x005f; numeric answer c2s 0x005f [i16][id]; c2s 0x009b [id][i8][wide str] | none | missing | rare | M |
-| c2s 0x0002 sub 7 | MouseDrag / MouseDrop / MouseWheel | parsed as `Other` and dropped (`messages.rs:708`) | missing | TG | M |
+| c2s 0x0002 sub 7 | MouseDrag / MouseDrop / MouseWheel | `[07 00][proc u16][00 ff ff 00 00][argc][values]` parsed (`messages.rs parse_mouse_ext`), client proc or atom default called (`main.rs dispatch_mouse_ext`) | unverified | TG | M |
 | verb src for mob verbs | (NETWORK-TODO P1) | dispatches to the current mob | unverified | TG | M |
 | debug topics | c2s 0x001d / 0x00b5, `byond://?debug=profile` report | none | missing | rare | M |
 

@@ -94,8 +94,6 @@ VM:
 - Object refs print as `[0x29…]`; dd.exe prints `[0x<type><id>]` with its own type ids
   (obj 0x02, mob 0x03, datum 0x21, list 0x0f, ...) and per-type id spaces. The topic
   parser in `main.rs` reads the `0x29` form, so the two change together.
-- `target << link(url)`, `ftp(file, name)` and `run(file)` send nothing: the wire layer has
-  no message for them.
 - With `world.loop_checks` on (TG's default), a proc is switched to the background (it
   prints dd.exe's "Infinite loop suspected" text and sleeps a tick) after 50M instructions
   in one run; dd.exe's budget is a per-tick slice, so the point differs.
@@ -141,7 +139,6 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 
 - `/world/IsBanned` isn't called at login, and the connect topic isn't passed to
   `/client/New`.
-- The `/sound` `environment` var isn't sent (the wire message has no field for it yet).
 - `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
 - `0x00f0` (animate) is sent for map objs and mobs a client holds, its own mob and its
   screen atoms, and again when one comes into view; turfs, areas, images, `client.color`
@@ -179,6 +176,14 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   are unverified.
 - TG's first chat message per ckey has an empty `sequence` and fails to parse in the
   page. That is TG's (`SSchat` starts the counter at null), so dd.exe does the same.
+- `client.MeasureText()` is estimated server-side; DD sends s2c 0x00fc and sleeps the
+  proc until the client's c2s 0x00fc answer. `client.SoundQuery()` (s2c 0x00fd) and the
+  verb-argument resolve messages (c2s 0x0039 / 0x003f) are not implemented.
+- A `/sound` whose `file` is a path or string (not a cached resource) is not sent: DD
+  copies it into the cache first, rustyond prints a `[rustyond]` line instead.
+- `ftp()`, `run()` and `target << file` push the file as an uncompressed whole-file
+  0x009f offer (DD's FileSender layout); not yet checked against a stock DreamSeeker, and
+  icon or savefile values (DD accepts both) print a `[rustyond]` line and send nothing.
 
 Performance: memory keeps growing after MC init (persistent subsystem work), so a long-
 running served TG round hasn't been tried. Profile with `watch_boot.py --profile` and
