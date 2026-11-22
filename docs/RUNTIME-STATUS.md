@@ -87,11 +87,9 @@ VM:
   counted.
 - A probe that includes a `.dmm` must not set `world.maxx`/`maxy`/`maxz`: dd.exe then
   starts with a blank map of default turfs and areas (rustyond too).
-- Compiled overrides of built-in atom vars kept only in a DMB class's built-in value
-  list read as the engine default, except `invisibility`, `luminosity` and
-  `infra_luminosity`, which are read from it (probes `lighting` T9, `visibility` T22).
-  Mob `sight`, `see_in_dark`, `see_invisible` and `see_infrared` come from the DMB mob
-  type table. Not checked on a large-id DMB such as /tg/station.
+- A colour matrix assigned at run time (`A.color = list(...)`) is kept as given; dd.exe
+  reads it back as a 20-number list it refuses writes into ("cannot write to indexed value
+  in this type of list"). rustyond returns a copy on every read.
 - `bound_width`/`bound_height` read 32 whatever `world.icon_size` is (bounds() uses the
   icon size).
 - A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists
@@ -179,16 +177,15 @@ VM:
   icon proc, which change the icon in place as in dd.exe) also changes the overlay;
   dd.exe converts it to an appearance when it is added. `atom.icon = I` takes a copy.
 - Generator values, like lists, objects and vectors, are never freed.
-- Older items, not re-checked against current code: in large-id DMBs (TG) the class
-  overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
-  `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
-  are dropped (a probe needs a DMB with header `rhs >= 516`); glide results assume a
-  32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
+- Older items, not re-checked against current code: glide results assume a 32-pixel
+  `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
+- Bits 11 and 20 of the class flags word (set on tgstation's `/atom`) aren't tied to a
+  var (`docs/dmb-format.md`). The large-id class layout is checked on `tgstation.dmb` and
+  by a unit test, not by a dd.exe probe (no probe compiles to large ids).
 - Worlds built by older compilers load through DD's version gates (classes, strings,
   vars, world block), checked on rewritten 514/515-layout probe worlds and on real GEN 495
-  files, but rustyond still reads past the maptext fields, high flags word, transform and
-  colour matrix of a class record, and DD's GEN-gated appearance quirks (var 0xEB as
-  0xBD above GEN 489) and the root-type pass above GEN 515 aren't modelled.
+  files, but DD's GEN-gated appearance quirks (var 0xEB as 0xBD above GEN 489) and the
+  root-type pass above GEN 515 aren't modelled.
 - A DMB whose line ends were converted to CRLF is refused with a message; dd.exe converts
   it and loads. An even square compile-time view (`"14x14"`) reads back as a number, while
   dd.exe's loader sets `"WxH"` text for it (from the decompiled loader, not probed).

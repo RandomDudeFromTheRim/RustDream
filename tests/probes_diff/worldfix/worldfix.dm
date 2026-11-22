@@ -85,9 +85,15 @@
 	return "[catch_name(/proc/del_num)]|[catch_name(/proc/del_text)]|[catch_name(/proc/del_null)]|[catch_name(/proc/del_list)]|[catch_name(/proc/del_path)]|[catch_name(/proc/del_zero)]"
 
 // time2text "Day" and friends with an explicit zone of 0.
+// Values below one week are an offset from today's UTC midnight, so their date is
+// compared with today's date moved by the same number of days (the check stays
+// independent of the day it runs); a week or more is an absolute time.
 /proc/t6()
 	var/list/out = list()
-	for(var/k in list(864000, 864000 * 2, 864000 * 3, 864000 * 4, 864000 * 5, 864000 * 6, 864000 * 7, 864000 * 400))
+	for(var/k in list(864000, 864000 * 2, 864000 * 3, 864000 * 4, 864000 * 5, 864000 * 6))
+		var/same = time2text(k + 36000, "Day, Month DD YYYY; DDD Mon", 0) == time2text(world.realtime + k, "Day, Month DD YYYY; DDD Mon", 0)
+		out += "[same]; [time2text(k + 36000, "DAY; day; hh:mm:ss", 0)]"
+	for(var/k in list(864000 * 7, 864000 * 400))
 		out += time2text(k + 36000, "Day, Month DD YYYY; DDD Mon; DAY; day; hh:mm:ss", 0)
 	return jointext(out, "|")
 

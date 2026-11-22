@@ -74,90 +74,78 @@ id class_count
 class_count * class entry
 ```
 
-The entry shape depends on the profile. Both give the parser the same fields: name, parent,
-objName, icon, iconState, dir, atom flags word, layer, and the list ids for the class's var
-table, initialized vars, initializer, overrides and own-variable defaults.
-
 DD gates the optional class fields on a **class compat** version: RHS for files whose GEN is
-494..514, LHS otherwise. In DD's order an entry is: ids name, parent, objName, desc, icon,
-iconState; u8 dir; u8 special type (GEN >= 307; `0x0F` then a u32); id text; compat >= 494:
-id maptext and two u16, plus two more u16 at compat >= 508; id suffix; flags (u32 at
-GEN >= 306, else u8) and a second u32 at compat >= 514; ids verbs, procs, initializer,
-initialized vars, var table, and one more id at compat >= 514; f32 layer (GEN >= 267);
-compat >= 500: u8 flag, then 6 f32 when set (transform); compat >= 509: u8 flag, then 20 f32
-when set (colour matrix); id var overrides (GEN >= 306). rustyond reads every file this way
-(`parse_class_generic` in `src/format/layout.rs`); the two 516 profiles below are the byte
-maps that order gives at compat >= 514. A GEN 515 world, or a GEN 514 world with RHS 514,
-has the same entries; a GEN 514 world with RHS 468 has neither maptext nor transform,
-colour, high flags or extra id. `tools/scripts/dmb_rewrite.py` rewrites a world to any of
-these shapes and `tools/scripts/dmb_versions.py` runs the probe suite on dd.exe and
-rustyond with them.
+494..514, LHS otherwise. An entry is, in DD's order (`parse_class` in `src/format/layout.rs`
+reads every profile this way):
 
-### Large 516 profile
-
-A large-id file with class compat >= 514. A fixed **88-byte** entry
-(`0x58`), longer by:
-
-- `+4` when `dmSpecialType` (byte `+0x19`) is `0x0F` (call that `shift`; every offset from
-  `+0x1A` on moves by `shift`),
-- `+24` when the transform flag byte at `+0x52+shift` is non-zero (six floats follow it),
-- `+80` when the colour-matrix flag byte is non-zero. That byte follows the transform floats,
-  so it is at `+0x53+shift` only without a transform.
-
-Entry sizes on tgstation: 88 x 46,160, 112 x 78, 92 x 13, 168 x 1; the walk lands exactly on
-the mobtype count. Fields the parser reads:
-
-| offset (add `shift` from `+0x1A` on) | type | field |
+| field | type | notes |
 |---|---|---|
-| `+0x00` | u32 | name (string id) |
-| `+0x04` | u32 | parent (class id) |
-| `+0x08` | u32 | objName (string id) |
-| `+0x0C` | u32 | description |
-| `+0x10` | u32 | icon (a resource id; it does not index the string table, so don't decode it as a string) |
-| `+0x14` | u32 | iconState (string id) |
-| `+0x18` | u8 | dir |
-| `+0x19` | u8 | dmSpecialType (`0x0F` inserts 4 bytes) |
-| `+0x2E` | u32 | appearance word (high bits `appearance_flags`, low bits animation/mouse); its low byte is the atom flags: `0x01` opacity, `0x02` density |
-| `+0x3E` | u32 | generated initializer proc id |
-| `+0x42` | u32 | **overrides** list id |
-| `+0x46` | u32 | **var_list** (own-variable defaults) list id |
-| `+0x4E` | f32 | layer |
-| `+0x52` / `+0x53` | u8 / u8 | transform / colour-matrix present flags (without a transform) |
-| last 4 bytes (`+0x54` without either block) | u32 | var overrides, read as the class-local var table (usually `0xFFFF` on tgstation) |
+| name, parent, objName, desc, icon, iconState | 6 ids | `icon` is a resource id, not a string id |
+| dir | u8 | |
+| dmSpecialType | u8 | GEN >= 307; `0x0F` is followed by a u32 |
+| text | id | the compiler writes the first letter of the class name when it isn't set (`/obj` has `"o"`) |
+| maptext, maptext_width, maptext_height | id, i16, i16 | compat >= 494 |
+| maptext_x, maptext_y | i16, i16 | compat >= 508 |
+| suffix | id | |
+| flags | u32 (u8 before GEN 306) | the flags word below |
+| flags high word | u32 | compat >= 514 |
+| verbs, procs | ids | |
+| initializer | id | generated proc; its code builds list-valued defaults and runs before `New()` |
+| initialized vars (**overrides**) | id | list: vars-table index + value, repeated |
+| var table (**var_list**) | id | list: pairs `(varsTableIndex, flag)` |
+| (unknown) | id | compat >= 514 |
+| layer | f32 | GEN >= 267 |
+| transform | u8, then 6 f32 when non-zero | compat >= 500; `a..f` |
+| colour matrix | u8, then 20 f32 when non-zero | compat >= 509; the `color` list in list order |
+| overriding vars (**builtin_overrides**) | id | GEN >= 306; list: string id + value, repeated |
 
-(`initialized_vars` is read from the same `+0x42` word as `overrides`.)
+Every class entry carries the full inherited value of these fields (a child of a class with
+a transform has its own transform block), so only the leaf's entry is read for them.
+Older files follow the same order with the gates in the notes column. A GEN 515 world, or
+a GEN 514 world with RHS 514, has the 516 entries; a GEN 514 world with RHS 468 has neither
+maptext nor transform, colour, high flags or extra id. `tools/scripts/dmb_rewrite.py`
+rewrites a world to any of these shapes and `tools/scripts/dmb_versions.py` runs the probe
+suite on dd.exe and rustyond with them; `cargo test` walks every local `.dmb` (probe builds,
+`../tgstation`, `.corpora` GEN 495 worlds) and checks the walk ends on the cache table.
 
-### Narrow 516 profile
+At GEN 516 with class compat 514 an entry is **56 bytes** with small ids and **88 bytes**
+with large ids, plus 4 when `dmSpecialType` is `0x0F`, 24 with a transform and 80 with a
+colour matrix. Large-id offsets: dir `+0x18`, text `+0x1A`, maptext `+0x1E`, maptext sizes
+`+0x22`, suffix `+0x2A`, flags `+0x2E`/`+0x32`, initializer `+0x3E`, overrides `+0x42`,
+var_list `+0x46`, layer `+0x4E`, transform byte `+0x52` (all after `+0x19` move by 4 with the
+`0x0F` special type). Small-id: dir `+0x0C`, text `+0x0E`, flags `+0x1C`/`+0x20`,
+initializer `+0x28`, overrides `+0x2A`, var_list `+0x2C`, layer `+0x30`, transform byte
+`+0x34`. Entry sizes on tgstation: 88 x 46,160, 112 x 78, 92 x 13, 168 x 1; the walk lands
+exactly on the mobtype count.
 
-A narrow file with class compat >= 514. A
-**56-byte** entry, plus 4 when `dmSpecialType == 0x0F` (again `shift`), 24 when the transform
-byte at `+0x34+shift` is set and 80 when the colour-matrix byte after it is set:
+### The flags word
 
-| offset | type | field |
+Found by compiling one override at a time (`DM_DUMP_CLASS`, `docs/DEBUGGING.md`) and checked
+against dd.exe in probe `compiledbuiltins`. Bits of the 64-bit word (low u32, then the high
+u32):
+
+| bits | var | encoding |
 |---|---|---|
-| `+0x00`, `+0x02`, `+0x04` | u16 | name, parent, objName |
-| `+0x06` | u16 | description |
-| `+0x08`, `+0x0A` | u16 | icon (resource id), iconState (string id) |
-| `+0x0C` | u8 | dir |
-| `+0x0D` | u8 | dmSpecialType |
-| `+0x1C+shift` | u32 | atom flags word (`& 0xFF`: opacity/density) |
-| `+0x24+shift` | u16 | verbs id array (not read) |
-| `+0x26+shift` | u16 | procs id array (not read) |
-| `+0x28+shift` | u16 | **initializer**: a generated proc id, not a var table. Its code builds list-valued defaults and must run before `New()` |
-| `+0x2A+shift` | u16 | **overrides** list id |
-| `+0x2C+shift` | u16 | **var_list** (own-variable defaults) list id |
-| `+0x30+shift` | f32 | layer (`/turf` 2.0, `/area` 1.0, `/datum` 0.0) |
-| `+0x34+shift` / `+0x35+shift` | u8 / u8 | transform / colour-matrix flags (the second follows the transform floats) |
-| last 2 bytes (`+0x36+shift` without either block) | u16 | wire_defaults (DD's var overrides): a second defaults list (e.g. `glide_size`) that the network layer sends but object initialisation must not apply |
+| 0 | opacity | |
+| 1 | density | |
+| 2 | (visible) | set while `invisibility` is 0; the value itself is in the overriding vars |
+| 3-5 | (luminosity) | `min(luminosity, 7)`; the value itself is in the overriding vars |
+| 6-7 | gender | 0 neuter, 1 male, 2 female, 3 plural |
+| 8 | mouse_drop_zone | |
+| 12-13 | mouse_opacity | `(value - 1) & 3` |
+| 14-15 | animate_movement | `(value - 1) & 3`, so `-1` and `3` both read 3 and `4` reads 0 |
+| 10 | | set with `animate_movement = 0` |
+| 18 | (override) | set with `override = 1`; the value is in the overriding vars |
+| 21- | appearance_flags | `appearance_flags << 21`, continuing into the high word |
 
-`+0x0E` is text and `+0x1A` suffix (applied like the name); maptext (`+0x10..+0x19`), the
-high flags word (`+0x20`) and the extra id (`+0x2E`) are read past. Narrow records keep
-`var_table` at 0xFFFF and `initialized_vars` equal to `overrides`.
+Bits 11 and 20 are set on tgstation's `/atom` and haven't been tied to a var. Files before
+GEN 318 have one bit (0x400) where later ones store 0xC000; the loader widens it. The net layer
+sends the low word as the appearance flags.
 
 ### Resolving a class's initial variables
 
 Walk the class chain root to leaf; for each class apply its `var_list` pairs, then its
-`overrides`, so a child wins:
+`overrides`, then its overriding vars, so a child wins:
 
 - `var_list`: pairs `(varsTableIndex, flag)` with flag 0 or 1; the value comes from the vars
   table entry (`/obj/five` in a probe has `[67,0, 68,0, 69,0, 70,0, 71,0]`; tgstation's
@@ -166,21 +154,37 @@ Walk the class chain root to leaf; for each class apply its `var_list` pairs, th
   `[51369, 0x20, 2113,  2540, 0x3E, 9491,  6690, 0x2A, 0x3F80, 0]` is
   `abstract_type = /datum/config_entry/keyed_list`, `x = <typepath>`, `cooldown = 1.0`.
   Most tgstation classes have one (37,283 of 46,252).
+- overriding vars: the same shape keyed by the **string id** of a built-in var's name. The
+  compiler puts every compiled built-in var without an entry field here: `luminosity`,
+  `invisibility`, `infra_luminosity`, `plane`, `alpha`, `color` (text), `blend_mode`,
+  `pixel_x/y/z/w`, `render_source`, `render_target`, `vis_flags`, `icon_w`, `icon_z`,
+  `glide_size`, `step_size`, `step_x/y`, `bound_x/y/width/height`, `pixel_step_size`,
+  `screen_loc`, `mouse_over/drag/drop_pointer`, `override`, `filters`, `particles`.
+  tgstation's `/obj/effect/landmark` has `plane = -4, glide_size = 8, invisibility = 101`.
+
+Then the leaf entry's fields: `name` (objName), `desc`, `text`, `suffix`, `maptext` and its
+sizes, `dir` (0 means SOUTH), `layer`, `icon`, `icon_state`, transform, colour matrix and the
+flags-word vars. A mob class's `sight`, `see_infrared`, `see_in_dark` and `see_invisible`
+come from the mob type table.
+
+dd.exe's `initial()` differs from an instance read for three vars: `initial(animate_movement)`
+and `initial(override)` are null, and a mob's `initial(sight)` is the whole sight word
+(`see_infrared` at bit 16 included: 65540 for `sight = 4, see_infrared = 1`).
 
 ## Mob types
 
 ```
 id count
 count * { id class, id key, u8 sight_flags
-           [if sight_flags & 0x80: u32 sight_flags_ex, u8 see_in_dark, u8 see_invisible] }
+           [if sight_flags & 0x80: u32 sight_word, u8 see_in_dark, u8 see_invisible] }
 ```
 
-For an extended entry the effective `sight` is `sight_flags_ex & ~0x80`: the u32 repeats the
-marker byte (`0xBC` there is stock's `0x3C`) and carries the bits above it (`SEE_PIXELS`
-makes `0x184` with `SEE_MOBS`). The `0x80` bit only marks that the extra fields are present.
-Without it DD uses see_in_dark 2 and bit 1 of the byte as see_invisible (rustyond keeps no
-vision for those). BYOND keeps `sight`, `see_in_dark` and `see_invisible` here rather than in
-any class var list.
+Every mob class has an entry. For an extended entry the sight word is `sight_word & ~0x80`:
+the u32 repeats the marker byte and carries the bits above it. `sight` is its low 16 bits and
+`see_infrared` is bit 16. Without the `0x80` marker the word is the byte, see_in_dark is 2 and
+see_invisible is bit 1 of the byte (dd.exe: `sight = 2` reads `see_invisible` 1). see_in_dark
+is a byte (`see_in_dark = 300` reads 44). BYOND keeps these vars here rather than in any
+class var list.
 tgstation has 696 entries. A mob instance's `value` (see Instances) indexes this table.
 
 ## Strings

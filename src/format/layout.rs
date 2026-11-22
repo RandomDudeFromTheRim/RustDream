@@ -152,69 +152,94 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
     }
 }
 
-/// Eye/vision metadata from DMB sub-block 2 (the mob type table). BYOND stores
-/// these built-in vars here rather than in any class var list, so a VM that only
-/// reads class defaults sees an unmaterialised `sight = 0`.
+/// Eye/vision metadata from DMB sub-block 2 (the mob type table), one entry per mob
+/// class. BYOND stores `sight`, `see_infrared`, `see_in_dark` and `see_invisible`
+/// here rather than in any class var list.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MobVision {
-    pub(crate) sight: u32,
+    /// The sight word: `sight` in the low 16 bits, `see_infrared` at bit 16.
+    /// `initial(sight)` reads the whole word (dd.exe: 65540 for `sight = 4`
+    /// with `see_infrared = 1`).
+    pub(crate) word: u32,
     pub(crate) see_in_dark: u8,
     pub(crate) see_invisible: u8,
-    /// Bit 16 of the extended word (probe `visibility` T37).
-    pub(crate) see_infrared: bool,
 }
 
+impl MobVision {
+    pub(crate) fn sight(&self) -> u32 {
+        self.word & 0xFFFF
+    }
+    pub(crate) fn see_infrared(&self) -> u32 {
+        (self.word >> 16) & 1
+    }
+}
+
+/// One class record of the DMB class table, in DD's field order (`docs/dmb-format.md`).
 pub(crate) struct ClassInfo {
     pub(crate) name: u32,
     pub(crate) parent: u32,
     pub(crate) obj_name: u32,
-    /// String ids of the class's `desc`, `text` and `suffix` (0xFFFF: none).
+    /// `desc` (string id, 0xFFFF for none).
     pub(crate) desc: u32,
-    pub(crate) text: u32,
-    pub(crate) suffix: u32,
-    /// The class's compiled appearance word. BYOND stores the high
-    /// `appearance_flags` bits and the low animation/mouse bits together here;
-    /// the net layer needs it for HUD appearances when the runtime never got
-    /// around to materialising those vars on the instance.
-    pub(crate) flags: u32,
-    /// Low byte of the class's atom flags word: 0x01 opacity, 0x02 density.
-    pub(crate) atom_flags: u8,
-    /// The class's `dir` (0 when the entry shape carries none).
-    pub(crate) dir: u8,
     pub(crate) icon: u32,
     pub(crate) icon_state: u32,
+    /// The class's `dir` (0 when the entry shape carries none).
+    pub(crate) dir: u8,
+    /// `text` (string id). The compiler writes the first letter of the name when the
+    /// class doesn't set one.
+    pub(crate) text: u32,
+    /// `maptext` (string id, 0xFFFF for none).
+    pub(crate) maptext: u32,
+    /// `maptext_width`, `maptext_height` (class compat >= 494).
+    pub(crate) maptext_size: Option<(i16, i16)>,
+    /// `maptext_x`, `maptext_y` (class compat >= 508).
+    pub(crate) maptext_offset: Option<(i16, i16)>,
+    /// `suffix` (string id, 0xFFFF for none).
+    pub(crate) suffix: u32,
+    /// The low word of the class flags. Bits: 0x01 opacity, 0x02 density, 0x04
+    /// visible (invisibility 0), 0x38 luminosity capped at 7, 0xC0 gender, 0x100
+    /// mouse_drop_zone, 0x3000 mouse_opacity, 0xC000 animate_movement, 0x40000
+    /// override, and `appearance_flags` from bit 21 on (continuing into `flags_hi`).
+    /// The net layer sends this word as the appearance flags.
+    pub(crate) flags: u32,
+    /// The high word of the class flags (class compat >= 514).
+    pub(crate) flags_hi: u32,
+    /// Low byte of `flags`: 0x01 opacity, 0x02 density.
+    pub(crate) atom_flags: u8,
     pub(crate) layer: f32,
-    pub(crate) var_table: u32,
-    pub(crate) initialized_vars: u32,
+    /// A compiled `transform` (a..f), class compat >= 500.
+    pub(crate) transform: Option<[f32; 6]>,
+    /// A compiled colour-matrix `color`, 20 floats in list order, class compat >= 509.
+    pub(crate) color_matrix: Option<[f32; 20]>,
+    /// The generated initializer proc id: its code builds list-valued defaults and
+    /// runs before `New()`.
     pub(crate) initializer: u32,
-    pub(crate) var_list: u32,
+    /// DD's initialized-vars list: `u32 varsTableIndex` and a DM value, repeated. A
+    /// subclass's assignments to vars declared in DM (`x = 7`).
     pub(crate) overrides: u32,
-    /// Narrow files: the var-overrides list, the record's last id. It holds
-    /// built-in values such as `glide_size` that DD sends on the wire but that are
-    /// not part of the runtime override table. Only the net layer may consult it;
-    /// applying it to object initialization changes map/boot state.
-    pub(crate) wire_defaults: u32,
+    /// DD's var table: pairs `(varsTableIndex, flag)` for the vars the class declares.
+    pub(crate) var_list: u32,
+    /// DD's overriding-vars list: a string id (the built-in var's name) and a DM value,
+    /// repeated. Compiled overrides of built-in vars that have no class entry field
+    /// (`luminosity`, `invisibility`, `plane`, `alpha`, `color`, `pixel_*`,
+    /// `screen_loc`, `glide_size`, `step_size`, ...).
+    pub(crate) builtin_overrides: u32,
     pub(crate) entry_off: usize,
 }
 
-/// One class record in DD's field order (ProtoObjLoad), for every file version.
-/// Fields are gated on the file version (GEN) and on `class_compat`:
-///
-/// | field | present when |
-/// |---|---|
-/// | special-type byte (0x0F escape: u32) | GEN >= 307, else 1 |
-/// | maptext id, two u16 | compat >= 494 |
-/// | two more u16 | compat >= 508 |
-/// | u32 flags (else one byte) | GEN >= 306 |
-/// | high flags u32, extra id after the var table | compat >= 514 |
-/// | layer f32 (else -1) | GEN >= 267 |
-/// | transform flag + 6 f32 | compat >= 500 |
-/// | colour-matrix flag + 20 f32 | compat >= 509 |
-/// | var-overrides id (else none) | GEN >= 306 |
-///
-/// A narrow GEN 516 world with compatibility 514 gets the 56-byte record (plus 4, 24
-/// and 80 for the escape, transform and colour), a large one the 88-byte record.
-fn parse_class_generic(data: &[u8], h: &Header, r: &mut Reader) -> Option<ClassInfo> {
+impl ClassInfo {
+    /// The 64-bit class flags word.
+    pub(crate) fn flags64(&self) -> u64 {
+        u64::from(self.flags) | (u64::from(self.flags_hi) << 32)
+    }
+}
+
+/// One class record in DD's field order. Fields are gated on the file version and on
+/// `class_compat`; ids are two or four bytes wide by the header's large-id flag. At
+/// GEN 516 with class compat 514 this is a 56-byte record in small-id files and an
+/// 88-byte one in large-id files, plus 4 when `dmSpecialType` is 0x0F, 24 with a
+/// transform and 80 with a colour matrix.
+fn parse_class(data: &[u8], h: &Header, r: &mut Reader) -> Option<ClassInfo> {
     let large = h.large;
     let compat = class_compat(h);
     let entry_off = r.p;
@@ -229,24 +254,20 @@ fn parse_class_generic(data: &[u8], h: &Header, r: &mut Reader) -> Option<ClassI
         r.u32();
     }
     let text = r.id(large);
+    let (mut maptext, mut maptext_size, mut maptext_offset) = (0xFFFF, None, None);
     if compat >= 494 {
-        r.id(large); // maptext
-        r.u16();
-        r.u16();
+        maptext = r.id(large);
+        maptext_size = Some((r.u16() as i16, r.u16() as i16));
         if compat >= 508 {
-            r.u16();
-            r.u16();
+            maptext_offset = Some((r.u16() as i16, r.u16() as i16));
         }
     }
     let suffix = r.id(large);
-    let mut flags = if h.vgen >= 306 {
+    let (mut flags, flags_hi) = if h.vgen >= 306 {
         let low = r.u32();
-        if compat >= 514 {
-            r.u32(); // high flags word
-        }
-        low
+        (low, if compat >= 514 { r.u32() } else { 0 })
     } else {
-        r.u8() as u32
+        (u32::from(r.u8()), 0)
     };
     // Files before GEN 318 had one bit where later ones have 0xC000.
     if h.vgen < 318 && flags & 0x400 != 0 {
@@ -255,48 +276,41 @@ fn parse_class_generic(data: &[u8], h: &Header, r: &mut Reader) -> Option<ClassI
     r.id(large); // verbs
     r.id(large); // procs
     let initializer = r.id(large);
-    let initialized_vars = r.id(large);
+    let overrides = r.id(large);
     let var_list = r.id(large);
     if compat >= 514 {
         r.id(large);
     }
     let layer = if h.vgen >= 267 { r.f32() } else { -1.0 };
-    if compat >= 500 && r.u8() != 0 {
-        for _ in 0..6 {
-            r.f32();
-        }
-    }
-    if compat >= 509 && r.u8() != 0 {
-        for _ in 0..20 {
-            r.f32();
-        }
-    }
-    let var_overrides = if h.vgen >= 306 { r.id(large) } else { 0xFFFF };
+    let transform = (compat >= 500 && r.u8() != 0).then(|| std::array::from_fn(|_| r.f32()));
+    let color_matrix = (compat >= 509 && r.u8() != 0).then(|| std::array::from_fn(|_| r.f32()));
+    let builtin_overrides = if h.vgen >= 306 { r.id(large) } else { 0xFFFF };
     if r.p > data.len() {
         return None;
     }
-    // Large files keep the var-overrides list as `var_table` (string-id names),
-    // narrow ones as `wire_defaults` (var-index names), as the net layer reads them.
-    let (var_table, wire_defaults) = if large { (var_overrides, 0xFFFF) } else { (0xFFFF, var_overrides) };
     Some(ClassInfo {
         name,
         parent,
         obj_name,
         desc,
-        text,
-        suffix,
-        flags,
-        atom_flags: flags as u8,
-        dir,
         icon,
         icon_state,
+        dir,
+        text,
+        maptext,
+        maptext_size,
+        maptext_offset,
+        suffix,
+        flags,
+        flags_hi,
+        atom_flags: flags as u8,
         layer,
-        var_table,
-        initialized_vars,
+        transform,
+        color_matrix,
         initializer,
+        overrides,
         var_list,
-        overrides: initialized_vars,
-        wire_defaults,
+        builtin_overrides,
         entry_off,
     })
 }
@@ -309,7 +323,7 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
     }
     let mut out = Vec::with_capacity(n.min(65536));
     for _ in 0..n {
-        out.push(parse_class_generic(data, h, &mut r)?);
+        out.push(parse_class(data, h, &mut r)?);
     }
     Some((out, r.p))
 }
@@ -394,7 +408,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     }
     let mut class_list: Vec<ClassInfo> = Vec::with_capacity(class_count.min(65536));
     for _ in 0..class_count {
-        class_list.push(parse_class_generic(data, h, &mut r)?);
+        class_list.push(parse_class(data, h, &mut r)?);
     }
 
     if debug { eprintln!("[layout] classes_end=0x{:x}", r.p); }
@@ -411,23 +425,21 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         let clazz = r.id(h.large);
         mob_classes.push(clazz);
         r.id(h.large); // key
+        // DD: a byte; with bit 7 set a u32 sight word (its bit 7 cleared) and the
+        // see_in_dark and see_invisible bytes follow. Without it see_in_dark is 2
+        // and see_invisible is bit 1 of the byte (dd.exe: `sight = 2` reads
+        // `see_invisible` 1).
         let sf = r.u8();
-        if sf & 0x80 != 0 {
-            let sight_flags = r.u32();
+        let vision = if sf & 0x80 != 0 {
+            let word = r.u32() & !0x80;
             let see_in_dark = r.u8();
             let see_invisible = r.u8();
-            if let Some(entry) = mob_vision.get_mut(clazz as usize) {
-                *entry = Some(MobVision {
-                    // The u32 repeats the marker byte and carries the bits above
-                    // it (SEE_PIXELS, SEE_THRU, SEE_BLACKNESS). Bit 7 is the
-                    // presence marker, not part of sight: 0xbc is a sight of 0x3c.
-                    // Bit 16 is see_infrared.
-                    sight: sight_flags & !0x80 & !0x1_0000,
-                    see_in_dark,
-                    see_invisible,
-                    see_infrared: sight_flags & 0x1_0000 != 0,
-                });
-            }
+            MobVision { word, see_in_dark, see_invisible }
+        } else {
+            MobVision { word: u32::from(sf), see_in_dark: 2, see_invisible: (sf >> 1) & 1 }
+        };
+        if let Some(entry) = mob_vision.get_mut(clazz as usize) {
+            *entry = Some(vision);
         }
         if r.p > data.len() {
             return None;
@@ -778,8 +790,36 @@ pub(crate) fn compute_layout_from_offsets(
 
 #[cfg(test)]
 mod tests {
-    use super::{class_compat, parse_classes, read_world_settings};
-    use crate::binary::Header;
+    use super::{class_compat, parse_class, parse_classes, read_world_settings};
+    use crate::binary::{Header, Reader};
+
+    /// A GEN 516 class record in DD's order: 56 bytes with small ids, 88 with large
+    /// ones, longer by 4 for a 0x0F special type and by 24 for a transform.
+    fn class_516(large: bool, special: bool, transform: bool) -> Block {
+        let mut b = Block(Vec::new(), large);
+        for id in [10, 11, 12, 13, 14, 15] {
+            b.id(id); // name, parent, objName, desc, icon, icon_state
+        }
+        b.u8(4); // dir
+        if special {
+            b.u8(0x0F).u32(7);
+        } else {
+            b.u8(1);
+        }
+        b.id(16).id(17).u16(64).u16(48).u16(0xFFFB).u16(6).id(18); // text, maptext, sizes, suffix
+        b.u32(0x0100_515B).u32(1); // flags, high flags
+        for id in [19, 20, 21, 22, 23, 24] {
+            b.id(id); // verbs, procs, initializer, initialized vars, var table, extra
+        }
+        b.u32(5.0f32.to_bits()).u8(u8::from(transform));
+        if transform {
+            for _ in 0..6 {
+                b.u32(1.0f32.to_bits());
+            }
+        }
+        b.u8(0).id(25); // no colour matrix, overriding vars
+        b
+    }
 
     /// One class record laid out for `h`, with the optional fields DD's gates admit.
     /// Ids count up from 1 in record order so every read can be traced to its slot.
@@ -868,8 +908,7 @@ mod tests {
                     assert_eq!((c.dir, c.flags, c.atom_flags), (4, 0x0402, 2));
                     assert_eq!((c.initializer, c.overrides, c.var_list), (11 + k, 12 + k, 13 + k));
                     assert_eq!(c.layer, 3.5);
-                    let overrides = if large { c.var_table } else { c.wire_defaults };
-                    assert_eq!(overrides, 77);
+                    assert_eq!(c.builtin_overrides, 77);
                 }
             }
         }
@@ -892,6 +931,27 @@ mod tests {
         let (classes, at) = parse_classes(&b.0, &h, 0).unwrap();
         assert_eq!(at, b.0.len());
         assert_eq!(classes[0].flags, 0xC400);
+    }
+
+    #[test]
+    fn class_records_516_both_widths() {
+        for (large, base) in [(false, 56), (true, 88)] {
+            let h = Header { vgen: 516, lhs: 516, rhs: 516, large, ..Header::default() };
+            for (special, transform) in [(false, false), (true, false), (false, true)] {
+                let b = class_516(large, special, transform);
+                let mut r = Reader::new(&b.0, 0);
+                let c = parse_class(&b.0, &h, &mut r).unwrap();
+                let size = base + if special { 4 } else { 0 } + if transform { 24 } else { 0 };
+                assert_eq!(r.p, size, "large={large} special={special} transform={transform}");
+                assert_eq!((c.name, c.parent, c.obj_name, c.desc, c.icon, c.icon_state), (10, 11, 12, 13, 14, 15));
+                assert_eq!((c.dir, c.text, c.maptext, c.suffix), (4, 16, 17, 18));
+                assert_eq!((c.maptext_size, c.maptext_offset), (Some((64, 48)), Some((-5, 6))));
+                assert_eq!((c.flags, c.flags_hi, c.atom_flags), (0x0100_515B, 1, 0x5B));
+                assert_eq!((c.initializer, c.overrides, c.var_list, c.builtin_overrides), (21, 22, 23, 25));
+                assert_eq!(c.layer, 5.0);
+                assert_eq!(c.transform, transform.then_some([1.0; 6]));
+            }
+        }
     }
 
     /// Little-endian writer for synthetic world blocks.

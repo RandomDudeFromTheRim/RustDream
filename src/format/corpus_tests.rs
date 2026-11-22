@@ -86,10 +86,9 @@ fn every_local_dmb_walks_to_the_cache_table() {
             for (i, c) in l.class_list.iter().enumerate() {
                 let _ = writeln!(
                     dump,
-                    "{i} name={} parent={} obj={} flags={:x} atom={:x} dir={} icon={} state={} layer={} vt={} iv={} init={} vl={} ov={} wd={}",
+                    "{i} name={} parent={} obj={} flags={:x} atom={:x} dir={} icon={} state={} layer={} init={} vl={} ov={} bo={}",
                     c.name, c.parent, c.obj_name, c.flags, c.atom_flags, c.dir, c.icon, c.icon_state,
-                    c.layer, c.var_table, c.initialized_vars, c.initializer, c.var_list, c.overrides,
-                    c.wire_defaults
+                    c.layer, c.initializer, c.var_list, c.overrides, c.builtin_overrides
                 );
             }
         }

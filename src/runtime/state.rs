@@ -2125,6 +2125,9 @@ pub(crate) struct Vm<'a> {
     /// Matrix procs mutate in place, so this object must be copied before any
     /// write or one atom's `transform.Scale()` would change every atom.
     pub(crate) shared_transform: Cell<u32>,
+    /// End of the shared class matrices: object ids `shared_transform..end` are the
+    /// identity and each class's compiled `transform`, all copied before a write.
+    pub(crate) shared_transform_end: u32,
     /// Interned string id of the atom `transform` var, whose value is copied on
     /// read like BYOND's built-in matrix-valued vars.
     pub(crate) transform_id: u32,
