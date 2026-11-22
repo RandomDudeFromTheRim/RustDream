@@ -73,11 +73,11 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 203 passed; 4 pre-existing flaky loopback socket tests failed |
-| Differential suite (`run_diff.ps1`) | `checks=2215 PASS=2163 FAIL=1 N-A=51` (fresh oracles, 2026-11-22, fix/contrib-vm). The FAIL is the pre-existing `worldstate sleep_order`. N/A is 49 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 216 passed (fix/runtime-icons, 2026-11-22) |
+| Differential suite (`run_diff.ps1`) | `checks=2252 PASS=2200 FAIL=1 N-A=51` (fresh oracles, 2026-11-22, integrate/visuals). The FAIL is the pre-existing `worldstate sleep_order`. N/A is 49 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=441` of 509 tests run (25 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
-| Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines |
+| Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals) |
 
 ## What works
 
@@ -139,6 +139,13 @@ VM:
   one, BLIND together with SEE_MOBS|SEE_OBJS|SEE_TURFS, and SEE_MOBS/OBJS/TURFS viewers()
   in the dark. Light sources farther away than the brightest one near the view are not
   counted.
+- Client vision: the `0x0007` vision fields (sight, see_in_dark, see_invisible,
+  client.pixel_*) follow `client.mob` live, and the map cache follows the eye
+  (`0x0014`), both matched byte for byte with dd.exe by `tests/live/check_vision.py`.
+  Not done: client.eye on another atom (eye kind 0), perspective, lazy_eye, and DD's
+  smaller movable window. TG lighting on a joined human is not yet compared with
+  dd.exe (the 0x0007 vision fields don't gate it: see_invisible 25 still shows
+  INVISIBILITY_LIGHTING 20 objects).
 - A probe that includes a `.dmm` must not set `world.maxx`/`maxy`/`maxz`: dd.exe then
   starts with a blank map of default turfs and areas (rustyond too).
 - A colour matrix assigned at run time (`A.color = list(...)`) is kept as given; dd.exe
@@ -238,12 +245,16 @@ VM:
   4% of pixels differ in the `tests/probes_icon/turnmap` measurements (more at 30 and 45
   degrees), and each such call prints a `[rustyond]` diagnostic. Right angles, odd sizes
   included, are exact, and `Turn(angle, 1)` gives the same pixels as `Turn(angle)` in both.
-- `ICON_OVERLAY`/`ICON_UNDERLAY` of a translucent source over a translucent or opaque
-  pixel round some channels one step differently from dd.exe (no single integer or float
-  formula tried fits every measured pixel; `iconproc` T37 keeps the offsets that agree).
-- An `/icon` added to `overlays` is held by reference, so a later `I.Blend()` (or any
-  icon proc, which change the icon in place as in dd.exe) also changes the overlay;
-  dd.exe converts it to an appearance when it is added. `atom.icon = I` takes a copy.
+- A run-time `/icon` an appearance uses (`atom.icon = I`, an image's icon, `overlays += I`)
+  becomes a cache file, and the clients get it as a rendered DMI (resource kind 3) declared
+  with an incremental `0x000e` before the appearance. The engine sends a short DDMI
+  operation string instead when the icon's operations fit (IconMath::SaveIcon,
+  IconOpString::Write) and the client replays it; rustyond does not build those strings,
+  and `length()`/`md5()` of such a cache file use the one-state reference form
+  `fcopy_rsc` already had, not the engine's operation string. What is drawn is the same.
+- A Blend that grows a 1-frame state to the other icon's frame count takes one state flag
+  bit from the other icon in the engine (FUN_10095880; not identified); rustyond copies
+  frame delays cyclically and leaves the flags alone.
 - Generator values, like lists, objects and vectors, are never freed. An object nothing
   refers to is not collected either: dd.exe deletes a new mob with no loc and no
   reference (`tests/live/client_new.py` case d), rustyond keeps it.
@@ -314,9 +325,10 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   sends them lazily for any proc in a sent appearance's verbs, so a plain `/client/proc`
   with no category, added at runtime, can't be invoked here (TG's admin verbs all set
   a category, so they work).
-- Overlays and underlays reach the client for map atoms only: screen objects and the
-  live player mob still send empty lists. Overlay ids are never recycled (appearance
-  values are never freed).
+- Overlay and underlay bodies carry fewer vars than atom records: no maptext,
+  luminosity, glide_size, filters or icon_w/icon_z (`wire.rs` `appearance_value_body`
+  has its own filler). Overlay ids are never recycled (appearance values are never
+  freed).
 - Reading `transform` hands out the stored matrix, not a copy, so editing it changes the
   atom or mutable appearance (lowprio T4, overlays T61). Overlay snapshots keep their own
   copy.

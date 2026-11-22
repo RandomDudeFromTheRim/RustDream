@@ -40,7 +40,7 @@ mod vis;
 mod walk;
 
 pub(crate) use state::*;
-pub(crate) use lists::Assoc;
+pub(crate) use lists::{Assoc, Lists};
 pub(crate) use lifecycle::BanVerdict;
 pub(crate) use execute::{local_utc_offset_hours, params_decode};
 pub(crate) use text::ckey;

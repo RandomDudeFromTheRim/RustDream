@@ -273,6 +273,15 @@ pub(crate) fn spread_light(reach: i32, sources: &[(i32, i32, f32)], opaque: impl
     light
 }
 
+/// A mob's vision vars as DM reads them (`Vm::mob_vision_vars`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MobVisionVars {
+    pub sight: f32,
+    pub see_in_dark: f32,
+    pub see_invisible: f32,
+    pub see_infrared: f32,
+}
+
 /// What a centre can see with.
 #[derive(Clone, Copy)]
 struct Sight {
@@ -429,6 +438,24 @@ impl Vm<'_> {
         // A value set at run time is a field. A compiled one is in the DMB mob type
         // table (inherited); without either the engine defaults are see_in_dark 2,
         // see_invisible 0, sight 0 (dd.exe, probe `viewrules` T30).
+        let vars = self.mob_vision_vars(id);
+        let sight = vars.sight as i32;
+        Sight {
+            see_in_dark: vars.see_in_dark,
+            see_invisible: vars.see_invisible,
+            thru: sight & SEE_THRU != 0,
+            blind: sight & BLIND != 0,
+            flags: sight,
+            infrared: vars.see_infrared != 0.0,
+        }
+    }
+
+    /// A mob's `sight`, `see_in_dark`, `see_invisible` and `see_infrared` as DM
+    /// reads them. A value set at run time is a field. A compiled one is in the
+    /// DMB mob type table (inherited); without either the engine defaults are
+    /// see_in_dark 2, see_invisible 0, sight 0 (dd.exe, probe `viewrules` T30).
+    /// view() and the client's `0x0007` vision block both read these.
+    pub(crate) fn mob_vision_vars(&self, id: u32) -> MobVisionVars {
         let table = self.mob_vision_of(id);
         let var = |name: &str, compiled: Option<u32>, default: f32| {
             self.field_by_name(Val::object(id), name)
@@ -437,14 +464,11 @@ impl Vm<'_> {
                 .or(compiled.map(|c| c as f32))
                 .unwrap_or(default)
         };
-        let sight = var("sight", table.map(|t| t.sight()), 0.0) as i32;
-        Sight {
+        MobVisionVars {
+            sight: var("sight", table.map(|t| t.sight()), 0.0),
             see_in_dark: var("see_in_dark", table.map(|t| u32::from(t.see_in_dark)), 2.0),
             see_invisible: var("see_invisible", table.map(|t| u32::from(t.see_invisible)), 0.0),
-            thru: sight & SEE_THRU != 0,
-            blind: sight & BLIND != 0,
-            flags: sight,
-            infrared: var("see_infrared", table.map(|t| t.see_infrared()), 0.0) != 0.0,
+            see_infrared: var("see_infrared", table.map(|t| t.see_infrared()), 0.0),
         }
     }
 

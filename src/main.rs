@@ -111,7 +111,7 @@ fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::se
     let mut seen: HashSet<u32> = HashSet::new();
     let mut push = |id: u32, kind: u8, name: String, data: Vec<u8>| {
         if seen.insert(id) {
-            out.push(net::server::ResourceFile { id, kind, name, data });
+            out.push(net::server::ResourceFile { id, kind, name, data: data.into() });
         }
     };
     let mut push_key = |key: (u32, u8)| {
@@ -560,7 +560,7 @@ fn sync_player_identities(
         };
         let dir = vm.field_by_name(mob, "dir")
             .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
-        let Some(body) = net::wire::live_mob_appearance(vm, resources, mob.data, appid, dir) else {
+        let Some(body) = server.own_mob_body(vm, resources, mob.data, appid, dir) else {
             continue;
         };
         server.set_player_identity(connection, mob.data, appid, &body);
@@ -1058,9 +1058,21 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// Apply VM map/appearance mutations to the long-lived wire scene. This is the
 /// only path that patches geometry after boot; it never rescans the VM into a
 /// full `WireWorld`.
+///
+/// Every network pass starts here or in `flush_outbound` (the login path
+/// declares on its own first), and both start by declaring the run-time icons
+/// the VM queued when it assigned them (`Vm::appearance_icon`), so no build in
+/// the pass names one without an ordinal. Only a build that converts an icon
+/// itself can still miss; a map record built so is journaled again
+/// (`net::server::map_body`) and rebuilt here once, after a second declaration.
 fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
-    let mutations = vm.take_map_mutations();
-    if !mutations.is_empty() {
+    for _ in 0..2 {
+        server.declare_vm_resources(vm);
+        let mutations = vm.take_map_mutations();
+        if mutations.is_empty() {
+            break;
+        }
+        let missed = vm.icon_store.missed_ordinals();
         let trace = net::trace("map");
         for mutation in mutations {
             if trace {
@@ -1070,6 +1082,9 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
             // detachment and repeated moves all converge on the current state;
             // an arrow-key move's own frames are skipped there, not here.
             server.apply_map_mutation(vm, mutation);
+        }
+        if vm.icon_store.missed_ordinals() == missed {
+            break;
         }
     }
     server.flush_object_deltas();
@@ -1081,6 +1096,8 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    // Opens a network pass when no map flush ran first (`flush_map_mutations`).
+    server.declare_vm_resources(vm);
     // After the map flush, so the clients hold the records the frames name.
     server.send_animations(vm, vm.take_animations());
     let trace = net::trace("ui");
@@ -3240,7 +3257,7 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
@@ -3470,6 +3487,18 @@ fn run() {
                     config.verb_frames.len()
                 );
                 let addr = config.listen;
+                // Run-time icons boot already put on the map join the login
+                // resource list, so the snapshot can name them.
+                for (id, data) in vm.icon_store.take_client_pending() {
+                    let mut file = net::server::ResourceFile::new("", data);
+                    file.kind = 3;
+                    let ordinal = config.resources.iter().position(|r| r.id == file.id)
+                        .unwrap_or_else(|| {
+                            config.resources.push(file);
+                            config.resources.len() - 1
+                        });
+                    vm.icon_store.set_client_ordinal(id, ordinal as u32);
+                }
                 let wire_resources = config.resources.clone();
                 let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
                 eprintln!(
@@ -3635,6 +3664,7 @@ fn run() {
                                     pending_force_routes.push((client, mob));
                                 }
                             }
+                            server.declare_vm_resources(&vm);
                             // Generate the HUD before releasing the world burst:
                             // `set_vm_player` can send it immediately. Its ids
                             // must continue the current world snapshot.
@@ -3846,7 +3876,7 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,

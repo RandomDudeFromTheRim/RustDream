@@ -37,19 +37,56 @@
 	blend_mode = BLEND_MULTIPLY
 	layer = 11
 
+// The player has no icon of its own: what it shows is built from overlays and
+// an underlay, as /tg/station builds a human's body (the client's own mob
+// record carries its overlay lists).
 /mob/player
-	icon = 'live.dmi'
-	icon_state = "player"
+	icon = null
+
+// A small solid square from live.dmi, scaled and offset so stacked overlays
+// stay visible on the solid-colour test icons.
+proc/part(state, scale, dx, dy, layer = FLOAT_LAYER)
+	var/image/I = image('live.dmi', icon_state = state, layer = layer)
+	I.transform = matrix() * scale
+	I.pixel_x = dx
+	I.pixel_y = dy
+	return I
 
 /mob/player/Login()
 	..()
-	loc = locate(5, 5, 1)
+	loc = locate(5, 6, 1)
 	plane = 3
+	underlays += part("box", 0.9, 0, 0)
+	overlays += part("player", 0.5, -6, -6)
+	overlays += part("npc", 0.4, 7, 5)
+	// Screen objects: one built from overlays, one whose appearance is copied
+	// from an overlaid atom (TG's character preview copies a dummy mob).
+	var/obj/screen_part/S = new
+	S.screen_loc = "1,1"
+	S.overlays += part("player", 0.5, 8, 8)
+	S.underlays += part("npc", 0.75, 0, 0)
+	client.screen += S
+	var/obj/model = new
+	model.icon = 'live.dmi'
+	model.icon_state = "box"
+	model.overlays += part("player", 0.5, -8, 8)
+	model.overlays += part("npc", 0.25, 8, -8)
+	var/obj/screen_part/C = new
+	C.appearance = model.appearance
+	C.screen_loc = "2,1"
+	client.screen += C
 	world.log << "LAYERS: login plane=[plane] at [x],[y],[z]"
 	// A filter added after login reaches the client only if the change is
-	// journaled.
+	// journaled; so must overlays added later, and a screen object's move.
 	spawn(3)
 		lower_box.filters += filter(type = "outline", size = 2, color = "#ff0000")
+		overlays += part("box", 0.3, -8, 9)
+		S.overlays += part("box", 0.25, -8, -8)
+		C.screen_loc = "3,1"
+
+/obj/screen_part
+	icon = null
+	layer = 20
 
 var/global/obj/box/lower_box
 

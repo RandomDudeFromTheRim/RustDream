@@ -1,0 +1,67 @@
+// Run-time /icon objects on the map, the way /tg/station draws human legs
+// (carbon_update_icons.dm, /obj/item/bodypart/leg/handle_masking): a 1-dir
+// state blended with a 4-dir mask (ICON_MULTIPLY), put on a new /image that
+// becomes a mob overlay. The client must be sent the blended icon as a
+// resource before the overlay's appearance names it. Run by
+// check_layers.ps1 -Fixture runtimeicon.
+#include "layers.dmf"
+
+/world
+	name = "Runtime Icon Test"
+	maxx = 19
+	maxy = 19
+	view = 4
+	turf = /turf/floor
+	mob = /mob/player
+
+/turf/floor
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/obj/box
+	icon = 'live.dmi'
+	icon_state = "box"
+
+/mob/player
+	icon = 'live.dmi'
+	icon_state = "npc"
+
+/proc/masked(state)
+	var/icon/I = icon('live.dmi', state)
+	I.Blend(icon('runtimeicon_mask.dmi', "right_leg"), ICON_MULTIPLY)
+	return I
+
+/mob/legs
+	icon = 'live.dmi'
+	icon_state = "npc"
+
+/mob/legs/New()
+	..()
+	var/image/leg = new(src)
+	leg.icon = masked("player")
+	leg.layer = FLOAT_LAYER
+	overlays += leg
+
+// One mob with the masked overlay exists at boot, one is made at login, and an
+// obj gets a masked icon after login (an incremental resource-list entry);
+// a second obj gets one through its vars list. The
+// player's own overlays are not used: they travel in its own appearance record.
+/world/New()
+	..()
+	var/mob/legs/M = new(locate(4, 5, 1))
+	M.dir = NORTH
+
+/mob/player/Login()
+	..()
+	loc = locate(5, 5, 1)
+	new /mob/legs(locate(5, 6, 1))
+	// A client image with a run-time icon made now: the icon must reach the
+	// client in the same pass as the image.
+	client.images += image(masked("box"), locate(4, 4, 1))
+	world.log << "RUNTIMEICON: login at [x],[y],[z]"
+	spawn(3)
+		var/obj/box/B = new(locate(6, 5, 1))
+		B.icon = masked("box")
+		B.dir = EAST
+		var/obj/box/C = new(locate(6, 4, 1))
+		C.vars["icon"] = masked("npc")

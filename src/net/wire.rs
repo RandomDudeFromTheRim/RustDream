@@ -13,7 +13,6 @@ use super::appearance::{
 };
 use super::bytes::Writer;
 use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
-use super::resource::res_id;
 use super::server::ResourceFile;
 use super::world;
 use crate::format::MobVision;
@@ -176,7 +175,7 @@ pub struct WireWorld {
     /// The eye's `glide_size` (TG: 8.0, minimal world: 0.0).
     pub glide_size: f32,
     /// The mob's `sight` mask (minimal world: 0, stock TG: 0x3c).
-    pub sight: u8,
+    pub sight: u32,
     /// The mob's `see_in_dark`, the vision block's first payload byte.
     pub see_in_dark: u8,
     /// The mob's `see_invisible`, the vision block's second payload byte.
@@ -184,8 +183,13 @@ pub struct WireWorld {
     /// The player's `appearance_flags` for the initial frame: the same word its
     /// `0x0026` record carries (minimal world 0x86, stock TG 0x60200000).
     pub eye_flags: u32,
-    /// VM appearance value -> appid of its overlay body (see `LiveOverlays`).
-    pub layered_appids: HashMap<u32, u32>,
+    /// VM appearance value -> appid of its overlay body and the value's layer
+    /// (see `LiveOverlays`). Both are fixed for a value.
+    pub layered_appids: HashMap<u32, (u32, f32)>,
+    /// The appid an overlay value's last body went out under while it missed
+    /// a run-time icon ordinal; that user is released when the value is
+    /// interned again.
+    pub layered_missed: HashMap<u32, u32>,
 }
 
 /// The eye/vision values a `0x0007` frame carries.
@@ -194,12 +198,147 @@ pub struct EyeState {
     pub eye_flags: u32,
     pub see_in_dark: u8,
     pub see_invisible: u8,
-    pub sight: u8,
+    /// `client.mob`'s sight word: `sight` (0..=65535) in the low 16 bits,
+    /// `see_infrared` at bit 16.
+    pub sight: u32,
     pub view_mode: u8,
     pub glide_size: f32,
     /// `client.pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`: the vision block's
     /// view offset (sub 0x10 carries x/y, sub 0x20 all four).
     pub pixel: [i16; 4],
+}
+
+/// What the engine last sent one client in the vision part of `0x0007`
+/// (flag 0x20 and the 0x80 sub-block). DD keeps this per link and diffs the
+/// client's mob against it on every map tick, so a mid-session change of
+/// `sight`, `see_in_dark`, `see_invisible` or `client.pixel_*` goes out in the
+/// next `0x0007`, with or without movement (byond-re 101e4d00, reset in
+/// ClearLink 101c7f60). A new mob does not reset it; its values are diffed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisionSent {
+    sight: u32,
+    see_in_dark: u8,
+    see_invisible: u8,
+    /// `None` until the first frame: a new link marks the pixel offset dirty.
+    pixel: Option<[i16; 4]>,
+    /// Force bits a fresh link sets: 1 sight, 2 see_in_dark, 4 see_invisible.
+    force: u8,
+}
+
+impl Default for VisionSent {
+    fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+impl VisionSent {
+    /// The state of a new link: sight 0, see_in_dark 2, see_invisible 0, with
+    /// all three forced so the first frame carries each of them.
+    pub fn fresh() -> Self {
+        Self { sight: 0, see_in_dark: 2, see_invisible: 0, pixel: None, force: 7 }
+    }
+
+    /// The fields of `eye` the next `0x0007` must carry.
+    pub fn delta(&self, eye: &EyeState) -> VisionDelta {
+        VisionDelta {
+            sight: (self.force & 1 != 0 || self.sight != eye.sight).then_some(eye.sight),
+            see_in_dark: (self.force & 2 != 0 || self.see_in_dark != eye.see_in_dark)
+                .then_some(eye.see_in_dark),
+            see_invisible: (self.force & 4 != 0 || self.see_invisible != eye.see_invisible)
+                .then_some(eye.see_invisible),
+            pixel: (self.pixel != Some(eye.pixel)).then_some(eye.pixel),
+            bounds: false,
+            view_origin_sent: None,
+        }
+    }
+
+    /// Record that `delta` went out.
+    pub fn commit(&mut self, delta: &VisionDelta) {
+        if let Some(sight) = delta.sight {
+            self.sight = sight;
+            self.force &= !1;
+        }
+        if let Some(v) = delta.see_in_dark {
+            self.see_in_dark = v;
+            self.force &= !2;
+        }
+        if let Some(v) = delta.see_invisible {
+            self.see_invisible = v;
+            self.force &= !4;
+        }
+        if let Some(pixel) = delta.pixel {
+            self.pixel = Some(pixel);
+        }
+    }
+}
+
+/// The vision fields one `0x0007` carries; `None` leaves a field out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VisionDelta {
+    /// Flag 0x20 (u8) below 0x100, else sub 0x04 (u32).
+    pub sight: Option<u32>,
+    /// Sub 0x01.
+    pub see_in_dark: Option<u8>,
+    /// Sub 0x02.
+    pub see_invisible: Option<u8>,
+    /// Subs 0x10 (x, y) and 0x20 (x, y, w, z).
+    pub pixel: Option<[i16; 4]>,
+    /// Sub 0x40, the eye bounds; only in a frame with the eye block.
+    pub bounds: bool,
+    /// The view origin this client was last sent. A movement frame adds
+    /// 0x08/0x10 for an axis whose origin differs (dd.exe, the
+    /// `check_vision.py` walk: 0x0b frames once the origin leaves 0).
+    pub view_origin_sent: Option<(u16, u16)>,
+}
+
+impl VisionDelta {
+    pub fn is_empty(&self) -> bool {
+        self.sight.is_none() && self.see_in_dark.is_none() && self.see_invisible.is_none()
+            && self.pixel.is_none() && !self.bounds
+    }
+
+    /// The `0x0007` flag bits this delta adds (0x20, 0x80).
+    fn flags(&self) -> u8 {
+        let narrow = self.sight.is_some_and(|s| s < 0x100);
+        (if narrow { 0x20 } else { 0 }) | (if self.sub() != 0 { 0x80 } else { 0 })
+    }
+
+    fn sub(&self) -> u8 {
+        let wide = self.sight.is_some_and(|s| s >= 0x100);
+        let mut sub = 0;
+        if self.see_in_dark.is_some() { sub |= 0x01; }
+        if self.see_invisible.is_some() { sub |= 0x02; }
+        if wide { sub |= 0x04; }
+        if self.pixel.is_some() { sub |= 0x30; }
+        if self.bounds { sub |= 0x40; }
+        sub
+    }
+
+    /// Flag 0x20's payload: the sight byte, when it fits one.
+    fn write_sight(&self, w: &mut Writer) {
+        if let Some(sight) = self.sight.filter(|&s| s < 0x100) {
+            w.u8(sight as u8);
+        }
+    }
+
+    /// The 0x80 sub-block, `bounds` being the eye bounds' far corner.
+    fn write_sub(&self, w: &mut Writer, bounds: (u16, u16)) {
+        let sub = self.sub();
+        if sub == 0 {
+            return;
+        }
+        w.u8(sub);
+        if let Some(v) = self.see_in_dark { w.u8(v); }
+        if let Some(v) = self.see_invisible { w.u8(v); }
+        if let Some(sight) = self.sight.filter(|&s| s >= 0x100) { w.u32le(sight); }
+        if let Some([px, py, pw, pz]) = self.pixel {
+            w.u16le(px as u16).u16le(py as u16);
+            w.u16le(px as u16).u16le(py as u16).u16le(pw as u16).u16le(pz as u16);
+        }
+        if self.bounds {
+            w.u16le(0).u16le(0).u16le(bounds.0).u16le(bounds.1);
+        }
+    }
 }
 
 /// One live `/client/screen` entry, ready for an `0x0076` record.
@@ -366,18 +505,21 @@ struct Builder<'a, 'b> {
     default_turf_instance: Option<u32>,
     /// Overlay appearance bodies (without their id) already given an appid.
     layered_bodies: HashMap<Vec<u8>, u32>,
-    /// VM appearance value -> the appid its overlay body went out under.
-    layered_values: HashMap<u32, u32>,
+    /// VM appearance value -> the appid its overlay body went out under, and
+    /// its layer.
+    layered_values: HashMap<u32, (u32, f32)>,
 }
 
 impl OverlaySink for Builder<'_, '_> {
-    fn known(&self, value: u32) -> Option<u32> {
+    fn known(&self, value: u32) -> Option<(u32, f32)> {
         self.layered_values.get(&value).copied()
     }
 
-    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32 {
+    fn intern(&mut self, value: u32, body: Vec<u8>, layer: f32, keep: bool) -> u32 {
         let appid = self.intern_layered(body);
-        self.layered_values.insert(value, appid);
+        if keep {
+            self.layered_values.insert(value, (appid, layer));
+        }
         appid
     }
 }
@@ -386,10 +528,12 @@ impl OverlaySink for Builder<'_, '_> {
 /// value is immutable, so its body is built and interned once and later records
 /// find it by the value's id.
 pub trait OverlaySink {
-    /// The appid appearance value `value` already went out under.
-    fn known(&self, value: u32) -> Option<u32>;
-    /// Intern `body` (built with id 0) for appearance value `value`; returns its appid.
-    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32;
+    /// The appid appearance value `value` already went out under, with its layer.
+    fn known(&self, value: u32) -> Option<(u32, f32)>;
+    /// Intern `body` (built with id 0) for appearance value `value`; returns its
+    /// appid. `keep` is false for a body that names a run-time icon without
+    /// an ordinal yet: it goes out, but the value is built again next time.
+    fn intern(&mut self, value: u32, body: Vec<u8>, layer: f32, keep: bool) -> u32;
 }
 
 /// The live scene's `OverlaySink`. Each appearance value holds one user of its
@@ -400,19 +544,38 @@ pub struct LiveOverlays<'w> {
     pub world: &'w mut WireWorld,
     /// Ids interning recycled from another body: clients must take them again.
     pub recycled: Vec<u32>,
+    /// Values interned with `keep` false: known for this sink's lifetime only,
+    /// so one build does not make the same body twice.
+    pub passing: HashMap<u32, (u32, f32)>,
+}
+
+impl<'w> LiveOverlays<'w> {
+    pub fn new(world: &'w mut WireWorld) -> Self {
+        Self { world, recycled: Vec::new(), passing: HashMap::new() }
+    }
 }
 
 impl OverlaySink for LiveOverlays<'_> {
-    fn known(&self, value: u32) -> Option<u32> {
+    fn known(&self, value: u32) -> Option<(u32, f32)> {
         self.world.layered_appids.get(&value).copied()
+            .or_else(|| self.passing.get(&value).copied())
     }
 
-    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32 {
+    fn intern(&mut self, value: u32, body: Vec<u8>, layer: f32, keep: bool) -> u32 {
         let (appid, _, recycled) = self.world.intern_appearance(body);
         if recycled {
             self.recycled.push(appid);
         }
-        self.world.layered_appids.insert(value, appid);
+        let stale = if keep {
+            self.world.layered_appids.insert(value, (appid, layer));
+            self.world.layered_missed.remove(&value)
+        } else {
+            self.passing.insert(value, (appid, layer));
+            self.world.layered_missed.insert(value, appid)
+        };
+        if let Some(stale) = stale {
+            self.world.release_appearance(stale);
+        }
         appid
     }
 }
@@ -717,16 +880,38 @@ pub fn eye_state_for_vm(vm: &Vm<'_>, id: u32, view_mode: u8) -> Option<EyeState>
     if slot.class_id == crate::runtime::DELETED_CLASS {
         return None;
     }
+    drop(objects);
+    let vision = live_vision(vm, id);
     Some(EyeState {
         eye_flags: eye_flags(vm, id),
-        see_in_dark: eye_number(vm, id, "see_in_dark", 2.0) as u8,
-        see_invisible: eye_number(vm, id, "see_invisible", 0.0) as u8,
-        sight: eye_number(vm, id, "sight", 0.0) as u8,
+        see_in_dark: vision.see_in_dark,
+        see_invisible: vision.see_invisible,
+        sight: vision.sight,
         view_mode,
         glide_size: eye_number(vm, id, "glide_size", 0.0),
         // The caller fills the bound client's offset.
         pixel: [0; 4],
     })
+}
+
+/// The live vision values of `client.mob` as the engine stores them: `sight`
+/// clamped to 0..=65535 and truncated, with `see_infrared` as bit 16;
+/// `see_in_dark` and `see_invisible` clamped to 0..=255 and truncated
+/// (byond-re: the mob var writer 10175b20, FloatTou1c 1024ba50).
+pub struct LiveVision {
+    pub sight: u32,
+    pub see_in_dark: u8,
+    pub see_invisible: u8,
+}
+
+pub fn live_vision(vm: &Vm<'_>, mob: u32) -> LiveVision {
+    let vars = vm.mob_vision_vars(mob);
+    let clamp = |v: f32, max: f32| if v.is_finite() { v.clamp(0.0, max) as u32 } else if v > 0.0 { max as u32 } else { 0 };
+    LiveVision {
+        sight: clamp(vars.sight, 65535.0) | if vars.see_infrared != 0.0 { 0x1_0000 } else { 0 },
+        see_in_dark: clamp(vars.see_in_dark, 255.0) as u8,
+        see_invisible: clamp(vars.see_invisible, 255.0) as u8,
+    }
 }
 
 fn text_any(vm: &Vm<'_>, id: u32, name: &str) -> String {
@@ -877,7 +1062,7 @@ fn filter_color_matrix(vm: &Vm<'_>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
 
 fn filter_icon(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, default: u32) -> u32 {
     match field_any(vm, id, "icon") {
-        Some(value) => icon_ordinal_for(vm, resources, Some(value)),
+        Some(value) => icon_ordinal(vm, resources, Some(value)),
         None => default,
     }
 }
@@ -1284,34 +1469,28 @@ fn template(kind: u8, dir: u8) -> &'static [u8] {
     }
 }
 
-fn icon_ordinal_for(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
-    let Some(value) = value else { return 0xffff };
+/// Resolve a VM icon value to the ordinal a `0x0026` body carries. A
+/// run-time icon (a dynamic cache entry) has one once the server declared it
+/// (`Server::declare_vm_resources`); before that it is queued for the next
+/// declaration, counted as missed (`IconStore::missed_ordinals`) and sent as
+/// 0xffff. A compiled resource is found by its cache key in the static list.
+fn icon_ordinal(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
+    let Some(value) = value.map(|value| vm.appearance_icon(value)) else { return 0xffff };
     if !matches!(value.tag, 0x0c | 0x27) {
         return 0xffff;
     }
-    let crc = if value.data & 0x8000_0000 != 0 {
-        // Runtime-generated icons live in the icon store's dynamic table.
-        // Their CRC is the identity used by the desktop resource list.
-        let Some(data) = vm.icon_store.resource(value.data) else {
-            return 0xffff;
-        };
-        res_id(data.as_ref())
-    } else {
-        let Some(key) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
-            return 0xffff;
-        };
-        key.0
+    if value.data & 0x8000_0000 != 0 {
+        return vm.icon_store.client_ordinal(value.data).unwrap_or(0xffff);
+    }
+    let Some((crc, _)) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
+        return 0xffff;
     };
-    resources
-        .iter()
-        .position(|r| r.id == crc)
-        .map(|i| i as u32)
-        .unwrap_or(0xffff)
+    resources.iter().position(|r| r.id == crc).map_or(0xffff, |i| i as u32)
 }
 
 impl<'a, 'b> Builder<'a, 'b> {
     fn icon_ordinal(&self, value: Option<Val>) -> u32 {
-        icon_ordinal_for(self.vm, self.resources, value)
+        icon_ordinal(self.vm, self.resources, value)
     }
 
     fn alloc_appid(&mut self) -> u32 {
@@ -1500,63 +1679,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         )
     }
 
-    /// Build the appearance body for one live `/client/screen` object.
-    fn hud_appearance_body(
-        &self,
-        object_id: u32,
-        class_id: usize,
-        kind: u8,
-        appid: u32,
-    ) -> Option<Vec<u8>> {
-        let mut name = text_any(self.vm, object_id, "name");
-        if name.is_empty() {
-            name = self.vm.class_paths.get(class_id)
-                .and_then(|p| p.rsplit('/').next())
-                .unwrap_or("object")
-                .to_string();
-        }
-        let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
-        let icon_state = text_any(self.vm, object_id, "icon_state");
-        // HUD appearances use the first character of the object name, not the
-        // icon state; the controlled screen probe pins this down.
-        let short = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
-        let dir = number_any(self.vm, object_id, "dir").unwrap_or(2.0) as u8;
-        let layer = number_any(self.vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
-        // BYOND compiles the appearance word (high `appearance_flags` plus the
-        // low animation/mouse bits) into the class record. The VM may never
-        // materialise these vars on a live screen object, so read the compiled
-        // word instead of the runtime value. `0x200` is the obj/screen base bit
-        // that the class record does not include.
-        let class_flags = self.vm.class_flags_rc.get(class_id).copied().unwrap_or(0);
-        let invisibility = number_any(self.vm, object_id, "invisibility");
-        // A compile-time invisibility clears the visible bit in `class_flags`,
-        // but TG sets it later through `SetInvisibility()`, so clear it again
-        // from the live value.
-        let mut wire_flags = class_flags | 0x200;
-        if invisibility.map(|v| v != 0.0).unwrap_or(false) {
-            wire_flags &= !0x4;
-        }
-        let mut record = AppearanceRecord::template(template(kind, dir))?;
-        record.id = appid;
-        record.name = name;
-        record.icon = icon;
-        record.icon_state = icon_state;
-        record.text = short;
-        record.dir = dir;
-        record.layer = layer;
-        record.word = wire_flags;
-        // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
-        record.screen_loc = text_any_live(self.vm, object_id, "screen_loc");
-        record.verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"))
-            .into_iter().map(u32::from).collect();
-        fill_live_record(self.vm, self.resources, object_id, &mut record);
-        Some(live_record_body(self.vm, &record))
-    }
-
     /// Build one live `/client/screen` entry. Stock DD keeps a fresh appid for
     /// each appearance change; the `0x0076` version is the atom's inview key and
     /// is supplied by the caller so it stays with the atom for its lifetime.
-    fn register_hud(&mut self, object_id: u32) -> Option<(u32, u8, u32)> {
+    fn register_hud(&mut self, object_id: u32, sink: &mut dyn OverlaySink) -> Option<(u32, u8, u32)> {
         let class_id = {
             let objects = self.vm.objects.borrow();
             objects.get(object_id as usize)?.class_id
@@ -1566,16 +1692,16 @@ impl<'a, 'b> Builder<'a, 'b> {
         let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
 
         let existing = self.by_object.get(&object_id).copied();
-        let mut appid = existing.unwrap_or_else(|| self.alloc_appid());
-        let mut body = self.hud_appearance_body(object_id, class_id as usize, kind, appid)?;
-        if let Some(old_appid) = existing {
-            let unchanged = self.old_bodies.get(&old_appid)
-                .is_some_and(|old| old == &body);
-            if !unchanged {
-                appid = self.alloc_appid();
-                body = self.hud_appearance_body(object_id, class_id as usize, kind, appid)?;
-            }
-        }
+        let (vm, resources) = (self.vm, self.resources);
+        let mut body = atom_record_body(vm, resources, object_id, existing.unwrap_or(0), AtomRole::Screen, sink)?;
+        // The body starts with its u32 id; a changed one takes a fresh id.
+        let unchanged = existing.and_then(|old| self.old_bodies.get(&old))
+            .is_some_and(|old| old.get(4..) == body.get(4..));
+        let appid = match existing {
+            Some(old) if unchanged => old,
+            _ => self.alloc_appid(),
+        };
+        body[..4].copy_from_slice(&appid.to_le_bytes());
         if appid > u16::MAX as u32 {
             return None;
         }
@@ -2048,12 +2174,12 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         aflags: Some(player_flags),
         ..Default::default()
     }).unwrap_or_else(|| world::APP_MOB.to_vec());
-    let player_body = if let Some(mut record) = AppearanceRecord::template(&player_body) {
-        fill_live_record(vm, resources, player.object_id, &mut record);
-        let layered = layered_ids(vm, resources, Val::object(player.object_id), &mut builder);
-        record.overlays = sort_layered(&layered.over, false);
-        record.underlays = sort_layered(&layered.under, true);
-        live_record_body(vm, &record)
+    // A live player mob goes out through the same builder as its later
+    // identity refreshes (`live_mob_appearance`), overlays included.
+    let player_body = if player.object_id != 0 {
+        let role = AtomRole::OwnMob { dir: player.dir };
+        atom_record_body(vm, resources, player.object_id, player_appid, role, &mut builder)
+            .unwrap_or(player_body)
     } else {
         player_body
     };
@@ -2117,42 +2243,29 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         } else {
             0.0
         },
-        sight: if player.object_id != 0 {
-            eye_number(vm, player.object_id, "sight", 0.0) as u8
-        } else {
-            0
-        },
-        see_in_dark: if player.object_id != 0 {
-            eye_number(vm, player.object_id, "see_in_dark", 2.0) as u8
-        } else {
-            2
-        },
-        see_invisible: if player.object_id != 0 {
-            eye_number(vm, player.object_id, "see_invisible", 0.0) as u8
-        } else {
-            0
-        },
+        sight: if player.object_id != 0 { live_vision(vm, player.object_id).sight } else { 0 },
+        see_in_dark: if player.object_id != 0 { live_vision(vm, player.object_id).see_in_dark } else { 2 },
+        see_invisible: if player.object_id != 0 { live_vision(vm, player.object_id).see_invisible } else { 0 },
         eye_flags: player_flags,
         layered_appids: builder.layered_values,
+        layered_missed: HashMap::new(),
     }
 }
 
-/// Resolve a VM icon var to the ordinal used in a `0x0026` body.
-fn icon_ordinal_value(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
-    let Some(value) = value else { return 0xffff };
-    if !matches!(value.tag, 0x0c | 0x27) {
-        return 0xffff;
-    }
-    let crc = if value.data & 0x8000_0000 != 0 {
-        let Some(data) = vm.icon_store.resource(value.data) else { return 0xffff };
-        res_id(data.as_ref())
-    } else {
-        let Some(key) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
-            return 0xffff;
-        };
-        key.0
-    };
-    resources.iter().position(|r| r.id == crc).map(|i| i as u32).unwrap_or(0xffff)
+/// Which wire record an atom's `0x0026` body is built for. The engine sends an
+/// atom's one appearance wherever the atom goes out (the map cache, the `0x0076`
+/// screen list, the client's own mob), overlays and underlays included
+/// (ServerSendAppearanceMsg has no gate by kind or record; the screen-list
+/// writer and the mob resync both name the atom's own appearance id). The roles
+/// differ only in how rustyond derives the record's fixed fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomRole {
+    /// A map turf, area, obj or mob.
+    Map,
+    /// A `client.screen` entry (map_view objects in secondary map controls too).
+    Screen,
+    /// The client's own mob, facing `dir`.
+    OwnMob { dir: u8 },
 }
 
 /// Build a map atom's current `0x0026` record for a live appearance change.
@@ -2167,23 +2280,67 @@ pub fn map_appearance_body(
     appid: u32,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
+    atom_record_body(vm, resources, object_id, appid, AtomRole::Map, sink)
+}
+
+/// The one `0x0026` record builder for atoms: map atoms, screen objects and the
+/// client's own mob. Overlay and underlay members are built and interned through
+/// `sink` first; the caller sends each member before the record
+/// (`Client::send_appearance`, `ensure_appid`).
+pub fn atom_record_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    appid: u32,
+    role: AtomRole,
+    sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
     let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
     let mut name = text_any(vm, object_id, "name");
-    if name.is_empty() {
+    if name.is_empty() && !matches!(role, AtomRole::OwnMob { .. }) {
         name = vm.class_paths.get(class_id as usize)
             .and_then(|path| path.rsplit('/').next())
             .unwrap_or("object")
             .to_string();
     }
-    let icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
+    let icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
     let icon_state = text_any(vm, object_id, "icon_state");
-    let dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
+    let dir = match role {
+        AtomRole::OwnMob { dir } => dir,
+        _ => number_any(vm, object_id, "dir").unwrap_or(2.0) as u8,
+    };
     let layer = number_any(vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
-    let short = short_label(kind, &icon_state, &name);
-    let mut record = AppearanceRecord::template(template(kind, dir))?;
+    let (record_template, short, word) = match role {
+        // Every atom kind starts from its class's compiled flags word, unmasked
+        // (MakeProtoObjAppearance copies it for turfs, objs and mobs, and the
+        // area prototype does the same), so a turf compiled with `opacity = 1`
+        // sends bit 0. `live_word` then applies the vars set on the instance. A
+        // plain `/obj` has no density bit: the compiled word has none, whatever
+        // the VM's movable default reads.
+        AtomRole::Map => (template(kind, dir), short_label(kind, &icon_state, &name), class_flags),
+        AtomRole::Screen => {
+            // HUD appearances use the first character of the object name, not
+            // the icon state; the controlled screen probe pins this down.
+            let short = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+            // `0x200` is set while the screen-list writer sends an obj or mob
+            // entry; the class record does not include it. A compile-time
+            // invisibility clears the visible bit in `class_flags`, but TG sets
+            // it later through `SetInvisibility()`, so clear it again from the
+            // live value.
+            let mut word = class_flags | 0x200;
+            if number_any(vm, object_id, "invisibility").is_some_and(|v| v != 0.0) {
+                word &= !0x4;
+            }
+            (template(kind, dir), short, word)
+        }
+        // Stock DD's player record uses the non-directional mob template, with
+        // the same word the `0x0007` eye block reports.
+        AtomRole::OwnMob { .. } => (world::APP_MOB, short_label(0x08, &icon_state, &name), eye_flags(vm, object_id)),
+    };
+    let mut record = AppearanceRecord::template(record_template)?;
     record.id = appid;
     record.name = name;
     record.icon = icon;
@@ -2191,20 +2348,18 @@ pub fn map_appearance_body(
     record.text = short;
     record.dir = dir;
     record.layer = layer;
+    record.word = word;
+    if role == AtomRole::Screen {
+        // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
+        record.screen_loc = text_any_live(vm, object_id, "screen_loc");
+    }
     record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs")).into_iter().map(u32::from).collect();
-    // Every atom kind starts from its class's compiled flags word, unmasked
-    // (MakeProtoObjAppearance copies it for turfs, objs and mobs, and the area
-    // prototype does the same), so a turf compiled with `opacity = 1` sends
-    // bit 0. `live_word` then applies the vars set on the instance. A plain
-    // `/obj` has no density bit: the compiled word has none, whatever the
-    // VM's movable default reads.
-    record.word = class_flags;
     fill_live_record(vm, resources, object_id, &mut record);
-    // A movable's pixel offsets travel in its inview record (the fifth
+    // A map movable's pixel offsets travel in its inview record (the fifth
     // `0x0008`/`0x0007` array, `pixel_offsets`); the engine sends obj and mob
     // appearances with the offsets zeroed, or the client would add both.
     // Turfs and areas keep them in the appearance.
-    if matches!(kind, 0x08 | 0x09) {
+    if role == AtomRole::Map && matches!(kind, 0x08 | 0x09) {
         record.vars.pixel = [0; 4];
     }
     let layered = layered_ids(vm, resources, Val::object(object_id), sink);
@@ -2235,16 +2390,26 @@ fn layered_ids(
     sink: &mut dyn OverlaySink,
 ) -> Layered {
     let (over, under) = vm.layered_appearances(source);
+    let layer_id = vm.appearance_var_ids().layer;
     let one = |entry: Val, sink: &mut dyn OverlaySink| -> (u32, f32) {
         if entry.tag != APPEARANCE {
             return (0xffff, f32::NAN);
         }
-        let layer = appearance_number(vm, entry, "layer").unwrap_or(-1.0);
-        if let Some(appid) = sink.known(entry.data) {
-            return (appid, layer);
+        // A value is immutable: its appid and layer are looked up once.
+        if let Some(known) = sink.known(entry.data) {
+            return known;
         }
+        let layer = Some(vm.appearance_field(entry, layer_id))
+            .filter(|v| v.tag == 0x2a)
+            .map(|v| v.as_f32())
+            .filter(|v| v.is_finite())
+            .unwrap_or(-1.0);
+        let missed = vm.icon_store.missed_ordinals();
         match appearance_value_body(vm, resources, entry, sink) {
-            Some(body) => (sink.intern(entry.data, body), layer),
+            Some(body) => {
+                let keep = vm.icon_store.missed_ordinals() == missed;
+                (sink.intern(entry.data, body, layer, keep), layer)
+            }
             None => (0xffff, f32::NAN),
         }
     };
@@ -2275,7 +2440,7 @@ fn appearance_value_body(
     let num = |name: &str| appearance_number(vm, value, name);
     let name = text("name");
     let icon_state = text("icon_state");
-    let icon = icon_ordinal_value(vm, resources, non_null(appearance_var(vm, value, "icon")));
+    let icon = icon_ordinal(vm, resources, non_null(appearance_var(vm, value, "icon")));
     let dir = num("dir").unwrap_or(2.0) as u8;
     let mut record = AppearanceRecord::template(template(0x09, dir))?;
     record.id = 0;
@@ -2362,7 +2527,7 @@ pub fn image_appearance_body(
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
     record.id = appid;
     record.name = text_any(vm, object_id, "name");
-    record.icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
+    record.icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
     record.icon_state = text_any(vm, object_id, "icon_state");
     record.dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
     record.layer = number_any(vm, object_id, "layer").unwrap_or(-1.0);
@@ -2377,30 +2542,13 @@ pub fn image_appearance_body(
 /// Build one screen atom's `0x0026` body (id 0) from the live VM, as the HUD
 /// builder does, for appearances that live outside a client's HUD table
 /// (animate() steps).
-pub fn screen_appearance_body(vm: &Vm<'_>, resources: &[ResourceFile], object_id: u32) -> Option<Vec<u8>> {
-    let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
-    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
-    let kind = visual_kind(vm, class_id, tag);
-    let builder = Builder {
-        vm,
-        resources,
-        next_appid: 0,
-        by_object: HashMap::new(),
-        old_bodies: HashMap::new(),
-        by_key: HashMap::new(),
-        sent_appids: HashSet::new(),
-        default_turf_registered: false,
-        default_area_registered: false,
-        appearances: Vec::new(),
-        visible_objects: HashSet::new(),
-        area_appids: Vec::new(),
-        by_area: HashMap::new(),
-        next_area_index: 1,
-        default_turf_instance: None,
-        layered_bodies: HashMap::new(),
-        layered_values: HashMap::new(),
-    };
-    builder.hud_appearance_body(object_id, class_id as usize, kind, 0)
+pub fn screen_appearance_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
+    atom_record_body(vm, resources, object_id, 0, AtomRole::Screen, sink)
 }
 
 /// Read one client's live `screen` list into generated HUD frames.
@@ -2416,6 +2564,7 @@ pub fn hud_from_vm_with(
     previous: Option<&WireHud>,
     appid_base: u32,
     alloc_ref: &mut dyn FnMut(u32, u8) -> (u32, u16),
+    sink: &mut dyn OverlaySink,
 ) -> WireHud {
     let mut by_object = HashMap::new();
     let mut old_bodies = HashMap::new();
@@ -2450,17 +2599,12 @@ pub fn hud_from_vm_with(
         layered_bodies: HashMap::new(),
         layered_values: HashMap::new(),
     };
-    let Some(screen) = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28) else {
+    let Some(objects) = screen_objects(vm, client_id) else {
         return WireHud::default();
     };
-    let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
-    let mut placements = Vec::with_capacity(items.len());
-    for item in items {
-        if item.tag != 0x29 {
-            continue;
-        }
-        let object_id = item.data;
-        if let Some((appid, kind, icon)) = builder.register_hud(object_id) {
+    let mut placements = Vec::with_capacity(objects.len());
+    for object_id in objects {
+        if let Some((appid, kind, icon)) = builder.register_hud(object_id, sink) {
             let (ref_id, key) = alloc_ref(object_id, kind);
             // Stock's `0x0076` version is the same generation key published in
             // boot `0x0008` for that inview record.
@@ -2469,6 +2613,108 @@ pub fn hud_from_vm_with(
     }
     builder.appearances.sort_by_key(|(id, _)| *id);
     WireHud { appearances: builder.appearances, placements }
+}
+
+/// The atoms in a client's `screen` list, in list order; `None` when it has no list.
+fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
+    let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
+    let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
+    Some(items.into_iter().filter(|item| item.tag == 0x29).map(|item| item.data).collect())
+}
+
+/// A digest of everything a client's HUD snapshot is built from: the `screen`
+/// list in order and, for each atom on it, its class, creation number and
+/// every stored field. List-valued fields (overlays, verbs, a `color` matrix
+/// and its rows, filters) add their items two levels deep; the datums in
+/// `filters` and a `transform` matrix add their own fields, with their lists
+/// and matrices. Equal digests mean `hud_from_vm` would build the same
+/// snapshot. Everything is read in place with an Fx-style mix, so an
+/// unchanged HUD costs a walk over its fields.
+pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
+    let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
+    let ids = vm.appearance_var_ids();
+    let digest = Digest { objects: &vm.objects.borrow(), lists: &vm.lists(), transform: ids.transform, filters: ids.lists[3] };
+    let items = digest.lists.items.borrow();
+    let mut h = 0u64;
+    for item in items.get(screen.data as usize).map(Vec::as_slice).unwrap_or_default() {
+        if item.tag == 0x29 {
+            h = mix(h, u64::from(item.data));
+            h = mix(h, digest.object(item.data, 2, true));
+        }
+    }
+    Some(h)
+}
+
+/// FxHash's step: rotate, xor, multiply.
+fn mix(h: u64, x: u64) -> u64 {
+    (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+fn val_word(v: Val) -> u64 {
+    (u64::from(v.tag) << 32) | u64::from(v.data)
+}
+
+struct Digest<'a> {
+    objects: &'a [crate::runtime::ObjSlot],
+    lists: &'a crate::runtime::Lists<'a>,
+    transform: u32,
+    filters: u32,
+}
+
+impl Digest<'_> {
+    /// An object's class, creation number and fields, order-independent (a
+    /// field map need not iterate in a fixed order). `atom` marks a screen
+    /// atom, whose `filters` and `transform` datums are followed.
+    fn object(&self, object: u32, depth: u32, atom: bool) -> u64 {
+        let Some(slot) = self.objects.get(object as usize) else { return 0 };
+        let mut sum = mix(u64::from(slot.class_id), u64::from(slot.created));
+        for (id, v) in slot.fields.entries() {
+            let mut e = mix(u64::from(id), val_word(v));
+            if depth > 0 {
+                match v.tag {
+                    0x28 => e = mix(e, self.list(v.data, depth - 1, !atom || id == self.filters)),
+                    0x29 if !atom || id == self.transform => e = mix(e, self.object(v.data, depth - 1, false)),
+                    _ => {}
+                }
+            }
+            sum = sum.wrapping_add(e);
+        }
+        sum
+    }
+
+    /// A list's items in order; nested lists to `depth`, and datum items when
+    /// `datums`.
+    fn list(&self, list: u32, depth: u32, datums: bool) -> u64 {
+        let items = self.lists.items.borrow();
+        let mut h = 0u64;
+        for &item in items.get(list as usize).map(Vec::as_slice).unwrap_or_default() {
+            h = mix(h, val_word(item));
+            match item.tag {
+                0x28 if depth > 0 => h = mix(h, self.list(item.data, depth - 1, false)),
+                0x29 if datums => h = mix(h, self.object(item.data, depth, false)),
+                _ => {}
+            }
+        }
+        h
+    }
+}
+
+/// An `OverlaySink` that only reads overlay ids already interned into the scene.
+/// The HUD builder takes a contiguous run of ids from the shared allocator, so
+/// its overlay members are interned (with `LiveOverlays`) before that run is
+/// chosen, and the build itself must not allocate.
+struct InternedOverlays<'a>(&'a HashMap<u32, (u32, f32)>, &'a HashMap<u32, (u32, f32)>);
+
+impl OverlaySink for InternedOverlays<'_> {
+    fn known(&self, value: u32) -> Option<(u32, f32)> {
+        self.0.get(&value).or_else(|| self.1.get(&value)).copied()
+    }
+
+    fn intern(&mut self, _value: u32, _body: Vec<u8>, _layer: f32, _keep: bool) -> u32 {
+        // Unreachable: `WireWorld::hud_from_vm` interns every member first.
+        debug_assert!(false, "HUD overlay member was not interned before the build");
+        0xffff
+    }
 }
 
 fn encode_rle(w: &mut Writer, ids: &[u32]) {
@@ -2516,28 +2762,9 @@ pub fn live_mob_appearance(
     mob: u32,
     appid: u32,
     dir: u8,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
-    if vm.objects.borrow().get(mob as usize).is_none() {
-        return None;
-    }
-    let name = text_of(vm, field_any(vm, mob, "name"));
-    let icon_state = text_of(vm, field_any(vm, mob, "icon_state"));
-    let icon = icon_ordinal_for(vm, resources, field_any(vm, mob, "icon"));
-    let layer = num_of(field_any(vm, mob, "layer"), 4.0);
-    let short = short_label(0x08, &icon_state, &name);
-    let mut record = AppearanceRecord::template(world::APP_MOB)?;
-    record.id = appid;
-    record.name = name;
-    record.icon = icon;
-    record.icon_state = icon_state;
-    record.text = short;
-    record.dir = dir;
-    record.layer = layer;
-    record.verbs = verb_ids(vm, field_any(vm, mob, "verbs")).into_iter().map(u32::from).collect();
-    // The same word the boot player record and the `0x0007` eye block use.
-    record.word = eye_flags(vm, mob);
-    fill_live_record(vm, resources, mob, &mut record);
-    Some(live_record_body(vm, &record))
+    atom_record_body(vm, resources, mob, appid, AtomRole::OwnMob { dir }, sink)
 }
 
 impl WireWorld {
@@ -2603,6 +2830,102 @@ impl WireWorld {
         )
     }
 
+    /// The cells of the cache centred on `(x, y)` that a client holding the
+    /// cache at `old` (its origin) does not have, in wire order. The client
+    /// keeps the overlap and drops the rest by geometry.
+    pub fn cache_gain(&self, x: u16, y: u16, view: Viewport, old: (u16, u16)) -> Vec<(u16, u16)> {
+        let (ox, oy) = self.origin(x, y, view);
+        let (cache_w, cache_h) = view.cache();
+        let kept = |cx: u16, cy: u16| {
+            cx >= old.0 && u32::from(cx - old.0) < u32::from(cache_w)
+                && cy >= old.1 && u32::from(cy - old.1) < u32::from(cache_h)
+        };
+        self.footprint(ox, oy, view).into_iter().filter(|&(cx, cy)| !kept(cx, cy)).collect()
+    }
+
+    /// `0x0014` for a cache recentred on `(x, y)` from origin `old`, and the
+    /// `0x0020` that follows it, over the same new cells. DD sends this when
+    /// the view centre drifts more than 4 tiles from where the cache was last
+    /// centred on the same z (byond-re 101e3f60 recentre test, 101dc390 turf
+    /// message).
+    pub fn cache_delta_bodies(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        view: Viewport,
+        old: (u16, u16),
+        bound: &mut HashSet<u32>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let (ox, oy) = self.origin(x, y, view);
+        let cells = self.cache_gain(x, y, view, old);
+        let mut map = Writer::with_capacity(cells.len() * 5 + 8);
+        map.u16le(ox).u16le(oy).u16le(z);
+        let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.turf_appid(cx, cy, z)).collect();
+        encode_rle(&mut map, &ids);
+        (map.into_vec(), self.area_grid(&cells, z, bound))
+    }
+
+    /// The cache origin `(x, y)` a client centred on `(x, y)` gets.
+    pub fn cache_origin(&self, x: u16, y: u16, view: Viewport) -> (u16, u16) {
+        self.origin(x, y, view)
+    }
+
+    /// The view's origin tile as `0x0007` flags 0x08/0x10 and the `0x0008`
+    /// header carry it: centred on the eye, clamped to the world, and never
+    /// sent for a map that fits the view or an isometric one (`None`).
+    pub fn view_origin_clamped(&self, x: u16, y: u16, view: Viewport) -> Option<(u16, u16)> {
+        if self.map_format == MAP_ISOMETRIC || !self.scrolls(view) {
+            return None;
+        }
+        let (ox, oy) = self.view_origin(x, y, view);
+        let width = view.view_w.saturating_add(2);
+        let height = view.view_h.saturating_add(2);
+        Some((
+            (ox.max(0) as u16).min(self.width.saturating_sub(width)),
+            (oy.max(0) as u16).min(self.height.saturating_sub(height)),
+        ))
+    }
+
+    /// `0x0008` with only the header's origin words that changed and empty
+    /// arrays: dd.exe sends one on each step that moves the view origin
+    /// (`tests/live/check_vision.py`).
+    pub fn view_origin_body(sent: (u16, u16), now: (u16, u16)) -> Option<Vec<u8>> {
+        if sent == now {
+            return None;
+        }
+        let mut w = Writer::with_capacity(16);
+        let mut flags = 0x01u8;
+        if now.0 != sent.0 { flags |= 0x02; }
+        if now.1 != sent.1 { flags |= 0x04; }
+        w.u8(flags);
+        if flags & 0x02 != 0 { w.u16le(now.0); }
+        if flags & 0x04 != 0 { w.u16le(now.1); }
+        for _ in 0..11 {
+            w.u8(0);
+        }
+        Some(w.into_vec())
+    }
+
+    /// Turf and area appids the given cells reference.
+    pub fn cell_appids(&self, cells: &[(u16, u16)], z: u16) -> (Vec<u32>, Vec<u32>) {
+        let binds: HashMap<u32, u32> = self.area_appids.iter().copied().collect();
+        let mut turfs = Vec::new();
+        let mut areas = Vec::new();
+        for &(cx, cy) in cells {
+            turfs.push(self.turf_appid(cx, cy, z));
+            if let Some(&appid) = binds.get(&self.area_index(cx, cy, z)) {
+                areas.push(appid);
+            }
+        }
+        for list in [&mut turfs, &mut areas] {
+            list.sort_unstable();
+            list.dedup();
+            list.retain(|&id| id != 0xffff);
+        }
+        (turfs, areas)
+    }
+
     pub(crate) fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
         if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
@@ -2636,18 +2959,37 @@ impl WireWorld {
         self.turf_grid_body_with(x, y, z, self.viewport())
     }
 
+    #[cfg(test)]
     pub fn turf_grid_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
+        self.turf_grid_body_bound(x, y, z, view, &mut HashSet::new())
+    }
+
+    /// `0x0020` over the full cache footprint. `bound` holds the area indices
+    /// this client already has an appearance binding for; only the areas in
+    /// these cells that it lacks are bound (dd.exe binds an area the first
+    /// time a cell of it reaches the client, `tests/live/check_vision.py`).
+    pub fn turf_grid_body_bound(&self, x: u16, y: u16, z: u16, view: Viewport, bound: &mut HashSet<u32>) -> Vec<u8> {
         let (ox, oy) = self.origin(x, y, view);
         let cells = self.footprint(ox, oy, view);
+        self.area_grid(&cells, z, bound)
+    }
+
+    /// The `0x0020` body for `cells`: the area-index RLE, then the bindings
+    /// for areas among them not yet in `bound` (which this adds them to).
+    /// Unlike 0x0061, 0x0020 has no origin or layer header: the footprint the
+    /// preceding map refresh armed is implicit.
+    fn area_grid(&self, cells: &[(u16, u16)], z: u16, bound: &mut HashSet<u32>) -> Vec<u8> {
         let mut w = Writer::with_capacity(cells.len() * 5 + 16);
-        // Unlike 0x0061, 0x0020 has no origin or layer header. The footprint
-        // armed by the preceding 0x0061 is implicit; the first word here is the
-        // first RLE value.
         let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.area_index(cx, cy, z)).collect();
         encode_rle(&mut w, &ids);
-        w.u16le(self.area_appids.len().min(0xffff) as u16);
-        for &(area_id, appid) in &self.area_appids {
+        let present: HashSet<u32> = ids.iter().copied().collect();
+        let binds: Vec<(u32, u32)> = self.area_appids.iter().copied()
+            .filter(|(area, _)| present.contains(area) && !bound.contains(area))
+            .collect();
+        w.u16le(binds.len().min(0xffff) as u16);
+        for (area_id, appid) in binds {
             w.u32le(area_id).u32le(appid);
+            bound.insert(area_id);
         }
         w.into_vec()
     }
@@ -2999,30 +3341,60 @@ impl WireWorld {
             .collect()
     }
 
-    /// Compact `0x0007` for a teleport: X axis and eye only (with the eye
-    /// values of the client's bound mob), the flags&0x08 camera extra, then a
-    /// position/bind-only object array pair. No direction or appearance change
-    /// is sent; the client keeps the sprite it already has.
+    /// Compact `0x0007` for a teleport: the axes whose tile changed since
+    /// `prev` (x when neither did, so the eye block still goes out), the eye
+    /// block with the client's bound mob's values, 0x08/0x10 for an origin
+    /// axis that differs from what the client was last sent, then a
+    /// position/bind-only object array pair. The engine has no teleport path
+    /// of its own: its `0x0007` builder (byond-re 101e4d00) sets each axis bit
+    /// against the last tile it sent and each origin bit against the last
+    /// origin it sent, as for a step. No direction or appearance change is
+    /// sent; the client keeps the sprite it already has.
     pub fn teleport_worldstate_body_with_eye(
         &self,
-        x: u16,
-        y: u16,
-        z: u16,
+        (x, y, z): (u16, u16, u16),
+        prev: (u16, u16),
+        view: Viewport,
         me: SelfRec,
         state: &EyeState,
+        delta: &VisionDelta,
     ) -> Vec<u8> {
-        let mut w = Writer::with_capacity(62);
-        w.u8(0x0b);
-        w.u16le(x).u16le(x);
+        let mut w = Writer::with_capacity(66);
+        let dy = y != prev.1;
+        let axes = if dy { 0x04 } else { 0 } | if x != prev.0 || !dy { 0x02 } else { 0 };
+        let origin = self.view_origin_clamped(x, y, view);
+        let origin_bits = match (delta.view_origin_sent, origin) {
+            (Some(sent), Some(now)) => {
+                (if now.0 != sent.0 { 0x08 } else { 0 }) | (if now.1 != sent.1 { 0x10 } else { 0 })
+            }
+            _ => 0,
+        };
+        let flags = 0x01 | axes | origin_bits | delta.flags();
+        w.u8(flags);
+        let eye = self.eye_position(x, y, view);
+        if flags & 0x02 != 0 {
+            w.u16le(x).u16le(eye.0);
+        }
+        if flags & 0x04 != 0 {
+            w.u16le(y).u16le(eye.1);
+        }
         w.u8(1).u8(state.view_mode);
         // The teleport eye block keeps sight enabled even when the live
         // mob's `appearance_flags` word omits that bit.
         w.u32le(state.eye_flags | 0x80).u32le(0);
         w.f32le(state.glide_size).f32le(self.tile_w as f32);
         w.u16le(x).u16le(y);
-        // flags&0x08: the view's left origin tile.
-        let view_span = self.view_w.saturating_add(2);
-        w.u16le(x.saturating_sub((view_span.saturating_sub(1)) / 2));
+        if let Some((ox, oy)) = origin {
+            if flags & 0x08 != 0 {
+                w.u16le(ox);
+            }
+            if flags & 0x10 != 0 {
+                w.u16le(oy);
+            }
+        }
+        delta.write_sight(&mut w);
+        let bounds = (self.width.saturating_sub(1), self.height.saturating_sub(1));
+        delta.write_sub(&mut w, bounds);
         w.u8(0); // new
         w.u8(1);
         w.u32le(me.reference).u16le(me.key).u16le(x).u16le(y).u16le(z);
@@ -3034,33 +3406,32 @@ impl WireWorld {
         w.into_vec()
     }
 
-    /// The `0x0008` stock sends ahead of a teleport's `0x0007`. Taken from a
-    /// capture; the meaning of its fields is not known, so it is replayed as is.
-    pub fn teleport_preamble_body() -> Vec<u8> {
-        let mut w = Writer::with_capacity(14);
-        w.u8(3).u16le(8);
-        for _ in 0..11 {
-            w.u8(0);
-        }
-        w.into_vec()
-    }
-
     /// Generate one client's HUD snapshot in this world's id space. Screen atoms
     /// take appearance ids from the shared allocator's unused run and their
     /// refs from the same per-table ref allocator as map movables, so a screen
-    /// obj can never share a ref with a map obj.
+    /// obj can never share a ref with a map obj. Also returns the overlay ids
+    /// interning recycled, which every connection must take again.
     pub fn hud_from_vm(
         &mut self,
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         client_id: u32,
         previous: Option<&WireHud>,
-    ) -> WireHud {
+    ) -> (WireHud, Vec<u32>) {
+        // Overlay and underlay members first: they draw dynamic ids, which must
+        // not land in the run the screen atoms take next.
+        let mut live = LiveOverlays::new(self);
+        for object in screen_objects(vm, client_id).unwrap_or_default() {
+            layered_ids(vm, resources, Val::object(object), &mut live);
+        }
+        let LiveOverlays { recycled, passing, .. } = live;
         let appid_base = self.next_appid();
         let refs = &mut self.refs;
-        hud_from_vm_with(vm, resources, client_id, previous, appid_base, &mut |object, kind| {
+        let mut sink = InternedOverlays(&self.layered_appids, &passing);
+        let hud = hud_from_vm_with(vm, resources, client_id, previous, appid_base, &mut |object, kind| {
             refs.ensure(Table::for_wire_kind(kind), object)
-        })
+        }, &mut sink);
+        (hud, recycled)
     }
 
     pub fn player_appid(&self, dir: u8) -> u32 {
@@ -3133,7 +3504,18 @@ impl WireWorld {
         view: Viewport,
         eye: &EyeState,
     ) -> Vec<u8> {
-        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self())
+        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self(), &Self::test_delta(eye, initial))
+    }
+
+    /// The vision delta a fresh link sends first (initial) or a frame with no
+    /// vision change carries (movement).
+    #[cfg(test)]
+    pub fn test_delta(eye: &EyeState, initial: bool) -> VisionDelta {
+        if initial {
+            VisionDelta { bounds: true, ..VisionSent::fresh().delta(eye) }
+        } else {
+            VisionDelta::default()
+        }
     }
 
     /// `0x0007` for one live client: its own mob record is `me`, the ref and key
@@ -3148,8 +3530,48 @@ impl WireWorld {
         view: Viewport,
         eye: &EyeState,
         me: SelfRec,
+        delta: &VisionDelta,
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me)
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me, delta)
+    }
+
+    /// A `0x0007` that carries only a vision change (flags 0x01 plus 0x20/0x80,
+    /// no eye block): DD sends one on the next map tick after `sight`,
+    /// `see_in_dark`, `see_invisible` or `client.pixel_*` changes while the
+    /// eye stays put (byond-re 101e4d00). The object arrays are empty.
+    pub fn vision_body(delta: &VisionDelta) -> Vec<u8> {
+        let delta = VisionDelta { bounds: false, ..*delta };
+        let mut w = Writer::with_capacity(32);
+        w.u8(0x01 | delta.flags());
+        delta.write_sight(&mut w);
+        delta.write_sub(&mut w, (0, 0));
+        for _ in 0..11 {
+            w.u8(0);
+        }
+        w.into_vec()
+    }
+
+    /// A `0x0007` for an eye whose glide size changed while it stayed put:
+    /// the engine sets the x axis bit then, so the eye block carries the new
+    /// value (byond-re 101e4d00, the only eye-block send without movement).
+    /// `eye_flags` and `view_mode` are not compared there; a change in them
+    /// waits for the next frame that carries the eye block. The object arrays
+    /// are empty.
+    pub fn glide_body(&self, x: u16, y: u16, view: Viewport, state: &EyeState, delta: &VisionDelta) -> Vec<u8> {
+        let delta = VisionDelta { bounds: false, ..*delta };
+        let mut w = Writer::with_capacity(48);
+        w.u8(0x03 | delta.flags());
+        w.u16le(x).u16le(self.eye_position(x, y, view).0);
+        w.u8(1).u8(state.view_mode);
+        w.u32le(state.eye_flags).u32le(0);
+        w.f32le(state.glide_size).f32le(self.tile_w as f32);
+        w.u16le(x).u16le(y);
+        delta.write_sight(&mut w);
+        delta.write_sub(&mut w, (0, 0));
+        for _ in 0..11 {
+            w.u8(0);
+        }
+        w.into_vec()
     }
 
     /// The eye's position as `0x0007` reports it. A map too small to scroll
@@ -3190,7 +3612,8 @@ impl WireWorld {
         initial: bool,
         eye: (u16, u16),
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &self.eye_state(), self.preview_self())
+        let state = self.eye_state();
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &state, self.preview_self(), &Self::test_delta(&state, initial))
     }
 
     /// As `worldstate_body_at`, for a runtime-negotiated viewport and with the
@@ -3206,6 +3629,7 @@ impl WireWorld {
         view: Viewport,
         state: &EyeState,
         me: SelfRec,
+        delta: &VisionDelta,
     ) -> Vec<u8> {
         // The initial frame carries the player's base appearance (7), while a
         // movement frame carries the directional one (6/8/9/10).
@@ -3214,14 +3638,21 @@ impl WireWorld {
         // Flag bits: 0x02 X axis, 0x04 Y axis, 0x06 eye block, 0x20 sight,
         // 0x40 DM value, 0x80 vision sub-block. The initial frame also carries
         // 0x08/0x10 (the view's origin tile) for a scrolling non-isometric map.
+        // 0x20 and 0x80 follow `delta`: what changed since the last frame.
         let scrolls = self.scrolls(view);
-        let flags: u8 = if initial {
-            self.initial_worldstate_flags(x, y, view)
-        } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 {
-            0x05
-        } else {
-            0x03
+        let moved_origin = match (initial, delta.view_origin_sent, self.view_origin_clamped(x, y, view)) {
+            (false, Some(sent), Some(now)) => {
+                (if now.0 != sent.0 { 0x08 } else { 0 }) | (if now.1 != sent.1 { 0x10 } else { 0 })
+            }
+            _ => 0,
         };
+        let flags: u8 = if initial {
+            self.initial_worldstate_flags(x, y, view) & !0xa0
+        } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 {
+            0x05 | moved_origin
+        } else {
+            0x03 | moved_origin
+        } | delta.flags();
         w.u8(flags);
         if flags & 0x02 != 0 {
             w.u16le(x).u16le(eye.0);
@@ -3252,29 +3683,19 @@ impl WireWorld {
             w.u16le((oy.max(0) as u16).min(self.height.saturating_sub(height)));
 
         }
-        if flags & 0x20 != 0 {
-            w.u8(state.sight);
-        }
+        delta.write_sight(&mut w);
         if flags & 0x40 != 0 {
             // A DM list value: kind 4, then two refs, captured order (0, 1).
             w.u8(4).u32le(0).u32le(1);
         }
-        if flags & 0x80 != 0 {
-            w.u8(0x73);
-            w.u8(state.see_in_dark).u8(state.see_invisible);
-            // Sub 0x10: client.pixel_x/y; sub 0x20: client.pixel_x/y/w/z.
-            let [px, py, pw, pz] = state.pixel;
-            w.u16le(px as u16).u16le(py as u16);
-            w.u16le(px as u16).u16le(py as u16).u16le(pw as u16).u16le(pz as u16);
-            // Vision bounds: the last tile the camera may reach, or 0xffff when
-            // the whole map already fits the view.
-            let (bx, by) = if scrolls {
-                (self.width.saturating_sub(1), self.height.saturating_sub(1))
-            } else {
-                (0xffff, 0xffff)
-            };
-            w.u16le(0).u16le(0).u16le(bx).u16le(by);
-        }
+        // Vision bounds: the last tile the camera may reach, or 0xffff when
+        // the whole map already fits the view.
+        let bounds = if scrolls {
+            (self.width.saturating_sub(1), self.height.saturating_sub(1))
+        } else {
+            (0xffff, 0xffff)
+        };
+        delta.write_sub(&mut w, bounds);
         // Object arrays: only the player's record. The initial frame adds a
         // zeroed pixel record; movement frames carry only the four arrays.
         // Generation key of the player's mob record. Stock allocates the key
@@ -3764,6 +4185,7 @@ mod tests {
             see_invisible: 0,
             eye_flags: 0x86,
             layered_appids: HashMap::new(),
+            layered_missed: HashMap::new(),
         }
     }
 
@@ -3931,7 +4353,7 @@ mod tests {
         let view = world.viewport();
         let eye = world.eye_state();
         let me = SelfRec { reference: 5, key: 9 };
-        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me);
+        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me, &VisionDelta::default());
         // The movement frame ends with new=0, then pos/bind/dir/appearance,
         // each one record naming the self ref and key.
         let record = [5u8, 0, 0, 0, 9, 0];
@@ -3966,6 +4388,113 @@ mod tests {
         let moving = world.worldstate_body_at(4, 5, 0, DIR_SOUTH, false, (4, 5));
         assert!(moving.windows(4).any(|w| w == 0x6020_0000u32.to_le_bytes()));
         assert!(!moving.windows(4).any(|w| w == 0x6020_0200u32.to_le_bytes()));
+    }
+
+    fn eye(sight: u32, see_in_dark: u8, see_invisible: u8) -> EyeState {
+        EyeState { sight, see_in_dark, see_invisible, ..EyeState::default() }
+    }
+
+    #[test]
+    fn a_fresh_link_sends_every_vision_field_and_then_only_changes() {
+        // DD's reset forces sight, see_in_dark and see_invisible into the first
+        // frame and marks the pixel offset dirty (101c7f60, 101e4d00).
+        let mut sent = VisionSent::fresh();
+        let lobby = eye(0x3c, 255, 60);
+        let first = sent.delta(&lobby);
+        assert_eq!((first.sight, first.see_in_dark, first.see_invisible), (Some(0x3c), Some(255), Some(60)));
+        assert_eq!(first.pixel, Some([0; 4]));
+        sent.commit(&first);
+        assert!(sent.delta(&lobby).is_empty());
+        // Values equal to the reset state still go out the first time.
+        let mut plain = VisionSent::fresh();
+        let d = plain.delta(&eye(0, 2, 0));
+        assert_eq!((d.sight, d.see_in_dark, d.see_invisible), (Some(0), Some(2), Some(0)));
+        plain.commit(&d);
+        // Joining: the human drops the lobby's SEE_TURFS|SEE_OBJS|SEE_MOBS and
+        // see_invisible; only the changed fields are carried.
+        let human = eye(0, 255, 25);
+        let d = sent.delta(&human);
+        assert_eq!((d.sight, d.see_in_dark, d.see_invisible, d.pixel), (Some(0), None, Some(25), None));
+        // flags 0x01|0x20|0x80, sight byte, sub 0x02, see_invisible, empty arrays.
+        let mut want = vec![0xa1, 0x00, 0x02, 25];
+        want.extend([0; 11]);
+        assert_eq!(WireWorld::vision_body(&d), want);
+    }
+
+    #[test]
+    fn a_glide_change_alone_sends_the_eye_block_on_the_x_axis() {
+        let world = capture_world();
+        let mut state = world.eye_state();
+        state.glide_size = 2.5;
+        let body = world.glide_body(4, 5, world.viewport(), &state, &VisionDelta::default());
+        // flags 0x03, x and eye x, then the eye block with the new glide size
+        // at offset 15 (kind, view_mode, flags, 0, glide).
+        assert_eq!(body[0], 0x03);
+        assert_eq!(&body[1..3], &4u16.to_le_bytes());
+        assert_eq!(&body[15..19], &2.5f32.to_le_bytes());
+        assert_eq!(body.len(), 1 + 4 + 22 + 11);
+    }
+
+    #[test]
+    fn sight_above_a_byte_goes_in_vision_sub_bit_4() {
+        // SEE_BLACKNESS (1 << 10) and see_infrared (bit 16) do not fit flag
+        // 0x20's byte: DD sends the whole word in sub 0x04 instead.
+        let d = VisionSent::fresh().delta(&eye(0x1_0400 | 0x3c, 2, 0));
+        let body = WireWorld::vision_body(&VisionDelta { pixel: None, ..d });
+        let mut want = vec![0x81, 0x07, 2, 0];
+        want.extend(0x1_043cu32.to_le_bytes());
+        want.extend([0; 11]);
+        assert_eq!(body, want);
+
+        let world = capture_world();
+        let state = eye(0x400, 2, 0);
+        let initial = VisionDelta { bounds: true, ..VisionSent::fresh().delta(&state) };
+        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, true, world.viewport(), &state, world.preview_self(), &initial);
+        assert_eq!(body[0] & 0xa0, 0x80, "no sight byte when sight is wide");
+        assert!(body.windows(5).any(|w| w == [0x77, 2, 0, 0x00, 0x04]));
+    }
+
+    #[test]
+    fn movement_frames_carry_changed_vision() {
+        let world = capture_world();
+        let state = eye(0x3c, 2, 0);
+        let d = VisionDelta { sight: Some(0x3c), ..VisionDelta::default() };
+        let body = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &d);
+        assert_eq!(body[0], 0x23);
+        let plain = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &VisionDelta::default());
+        // The sight byte sits right after the eye block and nothing else moves.
+        // [flags][x pair 4][eye block 22] then the sight byte.
+        let mut expect = plain.clone();
+        expect[0] = 0x23;
+        expect.insert(27, 0x3c);
+        assert_eq!(body, expect);
+    }
+
+    #[test]
+    fn a_recentred_cache_sends_only_the_cells_the_client_lacks() {
+        let mut world = capture_world();
+        world.width = 60;
+        world.height = 60;
+        world.turf_ids = vec![1; 3600];
+        world.turf_appids = (0..3600).collect();
+        world.turf_area_index = vec![0; 3600];
+        let view = world.viewport();
+        let (cache_w, cache_h) = view.cache();
+        let (ox, oy, _, _) = world.cache_rect(20, 20, view);
+        // Five tiles east: five new columns.
+        let cells = world.cache_gain(25, 20, view, (ox, oy));
+        assert_eq!(cells.len(), 5 * cache_h as usize);
+        let (nx, ny, _, _) = world.cache_rect(25, 20, view);
+        assert!(cells.iter().all(|&(x, y)| x >= ox + cache_w && x < nx + cache_w && y >= ny));
+        let (map, areas) = world.cache_delta_bodies(25, 20, 0, view, (ox, oy), &mut HashSet::new());
+        assert_eq!(&map[..6], &[nx as u8, 0, ny as u8, 0, 0, 0]);
+        // y-outer, x-inner: the first new cell is the top-left of the new strip.
+        assert_eq!(&map[6..10], &u32::from(cells[0].1 * 60 + cells[0].0).to_le_bytes());
+        assert_eq!(cells[0], (ox + cache_w, ny));
+        // The area grid is one run over the same cells, then the bindings.
+        assert!(areas.ends_with(&[1, 0, 0, 0, 0, 0, 1, 0, 0, 0]));
+        // A jump with nothing in common sends the whole new footprint.
+        assert_eq!(world.cache_gain(55, 55, view, (ox, oy)).len(), cache_w as usize * cache_h as usize);
     }
 
     #[test]
@@ -4109,13 +4638,17 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let mut sink = LiveOverlays { world: &mut world, recycled: Vec::new() };
+        let mut sink = LiveOverlays::new(&mut world);
         assert_eq!(sink.known(7), None);
-        let a = sink.intern(7, body("a"));
-        assert_eq!(sink.known(7), Some(a));
+        let a = sink.intern(7, body("a"), 1.0, true);
+        assert_eq!(sink.known(7), Some((a, 1.0)));
         // A second value with the same body shares the id.
-        assert_eq!(sink.intern(8, body("a")), a);
-        let b = sink.intern(9, body("b"));
+        assert_eq!(sink.intern(8, body("a"), 2.0, true), a);
+        let b = sink.intern(9, body("b"), 1.0, true);
+        // A body that missed an icon ordinal goes out but is not remembered.
+        let c = sink.intern(10, body("c"), 1.0, false);
+        assert_eq!(sink.known(10), Some((c, 1.0)), "known to this build");
+        assert!(!sink.world.layered_appids.contains_key(&10), "but not kept");
         assert_ne!(a, b);
         assert!(sink.recycled.is_empty());
         // Ids held by the cache survive an atom releasing them once each.

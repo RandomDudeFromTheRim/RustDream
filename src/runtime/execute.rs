@@ -2921,6 +2921,15 @@ impl<'a> Vm<'a> {
                                         .assign_player_field(f, owner, idx.data, value, depth)?,
                                     VarProxy::World => false,
                                 };
+                                // `A.vars["icon"] = I` keeps a cache file of I,
+                                // as `A.icon = I` does.
+                                let value = match proxy {
+                                    VarProxy::Obj(owner) if idx.data == self.icon_field
+                                        && matches!(value.tag, PIXELS | 0x29 | 0x0c)
+                                        && self.has_appearance_var(f, Val::object(owner)) =>
+                                        self.appearance_icon(value),
+                                    _ => value,
+                                };
                                 if !handled && !self.builtin_vars_write(f, proxy, idx.data, value)? {
                                     vars_set(f, proxy, idx.data, value);
                                 }
@@ -5880,13 +5889,14 @@ impl<'a> Vm<'a> {
         } else {
             value
         };
-        // `A.icon = I` keeps I's pixels as they are now (iconproc T36).
-        let value = if matches!(value.tag, PIXELS | 0x29)
+        // `A.icon = I` keeps a cache file of I as it is now (iconproc T36,
+        // iconblend T15).
+        let value = if matches!(value.tag, PIXELS | 0x29 | 0x0c)
             && matches!(var, Var::Field(id) if id == self.icon_field)
             && let Some(owner) = field_target(f)
             && self.has_appearance_var(f, Val::object(owner as u32))
         {
-            self.icon_snapshot(value)
+            self.appearance_icon(value)
         } else {
             value
         };
