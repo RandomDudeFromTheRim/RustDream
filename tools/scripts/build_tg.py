@@ -2,7 +2,7 @@
 """Build /tg/station with one of its own compile-flag presets, beside the normal build.
 
     python tools/scripts/build_tg.py --list                 # TG's presets and flags
-    python tools/scripts/build_tg.py ABSOLUTE_MINIMUM       # -> ../tgstation/tgstation.absolute_minimum.dmb
+    python tools/scripts/build_tg.py LOW_MEMORY             # -> ../tgstation/tgstation.low_memory.dmb
     python tools/scripts/build_tg.py LOW_MEMORY -D TESTING  # a preset plus extra defines
     python tools/scripts/build_tg.py --name live -D SKIP_LAVALAND -D FORCE_MAP=runtimestation
 
@@ -10,9 +10,10 @@ TG documents its test and debug defines in `tools/build/build_flags.jsonc` (flag
 presets; its VS Code build tasks use the same file). This reads that file, so the presets
 are always TG's own:
 
-- ABSOLUTE_MINIMUM: the minimal Runtime Station with the minimal CentCom, no Lavaland, no
-  space levels, round autostart. The fastest boot; use it for live-client checks.
-- LOW_MEMORY: Runtime Station, no Lavaland, no space levels.
+- LOW_MEMORY: Runtime Station (a small real station), no Lavaland, no space levels. MC
+  init in about 21 s; use it for TG boots while iterating and for live-client checks.
+- ABSOLUTE_MINIMUM: runtimestation_minimal, a patch of space with no station, plus the
+  minimal CentCom and round autostart. No faster than LOW_MEMORY.
 - TESTING, TESTING_LOW_MEMORY, MAP_TESTING: TG's debug builds.
 
 The .dme is copied to `tgstation.<name>.dme` (includes are relative, so the copy sits in

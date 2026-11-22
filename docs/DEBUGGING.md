@@ -37,8 +37,11 @@ move it here.
 
 /tg/station has compile flags for testing, documented in `../tgstation/tools/build/build_flags.jsonc` (the same file drives its VS Code build tasks). `tools/scripts/build_tg.py <preset>` builds one beside the normal `.dmb`; boot it with `watch_boot.py --dmb ../tgstation/tgstation.<preset>.dmb` or serve it with `serve.py --dmb ...`.
 
-- `ABSOLUTE_MINIMUM`: the minimal Runtime Station (`FORCE_MAP="runtimestation_minimal"`) with `MINIMAL_CENTCOM`, `SKIP_LAVALAND`, `SKIP_SPACE_LEVELS` and `AUTOSTART_GAME`. The cheapest TG world that still runs the real game code: use it for live-client checks of TG behaviour (verbs, HUD, chat, tgui) before a full station.
-- `LOW_MEMORY`: Runtime Station without Lavaland or space levels.
+None of TG's flags compiles code out: every subsystem initializes in every preset. They only choose which maps load (`SSmapping`), and the map decides what there is to run.
+
+- `LOW_MEMORY`: Runtime Station (`FORCE_MAP="runtimestation"`), `SKIP_LAVALAND`, `SKIP_SPACE_LEVELS`. A small real station: APCs, an SMES and RTG, lights, air alarms, pipes, airlocks, computers. MC init in about 21 s on rustyond (354k objects; the full station: about 105 s, 1.37M). Use it for TG boots while iterating and for live-client checks of TG behaviour (verbs, HUD, chat, tgui, lighting, power).
+- `ABSOLUTE_MINIMUM`: `runtimestation_minimal`, a 3 KB patch of space with one area, plus `MINIMAL_CENTCOM`, the two skips and `AUTOSTART_GAME` (no lobby). The station subsystems have almost nothing to process, and it boots no faster than `LOW_MEMORY` (about 20 s), so it is only worth it for checks that need no station at all.
+- The full station (`tgstation.dmb`, `watch_boot.py` with no `--dmb`) is still the check before merging: it also loads Lavaland, space ruins (`seedRuins` template placement) and away missions, and at 1.37M objects it is where per-tick whole-world costs show.
 - `TESTING`, `TESTING_LOW_MEMORY`, `MAP_TESTING`: TG's debug builds (`testing()` output, timer debug, live reference tracking).
 - Single flags with `-D`, for example `-D UNIT_TESTS` (run TG's unit tests and shut down) or `-D REFERENCE_TRACKING_STANDARD`.
 

@@ -41,9 +41,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.p
 - Before calling network or login work done, also run a /tg/station boot with
   `python tools/scripts/watch_boot.py` (about 80 s to MC init; it stops itself on a stall)
   and the live client kit in `tests/live` (hidden desktop; safe while the user works).
-  For live checks of TG behaviour, build TG's minimal Runtime Station first:
-  `python tools/scripts/build_tg.py ABSOLUTE_MINIMUM` (TG's own compile-flag presets,
-  `docs/DEBUGGING.md` "/tg/station test builds").
+  While iterating and for live checks of TG behaviour, use TG's Runtime Station instead
+  (`python tools/scripts/build_tg.py LOW_MEMORY`, MC init about 21 s; TG's own
+  compile-flag presets, `docs/DEBUGGING.md` "/tg/station test builds"); boot the full
+  station once before merging.
 
 `docs/DEBUGGING.md` lists the shared tools (probe scaffold, boot watcher, server runner,
 baseline builds, edit specs, profiler) and every runtime debug switch.
