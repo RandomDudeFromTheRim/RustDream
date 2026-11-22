@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
@@ -317,7 +318,9 @@ pub(crate) struct IconStore<'a> {
     pub(crate) dmb: &'a [u8],
     pub(crate) large: bool,
     pub(crate) resources: OnceCell<Result<Resources, String>>,
-    pub(crate) dynamic: RefCell<Vec<(String, Vec<u8>)>>,
+    /// Run-time cache files. The bytes are shared with the server's resource
+    /// list once a client is sent one, so each is held once.
+    pub(crate) dynamic: RefCell<Vec<(String, Arc<[u8]>)>>,
     /// fcopy_rsc(icon) makes a resource whose visible bytes are the icon's DMI,
     /// but whose length()/md5() are the short internal icon reference. Keep
     /// that distinction here without changing the cache entries themselves.
@@ -337,6 +340,9 @@ pub(crate) struct AppearanceIcons {
     pending: Vec<u32>,
     /// Dynamic cache entry -> its ordinal in the clients' resource list.
     ordinals: HashMap<u32, u32>,
+    /// How many times a record was built naming a run-time icon that had no
+    /// ordinal yet (`note_missed_ordinal`).
+    missed: u64,
 }
 
 impl IconStore<'_> {
@@ -344,7 +350,7 @@ impl IconStore<'_> {
         let icons = self.icons.borrow();
         let decoded = icons.iter().flat_map(|icon| &icon.states)
             .flat_map(|state| &state.tiles).map(|tile| tile.capacity() * size_of::<Pixel>()).sum();
-        let resources = self.dynamic.borrow().iter().map(|(_, bytes)| bytes.capacity()).sum();
+        let resources = self.dynamic.borrow().iter().map(|(_, bytes)| bytes.len()).sum();
         (icons.len(), decoded, resources)
     }
 
@@ -360,9 +366,17 @@ impl IconStore<'_> {
             let dynamic = self.dynamic.borrow();
             return dynamic
                 .get((id & !DYNAMIC_RESOURCE) as usize)
-                .map(|(_, data)| Cow::Owned(data.clone()));
+                .map(|(_, data)| Cow::Owned(data.to_vec()));
         }
         self.resources().ok()?.get(id).map(Cow::Borrowed)
+    }
+
+    /// A run-time cache file's bytes, shared rather than copied.
+    pub(crate) fn dynamic_bytes(&self, id: u32) -> Option<Arc<[u8]>> {
+        if id & DYNAMIC_RESOURCE == 0 {
+            return None;
+        }
+        self.dynamic.borrow().get((id & !DYNAMIC_RESOURCE) as usize).map(|(_, data)| Arc::clone(data))
     }
 
     pub(crate) fn resource_name(&self, id: u32) -> Option<String> {
@@ -379,7 +393,7 @@ impl IconStore<'_> {
     pub(crate) fn cache_resource(&self, name: String, data: Vec<u8>) -> Val {
         let mut resources = self.dynamic.borrow_mut();
         let data_id = resources.len() as u32 | DYNAMIC_RESOURCE;
-        resources.push((name, data));
+        resources.push((name, data.into()));
         Val {
             tag: 0x0c,
             data: data_id,
@@ -391,7 +405,7 @@ impl IconStore<'_> {
     pub(crate) fn appearance_resource(&self, bytes: Vec<u8>, reference: Vec<u8>) -> Val {
         let crc = crate::net::resource::res_id(&bytes);
         let known = self.appearance.borrow().by_crc.get(&crc).and_then(|ids| {
-            ids.iter().copied().find(|&id| self.resource(id).is_some_and(|data| *data == bytes[..]))
+            ids.iter().copied().find(|&id| self.dynamic_bytes(id).is_some_and(|data| *data == bytes[..]))
         });
         if let Some(id) = known {
             return Val { tag: 0x0c, data: id };
@@ -416,10 +430,10 @@ impl IconStore<'_> {
     }
 
     /// The dynamic cache entries waiting for a client ordinal, with their bytes.
-    pub(crate) fn take_client_pending(&self) -> Vec<(u32, Vec<u8>)> {
+    pub(crate) fn take_client_pending(&self) -> Vec<(u32, Arc<[u8]>)> {
         let pending = std::mem::take(&mut self.appearance.borrow_mut().pending);
         pending.into_iter()
-            .filter_map(|id| Some((id, self.resource(id)?.into_owned())))
+            .filter_map(|id| Some((id, self.dynamic_bytes(id)?)))
             .collect()
     }
 
@@ -427,13 +441,23 @@ impl IconStore<'_> {
         self.appearance.borrow_mut().ordinals.insert(id, ordinal);
     }
 
-    /// The clients' resource-list ordinal of dynamic cache entry `id`.
+    /// The clients' resource-list ordinal of dynamic cache entry `id`. One
+    /// without an ordinal is queued for the clients and counted as missed:
+    /// the record being built names no icon, so it must not be kept.
     pub(crate) fn client_ordinal(&self, id: u32) -> Option<u32> {
         let ordinal = self.appearance.borrow().ordinals.get(&id).copied();
-        if ordinal.is_none() {
+        if ordinal.is_none() && self.dynamic_bytes(id).is_some() {
             self.want_on_client(id);
+            self.appearance.borrow_mut().missed += 1;
         }
         ordinal
+    }
+
+    /// The running count of `client_ordinal` misses. A builder compares it
+    /// before and after a record to learn whether the record lacks an icon
+    /// that the next `Server::declare_vm_resources` will number.
+    pub(crate) fn missed_ordinals(&self) -> u64 {
+        self.appearance.borrow().missed
     }
 
     pub(crate) fn set_resource_meta(&self, id: u32, len: usize, hash: Vec<u8>) {
@@ -1981,5 +2005,38 @@ mod dmi_export_tests {
         let idat = bytes.windows(4).position(|c| c == b"IDAT").unwrap();
         assert_eq!(&bytes[idat + 4..idat + 6], &[0x08, 0x99]);
         assert_eq!(round_trip(&icon).states[0].tiles, icon.states[0].tiles);
+    }
+}
+
+#[cfg(test)]
+mod client_ordinal_tests {
+    use super::*;
+
+    fn store() -> IconStore<'static> {
+        IconStore {
+            archive: PathBuf::new(), dmb: &[], large: false, resources: Default::default(),
+            dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+            appearance: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_missing_ordinal_is_queued_counted_and_shared() {
+        let store = store();
+        let id = store.cache_resource(String::new(), vec![1, 2, 3]).data;
+        // No ordinal yet: queued once, counted on every miss.
+        assert_eq!(store.client_ordinal(id), None);
+        assert_eq!(store.client_ordinal(id), None);
+        assert_eq!(store.missed_ordinals(), 2);
+        let pending = store.take_client_pending();
+        assert_eq!(pending.len(), 1);
+        // The declared bytes are the store's own, not a copy.
+        assert!(Arc::ptr_eq(&pending[0].1, &store.dynamic_bytes(id).unwrap()));
+        store.set_client_ordinal(id, 9);
+        assert_eq!(store.client_ordinal(id), Some(9));
+        assert_eq!(store.missed_ordinals(), 2);
+        // An entry with no bytes is not a miss the declaration could fix.
+        assert_eq!(store.client_ordinal(id + 5), None);
+        assert_eq!(store.missed_ordinals(), 2);
     }
 }

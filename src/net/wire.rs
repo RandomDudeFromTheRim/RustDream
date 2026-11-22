@@ -13,7 +13,6 @@ use super::appearance::{
 };
 use super::bytes::Writer;
 use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
-use super::resource::res_id;
 use super::server::ResourceFile;
 use super::world;
 use crate::format::MobVision;
@@ -510,9 +509,11 @@ impl OverlaySink for Builder<'_, '_> {
         self.layered_values.get(&value).copied()
     }
 
-    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32 {
+    fn intern(&mut self, value: u32, body: Vec<u8>, keep: bool) -> u32 {
         let appid = self.intern_layered(body);
-        self.layered_values.insert(value, appid);
+        if keep {
+            self.layered_values.insert(value, appid);
+        }
         appid
     }
 }
@@ -523,8 +524,10 @@ impl OverlaySink for Builder<'_, '_> {
 pub trait OverlaySink {
     /// The appid appearance value `value` already went out under.
     fn known(&self, value: u32) -> Option<u32>;
-    /// Intern `body` (built with id 0) for appearance value `value`; returns its appid.
-    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32;
+    /// Intern `body` (built with id 0) for appearance value `value`; returns its
+    /// appid. `keep` is false for a body that names a run-time icon without
+    /// an ordinal yet: it goes out, but the value is built again next time.
+    fn intern(&mut self, value: u32, body: Vec<u8>, keep: bool) -> u32;
 }
 
 /// The live scene's `OverlaySink`. Each appearance value holds one user of its
@@ -542,12 +545,14 @@ impl OverlaySink for LiveOverlays<'_> {
         self.world.layered_appids.get(&value).copied()
     }
 
-    fn intern(&mut self, value: u32, body: Vec<u8>) -> u32 {
+    fn intern(&mut self, value: u32, body: Vec<u8>, keep: bool) -> u32 {
         let (appid, _, recycled) = self.world.intern_appearance(body);
         if recycled {
             self.recycled.push(appid);
         }
-        self.world.layered_appids.insert(value, appid);
+        if keep {
+            self.world.layered_appids.insert(value, appid);
+        }
         appid
     }
 }
@@ -1034,7 +1039,7 @@ fn filter_color_matrix(vm: &Vm<'_>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
 
 fn filter_icon(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, default: u32) -> u32 {
     match field_any(vm, id, "icon") {
-        Some(value) => icon_ordinal_for(vm, resources, Some(value)),
+        Some(value) => icon_ordinal(vm, resources, Some(value)),
         None => default,
     }
 }
@@ -1441,45 +1446,28 @@ fn template(kind: u8, dir: u8) -> &'static [u8] {
     }
 }
 
-/// A run-time icon's ordinal in the clients' resource list, once the server
-/// has declared it (`Server::declare_vm_resources`).
-fn dynamic_icon_ordinal(vm: &Vm<'_>, value: Val) -> Option<u32> {
-    (value.tag == 0x0c && value.data & 0x8000_0000 != 0)
-        .then(|| vm.icon_store.client_ordinal(value.data))
-        .flatten()
-}
-
-fn icon_ordinal_for(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
+/// Resolve a VM icon value to the ordinal a `0x0026` body carries. A
+/// run-time icon (a dynamic cache entry) has one once the server declared it
+/// (`Server::declare_vm_resources`); before that it is queued for the next
+/// declaration, counted as missed (`IconStore::missed_ordinals`) and sent as
+/// 0xffff. A compiled resource is found by its cache key in the static list.
+fn icon_ordinal(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
     let Some(value) = value.map(|value| vm.appearance_icon(value)) else { return 0xffff };
-    if let Some(ordinal) = dynamic_icon_ordinal(vm, value) {
-        return ordinal;
-    }
     if !matches!(value.tag, 0x0c | 0x27) {
         return 0xffff;
     }
-    let crc = if value.data & 0x8000_0000 != 0 {
-        // Runtime-generated icons live in the icon store's dynamic table.
-        // Their CRC is the identity used by the desktop resource list.
-        let Some(data) = vm.icon_store.resource(value.data) else {
-            return 0xffff;
-        };
-        res_id(data.as_ref())
-    } else {
-        let Some(key) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
-            return 0xffff;
-        };
-        key.0
+    if value.data & 0x8000_0000 != 0 {
+        return vm.icon_store.client_ordinal(value.data).unwrap_or(0xffff);
+    }
+    let Some((crc, _)) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
+        return 0xffff;
     };
-    resources
-        .iter()
-        .position(|r| r.id == crc)
-        .map(|i| i as u32)
-        .unwrap_or(0xffff)
+    resources.iter().position(|r| r.id == crc).map_or(0xffff, |i| i as u32)
 }
 
 impl<'a, 'b> Builder<'a, 'b> {
     fn icon_ordinal(&self, value: Option<Val>) -> u32 {
-        icon_ordinal_for(self.vm, self.resources, value)
+        icon_ordinal(self.vm, self.resources, value)
     }
 
     fn alloc_appid(&mut self) -> u32 {
@@ -2241,27 +2229,6 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     }
 }
 
-/// Resolve a VM icon var to the ordinal used in a `0x0026` body.
-fn icon_ordinal_value(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
-    let Some(value) = value.map(|value| vm.appearance_icon(value)) else { return 0xffff };
-    if let Some(ordinal) = dynamic_icon_ordinal(vm, value) {
-        return ordinal;
-    }
-    if !matches!(value.tag, 0x0c | 0x27) {
-        return 0xffff;
-    }
-    let crc = if value.data & 0x8000_0000 != 0 {
-        let Some(data) = vm.icon_store.resource(value.data) else { return 0xffff };
-        res_id(data.as_ref())
-    } else {
-        let Some(key) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
-            return 0xffff;
-        };
-        key.0
-    };
-    resources.iter().position(|r| r.id == crc).map(|i| i as u32).unwrap_or(0xffff)
-}
-
 /// Which wire record an atom's `0x0026` body is built for. The engine sends an
 /// atom's one appearance wherever the atom goes out (the map cache, the `0x0076`
 /// screen list, the client's own mob), overlays and underlays included
@@ -2305,6 +2272,26 @@ pub fn atom_record_body(
     role: AtomRole,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
+    let missed = vm.icon_store.missed_ordinals();
+    let body = build_atom_record(vm, resources, object_id, appid, role, sink);
+    // A map record is kept until the atom changes again, so one that named a
+    // run-time icon before it had an ordinal is rebuilt on the next journal
+    // flush, after the declaration numbered it. Screen records and the own
+    // mob are rebuilt and compared on every pass already.
+    if role == AtomRole::Map && vm.icon_store.missed_ordinals() != missed {
+        vm.world.note_mutation(crate::runtime::MapMutation::Visual(object_id));
+    }
+    body
+}
+
+fn build_atom_record(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    appid: u32,
+    role: AtomRole,
+    sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
     let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
@@ -2316,7 +2303,7 @@ pub fn atom_record_body(
             .unwrap_or("object")
             .to_string();
     }
-    let icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
+    let icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
     let icon_state = text_any(vm, object_id, "icon_state");
     let dir = match role {
         AtomRole::OwnMob { dir } => dir,
@@ -2408,8 +2395,12 @@ fn layered_ids(
         if let Some(appid) = sink.known(entry.data) {
             return (appid, layer);
         }
+        let missed = vm.icon_store.missed_ordinals();
         match appearance_value_body(vm, resources, entry, sink) {
-            Some(body) => (sink.intern(entry.data, body), layer),
+            Some(body) => {
+                let keep = vm.icon_store.missed_ordinals() == missed;
+                (sink.intern(entry.data, body, keep), layer)
+            }
             None => (0xffff, f32::NAN),
         }
     };
@@ -2440,7 +2431,7 @@ fn appearance_value_body(
     let num = |name: &str| appearance_number(vm, value, name);
     let name = text("name");
     let icon_state = text("icon_state");
-    let icon = icon_ordinal_value(vm, resources, non_null(appearance_var(vm, value, "icon")));
+    let icon = icon_ordinal(vm, resources, non_null(appearance_var(vm, value, "icon")));
     let dir = num("dir").unwrap_or(2.0) as u8;
     let mut record = AppearanceRecord::template(template(0x09, dir))?;
     record.id = 0;
@@ -2527,7 +2518,7 @@ pub fn image_appearance_body(
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
     record.id = appid;
     record.name = text_any(vm, object_id, "name");
-    record.icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
+    record.icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
     record.icon_state = text_any(vm, object_id, "icon_state");
     record.dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
     record.layer = number_any(vm, object_id, "layer").unwrap_or(-1.0);
@@ -2633,7 +2624,7 @@ impl OverlaySink for InternedOverlays<'_> {
         self.0.get(&value).copied()
     }
 
-    fn intern(&mut self, _value: u32, _body: Vec<u8>) -> u32 {
+    fn intern(&mut self, _value: u32, _body: Vec<u8>, _keep: bool) -> u32 {
         // Unreachable: `WireWorld::hud_from_vm` interns every member first.
         debug_assert!(false, "HUD overlay member was not interned before the build");
         0xffff
@@ -4562,11 +4553,14 @@ mod tests {
         .unwrap();
         let mut sink = LiveOverlays { world: &mut world, recycled: Vec::new() };
         assert_eq!(sink.known(7), None);
-        let a = sink.intern(7, body("a"));
+        let a = sink.intern(7, body("a"), true);
         assert_eq!(sink.known(7), Some(a));
         // A second value with the same body shares the id.
-        assert_eq!(sink.intern(8, body("a")), a);
-        let b = sink.intern(9, body("b"));
+        assert_eq!(sink.intern(8, body("a"), true), a);
+        let b = sink.intern(9, body("b"), true);
+        // A body that missed an icon ordinal goes out but is not remembered.
+        sink.intern(10, body("c"), false);
+        assert_eq!(sink.known(10), None);
         assert_ne!(a, b);
         assert!(sink.recycled.is_empty());
         // Ids held by the cache survive an atom releasing them once each.

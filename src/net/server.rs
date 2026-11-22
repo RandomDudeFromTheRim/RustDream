@@ -155,11 +155,13 @@ pub struct ResourceFile {
     pub id: u32,
     pub name: String,
     pub kind: u8,
-    pub data: Vec<u8>,
+    /// Shared: a run-time icon's bytes are the icon store's own.
+    pub data: Arc<[u8]>,
 }
 
 impl ResourceFile {
-    pub fn new(name: &str, data: Vec<u8>) -> Self {
+    pub fn new(name: &str, data: impl Into<Arc<[u8]>>) -> Self {
+        let data = data.into();
         Self { id: super::resource::res_id(&data), name: name.into(), kind: 0, data }
     }
 }
@@ -1055,6 +1057,9 @@ pub struct Server {
     /// Resources stamped after boot (browse_rsc of files outside the .rsc).
     /// Their ordinals continue after `config.resources`.
     dynamic_resources: Vec<ResourceFile>,
+    /// Content id -> first ordinal across `config.resources` and
+    /// `dynamic_resources` (`resource_ordinal`).
+    resource_ordinals: HashMap<u32, u32>,
     /// Movables whose wire state changed since the last `flush_object_deltas`.
     changed_objects: Vec<u32>,
     /// Movables destroyed since the last `flush_object_deltas`.
@@ -1358,7 +1363,12 @@ impl Server {
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen)?;
         listener.set_nonblocking(true)?;
+        let mut resource_ordinals = HashMap::new();
+        for (i, r) in config.resources.iter().enumerate() {
+            resource_ordinals.entry(r.id).or_insert(i as u32);
+        }
         Ok(Self {
+            resource_ordinals,
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             verbs: Vec::new(), moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
@@ -2809,6 +2819,7 @@ impl Server {
     pub fn add_dynamic_resource(&mut self, file: &ResourceFile) -> u32 {
         let ordinal = (self.config.resources.len() + self.dynamic_resources.len()) as u32;
         self.dynamic_resources.push(file.clone());
+        self.resource_ordinals.entry(file.id).or_insert(ordinal);
         ordinal
     }
 
@@ -2816,11 +2827,7 @@ impl Server {
     /// The absolute ordinal of a resource by content id, across the static and
     /// dynamic manifests. `None` when the bytes were never stamped.
     pub fn resource_ordinal(&self, id: u32) -> Option<u32> {
-        self.config.resources.iter().position(|r| r.id == id).map(|i| i as u32)
-            .or_else(|| {
-                self.dynamic_resources.iter().position(|r| r.id == id)
-                    .map(|i| (self.config.resources.len() + i) as u32)
-            })
+        self.resource_ordinals.get(&id).copied()
     }
 
     /// 0x00fe browse_rsc record: [ordinal u32][cache name cstring]. The client
@@ -2884,6 +2891,7 @@ impl Server {
             return;
         }
         for (id, data) in pending {
+            // The bytes stay shared with the icon store's cache entry.
             let mut file = ResourceFile::new("", data);
             file.kind = 3;
             let ordinal = self.resource_ordinal(file.id)
@@ -3999,7 +4007,7 @@ impl Server {
                 self.config.resources.get(ord as usize)
                     .or_else(|| self.dynamic_resources.get(ord as usize - static_count))
             })
-            .map(|r| BundleFile { id: r.id, name: r.name.clone(), data: r.data.clone() })
+            .map(|r| BundleFile { id: r.id, name: r.name.clone(), data: r.data.to_vec() })
             .collect();
         if files.is_empty() {
             return;

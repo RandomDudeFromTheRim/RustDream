@@ -217,3 +217,11 @@
 // rounded through the engine's alpha table term by term (FUN_10095880).
 /proc/t40()
 	return "[blended(ICON_OVERLAY, 0, 0)]|[blended(ICON_OVERLAY, 2, 2)]|[blended(ICON_OVERLAY, 2, 1)]|[blended(ICON_UNDERLAY, 1, 1)]|[blended(ICON_UNDERLAY, 2, 2)]|[blended(ICON_UNDERLAY, 1, 2)]"
+// The same through A.vars["icon"]: the atom keeps a cache file there too.
+/proc/t41()
+	var/icon/A = icon('sq.png')
+	var/obj/O = new
+	O.vars["icon"] = A
+	var/before = px(icon(O.icon))
+	A.Turn(90)
+	return "[O.icon == A]:[isicon(O.icon)]:[px(icon(O.icon)) == before]"

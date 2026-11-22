@@ -43,7 +43,8 @@
 	overlays += leg
 
 // One mob with the masked overlay exists at boot, one is made at login, and an
-// obj gets a masked icon after login (an incremental resource-list entry). The
+// obj gets a masked icon after login (an incremental resource-list entry);
+// a second obj gets one through its vars list. The
 // player's own overlays are not used: they travel in its own appearance record.
 /world/New()
 	..()
@@ -59,3 +60,5 @@
 		var/obj/box/B = new(locate(6, 5, 1))
 		B.icon = masked("box")
 		B.dir = EAST
+		var/obj/box/C = new(locate(6, 4, 1))
+		C.vars["icon"] = masked("npc")
