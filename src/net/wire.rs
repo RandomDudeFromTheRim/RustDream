@@ -921,8 +921,19 @@ fn filters_any(vm: &Vm<'_>, resources: &[ResourceFile], id: u32) -> Option<Vec<F
         let list = field_any(vm, id, "filters").filter(|v| v.tag == 0x28)?;
         vm.dmlists.borrow().get(list.data as usize)?.to_vec()
     };
+    // dd.exe gives every filter of the same type in one appearance a distinct
+    // tag byte, starting at 1 (FilterBase::maybe_tag_index). DS uses it to tell
+    // otherwise identical filters apart.
+    let mut tags = [0u8; 15];
     let records: Vec<FilterRecord> = items.into_iter()
         .filter_map(|value| filter_record(vm, resources, value))
+        .map(|mut rec| {
+            if rec.kind < tags.len() as u8 {
+                tags[rec.kind as usize] = tags[rec.kind as usize].saturating_add(1);
+                rec.flags = tags[rec.kind as usize];
+            }
+            rec
+        })
         .collect();
     (!records.is_empty()).then_some(records)
 }
@@ -1211,28 +1222,29 @@ fn fill_live_record(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, record: &m
     v.filters = filters_any(vm, resources, id);
 }
 
-/// The appearance word bits a live atom's vars set: bit 0 from `opacity`,
-/// bit 1 from `density`, bits 12-13 from `mouse_opacity` (stored as value - 1), bits 21-31 from
-/// `appearance_flags` bits 0-10. A var that is not set keeps `base`.
+/// The appearance word bits a live atom's vars change from its compiled class
+/// word: bit 0 from `opacity`, bit 1 from `density`, bits 12-13 from
+/// `mouse_opacity` (stored as value - 1), bits 21-31 from `appearance_flags`
+/// bits 0-10. A var that is not set on the instance keeps `base`, which is the
+/// class word DD compiled into the DMB and already carries the engine defaults.
 ///
-/// `appearance_flags` is ORed in rather than replacing bits 21-31: a screen
-/// object's base is its compiled class word, whose flag bits rustyond's class
-/// defaults do not always carry in large-id DMBs. [rustyond] A runtime clear
-/// of a compiled flag on a screen object therefore still shows the flag.
+/// Reading class defaults here would add bits DD never sends: a plain `/obj`
+/// has no density bit on the wire even though the VM reports the movable
+/// default. Only vars set on the instance after boot should override `base`.
 fn live_word(vm: &Vm<'_>, id: u32, base: u32) -> u32 {
     let mut word = base;
-    if let Some(opacity) = number_any(vm, id, "opacity") {
+    if let Some(opacity) = own_number(vm, id, "opacity") {
         word = (word & !1) | u32::from(opacity != 0.0);
     }
-    if let Some(density) = number_any(vm, id, "density") {
+    if let Some(density) = own_number(vm, id, "density") {
         word = (word & !2) | (u32::from(density != 0.0) << 1);
     }
-    if let Some(mouse) = number_any(vm, id, "mouse_opacity") {
+    if let Some(mouse) = own_number(vm, id, "mouse_opacity") {
         let encoded = (i32::from(clamp_i8(mouse)) - 1) as u32 & 3;
         word = (word & !0x3000) | (encoded << 12);
     }
-    if let Some(flags) = number_any(vm, id, "appearance_flags") {
-        word |= (flags.clamp(0.0, 65535.0) as u32 & 0x7ff) << 21;
+    if let Some(flags) = own_number(vm, id, "appearance_flags") {
+        word = (word & !(0x7ff << 21)) | ((flags.clamp(0.0, 65535.0) as u32 & 0x7ff) << 21);
     }
     word
 }
@@ -1427,7 +1439,8 @@ impl<'a, 'b> Builder<'a, 'b> {
 
 
     /// `opaque` sets bit 0 of the appearance word: DreamSeeker computes line
-    /// of sight from it.
+    /// of sight from it. `aflags` is the class word DD compiled into the DMB;
+    /// atom appearances start from it instead of the captured template.
     fn put_visual(
         &mut self,
         appid: u32,
@@ -1440,6 +1453,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         verbs: &[u16],
         visible: bool,
         extra: &VisualExtra,
+        aflags: Option<u32>,
         layered: &Layered,
     ) -> u32 {
         self.by_key.insert(
@@ -1474,6 +1488,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             verbs,
             overlays: &layered.over,
             underlays: &layered.under,
+            aflags,
             ..Default::default()
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
         if let Some(slot) = self.appearances.iter_mut().find(|(id, _)| *id == appid) {
@@ -1496,11 +1511,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         verbs: &[u16],
         visible: bool,
         extra: &VisualExtra,
+        aflags: Option<u32>,
         layered: &Layered,
     ) -> u32 {
         let key = Self::visual_key(kind, &name, icon, &icon_state, dir, layer, extra, layered);
         let appid = self.by_key.get(&key).copied().unwrap_or_else(|| self.alloc_appid());
-        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible, extra, layered)
+        self.put_visual(appid, kind, name, icon, icon_state, dir, layer, verbs, visible, extra, aflags, layered)
     }
 
     /// Appearance 0 is the implicit default `/turf`. Stock only puts its
@@ -1536,7 +1552,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let extra = self.default_turf_instance
             .map(|id| visual_extra(self.vm, id))
             .unwrap_or_default();
-        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible, &extra, &Layered::default())
+        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible, &extra, None, &Layered::default())
     }
 
     /// Appearance 1 is always the implicit default `/area`, even when no cell
@@ -1555,6 +1571,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     &[],
                     true,
                     &VisualExtra::default(),
+                    None,
                     &Layered::default(),
                 );
             }
@@ -1572,6 +1589,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             &[],
             visible,
             &VisualExtra::default(),
+            None,
             &Layered::default(),
         )
     }
@@ -1669,6 +1687,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let objects = self.vm.objects.borrow();
         let Some(slot) = objects.get(id as usize) else { return 0xffff };
         let tag = self.vm.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0x20);
+        let class_flags = self.vm.class_flags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
         let kind = visual_kind(self.vm, slot.class_id, tag);
         // Structural reads must use every interned id for a built-in name, not
         // the first one: DMBs can intern `icon` more than once, and a mapped turf
@@ -1689,7 +1708,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         let visible = self.visible_objects.contains(&id);
         let extra = visual_extra(self.vm, id);
         let layered = self.layered_for(id);
-        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible, &extra, &layered);
+        let aflags = (kind == 0x09).then_some(class_flags);
+        let appid = self.register_visual(kind, name, icon, icon_state, dir, layer, &verbs, visible, &extra, aflags, &layered);
         self.by_object.insert(id, appid);
         appid
     }
@@ -2107,6 +2127,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         &client_verbs,
         true,
         &VisualExtra::default(),
+        None,
         &Layered::default(),
     );
     // Stock reserves two ids between the client and the player's boot
@@ -2251,6 +2272,7 @@ pub fn map_appearance_body(
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
+    let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
     let mut name = text_any(vm, object_id, "name");
@@ -2274,11 +2296,12 @@ pub fn map_appearance_body(
     record.dir = dir;
     record.layer = layer;
     record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs")).into_iter().map(u32::from).collect();
-    // The obstacle template's word carries a density bit that stock's live map
-    // `/obj` appearances do not have by default; captured adds use the plain
-    // visible word, and the live vars add the rest.
+    // DD's live map word starts from the compiled class word, which carries
+    // the low animation/mouse bits and the built-in appearance flags. A plain
+    // `/obj` has no density bit even though the VM reports that movable
+    // default; `live_word` now only applies vars set on the instance.
     if kind == 0x09 {
-        record.word = 0x04;
+        record.word = class_flags;
     }
     fill_live_record(vm, resources, object_id, &mut record);
     let layered = layered_ids(vm, resources, Val::object(object_id), sink);
@@ -2329,10 +2352,12 @@ fn layered_ids(
 
 /// The appearance word (the u32 after `dir`) of an overlay or underlay appearance:
 /// `appearance_flags` in bits 21 and up, above the low bits a default appearance
-/// has (4). TILE_MOVER (0x800) does not fit; it travels in the variable tail
-/// (ServerSendAppearanceMsg, MakeProtoObjAppearance).
+/// has. DD sends overlays with no low bits (`overlaywire` pins this down); the
+/// visible bit 0x4 belongs to atoms, not appearance values. TILE_MOVER (0x800)
+/// does not fit; it travels in the variable tail (ServerSendAppearanceMsg,
+/// MakeProtoObjAppearance).
 fn overlay_word(appearance_flags: u32) -> u32 {
-    0x04 | ((appearance_flags & 0x7ff) << 21)
+    (appearance_flags & 0x7ff) << 21
 }
 
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
@@ -2378,17 +2403,33 @@ fn appearance_value_body(
         out
     });
     v.transform = transform.filter(|m| *m != IDENTITY_TRANSFORM);
+    let alpha = num("alpha").map(|a| a.clamp(0.0, 255.0) as u8);
     let mut rgba = [255u8; 4];
-    if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text("color")) {
+    if let Some((rgb, color_alpha)) = crate::runtime::colors::parse(&text("color")) {
         rgba[..3].copy_from_slice(&rgb.to_be_bytes()[1..]);
-        if let Some(alpha) = alpha {
-            rgba[3] = alpha;
+        if let Some(color_alpha) = color_alpha {
+            rgba[3] = color_alpha;
         }
     }
-    if let Some(alpha) = num("alpha") {
-        rgba[3] = alpha.clamp(0.0, 255.0) as u8;
+    if let Some(a) = alpha {
+        rgba[3] = a;
     }
-    v.color = rgba;
+    // A `color = list(...)` on an appearance value goes through the same
+    // matrix reduction as an atom colour. TG's emissive blockers use an
+    // alpha-only matrix, which reduces to plain black; leaving it as white is
+    // what paints airlocks and air alarms white on the client.
+    let mut matrix = None;
+    match color_value_from(vm, appearance_var(vm, value, "color"), rgba) {
+        Some(ColorValue::Plain(c)) => rgba = c,
+        Some(ColorValue::Matrix(m)) => matrix = Some(m),
+        None => {}
+    }
+    if let Some(a) = alpha {
+        rgba[3] = a;
+    }
+    let has_matrix = matrix.is_some();
+    v.color = if has_matrix { [255, 255, 255, rgba[3]] } else { rgba };
+    v.color_matrix = matrix;
     v.blend_mode = num("blend_mode").map_or(0, |n| n.clamp(0.0, 255.0) as u8);
     v.plane = num("plane").map_or(0, clamp_i16);
     v.render_source = text("render_source");
@@ -4051,12 +4092,13 @@ mod tests {
 
     #[test]
     fn overlay_word_carries_appearance_flags() {
-        // RESET_COLOR | KEEP_TOGETHER
-        assert_eq!(overlay_word(2 | 32), 0x0440_0004);
+        // RESET_COLOR | KEEP_TOGETHER. DD sends appearance values with no low
+        // bits at all (overlaywire pins this down).
+        assert_eq!(overlay_word(2 | 32), 0x0440_0000);
         // TILE_BOUND | PIXEL_SCALE | LONG_GLIDE: the stock TG mob word's high bits.
         assert_eq!(overlay_word(0x301) & !0x1f_ffff, 0x6020_0000);
         // TILE_MOVER is not in the word.
-        assert_eq!(overlay_word(0x800), 0x04);
+        assert_eq!(overlay_word(0x800), 0);
         let body = appearance(&AppearanceParams {
             template: template(0x09, DIR_SOUTH),
             name: "o",
@@ -4074,7 +4116,7 @@ mod tests {
         for _ in 0..3 { r.cstr().unwrap(); }
         r.take(8).unwrap();
         assert_eq!(r.u8(), Some(DIR_SOUTH));
-        assert_eq!(r.u32le(), Some(0x0440_0004));
+        assert_eq!(r.u32le(), Some(0x0440_0000));
     }
 
     #[test]
