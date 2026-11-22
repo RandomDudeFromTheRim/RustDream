@@ -19,10 +19,10 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 102 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1656 PASS=1616 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=366` of 509 tests run (100 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 812 after 110 s on a shared machine; 0 runtime error lines; RSS about 2.7 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks (the same build gave 735 at 82 s and 761 at 103 s) |
+| `cargo test --release` | 156 passed (fast profile) |
+| Differential suite (`run_diff.ps1`) | `checks=1930 PASS=1889 FAIL=1 N-A=40` (fresh oracles). The FAIL is `loopbudget` T5, whose dd.exe oracle is timing-dependent (dd.exe answers `advanced=0` in about 1 of 4 fresh runs). N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=440` of 509 tests run (27 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 641 after 101 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
