@@ -118,3 +118,12 @@
 	var/icon/T = icon('src.dmi', "")
 	T.Blend(icon('mask.dmi', ""), null)
 	return "[px(S, "", SOUTH, 1)]|[px(T, "", SOUTH, 1)]"
+// An /icon added to overlays becomes a cache file there too: a later change to
+// the /icon doesn't reach the overlay.
+/proc/t17()
+	var/icon/I = icon('src.dmi', "")
+	var/obj/O = new
+	O.overlays += I
+	var/before = px(icon(O.overlays[1]:icon), "", SOUTH, 1)
+	I.Blend("#ff0000", ICON_ADD)
+	return "[before == px(icon(O.overlays[1]:icon), "", SOUTH, 1)]:[isfile(O.overlays[1]:icon)]"
