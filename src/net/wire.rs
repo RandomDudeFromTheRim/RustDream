@@ -3039,7 +3039,8 @@ impl WireWorld {
     /// Generate one client's HUD snapshot in this world's id space. Screen atoms
     /// take appearance ids from the shared allocator's unused run and their
     /// refs from the same per-table ref allocator as map movables, so a screen
-    /// obj can never share a ref with a map obj.
+    /// obj can never share a ref with a map obj. Also returns the overlay ids
+    /// interning recycled, which every connection must take again.
     pub fn hud_from_vm(
         &mut self,
         vm: &Vm<'_>,
