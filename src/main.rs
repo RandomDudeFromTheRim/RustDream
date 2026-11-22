@@ -1001,6 +1001,7 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
         }
     }
     server.flush_object_deltas();
+    server.flush_vis_contents(vm);
     server.clear_key_moves();
 }
 
@@ -3020,7 +3021,6 @@ fn run() {
             appearances: RefCell::new(Default::default()),
             appearance_var: Cell::new(u32::MAX),
             overlay_vars: Cell::new(None),
-            vis_lists: RefCell::default(),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_completed: Cell::new(None),
@@ -3542,7 +3542,6 @@ fn run() {
             appearances: RefCell::new(Default::default()),
             appearance_var: Cell::new(u32::MAX),
             overlay_vars: Cell::new(None),
-            vis_lists: RefCell::default(),
             copy_seen: Cell::new(0),
             tag3e_seen: Cell::new(0),
             master_completed: Cell::new(None),

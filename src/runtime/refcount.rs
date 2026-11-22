@@ -151,7 +151,8 @@ impl Walk<'_, '_> {
                 }
             } else {
                 let id = v.data as usize;
-                if let Some(items) = lists.get(id) {
+                // Being in a vis_locs is not a reference (DM reference, vis_locs).
+                if let Some(items) = lists.get(id).filter(|_| !contents.vis.is_locs_view(v.data)) {
                     held.extend(items.iter().copied());
                 }
                 if let Some(tree) = assoc.get(id) {

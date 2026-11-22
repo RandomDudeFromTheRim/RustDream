@@ -22,6 +22,7 @@ pub mod messages;
 pub mod resource;
 pub mod server;
 pub mod view;
+pub mod vis;
 pub mod wire;
 pub mod world;
 

@@ -2047,6 +2047,7 @@ fn appearance_value_body(
     v.plane = num("plane").map_or(0, clamp_i16);
     v.render_source = text("render_source");
     v.render_target = text("render_target");
+    v.vis_flags = num("vis_flags").map_or(0, |n| n.clamp(0.0, 65535.0) as u16);
     // TILE_MOVER does not fit the word; it is bit 0 of the second flag word.
     v.flags2 = (flags >> 11) & 1;
     let layered = layered_ids(vm, resources, value, sink);
@@ -2255,7 +2256,7 @@ impl WireWorld {
         )
     }
 
-    fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
+    pub(crate) fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
         if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
         }

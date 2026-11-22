@@ -318,6 +318,7 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        self.vis_forget(id);
         self.regex_store.remove(id);
         self.builtin_types.borrow_mut().remove(&id);
         self.savefiles.borrow_mut().remove(&id);
@@ -329,6 +330,7 @@ impl Vm<'_> {
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
+            self.vis_forget(id);
             set_loc(f, id, Val::null());
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[id as usize];

@@ -33,7 +33,7 @@ codebases).
 
 1. **The appearance record is a template slice** (`appearance.md`, `wire-protocol.md`). Overlays
    and underlays are converted and sent for map atoms, not yet for screen objects or the
-   live mob; vis_contents (1665 uses), filters
+   live mob; vis_contents (1665 uses: only entries the client already holds reach it), filters
    (622), particles (1609), colour matrices, transform, maptext, alpha (sent in the wrong
    field), appearance_flags and the opacity bit are missing or wrong. Without the opacity bit
    DreamSeeker shows everything behind walls. TG's plane masters, lighting and every layered
@@ -54,7 +54,8 @@ codebases).
 ### 2. Engine semantics TG gameplay hits
 
 6. **Lists that should be live.** `contents` of obj/mob/turf is a snapshot (`+=`/`-=` do
-   nothing, 328 TG uses); `vis_contents`, `vis_locs`, `locs` (407 TG uses) read null. **M.**
+   nothing, 328 TG uses); `locs` (407 TG uses) reads null (`vis_contents`/`vis_locs` are
+   now special lists, `src/runtime/vis.rs`). **M.**
 7. **Tick loop.** Input runs between ticks as it is polled (no one-verb-per-tick, no
    `set instant`); ticks only run with `--ticks` while serving; `world/Tick` is never called;
    `world.cpu`/`map_cpu`/`tick_usage` and `world.Profile` aren't computed; a 50M-instruction cap

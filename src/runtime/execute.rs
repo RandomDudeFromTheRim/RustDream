@@ -2806,7 +2806,7 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
-                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) {
+                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some() {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
                     if lst.tag == 0x06 {
@@ -3840,6 +3840,8 @@ impl<'a> Vm<'a> {
                         self.dm_band(f, a, b)
                     } else if op == 0x4b {
                         self.dm_bor(f, a, b)
+                    } else if op == 0x4c && self.vis_toggle_value(a, b) {
+                        a
                     } else if op == 0x4c && a.tag == 0x28 && !f.lists().is_alist(a.data) {
                         self.list_xor_inplace(f, a, b)
                     } else {
@@ -5538,6 +5540,14 @@ impl<'a> Vm<'a> {
             && self.overlay_len_write(f, f.cache.get(), value)?
         {
             return Ok(());
+        }
+        match self.vis_assign(f, &var, value)? {
+            super::vis::VisWrite::Pass => {}
+            super::vis::VisWrite::Done => return Ok(()),
+            super::vis::VisWrite::Store(normalized) => {
+                set_var(f, var, normalized);
+                return Ok(());
+            }
         }
         // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
         let cache = f.cache.get();

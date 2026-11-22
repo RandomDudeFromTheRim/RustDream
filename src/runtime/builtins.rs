@@ -536,6 +536,9 @@ impl<'a> Vm<'a> {
     /// `list += value` mutates the list in place in BYOND (aliases see the change). A list
     /// operand appends all of its items and carries their values over (dd.exe).
     pub(crate) fn dm_add_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if self.vis_add_value(a, b) {
+            return a;
+        }
         if a.tag == 0x28 {
             let lists = f.lists();
             let before = lists.len(a.data);
@@ -558,6 +561,9 @@ impl<'a> Vm<'a> {
 
     /// `list -= value` removes the last copy of each item in place, with its value.
     pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if self.vis_sub_value(a, b) {
+            return a;
+        }
         if a.tag == 0x28 {
             let lists = f.lists();
             let before = lists.len(a.data);
@@ -594,6 +600,9 @@ impl<'a> Vm<'a> {
     /// `L &= M` keeps only the items that are present in M (list intersection, in place),
     /// with the values they had in L.
     pub(crate) fn dm_band(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if self.vis_keep_value(a, b) {
+            return a;
+        }
         if a.tag == 0x28 {
             let keep: Vec<Val> = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
             let lists = f.lists();
@@ -615,6 +624,9 @@ impl<'a> Vm<'a> {
     /// `L |= x` on a list is BYOND's union: append the items not already present, with
     /// their values.
     pub(crate) fn dm_bor(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if self.vis_add_value(a, b) {
+            return a;
+        }
         if a.tag == 0x28 {
             let lists = f.lists();
             let target = a.data;
@@ -1113,6 +1125,9 @@ impl<'a> Vm<'a> {
                 _ => return Err(format!("{name} cannot modify world.contents")),
             }
         }
+        if let Some(result) = self.vis_list_method(name, id, argv)? {
+            return Ok(result);
+        }
         let area = f.contents.borrow().area_of_view(id);
         if let Some(area) = area {
             match name {
@@ -1399,7 +1414,7 @@ impl<'a> Vm<'a> {
 /// `Copy`/`Cut`/`Splice` bounds as zero-based `start..end`. dd.exe accepts 0 (the
 /// default) through len+1 for both, and an end before the start is an empty range;
 /// anything else, negatives included, is `list index out of bounds`.
-fn list_range(start: f32, end: f32, len: usize) -> Result<(usize, usize), String> {
+pub(crate) fn list_range(start: f32, end: f32, len: usize) -> Result<(usize, usize), String> {
     let (start, end, limit) = (start as i64, end as i64, len as i64 + 1);
     if !(0..=limit).contains(&start) || !(0..=limit).contains(&end) {
         return Err("list index out of bounds".into());

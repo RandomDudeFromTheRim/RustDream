@@ -361,6 +361,15 @@ struct Client {
     computer_id: String,
     build: u32,
     vm_client: Option<u32>,
+    /// The vis_contents record this connection was last sent, per holder.
+    vis_sent: HashMap<u32, super::vis::VisRecord>,
+    /// Atoms whose record this connection gained, lost or re-keyed since the last
+    /// `sync_vis`: holders naming them (and they as holders) are looked at again.
+    vis_touched: HashSet<u32>,
+    /// Look at every holder on the next `sync_vis` (new connection, records reset).
+    vis_full: bool,
+    /// The map cache the last `sync_vis` saw; a different one rechecks every holder.
+    vis_cache_seen: Option<(u16, u16, u16, u16, u16)>,
 }
 
 /// What a connection was last told about one map record.
@@ -438,6 +447,10 @@ impl Client {
             computer_id: String::new(),
             build: 0,
             vm_client: None,
+            vis_sent: HashMap::new(),
+            vis_touched: HashSet::new(),
+            vis_full: true,
+            vis_cache_seen: None,
         }
     }
 
@@ -536,16 +549,36 @@ impl Client {
     }
 
     fn hold(&mut self, table: Table, o: &WireObject) {
-        if let Some(old) = self.held_by_object.insert(o.object_id, (table, o.reference)) {
+        let old = self.held_by_object.insert(o.object_id, (table, o.reference));
+        if let Some(old) = old {
             if old != (table, o.reference) {
                 self.held.remove(&old);
             }
         }
-        self.held.insert((table, o.reference), Held::of(o));
+        let held = Held::of(o);
+        let old_key = self.held.insert((table, o.reference), held).map(|h| h.key);
+        // A new record, or one under a new key (the client tears the old atom down,
+        // vis_contents included), needs its vis_contents again, and holders naming it
+        // need its reference.
+        if old != Some((table, o.reference)) || old_key != Some(held.key) {
+            self.vis_touched.insert(o.object_id);
+            self.vis_sent.remove(&o.object_id);
+        }
+    }
+
+    /// Forget every record this connection holds (a world resend).
+    fn reset_records(&mut self) {
+        self.held.clear();
+        self.held_by_object.clear();
+        self.vis_sent.clear();
+        self.vis_touched.clear();
+        self.vis_full = true;
     }
 
     fn unhold(&mut self, object: u32) -> Option<(Table, u32, u16)> {
         let (table, reference) = self.held_by_object.remove(&object)?;
+        self.vis_touched.insert(object);
+        self.vis_sent.remove(&object);
         let held = self.held.remove(&(table, reference))?;
         Some((table, reference, held.key))
     }
@@ -644,6 +677,118 @@ impl Client {
         }
         let refs: Vec<&WireObject> = updates.iter().collect();
         self.send_frames(WireWorld::object_frames(&refs));
+    }
+
+    /// Send the vis_contents records this connection should now have and doesn't.
+    /// Returns how many entries could not be named for it.
+    fn sync_vis(&mut self, world: &WireWorld, state: &VisState) -> usize {
+        let (records, unsent) = self.vis_records(state, &|x, y, z| world.turf_appid(x, y, z));
+        for record in &records {
+            if let super::vis::VisRecord::Turf { appid, .. } = *record {
+                self.ensure_appid(world, appid);
+            }
+        }
+        for body in super::vis::cell_refresh_bodies(&records) {
+            self.send(S2C_VIS_REFRESH, &body);
+        }
+        unsent
+    }
+
+    /// The `0x00d8` records this connection needs now, in holder order, and how many
+    /// entries it could not be told about. Only holders that changed, whose own or
+    /// whose items' records this connection gained or lost, or (after a reset or a
+    /// cache move) every holder, are looked at.
+    fn vis_records(
+        &mut self,
+        state: &VisState,
+        turf_appid: &dyn Fn(u16, u16, u16) -> u32,
+    ) -> (Vec<super::vis::VisRecord>, usize) {
+        use std::collections::BTreeSet;
+        use super::vis::{turf_record, VisItem, VisRecord, VIS_MOB, VIS_OBJ, VIS_TURF};
+        let cache_moved = self.cache != self.vis_cache_seen;
+        self.vis_cache_seen = self.cache;
+        let full = std::mem::take(&mut self.vis_full) || cache_moved;
+        let touched = std::mem::take(&mut self.vis_touched);
+        let ids: BTreeSet<u32> = if full {
+            state.holders.keys().chain(self.vis_sent.keys()).copied().collect()
+        } else {
+            let mut ids: BTreeSet<u32> = state.changed.iter().copied().collect();
+            for &object in &touched {
+                ids.insert(object);
+                if let Some(holders) = state.by_item.get(&object) {
+                    ids.extend(holders.iter().copied());
+                }
+            }
+            ids
+        };
+        let table_kind = |table: Table| if table == Table::Mob { VIS_MOB } else { VIS_OBJ };
+        let mut unsent = 0;
+        let mut records = Vec::new();
+        for id in ids {
+            let Some(holder) = state.holders.get(&id) else {
+                // The holder emptied or was deleted: a connection that was shown its
+                // contents is told they are gone, where it still has the record.
+                let empty = match self.vis_sent.remove(&id) {
+                    Some(VisRecord::Turf { x, y, z, items, .. }) if !items.is_empty() && self.caches_cell(x, y, z) => {
+                        Some(turf_record(x, y, z, 0xffff, Vec::new()))
+                    }
+                    Some(VisRecord::Atom { kind, reference, items }) if !items.is_empty()
+                        && self.held_by_object.get(&id).is_some_and(|&(t, r)| table_kind(t) == kind && r == reference) =>
+                    {
+                        Some(VisRecord::Atom { kind, reference, items: Vec::new() })
+                    }
+                    _ => None,
+                };
+                if let Some(record) = empty {
+                    self.vis_sent.insert(id, record.clone());
+                    records.push(record);
+                }
+                continue;
+            };
+            let mut items = Vec::with_capacity(holder.items.len());
+            let mut skipped = 0;
+            for entry in &holder.items {
+                match *entry {
+                    // A turf the connection has not been sent (remote turfs need the
+                    // `0x00f1` record rustyond does not create yet).
+                    VisEntry::Turf { cell, x, y, z } if self.caches_cell(x, y, z) => {
+                        items.push(VisItem { kind: VIS_TURF, value: cell });
+                    }
+                    VisEntry::Movable(object) => match self.held_by_object.get(&object) {
+                        Some(&(table, reference)) => items.push(VisItem { kind: table_kind(table), value: reference }),
+                        None => skipped += 1,
+                    },
+                    _ => skipped += 1,
+                }
+            }
+            let record = match holder.place {
+                VisPlace::Turf(x, y, z) if self.caches_cell(x, y, z) => {
+                    Some(turf_record(x, y, z, turf_appid(x, y, z), items))
+                }
+                VisPlace::Movable(object) => self.held_by_object.get(&object).map(|&(table, reference)| {
+                    VisRecord::Atom { kind: table_kind(table), reference, items }
+                }),
+                _ => None,
+            };
+            let Some(record) = record else {
+                self.vis_sent.remove(&id);
+                continue;
+            };
+            unsent += skipped;
+            if self.vis_sent.get(&id) == Some(&record) {
+                continue;
+            }
+            // A first record that holds nothing tells the client nothing new.
+            let empty = match &record {
+                VisRecord::Turf { items, .. } | VisRecord::Atom { items, .. } => items.is_empty(),
+            };
+            if empty && !self.vis_sent.contains_key(&id) {
+                continue;
+            }
+            self.vis_sent.insert(id, record.clone());
+            records.push(record);
+        }
+        (records, unsent)
     }
 
     /// Retract records whose atoms were destroyed.
@@ -758,6 +903,109 @@ pub struct Server {
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
+    /// Every vis_contents holder the VM has, as the wire sees it (`flush_vis_contents`).
+    vis: VisState,
+    vis_scanned: bool,
+}
+
+/// Where a vis_contents holder is, for the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisPlace {
+    /// A turf at a 0-based cell.
+    Turf(u16, u16, u16),
+    /// A movable: sent only to connections that hold its record.
+    Movable(u32),
+    /// An image or anything else: not sent yet.
+    Other,
+}
+
+/// One vis_contents entry, for the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisEntry {
+    /// A turf: its flat cell index, and its 0-based cell.
+    Turf { cell: u32, x: u16, y: u16, z: u16 },
+    /// An obj or mob: its record, when the connection holds one.
+    Movable(u32),
+    /// An image, or an atom off the map grid.
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VisHolder {
+    place: VisPlace,
+    items: Vec<VisEntry>,
+}
+
+/// The wire's view of every non-empty vis_contents.
+#[derive(Default)]
+struct VisState {
+    /// Holders with something in their vis_contents, in id order.
+    holders: std::collections::BTreeMap<u32, VisHolder>,
+    /// Movable item -> the holders that name it.
+    by_item: HashMap<u32, Vec<u32>>,
+    /// Holders that changed (emptied and deleted ones included) in this flush.
+    changed: Vec<u32>,
+}
+
+impl VisState {
+    /// Record `holder`'s new contents; `None` (or an empty list) drops it.
+    fn set(&mut self, id: u32, holder: Option<VisHolder>) {
+        let holder = holder.filter(|h| !h.items.is_empty());
+        if let Some(old) = self.holders.remove(&id) {
+            for entry in old.items {
+                if let VisEntry::Movable(item) = entry
+                    && let Some(list) = self.by_item.get_mut(&item)
+                {
+                    list.retain(|&h| h != id);
+                    if list.is_empty() {
+                        self.by_item.remove(&item);
+                    }
+                }
+            }
+        }
+        if let Some(holder) = holder {
+            for entry in &holder.items {
+                if let VisEntry::Movable(item) = *entry {
+                    let list = self.by_item.entry(item).or_default();
+                    if !list.contains(&id) {
+                        list.push(id);
+                    }
+                }
+            }
+            self.holders.insert(id, holder);
+        }
+        self.changed.push(id);
+    }
+}
+
+fn vis_holder(vm: &Vm<'_>, world: &WireWorld, holder: u32) -> VisHolder {
+    let place = match live_object_kind(vm, holder) {
+        Some(0x0a) => vm_turf_wire_coords(vm, holder)
+            .map_or(VisPlace::Other, |(x, y, z)| VisPlace::Turf(x, y, z)),
+        Some(0x08 | 0x09) => VisPlace::Movable(holder),
+        _ => VisPlace::Other,
+    };
+    let items = vm.vis_contents_of(holder).into_iter().map(|item| match live_object_kind(vm, item) {
+        Some(0x0a) => match (vm_turf_cell(vm, world, item), vm_turf_wire_coords(vm, item)) {
+            (Some(cell), Some((x, y, z))) => VisEntry::Turf { cell: cell as u32, x, y, z },
+            _ => VisEntry::Other,
+        },
+        Some(0x08 | 0x09) => VisEntry::Movable(item),
+        _ => VisEntry::Other,
+    }).collect();
+    VisHolder { place, items }
+}
+
+/// Printed once: vis_contents entries the wire cannot name yet.
+fn note_unsent_vis(count: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if count > 0 && !NOTED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[rustyond] vis_contents: {count} entries not sent (images, atoms in nullspace or out of the \
+             client's view, and remote turfs need records rustyond does not create yet; docs/NETWORK-TODO.md)"
+        );
+    }
 }
 
 /// Wire (zero-based) coordinates of a VM turf, from the VM's own turf index.
@@ -836,7 +1084,37 @@ impl Server {
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
+            vis: VisState::default(),
+            vis_scanned: false,
         })
+    }
+
+    /// Bring every connection's view of vis_contents in line with the VM: the holders
+    /// that changed, and holders that came into a connection's view or records, go out
+    /// as `0x00d8` (`super::vis`). Call after `flush_object_deltas`, so the item records
+    /// are already on the wire.
+    pub fn flush_vis_contents(&mut self, vm: &Vm<'_>) {
+        let Some(world) = self.world.as_ref() else { return };
+        let mut changed = vm.take_vis_dirty();
+        if !self.vis_scanned {
+            self.vis_scanned = true;
+            changed.extend(vm.vis_holders());
+        }
+        self.vis.changed.clear();
+        for holder in changed {
+            // A deleted or emptied holder reads as no items: it leaves the state, and
+            // connections that were shown its contents are told they are gone.
+            self.vis.set(holder, Some(vis_holder(vm, world, holder)));
+        }
+        let mut unsent = 0;
+        for c in &mut self.clients {
+            if !c.sent_refresh {
+                continue;
+            }
+            unsent += c.sync_vis(world, &self.vis);
+        }
+        self.vis.changed.clear();
+        note_unsent_vis(unsent);
     }
 
     /// Install the initial VM-derived wire scene. Live updates patch this scene
@@ -865,8 +1143,7 @@ impl Server {
                 // the new grids reference.
                 client.view_sent = None;
                 client.sent_appids.clear();
-                client.held.clear();
-                client.held_by_object.clear();
+                client.reset_records();
                 client.cache = None;
             }
             // The replacement snapshot owns a different player appid and name.
@@ -2425,8 +2702,7 @@ impl Server {
         // which tests wait for before sending input (tests/live).
         eprintln!("[net] world burst sent to {}", c.addr);
         c.last_keepalive = Instant::now();
-        c.held.clear();
-        c.held_by_object.clear();
+        c.reset_records();
         for o in &map_items {
             c.hold(super::ids::Table::for_kind(o.kind), o);
         }
@@ -3022,6 +3298,118 @@ mod tests {
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
         (Client::new(stream, addr, 1), peer)
+    }
+
+    fn vis_obj(object_id: u32, reference: u32, key: u16) -> WireObject {
+        WireObject { object_id, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference, key }
+    }
+
+    fn vis_movable_holder(holder: u32, items: &[u32]) -> VisHolder {
+        VisHolder { place: VisPlace::Movable(holder), items: items.iter().map(|&i| VisEntry::Movable(i)).collect() }
+    }
+
+    fn vis_items_of(record: &super::super::vis::VisRecord) -> Vec<u32> {
+        use super::super::vis::VisRecord;
+        match record {
+            VisRecord::Turf { items, .. } | VisRecord::Atom { items, .. } => items.iter().map(|i| i.value).collect(),
+        }
+    }
+
+    /// Drives `Client::vis_records` the way `flush_vis_contents` does, without a VM.
+    #[test]
+    fn vis_records_follow_holders_and_records() {
+        use super::super::vis::{VisRecord, VIS_OBJ};
+        let (mut c, _peer) = loopback_client();
+        c.cache = Some((0, 0, 0, 10, 10));
+        // Holder obj 100 (record 1) shows objs 101 and 102 (records 2 and 3).
+        c.hold(Table::Obj, &vis_obj(100, 1, 1));
+        c.hold(Table::Obj, &vis_obj(101, 2, 1));
+        c.hold(Table::Obj, &vis_obj(102, 3, 1));
+        let appid = |_: u16, _: u16, _: u16| 7u32;
+        let mut state = VisState::default();
+        let flush = |c: &mut Client, state: &mut VisState, set: Vec<(u32, Option<VisHolder>)>| {
+            state.changed.clear();
+            for (id, holder) in set {
+                state.set(id, holder);
+            }
+            let out = c.vis_records(state, &appid).0;
+            state.changed.clear();
+            out
+        };
+
+        let out = flush(&mut c, &mut state, vec![(100, Some(vis_movable_holder(100, &[101, 102])))]);
+        assert_eq!(out, vec![VisRecord::Atom { kind: VIS_OBJ, reference: 1, items: vec![
+            super::super::vis::VisItem { kind: VIS_OBJ, value: 2 },
+            super::super::vis::VisItem { kind: VIS_OBJ, value: 3 },
+        ] }]);
+        // Nothing changed: nothing is sent, and no holder is even looked at.
+        assert!(flush(&mut c, &mut state, Vec::new()).is_empty());
+        // A Swap changes the order on the wire.
+        let out = flush(&mut c, &mut state, vec![(100, Some(vis_movable_holder(100, &[102, 101])))]);
+        assert_eq!(out.iter().map(vis_items_of).collect::<Vec<_>>(), vec![vec![3, 2]]);
+        // An item's record resent under the same key (it moved) changes nothing.
+        let mut moved = vis_obj(101, 2, 1);
+        moved.x = 4;
+        c.hold(Table::Obj, &moved);
+        assert!(flush(&mut c, &mut state, Vec::new()).is_empty());
+        // The holder's record under a new key: the client tore the atom down, so its
+        // vis_contents goes out again.
+        c.hold(Table::Obj, &vis_obj(100, 1, 2));
+        assert_eq!(flush(&mut c, &mut state, Vec::new()).iter().map(vis_items_of).collect::<Vec<_>>(), vec![vec![3, 2]]);
+        // An item leaves the client's records: the holder is resent without it.
+        c.unhold(102);
+        assert_eq!(flush(&mut c, &mut state, Vec::new()).iter().map(vis_items_of).collect::<Vec<_>>(), vec![vec![2]]);
+        // ... and comes back.
+        c.hold(Table::Obj, &vis_obj(102, 3, 1));
+        assert_eq!(flush(&mut c, &mut state, Vec::new()).iter().map(vis_items_of).collect::<Vec<_>>(), vec![vec![3, 2]]);
+        // A world resend forgets every record; once they are back, so is the list.
+        c.reset_records();
+        for o in [vis_obj(100, 1, 2), vis_obj(101, 2, 1), vis_obj(102, 3, 1)] {
+            c.hold(Table::Obj, &o);
+        }
+        assert_eq!(flush(&mut c, &mut state, Vec::new()).iter().map(vis_items_of).collect::<Vec<_>>(), vec![vec![3, 2]]);
+        // Emptied: the client is told, and the holder leaves the state.
+        let out = flush(&mut c, &mut state, vec![(100, Some(vis_movable_holder(100, &[])))]);
+        assert_eq!(out, vec![VisRecord::Atom { kind: VIS_OBJ, reference: 1, items: Vec::new() }]);
+        assert!(state.holders.is_empty() && state.by_item.is_empty());
+        // Deleted while showing something: its record is deleted on the client, which
+        // drops the vis_contents with it, so nothing more is sent, and nothing is kept.
+        flush(&mut c, &mut state, vec![(100, Some(vis_movable_holder(100, &[101])))]);
+        c.unhold(100);
+        assert!(flush(&mut c, &mut state, vec![(100, None)]).is_empty());
+        assert!(state.holders.is_empty() && state.by_item.is_empty() && c.vis_sent.is_empty());
+    }
+
+    #[test]
+    fn vis_records_for_turfs_stay_inside_the_cache() {
+        use super::super::vis::{VisItem, VisRecord, VIS_OBJ, VIS_TURF};
+        let (mut c, _peer) = loopback_client();
+        c.cache = Some((0, 0, 0, 5, 5));
+        c.hold(Table::Obj, &vis_obj(101, 2, 1));
+        let appid = |_: u16, _: u16, _: u16| 7u32;
+        let mut state = VisState::default();
+        state.set(50, Some(VisHolder { place: VisPlace::Turf(1, 1, 0), items: vec![
+            VisEntry::Movable(101),
+            VisEntry::Turf { cell: 2, x: 2, y: 0, z: 0 },
+            // A remote turf this client has never been sent.
+            VisEntry::Turf { cell: 99, x: 9, y: 9, z: 0 },
+        ] }));
+        state.set(51, Some(VisHolder { place: VisPlace::Turf(8, 8, 0), items: vec![VisEntry::Movable(101)] }));
+        let (out, unsent) = c.vis_records(&state, &appid);
+        assert_eq!(out, vec![VisRecord::Turf { x: 1, y: 1, z: 0, appid: 7, items: vec![
+            VisItem { kind: VIS_OBJ, value: 2 },
+            VisItem { kind: VIS_TURF, value: 2 },
+        ] }]);
+        assert_eq!(unsent, 1);
+        // The cache moves over the second turf: it is sent then.
+        c.cache = Some((5, 5, 0, 5, 5));
+        state.changed.clear();
+        let (out, _) = c.vis_records(&state, &appid);
+        assert_eq!(out, vec![VisRecord::Turf { x: 8, y: 8, z: 0, appid: 7, items: vec![VisItem { kind: VIS_OBJ, value: 2 }] }]);
+        // Emptying a cached turf holder sends the empty record (appid 0xffff).
+        state.set(51, None);
+        let (out, _) = c.vis_records(&state, &appid);
+        assert_eq!(out, vec![VisRecord::Turf { x: 8, y: 8, z: 0, appid: 0xffff, items: Vec::new() }]);
     }
 
     #[test]

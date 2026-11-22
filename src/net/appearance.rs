@@ -830,6 +830,16 @@ mod tests {
     }
 
     #[test]
+    fn vis_flags_ride_after_render_targets() {
+        // Mask bits are written in order: 0x1000 render_source/target, then 0x2000
+        // vis_flags as a u16 (Fugue `dec_s2c_0026_appearance.cpp` varWidth).
+        let vars = AppearanceVars { render_target: "t".into(), vis_flags: 0x81, ..Default::default() };
+        let mut w = Writer::new();
+        vars.write(&mut w);
+        assert_eq!(w.into_vec(), vec![0x80, 0x30, 0x00, 0x00, 0x00, b't', 0x00, 0x81, 0x00]);
+    }
+
+    #[test]
     fn short_label_matches_stock() {
         assert_eq!(short_label(0x08, "player", "Astelyth"), "p");
         assert_eq!(short_label(0x08, "", "client"), "c");

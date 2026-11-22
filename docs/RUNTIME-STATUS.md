@@ -103,6 +103,9 @@ VM:
   in one run; dd.exe's budget is a per-tick slice, so the point differs.
 - `shutdown()` (0x5d) is unimplemented.
 - `json_decode(T, flags)` ignores the flags.
+- `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probe `viscontents`): a kept reference
+  to a deleted atom's `vis_contents` stays an empty list; dd.exe reads it as null. `L.type`
+  on any list reads as empty text (dd.exe: `/list`).
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
 - byondapi (`call_ext("byond:…")`) isn't implemented.
 - `vis_locs` is computed by scanning every atom's `vis_contents`, and deleting an atom
@@ -142,6 +145,9 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - Reading `transform` hands out the stored matrix, not a copy, so editing it changes the
   atom or mutable appearance (lowprio T4, overlays T61). Overlay snapshots keep their own
   copy.
+- vis_contents reaches clients only for entries the client already holds a record for
+  (map objs and mobs in its view) and turfs inside its map cache; images, nullspace or
+  off-view atoms and remote turfs are not sent yet (`docs/NETWORK-TODO.md`).
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
   dd.exe gives a machine one stable key and, when a second connection uses a key, ends

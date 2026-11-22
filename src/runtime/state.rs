@@ -1666,15 +1666,6 @@ pub(crate) fn alloc_creation_seq(world: &WorldState) -> u32 {
     seq
 }
 
-/// `vis_contents` bookkeeping (appearance.rs, builtin_vars.rs).
-#[derive(Default)]
-pub(crate) struct VisLists {
-    /// Atom -> the list id of its `vis_contents`, for atoms that stored into it.
-    pub(crate) lists: HashMap<u32, u32>,
-    /// Every atom ever put in a `vis_contents`; anything else has no `vis_locs`.
-    pub(crate) members: std::collections::HashSet<u32>,
-}
-
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 
 /// Class id of a `/client` in a world whose DMB never declares `/client` (no
@@ -1698,6 +1689,8 @@ pub(crate) struct ContentsIndex {
     members: HashMap<u32, Vec<u32>>,
     area_views: HashMap<u32, u32>,
     view_areas: HashMap<u32, u32>,
+    /// `vis_contents` / `vis_locs` relations (`super::vis`).
+    pub(crate) vis: super::vis::VisIndex,
 }
 
 impl ContentsIndex {
@@ -1993,8 +1986,6 @@ pub(crate) struct Vm<'a> {
     pub(crate) appearance_var: Cell<u32>,
     /// String ids of `overlays`, `underlays` and `verbs`, resolved on first use.
     pub(crate) overlay_vars: Cell<Option<[u32; 8]>>,
-    /// Atoms that own a `vis_contents` list, and the list (builtin_vars.rs).
-    pub(crate) vis_lists: RefCell<VisLists>,
     pub(crate) copy_seen: Cell<u32>,
     pub(crate) tag3e_seen: Cell<u32>,
     pub(crate) master_completed: Cell<Option<u64>>,

@@ -54,7 +54,7 @@ appearances (Fugue `render/scene.cpp`).
 | animate end state | "This change will take place immediately" (DM ref) | not applied, so DM code reading alpha/transform after animate sees the old values | missing | TG | M |
 | flick | `0x00c7` + `0x006c` for the atom | sent for screen atoms and held map records (`server.rs:1586`) | unverified | client | - |
 | images | client.images adds send `0x0033`, var changes `0x0035`, removal/deletion `0x0034`; override sets word bit 0x40000; image.loc attaches | none sent | missing | TG, client | L |
-| vis_contents | turf: `0x00d8`; movable: the inview visContents array | not sent | missing | TG (multi-z, emissives), client | L |
+| vis_contents | turf: `0x00d8`; movable: the inview visContents array | `0x00d8` for turf and held obj/mob holders with entries the client holds, dirty-gated per holder and per record change (`src/net/vis.rs`, `Server::flush_vis_contents`, unit tests `vis_records_*`); nullspace/off-view entries, remote turfs, array 9 and images not sent (`docs/NETWORK-TODO.md`) | partial | TG (multi-z, emissives), client | L |
 | particles | inview particles array | not sent | missing | TG, client | L |
 | step/bounds arrays | inview step_x/step_y and bound_* arrays | only one zeroed pixel record on the initial frame (`wire.rs:2573-2580`) | missing | SS13 | M |
 | client.color | rides on the client's own appearance (client appearance, animate kind 5) | client appearance has no var tail (`wire.rs:1466-1476`) | missing | TG (client_colour), client | M |
