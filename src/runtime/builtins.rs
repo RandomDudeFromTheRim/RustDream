@@ -993,7 +993,7 @@ impl<'a> Vm<'a> {
             let v = argv.first().copied().unwrap_or(Val::null());
             let type_tags = [0x20u8, 0x08, 0x09, 0x0A, 0x0B, 0x3b];
             let truth = match cname {
-                "ispath" => type_tags.contains(&v.tag) && (v.tag != 0x3b || v.data == 0),
+                "ispath" => v == LIST_TYPE || type_tags.contains(&v.tag) && (v.tag != 0x3b || v.data == 0),
                 "islist" => v.tag == 0x28,
                 "isnum" => v.tag == 0x2A,
                 "istext" => v.tag == 0x06,

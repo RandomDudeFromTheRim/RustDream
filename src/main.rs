@@ -3831,6 +3831,16 @@ fn run() {
             let argv: Vec<Val> = arg_floats.iter().map(|&v| Val::num(v)).collect();
             match vm.call(exec_idx, argv, 0, Val::null()) {
                 Ok(v) => {
+                    if args.iter().any(|arg| arg == "--exec-list") && v.tag == 0x28 {
+                        let lists = vm.lists();
+                        for key in lists.items(v.data) {
+                            let value = lists.get(v.data, key).unwrap_or(Val::null());
+                            println!("EXEC-LIST {}", serde_json::json!({
+                                "key":vm.render_val(&key), "key_tag":key.tag,
+                                "value":vm.render_val(&value), "value_tag":value.tag,
+                            }));
+                        }
+                    }
                     if v.tag == 0x06 {
                         println!("EXEC ok result=\"{}\" (string)", vm.render_val(&v));
                     } else {

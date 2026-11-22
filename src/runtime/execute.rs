@@ -3581,10 +3581,9 @@ impl<'a> Vm<'a> {
                 }
                 0xf5 => {
                     let thing = stack.pop().unwrap_or(Val::null());
-                    // dd.exe's type-path tags: atoms, datums, built-in types (/sound...),
-                    // /list, /client (0x3b), /image (0x3f), /vector and /alist (0x59).
-                    // A proc path is not a type path.
-                    let ok = matches!(thing.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x24 | 0x28 | 0x3b | 0x3F | 0x59)
+                    // /list shares tag 0x28 with list values, but only its
+                    // reserved type value is a path.
+                    let ok = thing == LIST_TYPE || matches!(thing.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x24 | 0x3b | 0x3F | 0x59)
                         && (thing.tag != 0x3b || thing.data == 0);
                     stack.push(Val::num(if ok { 1.0 } else { 0.0 }));
                 }

@@ -1,5 +1,24 @@
 # Runtime status (START HERE)
 
+## Local login, Spawn and right-click verbs, 2026-11-22
+
+Merged experiments/general `f3f086b` for popup-menu verb discovery and tagged
+atom arguments. Rust tests pass 209/209. The differential suite reports 2,184
+checks, 2,133 passes, zero failures and 51 N/A, including the new `pathlist`
+oracle regression. Ordinary list instances were incorrectly accepted by IsPath,
+causing Voidcrew's fancy type-list builder to wrap its complete list as one
+type. Only the reserved `/list` type value now counts as a path. Direct execution
+of the production helper yields 26,550 entries including `ITEM/fnf_microphone`
+mapped to `/obj/item/fnf_microphone`. `--exec-list` records returned list keys,
+values and their tags for this diagnostic.
+
+Local test configuration in `G:/Voidcrew-mothgen/config/config.txt` comments out
+`GUEST_BAN`; `ENABLE_LOCALHOST_RANK` was already enabled. This external checkout
+change is not part of the RustDream commit. A hidden stock DreamSeeker connects
+as a Guest and shows the lobby with Admin, Debug and Mapping tabs. Authenticated
+BYOND account identity remains future work. The runtime's guest ban gate continues
+to obey the game's configuration.
+
 ## Voidcrew boot and movement fixes, 2026-11-22
 
 The i686 Rust target is installed. The Byondapi fixture now builds both oracle

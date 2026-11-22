@@ -1,0 +1,17 @@
+/obj/item/fnf_microphone
+/obj/item/other
+
+/proc/pathlist()
+	var/list/types = typesof(/obj/item)
+	var/list/empty = list()
+	var/list/names = list()
+	if(ispath(types))
+		types = list(types)
+	for(var/T in types)
+		if(findtext("[T]", "fnf"))
+			names += "[T]"
+	return "[ispath(empty)]|[ispath(types)]|[ispath(/list)]|[jointext(names, ",")]"
+
+/world/New()
+	text2file("pathlist=[pathlist()]", "oracle_pathlist.txt")
+	shutdown()
