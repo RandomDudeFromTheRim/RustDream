@@ -3174,8 +3174,11 @@ fn run() {
         .map(|(i, _)| i)
         .collect();
     let mut proc_index = HashMap::new();
+    let mut previous_by_name = HashMap::new();
     let previous_proc: Vec<_> = proc_paths.iter().enumerate().map(|(i, path)| {
-        let previous = proc_index.insert(path.clone(), i);
+        proc_index.insert(path.clone(), i);
+        let name = path.replace("/proc/", "/").replace("/verb/", "/");
+        let previous = previous_by_name.insert(name, i);
         if path.starts_with('/') { previous } else { None }
     }).collect();
     let mut type_ranks = HashMap::new();
