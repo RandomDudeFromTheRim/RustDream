@@ -11,6 +11,7 @@ md-5 = "0.10"
 sha1 = "0.10"
 png = "0.17"
 serde_json = { version = "1", features = ["preserve_order"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 # Debug/iteration build: `cargo build --profile fast` -> target/fast/byond-dmb.exe.
 # An edit rebuilds in about 2 s instead of about 24 s (release), and the

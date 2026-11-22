@@ -349,8 +349,22 @@ impl<'a> Vm<'a> {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
         self.world.tick_started.set(std::time::Instant::now());
+        super::byondapi::end_tick();
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
         self.maybe_dump_proc_profile();
+    }
+
+    /// `world/Tick()`: once a tick, after the woken sleepers and queued commands
+    /// and before map sends, with `waitfor = 0` built in (DM reference). The
+    /// caller runs it right after the post-advance `drain()`.
+    pub(crate) fn world_tick(&self) {
+        let Some(proc) = self.world_proc("Tick") else { return };
+        let suspended = self.suspended.replace(false);
+        if let Err(error) = self.call(proc, Vec::new(), 0, WORLD) {
+            let frame = self.standalone_frame(WORLD, 0);
+            self.report_frame_error(proc, &frame, &error);
+        }
+        self.suspended.set(suspended);
     }
 
     pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
@@ -361,6 +375,8 @@ impl<'a> Vm<'a> {
             f: f.clone(),
             proc: self.cur_proc.get(),
             action,
+            hook: None,
+            stat_cycle: None,
         };
         let mut p = self.pending.borrow_mut();
         if let Some(t) = p.last_mut() {
@@ -383,9 +399,20 @@ impl<'a> Vm<'a> {
     /// deepest proc; each finishing frame's value is delivered to its caller's continuation.
     pub(crate) fn resume_chain(&self, frames: Vec<Cont>) {
         let mut frames = frames;
+        let hook = frames.last().and_then(|c| c.hook);
         let mut value: Option<Val> = None;
         let mut k = 0;
         while k < frames.len() {
+            // A sleeping proc whose src was deleted ends when it would resume
+            // (DM reference, sleep; dd.exe, tests/probes_diff/lifecycle2 T2).
+            let src = frames[k].f.src;
+            if src.tag == 0x29
+                && self.objects.borrow().get(src.data as usize).is_some_and(|slot| slot.class_id == DELETED_CLASS)
+            {
+                value = Some(Val::null());
+                k += 1;
+                continue;
+            }
             let mut c = frames[k].clone();
             if let Some(v) = value.take() {
                 match c.action {
@@ -403,6 +430,10 @@ impl<'a> Vm<'a> {
             self.call_stack.borrow_mut().push(c.proc);
             self.trace.borrow_mut().push(super::errors::TraceFrame::of(c.proc, &c.f));
             self.suspended.set(false);
+            // A background frame gets a fresh slice and deadline each time it resumes.
+            if c.f.loop_slice.background {
+                c.f.loop_slice = c.f.loop_slice.resumed();
+            }
             // Suspended outer frames' `try` blocks still cover this frame's callees.
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
             let saved_tries = self.open_tries.replace(outer_tries);
@@ -437,12 +468,35 @@ impl<'a> Vm<'a> {
                     }
                     value = Some(v);
                     k += 1;
+                    // The first return after a Byondapi await also ends the caller,
+                    // which hands on its own `.` (runtime/byondapi.rs).
+                    if super::byondapi::take_extra_return() {
+                        if k < frames.len() {
+                            value = Some(frames[k].f.dot);
+                            k += 1;
+                        } else {
+                            // dd.exe disturbs the spawning procs here (not measured).
+                            self.diagnose(&c.f, "byondapi: the extra return after an await reached the top of a spawned chain; dd.exe's effect on the spawner is not reproduced".into());
+                        }
+                    }
+                }
+                // This frame's callee was that first return: it ends with its `.`.
+                Err(e) if super::byondapi::is_extra_return(&e) => {
+                    value = Some(c.f.dot);
+                    k += 1;
                 }
                 Ok(Outcome::Yielded) => {
                     // Slept again: the sleep op pushed a fresh task containing the current
                     // frame; attach the still-suspended outer frames behind it.
                     let rest: Vec<Cont> = frames[k + 1..].to_vec();
+                    let stat_cycle = frames.last().and_then(|outer| outer.stat_cycle);
                     self.append_chain(rest);
+                    if let Some(id) = hook {
+                        self.rehook_newest_task(id);
+                    }
+                    if let Some(client) = stat_cycle {
+                        self.tag_stat_chain(client);
+                    }
                     return;
                 }
                 Err(e) => {
@@ -461,9 +515,18 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        if let Some(id) = hook {
+            self.deliver_hook(id, value.unwrap_or(Val::null()));
+        }
+        // The whole chain returned: a `Stat()` that slept ends its stat cycle now.
+        if let Some(client) = frames.last().and_then(|outer| outer.stat_cycle) {
+            self.stat_chain_done(client);
+        }
     }
 
     pub(crate) fn drain(&self) {
+        self.finish_headless_shutdown();
+        self.byondapi_pump();
         let now = self.now.get();
         for _ in 0..50_000 {
             let next = {

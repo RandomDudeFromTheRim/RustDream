@@ -1,0 +1,12 @@
+"a" = (/turf/floor,/area/test)
+"b" = (/turf/floor,/area/other)
+
+(1,1,1) = {"
+aaaabbb
+aaaabbb
+aaaabbb
+aaaaaaa
+aaaaaaa
+aaaaaaa
+aaaaaaa
+"}

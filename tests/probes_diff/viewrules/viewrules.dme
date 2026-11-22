@@ -1,0 +1,4 @@
+#define PROBE "viewrules"
+#include "viewrules.dm"
+#include "viewrules.dmm"
+#include "../_shared/oracle.dm"

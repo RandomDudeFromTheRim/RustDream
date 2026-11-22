@@ -11,6 +11,9 @@ DreamDaemon (`dd.exe`). `docs/RUNTIME-STATUS.md` ("START HERE") has the current 
 - The /tg/station checkout next to this repository (`..\tgstation`). It provides the boot
   target, and the 32-bit `rust_g.dll` plus 64-bit `rust_g64.dll` some probes load.
 - `..\OpenDream` (MIT) for the OpenDream corpus.
+- The 32-bit Rust target, for the byondapi probe's test library (dd.exe is 32-bit):
+  `rustup target add i686-pc-windows-msvc`. Without it `run_diff.ps1` skips that probe
+  (`SKIPPED`) and says so.
 
 ## Build and test
 
@@ -127,10 +130,6 @@ The first suite run after that regenerates everything from dd.exe.
   dd.exe errors but rustyond returns a value is a FAIL, not N/A.
 - Live client (`tests/live`): a stock DreamSeeker on rustyond shows what it shows on dd.exe.
   This is the only check that opens a real client; run it after network changes.
-- On a machine whose code page isn't Windows-1252: dd.exe decodes numeric HTML entities through the Windows ANSI code page, so on a machine
-  whose code page isn't Windows-1252 (Cyrillic, for example) the two `textmath` HTML checks
-  differ from rustyond. That's a known rustyond gap (it assumes Latin-1), not a broken
-  oracle.
 - OpenDream corpus: see the latest numbers in `docs/RUNTIME-STATUS.md`.
 
 ## Look things up before probing

@@ -21,10 +21,23 @@ pub const S2C_TEXT_OUTPUT: u16 = 0x0027;
 pub const S2C_TURFGRID: u16 = 0x0020;
 /// Targeted turf/area cell refresh: `[count][cells][looks RLE][regs RLE]`.
 pub const S2C_CELL_REFRESH: u16 = 0x00f1;
+/// vis_contents of turfs, objs and mobs (`super::vis`).
+pub const S2C_VIS_REFRESH: u16 = 0x00d8;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
 pub const S2C_FLICK_STATE: u16 = 0x006c;
-pub const S2C_DISCONNECT: u16 = 0x001e;
+// s2c 0x001e is the world-reboot frame (DreamSeeker reconnects on it); a kick
+// is a plain socket shutdown.
+/// `[reason u16]` (+ `[version u32]` for reasons 4 and 5), then DD ends the link.
+pub const S2C_QUIT: u16 = 0x0000;
+pub const S2C_KEEPALIVE: u16 = 0x0016;
+/// `[u32 per member of the client mob's group]`, answering c2s 0x0019.
+pub const S2C_GROUP: u16 = 0x0018;
+/// `[area u32][appid u32]` / `[area u32]`, answering c2s 0x0085.
+pub const S2C_AREA_APPEARANCE: u16 = 0x0086;
+pub const S2C_AREA_GONE: u16 = 0x0087;
+pub const S2C_SYNC_MARKER: u16 = 0x0090;
+pub const S2C_CONNECTION_TEST: u16 = 0x00bf;
 pub const S2C_INPUT_RESOLVED: u16 = 0x0039;
 pub const S2C_INPUT_CHOICES: u16 = 0x003f;
 pub const S2C_INPUT_PROMPT: u16 = 0x0062;
@@ -43,7 +56,6 @@ pub const S2C_SKIN_RES: u16 = 0x00ef;
 pub const S2C_CLIENT_READY: u16 = 0x00cd;
 pub const S2C_FLICK_TARGET: u16 = 0x00c7;
 pub const S2C_HUD: u16 = 0x0076;
-pub const S2C_MEASURE_TEXT: u16 = 0x00fc;
 pub const S2C_BROWSE_RSC: u16 = 0x00fe;
 
 pub const C2S_HANDSHAKE: u16 = 0x0001;
@@ -65,6 +77,67 @@ pub const C2S_RESOURCE: u16 = 0x009f;
 pub const C2S_TOPIC: u16 = 0x0081;
 pub const C2S_IDLE_REPLY: u16 = 0x0090;
 pub const C2S_PRODUCED: u16 = 0x00b7;
+/// Single mob / obj resync: one u32 id, answered like the 0x000b/0x003d poll.
+pub const C2S_RESYNC_MOB: u16 = 0x0004;
+pub const C2S_RESYNC_OBJ: u16 = 0x0005;
+/// Bare u32 appearance ids the client lacks (0x000c), or one id (0x0023).
+pub const C2S_APPEARANCE_REQUEST: u16 = 0x000c;
+pub const C2S_APPEARANCE_REQUEST_ONE: u16 = 0x0023;
+/// Bare u32 appearance ids the client dropped from its cache.
+pub const C2S_APPEARANCE_DROPPED: u16 = 0x0073;
+pub const C2S_CLIENT_RATE: u16 = 0x0017;
+pub const C2S_GROUP_REQUEST: u16 = 0x0019;
+pub const C2S_AREA_QUERY: u16 = 0x0085;
+/// Prompt sync marker, echoed back as s2c 0x0090.
+pub const C2S_SYNC_MARKER: u16 = 0x008f;
+pub const C2S_CONNECTION_TEST: u16 = 0x00bf;
+
+/// Server protocol version and minimum client version DD 516 reports (the
+/// `0x0204` / `0x01ea` words of `0x003b`); a client below the minimum is
+/// refused at its `0x0001`.
+pub const SERVER_PROTOCOL_VERSION: u16 = 516;
+pub const MIN_CLIENT_VERSION: u32 = 490;
+
+/// DD's `0x0000` quit reasons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum QuitReason {
+    Unexpected = 2,
+    VersionTooNew = 4,
+    VersionTooOld = 5,
+}
+
+/// Whether DD 516 has a handler for this c2s id on a logged-in link (its
+/// in-game dispatcher plus the link-level ids). Any other id ends the link
+/// with reason 2.
+pub fn dd_handles_c2s(typ: u16) -> bool {
+    matches!(
+        typ,
+        // In-game dispatcher.
+        0x02 | 0x03 | 0x04 | 0x05 | 0x0b | 0x0c | 0x0d | 0x10 | 0x16 | 0x17 | 0x19 | 0x1d | 0x1e
+            | 0x23 | 0x2a | 0x2d | 0x39 | 0x3a | 0x3c | 0x3d | 0x3f | 0x5f | 0x62 | 0x63 | 0x64
+            | 0x67 | 0x69 | 0x6a | 0x6b | 0x73 | 0x77 | 0x78 | 0x7c | 0x81 | 0x85 | 0x8f | 0x90
+            | 0x92 | 0x9b | 0xa9 | 0xb5 | 0xb7 | 0xfc | 0xfd | 0x100 | 0x101
+            // (0xd1, 0xd7 and 0xf5 are accepted only on web-client links.)
+            // Link level, any login state.
+            | 0x00 | 0x01 | 0x15 | 0x36 | 0x42 | 0x82 | 0x1f | 0x28 | 0x9e | 0x9f | 0xbf | 0xc2
+    )
+}
+
+/// c2s `0x006b`: the player picked a stat tab.
+pub const C2S_STAT_TAB: u16 = 0x006b;
+
+/// `0x006b` body `[u16 index][u8 token][name\0]`. DD reads the token and the
+/// name only while bytes remain, so a short body still selects by index.
+pub fn parse_stat_tab(body: &[u8]) -> Option<(u16, u8, Option<String>)> {
+    let index = u16::from_le_bytes([*body.first()?, *body.get(1)?]);
+    let token = body.get(2).copied().unwrap_or(0);
+    let name = body.get(3..).filter(|rest| !rest.is_empty()).map(|rest| {
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        String::from_utf8_lossy(&rest[..end]).into_owned()
+    });
+    Some((index, token, name))
+}
 
 // ---------------------------------------------------------------------------
 // s2c builders
@@ -102,12 +175,22 @@ pub const BYOND_BUILD: u32 = 1667;
 
 /// 0x003b: global config.
 ///
-/// Layout: `[0:8]` per-flag bytes, `[8:12]` resource count, `[12:16]`
-/// FormatFlags (the DMB header flags), `[16:20]` the config word (`0x01ea`),
-/// `[20:23]` view flags, then the `/client` `default_verb_category` cstring,
-/// with byte 5 carrying `client.show_verb_panel` (DMB flag `0x0400` clears it),
-/// an optional is-null byte (only when that cstring is empty), the protocol
-/// marker `0xff`, the BYOND build and the client word.
+/// Layout (DD's `ServerSendClientFlags`): `[0:8]` per-flag bytes, `[8:12]`
+/// resource count, `[12:16]` FormatFlags (the DMB header flags), `[16:20]` the
+/// server protocol version (516) and minimum client version (490) as u16s,
+/// then the link's local/listed byte, that byte and FormatFlags `0x20000`,
+/// the `client.command_text` cstring, the `/client` `default_verb_category`
+/// cstring, an optional is-null byte (only when that cstring is empty), the
+/// marker `0xff`, the BYOND build and the DMB compile version.
+///
+/// Flag bytes 3, 6 and 7 are `!(flags bit 6)`, `flags bit 11` and `flags bit
+/// 12`; byte 5 carries `client.show_verb_panel` (DMB flag `0x0400` clears it).
+/// Not derived yet: bytes 0-1 (set by flag bits 2/3, else whether `/client`
+/// overrides two built-in procs), bytes 2 and 4 (unnamed link fields), the
+/// extra flags word DD writes when bit 31 is set, the live command text and
+/// the DMB version, which is written as 516.
+///
+/// The local byte is written as 1; `set_link_local` patches it per connection.
 ///
 /// `None` means the DM value is `null`; `Some("")` means an empty string. Stock
 /// DD distinguishes them with the extra byte before `0xff`. Fugue only decodes
@@ -122,19 +205,22 @@ pub fn world_config(
     // DMB FormatFlags bit 0x0400 is `client.show_verb_panel = 0`; stock sends
     // byte 5 as 0 in that case and 1 when the panel is shown.
     let show_verb_panel = flags & 0x0400 == 0;
+    let bit = |n: u32| ((flags >> n) & 1) as u8;
     w.raw(&[
-        0x01, 0x01, 0x01, 0x01, 0x00,
+        0x01, 0x01, 0x01,
+        bit(6) ^ 1,
+        0x00,
         if show_verb_panel { 1 } else { 0 },
-        0x00, 0x00,
+        bit(11),
+        bit(12),
     ])
         .u32le(resource_count)
         .u32le(flags)
-        // Captured from stock 516.1667 and replayed: neither Fugue nor the
-        // RE notes decode these two words, and the DMB has no field that
-        // matches them, so they are not derived.
-        .u16le(0x0204)
-        .u16le(0x01ea)
-        .raw(&[0x01, 0x01, 0x00]);
+        .u16le(SERVER_PROTOCOL_VERSION)
+        .u16le(MIN_CLIENT_VERSION as u16)
+        .u8(1)
+        .u8(bit(17))
+        .cstr("");
     let category = default_verb_category.unwrap_or("");
     w.cstr(category);
     if category.is_empty() {
@@ -144,6 +230,18 @@ pub fn world_config(
         .u32le(build)
         .raw(&[0x04, 0x02, 0x00, 0x00]);
     w.into_vec()
+}
+
+/// Patch a `world_config` body for one link. DD's local byte is 1 for a
+/// local host link (or an address listed in its config) and 0 otherwise; the
+/// byte after it repeats it when FormatFlags `0x20000` is set.
+pub fn set_link_local(body: &mut [u8], local: bool) {
+    let Some(flags) = body.get(12..16).and_then(le32) else { return };
+    if body.len() < 22 {
+        return;
+    }
+    body[20] = u8::from(local);
+    body[21] = u8::from(local && flags & 0x20000 != 0);
 }
 
 /// 0x00c8: `[icon_w u16][icon_h u16][map_format u16]`. The map format is the
@@ -309,62 +407,318 @@ pub fn alert_request(id: u32, message: &str, title: &str, buttons: &[String]) ->
     w.finish()
 }
 
-/// The fields of one sound play, before encoding.
-#[derive(Clone, Copy, Debug)]
+/// A null resource reference in a sound message (no file: stop or update).
+pub const SOUND_NO_FILE: u32 = 0xffff;
+
+/// The atom a `/sound` follows (`sound.atom`), as one client names it: wire
+/// kind, wire ref and the record's generation key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundAtomRef {
+    pub kind: u8,
+    pub ref_id: u32,
+    pub key: u16,
+}
+
+/// The fields of one sound play, in DD's stored form (after `/sound` var
+/// conversion): `pan` is the 0..255 byte with 0x80 as centre, `volume` the
+/// 0..255 byte, `environment` -1 for "no change" and -2 for an empty list.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SoundFields {
+    /// Cache reference of the file, `SOUND_NO_FILE` for none.
     pub resource_id: u32,
+    /// The second and third entries of a list `file`, `SOUND_NO_FILE` when absent.
+    pub extra_files: [u32; 2],
     pub repeat: u8,
     pub wait: u8,
-    pub channel: u8,
-    /// `Some` when the caller used a wide (1..1024) channel.
-    pub channel_wide: Option<u16>,
+    /// The channel as the script set it (`FloatTos2c`).
+    pub channel: i16,
     pub volume: u16,
-    pub pan: i16,
+    pub pan: u16,
     pub frequency: f32,
     pub priority: u8,
     pub status: u8,
+    pub environment: i8,
     pub x: f32,
     pub y: f32,
     pub z: f32,
     pub falloff: f32,
+    /// `echo` given as a list: 18 clamped floats (flag 0x04).
+    pub echo: Option<[f32; 18]>,
+    /// `environment` given as a non-empty list: 23 clamped floats (flag 0x08).
+    pub env_params: Option<[f32; 23]>,
+    /// `offset` when it is a number (flag 0x40).
+    pub offset: Option<f32>,
+    /// `pitch` when it is a nonzero number (flag 0x100).
+    pub pitch: Option<f32>,
+    /// `params` as text (flag 0x200).
+    pub params: Option<String>,
+    /// VM object id and wire atom kind of `atom` (flag 0x400); each client
+    /// resolves it to its own ref before encoding.
+    pub atom: Option<(u32, u8)>,
+    /// `transform` given as a list: 9 floats, identity-filled (flag 0x800).
+    pub transform: Option<[f32; 9]>,
 }
 
-/// s2c 0x006d. Layout per Fugue's `dec_s2c_006d_sound.cpp`:
-/// `[resID u32][repeat u8][wait u8][channel u8][volume u16]`, then a marker byte:
-/// `0x01` → pan u16, frequency f32, priority u8, status u8, environment i8;
-/// `0x02` → x/y/z/falloff f32; `0x10` → wide channel u16. Markers combine.
-pub fn sound_play(s: &SoundFields) -> Vec<u8> {
-    let mut marker = 0u8;
-    if s.pan != 0 || s.frequency != 1.0 || s.priority != 0 || s.status != 0 {
-        marker |= 0x01;
+impl SoundFields {
+    /// DD's `Sound` constructor state: what `target << 'file.ogg'` plays.
+    /// pan 0xffff, volume 0xff and falloff 1.0 are the constructor's own
+    /// values, not the `/sound` datum defaults.
+    pub fn plain(resource_id: u32) -> Self {
+        SoundFields {
+            resource_id,
+            extra_files: [SOUND_NO_FILE; 2],
+            repeat: 0,
+            wait: 0,
+            channel: 0,
+            volume: 0xff,
+            pan: 0xffff,
+            frequency: 0.0,
+            priority: 0,
+            status: 0,
+            environment: -1,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            falloff: 1.0,
+            echo: None,
+            env_params: None,
+            offset: None,
+            pitch: None,
+            params: None,
+            atom: None,
+            transform: None,
+        }
     }
-    if s.x != 0.0 || s.y != 0.0 || s.z != 0.0 || s.falloff != 0.0 {
-        marker |= 0x02;
+}
+
+/// `sound.echo` defaults and limits (18 entries; DM reference "echo var").
+pub const SOUND_ECHO_DEFAULT: [f32; 18] = [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 1.5, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 15.0,
+];
+pub const SOUND_ECHO_MIN: [f32; 18] = [
+    -10000.0, -10000.0, -10000.0, -10000.0, -10000.0, 0.0, -10000.0, 0.0, 0.0, 0.0, -10000.0,
+    0.0, -10000.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+];
+pub const SOUND_ECHO_MAX: [f32; 18] = [
+    1000.0, 0.0, 1000.0, 0.0, 0.0, 1.0, 0.0, 1.0, 10.0, 10.0, 0.0, 1.0, 0.0, 10.0, 10.0, 10.0,
+    10.0, 63.0,
+];
+/// `sound.environment` list defaults and limits (23 entries; DM reference
+/// "environment var").
+pub const SOUND_ENV_DEFAULT: [f32; 23] = [
+    7.5, 1.0, -1000.0, -100.0, 0.0, 1.49, 0.83, 1.0, -2602.0, 0.007, 200.0, 0.011, 0.25, 0.0,
+    0.25, 0.0, -5.0, 5000.0, 250.0, 0.0, 100.0, 100.0, 831.0,
+];
+pub const SOUND_ENV_MIN: [f32; 23] = [
+    1.0, 0.0, -10000.0, -10000.0, -10000.0, 0.1, 0.1, 0.1, -10000.0, 0.0, -10000.0, 0.0, 0.075,
+    0.0, 0.04, 0.0, -100.0, 1000.0, 20.0, 0.0, 0.0, 0.0, 0.0,
+];
+pub const SOUND_ENV_MAX: [f32; 23] = [
+    100.0, 1.0, 0.0, 0.0, 0.0, 20.0, 2.0, 2.0, 1000.0, 0.3, 2000.0, 0.1, 0.25, 1.0, 4.0, 1.0,
+    0.0, 20000.0, 1000.0, 10.0, 100.0, 100.0, 1023.0,
+];
+
+/// `sound.pan` (-100..100) to DD's stored byte: 0 (or anything rounding to 0)
+/// is 0x80; otherwise `pan * 1.28 + 0.5` truncated, pulled one step toward
+/// zero when positive, plus 0x80, clamped to 0..255.
+pub fn sound_pan_byte(pan: f32) -> u16 {
+    let scaled = (pan * 1.28 + 0.5) as i32;
+    if pan == 0.0 || scaled == 0 {
+        return 0x80;
     }
-    if s.channel_wide.is_some() {
-        marker |= 0x10;
+    let step = if scaled >= 1 { scaled - 1 } else { scaled };
+    (step + 0x80).clamp(0, 0xff) as u16
+}
+
+/// `sound.volume` (0..100) to DD's stored byte: `volume * 2.55 + 0.5`, clamped.
+pub fn sound_volume_byte(volume: f32) -> u16 {
+    ((volume as f64 * 2.55 + 0.5) as i32).clamp(0, 0xff) as u16
+}
+
+/// s2c 0x006d, as DD's sound message builder writes it:
+/// `[file u32][repeat u8][wait u8][channel u8][volume u16]`, then, only when
+/// some flag is set, a flags byte and the flagged blocks in bit order:
+/// 0x01 pan u16 / frequency f32 / priority / status / environment i8;
+/// 0x02 x, y, z, falloff f32; 0x04 echo 18 f32; 0x08 environment 23 f32;
+/// 0x10 wide channel u16; 0x20 `[count u8]` + extra file refs; 0x40 offset f32;
+/// 0x80 (flags past 0xff) the whole u32 flags word; 0x100 pitch f32;
+/// 0x200 params text; 0x400 atom `[kind u8][ref u32][key u16]`;
+/// 0x800 transform 9 f32. A channel at or past 128 goes in the head byte as
+/// `(ch - 1) % 127 + 1` with the real channel in the 0x10 block; below -127
+/// the head byte is 0xff. `atom` is this client's ref for `s.atom`; the 0x400
+/// block is written only when the client knows the atom.
+pub fn sound_play(s: &SoundFields, atom: Option<SoundAtomRef>) -> Vec<u8> {
+    let mut flags = 0u32;
+    let head_channel = if s.channel >= 0x80 {
+        flags |= 0x10;
+        ((s.channel as i32 - 1) % 0x7f + 1) as u8
+    } else if s.channel < -0x7f {
+        0xff
+    } else {
+        s.channel as u8
+    };
+    if s.pan != 0x80 || s.frequency != 0.0 || s.priority != 0 || s.status != 0 || s.environment != -1 {
+        flags |= 0x01;
+    }
+    if s.x != 0.0 || s.y != 0.0 || s.z != 0.0 {
+        flags |= 0x02;
+    }
+    if s.echo.is_some() {
+        flags |= 0x04;
+    }
+    if s.env_params.is_some() {
+        flags |= 0x08;
+    }
+    let extra: Vec<u32> = s.extra_files.iter().copied().filter(|&f| f != SOUND_NO_FILE).collect();
+    if !extra.is_empty() {
+        flags |= 0x20;
+    }
+    if s.offset.is_some() {
+        flags |= 0x40;
+    }
+    if s.pitch.is_some() {
+        flags |= 0x100;
+    }
+    if s.params.is_some() {
+        flags |= 0x200;
+    }
+    if atom.is_some() {
+        flags |= 0x400;
+    }
+    if s.transform.is_some() {
+        flags |= 0x800;
+    }
+    if flags & !0xff != 0 {
+        flags |= 0x80;
     }
     let mut w = Writer::with_capacity(32);
-    w.u32le(s.resource_id)
-        .u8(s.repeat)
-        .u8(s.wait)
-        .u8(s.channel)
-        .u16le(s.volume)
-        .u8(marker);
-    if marker & 0x01 != 0 {
-        w.u16le(s.pan as u16)
-            .f32le(s.frequency)
-            .u8(s.priority)
-            .u8(s.status)
-            .u8(0); // environment: spatial, not reverb-only
+    w.u32le(s.resource_id).u8(s.repeat).u8(s.wait).u8(head_channel).u16le(s.volume);
+    if flags == 0 {
+        return w.into_vec();
     }
-    if marker & 0x02 != 0 {
+    w.u8(flags as u8);
+    if flags & 0x01 != 0 {
+        w.u16le(s.pan).f32le(s.frequency).u8(s.priority).u8(s.status).u8(s.environment as u8);
+    }
+    if flags & 0x02 != 0 {
         w.f32le(s.x).f32le(s.y).f32le(s.z).f32le(s.falloff);
     }
-    if let Some(channel) = s.channel_wide {
-        w.u16le(channel);
+    for v in s.echo.iter().flatten() {
+        w.f32le(*v);
+    }
+    for v in s.env_params.iter().flatten() {
+        w.f32le(*v);
+    }
+    if flags & 0x10 != 0 {
+        w.u16le(s.channel as u16);
+    }
+    if flags & 0x20 != 0 {
+        w.u8(extra.len() as u8);
+        for f in &extra {
+            w.u32le(*f);
+        }
+    }
+    if let Some(offset) = s.offset {
+        w.f32le(offset);
+    }
+    if flags & 0x80 != 0 {
+        w.u32le(flags);
+    }
+    if let Some(pitch) = s.pitch {
+        w.f32le(pitch);
+    }
+    if let Some(params) = &s.params {
+        w.cstr(params);
+    }
+    if let Some(a) = atom {
+        w.u8(a.kind).u32le(a.ref_id).u16le(a.key);
+    }
+    for v in s.transform.iter().flatten() {
+        w.f32le(*v);
     }
     w.into_vec()
+}
+
+/// s2c 0x0079 `[url\0]`: `target << link(url)`. Fugue `model/browsing.h`:
+/// a `?` / `byond://?` url is a Topic for this world, other `byond://` urls
+/// join that world, http/https/ftp/mailto open outside the client.
+pub const S2C_LINK: u16 = 0x0079;
+pub fn link(url: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.cstr(url);
+    w.finish()
+}
+
+/// s2c 0x00b1 `[template\0][clone\0]`: `winclone(player, window_name, clone_name)`
+/// (Fugue `skin/skinfeed.cpp`).
+pub const S2C_WINCLONE: u16 = 0x00b1;
+pub fn winclone(template: &str, clone: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.cstr(template).cstr(clone);
+    w.finish()
+}
+
+/// s2c 0x00b2 `[window\0][show u8]`: `winshow(player, window, show)`
+/// (Fugue `skin/skinfeed.cpp`).
+pub const S2C_WINSHOW: u16 = 0x00b2;
+pub fn winshow(window: &str, show: bool) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.cstr(window).u8(show as u8);
+    w.finish()
+}
+
+/// Bytes per 0x009f data packet of a whole-file transfer (DD's FileSender).
+pub const FILE_PACKET: usize = 0x7fe00;
+
+/// Packet count of a whole-file transfer: the offer plus one packet per
+/// started `FILE_PACKET` of data.
+pub fn file_packet_count(len: usize) -> u32 {
+    (len / FILE_PACKET) as u32 + 1 + (len % FILE_PACKET != 0) as u32
+}
+
+/// The 0x009f offer (packet 0) of an uncompressed whole-file transfer, as
+/// DD's FileSender writes it: `[res_id][0xffffffff][0][count][has_file u8 1]
+/// [len u32][file type u8][name\0][params\0][compressed u8 0]`.
+pub fn file_offer(res_id: u32, len: usize, file_type: u8, name: &str, params: &str) -> Vec<u8> {
+    let mut w = Writer::with_capacity(32 + name.len() + params.len());
+    w.u32le(res_id)
+        .u32le(0xffff_ffff)
+        .u32le(0)
+        .u32le(file_packet_count(len))
+        .u8(1)
+        .u32le(len as u32)
+        .u8(file_type);
+    w.cstr(name).cstr(params);
+    w.u8(0);
+    w.finish()
+}
+
+/// DD's resource type byte for a file name, by extension (case-insensitive):
+/// .dmi 3, .bmp 5, .png 6, .gif 0xd, .jpg/.jpeg 0xb, .ddmi 0xc, music
+/// (.mid .midi .mod .s3m .xm .it .oxm) 1, sound (.wav .ogg .raw .wma .aiff
+/// .mp3) 2, .zip 9, .rsc 10, .ttf/.otf 0xe, anything else 0.
+pub fn file_name_type(name: &str) -> u8 {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "dmi" => 3,
+        "bmp" => 5,
+        "png" => 6,
+        "gif" => 0xd,
+        "jpg" | "jpeg" => 0xb,
+        "ddmi" => 0xc,
+        "mid" | "midi" | "mod" | "s3m" | "xm" | "it" | "oxm" => 1,
+        "wav" | "ogg" | "raw" | "wma" | "aiff" | "mp3" => 2,
+        "zip" => 9,
+        "rsc" => 10,
+        "ttf" | "otf" => 0xe,
+        _ => 0,
+    }
+}
+
+/// Whether DD refuses to push a file of this name to clients.
+pub fn file_push_blocked(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".exe", ".cab", ".jar", ".com", ".cmd", ".bat"].iter().any(|e| lower.ends_with(e))
 }
 
 /// A choice as stock DreamSeeker names it to the server in c2s 0x0063:
@@ -384,13 +738,6 @@ pub fn input_choice_text(choice: &str) -> String {
     let mut named = escaped.replace(' ', "-");
     named.push(' ');
     named
-}
-
-/// Reply to a c2s measure-text request: [w u16][h u16][id u32].
-pub fn measure_text_reply(w: u16, h: u16, id: u32) -> Vec<u8> {
-    let mut w2 = Writer::with_capacity(8);
-    w2.u16le(w).u16le(h).u32le(id);
-    w2.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -431,22 +778,6 @@ pub fn parse_resource_pull(body: &[u8]) -> Option<ResourcePull> {
     } else {
         Some(ResourcePull { rid, next_pkt: r.u8()? as u32 })
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct MeasureTextRequest {
-    pub text: String,
-    pub width: u16,
-    pub id: u32,
-}
-
-pub fn parse_measure_text(body: &[u8]) -> Option<MeasureTextRequest> {
-    let mut r = Reader::new(body);
-    let text = r.cstr_lossy()?;
-    r.cstr_lossy()?; // style
-    let width = r.u16le()?;
-    let id = r.u32le()?;
-    Some(MeasureTextRequest { text, width, id })
 }
 
 #[derive(Clone, Debug)]
@@ -581,7 +912,9 @@ pub enum VerbArg {
 }
 
 /// c2s 0x0002 unified input. The verb shape sent by stock DreamSeeker 516 is
-/// `[02 00][id u16][reserved u16][src kind u8][src ref u32][argc u8][args...]`;
+/// `[02 00][id][src kind u8][src ref u32][argc u8][args...]`, the id 4 bytes
+/// in a wide-id world and 2 otherwise (the handshake's wide flag; a dd.exe
+/// capture of `tests/live` sends `[02 00][03 00][02][01 00 00 00][00]`);
 /// `id` is the DMB proc index advertised by the `0x0011` verb frames.
 /// One value in a c2s mouse command. Stock DreamSeeker encodes `location` as
 /// either an atom reference (tag 0) or a text string (tag 2, for secondary map
@@ -609,12 +942,61 @@ pub struct MouseCommand {
     pub params: String,
 }
 
+/// A decoded c2s `0x0002` subtype 7 command: one call of the `/client`
+/// mouse proc `proc_id` with the client's own argument list. Stock
+/// DreamSeeker 516 (Fugue `encodeDragCmd` / `encodeWheelCmd`) writes
+/// `[07 00][proc u16][00 ff ff 00 00][argc u8][tagged values...]`:
+/// MouseDrop (0x92) and MouseDrag (0x93) carry 7 values, MouseWheel (0x10a) 6.
+#[derive(Clone, Debug)]
+pub struct MouseExtCommand {
+    pub proc_id: u16,
+    pub args: Vec<MouseValue>,
+}
+
+/// Built-in proc ids stock DreamSeeker names in a subtype 7 command.
+pub const PROC_MOUSE_DROP: u16 = 0x0092;
+pub const PROC_MOUSE_DRAG: u16 = 0x0093;
+pub const PROC_MOUSE_WHEEL: u16 = 0x010a;
+
+impl MouseExtCommand {
+    /// The DM name of the proc, for the ids stock DreamSeeker sends.
+    pub fn proc_name(&self) -> Option<&'static str> {
+        match self.proc_id {
+            PROC_MOUSE_DROP => Some("MouseDrop"),
+            PROC_MOUSE_DRAG => Some("MouseDrag"),
+            PROC_MOUSE_WHEEL => Some("MouseWheel"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum InputCommand {
     Move { dir: u8 },
     Verb { id: u16, src_kind: u8, src_ref: u32, args: Vec<VerbArg> },
     Mouse(MouseCommand),
+    MouseExt(MouseExtCommand),
     Other,
+}
+
+fn parse_mouse_ext(body: &[u8]) -> Option<MouseExtCommand> {
+    let mut r = Reader::new(body);
+    if r.u8()? != 7 || r.u8()? != 0 {
+        return None;
+    }
+    let proc_id = r.u16le()?;
+    if r.take(5)? != [0x00, 0xff, 0xff, 0x00, 0x00] {
+        return None;
+    }
+    let argc = r.u8()? as usize;
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        args.push(read_mouse_value(&mut r)?);
+    }
+    if !r.is_empty() {
+        return None;
+    }
+    Some(MouseExtCommand { proc_id, args })
 }
 
 fn read_atom_ref(r: &mut Reader<'_>) -> Option<MouseValue> {
@@ -678,7 +1060,8 @@ fn parse_mouse(body: &[u8], sub: u8) -> Option<MouseCommand> {
     None
 }
 
-pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
+/// `wide`: the world's verb id width (`super::appearance::wide_verb_ids`).
+pub fn parse_input(body: &[u8], wide: bool) -> Option<InputCommand> {
     let sub = *body.first()?;
     match sub {
         0 => Some(InputCommand::Move { dir: *body.get(2).unwrap_or(&0) }),
@@ -688,7 +1071,11 @@ pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
                 return None;
             }
             let id = r.u16le()?;
-            let _reserved = r.u16le()?;
+            if wide {
+                // The high half of a 4-byte id; verb ids above 0xffff are not
+                // advertised (`build_verb_frames`).
+                r.u16le()?;
+            }
             let src_kind = r.u8()?;
             let src_ref = r.u32le()?;
             let argc = r.u8()? as usize;
@@ -705,6 +1092,7 @@ pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
             Some(InputCommand::Verb { id, src_kind, src_ref, args })
         }
         3..=6 | 8 => parse_mouse(body, sub).map(InputCommand::Mouse),
+        7 => parse_mouse_ext(body).map(InputCommand::MouseExt),
         _ => Some(InputCommand::Other),
     }
 }
@@ -793,6 +1181,29 @@ mod tests {
     }
 
     #[test]
+    fn world_config_derives_flag_bytes_and_local() {
+        // Bytes 3, 6, 7: !bit6, bit11, bit12. The second local byte needs 0x20000.
+        let b = world_config(0x0040 | 0x0800 | 0x1000, 0, BYOND_BUILD, Some(""));
+        assert_eq!((b[3], b[6], b[7]), (0, 1, 1));
+        assert_eq!(&b[16..22], &[0x04, 0x02, 0xea, 0x01, 1, 0]);
+        let mut tg = world_config(0x61e7_252d, 0, BYOND_BUILD, Some("Commands"));
+        assert_eq!(&tg[20..23], &[1, 1, 0]);
+        set_link_local(&mut tg, false);
+        assert_eq!(&tg[20..23], &[0, 0, 0]);
+        set_link_local(&mut tg, true);
+        assert_eq!(&tg[20..23], &[1, 1, 0]);
+    }
+
+    #[test]
+    fn unexpected_c2s_ids() {
+        assert!(dd_handles_c2s(0x0016));
+        assert!(dd_handles_c2s(0x0101));
+        assert!(!dd_handles_c2s(0x001a)); // login is only valid before login
+        assert!(!dd_handles_c2s(0x00d1)); // web-client links only
+        assert!(!dd_handles_c2s(0x0007));
+    }
+
+    #[test]
     fn world_config_carries_default_verb_category() {
         let b = world_config(0, 0, BYOND_BUILD, Some("Verbs"));
         assert_eq!(&b[23..29], b"Verbs\0");
@@ -874,10 +1285,23 @@ mod tests {
     }
 
     #[test]
+    fn verb_input_narrow_ids() {
+        // dd.exe on tests/live (a small world): `Where` is proc 3 on the own mob.
+        let frame = [0x02, 0x00, 0x03, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00];
+        match parse_input(&frame, false).unwrap() {
+            InputCommand::Verb { id, src_kind, src_ref, args } => {
+                assert_eq!((id, src_kind, src_ref), (3, 2, 1));
+                assert!(args.is_empty());
+            }
+            other => panic!("expected verb, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn verb_input_layout() {
         // Toggle Status Bar: id 34724, client src, no args.
         let frame = [0x02, 0x00, 0xa4, 0x87, 0, 0, 0x08, 0, 0, 0, 0, 0x00];
-        match parse_input(&frame).unwrap() {
+        match parse_input(&frame, true).unwrap() {
             InputCommand::Verb { id, src_kind, src_ref, args } => {
                 assert_eq!(id, 34724);
                 assert_eq!(src_kind, 8);
@@ -890,7 +1314,7 @@ mod tests {
         // Say: id 43662, own mob src, one text argument.
         let mut frame = vec![0x02, 0x00, 0x8e, 0xaa, 0, 0, 0x02, 0x4c, 0x0a, 0x00, 0x00, 0x01, 0x02];
         frame.extend_from_slice(b"hello\0");
-        match parse_input(&frame).unwrap() {
+        match parse_input(&frame, true).unwrap() {
             InputCommand::Verb { id, src_kind, src_ref, args } => {
                 assert_eq!(id, 43662);
                 assert_eq!(src_kind, 2);
@@ -911,7 +1335,7 @@ mod tests {
         body.extend_from_slice(&[0x00, 0x03, 0x0d, 0x00, 0x18, 0x00]);
         body.extend_from_slice(b"\x02main.map\0");
         body.extend_from_slice(b"\x02icon-x=16;icon-y=16;left=1;button=left;screen-loc=9:16,7:16\0");
-        match parse_input(&body).unwrap() {
+        match parse_input(&body, true).unwrap() {
             InputCommand::Mouse(mouse) => {
                 assert_eq!(mouse.sub, 3);
                 assert!(matches!(mouse.over, MouseValue::Atom { kind: 3, x: 13, y: 24, .. }));
@@ -934,7 +1358,7 @@ mod tests {
         body.extend_from_slice(
             b"\x02icon-x=16;icon-y=16;screen-loc=9:16,7:16\0",
         );
-        match parse_input(&body).unwrap() {
+        match parse_input(&body, true).unwrap() {
             InputCommand::Mouse(mouse) => {
                 assert_eq!(mouse.sub, 8);
                 assert!(matches!(mouse.over, MouseValue::Atom { kind: 1, ref_id: 0, .. }));
@@ -950,7 +1374,7 @@ mod tests {
             0x08, 0x00, 0xff, 0xff, 0x00, 0xff, 0xff, 0x00, 0x00, 0x03, 0x00, 0x00, 0xff, 0xff,
             0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x02, 0x00,
         ];
-        match parse_input(&leave).unwrap() {
+        match parse_input(&leave, true).unwrap() {
             InputCommand::Mouse(mouse) => {
                 assert_eq!(mouse.sub, 8);
                 assert!(matches!(mouse.over, MouseValue::Atom { kind: 0, .. }));
@@ -974,7 +1398,7 @@ mod tests {
         body.extend_from_slice(
             b"\x02icon-x=16;icon-y=14;left=1;button=left;screen-loc=10:9,11:28\0",
         );
-        match parse_input(&body).unwrap() {
+        match parse_input(&body, true).unwrap() {
             InputCommand::Mouse(mouse) => {
                 assert_eq!(mouse.sub, 3);
                 assert!(matches!(
@@ -1089,5 +1513,167 @@ mod tests {
         let req = parse_input_resolve(&resolve).unwrap();
         assert_eq!(req.id, 11);
         assert_eq!(req.choice, "Plain-Room ");
+    }
+
+    #[test]
+    fn plain_sound_matches_dd_constructor() {
+        // `<< 'x.ogg'`: pan 0xffff forces flag 0x01; env -1 rides along.
+        let b = sound_play(&SoundFields::plain(5), None);
+        let mut want = vec![5, 0, 0, 0, 0, 0, 0, 0xff, 0x00, 0x01, 0xff, 0xff];
+        want.extend_from_slice(&0f32.to_le_bytes());
+        want.extend_from_slice(&[0, 0, 0xff]);
+        assert_eq!(b, want);
+    }
+
+    #[test]
+    fn centred_sound_has_no_flag_byte() {
+        let mut s = SoundFields::plain(SOUND_NO_FILE);
+        s.pan = sound_pan_byte(0.0);
+        s.volume = sound_volume_byte(100.0);
+        s.channel = 3;
+        assert_eq!(sound_play(&s, None), vec![0xff, 0xff, 0, 0, 0, 0, 3, 0xff, 0]);
+    }
+
+    #[test]
+    fn sound_channels_fold_past_127() {
+        let mut s = SoundFields::plain(1);
+        s.pan = 0x80;
+        s.channel = 127;
+        assert_eq!(sound_play(&s, None)[6], 127);
+        assert_eq!(sound_play(&s, None).len(), 9);
+        s.channel = 128;
+        let b = sound_play(&s, None);
+        assert_eq!((b[6], b[9]), (1, 0x10));
+        assert_eq!(&b[10..], &128u16.to_le_bytes());
+        s.channel = 1024;
+        let b = sound_play(&s, None);
+        assert_eq!(b[6], ((1024 - 1) % 127 + 1) as u8);
+        assert_eq!(&b[10..], &1024u16.to_le_bytes());
+        s.channel = -128;
+        assert_eq!(sound_play(&s, None)[6], 0xff);
+    }
+
+    #[test]
+    fn sound_pan_and_volume_bytes() {
+        assert_eq!(sound_pan_byte(0.0), 0x80);
+        assert_eq!(sound_pan_byte(100.0), 0xff);
+        assert_eq!(sound_pan_byte(-100.0), 1);
+        assert_eq!(sound_pan_byte(50.0), 0x80 + 63);
+        assert_eq!(sound_pan_byte(0.3), 0x80);
+        assert_eq!(sound_volume_byte(100.0), 255);
+        assert_eq!(sound_volume_byte(50.0), 127);
+        assert_eq!(sound_volume_byte(-5.0), 0);
+    }
+
+    #[test]
+    fn sound_long_flags_order() {
+        // xyz -> 0x02 (falloff only rides along); offset 0x40; params 0x200
+        // pushes the flags past a byte: 0x80 and the u32 word after offset.
+        let mut s = SoundFields::plain(2);
+        s.pan = 0x80;
+        s.falloff = 7.0;
+        assert_eq!(sound_play(&s, None).len(), 9, "falloff alone sets no flag");
+        s.x = 1.0;
+        s.offset = Some(2.5);
+        s.params = Some("on-end=.x".into());
+        s.atom = Some((9, 2));
+        let atom = SoundAtomRef { kind: 2, ref_id: 0x44, key: 3 };
+        let b = sound_play(&s, Some(atom));
+        let flags = 0x02 | 0x40 | 0x200 | 0x400 | 0x80u32;
+        assert_eq!(b[9], flags as u8);
+        let mut want = b[..10].to_vec();
+        for v in [1.0f32, 0.0, 0.0, 7.0, 2.5] {
+            want.extend_from_slice(&v.to_le_bytes());
+        }
+        want.extend_from_slice(&flags.to_le_bytes());
+        want.extend_from_slice(b"on-end=.x\0");
+        want.push(2);
+        want.extend_from_slice(&0x44u32.to_le_bytes());
+        want.extend_from_slice(&3u16.to_le_bytes());
+        assert_eq!(b, want);
+    }
+
+    #[test]
+    fn sound_blocks_and_extra_files() {
+        let mut s = SoundFields::plain(2);
+        s.pan = 0x80;
+        s.echo = Some(SOUND_ECHO_DEFAULT);
+        s.env_params = Some(SOUND_ENV_DEFAULT);
+        s.extra_files = [7, SOUND_NO_FILE];
+        s.transform = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let b = sound_play(&s, None);
+        assert_eq!(b[9], 0x04 | 0x08 | 0x20 | 0x80);
+        // head 9, flags 1, echo 72, env 92, files 5, flag word 4, transform 36
+        assert_eq!(b.len(), 9 + 1 + 72 + 92 + 5 + 4 + 36);
+        assert_eq!(&b[10 + 72 + 92..10 + 72 + 92 + 5], &[1, 7, 0, 0, 0]);
+    }
+
+    #[test]
+    fn skin_frames() {
+        assert_eq!(winclone("popupwindow", "camera"), b"popupwindow\0camera\0");
+        assert_eq!(winshow("camera", false), b"camera\0\0");
+        assert_eq!(winshow("camera", true), b"camera\0\x01");
+        assert_eq!(link("byond://?src=1"), b"byond://?src=1\0");
+    }
+
+    #[test]
+    fn whole_file_offer_layout() {
+        assert_eq!(file_packet_count(0), 1);
+        assert_eq!(file_packet_count(1), 2);
+        assert_eq!(file_packet_count(FILE_PACKET), 2);
+        assert_eq!(file_packet_count(FILE_PACKET + 1), 3);
+        let b = file_offer(0x1234, 10, 6, "a.png", "##action=ftp");
+        assert_eq!(&b[..4], &0x1234u32.to_le_bytes());
+        assert_eq!(&b[4..8], &[0xff; 4]);
+        assert_eq!(&b[8..12], &0u32.to_le_bytes());
+        assert_eq!(&b[12..16], &2u32.to_le_bytes());
+        assert_eq!(b[16], 1);
+        assert_eq!(&b[17..21], &10u32.to_le_bytes());
+        assert_eq!(b[21], 6);
+        assert_eq!(&b[22..], b"a.png\0##action=ftp\0\0");
+        assert_eq!(file_name_type("x.OGG"), 2);
+        assert_eq!(file_name_type("x.xm"), 1);
+        assert_eq!(file_name_type("x.txt"), 0);
+        assert!(file_push_blocked("setup.EXE"));
+    }
+
+    #[test]
+    fn mouse_ext_layouts_from_stock() {
+        // MouseWheel per Fugue encodeWheelCmd: over obj 0x12, dx 0, dy -1.
+        let mut b = vec![0x07, 0x00, 0x0a, 0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 6];
+        b.extend_from_slice(&[0x00, 0x01, 0x12, 0, 0, 0]);
+        for f in [0.0f32, -1.0] {
+            b.push(0x01);
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        for t in ["map", "mapwindow.map", "screen-loc=map:8:16,7:16"] {
+            b.push(0x02);
+            b.extend_from_slice(t.as_bytes());
+            b.push(0);
+        }
+        let Some(InputCommand::MouseExt(c)) = parse_input(&b, true) else { panic!("not parsed") };
+        assert_eq!(c.proc_name(), Some("MouseWheel"));
+        assert_eq!(c.args.len(), 6);
+        assert!(matches!(c.args[0], MouseValue::Atom { kind: 1, ref_id: 0x12, .. }));
+        assert!(matches!(c.args[2], MouseValue::Number(n) if n == -1.0));
+        // MouseDrop: src mob, over turf (3,4), locations null and a string.
+        let mut d = vec![0x07, 0x00, 0x92, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 7];
+        d.extend_from_slice(&[0x00, 0x02, 0x05, 0, 0, 0]);
+        d.extend_from_slice(&[0x00, 0x03, 0x02, 0x00, 0x03, 0x00]);
+        d.extend_from_slice(&[0x00, 0x00, 0xff, 0xff, 0x00, 0x00]);
+        d.extend_from_slice(b"\x02\0");
+        for t in ["mapwindow.map", "mapwindow.map", "left=1"] {
+            d.push(0x02);
+            d.extend_from_slice(t.as_bytes());
+            d.push(0);
+        }
+        let Some(InputCommand::MouseExt(c)) = parse_input(&d, true) else { panic!("not parsed") };
+        assert_eq!(c.proc_name(), Some("MouseDrop"));
+        assert_eq!(c.args.len(), 7);
+        assert!(matches!(c.args[1], MouseValue::Atom { kind: 3, x: 2, y: 3, .. }));
+        assert!(matches!(&c.args[3], MouseValue::Text(t) if t.is_empty()));
+        // Trailing bytes are not a valid command.
+        d.push(0);
+        assert!(parse_input(&d, true).is_none());
     }
 }

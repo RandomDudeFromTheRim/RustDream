@@ -1,0 +1,3 @@
+#define PROBE "turnmap"
+#include "turnmap.dm"
+#include "../../probes_diff/_shared/oracle.dm"

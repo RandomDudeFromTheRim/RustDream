@@ -1,0 +1,3 @@
+#define PROBE "animate"
+#include "animate.dm"
+#include "../_shared/oracle.dm"

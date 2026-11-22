@@ -1,0 +1,4 @@
+#define PROBE "builtinwrites"
+#include "builtinwrites.dm"
+#include "builtinwrites.dmm"
+#include "../_shared/oracle.dm"

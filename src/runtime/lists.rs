@@ -237,7 +237,6 @@ pub(crate) struct Lists<'a> {
     pub(crate) alists: &'a RefCell<HashSet<u32>>,
     pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
     pub(crate) class_tags: &'a [u8],
-    pub(crate) visibility: &'a RefCell<super::visibility::VisibilityLists>,
 }
 
 impl Lists<'_> {
@@ -385,10 +384,6 @@ impl Lists<'_> {
     /// Replace a `/list`'s vector wholesale, dropping the values of items that are no
     /// longer present at all.
     pub(crate) fn replace_items(&self, id: u32, items: Vec<Val>) {
-        if self.visibility_view(id).is_some() {
-            self.replace_visibility(id, items);
-            return;
-        }
         let gone: Vec<Val> = {
             let lists = self.items.borrow();
             lists.get(id as usize).map(|old| {
@@ -418,13 +413,6 @@ impl Lists<'_> {
 
     /// Remove the vector items in `range` (zero-based) and their values.
     pub(crate) fn cut(&self, id: u32, range: std::ops::Range<usize>) {
-        if self.visibility_view(id).is_some() {
-            let mut items = self.items(id);
-            let len = items.len();
-            items.drain(range.start.min(len)..range.end.min(len));
-            self.replace_visibility(id, items);
-            return;
-        }
         let removed: Vec<Val> = {
             let mut lists = self.items.borrow_mut();
             let Some(items) = lists.get_mut(id as usize) else { return };
@@ -432,6 +420,16 @@ impl Lists<'_> {
             items.drain(range).collect()
         };
         self.forget(id, &removed);
+    }
+
+    /// Empty a `/list` or `/alist`, items and values alike (`L.len = 0`).
+    pub(crate) fn clear(&self, id: u32) {
+        if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
+            items.clear();
+        }
+        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
+            *assoc = Assoc::default();
+        }
     }
 
     /// `L.len = n` on a `/list`.
@@ -451,12 +449,6 @@ impl Lists<'_> {
 
     /// Append items to a `/list`, giving each the value it had in `values`.
     pub(crate) fn append(&self, id: u32, items: &[Val], values: &[(Val, Val)]) {
-        if self.visibility_view(id).is_some() {
-            let mut combined = self.items(id);
-            combined.extend_from_slice(items);
-            self.replace_visibility(id, combined);
-            return;
-        }
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             list.extend_from_slice(items);
         }
@@ -468,6 +460,26 @@ impl Lists<'_> {
         for &(key, value) in values {
             if items.iter().any(|item| val_eq(item, &key)) {
                 assoc[id as usize].set(self.key(key), key, value);
+            }
+        }
+    }
+
+    /// Merge into an alist (`AL += x`, `AL |= x`, `AL.Add(x)`): a list source adds its
+    /// keys, anything else is one key. A missing key gets the source's value, or null.
+    /// An existing key keeps its value, unless `overwrite_plain` is set and the source is
+    /// a plain list that gives the key a value (`+=` and `Add`, not `|=`).
+    pub(crate) fn alist_merge(&self, id: u32, src: Val, overwrite_plain: bool) {
+        let (keys, src_alist) = if src.tag == 0x28 {
+            (self.items(src.data), self.is_alist(src.data))
+        } else {
+            (vec![src], true)
+        };
+        for key in keys {
+            let value = if src.tag == 0x28 { self.get(src.data, key) } else { None };
+            if !self.contains(id, key) {
+                self.set(id, key, value.unwrap_or_else(Val::null));
+            } else if overwrite_plain && !src_alist && let Some(value) = value {
+                self.set(id, key, value);
             }
         }
     }
@@ -504,7 +516,6 @@ impl Frame {
             alists: &self.alist_ids,
             objects: &self.objects,
             class_tags: &self.class_tags,
-            visibility: &self.world.visibility,
         }
     }
 }
@@ -517,7 +528,6 @@ impl Vm<'_> {
             alists: &self.alist_ids,
             objects: &self.objects,
             class_tags: &self.class_tags_rc,
-            visibility: &self.world.visibility,
         }
     }
 }

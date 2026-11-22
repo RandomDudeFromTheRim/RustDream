@@ -1,0 +1,3 @@
+#define PROBE "textpos"
+#include "textpos.dm"
+#include "../_shared/oracle.dm"

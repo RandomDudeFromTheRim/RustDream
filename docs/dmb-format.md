@@ -21,11 +21,11 @@ treats both `0xFFFF` and `0xFFFFFFFF` as none where it matters).
 
 ```
 .dmb := header grid total_string_bytes classes mobtypes strings string_hash
-        lists procs vars sb7 instances map_additional world_block ...
+        lists procs vars sb7 instances map_additional world_block cache_files
 ```
 
-Parsing is strictly sequential: each section's end is the next one's start. Nothing after
-the world block is used.
+Parsing is strictly sequential: each section's end is the next one's start; the cache-file
+table ends at EOF.
 
 ## Header
 
@@ -39,9 +39,12 @@ u32 flags
 - `base` = file offset of the `w` in `world bin` (0 for plain files). String decryption keys
   are relative to it.
 - flags bit 30 (`0x40000000`): large ids. Bit 31 (`0x80000000`): one extra u32 follows the
-  flags. `tgstation.dmb` has `0x61E6050D`; small probes `0x340`.
-- `grid` is found by skipping the first two lines from the start of the file, so a file with
-  leading `#` lines is read correctly by the header parser but not by the grid reader.
+  flags. Bit `0x200` is set when the world never sets `view` (see World block).
+  `tgstation.dmb` has `0x61E6050D`; small probes `0x340` (`0x140` when `view` is set).
+- DD refuses GEN < 222 ("world out of date") and LHS > 516 ("server is out of date"). A file
+  whose line ends were turned into CRLF (`\r` after the GEN digits) is converted by DD;
+  rustyond reports it instead (`try_parse_header`).
+- The grid starts two lines after `base`, so leading `#` lines are skipped there too.
 
 ## Grid
 
@@ -61,6 +64,8 @@ u32 total_string_bytes
   map-additional block.
 - `total_string_bytes` equals `sum(len + 1)` over the string table (tgstation: 11,637,348).
   The discovery code uses it to validate a candidate string table.
+- A run with dup 0 covers no cells. A run that overflows the map, or reaching EOF before the
+  map is covered, is "corrupt map data in world file" in DD; rustyond's grid walk then fails.
 
 ## Classes
 
@@ -69,75 +74,78 @@ id class_count
 class_count * class entry
 ```
 
-The entry shape depends on the profile. Both give the parser the same fields: name, parent,
-objName, icon, iconState, dir, atom flags word, layer, and the list ids for the class's var
-table, initialized vars, initializer, overrides and own-variable defaults.
+DD gates the optional class fields on a **class compat** version: RHS for files whose GEN is
+494..514, LHS otherwise. An entry is, in DD's order (`parse_class` in `src/format/layout.rs`
+reads every profile this way):
 
-### Large 516 profile
-
-Selected when `large && GEN >= 516 && RHS >= 516`. A fixed **88-byte** entry (`0x58`),
-longer by:
-
-- `+4` when `dmSpecialType` (byte `+0x19`) is `0x0F` (call that `shift`; every offset from
-  `+0x1A` on moves by `shift`),
-- `+24` when the transform flag byte at `+0x52+shift` is non-zero,
-- `+80` when the colour-matrix flag byte at `+0x53+shift` is non-zero.
-
-Entry sizes on tgstation: 88 x 46,160, 112 x 78, 92 x 13, 168 x 1; the walk lands exactly on
-the mobtype count. Fields the parser reads:
-
-| offset (add `shift` from `+0x1A` on) | type | field |
+| field | type | notes |
 |---|---|---|
-| `+0x00` | u32 | name (string id) |
-| `+0x04` | u32 | parent (class id) |
-| `+0x08` | u32 | objName (string id) |
-| `+0x0C` | u32 | description |
-| `+0x10` | u32 | icon (a resource id; it does not index the string table, so don't decode it as a string) |
-| `+0x14` | u32 | iconState (string id) |
-| `+0x18` | u8 | dir |
-| `+0x19` | u8 | dmSpecialType (`0x0F` inserts 4 bytes) |
-| `+0x2E` | u32 | appearance word (high bits `appearance_flags`, low bits animation/mouse); its low byte is the atom flags: `0x01` opacity, `0x02` density |
-| `+0x3E` | u32 | generated initializer proc id |
-| `+0x42` | u32 | **overrides** list id |
-| `+0x46` | u32 | **var_list** (own-variable defaults) list id |
-| `+0x4E` | f32 | layer |
-| `+0x52` / `+0x53` | u8 / u8 | transform / colour-matrix present flags |
-| `+0x54` | u32 | class-local var table (usually `0xFFFF` on tgstation) |
+| name, parent, objName, desc, icon, iconState | 6 ids | `icon` is a resource id, not a string id |
+| dir | u8 | |
+| dmSpecialType | u8 | GEN >= 307; `0x0F` is followed by a u32 |
+| text | id | the compiler writes the first letter of the class name when it isn't set (`/obj` has `"o"`) |
+| maptext, maptext_width, maptext_height | id, i16, i16 | compat >= 494 |
+| maptext_x, maptext_y | i16, i16 | compat >= 508 |
+| suffix | id | |
+| flags | u32 (u8 before GEN 306) | the flags word below |
+| flags high word | u32 | compat >= 514 |
+| verbs, procs | ids | |
+| initializer | id | generated proc; its code builds list-valued defaults and runs before `New()` |
+| initialized vars (**overrides**) | id | list: vars-table index + value, repeated |
+| var table (**var_list**) | id | list: pairs `(varsTableIndex, flag)` |
+| (unknown) | id | compat >= 514 |
+| layer | f32 | GEN >= 267 |
+| transform | u8, then 6 f32 when non-zero | compat >= 500; `a..f` |
+| colour matrix | u8, then 20 f32 when non-zero | compat >= 509; the `color` list in list order |
+| overriding vars (**builtin_overrides**) | id | GEN >= 306; list: string id + value, repeated |
 
-(`initialized_vars` is read from the same `+0x42` word as `overrides`.)
+Every class entry carries the full inherited value of these fields (a child of a class with
+a transform has its own transform block), so only the leaf's entry is read for them.
+Older files follow the same order with the gates in the notes column. A GEN 515 world, or
+a GEN 514 world with RHS 514, has the 516 entries; a GEN 514 world with RHS 468 has neither
+maptext nor transform, colour, high flags or extra id. `tools/scripts/dmb_rewrite.py`
+rewrites a world to any of these shapes and `tools/scripts/dmb_versions.py` runs the probe
+suite on dd.exe and rustyond with them; `cargo test` walks every local `.dmb` (probe builds,
+`../tgstation`, `.corpora` GEN 495 worlds) and checks the walk ends on the cache table.
 
-### Narrow 516 profile
+At GEN 516 with class compat 514 an entry is **56 bytes** with small ids and **88 bytes**
+with large ids, plus 4 when `dmSpecialType` is `0x0F`, 24 with a transform and 80 with a
+colour matrix. Large-id offsets: dir `+0x18`, text `+0x1A`, maptext `+0x1E`, maptext sizes
+`+0x22`, suffix `+0x2A`, flags `+0x2E`/`+0x32`, initializer `+0x3E`, overrides `+0x42`,
+var_list `+0x46`, layer `+0x4E`, transform byte `+0x52` (all after `+0x19` move by 4 with the
+`0x0F` special type). Small-id: dir `+0x0C`, text `+0x0E`, flags `+0x1C`/`+0x20`,
+initializer `+0x28`, overrides `+0x2A`, var_list `+0x2C`, layer `+0x30`, transform byte
+`+0x34`. Entry sizes on tgstation: 88 x 46,160, 112 x 78, 92 x 13, 168 x 1; the walk lands
+exactly on the mobtype count.
 
-Selected when `GEN >= 516 && !large` (`parse_class_small_516`). A fixed **56-byte** entry,
-plus 4 when `dmSpecialType == 0x0F` (again `shift`):
+### The flags word
 
-| offset | type | field |
+Found by compiling one override at a time (`DM_DUMP_CLASS`, `docs/DEBUGGING.md`) and checked
+against dd.exe in probe `compiledbuiltins`. Bits of the 64-bit word (low u32, then the high
+u32):
+
+| bits | var | encoding |
 |---|---|---|
-| `+0x00`, `+0x02`, `+0x04` | u16 | name, parent, objName |
-| `+0x06` | u16 | description |
-| `+0x08`, `+0x0A` | u16 | icon (resource id), iconState (string id) |
-| `+0x0C` | u8 | dir |
-| `+0x0D` | u8 | dmSpecialType |
-| `+0x1C+shift` | u32 | atom flags word (`& 0xFF`: opacity/density) |
-| `+0x24+shift` | u16 | var_table (usually `0xFFFF`) |
-| `+0x26+shift` | u16 | initialized_vars |
-| `+0x28+shift` | u16 | **initializer**: a generated proc id, not a var table. Its code builds list-valued defaults and must run before `New()` |
-| `+0x2A+shift` | u16 | **overrides** list id |
-| `+0x2C+shift` | u16 | **var_list** (own-variable defaults) list id |
-| `+0x30+shift` | f32 | layer (`/turf` 2.0, `/area` 1.0, `/datum` 0.0) |
-| `+0x36+shift` | u16 | wire_defaults: a second defaults list (e.g. `glide_size`) that the network layer sends but object initialisation must not apply |
+| 0 | opacity | |
+| 1 | density | |
+| 2 | (visible) | set while `invisibility` is 0; the value itself is in the overriding vars |
+| 3-5 | (luminosity) | `min(luminosity, 7)`; the value itself is in the overriding vars |
+| 6-7 | gender | 0 neuter, 1 male, 2 female, 3 plural |
+| 8 | mouse_drop_zone | |
+| 12-13 | mouse_opacity | `(value - 1) & 3` |
+| 14-15 | animate_movement | `(value - 1) & 3`, so `-1` and `3` both read 3 and `4` reads 0 |
+| 10 | | set with `animate_movement = 0` |
+| 18 | (override) | set with `override = 1`; the value is in the overriding vars |
+| 21- | appearance_flags | `appearance_flags << 21`, continuing into the high word |
 
-The bytes `+0x0E..+0x1B` (text, suffix, flags) and `+0x1C..+0x23` are not otherwise used.
-Small-id GEN < 516 files use an older Eden-shaped entry (the generic branch of
-`parse_classes`: ids, dir, special type, text, optional maptext fields for RHS >= 494/508,
-suffix, flags, verb/proc/initializer/initialized-vars/var-table ids, layer, optional
-transform/colour blocks for RHS >= 500/509, overriding-vars id); rustyond does not target
-those.
+Bits 11 and 20 are set on tgstation's `/atom` and haven't been tied to a var. Files before
+GEN 318 have one bit (0x400) where later ones store 0xC000; the loader widens it. The net layer
+sends the low word as the appearance flags.
 
 ### Resolving a class's initial variables
 
 Walk the class chain root to leaf; for each class apply its `var_list` pairs, then its
-`overrides`, so a child wins:
+`overrides`, then its overriding vars, so a child wins:
 
 - `var_list`: pairs `(varsTableIndex, flag)` with flag 0 or 1; the value comes from the vars
   table entry (`/obj/five` in a probe has `[67,0, 68,0, 69,0, 70,0, 71,0]`; tgstation's
@@ -146,18 +154,37 @@ Walk the class chain root to leaf; for each class apply its `var_list` pairs, th
   `[51369, 0x20, 2113,  2540, 0x3E, 9491,  6690, 0x2A, 0x3F80, 0]` is
   `abstract_type = /datum/config_entry/keyed_list`, `x = <typepath>`, `cooldown = 1.0`.
   Most tgstation classes have one (37,283 of 46,252).
+- overriding vars: the same shape keyed by the **string id** of a built-in var's name. The
+  compiler puts every compiled built-in var without an entry field here: `luminosity`,
+  `invisibility`, `infra_luminosity`, `plane`, `alpha`, `color` (text), `blend_mode`,
+  `pixel_x/y/z/w`, `render_source`, `render_target`, `vis_flags`, `icon_w`, `icon_z`,
+  `glide_size`, `step_size`, `step_x/y`, `bound_x/y/width/height`, `pixel_step_size`,
+  `screen_loc`, `mouse_over/drag/drop_pointer`, `override`, `filters`, `particles`.
+  tgstation's `/obj/effect/landmark` has `plane = -4, glide_size = 8, invisibility = 101`.
+
+Then the leaf entry's fields: `name` (objName), `desc`, `text`, `suffix`, `maptext` and its
+sizes, `dir` (0 means SOUTH), `layer`, `icon`, `icon_state`, transform, colour matrix and the
+flags-word vars. A mob class's `sight`, `see_infrared`, `see_in_dark` and `see_invisible`
+come from the mob type table.
+
+dd.exe's `initial()` differs from an instance read for three vars: `initial(animate_movement)`
+and `initial(override)` are null, and a mob's `initial(sight)` is the whole sight word
+(`see_infrared` at bit 16 included: 65540 for `sight = 4, see_infrared = 1`).
 
 ## Mob types
 
 ```
 id count
 count * { id class, id key, u8 sight_flags
-           [if sight_flags & 0x80: u32 sight_flags_ex, u8 see_in_dark, u8 see_invisible] }
+           [if sight_flags & 0x80: u32 sight_word, u8 see_in_dark, u8 see_invisible] }
 ```
 
-For an extended entry the effective `sight` is `sight_flags & 0x7F` (`0xBC` in the file is
-stock's `0x3C`); the `0x80` bit only marks that the extra fields are present. BYOND keeps
-`sight`, `see_in_dark` and `see_invisible` here rather than in any class var list.
+Every mob class has an entry. For an extended entry the sight word is `sight_word & ~0x80`:
+the u32 repeats the marker byte and carries the bits above it. `sight` is its low 16 bits and
+`see_infrared` is bit 16. Without the `0x80` marker the word is the byte, see_in_dark is 2 and
+see_invisible is bit 1 of the byte (dd.exe: `sight = 2` reads `see_invisible` 1). see_in_dark
+is a byte (`see_in_dark = 300` reads 44). BYOND keeps these vars here rather than in any
+class var list.
 tgstation has 696 entries. A mob instance's `value` (see Instances) indexes this table.
 
 ## Strings
@@ -276,27 +303,47 @@ placed on that cell). tgstation: 7,364 entries.
 
 ## World block
 
-Follows the map-additional data. Fields read in order:
+Follows the map-additional data. DD reads it in a fixed order (`read_world_settings`); ids
+have the file's id width, and small files gate fields on GEN:
 
 ```
 id world.mob, id world.turf, id world.area, id world proc list,
-id global initializer proc, id world.domain, id world.name,
-[id, when GEN < 368]
-u32 tick_millis
+id global initializer proc, id world.domain, id world.name
+[id                          narrow, GEN < 368]
+u32 tick_millis              0 is treated as 1 (tick_lag 0.01)
+id client type
+[id image type               narrow: GEN >= 308]
+[u16, u16                    LHS >= 515]
+u8, u8
+[u16                         narrow: GEN > 414]
+u8
+id client.script             narrow: GEN > 229; 0xFFFF is none
+u16 n, n * id                (GEN < 507: a single id)
+u16 view                     GEN > 231
+...ids and words             narrow: gated on GEN; large: 4 u32, u16, 5 u32
+u16 icon width, u16 icon height, u16 map_format     LHS >= 455
 ```
 
-The rest of the world defaults sit after a standard-object header (nine ids and 17 bytes) and
-are located by scanning:
+- **view**: below `0x100` a radius (a square of `2r+1`), otherwise `width << 8 | height`
+  (`"19x13"` is `0x130D`). Without the field the view is 11x11. When header flag `0x200` is set
+  (the world never sets `view`) and the map is smaller than 22 on both axes, the view becomes
+  the map size: a 10x4 map reads back `world.view == "10x4"`, a world with no map `0`.
+- **icon size and map format**: absent for LHS < 455, which means 32x32 and `0x8000`. Bit 15 of
+  `map_format` means non-native (tiled) icons; `0x8000` is how `TILED_ICON_MAP` appears.
 
-- **view**: two bytes, height then width, framed as `00 00 H W FF FF` (`"19x13"` is stored
-  as `0D 13`), found within 64 bytes of the start of the standard-object header's end (`map_additional_end` + 9 ids). Older files fall back
-  to a doubled odd byte pair (a square view).
-- **icon size and map format**: `u16 width, u16 height, u16 map_format, count, count * 5`
-  bytes, found by scanning forward from the view for the first plausible match (sizes 1 to
-  1024, format 0 to 3 with the optional `0x8000` bit; `0x8000` marks `TILED_ICON_MAP`). The
-  defaults when nothing matches are 32x32 and top-down.
-- **client script**: a string id after seven ids (eight when GEN < 368), `tick_millis`, four
-  ids and one byte; `0xFFFF` or `0xFFFFFFFF` means none.
+On tgstation the block is 101 bytes (`0x33E2904..0x33E2969`).
+
+## Cache-file table
+
+```
+id count             0 is legal
+count * { u32 resource id, u8 kind }
+```
+
+It ends at EOF and orders the `.rsc` resources the DMB refers to. `Resources::open` scans back
+from EOF for it; it accepts an empty table, and when exactly one candidate table names files
+the `.rsc` lacks it prints DD's "Missing or invalid ... file (found/total resource files
+found)" and those ids resolve to no resource. tgstation: 5,356 entries.
 
 ## Value words
 
@@ -349,15 +396,16 @@ vars            55,731 @ 0x33237EF
 sb7                  1 @ 0x339DF42
 instances       26,314 @ 0x339DF4A, ending 0x33D7C68
 map additional   7,364 entries; the built map has 72,418 objects
-world           mob index 678 (/mob/dead/new_player), view 15x15, icon size 32x32, map_format 2
+world           mob index 678 (/mob/dead/new_player), tick_millis 50, view 15x15, icon size 32x32, map_format 2
+cache files      5,356 @ 0x33E2969
 ```
 
 ## Checking this document
 
 `python tools/scripts/dmb_check.py <game.dmb> [--exe target/release/byond-dmb.exe] [--class /obj/x]`
 walks a large-id file with its own decoder (not the Rust parser), asserts the section
-boundaries, string total, proc list ids and class fields described above, and prints the
-numbers quoted in the reference section. Run it against a new tgstation build when changing
+boundaries, string total, proc list ids, class fields and that the cache-file table ends at
+EOF, and prints the numbers quoted in the reference section, the world block's included. Run it against a new tgstation build when changing
 this document.
 
 ## Reproducing a finding

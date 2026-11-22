@@ -1,0 +1,3 @@
+#define PROBE "objoverride"
+#include "objoverride.dm"
+#include "../_shared/oracle.dm"

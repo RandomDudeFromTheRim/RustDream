@@ -88,6 +88,11 @@ committed.
 
 ## Map planes and offsets
 
+The `client_new.py` fixture compares `/client/New` return values with DD. Run
+`python tools/scripts/machine_slot.py live -- python -I tests/live/client_new.py --build fast`.
+Add `--seq` to exercise reconnects and sleeping constructors in one session.
+Admission depends on the client's mob after construction, rather than the return value.
+
 Generate `live.dmi` as above and compile `layers.dme` with Dream Maker.
 From the repo root, run the hidden-client comparison:
 

@@ -1,0 +1,3 @@
+#define PROBE "listjson"
+#include "listjson.dm"
+#include "../_shared/oracle.dm"

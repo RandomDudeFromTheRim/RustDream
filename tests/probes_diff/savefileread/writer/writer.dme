@@ -1,0 +1,58 @@
+// Writes made.sav, the fixture the savefileread probe reads. Run it under each
+// engine and keep the result (docs/savefile-format.md):
+//   python tools/scripts/dd_world.py tests/probes_diff/savefileread/writer
+//     -> copy made.sav to ../dd_made.sav
+//   python tools/scripts/dd_world.py tests/probes_diff/savefileread/writer --only-ours --ours fast
+//     -> copy made.sav to ../ours_made.sav
+
+/datum/pair
+	var/datum/pair/other
+	var/q = 1
+	var/tmp/skipped = 2
+	var/list/items
+
+/world/New()
+	..()
+	fdel("made.sav")
+	var/savefile/F = new("made.sav")
+	F["num"] << 1.5
+	F["neg"] << -1e-5
+	F["big"] << 1e20
+	F["str"] << "q\"b\\s\nnl\ttab{x}\[y]"
+	F["empty"] << ""
+	F["null"] << null
+	var/s = "x"
+	while (length(s) < 70000)
+		s += s
+	F["long"] << s
+	F["list"] << list(1, "a", null, list(2, list()))
+	F["assoc"] << list(7, "a" = 1, "b" = list("c" = 3), 8, "d" = null)
+	F["alist"] << alist("k" = 1, 2 = "two")
+	F["path"] << /datum/pair
+	F["proc"] << /proc/helper
+	F["matrix"] << matrix(1, 2, 3, 4, 5, 6)
+	F["file"] << 'blank.dmi'
+	F["icon"] << icon('blank.dmi')
+	F["dir/sub/deep"] << 4
+	F["dir"] << "has data and children"
+	F["we ird=name"] << 5
+	var/datum/pair/A = new
+	var/datum/pair/B = new
+	A.other = B
+	A.q = 10
+	A.skipped = 99
+	B.other = A
+	B.items = list(A, B, "x" = A)
+	F["pair"] << list(A, B)
+	F["self"] << A
+	F.cd = "/seq"
+	F << 1
+	F << "two"
+	F << A
+	F.cd = "/"
+	F.ImportText("/imported", "a = 1\nb\n\tc = list(\"q\" = 2)\n")
+	F.Flush()
+	text2file("ok", "done.txt")
+
+/proc/helper()
+	return 1

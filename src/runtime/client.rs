@@ -84,7 +84,7 @@ impl<'a> Vm<'a> {
             };
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
         }
-        for name in ["verbs", "screen"] {
+        for name in ["verbs", "screen", "images"] {
             if self.field_by_name(client, name).is_some_and(|v| v.tag != 0x00) {
                 continue;
             }
@@ -97,12 +97,27 @@ impl<'a> Vm<'a> {
             };
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
         }
+        // `client.view` starts as `world.view` (DM reference, client.view).
+        if self.field_by_name(client, "view").is_none_or(|v| v.tag == 0x00) {
+            let view_id = self.alloc_string("view".to_owned());
+            let world_view = self.world.get(view_id);
+            if world_view.tag != 0x00 {
+                self.set_field_by_name(client, "view", world_view);
+            }
+        }
         // Track this client's private verbs list so list mutations can refresh
         // the 0x0026 appearance after TG's runtime add_verb/remove_verb calls.
         if let Some(verbs) = self.field_by_name(client, "verbs")
             && verbs.tag == 0x28
         {
             self.verb_list_owners.borrow_mut().insert(verbs.data, client.data);
+        }
+        // `client.images` is a special list in dd.exe (image values only, no
+        // duplicates); client_images.rs enforces that for this list.
+        if let Some(images) = self.field_by_name(client, "images")
+            && images.tag == 0x28
+        {
+            self.register_client_images(client.data, images.data);
         }
     }
 
@@ -133,6 +148,16 @@ impl<'a> Vm<'a> {
                     let login = self.call_mob_login(src, mob, depth, f);
                     if name == "Login" {
                         return Some(login);
+                    }
+                    // A connection topic goes to `client.Topic(TopicData)`
+                    // once the mob is bound.
+                    if let Some(topic) = argv.first().filter(|v| v.tag == 0x06 && self.truthy(v)) {
+                        if let Err(error) = &login {
+                            return Some(Err(error.clone()));
+                        }
+                        if let Err(error) = self.call_connect_topic(src, mob, *topic, depth) {
+                            return Some(Err(error));
+                        }
                     }
                     // dd.exe's built-in `/client/New` returns the chosen mob
                     // (or null to reject the connection); TG does `. = ..()`
@@ -169,9 +194,13 @@ impl<'a> Vm<'a> {
                     }
                     return Some(self.call_as(proc, vec![href, href_list], depth + 1, hsrc, f.usr));
                 }
-                "Click" | "DblClick" | "MouseDown" | "MouseUp" => {
-                    // BYOND's default client mouse procs forward to the clicked
-                    // atom: client.Click(O,L,C,P) -> O.Click(L,C,P).
+                "Click" | "DblClick" | "MouseDown" | "MouseUp" | "MouseEntered" | "MouseExited"
+                | "MouseMove" | "MouseDrag" | "MouseDrop" | "MouseWheel" => {
+                    // BYOND's default client mouse procs forward to the object, the
+                    // first argument, with the rest: client.Click(O,L,C,P) ->
+                    // O.Click(L,C,P); client.MouseDrag(src_object, over_object, ...)
+                    // -> src_object.MouseDrag(over_object, ...); client.MouseWheel(O,
+                    // dx, dy, ...) -> O.MouseWheel(dx, dy, ...) (DM reference).
                     let object = argv.first().copied().unwrap_or(Val::null());
                     if object.tag != 0x29 {
                         return Some(Ok(Val::null()));
@@ -191,9 +220,9 @@ impl<'a> Vm<'a> {
                     let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
                         return Some(Ok(Val::num(0.0)));
                     };
-                    let Some(target) = self.step_from_mob(mob, dir) else {
-                        return Some(Ok(Val::num(0.0)));
-                    };
+                    // ClientStep always calls `client.Move`, with null for a mob
+                    // that is not on a turf (functions.c ClientStep).
+                    let target = self.step_from_mob(mob, dir);
                     let args = vec![target, Val::num(f32::from(dir))];
                     return Some(match self.class_method(class as usize, "Move") {
                         Some(proc) => self.call_as(proc, args, depth + 1, src, f.usr),
@@ -207,17 +236,17 @@ impl<'a> Vm<'a> {
                     // attached mob's `Move()`. TG's `/client/Move` override calls
                     // `..()` after its movement checks, so without this parent the
                     // whole keyLoop movement chain returns null and never moves.
+                    // It calls `mob.Move` even for a null new_loc (ClientMoveProc).
                     let new_loc = argv.first().copied().unwrap_or(Val::null());
                     let dir = argv.get(1).copied().unwrap_or(Val::null());
-                    if new_loc.tag != 0x29 {
-                        return Some(Ok(Val::null()));
-                    }
                     let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
                         return Some(Ok(Val::null()));
                     };
                     return Some(self.call_hook(mob, "Move", vec![new_loc, dir], f, depth + 1));
                 }
                 "Logout" => return Some(Ok(Val::null())),
+                // The built-in `client/Stat()` calls `statobj.Stat()`.
+                "Stat" => return Some(self.client_builtin_stat(src, f, depth)),
                 "MeasureText" => {
                     // Maptext measurement is client-side in BYOND. The server
                     // only needs a plausible size so TG can lay out chat and
@@ -271,8 +300,8 @@ impl<'a> Vm<'a> {
             return Some(self.builtin_login_basics(client, src, f, depth).map(|()| Val::null()));
         }
         if name == "Logout" && self.class_is_mob(class) {
-            let null = Val::null();
-            self.set_field_by_name(src, "client", null);
+            // The default `mob/Logout()` does nothing (DM reference); the engine
+            // clears `mob.client` itself before it calls Logout.
             return Some(Ok(Val::null()));
         }
         let _ = argv;
@@ -400,6 +429,7 @@ impl<'a> Vm<'a> {
         // Login() runs, and does not wait for a sleeping Login(): the code that
         // triggered the login (client/New, a transfer) keeps running.
         self.set_field_by_name(client, "statobj", mob);
+        self.stat_statobj_reset(client, mob);
         self.set_field_by_name(client, "eye", mob);
         let suspended = self.suspended.replace(false);
         let result = self.finish_mob_login(client, mob, depth, f);
@@ -470,6 +500,11 @@ impl<'a> Vm<'a> {
             if self.mob_ids.contains(&field) {
                 self.assign_client_mob(f, owner, value, depth)?;
                 return Ok(true);
+            }
+            // `statobj`/`statpanel` also reset the stat panels; the value is stored as usual.
+            let name = self.string_of(field);
+            if matches!(name.as_str(), "statobj" | "statpanel") {
+                self.stat_client_var_written(owner, &name, value);
             }
             return Ok(false);
         }
@@ -638,6 +673,7 @@ impl<'a> Vm<'a> {
         self.set_field_by_name(client, "statobj", Val::null());
         self.set_field_by_name(client, "eye", Val::null());
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
+        self.forget_client_images(client.data);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
             slot.class_id = DELETED_CLASS;
             slot.fields.clear();
@@ -661,6 +697,19 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// The built-in `client/New`'s connection topic: `client.Topic(href,
+    /// href_list, hsrc, hsrc_command)` as for a topic link the client follows.
+    fn call_connect_topic(&self, client: Val, mob: Val, href: Val, depth: usize) -> Result<Val, String> {
+        let class = self.objects.borrow().get(client.data as usize).map(|slot| slot.class_id as usize);
+        let Some(proc) = class.and_then(|class| self.class_method(class, "Topic")) else {
+            return Ok(Val::null());
+        };
+        let text = self.string_of(href.data);
+        let href_list = self.params2list(&text);
+        let (hsrc, command) = crate::topic_source_args(self, &text, href_list);
+        self.call_as(proc, vec![href, href_list, hsrc, command], depth + 1, client, mob)
+    }
+
     /// A wire connection went away: run the DMB's `/client/Del` (TG's cleanup),
     /// then the built-in detach, then destroy the VM client object.
     pub(crate) fn client_gone(&self, client: u32) {
@@ -670,9 +719,12 @@ impl<'a> Vm<'a> {
             return;
         }
         if let Some(proc) = class.and_then(|class| self.class_method(class as usize, "Del")) {
-            let _ = self.call_as(proc, Vec::new(), 0, object, object);
+            // usr is a mob or null in DM, never the client (the kick path's
+            // dd.exe oracle runs client/Del with usr null).
+            let _ = self.call_as(proc, Vec::new(), 0, object, Val::null());
         }
         self.detach_client(object, 0);
+        self.forget_client_images(client);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
             slot.class_id = DELETED_CLASS;
             slot.fields.clear();
@@ -879,7 +931,7 @@ impl<'a> Vm<'a> {
         Some(Ok(object))
     }
 
-    fn string_ids(&self, name: &str) -> Vec<u32> {
+    pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {
         let index = self.static_string_ids.get_or_init(|| {
             let mut index: HashMap<String, Vec<u32>> = HashMap::new();
             for (i, text) in self.strings.iter().enumerate() {

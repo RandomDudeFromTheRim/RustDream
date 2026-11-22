@@ -1,0 +1,3 @@
+#define PROBE "verbaccess"
+#include "verbaccess.dm"
+#include "../_shared/oracle.dm"

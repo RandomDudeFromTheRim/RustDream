@@ -59,6 +59,12 @@ fn table_has(table: &[(&str, &[&str])], class_path: &str, name: &str) -> bool {
     table.iter().any(|(path, names)| *path == class_path && names.contains(&name))
 }
 
+/// The call depth past which dd.exe raises "Maximum recursion level reached" while
+/// `world.loop_checks` is on: 201 frames below `/world/New` (tests/probes_diff/opfix).
+const DD_RECURSION_LIMIT: usize = 200;
+/// rustyond's own limit with loop checks off, bounded by the VM thread's stack.
+const HARD_RECURSION_LIMIT: usize = 1000;
+
 impl<'a> Vm<'a> {
     /// The classes `v` dispatches through, nearest first: an object's class chain, or
     /// the type itself for a type value.
@@ -111,7 +117,13 @@ impl<'a> Vm<'a> {
 
     /// A call that found no DM proc and no rustyond built-in.
     fn unresolved_call(&self, f: &Frame, target: Val, name: &str, argv: &[Val], depth: usize) -> Result<Val, String> {
+        if let Some(result) = self.savefile_datum_builtin(name, target, argv, f, depth) {
+            return result;
+        }
         if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
+            return result;
+        }
+        if let Some(result) = self.world_builtin(name, target, f) {
             return result;
         }
         if let Some(result) = self.matrix_builtin(f, target, name, argv) {
@@ -285,7 +297,7 @@ impl<'a> Vm<'a> {
                         resolved = i;
                     }
                 }
-                let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(resolved, list, f));
+                let args = match arglist { Some(list) => self.bind_arglist(resolved, list, f)?, None => argv.clone() };
                 r = self.call_frame(resolved, args, depth + 1, target, f)?;
                 if self.suspended.get() {
                     return Ok(Val::null());
@@ -316,7 +328,7 @@ impl<'a> Vm<'a> {
                 }
                 if cname.starts_with('/') {
                     if let Some(i) = self.proc_index.get(&cname) {
-                        let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(*i, list, f));
+                        let args = match arglist { Some(list) => self.bind_arglist(*i, list, f)?, None => argv.clone() };
                         r = self.call_frame(*i, args, depth + 1, target, f)?;
                         if self.suspended.get() {
                             return Ok(Val::null());
@@ -345,7 +357,7 @@ impl<'a> Vm<'a> {
                     }
                 }
                 if let Some(i) = found.filter(|_| !dispatched) {
-                    let args = arglist.map_or_else(|| argv.clone(), |list| self.bind_arglist(i, list, f));
+                    let args = match arglist { Some(list) => self.bind_arglist(i, list, f)?, None => argv.clone() };
                     r = self.call_frame(i, args, depth + 1, target, f)?;
                     if self.suspended.get() {
                         return Ok(Val::null());
@@ -394,6 +406,20 @@ impl<'a> Vm<'a> {
             p.clamp(1, n + 1)
         };
         let (lo, hi) = (position(start, 1), position(end, n + 1));
+        // An empty needle inserts the replacement before each unit k with
+        // max(Start, 2) <= k <= min(End, len): never before the first unit or after the
+        // last (dd.exe: replacetext("ABCDEF", null, "G", 1, 2) is "AGBCDEF").
+        if needle.is_empty() {
+            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+            for (k, w) in bounds.windows(2).enumerate() {
+                let k = k as i64 + 1;
+                if k >= lo.max(2) && k <= hi.min(n) {
+                    out.extend_from_slice(repl.as_bytes());
+                }
+                out.extend_from_slice(&bytes[w[0]..w[1]]);
+            }
+            return String::from_utf8_lossy(&out).into_owned();
+        }
         if lo >= hi {
             return hay.to_string();
         }
@@ -401,14 +427,7 @@ impl<'a> Vm<'a> {
         let needle = needle.as_bytes();
         let fold = |b: u8| if ci { b.to_ascii_lowercase() } else { b };
         let mut out: Vec<u8> = bytes[..lo].to_vec();
-        if needle.is_empty() {
-            for (k, w) in bounds.windows(2).filter(|w| w[0] >= lo && w[1] <= hi).enumerate() {
-                if k > 0 {
-                    out.extend_from_slice(repl.as_bytes());
-                }
-                out.extend_from_slice(&bytes[w[0]..w[1]]);
-            }
-        } else {
+        {
             let mut i = lo;
             while i < hi {
                 if i + needle.len() <= hi && needle.iter().enumerate().all(|(k, b)| fold(bytes[i + k]) == fold(*b)) {
@@ -472,10 +491,20 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn call_as(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val) -> Result<Val, String> {
-        if depth > 64 {
-            return Err("call depth exceeded".into());
+        if depth > DD_RECURSION_LIMIT {
+            // dd.exe's safety check, which `world.loop_checks = 0` turns off. Past that
+            // rustyond still stops at its own (stack-bound) limit.
+            if self.loop_checks_on() {
+                return Err("Maximum recursion level reached (perhaps there is an infinite loop)\n\
+                    To avoid this safety check, set world.loop_checks=0.".into());
+            }
+            if depth > HARD_RECURSION_LIMIT {
+                return Err(format!("[rustyond] call depth limit {HARD_RECURSION_LIMIT} reached"));
+            }
         }
-        let waitfor = self.procs.get(idx).is_none_or(|proc| proc.waitfor);
+        // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
+        let api_call = super::byondapi::take_nowait();
+        let waitfor = !api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor);
         self.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
         if self.boot_progress.is_some() {
@@ -549,6 +578,10 @@ impl<'a> Vm<'a> {
             tries: Vec::new(),
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
+            loop_slice: LoopSlice::new(
+                self.procs.get(idx).is_some_and(ProcInfo::is_background),
+                self.world.ticker.loop_budget,
+            ),
         };
         self.call_stack.borrow_mut().push(idx);
         self.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
@@ -576,6 +609,10 @@ impl<'a> Vm<'a> {
                 // means the MC is ready. Completion tracking is independent of
                 // whether the caller waits for this proc.
                 self.record_completion(idx);
+                // The first return after a Byondapi await also ends the caller.
+                if super::byondapi::take_extra_return() {
+                    return Err(super::byondapi::EXTRA_RETURN_MARK.into());
+                }
                 Ok(v)
             }
             Ok(Outcome::Yielded) => {
@@ -584,6 +621,8 @@ impl<'a> Vm<'a> {
                 self.suspended.set(waitfor);
                 Ok(if waitfor { Val::null() } else { f.dot })
             }
+            // This proc's callee was that first return: it ends here with its `.`.
+            Err(e) if super::byondapi::is_extra_return(&e) => Ok(f.dot),
             // A caller up the chain has an open `try`: unwind to it unreported.
             Err(e) if self.open_tries.get() > 0 => Err(e),
             Err(e) => {

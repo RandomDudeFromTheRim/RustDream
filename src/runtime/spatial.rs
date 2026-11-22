@@ -1,6 +1,6 @@
 use super::state::*;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 
 type Coords = (i32, i32, i32);
 
@@ -21,11 +21,20 @@ impl Vm<'_> {
 
     pub(crate) fn resize_z(&self, f: &Frame, value: Val, depth: usize) -> Result<(), String> {
         let n = value.as_f32();
+        // On an empty map a maxz below 1 is accepted and kept (`maxz--` from 0 is
+        // -1; OpenDream `Runtime/world_remove_zlevel.dm`).
+        let (width, height, old_z) = self.world.grid.borrow().dimensions;
+        if n.is_finite() && n < 1.0 && n.fract() == 0.0 && n > i32::MIN as f32
+            && (old_z < 1 || width < 1 || height < 1)
+        {
+            self.world.grid.borrow_mut().dimensions.2 = n as i32;
+            return Ok(());
+        }
         if !n.is_finite() || n < 1.0 || n.fract() != 0.0 || n >= i32::MAX as f32 {
             return Err("invalid world.maxz".into());
         }
         let new_z = n as i32;
-        let (width, height, old_z) = self.world.grid.borrow().dimensions;
+        let old_z = old_z.max(0);
         if new_z == old_z {
             return Ok(());
         }
@@ -295,10 +304,15 @@ impl Vm<'_> {
         if f.objects.borrow().get(v.data as usize).is_none_or(|slot| slot.class_id == DELETED_CLASS) {
             return Ok(());
         }
+        if self.database_store.delete_crashes(v.data) {
+            self.diagnose(f, super::database::SECOND_CLOSE.into());
+        }
+        if self.is_image_value(f, v) {
+            self.forget_client_image(f, v.data);
+        }
         if matches!(kind, 0x08 | 0x09) {
             self.delete_movable(f, v.data);
         } else {
-            f.lists().clear_visual_links(v.data);
             self.forget_object(v.data);
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[v.data as usize];
@@ -310,7 +324,9 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        self.vis_forget(id);
         self.regex_store.remove(id);
+        self.database_store.forget(id);
         self.builtin_types.borrow_mut().remove(&id);
         self.savefiles.borrow_mut().remove(&id);
     }
@@ -321,123 +337,14 @@ impl Vm<'_> {
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
+            self.vis_forget(id);
+            self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
-            f.lists().clear_visual_links(id);
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[id as usize];
             slot.class_id = DELETED_CLASS;
             slot.fields.clear();
         }
-    }
-
-    fn append_cell(
-        &self,
-        f: &Frame,
-        out: &mut Vec<Val>,
-        areas: &mut HashSet<u32>,
-        turf: u32,
-        skip: Option<u32>,
-    ) {
-        if Some(turf) == skip {
-            return;
-        }
-        out.push(Val::object(turf));
-        if let Some(area) = object_loc(f, turf)
-            && areas.insert(area)
-        {
-            out.push(Val::object(area));
-        }
-        out.extend(
-            f.contents
-                .borrow()
-                .get(turf)
-                .iter()
-                .copied()
-                .filter(|&id| Some(id) != skip)
-                .map(Val::object),
-        );
-    }
-
-    pub(crate) fn range_items(
-        &self,
-        f: &Frame,
-        a: Val,
-        b: Val,
-        outer: bool,
-        visible: bool,
-    ) -> Vec<Val> {
-        let (distance, center) = if a.tag == 0x29 { (b, a) } else { (a, b) };
-        let center = if center.tag == 0 { f.src } else { center };
-        if center.tag != 0x29 {
-            return Vec::new();
-        }
-        let id = center.data;
-        let tag = object_tag(f, id);
-        let skip = outer.then_some(id);
-        let mut out = Vec::new();
-        if tag == 0x0B {
-            out.push(center);
-            let contents = f.contents.borrow();
-            for &turf in contents.get(id) {
-                out.push(Val::object(turf));
-                out.extend(contents.get(turf).iter().copied().map(Val::object));
-            }
-            return out;
-        }
-        if !matches!(tag, 0x08..=0x0A) {
-            return out;
-        }
-        if !outer && tag != 0x0A {
-            out.extend(f.contents.borrow().get(id).iter().copied().map(Val::object));
-        }
-        let Some((cx, cy, z)) = atom_coords(f, id) else {
-            if let Some(parent) = object_loc(f, id) {
-                out.push(Val::object(parent));
-                out.extend(
-                    f.contents
-                        .borrow()
-                        .get(parent)
-                        .iter()
-                        .copied()
-                        .filter(|&item| Some(item) != skip)
-                        .map(Val::object),
-                );
-            } else if !outer {
-                out.push(center);
-            }
-            return out;
-        };
-        let (w, h, _) = self.world.grid.borrow().dimensions;
-        let (rx, ry) = if distance.tag == 0 {
-            (self.view_size.0 / 2, self.view_size.1 / 2)
-        } else {
-            let r = distance.as_f32() as i32;
-            (r, r)
-        };
-        let mut areas = HashSet::new();
-        for r in 0..=rx.max(ry).min(w.max(h)) {
-            let ymin = (cy - r.min(ry)).max(1);
-            let ymax = (cy + r.min(ry)).min(h);
-            for x in (cx - r.min(rx)).max(1)..=(cx + r.min(rx)).min(w) {
-                let individual_edge = (x - cx).abs() == r;
-                let ys = if individual_edge {
-                    ymin..=ymax
-                } else {
-                    (cy - r).max(ymin)..=(cy + r).min(ymax)
-                };
-                for y in ys {
-                    if !individual_edge && (y - cy).abs() != r {
-                        continue;
-                    }
-                    if let Some(turf) = self.turf_at(x, y, z) {
-                        if !visible || self.tile_visible(f, (cx, cy, z), (x, y, z)) {
-                            self.append_cell(f, &mut out, &mut areas, turf, skip);
-                        }
-                    }
-                }
-            }
-        }
-        out
     }
 
     pub(crate) fn atom_flag(&self, f: &Frame, id: u32, field: u32) -> bool {
@@ -446,64 +353,6 @@ impl Vm<'_> {
             .get(id as usize)
             .and_then(|slot| object_field(f, slot, field))
             .is_some_and(|v| v.truthy())
-    }
-
-    fn tile_visible(&self, f: &Frame, (cx, cy, z): Coords, (x, y, _): Coords) -> bool {
-        let (dx, dy) = ((x - cx).abs(), (y - cy).abs());
-        let (sx, sy) = ((x - cx).signum(), (y - cy).signum());
-        let steps = dx.max(dy);
-        // Follow the interior of the tile's ray. The destination may itself be opaque.
-        for i in 1..steps {
-            let tx = cx + sx * ((i * dx * 2 + steps) / (2 * steps));
-            let ty = cy + sy * ((i * dy * 2 + steps) / (2 * steps));
-            if let Some(turf) = self.turf_at(tx, ty, z) {
-                if self.atom_flag(f, turf, self.opacity_id)
-                    || f.contents
-                        .borrow()
-                        .get(turf)
-                        .iter()
-                        .copied()
-                        .any(|id| self.atom_flag(f, id, self.opacity_id))
-                {
-                    // Test the other side of a tile boundary when the ray is between cells.
-                    if dx != 0 && dy != 0 && self.tile_visible_from_edge(f, (cx, cy, z), (x, y, z))
-                    {
-                        return true;
-                    }
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn tile_visible_from_edge(&self, f: &Frame, (cx, cy, z): Coords, (x, y, _): Coords) -> bool {
-        let (dx, dy) = ((x - cx).abs(), (y - cy).abs());
-        let (sx, sy) = ((x - cx).signum(), (y - cy).signum());
-        let steps = dx.max(dy);
-        (1..steps).all(|i| {
-            let ax = if dx == steps {
-                i
-            } else {
-                (i * dx + steps - 1) / steps
-            };
-            let ay = if dy == steps {
-                i
-            } else {
-                (i * dy + steps - 1) / steps
-            };
-            self.turf_at(cx + sx * ax, cy + sy * ay, z)
-                .is_some_and(|turf| {
-                    !self.atom_flag(f, turf, self.opacity_id)
-                        && !f
-                            .contents
-                            .borrow()
-                            .get(turf)
-                            .iter()
-                            .copied()
-                            .any(|id| self.atom_flag(f, id, self.opacity_id))
-                })
-        })
     }
 
     fn val_coords(&self, f: &Frame, v: Val) -> Option<Coords> {
@@ -635,7 +484,10 @@ impl Vm<'_> {
             (self.val_coords(f, from), self.val_coords(f, target))
         {
             let (dx, dy) = (x - tx, y - ty);
-            if max.tag != 0 && dx.abs().max(dy.abs()) > max.as_f32() as i32 {
+            // Max defaults to 5, and an explicit 0 means the default too (DM
+            // reference; dd.exe, probes `viewrules`, `boundsicon`).
+            let max = if max.tag == 0 || max.as_f32() as i32 == 0 { 5 } else { max.as_f32() as i32 };
+            if dx.abs().max(dy.abs()) > max {
                 return Val::null();
             }
             if dx == 0 && dy == 0 {

@@ -59,14 +59,22 @@ impl<'a> Vm<'a> {
         Ok(Some((mob, new_turf.unwrap())))
     }
 
-    /// The turf one step from `mob`'s current turf in `dir`, honouring nested
-    /// containers through `atom_turf`; `None` when the step leaves the map.
-    pub(crate) fn step_from_mob(&self, mob: Val, dir: u8) -> Option<Val> {
-        let turf = atom_turf_of(self, mob.data)?;
+    /// Where a direction key sends `mob` (BYOND's ClientStep): the turf one step
+    /// from the mob's own turf in `dir`, with each coordinate clamped to the map,
+    /// so a step off the edge targets the current turf. A mob that is not directly
+    /// on a turf (in a container, or nowhere) gets null.
+    pub(crate) fn step_from_mob(&self, mob: Val, dir: u8) -> Val {
         let frame = self.standalone_frame(mob, 0);
-        let target = self.step_dir(&frame, Val::object(turf), i32::from(dir));
+        let loc = object_loc(&frame, mob.data).filter(|&loc| object_tag(&frame, loc) == 0x0A);
         drop(frame);
-        (target.tag == 0x29).then_some(target)
+        let Some(turf) = loc else { return Val::null() };
+        let Some((x, y, z)) = self.world.grid.borrow().positions.get(&turf).copied() else {
+            return Val::null();
+        };
+        let (w, h, d) = self.world.grid.borrow().dimensions;
+        let (dx, dy, dz) = dir_delta(i32::from(dir));
+        let target = self.turf_at((x + dx).clamp(1, w), (y + dy).clamp(1, h), (z + dz).clamp(1, d.max(1)));
+        target.map_or_else(Val::null, Val::object)
     }
 
     /// A frame tied to the world but with no active proc, for built-ins that need
@@ -119,6 +127,7 @@ impl<'a> Vm<'a> {
             tries: Vec::new(),
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
+            loop_slice: LoopSlice::new(false, self.world.ticker.loop_budget),
         }
     }
 }

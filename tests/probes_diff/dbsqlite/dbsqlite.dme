@@ -1,0 +1,3 @@
+#define PROBE "dbsqlite"
+#include "dbsqlite.dm"
+#include "../_shared/oracle.dm"

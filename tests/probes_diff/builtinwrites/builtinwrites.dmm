@@ -1,0 +1,10 @@
+"a" = (/turf,/area)
+"b" = (/turf,/area/sub)
+"c" = (/turf,/obj/mapped,/area/sub)
+"d" = (/turf,/area/corner)
+(1,1,1) = {"
+daaa
+abca
+abba
+aaad
+"}

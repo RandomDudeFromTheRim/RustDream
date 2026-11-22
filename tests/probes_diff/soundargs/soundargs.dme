@@ -1,0 +1,3 @@
+#define PROBE "soundargs"
+#include "soundargs.dm"
+#include "../_shared/oracle.dm"

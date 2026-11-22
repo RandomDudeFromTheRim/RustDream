@@ -57,17 +57,23 @@ impl Resources {
             );
         }
 
-        // The terminal cache table has an ID-width count and five bytes per
-        // entry. Validate its keys against the archive to disambiguate a suffix.
+        // The DMB ends with the cache-file table: an ID-width count, then a u32
+        // resource id and a kind byte per file. Scan back from EOF for counts whose
+        // table fits exactly, and prefer the one whose keys are all in the archive.
         let id_size = if large { 4 } else { 2 };
-        let mut cache = None;
-        for count in 1..=entries.len() {
-            let Some(start) = dmb.len().checked_sub(count * 5 + id_size) else {
-                break;
-            };
+        let max_count = (dmb.len().saturating_sub(id_size) / 5).min(if large { u32::MAX as usize } else { 0xFFFF });
+        let mut complete = None;
+        let mut empty = false;
+        let mut partial = Vec::new();
+        for count in 0..=max_count {
+            let start = dmb.len() - (count * 5 + id_size);
             let mut raw = [0; 4];
             raw[..id_size].copy_from_slice(&dmb[start..start + id_size]);
             if u32::from_le_bytes(raw) as usize != count {
+                continue;
+            }
+            if count == 0 {
+                empty = true;
                 continue;
             }
             let candidate: Vec<_> = dmb[start + id_size..]
@@ -75,12 +81,31 @@ impl Resources {
                 .map(|entry| (u32::from_le_bytes(entry[..4].try_into().unwrap()), entry[4]))
                 .collect();
             if candidate.iter().all(|key| entries.contains_key(key)) {
-                if cache.replace(candidate).is_some() {
+                if complete.replace(candidate).is_some() {
                     return Err("ambiguous DMB resource cache table".into());
                 }
+            } else {
+                partial.push(candidate);
             }
         }
-        let cache = cache.ok_or("could not match DMB resource cache table to RSC")?;
+        // DD accepts an empty table, and keeps loading when files are missing: they
+        // are reported and resolve to no resource.
+        let cache = match (complete, empty, partial.len()) {
+            (Some(cache), _, _) => cache,
+            (None, true, _) => Vec::new(),
+            (None, false, 1) => {
+                let cache = partial.pop().unwrap();
+                let found = cache.iter().filter(|key| entries.contains_key(key)).count();
+                eprintln!(
+                    "Missing or invalid {} file ({}/{} resource files found)",
+                    path.display(),
+                    found,
+                    cache.len()
+                );
+                cache
+            }
+            _ => return Err("could not match DMB resource cache table to RSC".into()),
+        };
         Ok(Self {
             archive,
             entries,

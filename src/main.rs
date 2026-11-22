@@ -2,7 +2,9 @@
 
 mod binary;
 mod bytecode;
+mod commands;
 mod force_route;
+mod lifecycle;
 mod format;
 mod net;
 mod opcodes;
@@ -157,6 +159,38 @@ fn parse_u32_arg(s: &str) -> Option<u32> {
 /// Stock DreamSeeker creates the client's mob on login. For the wire server we
 /// create the equivalent VM object before taking the snapshot so the desktop
 /// player is a real `/mob` from the DMB instead of a synthetic center fallback.
+/// Create the atoms the compiled map placed: run every one's field initializers,
+/// then `New()` in dd.exe's order (tests/probes_diff/lifecycle2 T4): the areas
+/// with no arguments, the turfs with no arguments from the last map cell back to
+/// the first (z, then y, then x, all descending), then the objs and mobs in map
+/// order with their turf as `loc`. This runs after the global initializers and
+/// `/world/Genesis` and before `/world/New`. A sleeping `New()` does not hold up
+/// the map load.
+fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32)], areas: &[(u32, u32)]) {
+    vm.boot_progress("mapped_atom_initializers", true, None);
+    for &(id, class_id) in instances {
+        if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
+            eprintln!("BOOT mapped atom initializer error: {error}");
+        }
+    }
+    vm.boot_progress("mapped_atom_constructors", true, None);
+    let tag_of = |class_id: u32| vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+    let turfs = instances.iter().rev().filter(|&&(_, class)| tag_of(class) == 0x0A);
+    let movables = instances.iter().filter(|&&(_, class)| matches!(tag_of(class), 0x08 | 0x09));
+    let calls = areas.iter().chain(turfs).map(|&(id, class)| (id, class, false))
+        .chain(movables.map(|&(id, class)| (id, class, true)));
+    for (id, class_id, with_loc) in calls {
+        let Some(new) = vm.find_new_proc(class_id) else { continue };
+        let atom = Val::object(id);
+        let args = if with_loc { vec![vm.field_by_name(atom, "loc").unwrap_or(Val::null())] } else { Vec::new() };
+        let suspended = vm.suspended.replace(false);
+        if let Err(error) = vm.call(new, args, 0, atom) {
+            eprintln!("BOOT mapped atom New error: {error}");
+        }
+        vm.suspended.set(suspended);
+    }
+}
+
 fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     let mob_id = vm.strings.iter().position(|s| s == "mob").map(|i| i as u32);
     let from_world = mob_id
@@ -296,12 +330,14 @@ fn start_client(
         .or_else(|| vm.find_new_proc(client_class));
     // Without a DM `/client/New`, BYOND's built-in one still binds the mob and
     // calls its `Login()`.
+    // `client/New(TopicData)`: the connect URL's query, or null without one.
+    let topic_data = if login.topic.is_empty() { Val::null() } else { text(&login.topic) };
     let result = match new_proc {
-        Some(proc) => vm.call_as(proc, vec![Val::null()], 0, client, usr),
+        Some(proc) => vm.call_as(proc, vec![topic_data], 0, client, usr),
         None => {
             let mut frame = vm.standalone_frame(client, 0);
             frame.usr = usr;
-            vm.client_builtin("New", client, &[Val::null()], &frame, 0)
+            vm.client_builtin("New", client, &[topic_data], &frame, 0)
                 .unwrap_or(Ok(Val::null()))
         }
     };
@@ -397,15 +433,10 @@ fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
 }
 
 /// Build the undocumented `hsrc` and `hsrc_command` arguments. A leading
-/// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. TG's
-/// `_src_` aliases (`usr`, `holder`) then replace hsrc as in client_procs.dm.
-fn topic_source_args(
-    vm: &Vm<'_>,
-    href: &str,
-    href_list: Val,
-    client: Val,
-    player: Val,
-) -> (Val, Val) {
+/// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. Those
+/// are the only two the engine reads (Client_CallTopic); `_src_` aliases are the
+/// world's own business (TG's `/client/Topic` handles them).
+pub(crate) fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
     let mut hsrc = Val::null();
     let mut command = String::new();
     let leading = href.strip_prefix('?').unwrap_or(href);
@@ -417,17 +448,6 @@ fn topic_source_args(
     {
         hsrc = target;
         command = rest;
-    }
-    if let Some(alias) = topic_list_value(vm, href_list, "_src_") {
-        match alias.as_str() {
-            "holder" => {
-                if let Some(holder) = vm.field_by_name(client, "holder").filter(|v| v.tag == 0x29) {
-                    hsrc = holder;
-                }
-            }
-            "usr" if player.tag == 0x29 => hsrc = player,
-            _ => {}
-        }
     }
     (hsrc, Val { tag: 0x06, data: vm.alloc_string(command) })
 }
@@ -445,41 +465,59 @@ fn dispatch_topics(
             continue;
         };
         let client = Val::object(client_id);
+        // A client without a mob still gets its Topic, with usr null
+        // (Client_CallTopic does not depend on the mob).
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
-        if player.tag != 0x29 {
-            eprintln!("[topic] connection={} client={client_id} has no mob", topic.connection);
-            continue;
-        }
         let class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
-        let Some(proc) = class.and_then(|class| vm.class_method(class, "Topic")) else {
-            eprintln!("[topic] client={client_id} has no Topic proc");
-            continue;
-        };
+        let proc = class.and_then(|class| vm.class_method(class, "Topic"));
         let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
         let href_list = vm.params2list(&topic.href);
-        let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list, client, player);
+        let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list);
         if net::trace("ui") {
             eprintln!(
                 "[topic] client={} proc={} href={:?} hsrc={} cmd={:?}",
                 client_id,
-                vm.proc_paths.get(proc).map_or("<unknown>", String::as_str),
+                proc.and_then(|proc| vm.proc_paths.get(proc)).map_or("<built-in>", String::as_str),
                 topic.href,
                 if hsrc.tag == 0x29 { hsrc.data as i64 } else { -1 },
                 vm.string_of(hsrc_command.data),
             );
         }
-        match vm.call_as(
-            proc,
-            vec![href, href_list, hsrc, hsrc_command],
-            0,
-            client,
-            player,
-        ) {
-            Ok(_) => {}
-            Err(error) => eprintln!("[topic] /client/Topic error: {error}"),
+        let args = vec![href, href_list, hsrc, hsrc_command];
+        let result = match proc {
+            Some(proc) => vm.call_as(proc, args, 0, client, player),
+            // No DM override: the built-in redirects to `hsrc.Topic()`.
+            None => {
+                let mut frame = vm.standalone_frame(client, 0);
+                frame.usr = player;
+                vm.client_builtin("Topic", client, &args, &frame, 0).unwrap_or(Ok(Val::null()))
+            }
+        };
+        if let Err(error) = result {
+            eprintln!("[topic] /client/Topic error: {error}");
         }
     }
+}
+
+/// Run client commands the queue released, in order, then let the procs they
+/// woke run.
+fn run_commands(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    ready: Vec<commands::Command>,
+    verb_proc_ids: &std::collections::HashSet<usize>,
+) {
+    if ready.is_empty() {
+        return;
+    }
+    for command in ready {
+        match command {
+            commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
+            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server, verb_proc_ids),
+        }
+    }
+    vm.drain();
 }
 
 /// Run decoded arrow-key steps through the VM's real movement chain, then tell
@@ -573,8 +611,9 @@ fn client_view_diameter(vm: &Vm<'_>, client: Val) -> (u16, u16) {
             let (w, h) = text.split_once('x').unwrap_or((&text, &text));
             (clamp(w.trim().parse::<f32>().unwrap_or(0.0)), clamp(h.trim().parse::<f32>().unwrap_or(0.0)))
         }
-        0x2a => {
-            let n = clamp(value.as_f32());
+        // A numeric view is a radius: 5 means 11x11 (DM reference, client.view).
+        0x2a if value.as_f32() >= 0.0 => {
+            let n = clamp(value.as_f32().trunc() * 2.0 + 1.0);
             (n, n)
         }
         _ => (0, 0),
@@ -625,6 +664,7 @@ fn refresh_client_huds(
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
+    server.refresh_client_images(vm, resources);
 }
 
 fn dispatch_verbs(
@@ -652,7 +692,7 @@ fn dispatch_verbs(
             eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
             continue;
         }
-        let mut src = verb_ref_val(
+        let sent_src = verb_ref_val(
             vm,
             verb.src_kind,
             verb.src_ref,
@@ -661,39 +701,58 @@ fn dispatch_verbs(
             player,
             &verb.refs,
         );
-        // A mob verb sent with a `0x02` object src belongs to the client's
-        // current mob. The wire ref names the mob that owned the verb when the
-        // client cached it (often the lobby mob), so resolving it through the
-        // boot snapshot can run `src` against the wrong object. TG's respawn
-        // checks `stat` on `src`; the wrong object reports "must be dead".
-        let mob_verb = vm.proc_class.get(proc_id).copied()
-            .and_then(|class| vm.class_paths.get(class as usize))
-            .is_some_and(|path| path.starts_with("/mob"));
-        if mob_verb && verb.src_kind == 2 && player.tag == 0x29 {
-            src = player;
+        // dd.exe runs a verb only on a src that has it in `verbs` and that its
+        // `set src` setting allows. A `set src = usr` verb (the mob default)
+        // takes usr as src whatever the command names; the wire ref is often
+        // the lobby mob the client cached the verb from.
+        let src = match vm.resolve_verb_src(proc_id, sent_src, client, player) {
+            Ok(src) => src,
+            Err(why) => {
+                eprintln!(
+                    "[verb] client={} id={} {path} refused: {why} (src ref {:#x} kind {})",
+                    verb.client, verb.id, verb.src_ref, verb.src_kind
+                );
+                continue;
+            }
+        };
+        // Each argument must match its `as` type and `in` clause.
+        let descs: Vec<Vec<u32>> = vm.procs.get(proc_id)
+            .and_then(|info| vm.lists.get(info.args))
+            .map(|words| words.chunks_exact(4).map(<[u32]>::to_vec).collect())
+            .unwrap_or_default();
+        let mut args = Vec::with_capacity(verb.args.len());
+        let mut refused = None;
+        for (i, arg) in verb.args.iter().enumerate() {
+            let sent = match arg {
+                net::messages::VerbArg::Text(text) => runtime::ticker::SentArg::Text(
+                    Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
+                ),
+                net::messages::VerbArg::Number(number) => runtime::ticker::SentArg::Number(*number),
+                net::messages::VerbArg::Atom { kind, ref_id, x, y } => runtime::ticker::SentArg::Atom(
+                    wire_atom_val(vm, *kind, *ref_id, *x, *y, player, &verb.refs),
+                ),
+            };
+            let Some(desc) = descs.get(i) else {
+                // dd.exe's handling of surplus arguments is not pinned; they are
+                // passed through as sent.
+                args.push(match sent {
+                    runtime::ticker::SentArg::Text(v) | runtime::ticker::SentArg::Atom(v) => v,
+                    runtime::ticker::SentArg::Number(n) => Val::num(n),
+                });
+                continue;
+            };
+            match vm.convert_verb_arg(desc, sent, player) {
+                Ok(v) => args.push(v),
+                Err(why) => {
+                    refused = Some(format!("argument {}: {why}", i + 1));
+                    break;
+                }
+            }
         }
-        // An obj/mob src the connection was never sent resolves to null; stock
-        // only runs verbs on atoms the client can name.
-        if matches!(verb.src_kind, 0x01 | 0x02) && src.tag != 0x29 {
-            eprintln!(
-                "[verb] client={} id={} refused: unknown src ref {:#x} kind {}",
-                verb.client, verb.id, verb.src_ref, verb.src_kind
-            );
+        if let Some(why) = refused {
+            eprintln!("[verb] client={} id={} {path} refused: {why}", verb.client, verb.id);
             continue;
         }
-        let args = verb.args.iter().map(|arg| match arg {
-            net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
-            net::messages::VerbArg::Number(number) => Val::num(*number),
-            net::messages::VerbArg::Atom { kind, ref_id, x, y } => wire_atom_val(
-                vm,
-                *kind,
-                *ref_id,
-                *x,
-                *y,
-                player,
-                &verb.refs,
-            ),
-        }).collect();
         if net::trace("ui") {
             let ready = vm.field_by_name(client, "fully_created")
                 .map(|v| v.truthy())
@@ -926,6 +985,49 @@ fn dispatch_mouse(
     }
 }
 
+/// c2s 0x0002 subtype 7: MouseDrag / MouseDrop / MouseWheel with the
+/// client's own argument list. A `/client` override gets every argument; the
+/// built-in default forwards to the first argument's atom proc with the rest,
+/// as DD's client mouse defaults do.
+fn dispatch_mouse_ext(
+    vm: &Vm<'_>,
+    calls: Vec<net::server::MouseExtInvocation>,
+    server: &net::server::Server,
+) {
+    for invocation in calls {
+        let Some(client_id) = server.vm_client_for(invocation.connection) else {
+            continue;
+        };
+        let Some(name) = invocation.command.proc_name() else {
+            eprintln!(
+                "[rustyond] mouse subtype 7 names proc {:#x}, which rustyond does not map; dropped",
+                invocation.command.proc_id
+            );
+            continue;
+        };
+        let client = Val::object(client_id);
+        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+            .unwrap_or(Val::null());
+        let args: Vec<Val> = invocation.command.args.iter().cloned()
+            .map(|value| mouse_value_val(vm, value, invocation.self_ref, client, player, &invocation.refs))
+            .collect();
+        let object = args.first().copied().unwrap_or(Val::null());
+        if let Some(net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. }) = invocation.command.args.first() {
+            if object.tag != 0x29 {
+                eprintln!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}");
+                continue;
+            }
+        }
+        let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+        let result = if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
+            vm.call_as(proc, args, 0, client, player)
+        } else {
+            atom_mouse_proc(vm, name, object, args.get(1..).unwrap_or(&[]).to_vec(), player)
+        };
+        report_mouse_result(vm, client, client_id, name, &result);
+    }
+}
+
 /// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
@@ -974,6 +1076,7 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
         }
     }
     server.flush_object_deltas();
+    server.flush_vis_contents(vm);
     server.clear_key_moves();
 }
 
@@ -981,6 +1084,8 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    // After the map flush, so the clients hold the records the frames name.
+    server.send_animations(vm, vm.take_animations());
     let trace = net::trace("ui");
     for action in vm.take_outbound() {
         if trace {
@@ -1031,15 +1136,30 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                         sound.resource_id, sound.channel, sound.volume
                     );
                 }
+                Outbound::Frame { clients, typ, body } => {
+                    eprintln!("[out] frame type={typ:#06x} len={} targets={clients:?}", body.len());
+                }
+                Outbound::FileSend { clients, name, params, data, .. } => {
+                    eprintln!(
+                        "[out] file name={} params={} len={} targets={clients:?}",
+                        preview(name), preview(params), data.len()
+                    );
+                }
                 Outbound::Flick { clients, object, kind, state } => {
                     eprintln!(
                         "[out] flick kind={kind} object={object} state={} targets={clients:?}",
                         preview(state)
                     );
                 }
+                Outbound::StatPanel { client, frame } => {
+                    eprintln!(
+                        "[out] stat flags={:#x} token={} tabs={:?} selected={:?} rows={} clears={:?} target={client}",
+                        frame.flags, frame.token, frame.tabs, frame.selected, frame.rows.len(), frame.clears
+                    );
+                }
             }
         }
-        deliver_outbound(server, action);
+        deliver_outbound(server, vm, action);
     }
     // A prompt answer can resume a proc that immediately queues more output or
     // another prompt, so drain/send until both queues are quiet.
@@ -1058,7 +1178,7 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
         for action in vm.take_outbound() {
             // Recursive delivery: the common case is a resumed proc with no new
             // frames; calling once more keeps this function the single send path.
-            deliver_outbound(server, action);
+            deliver_outbound(server, vm, action);
         }
     }
 }
@@ -1076,7 +1196,7 @@ fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
 
 /// Put one queued VM action on the wire. Kept separate so resumed prompt procs
 /// can reuse the same path without duplicating the resource bookkeeping.
-fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
+fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbound) {
     match action {
         Outbound::Output { clients, text, control } => {
             if let Some(control) = control {
@@ -1116,8 +1236,13 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
             server.send_alert_request(client, id, &message, &title, &buttons);
         }
         Outbound::Sound { clients, sound } => {
-            let body = net::messages::sound_play(&sound);
-            server.send_to_clients(&clients, net::messages::S2C_SOUND, &body);
+            server.send_sound(&clients, &sound);
+        }
+        Outbound::Frame { clients, typ, body } => {
+            server.send_to_clients(&clients, typ, &body);
+        }
+        Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
+            server.send_file(&clients, res_id, file_type, &name, &params, data);
         }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
@@ -1125,6 +1250,18 @@ fn deliver_outbound(server: &mut net::server::Server, action: Outbound) {
         Outbound::Flick { clients, object, kind, state } => {
             server.send_flick(&clients, object, kind, &state);
         }
+        Outbound::StatPanel { client, frame } => {
+            if !server.send_stat_frame(client, &frame) {
+                vm.stat_frame_undelivered(client);
+            }
+        }
+    }
+}
+
+/// Tab selections (`0x006b`) start a stat cycle for the new panel at once.
+fn dispatch_stat_tabs(server: &mut net::server::Server, vm: &Vm<'_>) {
+    for (client, index, token, name) in server.take_stat_tabs() {
+        vm.stat_tab_selected(client, index, token, name.as_deref());
     }
 }
 
@@ -1261,6 +1398,7 @@ fn build_verb_frames(
     strings: &[String],
     lists: &[Vec<u32>],
     verb_proc_ids: &std::collections::HashSet<usize>,
+    wide_ids: bool,
 ) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     for (index, info) in proc_infos.iter().enumerate() {
@@ -1275,8 +1413,11 @@ fn build_verb_frames(
         let desc = strings.get(info.desc as usize).map_or("", String::as_str);
         let category = strings.get(info.verb_cat as usize).map_or("", String::as_str);
         let mut body = Vec::with_capacity(name.len() + desc.len() + category.len() + 12);
+        // The proc id, 4 bytes in a wide-id world (DD's Put2or4c).
         body.extend_from_slice(&id.to_le_bytes());
-        body.extend_from_slice(&[0, 0]);
+        if wide_ids {
+            body.extend_from_slice(&[0, 0]);
+        }
         cstr_append(&mut body, name);
         cstr_append(&mut body, desc);
         cstr_append(&mut body, category);
@@ -1351,7 +1492,7 @@ mod verb_frame_tests {
         .concat();
         let lists = vec![Vec::new(), Vec::new(), args];
         let ids: HashSet<usize> = [0].into_iter().collect();
-        let frames = build_verb_frames(&[key_down_info()], &strings, &lists, &ids);
+        let frames = build_verb_frames(&[key_down_info()], &strings, &lists, &ids, true);
         assert_eq!(frames.len(), 1);
 
         let mut expected = vec![
@@ -1424,7 +1565,10 @@ fn main() {
         .stack_size(128 * 1024 * 1024)
         .spawn(run)
         .expect("spawn VM worker");
-    worker.join().unwrap();
+    let joined = worker.join();
+    // Library threads still waiting on the world get an error instead of hanging.
+    runtime::byondapi::end_world();
+    joined.unwrap();
 }
 
 fn run() {
@@ -1560,6 +1704,7 @@ fn run() {
         }
         return;
     }    let h = parse_header(&data);
+    runtime::byondapi::set_dmb_version(h.vgen);
     println!(
         "gen={} lhs={} rhs={} flags=0x{:08x} large={} base={}",
         h.vgen, h.lhs, h.rhs, h.flags, h.large, h.base
@@ -1618,8 +1763,8 @@ fn run() {
         println!("classes={} classes_end=0x{:x}", classes.len(), cend);
         for (i, c) in classes.iter().take(10).enumerate() {
             println!(
-                "  class[{i}] name={} parent={} objName={} flags=0x{:x} varTable={}",
-                c.name, c.parent, c.obj_name, c.flags, c.var_table
+                "  class[{i}] name={} parent={} objName={} flags=0x{:x} builtinOverrides={}",
+                c.name, c.parent, c.obj_name, c.flags, c.builtin_overrides
             );
         }
     }
@@ -1629,8 +1774,8 @@ fn run() {
     if let Some(l) = &layout {
         for (i, c) in l.class_list.iter().take(8).enumerate() {
             println!(
-                "CLS[{i}] nameId={} varTable={} initVars={} initializer={}",
-                c.name, c.var_table, c.initialized_vars, c.initializer
+                "CLS[{i}] nameId={} builtinOverrides={} initVars={} initializer={}",
+                c.name, c.builtin_overrides, c.overrides, c.initializer
             );
         }
         println!(
@@ -1722,10 +1867,10 @@ fn run() {
             eprintln!("[cls-discover] class_end=0x{cend:x} count={}", classes.len());
             for (i, c) in classes.iter().enumerate() {
                 eprintln!(
-                    "[cls-discover] {i} name={:?} obj={:?} parent={} varTable={} init={} ivars={}",
+                    "[cls-discover] {i} name={:?} obj={:?} parent={} builtin_overrides={} init={} ivars={}",
                     strings.get(c.name as usize).map(String::as_str).unwrap_or("?"),
                     strings.get(c.obj_name as usize).map(String::as_str).unwrap_or("?"),
-                    c.parent, c.var_table, c.initializer, c.initialized_vars
+                    c.parent, c.builtin_overrides, c.initializer, c.overrides
                 );
             }
         }
@@ -1750,24 +1895,6 @@ fn run() {
         .as_ref()
         .map(|l| l.class_list.iter().map(|c| c.parent).collect())
         .unwrap_or_default();
-    if std::env::var("DM_DEBUG_CLS").is_ok() {
-        if let Some(l) = layout.as_ref() {
-            let mut n = 0;
-            for (i, c) in l.class_list.iter().enumerate() {
-                let path = class_paths.get(i).cloned().unwrap_or_default();
-                if path.starts_with("/datum/foo")
-                    || (!path.is_empty() && path.starts_with("/datum/controller/subsystem") && n < 6)
-                {
-                    eprintln!(
-                        "[cls] idx={} path={} init={} ivars={} vtable={} var_list={} ov={} wdef={}",
-                        i, path, c.initializer, c.initialized_vars, c.var_table, c.var_list, c.overrides,
-                        c.wire_defaults
-                    );
-                    n += 1;
-                }
-            }
-        }
-    }
     let mut proc_infos: Vec<ProcInfo> = Vec::new();
     let mut proc_paths: Vec<String> = Vec::new();
 
@@ -1811,13 +1938,17 @@ fn run() {
         let rn = strings.get(name as usize).cloned().unwrap_or_default();
         if !quiet {
             println!(
-                "proc[{i}] path={} name={:?} desc={:?} cat={:?} code={code} locals={locals} args={args_} len={}",
+                "proc[{i}] path={} name={:?} desc={:?} cat={:?} head={head_byte:#04x} src={src:#04x} flags={flags:#04x} ext={flags_ext:#x}/{ext_byte:#04x} code={code} locals={locals} args={args_} len={}",
                 if rp.is_empty() { format!("#{path_id}") } else { rp },
                 if rn.is_empty() { format!("#{name}") } else { rn },
                 strings.get(desc as usize).map_or("", String::as_str),
                 strings.get(verb_cat as usize).map_or("", String::as_str),
                 words.len()
             );
+            // Four words per parameter: input-type mask, then the `in` clause.
+            if let Some(desc) = lists.get(args_ as usize).filter(|d| !d.is_empty()) {
+                println!("      argdesc={desc:x?}");
+            }
         }
         if (i < 3 && !quiet) || disasm_idx.contains(&(i as usize)) {
             for line in disasm(words) {
@@ -1829,7 +1960,9 @@ fn run() {
             code: code as usize,
             locals: locals as usize,
             args: args_ as usize,
-            waitfor: (flags & 0x04) != 0,
+            // `set background`/`set instant` move the settings into the
+            // extended word, waitfor bit included.
+            waitfor: ProcInfo::settings_of(flags, flags_ext) & runtime::proc_flags::WAITFOR != 0,
             name,
             desc,
             verb_cat,
@@ -1896,7 +2029,7 @@ fn run() {
     }
     // Engine defaults for built-in atom vars that the DMB doesn't carry as class
     // overrides. Appending keeps every compiled string id stable.
-    for text in ["neuter", "32,32"] {
+    for text in ["neuter", "male", "female", "plural", "32,32"] {
         if !strings.iter().any(|s| s == text) {
             strings.push(text.to_string());
             string_raw.push(text.as_bytes().to_vec());
@@ -1905,6 +2038,69 @@ fn run() {
     // Frames share the immutable string table and the dynamic-string interner, so
     // field-level built-ins (mob key/ckey) can canonicalize text without a Vm.
     let strings = Rc::new(strings);
+
+    // DM_DUMP_CLASS=/obj/x[,/mob/y]: print the named classes' entry fields, raw entry
+    // bytes and the lists they reference, decoded to names and values.
+    if let (Ok(want), Some(l)) = (std::env::var("DM_DUMP_CLASS"), layout.as_ref()) {
+        let want: Vec<&str> = want.split(',').collect();
+        for (i, c) in l.class_list.iter().enumerate() {
+            let path = class_paths.get(i).map_or("", String::as_str);
+            if !want.contains(&path) {
+                continue;
+            }
+            eprintln!(
+                "[class] {i} {path} parent={} flags=0x{:x}:{:08x} layer={} dir={} text={:?} desc={:?} \
+                 suffix={:?} maptext={:?} size={:?} offset={:?} init_proc={} overrides={} var_list={} \
+                 builtin_overrides={} mob={:?}",
+                c.parent, c.flags_hi, c.flags, c.layer, c.dir, strings.get(c.text as usize),
+                strings.get(c.desc as usize), strings.get(c.suffix as usize), strings.get(c.maptext as usize),
+                c.maptext_size, c.maptext_offset, c.initializer, c.overrides, c.var_list, c.builtin_overrides,
+                l.mob_vision.get(i).copied().flatten()
+            );
+            let raw = data.get(c.entry_off..(c.entry_off + 0x60).min(data.len())).unwrap_or(&[]);
+            let hex: Vec<String> = raw.chunks(16).enumerate()
+                .map(|(row, b)| format!("{:02x}: {}", row * 16, b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")))
+                .collect();
+            eprintln!("  entry bytes\n    {}", hex.join("\n    "));
+            let mut seen = Vec::new();
+            for (label, id) in [
+                ("overrides", c.overrides),
+                ("var_list", c.var_list),
+                ("builtin_overrides", c.builtin_overrides),
+            ] {
+                if id == 0xFFFF || seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+                let words = lists.get(id as usize).cloned().unwrap_or_default();
+                let var_name = |w: u32| var_names.get(w as usize).and_then(|&s| strings.get(s as usize));
+                let mut named: Vec<String> = Vec::new();
+                let mut k = 0usize;
+                while k < words.len() {
+                    let key = words[k];
+                    k += 1;
+                    // var_list pairs a vars-table index with a flag; the other two
+                    // lists pair a key (vars-table index / string id) with a value.
+                    let name = if label == "builtin_overrides" { strings.get(key as usize) } else { var_name(key) };
+                    let name = name.map_or_else(|| format!("#{key}"), Clone::clone);
+                    if label == "var_list" {
+                        named.push(format!("{name}:{}", words.get(k).copied().unwrap_or(0)));
+                        k += 1;
+                        continue;
+                    }
+                    let v = decode_value_val(&words, &mut k);
+                    let shown = match v.tag {
+                        0x2A => format!("{}", v.as_f32()),
+                        0x06 => format!("{:?}", strings.get(v.data as usize).map_or("?", String::as_str)),
+                        0x00 => "null".to_string(),
+                        t => format!("tag 0x{t:02x} {}", v.data),
+                    };
+                    named.push(format!("{name}={shown}"));
+                }
+                eprintln!("  {label} list {id}: [{}]", named.join(", "));
+            }
+        }
+    }
 
     let mut defaults: Vec<Vec<(u32, Val)>> = Vec::new();
     // DMB encodes a list-valued class default as tag 0x3E carrying the class id of
@@ -1928,6 +2124,15 @@ fn run() {
     let verbs_id = id_of("verbs");
     // Built-in atom vars whose defaults come from the engine rather than the DMB.
     let neutral_gender = Val { tag: 0x06, data: id_of("neuter") };
+    // The class flags word's gender field (bits 6-7).
+    let genders = ["neuter", "male", "female", "plural"].map(|g| Val { tag: 0x06, data: id_of(g) });
+    // Ids of the built-in vars read from a class entry's own fields.
+    let entry_text_ids = ["text", "desc", "suffix", "maptext"].map(|n| id_of(n));
+    let maptext_ids = ["maptext_width", "maptext_height", "maptext_x", "maptext_y"].map(|n| id_of(n));
+    let flag_var_ids = ["mouse_opacity", "mouse_drop_zone", "appearance_flags", "animate_movement", "gender"]
+        .map(|n| id_of(n));
+    let vision_ids = ["sight", "see_infrared", "see_in_dark", "see_invisible"].map(|n| id_of(n));
+    let color_id = id_of("color");
     let default_bounds = Val { tag: 0x06, data: id_of("32,32") };
     let engine_num_defaults: &[(&str, f32)] = &[
         ("invisibility", 0.0),
@@ -1935,6 +2140,26 @@ fn run() {
         ("pixel_y", 0.0),
         ("pixel_z", 0.0),
         ("mouse_opacity", 1.0),
+        // dd.exe, tests/probes_diff/builtinwrites T6 (maptext size is set below).
+        ("appearance_flags", 0.0),
+        ("blend_mode", 0.0),
+        ("infra_luminosity", 0.0),
+        ("pixel_w", 0.0),
+        ("maptext_x", 0.0),
+        ("maptext_y", 0.0),
+        ("override", 0.0),
+        ("mouse_drop_zone", 0.0),
+        // MOUSE_ACTIVE_POINTER; mouse_over/drag_pointer are null (compiledbuiltins T5).
+        ("mouse_drop_pointer", 1.0),
+        ("icon_w", 0.0),
+        ("icon_z", 0.0),
+    ];
+    // Mob-only built-ins (builtinwrites T7).
+    let mob_num_defaults: &[(&str, f32)] = &[
+        ("see_in_dark", 2.0),
+        ("see_invisible", 0.0),
+        ("sight", 0.0),
+        ("see_infrared", 0.0),
     ];
     // Built-in vars that only `/atom/movable` declares; turfs and areas have none.
     let movable_num_defaults: &[(&str, f32)] = &[
@@ -2015,22 +2240,40 @@ fn run() {
                         }
                     }
                 }
-                if h.vgen >= 516 {
-                    if c.icon != 0xFFFF {
-                        map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
+                // Compiled values of built-in vars with no class entry field, keyed by
+                // the var's name (string id).
+                if c.builtin_overrides != 0xFFFF {
+                    if let Some(ov) = lists.get(c.builtin_overrides as usize) {
+                        let mut k = 0usize;
+                        while k < ov.len() {
+                            let sid = ov[k];
+                            k += 1;
+                            let val = remap_mob_type(decode_value_val(ov, &mut k), &l.mob_classes);
+                            if (sid as usize) < strings.len() {
+                                if val.tag == 0x3E {
+                                    list_fields.insert(sid, val.data);
+                                } else {
+                                    list_fields.remove(&sid);
+                                }
+                                map.insert(sid, val);
+                            }
+                        }
                     }
-                    if c.icon_state != 0xFFFF {
-                        map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
-                    }
-                    if c.layer.is_finite() {
-                        map.insert(layer_id, Val::num(c.layer));
-                    }
+                }
+                // Every class record carries icon, icon_state and (GEN >= 267) layer.
+                if c.icon != 0xFFFF {
+                    map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
+                }
+                if c.icon_state != 0xFFFF {
+                    map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                }
+                if c.layer.is_finite() {
+                    map.insert(layer_id, Val::num(c.layer));
                 }
             }
             // class_paths comes from the primary layout; when only the fallback layout
             // parsed (small map-less worlds), it is empty, so look it up checked.
-            if h.vgen >= 516
-                && class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
+            if class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
             {
                 let name = l.class_list[i].obj_name;
                 if (name as usize) < strings.len() {
@@ -2040,6 +2283,64 @@ fn run() {
                 for (id, mask) in [(density_id, 2), (opacity_id, 1)] {
                     if id != 0xFFFF {
                         map.insert(id, Val::num(f32::from(flags & mask != 0)));
+                    }
+                }
+                // The other built-in vars the class entry carries itself (each class
+                // entry holds its full inherited value). `docs/dmb-format.md`.
+                let c = &l.class_list[i];
+                for (id, sid) in entry_text_ids.into_iter().zip([c.text, c.desc, c.suffix, c.maptext]) {
+                    if id != 0xFFFF && (sid as usize) < strings.len() {
+                        map.insert(id, Val { tag: 0x06, data: sid });
+                    }
+                }
+                let sizes = [
+                    c.maptext_size.map(|(w, h)| [(maptext_ids[0], w), (maptext_ids[1], h)]),
+                    c.maptext_offset.map(|(x, y)| [(maptext_ids[2], x), (maptext_ids[3], y)]),
+                ];
+                for (id, value) in sizes.into_iter().flatten().flatten() {
+                    if id != 0xFFFF {
+                        map.insert(id, Val::num(f32::from(value)));
+                    }
+                }
+                // A compiled colour matrix reads as its 20-number list.
+                if let (Some(m), true) = (c.color_matrix, color_id != 0xFFFF) {
+                    let list_id = {
+                        let mut lists = lists_h.borrow_mut();
+                        let id = lists.len() as u32;
+                        lists.push(m.iter().map(|&v| Val::num(v)).collect());
+                        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
+                        id
+                    };
+                    map.insert(color_id, Val { tag: 0x28, data: list_id });
+                }
+                let f = c.flags64();
+                let is_movable_class = class_paths
+                    .get(i)
+                    .is_some_and(|p| matches!(class_type_tag(p), 0x08 | 0x09));
+                // mouse_opacity and animate_movement are stored as (value - 1) & 3.
+                let flag_vars = [
+                    (flag_var_ids[0], ((f >> 12) + 1) & 3),
+                    (flag_var_ids[1], (f >> 8) & 1),
+                    (flag_var_ids[2], (f >> 21) & 0xFFF),
+                    (if is_movable_class { flag_var_ids[3] } else { 0xFFFF }, ((f >> 14) + 1) & 3),
+                ];
+                for (id, value) in flag_vars {
+                    if id != 0xFFFF {
+                        map.insert(id, Val::num(value as f32));
+                    }
+                }
+                let gender_id = flag_var_ids[4];
+                let gender = genders[((f >> 6) & 3) as usize];
+                if gender_id != 0xFFFF && gender.data != 0xFFFF {
+                    map.insert(gender_id, gender);
+                }
+                // Mob vision vars live in the mob type table.
+                if let Some(v) = l.mob_vision.get(i).copied().flatten() {
+                    let values = [v.sight(), v.see_infrared(), u32::from(v.see_in_dark), u32::from(v.see_invisible)];
+                    for (id, value) in vision_ids.into_iter().zip(values) {
+                        if id != 0xFFFF {
+                            map.insert(id, Val::num(value as f32));
+                        }
                     }
                 }
                 // Built-in defaults the class entry doesn't carry (dd.exe: alpha 255,
@@ -2059,7 +2360,33 @@ fn run() {
                     .get(i)
                     .is_some_and(|p| matches!(class_type_tag(p), 0x08 | 0x09));
                 let movable_defaults: &[(&str, f32)] = if is_movable { movable_num_defaults } else { &[] };
-                for (name, value) in engine_num_defaults.iter().chain(movable_defaults) {
+                let is_mob = class_paths.get(i).is_some_and(|p| class_type_tag(p) == 0x08);
+                let mob_defaults: &[(&str, f32)] = if is_mob { mob_num_defaults } else { &[] };
+                // A compiled sight/see_in_dark/see_invisible lives in the DMB mob type
+                // table, not the override list: seed it (from the nearest class that
+                // has an entry) before the engine defaults, or `/mob/x see_in_dark = 0`
+                // would read 2 (probe viewrules T33, viewrules2 T14/T15).
+                if is_mob
+                    && let Some(vision) = chain.iter().rev().find_map(|&ci| l.mob_vision.get(ci).copied().flatten())
+                {
+                    for (name, value) in [
+                        ("sight", vision.sight() as f32),
+                        ("see_in_dark", f32::from(vision.see_in_dark)),
+                        ("see_invisible", f32::from(vision.see_invisible)),
+                        ("see_infrared", vision.see_infrared() as f32),
+                    ] {
+                        let id = id_of(name);
+                        if id != 0xFFFF {
+                            map.entry(id).or_insert(Val::num(value));
+                        }
+                    }
+                }
+                // vis_flags exists on movables and turfs, not areas (builtinwrites T17).
+                let vis_flags: &[(&str, f32)] = if is_area { &[] } else { &[("vis_flags", 0.0)] };
+                let maptext_size = [("maptext_width", f32::from(l.tile_w)), ("maptext_height", f32::from(l.tile_h))];
+                for (name, value) in engine_num_defaults.iter().chain(movable_defaults).chain(mob_defaults)
+                    .chain(vis_flags).chain(&maptext_size)
+                {
                     let id = id_of(name);
                     if id != 0xFFFF {
                         map.entry(id).or_insert(Val::num(*value));
@@ -2177,23 +2504,7 @@ fn run() {
         layout.as_ref().map(|l| l.mob_vision.clone()).unwrap_or_default(),
     );
     let class_tags_rc: Rc<Vec<u8>> = Rc::new(
-        class_paths
-            .iter()
-            .map(|p| {
-                if p.starts_with("/mob") {
-                    0x08u8
-                } else if p.starts_with("/obj") || p.starts_with("/atom/movable") {
-                    // dd.exe: /atom/movable/x instances are objs.
-                    0x09
-                } else if p.starts_with("/turf") {
-                    0x0A
-                } else if p.starts_with("/area") {
-                    0x0B
-                } else {
-                    0x20
-                }
-            })
-            .collect(),
+        class_paths.iter().map(|p| class_type_tag(p)).collect(),
     );
     let parent_type_id: u32 = strings
         .iter()
@@ -2208,10 +2519,8 @@ fn run() {
     // above because changing those also changes map/object initialization. The
     // net layer consults these when a HUD atom leaves a var at its class value.
     let dmb_defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(if let Some(l) = &layout {
-        // `initialized_vars` and `overrides` index the global var table. The
-        // class-local `var_table` instead stores string ids directly; TG keeps
-        // screen vars such as plane, glide_size and screen_loc there even when
-        // the other two tables are empty.
+        // `overrides` indexes the global var table; `builtin_overrides` stores
+        // string ids directly (plane, glide_size, screen_loc, ...).
         let var_name_id = |vi: usize| -> Option<u32> {
             var_names.get(vi).copied()
                 .filter(|&sid| (sid as usize) < strings.len())
@@ -2254,12 +2563,7 @@ fn run() {
                 let mut map: HashMap<u32, Val> = HashMap::new();
                 for ci in chain {
                     let c = &l.class_list[ci];
-                    // Parsed before the DM tables so an explicit class value wins
-                    // while a built-in wire value still survives when nothing
-                    // materialised it on the live instance.
-                    parse_table(c.wire_defaults, false, &mut map);
-                    parse_table(c.initialized_vars, false, &mut map);
-                    parse_table(c.var_table, true, &mut map);
+                    parse_table(c.builtin_overrides, true, &mut map);
                     parse_table(c.overrides, false, &mut map);
                     if c.icon != 0xFFFF {
                         map.insert(icon_field, Val { tag: 0x0C, data: c.icon });
@@ -2467,6 +2771,32 @@ fn run() {
         BuiltinType { tag: 0x24, path: "/matrix".to_owned() },
     );
     let transform_id = id_of("transform");
+    // A class's compiled transform is its own shared matrix, allocated right after
+    // the identity one so reads copy it the same way (`Vm::is_shared_transform`).
+    if transform_id != 0xFFFF && let Some(l) = &layout {
+        for (i, c) in l.class_list.iter().enumerate() {
+            let (Some(m), Some(row)) = (c.transform, defaults.get_mut(i)) else { continue };
+            let mut fields = HashMap::new();
+            for (id, value) in matrix_ids.iter().zip(m) {
+                if *id != 0xFFFF {
+                    fields.insert(*id, Val::num(value));
+                }
+            }
+            let id = {
+                let mut o = objects.borrow_mut();
+                let id = o.len() as u32;
+                o.push(ObjSlot { class_id: 0, fields: fields.into(), created: next_created });
+                next_created += 1;
+                id
+            };
+            builtin_types_seed.insert(id, BuiltinType { tag: 0x24, path: "/matrix".to_owned() });
+            match row.binary_search_by_key(&transform_id, |(k, _)| *k) {
+                Ok(at) => row[at].1 = Val::object(id),
+                Err(at) => row.insert(at, (transform_id, Val::object(id))),
+            }
+        }
+    }
+    let shared_transform_end = objects.borrow().len() as u32;
     if transform_id != 0xFFFF {
         for (i, row) in defaults.iter_mut().enumerate() {
             let appearance_default = class_paths.get(i).is_some_and(|p| {
@@ -2632,6 +2962,8 @@ fn run() {
         .filter_map(|n| strings.iter().position(|s| s == n).map(|i| i as u32))
         .collect();
     let mut class_var_order: Vec<Vec<u32>> = Vec::new();
+    // Declared vars a savefile's default Write() stores: not tmp, global or const.
+    let mut class_saved_vars: Vec<Vec<u32>> = Vec::new();
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
             let mut chain: Vec<usize> = Vec::new();
@@ -2647,6 +2979,7 @@ fn run() {
             }
             chain.reverse();
             let mut order: Vec<u32> = Vec::new();
+            let mut saved: Vec<u32> = Vec::new();
             let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
             for ci in chain {
                 let c = &l.class_list[ci];
@@ -2659,6 +2992,10 @@ fn run() {
                                 let fid = var_names[vi];
                                 if seen.insert(fid) {
                                     order.push(fid);
+                                    // The pair's flag: 1 global/static, 3 const, 4 tmp.
+                                    if pairs[k + 1] == 0 {
+                                        saved.push(fid);
+                                    }
                                 }
                             }
                             k += 2;
@@ -2683,16 +3020,17 @@ fn run() {
                 }
             }
             class_var_order.push(order);
+            class_saved_vars.push(saved);
         }
     }
     let class_var_order = Rc::new(class_var_order);
+    let class_saved_vars = Rc::new(class_saved_vars);
     let builtin_var_ids = Rc::new(builtin_var_ids);
     let world_var_ids = Rc::new(world_var_ids);
     let vars_proxies = Rc::new(RefCell::new(HashMap::new()));
 
     let world_name = layout.as_ref().map_or(0xFFFF, |l| l.world_name);
-    let tick_lag = layout.as_ref().filter(|l| l.tick_millis != 0)
-        .map_or(1.0, |l| l.tick_millis as f32 / 100.0);
+    let tick_lag = layout.as_ref().map_or(1.0, |l| l.tick_millis.max(1) as f32 / 100.0);
     let tile_w = layout.as_ref().map_or(32, |l| l.tile_w);
     let tile_h = layout.as_ref().map_or(32, |l| l.tile_h);
     let map_format = layout.as_ref().map_or(0, |l| l.map_format);
@@ -2764,15 +3102,27 @@ fn run() {
         (id_of("params"), world_params),
         (id_of("map_format"), Val::num(map_format as f32)),
         (icon_size_id, Val::num(tile_w as f32)),
+        // Engine constants and defaults, as dd.exe 516.1667 reads them
+        // (tests/probes_diff/builtinwrites T11, T16).
+        (id_of("byond_version"), Val::num(516.0)),
+        (id_of("byond_build"), Val::num(1667.0)),
+        (id_of("cpu"), Val::num(0.0)),
+        (id_of("map_cpu"), Val::num(0.0)),
+        (id_of("movement_mode"), Val::num(0.0)),
+        (id_of("visibility"), Val::num(1.0)),
+        (id_of("version"), Val::num(0.0)),
+        (id_of("sleep_offline"), Val::num(1.0)),
+        // `world.loop_checks = 0` sets header flag bit 0x02 (two-DMB diff).
+        (id_of("loop_checks"), Val::num(if h.flags & 0x02 != 0 { 0.0 } else { 1.0 })),
+        (id_of("game_state"), Val::num(0.0)),
+        (id_of("timezone"), Val::num(local_utc_offset_hours() as f32)),
     ]);
+    world_fields.remove(&0xFFFF);
     if let Some(v) = world_view {
         world_fields.insert(view_id, v);
     }
     let world = Rc::new(WorldState {
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
-        visibility: RefCell::new(VisibilityLists::new(
-            class_paths.iter().position(|path| path == "/image").map(|id| id as u32),
-        )),
         mutations: RefCell::new(Vec::new()),
         mutation_index: RefCell::new(HashMap::new()),
         journal_enabled: Cell::new(false),
@@ -2798,6 +3148,13 @@ fn run() {
         tile_h,
         map_format,
         next_object_creation: Cell::new(next_created),
+        ticker: runtime::TickerWorld {
+            loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
+            cpu_id: strings.iter().position(|s| s == "cpu").map_or(u32::MAX, |i| i as u32),
+            map_cpu_id: strings.iter().position(|s| s == "map_cpu").map_or(u32::MAX, |i| i as u32),
+            ..Default::default()
+        },
+        dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -2855,6 +3212,7 @@ fn run() {
         }
         let mut vm = Vm {
             regex_store: RegexStore::new(strings.as_slice()),
+            database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
                 dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
@@ -2920,14 +3278,16 @@ fn run() {
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
+            stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
+            client_images: RefCell::new(Default::default()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
             vm_clients: RefCell::new(Vec::new()),
             now: Cell::new(0),
-            rng: Cell::new(0x2545F4914F6CDD1D),
+            rng: RefCell::new(MtRand::new(5489)),
             dyn_strings: Rc::new(RefCell::new(Vec::new())),
             intern: Rc::new(RefCell::new(HashMap::new())),
             static_string_ids: std::cell::OnceCell::new(),
@@ -2960,11 +3320,15 @@ fn run() {
             proc_calls: Cell::new(0),
             type_field,
             builtin_types: RefCell::new(builtin_types_seed.clone()),
+            generators: RefCell::default(),
             shared_transform: Cell::new(identity_matrix),
+            shared_transform_end,
             transform_id,
-            savefiles: RefCell::new(HashMap::new()),
+            savefiles: RefCell::new(SavefileStore::new(h.lhs)),
+            class_saved_vars: class_saved_vars.clone(),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
+            lifecycle: Default::default(),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
@@ -2975,6 +3339,11 @@ fn run() {
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
         initialize_globals(&vm);
+        if !boot {
+            // `--exec` runs a proc in a world that has loaded its map, as dd.exe's
+            // `/world/New` would see it.
+            construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
+        }
         if boot {
             vm.boot_progress("genesis", true, None);
             let genesis = proc_index
@@ -2992,21 +3361,7 @@ fn run() {
             } else {
                 println!("BOOT no /world/Genesis proc");
             }
-            vm.boot_progress("mapped_atom_initializers", true, None);
-            for &(id, class_id) in &mapped_instances {
-                if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
-                    eprintln!("BOOT mapped atom initializer error: {error}");
-                }
-            }
-            vm.boot_progress("mapped_area_constructors", true, None);
-            for &(id, class_id) in &mapped_areas {
-                let area = Val::object(id);
-                if let Some(new) = vm.find_new_proc(class_id) {
-                    if let Err(error) = vm.call(new, Vec::new(), 0, area) {
-                        eprintln!("BOOT mapped area New error: {error}");
-                    }
-                }
-            }
+            construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
             vm.boot_progress("world_new", true, None);
             if let Some(w) = wnew {
                 match vm.call(w, Vec::new(), 0, WORLD) {
@@ -3048,11 +3403,16 @@ fn run() {
                 );
                 let Some(mut config) = build_server_config(path, &args, listen, default_verb_category)
                 else { return };
+                // DD fixes the proc id width once, when the DMB loads; the
+                // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
+                net::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
+                let wide_ids = net::appearance::wide_verb_ids();
                 config.verb_frames = build_verb_frames(
                     &proc_infos,
                     strings.as_slice(),
                     &lists,
                     &verb_proc_ids,
+                    wide_ids,
                 );
                 let all_proc_ids: std::collections::HashSet<usize> = (0..proc_infos.len()).collect();
                 config.verb_definitions = build_verb_frames(
@@ -3060,6 +3420,7 @@ fn run() {
                     strings.as_slice(),
                     &lists,
                     &all_proc_ids,
+                    wide_ids,
                 ).into_iter().filter_map(|frame| {
                     let id = u16::from_le_bytes([frame[0], frame[1]]);
                     Some((id, frame))
@@ -3106,14 +3467,22 @@ fn run() {
                 // A client proc error is reported like a normal runtime error,
                 // not used to tear down the server.
                 vm.serve = true;
+                // Logins wait for world/IsBanned; a shutdown closes the links.
+                vm.hand_shutdown_to_serve_loop();
+                server.set_login_gate(true);
+                let serve_started = std::time::Instant::now();
+                let mut pending_logins = lifecycle::PendingLogins::default();
                 eprintln!("[net] listening on {addr}");
-                // A full DM tick on tgstation is far slower than a network poll
-                // and would starve the handshake/world burst, so ticks are
-                // opt-in. The first snapshot is taken before MC initialization,
-                // when TG has only its static 17x30 DMB grid; later
-                // `world.maxx/maxy/maxz` changes are journaled and rebase that
-                // same wire scene in place.
-                let drive_vm_ticks = args.iter().any(|a| a == "--ticks");
+                // Ticks run continuously while serving, as in dd.exe (`--ticks`
+                // is still accepted and changes nothing). The first snapshot is
+                // taken before MC initialization, when TG has only its static
+                // 17x30 DMB grid; later `world.maxx/maxy/maxz` changes are
+                // journaled and rebase that same wire scene in place.
+                let mut commands = commands::CommandQueue::default();
+                // VM and map-send time since the current tick began, for
+                // `world.cpu` and `world.map_cpu`.
+                let mut busy = std::time::Duration::ZERO;
+                let mut map_busy = std::time::Duration::ZERO;
                 // Diagnostic harness: create one synthetic forced client after MC
                 // completes, so the Weird Route can be checked without a live
                 // DreamSeeker. Production logins still come from the wire.
@@ -3124,27 +3493,56 @@ fn run() {
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
                 loop {
-                    if let Err(e) = server.poll(std::time::Duration::from_millis(10)) {
-                        eprintln!("[net] server error: {e}");
-                        break;
-                    }
                     // One VM tick per `world.tick_lag` (deciseconds), read each
                     // time because DM code may change `world.fps` at runtime.
                     let tick_interval = std::time::Duration::from_secs_f64(
                         (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
                     );
-                    if drive_vm_ticks && last_tick.elapsed() >= tick_interval {
-                        vm.drain();
+                    let wait = tick_interval
+                        .saturating_sub(last_tick.elapsed())
+                        .min(std::time::Duration::from_millis(10));
+                    if let Err(e) = server.poll(wait) {
+                        eprintln!("[net] server error: {e}");
+                        break;
+                    }
+                    if vm.shutdown_pending() {
+                        lifecycle::shutdown_serve(&vm, &mut server);
+                        break;
+                    }
+                    // DD's tick counter runs on wall time (duplicate-key
+                    // resolution reads it).
+                    server.set_tick((serve_started.elapsed().as_secs_f64() * 10.0
+                        / f64::from(vm.world.tick_lag.get()).max(0.01)) as u64);
+                    lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins);
+                    let work_started = std::time::Instant::now();
+                    if last_tick.elapsed() >= tick_interval {
+                        // dd.exe's tick: sleeping and spawned procs, then the
+                        // queued client commands, then `world/Tick`, then map
+                        // information goes out. Commands that arrive between
+                        // ticks run as they come (below).
+                        vm.record_tick_cpu(busy, map_busy, last_tick.elapsed());
+                        busy = std::time::Duration::ZERO;
+                        map_busy = std::time::Duration::ZERO;
+                        last_tick = std::time::Instant::now();
                         vm.advance_tick();
+                        commands.new_tick();
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
+                        let ready = commands.take_ready();
+                        run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                        vm.world_tick();
+                        // DD's per-tick client update runs the due `client/Stat`
+                        // cycles, for links that are fully connected.
+                        vm.set_stat_ready(server.stat_ready_clients());
+                        vm.run_stat_cycles();
                         vm.log_memory("serve-tick");
+                        let map_started = std::time::Instant::now();
                         flush_map_mutations(&mut server, &vm);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
+                        map_busy += map_started.elapsed();
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
-                        last_tick = std::time::Instant::now();
                     }
                     // A dropped connection runs the DMB's `/client/Del` and the
                     // built-in detach, which calls `mob.Logout()` and leaves the
@@ -3167,8 +3565,10 @@ fn run() {
                             addr: "127.0.0.1:0".parse().unwrap(),
                             build: 516,
                             computer_id: "0".to_owned(),
+                            topic: String::new(),
                         };
                         let _ = start_client(&vm, &login, true, true);
+                        vm.suspended.set(false);
                         vm.drain();
                         flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
@@ -3177,9 +3577,33 @@ fn run() {
                     // Each login gets its own `/client` and its own mob. Bind the
                     // object before running New so winset/winget output reaches
                     // the connection that asked for it.
+                    // Logins whose sleeping IsBanned has returned go first.
+                    let mut admitted = pending_logins.poll(&vm, &mut server);
                     for login in server.take_logins() {
+                        match lifecycle::gate_login(&vm, &mut server, &login, &mut pending_logins) {
+                            lifecycle::Gate::Admit => admitted.push(login),
+                            lifecycle::Gate::Wait => {}
+                            lifecycle::Gate::Stop => {
+                                vm.drain();
+                                flush_outbound(&mut server, &vm);
+                            }
+                        }
+                    }
+                    for login in admitted {
                         let route_ready = vm.master_completed.get().is_some();
-                        if let Some(client_id) = start_client(&vm, &login, force_weird_route, route_ready) {
+                        let started_client = start_client(&vm, &login, force_weird_route, route_ready);
+                        let new_slept = vm.suspended.replace(false);
+                        if let Some(client_id) = started_client {
+                            // DD checks the mob once New returns, however long it sleeps.
+                            if new_slept {
+                                pending_logins.watch_new(&vm, &login, client_id);
+                            } else if lifecycle::refuse_unbound_client(&vm, &mut server, &login, client_id) {
+                                vm.drain();
+                                flush_outbound(&mut server, &vm);
+                                continue;
+                            }
+                        }
+                        if let Some(client_id) = started_client {
                             if force_weird_route && !route_ready {
                                 let client = Val::object(client_id);
                                 if let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
@@ -3226,28 +3650,39 @@ fn run() {
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
-                    let moves = server.take_moves();
-                    if !moves.is_empty() {
-                        dispatch_moves(&vm, moves, &mut server);
-                        vm.drain();
-                        flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server, &wire_resources);
-                        refresh_client_huds(&vm, &mut server, &wire_resources);
-                        flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
+                    // Movement keys and verbs are commands: one regular command
+                    // per client per tick, `set instant` verbs any time, each
+                    // client's in the order it sent them. What they change goes
+                    // out with the next tick's map information, as in dd.exe.
+                    for command in server.take_commands() {
+                        let instant = match &command {
+                            commands::Command::Verb(verb) => {
+                                vm.procs.get(verb.id as usize).is_some_and(ProcInfo::is_instant)
+                            }
+                            commands::Command::Move(_) => false,
+                        };
+                        let connection = command.connection();
+                        if !commands.push(command, instant) {
+                            eprintln!(
+                                "[rustyond] connection={connection}: more than {} commands waiting; command dropped",
+                                commands::MAX_BACKLOG
+                            );
+                        }
                     }
-                    let verbs = server.take_verbs();
-                    if !verbs.is_empty() {
-                        dispatch_verbs(&vm, verbs, &server, &verb_proc_ids);
-                        flush_map_mutations(&mut server, &vm);
-                        sync_client_views(&vm, &mut server, &wire_resources);
-                        refresh_client_huds(&vm, &mut server, &wire_resources);
-                        flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
-                    }
+                    let ready = commands.take_ready();
+                    run_commands(&vm, &mut server, ready, &verb_proc_ids);
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
+                        vm.drain();
+                        flush_map_mutations(&mut server, &vm);
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
+                    }
+                    let mouse_ext = server.take_mouse_ext();
+                    if !mouse_ext.is_empty() {
+                        dispatch_mouse_ext(&vm, mouse_ext, &server);
                         vm.drain();
                         flush_map_mutations(&mut server, &vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
@@ -3264,6 +3699,12 @@ fn run() {
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
+                    // A tab select runs Stat for the new panel when it arrives.
+                    if server.has_stat_tabs() {
+                        dispatch_stat_tabs(&mut server, &vm);
+                        flush_outbound(&mut server, &vm);
+                    }
+                    busy += work_started.elapsed();
                 }
                 return;
             }
@@ -3272,6 +3713,7 @@ fn run() {
                 if let Some(limit) = mc_deadline {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
                         vm.drain();
+                        vm.world_tick();
                         vm.advance_tick();
                         vm.log_memory("boot-tick");
                     }
@@ -3287,6 +3729,7 @@ fn run() {
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
                         vm.drain();
+                        vm.world_tick();
                         vm.advance_tick();
                     }
                 }
@@ -3375,6 +3818,7 @@ fn run() {
     if !exec_seq.is_empty() {
         let vm = Vm {
             regex_store: RegexStore::new(strings.as_slice()),
+            database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
                 dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
@@ -3440,14 +3884,16 @@ fn run() {
             pending: RefCell::new(Vec::new()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
+            stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
+            client_images: RefCell::new(Default::default()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
             vm_clients: RefCell::new(Vec::new()),
             now: Cell::new(0),
-            rng: Cell::new(0x2545F4914F6CDD1D),
+            rng: RefCell::new(MtRand::new(5489)),
             dyn_strings: Rc::new(RefCell::new(Vec::new())),
             intern: Rc::new(RefCell::new(HashMap::new())),
             static_string_ids: std::cell::OnceCell::new(),
@@ -3480,11 +3926,15 @@ fn run() {
             proc_calls: Cell::new(0),
             type_field,
             builtin_types: RefCell::new(builtin_types_seed.clone()),
+            generators: RefCell::default(),
             shared_transform: Cell::new(identity_matrix),
+            shared_transform_end,
             transform_id,
-            savefiles: RefCell::new(HashMap::new()),
+            savefiles: RefCell::new(SavefileStore::new(h.lhs)),
+            class_saved_vars: class_saved_vars.clone(),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
+            lifecycle: Default::default(),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
@@ -3493,6 +3943,7 @@ fn run() {
         intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
+            construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
         }
         for idx in &exec_seq {
             match vm.call(*idx, Vec::new(), 0, Val::null()) {
@@ -3504,8 +3955,13 @@ fn run() {
                 }
             }
             vm.drain();
+            // One tick of wall time for library threads (Byondapi awaits).
+            runtime::byondapi::wait_for_await_progress(std::time::Duration::from_secs_f64(
+                (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
+            ));
             vm.advance_tick();
             vm.drain();
+            vm.world_tick();
         }
     }
 }

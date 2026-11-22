@@ -25,8 +25,14 @@
   -Build picks the runtime build (target\<build>\byond-dmb.exe); `-Build fast`
   uses the quick-to-rebuild `cargo build --profile fast` binary. -RuntimePath overrides.
 
+  -DmbRewrite "<GEN> <LHS> [<RHS>]" rewrites each compiled world with
+  tools/scripts/dmb_rewrite.py as if that older compiler had written it (dd.exe 516 loads
+  514/515 worlds), then runs both dd.exe and rustyond on the result. A probe the tool
+  cannot rewrite losslessly gets one REWRITE_SKIP row. The spec is part of the oracle key.
+
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -DmbRewrite "514 514 468"
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -Probe controlflow
     powershell -NoProfile -ExecutionPolicy Bypass -File run_diff.ps1 -ReuseOracle -Build fast
 #>
@@ -42,6 +48,8 @@ param(
     [int]$OursTimeoutSec = 30,
     # Print only the summary and the failing checks (per-check lines are skipped).
     [switch]$Quiet,
+    # Rewrite compiled worlds to another GEN / min compatibility ("514 514 468").
+    [string]$DmbRewrite,
     # Internal: a parallel child writes its rows here instead of results.tsv.
     [string]$RowsPath
 )
@@ -78,6 +86,30 @@ $seqSpecs = @{
         'tr3' = @('sp_go')
         'tr4' = @('sp_go', 'sp_get')
     }
+    'byondapi' = @{
+        't37' = @('aw_go37', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't38' = @('aw_go38', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't39' = @('aw_go39', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't40' = @('aw_go40', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't44' = @('aw_go44', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
+        't42' = @('th_go42', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
+        't45' = @('th_go45', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
+        't46' = @('th_go46', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
+    }
+    'lifecycle2' = @{
+        't2' = @('lc_del_start', 'lc_del_read')
+        't3' = @('lc_tick_start', 'lc_tick_read')
+    }
+    'loopbudget' = @{
+        # A spin that outlasts its background slice finishes over later ticks;
+        # the extra get steps give it those ticks (dd.exe's tN just waits).
+        't1' = @('lb_go', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get')
+        't3' = @('w_go', 'w_get', 'w_get', 'w_get', 'w_get', 'w_get', 'w_get', 'w_get', 'w_get')
+        't4' = @('b_go', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get')
+        't5' = @('bw_go', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get',
+                 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get',
+                 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get')
+    }
     'worldstate' = @{
         'sleep_time' = @('measure', 'read_measurement', 'read_measurement', 'read_measurement')
     }
@@ -109,6 +141,7 @@ function Get-ProbeKey([string]$name) {
     $buf = [System.IO.MemoryStream]::new()
     $add = { param([byte[]]$b) $buf.Write($b, 0, $b.Length) }
     & $add ([System.Text.Encoding]::UTF8.GetBytes("byond=$byondBanner`n"))
+    if ($DmbRewrite) { & $add ([System.Text.Encoding]::UTF8.GetBytes("rewrite=$DmbRewrite`n")) }
     $files = @()
     if ($probeSources.ContainsKey($name)) { $files = @($probeSources[$name] | Sort-Object) }
     foreach ($rel in $files) {
@@ -170,12 +203,38 @@ function Compile-Probe([string]$dir, [string]$name) {
     $dme = Join-Path $dir "$name.dme"
     $dmb = Join-Path $dir "$name.dmb"
     if (Test-Path -LiteralPath $dmb) { Remove-Item -LiteralPath $dmb -Force }
+    # A probe that needs build output besides its .dmb (the byondapi probe's test
+    # library) ships prepare.ps1; a failing prepare step fails the compile, and exit
+    # code 2 (a missing optional prerequisite, named in its output) skips the probe.
+    $prepare = Join-Path $dir 'prepare.ps1'
+    if (Test-Path -LiteralPath $prepare) {
+        $prepOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepare 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        if ($LASTEXITCODE -eq 2) {
+            return [pscustomobject]@{ Ok = $false; Skipped = $true; Text = $prepOut; ExitCode = 2; Dmb = $dmb }
+        }
+        if ($LASTEXITCODE -ne 0) {
+            return [pscustomobject]@{ Ok = $false; Text = "error: prepare.ps1 failed:`n$prepOut"; ExitCode = $LASTEXITCODE; Dmb = $dmb }
+        }
+    }
     $so = Join-Path $dir 'compile_stdout.txt'
     $se = Join-Path $dir 'compile_stderr.txt'
     $r = Invoke-Native -File $dmExe -Argv @("$name.dme") -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec 120
     $txt = ((Get-Text $so) + "`n" + (Get-Text $se))
     $ok = (Test-Path -LiteralPath $dmb) -and -not $r.TimedOut
-    return [pscustomobject]@{ Ok = $ok; Text = $txt; ExitCode = $r.ExitCode; Dmb = $dmb }
+    $skip = $null
+    if ($ok -and $DmbRewrite) {
+        $nums = @($DmbRewrite -split '\s+' | Where-Object { $_ })
+        $tool = Join-Path $repoRoot 'tools\scripts\dmb_rewrite.py'
+        $wso = Join-Path $dir 'rewrite_stdout.txt'
+        $wse = Join-Path $dir 'rewrite_stderr.txt'
+        $argv = @('-I', "`"$tool`"", "`"$dmb`"", '--gen', $nums[0], '--compat', "`"$(($nums | Select-Object -Skip 1) -join ' ')`"")
+        $w = Invoke-Native -File 'python' -Argv $argv -WorkDir $dir -StdOut $wso -StdErr $wse -TimeoutSec 120
+        $wtxt = ((Get-Text $wso) + (Get-Text $wse)).Trim()
+        # Start-Process may not report the exit code, so go by the tool's own lines.
+        if ($wtxt -match 'cannot rewrite losslessly') { $skip = $wtxt }
+        elseif ($wtxt -notmatch '(?m)^dmb_rewrite: GEN ') { $ok = $false; $txt += "`nrewrite error: $wtxt" }
+    }
+    return [pscustomobject]@{ Ok = $ok; Text = $txt; ExitCode = $r.ExitCode; Dmb = $dmb; RewriteSkip = $skip }
 }
 
 function Invoke-Oracle([string]$dir, [string]$name) {
@@ -289,7 +348,7 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
         if ($err.Success) { $result.Status = 'OURS_ERR'; $result.Detail = $err.Groups[2].Value; return $result }
         return $result
     }
-    $m = [regex]::Match($out, '(?m)^EXEC ok result="(.*)" \(string\)\s*$')
+    $m = [regex]::Match($out, '(?ms)^EXEC ok result="(.*?)" \(string\)\s*$')
     if ($m.Success) {
         $result.Status = 'OK'
         $result.Value = $m.Groups[1].Value
@@ -395,6 +454,7 @@ if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
                 '-OracleTimeoutSec', $OracleTimeoutSec, '-OursTimeoutSec', $OursTimeoutSec)
             if ($ReuseOracle) { $childArgs += '-ReuseOracle' }
             if ($NoOurs) { $childArgs += '-NoOurs' }
+            if ($DmbRewrite) { $childArgs += @('-DmbRewrite', "`"$DmbRewrite`"") }
             $p = Start-Process -FilePath $psExe -ArgumentList $childArgs -NoNewWindow -PassThru `
                 -RedirectStandardOutput $log -RedirectStandardError "$log.err"
             $running[$pd.Name] = [pscustomobject]@{ Process = $p; Rows = $rows; Log = $log }
@@ -441,6 +501,12 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
 
     # --- 1. compile ---
     $cmp = Compile-Probe -dir $dir -name $name
+    if ($cmp.PSObject.Properties['Skipped'] -and $cmp.Skipped) {
+        $why = (($cmp.Text -split "`r?`n") | Where-Object { $_ } | Select-Object -Last 1)
+        Write-Host "  SKIPPED ${name}: $why" -ForegroundColor Yellow
+        $table.Add([pscustomobject]@{ Probe = $name; Check = '<prepare>'; Status = 'SKIPPED'; Oracle = ''; Ours = ''; Note = (Shorten $why) })
+        continue
+    }
     $compileTail = (($cmp.Text -split "`r?`n") | Where-Object { $_ -match 'error|warning' } | Select-Object -Last 3) -join ' / '
     if (-not $cmp.Ok) {
         Say "  COMPILE FAILED: $compileTail" -ForegroundColor Red
@@ -448,6 +514,11 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         continue
     }
     Say "  compiled ok    $compileTail"
+    if ($cmp.RewriteSkip) {
+        Say "  rewrite skipped: $($cmp.RewriteSkip)" -ForegroundColor Yellow
+        $table.Add([pscustomobject]@{ Probe = $name; Check = '<rewrite>'; Status = 'REWRITE_SKIP'; Oracle = ''; Ours = ''; Note = (Shorten $cmp.RewriteSkip) })
+        continue
+    }
 
     # --- 2. oracle ---
     $probeKey = Get-ProbeKey $name

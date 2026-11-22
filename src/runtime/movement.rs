@@ -20,16 +20,12 @@
 //! - On success `loc` changes, then: `Exited` on the old loc, `Uncrossed` on the atoms
 //!   left behind on the old turf, the old area's `Exited`, `Entered` on the new loc,
 //!   `Crossed` on the atoms on the new turf, the new area's `Entered`.
-//! - Returns the pixels moved (`world.icon_size`, 32) for a one-tile slide between
+//! - Returns the pixels moved (`world.icon_size` width) for a one-tile slide between
 //!   turfs on one z level, 1 for any other successful move, 0 on failure or a null
 //!   destination. Moving to the current loc returns 1 with no hooks. A non-zero `Dir`
 //!   is stored in `dir` even when the move fails.
 
 use super::state::*;
-
-/// Tile size in pixels for slide results. /tg/station and the BYOND default both
-/// use 32; `world.icon_size` overrides are not read yet.
-const TILE_PIXELS: f32 = 32.0;
 
 impl<'a> Vm<'a> {
     /// Call `name` on `target` the way a DM proc call would: the most derived DM
@@ -152,9 +148,11 @@ impl<'a> Vm<'a> {
         let dir = dir.as_f32();
         if dir != 0.0 {
             let dir_id = self.alloc_string("dir".to_owned());
+            let old = f.objects.borrow().get(src.data as usize).and_then(|slot| object_field(f, slot, dir_id));
             if let Some(slot) = f.objects.borrow_mut().get_mut(src.data as usize) {
                 slot.fields.insert(dir_id, Val::num(dir));
             }
+            note_dir_write(f, src.data, old, Val::num(dir));
         }
         if new_loc.tag != 0x29 {
             return Ok(Val::num(0.0));
@@ -231,6 +229,7 @@ impl<'a> Vm<'a> {
         if area_changes && let Some(a) = new_area {
             self.call_hook(Val::object(a), "Entered", vec![src, old_val], f, depth)?;
         }
-        Ok(Val::num(if slide { TILE_PIXELS } else { 1.0 }))
+        // A slide returns the pixels moved: one tile, `world.icon_size` wide.
+        Ok(Val::num(if slide { f32::from(self.world.tile_w) } else { 1.0 }))
     }
 }

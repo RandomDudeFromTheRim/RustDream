@@ -1,0 +1,13 @@
+"a" = (/turf/lc,/area/lc)
+"o" = (/obj/lc,/turf/lc,/area/lc)
+"m" = (/mob/lc,/turf/lc,/area/lc)
+"b" = (/turf/lc,/area/lc/two)
+"p" = (/obj/lc,/obj/lc/second,/turf/lc,/area/lc/two)
+(1,1,1) = {"
+oaa
+amo
+"}
+(1,1,2) = {"
+bap
+pbb
+"}

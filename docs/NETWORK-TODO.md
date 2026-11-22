@@ -9,13 +9,13 @@ state and suite results).
 |---|---|
 | `/world/Error` for uncaught errors and `throw` | `tests/probes_diff/worlderror` 4/4 vs dd.exe |
 | Movement through `Move()`/`step()` | `tests/probes_diff/moveprobe` 7/7 vs dd.exe |
-| `0x0026` appearance layout | 9 captured records rebuilt byte-for-byte (`src/net/appearance.rs` tests) |
+| `0x0026` appearance layout | 9 captured records decoded and re-encoded byte-for-byte; every field and var-tail bit in DD's order and send conditions (`src/net/appearance.rs` tests) |
 | `0x0007` initial frame | byte-for-byte vs `WORLDSTATE_INIT` |
 | `0x0007` movement frames (4 dirs) | byte-for-byte vs the four captures |
 | `0x0061` / `0x0020` framing | byte-for-byte vs captures; `0x0020` cells are area **indices** |
 | `0x0008`/`0x0007` record frames above 255, mob routing | `object_frames_split_above_255_and_route_mobs_to_0007`, `initial_inview_sends_every_frame` (unit tests, not a capture) |
 | Two clients: own self refs, mob deltas, retraction, input refs | `two_clients_get_their_own_self_records_and_see_each_other` (in-process mock clients) |
-| Engine built-in defaults (`world.view`, `glide_size`, `step_size`, `bounds`, `gender`, ...) and `splittext` on empty input | `tests/probes_diff/vmdefaults` 5/5 vs dd.exe |
+| Engine built-in defaults (`world.view`, `glide_size`, `step_size`, `bounds`, `gender`, ...), `new` on a verb typepath (returns the path and adds it to `loc.verbs`) and `splittext` on empty input | `tests/probes_diff/vmdefaults` 5/5 vs dd.exe |
 | Live DreamSeeker on a small world | `tests/live`: same picture and behaviour as on dd.exe |
 
 `moveprobe` includes its `.dmm`: without a map every `locate()` is null and
@@ -24,30 +24,31 @@ on `m.loc == expected` alone.
 
 ## Known gaps, in priority order
 
-### P1 — `new` on a verb typepath is unsupported
+### P2 — verb refusals and argument pools
 
-`/client/proc/initialize_menus` does `new child(src)` for every menu entry,
-where `child` is a verb path (constant tag `0x26`). dd.exe appends the verb path
-to the location's `verbs` list and returns the path:
+Verb dispatch now checks what dd.exe checks (`runtime/ticker.rs`): the src must have
+the verb in `verbs` and be within its `set src` range, and a `set src =` verb takes its
+src from that range, so mob verbs (default `src = usr`) run on the client's current mob
+whatever src ref the client cached; with no `set src`, a verb defined on `/atom` or
+`/atom/movable` takes the default of the object it runs on. Each argument is checked
+against its `as` type and atom pool (its `in` clause, or `view()` without one). Verbs
+and movement keys reach the tick's command queue in the order the client sent them;
+their map changes go out at the next tick's flush. Still missing: `in list(...)`
+argument pools, file/icon/sound uploads, the random choice among several `set src =`
+candidates, and whatever dd.exe sends the client when it refuses a command (rustyond
+only logs `[verb] ... refused`). None of the refusals is compared with dd.exe yet; the
+live kit is the place to do it. Object verbs still resolve through the wire ref map and
+need a capture of their `0x0002` src refs.
 
-```
-new /datum/vtest/verb/ping(mob) -> /datum/vtest/verb/ping, mob.verbs.len == 1
-```
+### P1 — per-client culling and mid-session vision updates are unverified
 
-We diagnose `new on unsupported type value ...` and return null, so the
-Preferences menu verbs are never registered.
-
-### P1 — verb invocation source for mob verbs
-
-Voidcrew's log showed `/mob/verb/up` and `/mob/verb/say_verb` running with
-`src` = `/client`, so `usr.can_z_move()` and `say()` resolved on the client and
-reported undefined procs. Client verbs (src kinds `0x08`/`0x00`) still dispatch
-with `src` = `/client`. A mob verb sent with a `0x02` object src now dispatches
-with `src` = the client's **current** `mob`: the wire ref can name the mob that
-owned the verb when the client cached it (often the lobby mob), which made TG's
-`/mob/verb/abandon_mob` read `stat` from the old object and answer "You must be
-dead to use this!" after ghosting. Object verbs still resolve through the wire
-ref map and need a capture of their `0x0002` src refs before further changes.
+view()/viewers() follow dd.exe's line of sight, lighting, invisibility and sight flags
+(`src/runtime/vision.rs`), but the map send does not use them: every turf and atom in the
+client's view rectangle is sent and DreamSeeker is left to darken and hide. Whether dd.exe
+leaves out atoms behind walls, on dark tiles or with invisibility above the mob's
+`see_invisible` has not been captured (needs a wire log of a client next to a wall, a
+dark area and an invisibility 101 obj). A `sight`, `see_invisible` or `see_in_dark`
+change after login is not sent; dd.exe's message for it has not been captured either.
 
 ### P1 — viewport eye position is guessed for large worlds
 
@@ -63,19 +64,113 @@ unverified.
 
 ### P1 — `0x000a`/`0x006d` are unimplemented or untested
 
-- `0x006d` sound is sent (`Outbound::Sound`, encoded by
-  `net::messages::sound_play`) but has not been compared with a capture.
+- `0x006d` sound follows DD's builder (`net::messages::sound_play`): every flag block
+  (echo, environment, wide channel, extra files, offset, flag word, pitch, params, atom,
+  transform), DD's pan/volume/status byte conversion and the clamp tables. Not yet
+  compared with a capture; the atom block's last u16 is taken to be the record's
+  generation key (as in flick), and a client that holds no record of the atom gets the
+  play without that block. DD sends sounds only to links whose rsc-accept flags allow
+  them (`& 0xc`); rustyond doesn't track those flags and always sends.
+- `link()` (s2c 0x0079), `winclone` (0x00b1) and `winshow` (0x00b2) use Fugue's layouts;
+  the s2c ids are not in the annotated DD set.
+- c2s 0x0002 subtype 7 (MouseDrag 0x93, MouseDrop 0x92, MouseWheel 0x10a) is dispatched
+  with the client's argument list; a `/client` override gets all of it, the default
+  forwards to the first argument's atom proc. DD's own subtype-7 handler is not
+  decompiled, so other proc ids are dropped with a `[rustyond]` line.
 - `0x000a` (the `usr.contents` delta) is never sent.
 - `0x00c7` (flick target) and `0x006c` (flick state) are sent by `send_flick`
   for screen atoms and for map records the client holds; `aux` is the record's
-  generation key.
+  generation key. Icon-value flicks (the other `0x006c` variants) are not sent.
+- `0x00f0` (animate) is built by `net/animate.rs` from DD's sender layout for a
+  516.1667 client (a unit test decodes it the way Fugue's decoder does; Fugue's u16
+  `tag` is DD's sequence id and its u32 `TimeBase` the tag string). `Server::send_animations`
+  sends it to clients holding the obj/mob record, to the client whose own mob it is
+  (`self_rec`) and for a screen atom (HUD placement ref and ver, bodies from the HUD
+  builder), and again when a record, self binding or placement is first sent, as DD
+  does from Obj_AddUniqueValueRef. Each step's bodies are built once from the VM fields
+  recorded at that step and their ids kept per step until it leaves the list; a
+  recycled id is invalidated first. Not yet compared with a capture or checked live.
+  Missing: turfs/areas (kind 1/4), images (kind 0x0d), `client.color` (kind 5),
+  filters, the slice node, and the append form (`fresh` 0).
+  The own mob's frame names map-builder bodies, not its identity body.
+
+### P2 — overlays on screen objects and the live mob
+
+Map atoms send their overlay and underlay lists in `0x0026` (see "Appearance ids"
+below). The HUD builder (`hud_appearance_body`) and `live_mob_appearance` still write
+empty lists, so TG's HUD buttons and the player's own worn items are drawn without
+overlays. Both need the overlay bodies built first and given lower ids than the parent
+(the HUD burst sends bodies in id order), and the HUD rebuild must reuse the previous
+build's overlay ids so an unchanged screen object keeps its appid.
+
+### P1 — vis_contents records for atoms the client has not been sent
+
+`Server::flush_vis_contents` sends `0x00d8` (`src/net/vis.rs`, byte-checked against the
+stock captures in Fugue's `visanim-world`, `zas-world` and `dragout-world`) for turf
+holders in a client's map cache and for obj/mob holders it holds, whenever the VM's
+vis_contents change (`Swap` included), a holder or item record is gained, lost or
+re-keyed, or the cache moves; an emptied or deleted holder is cleared on clients that
+still have its record, and leaves the server's state. Still missing, all seen in those
+captures:
+
+- an entry the client holds no record for is left out (a one-time `[rustyond]` line says
+  how many). dd.exe first sends such atoms as records of their own (`0x0026`, then
+  `0x0008` `pos` `ffff,ffff,ffff`): TG's nullspace effects and plane relays need this;
+- a turf entry outside the client's map cache is left out (counted in the same line).
+  dd.exe sends that turf first (`0x00f1`, its own `0x00d8` record) and the movables on it;
+- the per-record array 9 of `0x0008`/`0x0007` stays empty; dd.exe repeats the list there
+  when it first sends a holder's record;
+- image holders and image entries (wire type unknown), and screen-object holders (HUD
+  records are a separate path);
+- the `0x00f1` dd.exe sends for a holder turf just before its `0x00d8`.
+
+### P2 — `client.images` (`0x0033`-`0x0035`) is untested live
+
+The VM records each `client.images` change as an event (`src/runtime/client_images.rs`):
+an add, a removal (`-=`, `Remove`, `Cut`, `client.images = L`, deleting the image),
+and an update when an image's visual var or loc changes or its loc obj/mob is
+deleted. `src/net/images.rs` replays them in order the way byond-re's senders do:
+an add publishes the `0x0026`, flushes the client's pending removals as one
+`0x0034` (newest first), then sends `0x0033`; an update sends `0x0035` to every
+client holding the image; what is still queued goes out at the end of the tick.
+The loc and vis_contents use `NetRef_EncodeTypeId` / raw value types (area: kind 4
+with its area id). The image's `0x0026` has no name fallback, no verbs and the
+word `0x04` plus `override` (`0x40000`). Not yet seen by a stock DreamSeeker.
+Known differences from dd.exe: every frame carries the image as it is after the
+tick's VM work, so two writes in one tick give two identical `0x0035`; image ids
+are handed out at first send, not at image creation; `animate()` on an image is
+not replayed on `0x0033`; a non-default image `mouse_opacity` is not encoded in the
+word; index writes, `len`, `Swap`, `Splice`, `&=` and `^=` on `client.images`
+change the list without sending anything (a `[rustyond]` line says so once); an
+area with no map cells has no area id and goes out as a null loc (also reported).
+
+### P1 — stat panels
+
+- `0x006a` stat-cycle frames (statobj, tabs, selected tab, statobj loc, rows, clears) and
+  c2s `0x006b` tab selects follow the decompiled server (`runtime/statpanel.rs`,
+  `Server::send_stat_frame`; functions listed at the top of `statpanel.rs`). PLAUSIBLE:
+  nothing compares them with dd.exe yet. The check needs a harness that injects c2s
+  `0x006b` and records `0x006a` from both servers for one `Stat()`.
+- Moves and teleports no longer send their own `0x006a`. The new loc goes out in the next
+  cycle's frame (section 8), as in dd.exe, where the cycle-end builder is the only sender.
+- A row naming an atom that is not on this connection's map (inventory items) is sent as
+  null; dd.exe sends the atom's record first. Areas, icons and resources are also null.
+  Rows that name atoms are re-sent only when the value changes; dd.exe also re-sends
+  when the atom's appearance changes.
+- Clicking a stat row (c2s `0x0002` with the panel as location, turf rows as `[07][id]`)
+  is not resolved. c2s `0x006a`/`0x0078` (the client changing statobj, or setting it to
+  its loc) are not handled.
 
 ### Captured constants still replayed
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are
-commented at their definition: the `0x003b` words `0x0204`/`0x01ea`, the
-`0x0072` digest and process word, the teleport `0x0008` preamble and `0x006a`
-stat body.
+commented at their definition: the `0x0072` digest and process word, the
+teleport `0x0008` preamble and `0x006a` stat body. (The `0x003b` words
+`0x0204`/`0x01ea` are explained: DD's server protocol version 516 and minimum
+client version 490, `SERVER_PROTOCOL_VERSION` / `MIN_CLIENT_VERSION`.) Still
+constant in `0x003b`: flag bytes 0-2 and 4, the bit-31 extra flags word,
+`client.command_text` (always empty) and the trailing DMB compile version
+(always 516).
 
 ## How the wire layer keeps state
 
@@ -148,6 +243,19 @@ high-water mark. Map bodies are interned (identical bodies share an id) and
 reference counted; an id with no users is recycled, and every connection is made
 to receive its new body before a frame names it.
 
+Overlays and underlays: building a map atom's body first builds the body of each
+appearance in its `overlays`/`underlays` (recursively) and interns it the same way;
+the parent body names those ids, layer-sorted the way DD sorts them, and
+`ensure_appid` sends every id a body names (`appearance::referenced_appids`) before
+the body. Overlay bodies are cached by VM appearance value (`WireWorld::layered_appids`,
+seeded by the boot snapshot): each value is built and interned once and holds one user
+of its id, so a rebuild or another atom with the same overlay costs a lookup. Overlay
+records carry the appearance's `appearance_flags` in bits 21 and up of the appearance
+word (TILE_MOVER in the variable tail), as `MakeProtoObjAppearance` packs them.
+Known difference: rustyond never frees appearance values, so their overlay ids are never
+recycled either; dd.exe refcounts appearances and frees an overlay id with its last
+user. The cache is bounded by the VM's distinct appearances, not by atoms or rebuilds.
+
 ### Login
 
 The world burst waits for the VM to place the client's mob, as before, but a mob
@@ -156,13 +264,57 @@ fallback view. If the mob is still not placed `BURST_WAIT` (10 s) after the
 client asked for the world, the burst goes out anyway. Pre-skin UI buffering is
 capped at 16 MiB. What stock DD sends for a nullspace eye is not captured.
 
-A guest's computer id comes from its `0x001a` credential when it has Fugue's
-layout (`net/guest.h`). Stock DreamSeeker 516 sends a different 56-byte body,
-the same on every connection, that doesn't hold the computer id in plain form
-(dd.exe reports this machine's real id), so a stock guest gets a
-per-connection id. Either way the VM sees `Guest-<id>` as `client.key`. Two
-clients on one machine are therefore two players here; on dd.exe they share
-one key and the newer connection ends the older.
+A login's computer id follows DD's key handler: the byte six from the end of
+the `0x001a` body codes the tail length, the tail holds a 16-byte machine
+digest, and the id is the resource CRC of the digest's lowercase hex (up to its
+last nonzero byte). The leading cstring is the connect URL's TopicData, never
+the key; it is passed to `client/New(TopicData)`, and the built-in `client/New`
+calls `client/Topic` with it once the mob is bound. With no hub, every player is
+`Guest-<computer id>`. Two clients on one machine therefore share one key, as
+on dd.exe, and the second connection is resolved as `Login_KickDuplicateKey`
+does: links match on ckey, and since every rustyond key is a guest (equal login
+priority) the link whose latest input tick is not later than the other's gets
+`0x0000` reason 3 (a tie drops the newcomer). An older link that is ended has
+its `client/Del` run before the newcomer's `client/New`. Unverified: rustyond
+starts a link's input tick at its connect time; the annotation does not show
+the initial value, and two Guest clients on dd.exe have not been compared. A
+body without a
+valid guest check word is logged (dd.exe refuses a guest record with reason 6)
+but kept, because rustyond cannot tell a guest record from a member's.
+
+## World lifecycle on the wire
+
+With the VM serving, a login waits for `world/IsBanned(key, address,
+computer_id, "seeker")` before the link gets its config, skin and resource
+frames, as in DD's `CheckBans`; an `IsBanned` that sleeps is waited for (the
+engine hooks the suspended call and finishes the login when it returns). A
+refusal sends `0x00b6` "Banned by host: <message>" (when the result list has a
+`message`, or else a `desc`) and `0x0000` reason 10. Once `client/New`
+returns, however long it sleeps, a client with no mob gets `0x0000` reason 0
+and is deleted (`Link_FinishLogin`). New's return value is not read: dd.exe's
+check ignores it, so a `client/New` that calls `..()` and returns null keeps
+its client, despite the DM reference. A `0x0083` world Topic on a fresh link
+(TGS, status tools) calls `world/Topic(T, "ip[:port]", null, Keys)` (Keys is
+null unless flag 2 names a key) and gets `0x0083 [0x2a][f32]` or
+`[0x06][cstring]` back, also after a sleep. DD's per-IP limiter applies
+(`ServerRecordSrv2SrvMessage`: loopback and the world's own address exempt; 100
+messages within 5 s or 200 within 10 s ban the IP for the session and drop the
+link). A shutdown (`del world`, `shutdown()`) runs `world/Del` and closes every
+link.
+
+Unverified against dd.exe: the reply bytes (the reply callback is not
+decompiled; the format matches OpenDream and status tools), what DD sends for
+a null or object result (rustyond sends nothing and prints a `[rustyond]`
+line), and whether DD closes a topic link after replying (rustyond leaves it
+open, so idle topic links are not timed out). A login from an IP the limiter
+banned is logged but not refused (dd.exe treats it as a host ban).
+
+Still missing (re-queued as their own packages): `world/Reboot()`'s built-in
+(s2c `0x001e` to every link, the recycled-link re-handshake, and reloading the
+DMB in-process; `run()` has to keep the `Server` across a VM rebuild; `..()`
+prints a `[rustyond]` line and the world keeps running), `world.Export` to
+`byond://` and `http://`, `world.Import`, c2s `0x002a`, `0x0000` reasons 6-9,
+and the encrypted key tail of `0x0083`.
 
 ## Things that are correct but look wrong
 

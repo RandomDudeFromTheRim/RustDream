@@ -1,11 +1,20 @@
 use super::state::{alloc_creation_seq, object_field, Frame, ObjSlot, Val, Vm};
-use fancy_regex::{Captures, Regex, RegexBuilder};
+
+// Indexes into `RegexStore::fields`.
+const NAME: usize = 0;
+const MATCH: usize = 1;
+const GROUP: usize = 2;
+const INDEX: usize = 3;
+const NEXT: usize = 4;
+const TEXT: usize = 5;
+const FLAGS: usize = 6;
+use fancy_regex::{Regex, RegexBuilder};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub(crate) struct RegexStore {
     states: RefCell<HashMap<u32, RegexState>>,
-    fields: [Option<u32>; 5],
+    fields: [Option<u32>; 7],
 }
 
 struct RegexState {
@@ -18,7 +27,7 @@ impl RegexStore {
     pub(crate) fn new(strings: &[String]) -> Self {
         Self {
             states: RefCell::new(HashMap::new()),
-            fields: ["name", "match", "group", "index", "next"]
+            fields: ["name", "match", "group", "index", "next", "text", "flags"]
                 .map(|name| strings.iter().position(|s| s == name).map(|id| id as u32)),
         }
     }
@@ -68,6 +77,7 @@ impl Vm<'_> {
             }
             return Ok(self.regex_text(quoted));
         }
+        let flags_value = flags;
         let flags = self.render_val(&flags);
         let engine_pattern = translate_pattern(&pattern);
         let engine = RegexBuilder::new(&engine_pattern)
@@ -112,13 +122,16 @@ impl Vm<'_> {
                 cursor: None,
             },
         );
-        self.regex_store.set(f, obj, 0, self.regex_text(pattern));
+        self.regex_store.set(f, obj, NAME, self.regex_text(pattern));
         // A fresh regex has null state, including `group`. Find() reuses the
         // first group list it allocates so TG's map parser does not grow the
         // list table on every match.
-        for field in [1, 2, 3, 4] {
+        for field in [MATCH, GROUP, INDEX, NEXT, TEXT] {
             self.regex_store.set(f, obj, field, Val::null());
         }
+        // `flags` is the flags text it was made with (null when none was given).
+        let flags_var = if flags_value.tag == 0x00 { Val::null() } else { self.regex_text(flags) };
+        self.regex_store.set(f, obj, FLAGS, flags_var);
         Ok(obj)
     }
 
@@ -159,7 +172,7 @@ impl Vm<'_> {
         };
         let Some(captures) = captures else {
             state.cursor = None;
-            self.regex_store.set(f, subject, 4, Val::null());
+            self.regex_store.set(f, subject, NEXT, Val::null());
             return Ok(Val::num(0.0));
         };
         let matched = captures.get(0).ok_or("missing whole regex match")?;
@@ -203,6 +216,11 @@ impl Vm<'_> {
             Val::null()
         };
         state.cursor = state.global.then_some((hay, next));
+        // A global Find keeps the text it searched in `text`.
+        if state.global {
+            let searched = if hay.tag == 0x06 { hay } else { self.regex_text(text) };
+            self.regex_store.set(f, subject, TEXT, searched);
+        }
         self.regex_store
             .set(f, subject, 1, self.regex_text(matched.as_str()));
         self.regex_store.set(f, subject, 2, group);
@@ -220,47 +238,128 @@ impl Vm<'_> {
         Ok(index)
     }
 
+    /// The matches `splittext(text, R, ...)` splits on, as byte spans of the whole match
+    /// and each group: matches that start at `from` or later in `text[..limit]`. An empty
+    /// match where the current piece starts is skipped (dd.exe: `"\d*"` splits "a12b"
+    /// into "a", "b", "").
+    pub(crate) fn regex_split(
+        &self,
+        subject: Val,
+        text: &str,
+        from: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<Option<(usize, usize)>>>, String> {
+        let states = self.regex_store.states.borrow();
+        let state = states.get(&subject.data).ok_or("invalid regex")?;
+        let limit = limit.min(text.len());
+        let (mut pos, mut piece_start) = (from, 0);
+        let mut out = Vec::new();
+        while pos <= limit {
+            let Some(captures) = state
+                .engine
+                .captures_from_pos(&text[..limit], pos)
+                .map_err(|error| format!("Regex fail: {error}"))?
+            else {
+                break;
+            };
+            let spans: Vec<Option<(usize, usize)>> =
+                (0..captures.len()).map(|i| captures.get(i).map(|m| (m.start(), m.end()))).collect();
+            let (m_start, m_end) = spans[0].ok_or("missing whole regex match")?;
+            if m_start == m_end && m_start == piece_start {
+                if m_start >= limit {
+                    break;
+                }
+                pos = advance(text, m_start);
+                continue;
+            }
+            out.push(spans);
+            piece_start = m_end;
+            pos = if m_start == m_end { advance(text, m_end) } else { m_end };
+        }
+        Ok(out)
+    }
+
+    /// `R.Replace(hay, replacement, Start, End)` and `replacetext(hay, R, ...)`. The
+    /// replacement is text (with `$1`..`$9`, `$0`/`$&`, `` $` ``, `$'` and `$$`) or a proc,
+    /// called with the match and its groups (trailing unmatched groups left off), whose
+    /// return value is inserted. A non-global regex replaces the first match and then
+    /// holds the result in `text`, the match position in `index` and the position just
+    /// past the replacement in `next`; `match` and `group` keep what they held (dd.exe).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn regex_replace(
         &self,
+        f: &Frame,
         subject: Val,
         hay: Val,
         replacement: Val,
         start: Val,
         end: Val,
         chars: bool,
+        depth: usize,
     ) -> Result<Val, String> {
         let text = self.render_val(&hay);
-        let replacement = self.render_val(&replacement);
-        let states = self.regex_store.states.borrow();
-        let state = states.get(&subject.data).ok_or("invalid regex")?;
-        let (mut search, end) = bounds(&text, start, end, chars);
+        let proc_index = (replacement.tag == 0x26).then_some(replacement.data as usize);
+        let replacement = if proc_index.is_some() { String::new() } else { self.render_val(&replacement) };
+        // Collect the matches first: a replacement proc may use regexes itself.
+        let (global, matches) = {
+            let states = self.regex_store.states.borrow();
+            let state = states.get(&subject.data).ok_or("invalid regex")?;
+            let (mut search, end) = bounds(&text, start, end, chars);
+            let mut matches: Vec<Vec<Option<(usize, usize)>>> = Vec::new();
+            while search <= end {
+                let Some(captures) = state
+                    .engine
+                    .captures_from_pos(&text[..end], search)
+                    .map_err(|error| format!("Regex fail: {error}"))?
+                else {
+                    break;
+                };
+                let spans: Vec<Option<(usize, usize)>> =
+                    (0..captures.len()).map(|i| captures.get(i).map(|m| (m.start(), m.end()))).collect();
+                let (m_start, m_end) = spans[0].ok_or("missing whole regex match")?;
+                matches.push(spans);
+                if !state.global {
+                    break;
+                }
+                search = if m_start == m_end { advance(&text, m_end) } else { m_end };
+            }
+            (state.global, matches)
+        };
         let mut out = String::with_capacity(text.len());
         let mut copied = 0;
-        while search <= end {
-            let Some(captures) = state
-                .engine
-                .captures_from_pos(&text[..end], search)
-                .map_err(|error| format!("Regex fail: {error}"))?
-            else {
-                break;
-            };
-            let matched = captures.get(0).ok_or("missing whole regex match")?;
-            out.push_str(&text[copied..matched.start()]);
-            expand(&mut out, &captures, &replacement);
-            copied = matched.end();
-            if !state.global {
-                break;
-            }
-            search = if matched.start() == copied {
-                advance(&text, copied)
+        let mut first_index = None;
+        for spans in &matches {
+            let (m_start, m_end) = spans[0].unwrap_or((copied, copied));
+            out.push_str(&text[copied..m_start]);
+            first_index.get_or_insert(m_start);
+            if let Some(index) = proc_index {
+                let mut args: Vec<Val> = spans.iter().map(|span| match span {
+                    Some((a, b)) => self.regex_text(&text[*a..*b]),
+                    None => Val::null(),
+                }).collect();
+                while args.len() > 1 && args.last().is_some_and(|v| v.tag == 0x00) {
+                    args.pop();
+                }
+                let result = self.call_frame(index, args, depth + 1, Val::null(), f)?;
+                out.push_str(&self.render_val(&result));
             } else {
-                copied
-            };
+                expand(&mut out, &text, spans, &replacement);
+            }
+            copied = m_end;
         }
+        let next_out = out.len();
         out.push_str(&text[copied..]);
-        // Replace() does not change the regex state. A fresh regex's group is
-        // null, while a regex that has run Find() keeps that match's state.
-        Ok(self.regex_text(out))
+        let result = self.regex_text(out);
+        if !global && let Some(index) = first_index {
+            let position = |byte: usize, within: &str| {
+                if chars { within[..byte.min(within.len())].chars().count() } else { byte }
+            };
+            let result_text = self.render_val(&result);
+            self.regex_store.set(f, subject, TEXT, result);
+            self.regex_store.set(f, subject, INDEX, Val::num((position(index, &text) + 1) as f32));
+            self.regex_store.set(f, subject, NEXT, Val::num((position(next_out, &result_text) + 1) as f32));
+        }
+        Ok(result)
     }
 }
 
@@ -330,7 +429,11 @@ fn bounds(text: &str, start: Val, end: Val, chars: bool) -> (usize, usize) {
     (start, end)
 }
 
-fn expand(out: &mut String, captures: &Captures<'_, str>, replacement: &str) {
+/// A text replacement for one match: `$1`..`$9` groups, `$0` and `$&` the whole match,
+/// `` $` `` the text before it, `$'` the text after it, and `$$` a dollar sign.
+fn expand(out: &mut String, text: &str, spans: &[Option<(usize, usize)>], replacement: &str) {
+    let (m_start, m_end) = spans.first().copied().flatten().unwrap_or((0, 0));
+    let group = |i: usize| spans.get(i).copied().flatten().map_or("", |(a, b)| &text[a..b]);
     let mut chars = replacement.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '$' {
@@ -340,9 +443,22 @@ fn expand(out: &mut String, captures: &Captures<'_, str>, replacement: &str) {
                 }
                 Some(d @ '0'..='9') => {
                     chars.next();
-                    if let Some(group) = captures.get((d as u8 - b'0') as usize) {
-                        out.push_str(group.as_str());
-                    }
+                    out.push_str(group((d as u8 - b'0') as usize));
+                    continue;
+                }
+                Some('&') => {
+                    chars.next();
+                    out.push_str(&text[m_start..m_end]);
+                    continue;
+                }
+                Some('`') => {
+                    chars.next();
+                    out.push_str(&text[..m_start]);
+                    continue;
+                }
+                Some('\'') => {
+                    chars.next();
+                    out.push_str(&text[m_end..]);
                     continue;
                 }
                 _ => {}

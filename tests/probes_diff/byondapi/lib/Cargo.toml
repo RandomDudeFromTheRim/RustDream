@@ -1,0 +1,20 @@
+# Test library for the byondapi probe (tests/probes_diff/byondapi). prepare.ps1 builds
+# it twice: i686 for dd.exe (byondapi_test.dll) and x86_64 for rustyond
+# (byondapi_test64.dll). It imports byondcore.dll's Byond_* exports with raw-dylib, so
+# no import library is needed; the same source runs against both servers.
+[package]
+name = "byondapi_test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = 1
+
+# Not part of the rustyond package.
+[workspace]

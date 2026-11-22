@@ -17,3 +17,9 @@ Run the resulting DMB with `byond-dmb.exe icon.dmb --auto --boot --quiet`
 to reproduce the current unimplemented opcode 0x119 error. This
 standalone probe stays outside the passing differential suite until the
 runtime supports the operation.
+
+`turnmap/` measures how dd.exe's `icon.Turn` picks source pixels at angles that are not
+multiples of 90 (see the comment at the top of `turnmap.dm`). Measured so far: the
+mapping is not a nearest-pixel inverse rotation for any centre or rounding rule tried,
+not affine with floor rounding at all on 8x8 at 30 degrees, and `Turn(angle, 1)` gives
+the same pixels as `Turn(angle)`.
