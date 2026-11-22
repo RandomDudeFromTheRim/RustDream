@@ -640,6 +640,11 @@ pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val>
 }
 
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
+    let loc = if loc.tag == 0x29 && matches!(object_tag(f, loc.data), 0x08..=0x0b) {
+        loc
+    } else {
+        Val::null()
+    };
     if loc.tag == 0x29 {
         let mut ancestor = Some(loc.data);
         while let Some(next) = ancestor {

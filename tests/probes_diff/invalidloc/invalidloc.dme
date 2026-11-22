@@ -1,0 +1,20 @@
+/proc/locresult(value, existing = FALSE)
+	var/obj/O = new
+	var/obj/container = new
+	if(existing)
+		O.loc = container
+	try
+		O.loc = value
+	catch(var/exception/E)
+		return "err:[E.name]"
+	return "null=[isnull(O.loc)]/same=[O.loc == value]/old=[O.loc == container]"
+
+/proc/invalidloc()
+	return "[locresult(0)]|[locresult(1)]|[locresult(list())]|[locresult(new /datum)]|[locresult(/obj)]|[locresult(null)]"
+
+/proc/existingloc()
+	return "[locresult(0,TRUE)]|[locresult(1,TRUE)]|[locresult(list(),TRUE)]|[locresult(new /datum,TRUE)]|[locresult(null,TRUE)]"
+
+/world/New()
+	text2file("invalidloc=[invalidloc()]\nexistingloc=[existingloc()]", "oracle_invalidloc.txt")
+	shutdown()
