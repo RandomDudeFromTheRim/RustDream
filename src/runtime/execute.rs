@@ -380,8 +380,21 @@ impl<'a> Vm<'a> {
             v.tag == 0x28 && !f.lists().is_alist(v.data)
         } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             self.is_object_type(f, v, ty)
+        } else if ty.tag == 0x29 {
+            // An object instance used as Type means that object's class. TG's
+            // isappearance() passes its magic /image instance here.
+            let expected = f.objects.borrow().get(ty.data as usize)
+                .map(|o| Val { tag: 0x20, data: o.class_id as u32 })
+                .unwrap_or_else(Val::null);
+            self.is_object_type(f, v, expected)
+        } else if ty.tag == super::appearance::APPEARANCE {
+            // An appearance used as Type matches /image values in dd.exe.
+            let image = self.class_paths.iter().position(|p| p == "/image")
+                .map(|id| Val { tag: 0x20, data: id as u32 })
+                .unwrap_or_else(Val::null);
+            self.is_object_type(f, v, image)
         } else {
-            v.tag != 0
+            false
         }
     }
 
@@ -4939,7 +4952,8 @@ impl<'a> Vm<'a> {
         Val::null()
     }
 
-    fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
+    pub(crate) fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
+        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             return false;
         }
         // A built-in datum (`/sound`, `/savefile`, ...) has no class id; its
@@ -5641,12 +5655,14 @@ impl<'a> Vm<'a> {
         let tag = match type_id {
             0x01 | 0x02 | 0x03 | 0x04 | 0x0d | 0x21 | 0x29 | 0x53 => 0x29,
             0x0f | 0x55 | 0x28 => 0x28,
+            0x3a => super::appearance::APPEARANCE,
             _ => return None,
         };
         let value = Val { tag, data: raw & 0x00ff_ffff };
         let exists = match tag {
             0x29 => object_tag(f, value.data) != 0,
             0x28 => value.data != u32::MAX && f.dmlists.borrow().get(value.data as usize).is_some(),
+            super::appearance::APPEARANCE => self.appearances.borrow().entries.get(value.data as usize).is_some(),
             _ => false,
         };
         exists.then_some(value)

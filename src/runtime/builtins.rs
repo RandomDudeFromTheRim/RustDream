@@ -1043,7 +1043,21 @@ impl<'a> Vm<'a> {
                         } else {
                             v.tag == 0x3b && v.data == 0
                         };
-                    } else if type_tags.contains(&ty.tag) || ty.tag == 0x29 {
+                    } else if ty.tag == 0x29 {
+                        // An object instance used as Type means that object's
+                        // class, not a wildcard match.
+                        let expected = f.objects.borrow().get(ty.data as usize)
+                            .map(|o| Val { tag: 0x20, data: o.class_id as u32 })
+                            .unwrap_or_else(Val::null);
+                        return Some(Ok(Val::num(if self.is_object_type(f, v, expected) { 1.0 } else { 0.0 })));
+                    } else if ty.tag == super::appearance::APPEARANCE {
+                        // An appearance used as Type matches /image values,
+                        // which is what TG's isappearance() relies on.
+                        let image = self.class_paths.iter().position(|p| p == "/image")
+                            .map(|id| Val { tag: 0x20, data: id as u32 })
+                            .unwrap_or_else(Val::null);
+                        return Some(Ok(Val::num(if self.is_object_type(f, v, image) { 1.0 } else { 0.0 })));
+                    } else if type_tags.contains(&ty.tag) {
                         let target = ty.data as usize;
                         let subj = if v.tag == 0x29 {
                             f.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize)
@@ -1066,7 +1080,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                     } else {
-                        ok = v.tag != 0x00;
+                        ok = false;
                     }
                     ok
                 }
