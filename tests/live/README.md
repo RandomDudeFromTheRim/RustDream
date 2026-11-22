@@ -70,7 +70,10 @@ python -I tools/proxy/decode_capture.py cap.txt --hex 32
 ```
 
 For TG, pass `-Title 'Station 13'` (from Git Bash a leading `/` in `-Title`
-is rewritten into a path).
+is rewritten into a path). Serve TG's minimal Runtime Station for this
+(`python tools/scripts/build_tg.py ABSOLUTE_MINIMUM`, then
+`serve.py --dmb ../tgstation/tgstation.absolute_minimum.dmb`) unless the check
+needs the full station. A localhost client is a TG admin (`!localhost!` rank).
 
 What to compare against dd.exe: the room and floor are drawn, the player is
 red at 2,2 (the first turf it can enter), the boxes and the wandering NPC are

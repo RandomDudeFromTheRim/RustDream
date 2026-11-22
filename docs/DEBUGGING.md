@@ -14,6 +14,7 @@ move it here.
 | `tools/scripts/dd_world.py` | Compiles a one-off world (a `.dme`, or a directory holding one, e.g. `tests/dd_worlds/`) and runs it once on dd.exe (no window), then with `--ours fast` under rustyond too (`--only-ours` skips dd.exe). Each run stops on `done.txt`, exit or timeout and reports the world's `log.txt`, its output, the files it left, and whether it finished, exited, crashed or hung. For behaviour a `tN` probe can't hold: dd.exe crashing, bytes of a file a world writes, files after the world ends. |
 | `tools/scripts/machine_slot.py` | Runs a command while holding one of N machine-wide slots (`build` 3, `suite` 2, `tgboot` 1, `live` 1), so parallel agents queue for RAM-heavy builds, suites and TG boots instead of exhausting the 16 GB machine. |
 | `tools/scripts/watch_boot.py` | Headless boot (TG by default) with a status line every few seconds, ETA from the last run, and an automatic stop on stall or MC init. `--profile` adds the profiler. |
+| `tools/scripts/build_tg.py` | Builds /tg/station with one of its own compile-flag presets (`ABSOLUTE_MINIMUM`, `LOW_MEMORY`, `TESTING`...) or `-D` flags into `../tgstation/tgstation.<preset>.dmb`, leaving the normal `tgstation.dmb` alone. The flags and presets come from TG's documented `tools/build/build_flags.jsonc`; `--list` prints them. See "/tg/station test builds" below. |
 | `tools/scripts/serve.py` | Starts dd.exe or rustyond servers with no window and a pidfile; `stop` ends only what it started; a watchdog ends forgotten servers. |
 | `tests/live/seeker.ps1` | Drives stock DreamSeeker on a hidden desktop (no focus, cursor, visible window or screen capture); several clients at once with `-ClientPid`. See `tests/live/README.md`. |
 | `tests/live/client_new.py` | Live check of `client/New`'s return value: serves the `tests/live/clientnew/case_*.dme` worlds on dd.exe and rustyond, connects one hidden DreamSeeker to each, and compares the `CN:` lines they log (connection kept or ended, the client's mob). Run under `machine_slot.py live`. |
@@ -32,6 +33,18 @@ move it here.
 | `tools/scripts/savdump.py` | Decodes a `.sav` savefile block by block: header, nodes, unscrambled names and value bytes (`docs/savefile-format.md`). |
 | `tools/scripts/show_oracle.py PROBE [--fail [--words]]` | A probe's oracle one check at a time; `--fail` puts rustyond's value beside it and `--words` prints only the differing words of long `name=value` lines. |
 
+## /tg/station test builds
+
+/tg/station has compile flags for testing, documented in `../tgstation/tools/build/build_flags.jsonc` (the same file drives its VS Code build tasks). `tools/scripts/build_tg.py <preset>` builds one beside the normal `.dmb`; boot it with `watch_boot.py --dmb ../tgstation/tgstation.<preset>.dmb` or serve it with `serve.py --dmb ...`.
+
+- `ABSOLUTE_MINIMUM`: the minimal Runtime Station (`FORCE_MAP="runtimestation_minimal"`) with `MINIMAL_CENTCOM`, `SKIP_LAVALAND`, `SKIP_SPACE_LEVELS` and `AUTOSTART_GAME`. The cheapest TG world that still runs the real game code: use it for live-client checks of TG behaviour (verbs, HUD, chat, tgui) before a full station.
+- `LOW_MEMORY`: Runtime Station without Lavaland or space levels.
+- `TESTING`, `TESTING_LOW_MEMORY`, `MAP_TESTING`: TG's debug builds (`testing()` output, timer debug, live reference tracking).
+- Single flags with `-D`, for example `-D UNIT_TESTS` (run TG's unit tests and shut down) or `-D REFERENCE_TRACKING_STANDARD`.
+
+A client connecting from localhost gets TG's `!localhost!` admin rank (`ENABLE_LOCALHOST_RANK` in `config/config.txt`), so it sees admin verbs and context-menu entries that a remote player doesn't. Check player-facing behaviour with that in mind.
+
+## Runtime switches (environment variables)
 ## Runtime switches (environment variables)
 
 Set to any value to enable unless noted.
