@@ -70,14 +70,18 @@ def main():
         env["RUSTYOND_PROFILE"] = "1"
         env.setdefault("RUSTYOND_PROFILE_EVERY", str(int(max(10, args.every * 3))))
 
-    eta = None
+    # One remembered run per (world, build, profile), so a minimal TG boot doesn't replace
+    # the full station's ETA.
+    run_key = f"{dmb}|{exe.parent.name}|{args.profile}"
+    runs = {}
     if STATE.exists():
         try:
-            last = json.loads(STATE.read_text())
-            if (last.get("dmb"), last.get("build"), last.get("profile")) == (str(dmb), exe.parent.name, args.profile):
-                eta = last
+            runs = json.loads(STATE.read_text())
+            if not isinstance(runs, dict) or "dmb" in runs:
+                runs = {}
         except (OSError, ValueError):
-            pass
+            runs = {}
+    eta = runs.get(run_key)
     print(f"boot: {' '.join(cmd)}  (cwd {dmb.parent})")
     if eta:
         print(f"ETA: last run reached MC init at tick {eta['tick']} after {eta['seconds']:.0f} s ({eta['build']})")
@@ -171,8 +175,8 @@ def main():
     if code == 0 and mc:
         try:
             tick = int(mc.split("tick", 1)[1].split(",", 1)[0])
-            STATE.write_text(json.dumps({"dmb": str(dmb), "tick": tick, "seconds": wall, "build": exe.parent.name,
-                                         "profile": args.profile}))
+            runs[run_key] = {"tick": tick, "seconds": wall, "build": exe.parent.name}
+            STATE.write_text(json.dumps(runs, indent=1))
         except (ValueError, IndexError, OSError):
             pass
     sys.exit(code if code is not None else 1)
