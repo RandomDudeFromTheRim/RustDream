@@ -560,7 +560,7 @@ fn sync_player_identities(
         };
         let dir = vm.field_by_name(mob, "dir")
             .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
-        let Some(body) = net::wire::live_mob_appearance(vm, resources, mob.data, appid, dir) else {
+        let Some(body) = server.own_mob_body(vm, resources, mob.data, appid, dir) else {
             continue;
         };
         server.set_player_identity(connection, mob.data, appid, &body);

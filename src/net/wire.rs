@@ -1500,63 +1500,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         )
     }
 
-    /// Build the appearance body for one live `/client/screen` object.
-    fn hud_appearance_body(
-        &self,
-        object_id: u32,
-        class_id: usize,
-        kind: u8,
-        appid: u32,
-    ) -> Option<Vec<u8>> {
-        let mut name = text_any(self.vm, object_id, "name");
-        if name.is_empty() {
-            name = self.vm.class_paths.get(class_id)
-                .and_then(|p| p.rsplit('/').next())
-                .unwrap_or("object")
-                .to_string();
-        }
-        let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
-        let icon_state = text_any(self.vm, object_id, "icon_state");
-        // HUD appearances use the first character of the object name, not the
-        // icon state; the controlled screen probe pins this down.
-        let short = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
-        let dir = number_any(self.vm, object_id, "dir").unwrap_or(2.0) as u8;
-        let layer = number_any(self.vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
-        // BYOND compiles the appearance word (high `appearance_flags` plus the
-        // low animation/mouse bits) into the class record. The VM may never
-        // materialise these vars on a live screen object, so read the compiled
-        // word instead of the runtime value. `0x200` is the obj/screen base bit
-        // that the class record does not include.
-        let class_flags = self.vm.class_flags_rc.get(class_id).copied().unwrap_or(0);
-        let invisibility = number_any(self.vm, object_id, "invisibility");
-        // A compile-time invisibility clears the visible bit in `class_flags`,
-        // but TG sets it later through `SetInvisibility()`, so clear it again
-        // from the live value.
-        let mut wire_flags = class_flags | 0x200;
-        if invisibility.map(|v| v != 0.0).unwrap_or(false) {
-            wire_flags &= !0x4;
-        }
-        let mut record = AppearanceRecord::template(template(kind, dir))?;
-        record.id = appid;
-        record.name = name;
-        record.icon = icon;
-        record.icon_state = icon_state;
-        record.text = short;
-        record.dir = dir;
-        record.layer = layer;
-        record.word = wire_flags;
-        // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
-        record.screen_loc = text_any_live(self.vm, object_id, "screen_loc");
-        record.verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"))
-            .into_iter().map(u32::from).collect();
-        fill_live_record(self.vm, self.resources, object_id, &mut record);
-        Some(live_record_body(self.vm, &record))
-    }
-
     /// Build one live `/client/screen` entry. Stock DD keeps a fresh appid for
     /// each appearance change; the `0x0076` version is the atom's inview key and
     /// is supplied by the caller so it stays with the atom for its lifetime.
-    fn register_hud(&mut self, object_id: u32) -> Option<(u32, u8, u32)> {
+    fn register_hud(&mut self, object_id: u32, sink: &mut dyn OverlaySink) -> Option<(u32, u8, u32)> {
         let class_id = {
             let objects = self.vm.objects.borrow();
             objects.get(object_id as usize)?.class_id
@@ -1567,13 +1514,14 @@ impl<'a, 'b> Builder<'a, 'b> {
 
         let existing = self.by_object.get(&object_id).copied();
         let mut appid = existing.unwrap_or_else(|| self.alloc_appid());
-        let mut body = self.hud_appearance_body(object_id, class_id as usize, kind, appid)?;
+        let (vm, resources) = (self.vm, self.resources);
+        let mut body = atom_record_body(vm, resources, object_id, appid, AtomRole::Screen, sink)?;
         if let Some(old_appid) = existing {
             let unchanged = self.old_bodies.get(&old_appid)
                 .is_some_and(|old| old == &body);
             if !unchanged {
                 appid = self.alloc_appid();
-                body = self.hud_appearance_body(object_id, class_id as usize, kind, appid)?;
+                body = atom_record_body(vm, resources, object_id, appid, AtomRole::Screen, sink)?;
             }
         }
         if appid > u16::MAX as u32 {
@@ -2048,12 +1996,12 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         aflags: Some(player_flags),
         ..Default::default()
     }).unwrap_or_else(|| world::APP_MOB.to_vec());
-    let player_body = if let Some(mut record) = AppearanceRecord::template(&player_body) {
-        fill_live_record(vm, resources, player.object_id, &mut record);
-        let layered = layered_ids(vm, resources, Val::object(player.object_id), &mut builder);
-        record.overlays = sort_layered(&layered.over, false);
-        record.underlays = sort_layered(&layered.under, true);
-        live_record_body(vm, &record)
+    // A live player mob goes out through the same builder as its later
+    // identity refreshes (`live_mob_appearance`), overlays included.
+    let player_body = if player.object_id != 0 {
+        let role = AtomRole::OwnMob { dir: player.dir };
+        atom_record_body(vm, resources, player.object_id, player_appid, role, &mut builder)
+            .unwrap_or(player_body)
     } else {
         player_body
     };
@@ -2155,6 +2103,22 @@ fn icon_ordinal_value(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val
     resources.iter().position(|r| r.id == crc).map(|i| i as u32).unwrap_or(0xffff)
 }
 
+/// Which wire record an atom's `0x0026` body is built for. The engine sends an
+/// atom's one appearance wherever the atom goes out (the map cache, the `0x0076`
+/// screen list, the client's own mob), overlays and underlays included
+/// (ServerSendAppearanceMsg has no gate by kind or record; the screen-list
+/// writer and the mob resync both name the atom's own appearance id). The roles
+/// differ only in how rustyond derives the record's fixed fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomRole {
+    /// A map turf, area, obj or mob.
+    Map,
+    /// A `client.screen` entry (map_view objects in secondary map controls too).
+    Screen,
+    /// The client's own mob, facing `dir`.
+    OwnMob { dir: u8 },
+}
+
 /// Build a map atom's current `0x0026` record for a live appearance change.
 ///
 /// Boot appearances come from the snapshot's `Builder`. A journaled change must
@@ -2167,12 +2131,27 @@ pub fn map_appearance_body(
     appid: u32,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
+    atom_record_body(vm, resources, object_id, appid, AtomRole::Map, sink)
+}
+
+/// The one `0x0026` record builder for atoms: map atoms, screen objects and the
+/// client's own mob. Overlay and underlay members are built and interned through
+/// `sink` first; the caller sends each member before the record
+/// (`Client::send_appearance`, `ensure_appid`).
+pub fn atom_record_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    appid: u32,
+    role: AtomRole,
+    sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
     let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
     let mut name = text_any(vm, object_id, "name");
-    if name.is_empty() {
+    if name.is_empty() && !matches!(role, AtomRole::OwnMob { .. }) {
         name = vm.class_paths.get(class_id as usize)
             .and_then(|path| path.rsplit('/').next())
             .unwrap_or("object")
@@ -2180,10 +2159,39 @@ pub fn map_appearance_body(
     }
     let icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
     let icon_state = text_any(vm, object_id, "icon_state");
-    let dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
+    let dir = match role {
+        AtomRole::OwnMob { dir } => dir,
+        _ => number_any(vm, object_id, "dir").unwrap_or(2.0) as u8,
+    };
     let layer = number_any(vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
-    let short = short_label(kind, &icon_state, &name);
-    let mut record = AppearanceRecord::template(template(kind, dir))?;
+    let (record_template, short, word) = match role {
+        // Every atom kind starts from its class's compiled flags word, unmasked
+        // (MakeProtoObjAppearance copies it for turfs, objs and mobs, and the
+        // area prototype does the same), so a turf compiled with `opacity = 1`
+        // sends bit 0. `live_word` then applies the vars set on the instance. A
+        // plain `/obj` has no density bit: the compiled word has none, whatever
+        // the VM's movable default reads.
+        AtomRole::Map => (template(kind, dir), short_label(kind, &icon_state, &name), class_flags),
+        AtomRole::Screen => {
+            // HUD appearances use the first character of the object name, not
+            // the icon state; the controlled screen probe pins this down.
+            let short = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+            // `0x200` is set while the screen-list writer sends an obj or mob
+            // entry; the class record does not include it. A compile-time
+            // invisibility clears the visible bit in `class_flags`, but TG sets
+            // it later through `SetInvisibility()`, so clear it again from the
+            // live value.
+            let mut word = class_flags | 0x200;
+            if number_any(vm, object_id, "invisibility").is_some_and(|v| v != 0.0) {
+                word &= !0x4;
+            }
+            (template(kind, dir), short, word)
+        }
+        // Stock DD's player record uses the non-directional mob template, with
+        // the same word the `0x0007` eye block reports.
+        AtomRole::OwnMob { .. } => (world::APP_MOB, short_label(0x08, &icon_state, &name), eye_flags(vm, object_id)),
+    };
+    let mut record = AppearanceRecord::template(record_template)?;
     record.id = appid;
     record.name = name;
     record.icon = icon;
@@ -2191,20 +2199,18 @@ pub fn map_appearance_body(
     record.text = short;
     record.dir = dir;
     record.layer = layer;
+    record.word = word;
+    if role == AtomRole::Screen {
+        // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
+        record.screen_loc = text_any_live(vm, object_id, "screen_loc");
+    }
     record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs")).into_iter().map(u32::from).collect();
-    // Every atom kind starts from its class's compiled flags word, unmasked
-    // (MakeProtoObjAppearance copies it for turfs, objs and mobs, and the area
-    // prototype does the same), so a turf compiled with `opacity = 1` sends
-    // bit 0. `live_word` then applies the vars set on the instance. A plain
-    // `/obj` has no density bit: the compiled word has none, whatever the
-    // VM's movable default reads.
-    record.word = class_flags;
     fill_live_record(vm, resources, object_id, &mut record);
-    // A movable's pixel offsets travel in its inview record (the fifth
+    // A map movable's pixel offsets travel in its inview record (the fifth
     // `0x0008`/`0x0007` array, `pixel_offsets`); the engine sends obj and mob
     // appearances with the offsets zeroed, or the client would add both.
     // Turfs and areas keep them in the appearance.
-    if matches!(kind, 0x08 | 0x09) {
+    if role == AtomRole::Map && matches!(kind, 0x08 | 0x09) {
         record.vars.pixel = [0; 4];
     }
     let layered = layered_ids(vm, resources, Val::object(object_id), sink);
@@ -2377,30 +2383,13 @@ pub fn image_appearance_body(
 /// Build one screen atom's `0x0026` body (id 0) from the live VM, as the HUD
 /// builder does, for appearances that live outside a client's HUD table
 /// (animate() steps).
-pub fn screen_appearance_body(vm: &Vm<'_>, resources: &[ResourceFile], object_id: u32) -> Option<Vec<u8>> {
-    let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
-    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
-    let kind = visual_kind(vm, class_id, tag);
-    let builder = Builder {
-        vm,
-        resources,
-        next_appid: 0,
-        by_object: HashMap::new(),
-        old_bodies: HashMap::new(),
-        by_key: HashMap::new(),
-        sent_appids: HashSet::new(),
-        default_turf_registered: false,
-        default_area_registered: false,
-        appearances: Vec::new(),
-        visible_objects: HashSet::new(),
-        area_appids: Vec::new(),
-        by_area: HashMap::new(),
-        next_area_index: 1,
-        default_turf_instance: None,
-        layered_bodies: HashMap::new(),
-        layered_values: HashMap::new(),
-    };
-    builder.hud_appearance_body(object_id, class_id as usize, kind, 0)
+pub fn screen_appearance_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
+    atom_record_body(vm, resources, object_id, 0, AtomRole::Screen, sink)
 }
 
 /// Read one client's live `screen` list into generated HUD frames.
@@ -2416,6 +2405,7 @@ pub fn hud_from_vm_with(
     previous: Option<&WireHud>,
     appid_base: u32,
     alloc_ref: &mut dyn FnMut(u32, u8) -> (u32, u16),
+    sink: &mut dyn OverlaySink,
 ) -> WireHud {
     let mut by_object = HashMap::new();
     let mut old_bodies = HashMap::new();
@@ -2450,17 +2440,12 @@ pub fn hud_from_vm_with(
         layered_bodies: HashMap::new(),
         layered_values: HashMap::new(),
     };
-    let Some(screen) = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28) else {
+    let Some(objects) = screen_objects(vm, client_id) else {
         return WireHud::default();
     };
-    let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
-    let mut placements = Vec::with_capacity(items.len());
-    for item in items {
-        if item.tag != 0x29 {
-            continue;
-        }
-        let object_id = item.data;
-        if let Some((appid, kind, icon)) = builder.register_hud(object_id) {
+    let mut placements = Vec::with_capacity(objects.len());
+    for object_id in objects {
+        if let Some((appid, kind, icon)) = builder.register_hud(object_id, sink) {
             let (ref_id, key) = alloc_ref(object_id, kind);
             // Stock's `0x0076` version is the same generation key published in
             // boot `0x0008` for that inview record.
@@ -2469,6 +2454,31 @@ pub fn hud_from_vm_with(
     }
     builder.appearances.sort_by_key(|(id, _)| *id);
     WireHud { appearances: builder.appearances, placements }
+}
+
+/// The atoms in a client's `screen` list, in list order; `None` when it has no list.
+fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
+    let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
+    let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
+    Some(items.into_iter().filter(|item| item.tag == 0x29).map(|item| item.data).collect())
+}
+
+/// An `OverlaySink` that only reads overlay ids already interned into the scene.
+/// The HUD builder takes a contiguous run of ids from the shared allocator, so
+/// its overlay members are interned (with `LiveOverlays`) before that run is
+/// chosen, and the build itself must not allocate.
+struct InternedOverlays<'a>(&'a HashMap<u32, u32>);
+
+impl OverlaySink for InternedOverlays<'_> {
+    fn known(&self, value: u32) -> Option<u32> {
+        self.0.get(&value).copied()
+    }
+
+    fn intern(&mut self, _value: u32, _body: Vec<u8>) -> u32 {
+        // Unreachable: `WireWorld::hud_from_vm` interns every member first.
+        debug_assert!(false, "HUD overlay member was not interned before the build");
+        0xffff
+    }
 }
 
 fn encode_rle(w: &mut Writer, ids: &[u32]) {
@@ -2516,28 +2526,9 @@ pub fn live_mob_appearance(
     mob: u32,
     appid: u32,
     dir: u8,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
-    if vm.objects.borrow().get(mob as usize).is_none() {
-        return None;
-    }
-    let name = text_of(vm, field_any(vm, mob, "name"));
-    let icon_state = text_of(vm, field_any(vm, mob, "icon_state"));
-    let icon = icon_ordinal_for(vm, resources, field_any(vm, mob, "icon"));
-    let layer = num_of(field_any(vm, mob, "layer"), 4.0);
-    let short = short_label(0x08, &icon_state, &name);
-    let mut record = AppearanceRecord::template(world::APP_MOB)?;
-    record.id = appid;
-    record.name = name;
-    record.icon = icon;
-    record.icon_state = icon_state;
-    record.text = short;
-    record.dir = dir;
-    record.layer = layer;
-    record.verbs = verb_ids(vm, field_any(vm, mob, "verbs")).into_iter().map(u32::from).collect();
-    // The same word the boot player record and the `0x0007` eye block use.
-    record.word = eye_flags(vm, mob);
-    fill_live_record(vm, resources, mob, &mut record);
-    Some(live_record_body(vm, &record))
+    atom_record_body(vm, resources, mob, appid, AtomRole::OwnMob { dir }, sink)
 }
 
 impl WireWorld {
@@ -3055,12 +3046,21 @@ impl WireWorld {
         resources: &[ResourceFile],
         client_id: u32,
         previous: Option<&WireHud>,
-    ) -> WireHud {
+    ) -> (WireHud, Vec<u32>) {
+        // Overlay and underlay members first: they draw dynamic ids, which must
+        // not land in the run the screen atoms take next.
+        let mut live = LiveOverlays { world: self, recycled: Vec::new() };
+        for object in screen_objects(vm, client_id).unwrap_or_default() {
+            layered_ids(vm, resources, Val::object(object), &mut live);
+        }
+        let recycled = live.recycled;
         let appid_base = self.next_appid();
         let refs = &mut self.refs;
-        hud_from_vm_with(vm, resources, client_id, previous, appid_base, &mut |object, kind| {
+        let mut sink = InternedOverlays(&self.layered_appids);
+        let hud = hud_from_vm_with(vm, resources, client_id, previous, appid_base, &mut |object, kind| {
             refs.ensure(Table::for_wire_kind(kind), object)
-        })
+        }, &mut sink);
+        (hud, recycled)
     }
 
     pub fn player_appid(&self, dir: u8) -> u32 {

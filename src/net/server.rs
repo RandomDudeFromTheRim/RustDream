@@ -555,6 +555,19 @@ impl Client {
         }
     }
 
+    /// Send an appearance body this connection must take (again), after each
+    /// overlay and underlay member it does not have yet, as DD sends members
+    /// before the appearance that names them (ServerSendAppearanceMsg).
+    fn send_appearance(&mut self, world: &WireWorld, body: &[u8]) {
+        let own = body.get(..4).map_or(0xffff, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        for child in referenced_appids(body) {
+            if child != own {
+                self.ensure_appid(world, child);
+            }
+        }
+        self.send(S2C_APPEARANCE, body);
+    }
+
     /// Publish `appid`'s body to this connection unless it already has it.
     fn ensure_appid(&mut self, world: &WireWorld, appid: u32) {
         if appid == 0xffff || self.sent_appids.contains(&appid) {
@@ -1210,6 +1223,21 @@ fn map_body(
     body
 }
 
+/// A screen atom's `0x0026` (id 0), with its overlay members interned into
+/// `world` first, as `map_body` does for map atoms.
+fn screen_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    world: &mut WireWorld,
+    object: u32,
+    recycled: &mut Vec<u32>,
+) -> Option<Vec<u8>> {
+    let mut sink = LiveOverlays { world, recycled: Vec::new() };
+    let body = screen_appearance_body(vm, resources, object, &mut sink);
+    recycled.append(&mut sink.recycled);
+    body
+}
+
 fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
     closed.sort_unstable();
     closed.dedup();
@@ -1419,6 +1447,25 @@ impl Server {
         true
     }
 
+    /// A client's own mob's `0x0026` at the player appid (`live_mob_appearance`),
+    /// with its overlay and underlay members interned into the scene first.
+    pub fn own_mob_body(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        mob: u32,
+        appid: u32,
+        dir: u8,
+    ) -> Option<Vec<u8>> {
+        let world = self.world.as_mut()?;
+        let mut sink = LiveOverlays { world, recycled: Vec::new() };
+        let body = super::wire::live_mob_appearance(vm, resources, mob, appid, dir, &mut sink);
+        for id in sink.recycled {
+            self.invalidate_appid(id);
+        }
+        body
+    }
+
     /// Refresh the desktop's self/player record after `client.mob` changes.
     ///
     /// `appid` is the current snapshot's player appid, which its inview record
@@ -1443,7 +1490,11 @@ impl Server {
         {
             return false;
         }
-        c.send(S2C_APPEARANCE, body);
+        if let Some(world) = self.world.as_ref() {
+            c.send_appearance(world, body);
+        } else {
+            c.send(S2C_APPEARANCE, body);
+        }
         c.send(S2C_REFBIND, &WireWorld::refbind_body(c.self_rec.reference, appid));
         c.sent_appids.insert(appid);
         c.identity_mob = Some(mob);
@@ -1516,7 +1567,10 @@ impl Server {
         };
         let Some(world) = self.world.as_mut() else { return false };
         let previous = self.clients[idx].hud.as_ref();
-        let hud = world.hud_from_vm(vm, resources, client_id, previous);
+        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous);
+        for id in recycled {
+            self.invalidate_appid(id);
+        }
         if self.clients[idx].hud.is_none() {
             self.set_client_hud(connection, hud)
         } else {
@@ -1717,7 +1771,10 @@ impl Server {
                 .find(|(id, _)| id == appid)
                 .map(|(_, body)| body));
             if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
-                self.clients[idx].send(S2C_APPEARANCE, body);
+                match self.world.as_ref() {
+                    Some(world) => self.clients[idx].send_appearance(world, body),
+                    None => self.clients[idx].send(S2C_APPEARANCE, body),
+                }
                 self.clients[idx].sent_appids.insert(*appid);
                 appearances += 1;
             }
@@ -2373,7 +2430,7 @@ impl Server {
                     std::mem::replace(&mut slot.fields, (**fields).clone())
                 };
                 let body = if on_hud {
-                    screen_appearance_body(vm, &config.resources, object)
+                    screen_body(vm, &config.resources, world, object, &mut fresh)
                 } else {
                     map_body(vm, &config.resources, world, object, 0, &mut fresh)
                 };
@@ -3189,7 +3246,7 @@ impl Server {
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         if let Some(body) = c.identity_body.as_deref().or_else(|| snapshot.appearance_body(player_appid)) {
             let body = WireWorld::appearance_with_name(body, &display_key);
-            c.send(S2C_APPEARANCE, &body);
+            c.send_appearance(snapshot, &body);
             c.sent_appids.insert(player_appid);
         }
         c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, player_appid));
@@ -3200,7 +3257,7 @@ impl Server {
         c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
         if let Some(hud) = c.hud.clone() {
             for (id, body) in &hud.appearances {
-                c.send(S2C_APPEARANCE, body);
+                c.send_appearance(snapshot, body);
                 c.sent_appids.insert(*id);
             }
             let body = hud.placement_body(2);
@@ -3333,10 +3390,10 @@ impl Server {
         let appid = snapshot.player_appid(dir);
         if c.identity_appid == Some(appid) {
             if let Some(body) = c.identity_body.clone() {
-                c.send(S2C_APPEARANCE, &body);
+                c.send_appearance(snapshot, &body);
             }
         } else if let Some(body) = snapshot.appearance_body(appid) {
-            c.send(S2C_APPEARANCE, body);
+            c.send_appearance(snapshot, body);
         }
         let viewport = c.viewport_in(snapshot);
         let eye = c.view.as_ref().map(|view| view.eye_state)
@@ -3427,7 +3484,7 @@ impl Server {
         for appid in body.chunks_exact(4).filter_map(le32) {
             if c.identity_appid == Some(appid) {
                 if let Some(identity) = c.identity_body.clone() {
-                    c.send(S2C_APPEARANCE, &identity);
+                    c.send_appearance(world, &identity);
                     continue;
                 }
             }
