@@ -58,6 +58,18 @@ view centre and names an obj that leaves it in the `new` array of the next `0x00
 (captured: the obj behind the player when the origin passes it). rustyond keeps every
 record inside the whole map cache instead.
 
+View origin: the engine's `0x0007` builder (byond-re 101e4d00) has no teleport path. Each
+axis bit (0x02 x, 0x04 y) is set when that tile differs from what the client was last sent,
+and each origin bit (0x08, 0x10) when the origin differs from the per-client record, which
+then holds exactly the value written. A `0x0008` header with its own origin record
+(101e6040) goes out just before it. rustyond keeps one record (`Client::view_origin_sent`)
+for both, and steps, teleports and resyncs all go through `send_view_origin` and
+`view_origin_clamped` (`teleports_send_and_record_the_clamped_view_origin`). The teleport
+`0x0007` still sends the x axis when neither axis changed, so the eye block goes out.
+Open: the engine clamps the origin at 0 only (101d6d30), shifting it by a per-client bounds
+offset that 101e3f60 sets. rustyond clamps it at the far world edge too. No capture exists
+of a client standing at the east or north edge.
+
 ### P1 — viewport eye position is guessed for large worlds
 
 The `0x0007` world state reports the eye at `(view - 1) / 2`. That reproduces the 12x12
@@ -173,7 +185,7 @@ area with no map cells has no area id and goes out as a null loc (also reported)
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are
 commented at their definition: the `0x0072` digest and process word, the
-teleport `0x0008` preamble and `0x006a` stat body. (The `0x003b` words
+`0x006a` stat body. (The `0x003b` words
 `0x0204`/`0x01ea` are explained: DD's server protocol version 516 and minimum
 client version 490, `SERVER_PROTOCOL_VERSION` / `MIN_CLIENT_VERSION`.) Still
 constant in `0x003b`: flag bytes 0-2 and 4, the bit-31 extra flags word,

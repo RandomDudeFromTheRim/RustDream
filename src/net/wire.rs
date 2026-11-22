@@ -3264,31 +3264,57 @@ impl WireWorld {
             .collect()
     }
 
-    /// Compact `0x0007` for a teleport: X axis and eye only (with the eye
-    /// values of the client's bound mob), the flags&0x08 camera extra, then a
-    /// position/bind-only object array pair. No direction or appearance change
-    /// is sent; the client keeps the sprite it already has.
+    /// Compact `0x0007` for a teleport: the axes whose tile changed since
+    /// `prev` (x when neither did, so the eye block still goes out), the eye
+    /// block with the client's bound mob's values, 0x08/0x10 for an origin
+    /// axis that differs from what the client was last sent, then a
+    /// position/bind-only object array pair. The engine has no teleport path
+    /// of its own: its `0x0007` builder (byond-re 101e4d00) sets each axis bit
+    /// against the last tile it sent and each origin bit against the last
+    /// origin it sent, as for a step. No direction or appearance change is
+    /// sent; the client keeps the sprite it already has.
     pub fn teleport_worldstate_body_with_eye(
         &self,
-        x: u16,
-        y: u16,
-        z: u16,
+        (x, y, z): (u16, u16, u16),
+        prev: (u16, u16),
+        view: Viewport,
         me: SelfRec,
         state: &EyeState,
         delta: &VisionDelta,
     ) -> Vec<u8> {
-        let mut w = Writer::with_capacity(62);
-        w.u8(0x0b | delta.flags());
-        w.u16le(x).u16le(x);
+        let mut w = Writer::with_capacity(66);
+        let dy = y != prev.1;
+        let axes = if dy { 0x04 } else { 0 } | if x != prev.0 || !dy { 0x02 } else { 0 };
+        let origin = self.view_origin_clamped(x, y, view);
+        let origin_bits = match (delta.view_origin_sent, origin) {
+            (Some(sent), Some(now)) => {
+                (if now.0 != sent.0 { 0x08 } else { 0 }) | (if now.1 != sent.1 { 0x10 } else { 0 })
+            }
+            _ => 0,
+        };
+        let flags = 0x01 | axes | origin_bits | delta.flags();
+        w.u8(flags);
+        let eye = self.eye_position(x, y, view);
+        if flags & 0x02 != 0 {
+            w.u16le(x).u16le(eye.0);
+        }
+        if flags & 0x04 != 0 {
+            w.u16le(y).u16le(eye.1);
+        }
         w.u8(1).u8(state.view_mode);
         // The teleport eye block keeps sight enabled even when the live
         // mob's `appearance_flags` word omits that bit.
         w.u32le(state.eye_flags | 0x80).u32le(0);
         w.f32le(state.glide_size).f32le(self.tile_w as f32);
         w.u16le(x).u16le(y);
-        // flags&0x08: the view's left origin tile.
-        let view_span = self.view_w.saturating_add(2);
-        w.u16le(x.saturating_sub((view_span.saturating_sub(1)) / 2));
+        if let Some((ox, oy)) = origin {
+            if flags & 0x08 != 0 {
+                w.u16le(ox);
+            }
+            if flags & 0x10 != 0 {
+                w.u16le(oy);
+            }
+        }
         delta.write_sight(&mut w);
         let bounds = (self.width.saturating_sub(1), self.height.saturating_sub(1));
         delta.write_sub(&mut w, bounds);
@@ -3298,17 +3324,6 @@ impl WireWorld {
         w.u8(1);
         w.u32le(me.reference).u16le(me.key).u32le(0xffff);
         for _ in 0..8 {
-            w.u8(0);
-        }
-        w.into_vec()
-    }
-
-    /// The `0x0008` stock sends ahead of a teleport's `0x0007`. Taken from a
-    /// capture; the meaning of its fields is not known, so it is replayed as is.
-    pub fn teleport_preamble_body() -> Vec<u8> {
-        let mut w = Writer::with_capacity(14);
-        w.u8(3).u16le(8);
-        for _ in 0..11 {
             w.u8(0);
         }
         w.into_vec()

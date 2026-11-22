@@ -2439,27 +2439,36 @@ impl Server {
     /// teleport frames to that connection only. Everyone else sees the mob
     /// through `flush_object_deltas`.
     fn apply_teleport_mutation(&mut self, vm: &Vm<'_>, id: u32) {
-        let Some(world) = self.world.as_ref() else { return };
         // Inside a container the view sync follows the outermost turf instead.
-        let Some((x, y, z)) = vm_movable_wire_coords(vm, id) else { return };
-        let preamble = WireWorld::teleport_preamble_body();
+        let Some(pos) = vm_movable_wire_coords(vm, id) else { return };
+        self.teleport_own_mob(id, pos);
+    }
+
+    /// The teleport frames for every connection whose own mob is `id`, now at
+    /// `(x, y, z)`. The `0x0008` header and the `0x0007` carry the clamped
+    /// view origin against what this connection was last sent, and the
+    /// record is what they carried.
+    fn teleport_own_mob(&mut self, id: u32, (x, y, z): (u16, u16, u16)) {
+        let Some(world) = self.world.as_ref() else { return };
         for c in &mut self.clients {
             if !c.sent_refresh || c.self_mob != Some(id) {
                 continue;
             }
             let eye = c.view.as_ref().map(|view| view.eye_state)
                 .unwrap_or_else(|| world.eye_state());
+            let view = c.viewport_in(world);
             let delta = c.take_vision(&eye);
-            let worldstate = world.teleport_worldstate_body_with_eye(x, y, z, c.self_rec, &eye, &delta);
+            let worldstate = world.teleport_worldstate_body_with_eye(
+                (x, y, z), (c.player_x, c.player_y), view, c.self_rec, &eye, &delta,
+            );
             c.player_x = x;
             c.player_y = y;
             c.player_z = z;
             if let Some(view) = c.view.as_mut() {
                 view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
             }
-            c.send(S2C_INVIEW, &preamble);
-            let view = c.viewport_in(world);
             c.follow_eye(world, x, y, z, view);
+            c.send_view_origin(world, x, y, view);
             c.send(S2C_WORLDSTATE, &worldstate);
             c.note_view_origin(world, x, y, view);
             if let Some(view) = c.view.clone() {
@@ -4506,6 +4515,90 @@ mod tests {
         assert!(server.apply_moved_to(conn, 900, (26, 20, 0), 4));
         server.poll(Duration::ZERO).unwrap();
         assert!(!types(&a.read_until(S2C_WORLDSTATE)).contains(&S2C_MAPGRID_DELTA));
+    }
+
+    /// The 0x08/0x10 origin words of a `0x0007` carrying the eye block.
+    fn worldstate_origin(body: &[u8]) -> (Option<u16>, Option<u16>) {
+        let flags = body[0];
+        let mut at = 1 + if flags & 0x02 != 0 { 4 } else { 0 } + if flags & 0x04 != 0 { 4 } else { 0 } + 22;
+        let mut word = |bit: u8| {
+            (flags & bit != 0).then(|| {
+                let v = u16::from_le_bytes([body[at], body[at + 1]]);
+                at += 2;
+                v
+            })
+        };
+        let x = word(0x08);
+        (x, word(0x10))
+    }
+
+    #[test]
+    fn teleports_send_and_record_the_clamped_view_origin() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.width = 60;
+        world.height = 60;
+        world.turf_ids = vec![1; 3600];
+        world.turf_appids = vec![2; 3600];
+        world.turf_area_index = vec![0; 3600];
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((20, 20, 0)), dir: 2, view: (0, 0) };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let clamped = |server: &Server, x, y| {
+            let world = server.world.as_ref().unwrap();
+            world.view_origin_clamped(x, y, server.clients[0].viewport_in(world)).unwrap()
+        };
+        let last_two = |frames: &[(u16, Vec<u8>)]| {
+            let n = frames.len();
+            assert_eq!(frames[n - 1].0, S2C_WORLDSTATE);
+            (frames[n - 2].clone(), frames[n - 1].1.clone())
+        };
+
+        // A y-only teleport: the y axis and the y origin, in both frames.
+        server.teleport_own_mob(900, (20, 40, 0));
+        server.poll(Duration::ZERO).unwrap();
+        let ((typ, header), state) = last_two(&a.read_until(S2C_WORLDSTATE));
+        let (_, oy) = clamped(&server, 20, 40);
+        assert_eq!((typ, header[0]), (S2C_INVIEW, 0x05));
+        assert_eq!(&header[1..3], &oy.to_le_bytes());
+        assert_eq!(state[0] & 0x1e, 0x14, "y axis and y origin only");
+        assert_eq!(worldstate_origin(&state), (None, Some(oy)));
+        assert_eq!(server.clients[0].view_origin_sent, clamped(&server, 20, 40));
+
+        // East steps then move only the x origin: y is already current.
+        assert!(server.apply_moved_to(conn, 900, (21, 40, 0), 4));
+        server.poll(Duration::ZERO).unwrap();
+        let ((typ, header), state) = last_two(&a.read_until(S2C_WORLDSTATE));
+        let (ox, _) = clamped(&server, 21, 40);
+        assert_eq!((typ, header[0]), (S2C_INVIEW, 0x03));
+        assert_eq!(state[0] & 0x1e, 0x0a);
+        assert_eq!(worldstate_origin(&state), (Some(ox), None));
+
+        // Near the right edge the origin both frames carry is the clamped one.
+        server.teleport_own_mob(900, (58, 40, 0));
+        server.poll(Duration::ZERO).unwrap();
+        let ((typ, header), state) = last_two(&a.read_until(S2C_WORLDSTATE));
+        let (ox, _) = clamped(&server, 58, 40);
+        assert!(ox < 58 - 7, "clamped to the world edge");
+        assert_eq!((typ, header[0]), (S2C_INVIEW, 0x03));
+        assert_eq!(&header[1..3], &ox.to_le_bytes());
+        assert_eq!(worldstate_origin(&state), (Some(ox), None));
+        assert_eq!(server.clients[0].view_origin_sent, clamped(&server, 58, 40));
+
+        // A west step that keeps the clamped origin sends no origin at all.
+        assert!(server.apply_moved_to(conn, 900, (57, 40, 0), 8));
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_WORLDSTATE);
+        assert!(!frames.iter().any(|(t, _)| *t == S2C_INVIEW));
+        assert_eq!(frames.last().unwrap().1[0] & 0x18, 0);
     }
 
     fn anim_input(object: u32, steps: &[(u64, &[u8], &[u8])]) -> super::super::animate::AnimInput {
