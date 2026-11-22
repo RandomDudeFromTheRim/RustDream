@@ -94,14 +94,12 @@ unverified.
   filters, the slice node, and the append form (`fresh` 0).
   The own mob's frame names map-builder bodies, not its identity body.
 
-### P2 — overlays on screen objects and the live mob
+### Done — overlays on screen objects and the live mob
 
-Map atoms send their overlay and underlay lists in `0x0026` (see "Appearance ids"
-below). The HUD builder (`hud_appearance_body`) and `live_mob_appearance` still write
-empty lists, so TG's HUD buttons and the player's own worn items are drawn without
-overlays. Both need the overlay bodies built first and given lower ids than the parent
-(the HUD burst sends bodies in id order), and the HUD rebuild must reuse the previous
-build's overlay ids so an unchanged screen object keeps its appid.
+Screen atoms, the live `/client/mob` and map atoms now share the same overlay cache
+(`LiveOverlays`): their `0x0026` bodies name overlay and underlay appearance ids, and
+the server publishes those children before the parent in login, HUD and identity
+frames. TG's HUD buttons and the player's worn items reach the client.
 
 ### P1 — vis_contents records for atoms the client has not been sent
 

@@ -554,9 +554,6 @@ fn sync_player_identities(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
-    let Some(appid) = server.world().map(|world| world.player.appid) else {
-        return;
-    };
     for (connection, client_id) in server.active_vm_clients() {
         let client = Val::object(client_id);
         let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
@@ -564,10 +561,7 @@ fn sync_player_identities(
         };
         let dir = vm.field_by_name(mob, "dir")
             .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
-        let Some(body) = net::wire::live_mob_appearance(vm, resources, mob.data, appid, dir) else {
-            continue;
-        };
-        server.set_player_identity(connection, mob.data, appid, &body);
+        server.refresh_player_identity(vm, resources, connection, mob.data, dir);
     }
 }
 

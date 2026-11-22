@@ -18,7 +18,7 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    eye_state_for_vm, live_object_kind, map_appearance_body,
+    eye_state_for_vm, live_mob_appearance, live_object_kind, map_appearance_body,
     screen_appearance_body, EyeState, LiveOverlays, SelfRec, Viewport,
     WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
@@ -1436,12 +1436,23 @@ impl Server {
             return false;
         };
         self.bind_self_mob(idx, mob);
+        let world = self.world.as_ref();
         let c = &mut self.clients[idx];
         if c.identity_mob == Some(mob)
             && c.identity_appid == Some(appid)
             && c.identity_body.as_deref() == Some(body)
         {
             return false;
+        }
+        // Unlike a map record, the identity body is sent directly. Publish its
+        // overlay appearances first; DD's generic appearance publisher does the
+        // same for every 0x0026, including the player's own mob.
+        if let Some(world) = world {
+            for child in referenced_appids(body) {
+                if child != appid {
+                    c.ensure_appid(world, child);
+                }
+            }
         }
         c.send(S2C_APPEARANCE, body);
         c.send(S2C_REFBIND, &WireWorld::refbind_body(c.self_rec.reference, appid));
@@ -1450,6 +1461,34 @@ impl Server {
         c.identity_appid = Some(appid);
         c.identity_body = Some(body.to_vec());
         true
+    }
+
+    /// Rebuild the live `/client/mob` appearance for one connection. Its overlay
+    /// children are interned in the world's shared cache before the body is sent,
+    /// so TG's worn items travel with the self record just as they do for map
+    /// movables.
+    pub fn refresh_player_identity(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        connection: u64,
+        mob: u32,
+        dir: u8,
+    ) -> bool {
+        let Some(appid) = self.world().map(|world| world.player.appid) else {
+            return false;
+        };
+        let (body, recycled) = {
+            let Some(world) = self.world.as_mut() else { return false };
+            let mut sink = LiveOverlays { world, recycled: Vec::new() };
+            let body = live_mob_appearance(vm, resources, mob, appid, dir, &mut sink);
+            (body, sink.recycled)
+        };
+        let Some(body) = body else { return false };
+        for id in recycled {
+            self.invalidate_appid(id);
+        }
+        self.set_player_identity(connection, mob, appid, &body)
     }
 
     /// The mob-table record a connection uses for its own mob. The boot
@@ -1516,7 +1555,10 @@ impl Server {
         };
         let Some(world) = self.world.as_mut() else { return false };
         let previous = self.clients[idx].hud.as_ref();
-        let hud = world.hud_from_vm(vm, resources, client_id, previous);
+        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous);
+        for id in recycled {
+            self.invalidate_appid(id);
+        }
         if self.clients[idx].hud.is_none() {
             self.set_client_hud(connection, hud)
         } else {
@@ -1709,6 +1751,7 @@ impl Server {
             .collect();
         self.clients[idx].anim_pending.extend(added);
         let mut appearances = 0usize;
+        let world = self.world.as_ref();
         for appid in &diff.appids {
             let new_body = hud.appearances.iter()
                 .find(|(id, _)| id == appid)
@@ -1717,6 +1760,16 @@ impl Server {
                 .find(|(id, _)| id == appid)
                 .map(|(_, body)| body));
             if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
+                if let Some(world) = world {
+                    // A screen atom's overlay children are shared world
+                    // appearances, not part of `hud.appearances`; publish them
+                    // before the record that names them.
+                    for child in referenced_appids(body) {
+                        if child != *appid {
+                            self.clients[idx].ensure_appid(world, child);
+                        }
+                    }
+                }
                 self.clients[idx].send(S2C_APPEARANCE, body);
                 self.clients[idx].sent_appids.insert(*appid);
                 appearances += 1;
@@ -2373,7 +2426,7 @@ impl Server {
                     std::mem::replace(&mut slot.fields, (**fields).clone())
                 };
                 let body = if on_hud {
-                    screen_appearance_body(vm, &config.resources, object)
+                    screen_appearance_body(vm, &config.resources, world, object, &mut fresh)
                 } else {
                     map_body(vm, &config.resources, world, object, 0, &mut fresh)
                 };
@@ -3189,6 +3242,11 @@ impl Server {
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         if let Some(body) = c.identity_body.as_deref().or_else(|| snapshot.appearance_body(player_appid)) {
             let body = WireWorld::appearance_with_name(body, &display_key);
+            for child in referenced_appids(&body) {
+                if child != player_appid {
+                    c.ensure_appid(snapshot, child);
+                }
+            }
             c.send(S2C_APPEARANCE, &body);
             c.sent_appids.insert(player_appid);
         }
@@ -3200,6 +3258,11 @@ impl Server {
         c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
         if let Some(hud) = c.hud.clone() {
             for (id, body) in &hud.appearances {
+                for child in referenced_appids(body) {
+                    if child != *id {
+                        c.ensure_appid(snapshot, child);
+                    }
+                }
                 c.send(S2C_APPEARANCE, body);
                 c.sent_appids.insert(*id);
             }

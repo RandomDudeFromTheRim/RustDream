@@ -380,6 +380,10 @@ impl OverlaySink for Builder<'_, '_> {
         self.layered_values.insert(value, appid);
         appid
     }
+
+    fn alloc_parent(&mut self) -> u32 {
+        self.alloc_appid()
+    }
 }
 
 /// Where the overlay and underlay bodies of a `0x0026` record go. An appearance
@@ -390,6 +394,9 @@ pub trait OverlaySink {
     fn known(&self, value: u32) -> Option<u32>;
     /// Intern `body` (built with id 0) for appearance value `value`; returns its appid.
     fn intern(&mut self, value: u32, body: Vec<u8>) -> u32;
+    /// Allocate a fresh id for an appearance that owns children (a screen atom).
+    /// Claiming it before the children are interned keeps the two id sets apart.
+    fn alloc_parent(&mut self) -> u32;
 }
 
 /// The live scene's `OverlaySink`. Each appearance value holds one user of its
@@ -414,6 +421,10 @@ impl OverlaySink for LiveOverlays<'_> {
         }
         self.world.layered_appids.insert(value, appid);
         appid
+    }
+
+    fn alloc_parent(&mut self) -> u32 {
+        self.world.alloc_appid()
     }
 }
 
@@ -1507,56 +1518,15 @@ impl<'a, 'b> Builder<'a, 'b> {
         class_id: usize,
         kind: u8,
         appid: u32,
+        sink: &mut dyn OverlaySink,
     ) -> Option<Vec<u8>> {
-        let mut name = text_any(self.vm, object_id, "name");
-        if name.is_empty() {
-            name = self.vm.class_paths.get(class_id)
-                .and_then(|p| p.rsplit('/').next())
-                .unwrap_or("object")
-                .to_string();
-        }
-        let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
-        let icon_state = text_any(self.vm, object_id, "icon_state");
-        // HUD appearances use the first character of the object name, not the
-        // icon state; the controlled screen probe pins this down.
-        let short = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
-        let dir = number_any(self.vm, object_id, "dir").unwrap_or(2.0) as u8;
-        let layer = number_any(self.vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
-        // BYOND compiles the appearance word (high `appearance_flags` plus the
-        // low animation/mouse bits) into the class record. The VM may never
-        // materialise these vars on a live screen object, so read the compiled
-        // word instead of the runtime value. `0x200` is the obj/screen base bit
-        // that the class record does not include.
-        let class_flags = self.vm.class_flags_rc.get(class_id).copied().unwrap_or(0);
-        let invisibility = number_any(self.vm, object_id, "invisibility");
-        // A compile-time invisibility clears the visible bit in `class_flags`,
-        // but TG sets it later through `SetInvisibility()`, so clear it again
-        // from the live value.
-        let mut wire_flags = class_flags | 0x200;
-        if invisibility.map(|v| v != 0.0).unwrap_or(false) {
-            wire_flags &= !0x4;
-        }
-        let mut record = AppearanceRecord::template(template(kind, dir))?;
-        record.id = appid;
-        record.name = name;
-        record.icon = icon;
-        record.icon_state = icon_state;
-        record.text = short;
-        record.dir = dir;
-        record.layer = layer;
-        record.word = wire_flags;
-        // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
-        record.screen_loc = text_any_live(self.vm, object_id, "screen_loc");
-        record.verbs = verb_ids(self.vm, field_any(self.vm, object_id, "verbs"))
-            .into_iter().map(u32::from).collect();
-        fill_live_record(self.vm, self.resources, object_id, &mut record);
-        Some(live_record_body(self.vm, &record))
+        hud_appearance_body_for(self.vm, self.resources, object_id, class_id, kind, appid, sink)
     }
 
     /// Build one live `/client/screen` entry. Stock DD keeps a fresh appid for
     /// each appearance change; the `0x0076` version is the atom's inview key and
     /// is supplied by the caller so it stays with the atom for its lifetime.
-    fn register_hud(&mut self, object_id: u32) -> Option<(u32, u8, u32)> {
+    fn register_hud(&mut self, object_id: u32, sink: &mut dyn OverlaySink) -> Option<(u32, u8, u32)> {
         let class_id = {
             let objects = self.vm.objects.borrow();
             objects.get(object_id as usize)?.class_id
@@ -1566,14 +1536,17 @@ impl<'a, 'b> Builder<'a, 'b> {
         let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
 
         let existing = self.by_object.get(&object_id).copied();
-        let mut appid = existing.unwrap_or_else(|| self.alloc_appid());
-        let mut body = self.hud_appearance_body(object_id, class_id as usize, kind, appid)?;
+        let mut appid = if let Some(appid) = existing { appid } else { sink.alloc_parent() };
+        let mut body = self.hud_appearance_body(object_id, class_id as usize, kind, appid, &mut *sink)?;
         if let Some(old_appid) = existing {
             let unchanged = self.old_bodies.get(&old_appid)
                 .is_some_and(|old| old == &body);
             if !unchanged {
-                appid = self.alloc_appid();
-                body = self.hud_appearance_body(object_id, class_id as usize, kind, appid)?;
+                // The first body already interned this atom's children. Claim
+                // the replacement id from the same allocator afterwards, so it
+                // can never reuse a child id, then rebuild the body under it.
+                appid = sink.alloc_parent();
+                body = self.hud_appearance_body(object_id, class_id as usize, kind, appid, &mut *sink)?;
             }
         }
         if appid > u16::MAX as u32 {
@@ -1634,6 +1607,69 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         index
     }
+}
+
+/// Build the `0x0026` body of one live `/client/screen` object.
+///
+/// A screen atom is an ordinary atom as far as DD's appearance publisher is
+/// concerned: its overlay and underlay bodies go out first, and its own record
+/// names them. The sink is supplied by the caller so HUD and map atoms share
+/// one id cache instead of allocating duplicate children per builder.
+fn hud_appearance_body_for(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    class_id: usize,
+    kind: u8,
+    appid: u32,
+    sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
+    let mut name = text_any(vm, object_id, "name");
+    if name.is_empty() {
+        name = vm.class_paths.get(class_id)
+            .and_then(|p| p.rsplit('/').next())
+            .unwrap_or("object")
+            .to_string();
+    }
+    let icon = icon_ordinal_for(vm, resources, field_any(vm, object_id, "icon"));
+    let icon_state = text_any(vm, object_id, "icon_state");
+    // HUD appearances use the first character of the object name, not the
+    // icon state; the controlled screen probe pins this down.
+    let short = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+    let dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
+    let layer = number_any(vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
+    // BYOND compiles the appearance word (high `appearance_flags` plus the
+    // low animation/mouse bits) into the class record. The VM may never
+    // materialise these vars on a live screen object, so read the compiled
+    // word instead of the runtime value. `0x200` is the obj/screen base bit
+    // that the class record does not include.
+    let class_flags = vm.class_flags_rc.get(class_id).copied().unwrap_or(0);
+    let invisibility = number_any(vm, object_id, "invisibility");
+    // A compile-time invisibility clears the visible bit in `class_flags`,
+    // but TG sets it later through `SetInvisibility()`, so clear it again
+    // from the live value.
+    let mut wire_flags = class_flags | 0x200;
+    if invisibility.map(|v| v != 0.0).unwrap_or(false) {
+        wire_flags &= !0x4;
+    }
+    let mut record = AppearanceRecord::template(template(kind, dir))?;
+    record.id = appid;
+    record.name = name;
+    record.icon = icon;
+    record.icon_state = icon_state;
+    record.text = short;
+    record.dir = dir;
+    record.layer = layer;
+    record.word = wire_flags;
+    // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
+    record.screen_loc = text_any_live(vm, object_id, "screen_loc");
+    record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs"))
+        .into_iter().map(u32::from).collect();
+    fill_live_record(vm, resources, object_id, &mut record);
+    let layered = layered_ids(vm, resources, Val::object(object_id), sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
+    Some(live_record_body(vm, &record))
 }
 
 /// `world.tick_lag` (deciseconds) as whole milliseconds.
@@ -2381,38 +2417,30 @@ pub fn image_appearance_body(
 /// Build one screen atom's `0x0026` body (id 0) from the live VM, as the HUD
 /// builder does, for appearances that live outside a client's HUD table
 /// (animate() steps).
-pub fn screen_appearance_body(vm: &Vm<'_>, resources: &[ResourceFile], object_id: u32) -> Option<Vec<u8>> {
+pub fn screen_appearance_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    world: &mut WireWorld,
+    object_id: u32,
+    recycled: &mut Vec<u32>,
+) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
-    let builder = Builder {
-        vm,
-        resources,
-        next_appid: 0,
-        by_object: HashMap::new(),
-        old_bodies: HashMap::new(),
-        by_key: HashMap::new(),
-        sent_appids: HashSet::new(),
-        default_turf_registered: false,
-        default_area_registered: false,
-        appearances: Vec::new(),
-        visible_objects: HashSet::new(),
-        area_appids: Vec::new(),
-        by_area: HashMap::new(),
-        next_area_index: 1,
-        default_turf_instance: None,
-        layered_bodies: HashMap::new(),
-        layered_values: HashMap::new(),
-    };
-    builder.hud_appearance_body(object_id, class_id as usize, kind, 0)
+    let mut sink = LiveOverlays { world, recycled: Vec::new() };
+    let body = hud_appearance_body_for(vm, resources, object_id, class_id as usize, kind, 0, &mut sink);
+    recycled.append(&mut sink.recycled);
+    body
 }
 
 /// Read one client's live `screen` list into generated HUD frames.
 ///
-/// `appid_base` is the first unused id of the shared allocator: stock DD gives
-/// screen atoms the next appearance ids after the scene it has published.
-/// `alloc_ref(object, wire_kind)` returns the atom's table ref and generation
-/// key; the `0x0076` version is that key.
+/// `appid_base` seeds the builder's local cache. Screen parent ids are claimed
+/// through `sink.alloc_parent()` only for entries that are new or changed, so an
+/// unchanged HUD does not consume ids on every refresh. `alloc_ref(object,
+/// wire_kind)` returns the atom's table ref and generation key; the `0x0076`
+/// version is that key. `sink` also interns each screen atom's overlay and
+/// underlay appearance values in the live world's shared id cache.
 pub fn hud_from_vm_with(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
@@ -2420,6 +2448,7 @@ pub fn hud_from_vm_with(
     previous: Option<&WireHud>,
     appid_base: u32,
     alloc_ref: &mut dyn FnMut(u32, u8) -> (u32, u16),
+    sink: &mut dyn OverlaySink,
 ) -> WireHud {
     let mut by_object = HashMap::new();
     let mut old_bodies = HashMap::new();
@@ -2464,7 +2493,7 @@ pub fn hud_from_vm_with(
             continue;
         }
         let object_id = item.data;
-        if let Some((appid, kind, icon)) = builder.register_hud(object_id) {
+        if let Some((appid, kind, icon)) = builder.register_hud(object_id, &mut *sink) {
             let (ref_id, key) = alloc_ref(object_id, kind);
             // Stock's `0x0076` version is the same generation key published in
             // boot `0x0008` for that inview record.
@@ -2520,6 +2549,7 @@ pub fn live_mob_appearance(
     mob: u32,
     appid: u32,
     dir: u8,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     if vm.objects.borrow().get(mob as usize).is_none() {
         return None;
@@ -2541,6 +2571,9 @@ pub fn live_mob_appearance(
     // The same word the boot player record and the `0x0007` eye block use.
     record.word = eye_flags(vm, mob);
     fill_live_record(vm, resources, mob, &mut record);
+    let layered = layered_ids(vm, resources, Val::object(mob), sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
 }
 
@@ -3050,21 +3083,53 @@ impl WireWorld {
     }
 
     /// Generate one client's HUD snapshot in this world's id space. Screen atoms
-    /// take appearance ids from the shared allocator's unused run and their
-    /// refs from the same per-table ref allocator as map movables, so a screen
-    /// obj can never share a ref with a map obj.
+    /// take appearance ids from the shared allocator only when they are new or
+    /// their look changed, and their refs from the same per-table ref allocator
+    /// as map movables, so a screen obj can never share a ref with a map obj.
+    /// Overlay children come from the shared appearance cache; ids recycled by
+    /// that cache are returned so the server can invalidate them before the new
+    /// bodies go out.
     pub fn hud_from_vm(
         &mut self,
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         client_id: u32,
         previous: Option<&WireHud>,
-    ) -> WireHud {
+    ) -> (WireHud, Vec<u32>) {
         let appid_base = self.next_appid();
-        let refs = &mut self.refs;
-        hud_from_vm_with(vm, resources, client_id, previous, appid_base, &mut |object, kind| {
-            refs.ensure(Table::for_wire_kind(kind), object)
-        })
+        // Resolve the screen refs before borrowing `self` for the overlay sink.
+        // The builder only needs a lookup after that, not the ref allocator.
+        let mut refs_for = HashMap::new();
+        if let Some(screen) = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28) {
+            let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
+            for item in items {
+                if item.tag != 0x29 {
+                    continue;
+                }
+                let object_id = item.data;
+                let Some(class_id) = vm.objects.borrow().get(object_id as usize).map(|slot| slot.class_id) else {
+                    continue;
+                };
+                let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+                let kind = visual_kind(vm, class_id, tag);
+                let (reference, key) = self.refs.ensure(Table::for_wire_kind(kind), object_id);
+                refs_for.insert(object_id, (reference, key));
+            }
+        }
+        let (hud, recycled) = {
+            let mut sink = LiveOverlays { world: self, recycled: Vec::new() };
+            let hud = hud_from_vm_with(
+                vm,
+                resources,
+                client_id,
+                previous,
+                appid_base,
+                &mut |object, _| refs_for.get(&object).copied().unwrap_or((0, 1)),
+                &mut sink,
+            );
+            (hud, sink.recycled)
+        };
+        (hud, recycled)
     }
 
     pub fn player_appid(&self, dir: u8) -> u32 {
