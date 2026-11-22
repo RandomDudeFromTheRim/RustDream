@@ -38,8 +38,6 @@ object not in the DM reference.
 | Zip library object | `DM_ZipFile_Open/Close/Extract/Import/Remove/ClearContents` | absent | missing | rare | M |
 | DMB header robustness | rejects GEN < 222 and LHS > 516, accepts CRLF-converted files, `#!` line | `expect`/`assert` panics on bad input or `\r` (`binary.rs:66-91`) | missing | rare | S |
 | Leading `#` lines vs grid | header skip and grid start agree | `parse_grid`/`parse_grid_runs` skip two lines from byte 0, not `h.base` (`binary.rs:95-97`, `:163-167`) | wrong | rare | S |
-| Gating version for classes | ProtoObjLoad uses compat = RHS when 494 <= GEN <= 514, else LHS | gates on `rhs` (`layout.rs:180-214`) | partial | rare | S |
-| GEN 514/515 class entries | extra u32 after flags and extra id after var_table when compat >= 0x202 | not read (`layout.rs:497-506`), so later fields desync. 514/515 worlds don't load | wrong | SS13 (worlds built with older dm.exe) | S |
 | View and icon_size for GEN < 516 | WorldSettings::Read parses them whenever version > 0xE7 | scans only when `vgen >= 516` (`layout.rs:760`). Older files get 15x15 and 32x32 | wrong | SS13 (old builds) | S |
 | View stored as radius | a u16 view below 0x100 is a radius (square of 2r+1). Otherwise high byte = width, low byte = height | heuristic scan for `00 00 H W FF FF` (`layout.rs:14`) misses the radius form | partial | rare | S |
 | World block read heuristically | fixed field order after map-additional data (see Quick fixes) | view, icon_size, map_format and client script are found by byte scanning | partial | TG (works on the current build only by heuristic) | M |
@@ -51,7 +49,7 @@ object not in the DM reference.
 | String length caps | no cap | 0x40000 per string in discovery (`binary.rs:143,151`), 1<<22 in layout (`layout.rs:340`). Longer strings silently cut the table | wrong | rare | S |
 | Truncated grid | errors on overflow or EOF | `while got < total` spins forever on dup 0 past EOF (`binary.rs:107-113`) | wrong | rare | S |
 | String CRC and ANSI conversion | checks NQCRC at GEN >= 468. Converts non-UTF-8 strings from ANSI to UTF-8 | neither (raw bytes) | missing | SS13 (non-ASCII literals) | M |
-| Class fields dropped | desc, text, maptext id, suffix, verb and proc arrays, flags_hi, id at +0x4A | read and discarded (`layout.rs:381` and nearby) | missing | SS13/client | M |
+| Class fields dropped | maptext id and the maptext width/height/x/y pairs, verb and proc arrays, flags_hi, the extra id, invisibility and mouse_opacity packed in the flags word | read past in `parse_class_generic` (`layout.rs`); desc, text and suffix are applied (probe `classrecord`) | missing | SS13/client | M |
 | Class transform and colour matrix | 6 f32 and 20 f32 per class when the flag bytes are set | sizes skipped, values dropped (`layout.rs:393-399`) | missing | client | M |
 | Large-id built-in overrides (plane, alpha, color, ...) | DD has no fixed class fields for these. They are in override or var lists, flags_hi, or the matrix blocks | overrides are applied generically (`main.rs:2000-2017`). Transform, colour and flags_hi are lost. The RUNTIME-STATUS item is out of date | unverified | client | M |
 | `+0x54` class list | var_overrides id array | read as var_table and used only by the wire defaults (`main.rs:2262`) | partial | client | M |
@@ -138,4 +136,3 @@ typing, and the icon `ExportText` shape TG's `icon2base64` splits.
 - Whether the large-516 `flags_hi`, transform and colour blocks carry `plane`, `alpha`,
   `color` and `blend_mode` class defaults. Probe: a large-id DMB (TG-sized, or flags bit 30)
   with one class setting each, read back with `initial()`.
-- A dm.exe 515 compile to confirm the compat >= 0x202 class fields.

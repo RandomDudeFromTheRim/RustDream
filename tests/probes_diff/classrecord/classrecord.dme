@@ -1,0 +1,3 @@
+#define PROBE "classrecord"
+#include "classrecord.dm"
+#include "../_shared/oracle.dm"

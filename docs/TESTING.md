@@ -44,6 +44,16 @@ compiles it, takes the dd.exe oracle, runs rustyond and compares. Its last line 
 `SUMMARY: checks=… PASS=… FAIL=… N-A=… OTHER=…`; the per-check table is the generated
 `results.tsv` (`pack / case / status / oracle / ours`). Commit only the sources.
 
+### Older DMB versions
+
+dm.exe 516 is the only compiler here, but dd.exe 516 loads worlds built by 514 and 515.
+`run_diff.ps1 -DmbRewrite "<GEN> <LHS> [<RHS>]"` rewrites each compiled probe world with
+`tools/scripts/dmb_rewrite.py` into that version's layout (refusing, as a `REWRITE_SKIP`
+row, when a field has no lossless place) and runs both dd.exe and rustyond on it.
+`python tools/scripts/dmb_versions.py -Probe a,b` runs every layout-changing spec in turn.
+`cargo test` also walks every `.dmb` it finds (probe builds, ../tgstation, `.corpora`,
+which holds real GEN 495 worlds) and checks each walk ends exactly at the cache table.
+
 ## Probe traps
 
 - **ASCII only.** `dm.exe` rejects non-ASCII UTF-8 (Cyrillic, for example) in a `.dme`.

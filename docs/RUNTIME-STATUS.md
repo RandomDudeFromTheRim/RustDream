@@ -118,6 +118,11 @@ VM:
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
   are dropped (a probe needs a DMB with header `rhs >= 516`); glide results assume a
   32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
+- Worlds built by older compilers load through DD's version gates (classes, strings,
+  vars, world block), checked on rewritten 514/515-layout probe worlds and on real GEN 495
+  files, but rustyond still reads past the maptext fields, high flags word, transform and
+  colour matrix of a class record, and DD's GEN-gated appearance quirks (var 0xEB as
+  0xBD above GEN 489) and the root-type pass above GEN 515 aren't modelled.
 - A DMB whose line ends were converted to CRLF is refused with a message; dd.exe converts
   it and loads. An even square compile-time view (`"14x14"`) reads back as a number, while
   dd.exe's loader sets `"WxH"` text for it (from the decompiled loader, not probed).
