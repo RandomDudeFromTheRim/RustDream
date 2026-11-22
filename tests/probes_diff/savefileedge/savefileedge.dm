@@ -123,6 +123,8 @@
 // "savefile is read-only", and the file stays as it was.
 /proc/t19()
 	fdel("tmp/t19.sav")
+	fdel("tmp/t19_bad_000.sav")
+	fdel("tmp/t19_bad_000.txt")
 	text2file("this is not a savefile", "tmp/t19.sav")
 	var/before = length(file("tmp/t19.sav"))
 	var/savefile/F = new("tmp/t19.sav")

@@ -56,6 +56,7 @@ decompiled C in `ghidra/raw/`, so read it first.
 - Verb definitions (`0x0011`) go out at login for `/verb/` procs, categorised or 0x20-flagged procs and compiled class verbs lists; the engine sends them lazily for any proc in a sent appearance's verbs (ServerSendAppearanceMsg -> ServerSendVerbMsg).
 - No dd.exe byte capture of filter records yet; HUD/screen objects keep their pixel offsets in their appearance (unchecked against the source).
 - No live TG Topic href check; the engine-level path is checked by `tests/live/topic_ref.py`.
+- A damaged savefile whose first use is a read (savefileedge T19) is read-only on both engines when no backup exists. When `<name>_bad_000.sav`/`.txt` already exist, dd.exe recovers it (backs it up under the next free number) and later writes succeed, while rustyond stays read-only. Read the engine's recovery condition (`savefile_vm.rs` `resolve_damage`).
 
 ## 0x0026 appearance record review (Sonnet reviewer, 11158cf as merged in a91d10a) — 7 blocking
 1. Boot map records (wire.rs put_visual) send template tails; visual_key ignores tail vars -> atoms differing only in plane/colour/pixel_x share an appid. Build boot records via fill_live_record + live_record_body; key by encoded body.
