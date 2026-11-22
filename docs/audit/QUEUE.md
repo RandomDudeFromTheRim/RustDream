@@ -22,6 +22,9 @@ Station (`build_tg.py LOW_MEMORY`, main at 92e1cc7):
   word since the contributor merge). Check what the wall records carry on the wire against
   dd.exe on the same world, and the eye/vision block.
 
+## Test flakes
+- `byondapi` T45 (a worker thread's blocking `Byond_ThreadSync`, read after `th_wait`) failed once in a full suite run on 2026-11-22 and passed in every run alone and in the next full run. The failing value wasn't kept. If it recurs, keep `results.tsv` and check how the server thread services blocking ThreadSync calls while the world is busy.
+
 ## Client UI messages review (Sonnet reviewer, a91d10a)
 1. SECURITY: ftp()/run()/<< file read any host path (absolute, ..). DD runs a path-safety check (MakeFtpToClientMsg -> ServerCheckPathSafety) and sends nothing on failure. Probe what dd.exe accepts; reject paths resolving outside base_dir. execute.rs queue_file_send, builtins.rs file_bytes.
 2. Sound number conversions wrap; DD saturates: s1 to [-127,127], s2 to [-32767,32767] (repeat, priority, channel, numeric environment). execute.rs sound_fields to_s1.
