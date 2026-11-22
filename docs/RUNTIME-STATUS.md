@@ -169,7 +169,9 @@ VM:
   reuses freed ids and stays below the limit; this VM never frees list or object slots,
   so a long round can pass it, and then refs name the wrong type (TG's `REF()`,
   `IS_NORMAL_LIST`, `GET_TYPEID`, `locate()`). Refs for 64-bit ids need their own design
-  pass that keeps those DM-side parsers working; not started.
+  pass covering both rustyond's ref format and the DM-side code that parses refs (TG's
+  `REF()`, `IS_NORMAL_LIST`, `GET_TYPEID`, `locate()` callers), which may itself change;
+  not started.
 - `json_decode(T, flags)` ignores the flags.
 - `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probes `viscontents`, `vislists`): a
   kept reference to a deleted atom's vis list dies with it (`lists.rs` `kill`): a var
