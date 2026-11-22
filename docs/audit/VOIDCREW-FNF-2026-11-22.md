@@ -1,5 +1,23 @@
 # Voidcrew FNF and movement runtime review
 
+## End-of-session handover
+
+The user reports that runtime errors are now rare, but substantial behavioral
+failures remain. Next session should start from the owning game/runtime source
+and the relevant protocol or implementation evidence, using probes to confirm
+the rule and live testing to verify the actual feature. Passing reduced probes
+does not establish working FNF, movement, sprites or lighting in the full game.
+No further fixes were attempted after this feedback.
+
+Stopped the tracked server on port 25566 at the user's request. Preserved the
+final run locally under
+`logs/handover-2026-11-22-final-session/`: `25566.out`, `25566.err`, the running
+commit in `commit.txt`, recently modified game logs under `game-logs/`, and a
+SHA-256 manifest. The game-log collection covers the preceding three hours,
+so it can include earlier test runs as well as this final session. These raw
+logs are ignored local artifacts and must stay out of git. Start the next
+investigation from this archive before launching another server.
+
 The input is the user's live run on Voidcrew-Mothgen and the stdout retained
 before stopping the tracked server on port 25566. That stdout has 304 rendered
 runtime reports at 25 normalized sites. The UI reported 988 runtimes and 685
