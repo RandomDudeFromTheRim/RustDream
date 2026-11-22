@@ -277,6 +277,16 @@ def main() -> int:
     if not OD_TESTS.is_dir():
         print(f"OpenDream tests not found at {OD_TESTS}", file=sys.stderr)
         return 2
+    if not OURS_EXE.is_file():
+        print(f"{OURS_EXE} missing: run `cargo build --release` first", file=sys.stderr)
+        return 2
+    # The corpus runs the release binary; one older than the sources measures old code.
+    built = OURS_EXE.stat().st_mtime
+    newer = [p for p in (REPO / "src").rglob("*.rs") if p.stat().st_mtime > built]
+    if newer:
+        print(f"WARNING: {OURS_EXE.name} is older than {len(newer)} source file(s) "
+              f"(e.g. {newer[0].relative_to(REPO)}); run `cargo build --release` first",
+              file=sys.stderr, flush=True)
     tests = discover(a.filter)
     oracle = load_oracle()
     rows = []

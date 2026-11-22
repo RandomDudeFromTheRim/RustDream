@@ -78,10 +78,19 @@ visible and the NPC moves, arrow keys move the player one tile with a `LIVE:
 moved` line each, the `Where` verb is listed and answers. With two clients,
 each sees the other's mob and its moves.
 
-Keys differ by design: dd.exe logs the client in with the BYOND account the
-pager is signed in to (both clients get that key, and the second connection
-ends the first), while rustyond does not authenticate and makes each
-connection its own `Guest-<id>`.
+Keys: every DreamSeeker on one machine sends the same machine digest, so
+rustyond keys them all as one `Guest-<computer id>`, and, as on dd.exe, a
+second connection with that key ends the first. dd.exe logs the client in with
+the BYOND account the pager is signed in to, with the same result. To keep two
+clients on one rustyond server, connect the second through `key_relay.py`,
+which rewrites one byte of the login's machine digest so the client gets a
+distinct, stable computer id (each `--salt` 1-255 is its own key):
+
+```bash
+python -I tests/live/key_relay.py 26003 26002 --salt 1 &   # prints the new Guest key
+$S -Action start -Port 26002 -DevTools 9333                # client A, direct
+$S -Action start -Port 26003 -DevTools 9334                # client B, through the relay
+```
 
 Generated files (`live.dmi`, `live.dmb`, `live.rsc`, screenshots, logs) are not
 committed.
