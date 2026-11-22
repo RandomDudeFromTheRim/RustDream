@@ -27,9 +27,10 @@
 //!   An `/image` converts at once, like an atom.
 //! - A snapshot of an obj or mob whose `dir` was changed at runtime, or of an image or
 //!   mutable appearance whose `dir` was assigned at all, gets dir 0 (dd.exe keeps a
-//!   "dir set" bit in the appearance and drops the dir of such overlays). The dir
-//!   argument of `image()` / `new /image()` does not set it; `image(atom)` copies the
-//!   atom's appearance, bit included.
+//!   dir-valid bit in the appearance and drops the dir of such overlays). The dir
+//!   argument of `image()` / `new /image()` sets both the dir-valid and
+//!   preserve-explicit-dir bits, so it survives; `image(atom)` copies the atom's
+//!   appearance, bits included. The low appearance word also tracks the visible bit.
 //! - Indexed writes, `Swap` and growing `len` are runtime errors on an overlays list;
 //!   `Splice(s, e, items...)` cuts `s..e` and appends the converted items, and `Cut`
 //!   and shrinking `len` work as on any list.
@@ -49,8 +50,47 @@ pub(crate) const APPEARANCE: u8 = 0x3A;
 const FLOAT_LAYER: f32 = -1.0;
 const FLOAT_PLANE: f32 = -32767.0;
 
-/// Pseudo var id for dd.exe's "dir was set" appearance bit. Never a real string id.
-const DIR_FLAG: u32 = u32::MAX - 1;
+/// Pseudo var ids for dd.exe's low appearance-word bits. Never real string ids.
+const DIR_VALID_FLAG: u32 = u32::MAX - 1;
+const PRESERVE_DIR_FLAG: u32 = u32::MAX - 2;
+const VISIBLE_FLAG: u32 = u32::MAX - 3;
+
+/// The low bits of an appearance word that the VM tracks for overlays:
+/// `0x4` visible, `0x200` dir-valid, `0x20000` preserve-explicit-dir.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AppearanceBits {
+    pub(crate) visible: bool,
+    pub(crate) dir_valid: bool,
+    pub(crate) preserve_dir: bool,
+}
+
+impl AppearanceBits {
+    fn from_word(word: u32) -> Self {
+        Self {
+            visible: word & 0x4 != 0,
+            dir_valid: word & 0x200 != 0,
+            preserve_dir: word & 0x20000 != 0,
+        }
+    }
+
+    pub(crate) fn word(self) -> u32 {
+        u32::from(self.visible) * 0x4
+            | u32::from(self.dir_valid) * 0x200
+            | u32::from(self.preserve_dir) * 0x20000
+    }
+
+    fn key(self, key: &mut Vec<(u32, u8, u32)>, stored: &mut Vec<(u32, Val)>) {
+        let mut push = |id: u32, set: bool| {
+            if set {
+                key.push((id, 0x2A, 1));
+                stored.push((id, Val::num(1.0)));
+            }
+        };
+        push(VISIBLE_FLAG, self.visible);
+        push(DIR_VALID_FLAG, self.dir_valid);
+        push(PRESERVE_DIR_FLAG, self.preserve_dir);
+    }
+}
 
 /// Vars that assigning `appearance` copies, per the DM reference.
 const APPEARANCE_VARS: &[&str] = &[
@@ -80,16 +120,24 @@ const NUM_DEFAULTS: &[(&str, f32)] = &[
     ("pixel_z", 0.0), ("plane", 0.0), ("vis_flags", 0.0),
 ];
 
-/// The objects carrying dd.exe's "dir set" bit (see the module docs). It lives in
-/// `WorldState`, so it belongs to one VM and the frame-level var write can record it.
+/// The objects carrying dd.exe's low appearance-word bits (see the module docs).
+/// It lives in `WorldState`, so it belongs to one VM and the frame-level var write
+/// can record it.
 pub(crate) struct DirSet {
     dir_id: u32,
     /// Per class: `/image`, `/mutable_appearance` or a subtype.
     image_classes: Vec<bool>,
+    /// Per class: `/mutable_appearance` or a subtype.
+    mutable_classes: Vec<bool>,
     image_class: Option<u32>,
     /// Per class: `/client` or a subtype (`Vm::class_is_client`, `ref()` type 0x05).
     client_classes: Vec<bool>,
-    set: RefCell<HashSet<u32>>,
+    /// `0x200`: a dir was written or an explicit image dir was supplied.
+    dir_valid: RefCell<HashSet<u32>>,
+    /// `0x20000`: an explicit image dir must survive overlay conversion.
+    preserve_dir: RefCell<HashSet<u32>>,
+    /// `0x4`: the object's appearance is visible.
+    visible: RefCell<HashSet<u32>>,
 }
 
 /// Per class: whether it or an ancestor has one of `roots` as its path.
@@ -113,9 +161,15 @@ fn classes_under(class_paths: &[String], class_parents: &[u32], roots: &[&str]) 
 impl DirSet {
     pub(crate) fn new(dir_id: u32, class_paths: &[String], class_parents: &[u32]) -> Self {
         let image_classes = classes_under(class_paths, class_parents, &["/image", "/mutable_appearance"]);
+        let mutable_classes = classes_under(class_paths, class_parents, &["/mutable_appearance"]);
         let client_classes = classes_under(class_paths, class_parents, &["/client"]);
         let image_class = class_paths.iter().position(|p| p == "/image").map(|c| c as u32);
-        Self { dir_id, image_classes, image_class, client_classes, set: RefCell::new(HashSet::new()) }
+        Self {
+            dir_id, image_classes, mutable_classes, image_class, client_classes,
+            dir_valid: RefCell::new(HashSet::new()),
+            preserve_dir: RefCell::new(HashSet::new()),
+            visible: RefCell::new(HashSet::new()),
+        }
     }
 
     /// Whether the class is `/client` or a subtype of it.
@@ -128,6 +182,11 @@ impl DirSet {
         self.image_classes.get(class_id as usize).copied().unwrap_or(false)
     }
 
+    /// Whether the class is `/mutable_appearance` or a subtype.
+    pub(crate) fn is_mutable_class(&self, class_id: u32) -> bool {
+        self.mutable_classes.get(class_id as usize).copied().unwrap_or(false)
+    }
+
     /// The `/image` class itself, if the DMB has one.
     pub(crate) fn image_class(&self) -> Option<u32> {
         self.image_class
@@ -138,9 +197,22 @@ impl DirSet {
         id == self.dir_id
     }
 
+    /// A newly created `/image` has the visible bit; a newly created
+    /// `/mutable_appearance` does not, until it copies an appearance.
+    pub(crate) fn init_image_family(&self, object: u32, class_id: u32) {
+        if !self.is_image_class(class_id) {
+            return;
+        }
+        if self.is_mutable_class(class_id) {
+            self.visible.borrow_mut().remove(&object);
+        } else {
+            self.visible.borrow_mut().insert(object);
+        }
+    }
+
     /// A write of `dir` on `object` (class `class_id`, class tag `tag`): an obj or mob
-    /// gets the bit when its dir changes to a nonzero value, an image-family object
-    /// on every write. Nothing else has an appearance dir bit.
+    /// gets bit `0x200` when its dir changes to a nonzero value, an image-family
+    /// object on every write. A runtime write never sets `0x20000`.
     pub(crate) fn note_write(&self, object: u32, class_id: u32, tag: u8, old: Option<Val>, new: Val) {
         let record = match tag {
             0x08 | 0x09 => old != Some(new) && new.as_f32() != 0.0,
@@ -148,16 +220,38 @@ impl DirSet {
             _ => self.is_image_class(class_id),
         };
         if record {
-            self.set.borrow_mut().insert(object);
+            self.dir_valid.borrow_mut().insert(object);
         }
     }
 
-    fn insert(&self, object: u32) {
-        self.set.borrow_mut().insert(object);
+    /// The `dir` argument of `image()` / `new /image()` sets both dir bits when
+    /// nonzero, and clears both when explicitly zero.
+    pub(crate) fn set_explicit_dir(&self, object: u32, nonzero: bool) {
+        if nonzero {
+            self.dir_valid.borrow_mut().insert(object);
+            self.preserve_dir.borrow_mut().insert(object);
+        } else {
+            self.dir_valid.borrow_mut().remove(&object);
+            self.preserve_dir.borrow_mut().remove(&object);
+        }
     }
 
-    fn contains(&self, object: u32) -> bool {
-        self.set.borrow().contains(&object)
+    pub(crate) fn set_bits(&self, object: u32, bits: AppearanceBits) {
+        let set = |field: &RefCell<HashSet<u32>>, value: bool| {
+            if value { field.borrow_mut().insert(object); }
+            else { field.borrow_mut().remove(&object); }
+        };
+        set(&self.visible, bits.visible);
+        set(&self.dir_valid, bits.dir_valid);
+        set(&self.preserve_dir, bits.preserve_dir);
+    }
+
+    pub(crate) fn bits(&self, object: u32) -> AppearanceBits {
+        AppearanceBits {
+            visible: self.visible.borrow().contains(&object),
+            dir_valid: self.dir_valid.borrow().contains(&object),
+            preserve_dir: self.preserve_dir.borrow().contains(&object),
+        }
     }
 }
 
@@ -257,13 +351,35 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// Whether `source` (an object or an appearance) carries the "dir set" bit.
-    fn source_dir_flag(&self, source: Val) -> bool {
-        match source.tag {
-            0x29 => self.world.dir_set.contains(source.data),
-            APPEARANCE => self.appearances.borrow().entries.get(source.data as usize)
-                .is_some_and(|e| e.get(&DIR_FLAG).is_some()),
-            _ => false,
+    /// The low appearance-word bits of an object or an appearance value. Atoms
+    /// take `0x4` from their compiled class word; image-family objects carry the
+    /// bits in `DirSet` because `new /mutable_appearance()` starts with none.
+    pub(crate) fn appearance_bits(&self, value: Val) -> AppearanceBits {
+        match value.tag {
+            APPEARANCE => self.appearances.borrow().entries.get(value.data as usize)
+                .map(|e| AppearanceBits {
+                    visible: e.get(&VISIBLE_FLAG).is_some(),
+                    dir_valid: e.get(&DIR_VALID_FLAG).is_some(),
+                    preserve_dir: e.get(&PRESERVE_DIR_FLAG).is_some(),
+                })
+                .unwrap_or_default(),
+            0x29 => {
+                let class = self.objects.borrow().get(value.data as usize).map(|slot| slot.class_id);
+                match class {
+                    Some(class) if self.world.dir_set.is_image_class(class) => {
+                        self.world.dir_set.bits(value.data)
+                    }
+                    Some(class) => {
+                        let mut bits = self.world.dir_set.bits(value.data);
+                        bits.visible = self.class_flags_rc.get(class as usize)
+                            .is_some_and(|&word| word & 0x4 != 0);
+                        bits.preserve_dir = false;
+                        bits
+                    }
+                    None => AppearanceBits::default(),
+                }
+            }
+            _ => AppearanceBits::default(),
         }
     }
 
@@ -296,8 +412,9 @@ impl<'a> Vm<'a> {
                 slot.fields.insert(id, v);
             }
         }
-        if with_mutable_extras && self.source_dir_flag(source) {
-            self.world.dir_set.insert(target);
+        if with_mutable_extras {
+            let bits = self.appearance_bits(source);
+            self.world.dir_set.set_bits(target, bits);
         }
     }
 
@@ -323,9 +440,8 @@ impl<'a> Vm<'a> {
                 slot.fields.insert(id, v);
             }
         }
-        if self.source_dir_flag(app) {
-            self.world.dir_set.insert(image);
-        }
+        let bits = self.appearance_bits(app);
+        self.world.dir_set.set_bits(image, bits);
     }
 
     /// Built-in `New` for the image family: `new /mutable_appearance(source)` copies
@@ -358,7 +474,7 @@ impl<'a> Vm<'a> {
     /// Intern an appearance from its var values. Vars at their default are left
     /// out, so the same look from different sources is one appearance; list vars
     /// are keyed and stored by their items, and a matrix by its components.
-    fn intern_appearance(&self, f: &Frame, mut fields: Vec<(u32, Val)>, dir_flag: bool) -> Val {
+    fn intern_appearance(&self, f: &Frame, mut fields: Vec<(u32, Val)>, bits: AppearanceBits) -> Val {
         let ids = self.appearance_var_ids();
         fields.sort_by_key(|(id, _)| *id);
         fields.dedup_by_key(|(id, _)| *id);
@@ -407,10 +523,7 @@ impl<'a> Vm<'a> {
             key.push((id, v.tag, v.data));
             stored.push((id, v));
         }
-        if dir_flag {
-            key.push((DIR_FLAG, 0x2A, 1));
-            stored.push((DIR_FLAG, Val::num(1.0)));
-        }
+        bits.key(&mut key, &mut stored);
         if let Some(&id) = self.appearances.borrow().index.get(&key) {
             return Val { tag: APPEARANCE, data: id };
         }
@@ -439,7 +552,8 @@ impl<'a> Vm<'a> {
         if let Some(object) = object {
             self.appearances.borrow_mut().converting.push(object);
         }
-        let value = self.intern_appearance(f, fields, self.source_dir_flag(owner));
+        let bits = self.appearance_bits(owner);
+        let value = self.intern_appearance(f, fields, bits);
         if object.is_some() {
             self.appearances.borrow_mut().converting.pop();
         }
@@ -455,7 +569,10 @@ impl<'a> Vm<'a> {
                     .map(|v| (id, v))
             })
             .collect();
-        self.intern_appearance(f, fields, false)
+        let bits = AppearanceBits::from_word(
+            self.class_flags_rc.get(class as usize).copied().unwrap_or(0),
+        );
+        self.intern_appearance(f, fields, bits)
     }
 
     /// `x.appearance = value`.
@@ -507,25 +624,33 @@ impl<'a> Vm<'a> {
             (ids.layer, Val::num(FLOAT_LAYER)),
             (ids.plane, Val::num(FLOAT_PLANE)),
         ];
+        // A value with no source appearance has no VM-side low bits. dd.exe's
+        // wire layer gives such appearances a default visible bit, but they are
+        // equal to source-less mutable appearances here (overlays T22).
         let raw = match v.tag {
             APPEARANCE => v,
-            0x06 => self.intern_appearance(f, floating(ids.icon_state, v), false),
-            0x0c | 0x27 | super::icons::PIXELS => self.intern_appearance(f, floating(ids.icon, v), false),
-            0x29 if self.is_icon(v) => self.intern_appearance(f, floating(ids.icon, v), false),
+            0x06 => self.intern_appearance(f, floating(ids.icon_state, v), AppearanceBits::default()),
+            0x0c | 0x27 | super::icons::PIXELS => self.intern_appearance(f, floating(ids.icon, v), AppearanceBits::default()),
+            0x29 if self.is_icon(v) => self.intern_appearance(f, floating(ids.icon, v), AppearanceBits::default()),
             0x29 if self.has_appearance_var(f, v) => self.read_appearance(f, v),
             0x08..=0x0B | 0x20 => self.prototype_appearance(f, v.data),
             _ => return (Val::null(), Val::null()),
         };
-        if !self.source_dir_flag(raw) {
+        let bits = self.appearance_bits(raw);
+        // Explicit image dirs are kept; a dir set at runtime is cleared on the
+        // way into overlays. Only 0x200 is cleared; 0x20000 and 0x4 remain.
+        if !bits.dir_valid || bits.preserve_dir {
             return (raw, raw);
         }
+        let meta = |id: u32| matches!(id, DIR_VALID_FLAG | PRESERVE_DIR_FLAG | VISIBLE_FLAG);
         let mut fields: Vec<(u32, Val)> = self.appearances.borrow().entries
             .get(raw.data as usize)
-            .map(|e| e.entries().filter(|(id, _)| *id != DIR_FLAG).collect())
+            .map(|e| e.entries().filter(|(id, _)| !meta(*id)).collect())
             .unwrap_or_default();
         fields.retain(|(id, _)| *id != ids.dir);
         fields.push((ids.dir, Val::num(0.0)));
-        (self.intern_appearance(f, fields, true), raw)
+        let stripped = AppearanceBits { dir_valid: false, ..bits };
+        (self.intern_appearance(f, fields, stripped), raw)
     }
 
     /// The overlay entries `v` gives: one per item of a list, else one.

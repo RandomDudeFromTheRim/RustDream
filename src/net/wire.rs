@@ -17,7 +17,7 @@ use super::resource::res_id;
 use super::server::ResourceFile;
 use super::world;
 use crate::format::MobVision;
-use crate::runtime::{class_default_value, Val, Vm, APPEARANCE};
+use crate::runtime::{class_default_value, AppearanceBits, Val, Vm, APPEARANCE};
 
 pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
@@ -2253,14 +2253,18 @@ fn layered_ids(
     Layered { over, under }
 }
 
-/// The appearance word (the u32 after `dir`) of an overlay or underlay appearance:
-/// `appearance_flags` in bits 21 and up, above the low bits a default appearance
-/// has. DD sends overlays with no low bits (`overlaywire` pins this down); the
-/// visible bit 0x4 belongs to atoms, not appearance values. TILE_MOVER (0x800)
-/// does not fit; it travels in the variable tail (ServerSendAppearanceMsg,
+/// The `appearance_flags` part of an appearance value's word: bits 21 and up.
+/// The low bits (visible, dir-valid, preserve-explicit-dir) come from the VM's
+/// `AppearanceBits`, because dd.exe copies them from an overlay's source; a
+/// source-less appearance has none. TILE_MOVER (0x800) does not
+/// fit; it travels in the variable tail (ServerSendAppearanceMsg,
 /// MakeProtoObjAppearance).
 fn overlay_word(appearance_flags: u32) -> u32 {
     (appearance_flags & 0x7ff) << 21
+}
+
+fn appearance_word(appearance_flags: u32, bits: AppearanceBits) -> u32 {
+    overlay_word(appearance_flags) | bits.word()
 }
 
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
@@ -2292,7 +2296,7 @@ fn appearance_value_body(
     // DD writes any negative (floating) layer as -1; the client resolves it.
     record.layer = num("layer").unwrap_or(-1.0);
     let flags = num("appearance_flags").map_or(0, |v| v as u32);
-    record.word = overlay_word(flags);
+    record.word = appearance_word(flags, vm.appearance_bits(value));
     let v = &mut record.vars;
     v.invisibility = num("invisibility").map_or(0, |n| clamp_i8(n) as u8);
     v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"].map(|n| num(n).map_or(0, clamp_i16));
@@ -3998,8 +4002,7 @@ mod tests {
 
     #[test]
     fn overlay_word_carries_appearance_flags() {
-        // RESET_COLOR | KEEP_TOGETHER. DD sends appearance values with no low
-        // bits at all (overlaywire pins this down).
+        // RESET_COLOR | KEEP_TOGETHER, in the high flags part of the word.
         assert_eq!(overlay_word(2 | 32), 0x0440_0000);
         // TILE_BOUND | PIXEL_SCALE | LONG_GLIDE: the stock TG mob word's high bits.
         assert_eq!(overlay_word(0x301) & !0x1f_ffff, 0x6020_0000);
@@ -4023,6 +4026,21 @@ mod tests {
         r.take(8).unwrap();
         assert_eq!(r.u8(), Some(DIR_SOUTH));
         assert_eq!(r.u32le(), Some(0x0440_0000));
+    }
+
+    #[test]
+    fn appearance_word_carries_overlay_dir_metadata() {
+        // The minimal decal reproduction: an explicit `image(..., dir = 4)`
+        // becomes an overlay with visible, dir-valid and preserve-explicit-dir.
+        let explicit = AppearanceBits { visible: true, dir_valid: true, preserve_dir: true };
+        assert_eq!(appearance_word(0, explicit), 0x0002_0204);
+        assert_eq!(appearance_word(2 | 32, explicit), 0x0442_0204);
+        // A runtime dir write has 0x200 but not 0x20000; stripping clears 0x200.
+        let runtime = AppearanceBits { visible: true, dir_valid: true, preserve_dir: false };
+        assert_eq!(appearance_word(0, runtime), 0x0000_0204);
+        assert_eq!(appearance_word(0, AppearanceBits { dir_valid: false, ..runtime }), 0x4);
+        // A default mutable-appearance overlay has no low bits.
+        assert_eq!(appearance_word(0, AppearanceBits::default()), 0);
     }
 
     /// A filter object for `filter_slots`: numbers and RGBA colour words by name.

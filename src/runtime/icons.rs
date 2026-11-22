@@ -592,6 +592,7 @@ fn blend_pixel(dst: Pixel, src: Pixel, mode: u8) -> Pixel {
 
 /// The parameters of `image()` and `new /image()`, in order.
 const IMAGE_ARGS: [&str; 7] = ["icon", "loc", "icon_state", "layer", "dir", "pixel_x", "pixel_y"];
+const IMAGE_DIR_ARG: usize = 4;
 
 impl Vm<'_> {
     pub(crate) fn is_icon(&self, value: Val) -> bool {
@@ -748,20 +749,25 @@ impl Vm<'_> {
     /// the source: the image takes its whole appearance, then the explicit
     /// icon_state, layer, dir and pixel arguments (dd.exe, the DM reference).
     fn image_take_source(&self, f: &Frame, image: u32, values: &[Option<Val>; 7]) {
-        let Some(source) = values[0] else { return };
-        let is_source = source.tag == super::appearance::APPEARANCE
-            || (source.tag == 0x29 && self.has_appearance_var(f, source));
-        if !is_source {
-            return;
-        }
-        self.image_from_appearance(f, image, source);
-        let explicit: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate().skip(2)
-            .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
-            .collect();
-        if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
-            for (id, value) in explicit {
-                slot.fields.insert(id, value);
+        if let Some(source) = values[0] {
+            let is_source = source.tag == super::appearance::APPEARANCE
+                || (source.tag == 0x29 && self.has_appearance_var(f, source));
+            if is_source {
+                self.image_from_appearance(f, image, source);
+                let explicit: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate().skip(2)
+                    .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
+                    .collect();
+                if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
+                    for (id, value) in explicit {
+                        slot.fields.insert(id, value);
+                    }
+                }
             }
+        }
+        // An explicit dir sets both bits, even when there was no appearance
+        // source. A dir of 0 clears them (maybe_GetObjItile).
+        if let Some(dir) = values[IMAGE_DIR_ARG] {
+            self.world.dir_set.set_explicit_dir(image, dir.as_f32() != 0.0);
         }
     }
 
@@ -850,6 +856,7 @@ impl Vm<'_> {
         let id = objects.len() as u32;
         objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
         drop(objects);
+        f.world.dir_set.init_image_family(id, class_id);
         self.image_take_source(f, id, &values);
         Ok(Val::object(id))
     }
