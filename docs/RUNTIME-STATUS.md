@@ -162,9 +162,14 @@ VM:
   0x0d, datum and `/icon` 0x21, list 0x0f, alist 0x55, filter 0x53) and its reader:
   `locate()` and a Topic href's hsrc resolve any live typed ref and give null for a
   dead one. The ids are rustyond's own: one object table for every kind (dd.exe has
-  one per kind), and list and object slots are never reused, so a long round can pass
-  id 0x1000000, where the 32-bit `type << 24 | id` (dd.exe's format too) spills into
-  the type byte; dd.exe reuses freed ids and stays below it.
+  one per kind).
+- Ref ids past 0xFFFFFF: the engine's ref format has a 24-bit id field. It prints
+  `[0x` + hex of the 32-bit `type << 24 | id` + `]` (StringEditor::AddRef), so past
+  0xFFFFFF the OR spills into the type byte, and rustyond does exactly the same. dd.exe
+  reuses freed ids and stays below the limit; this VM never frees list or object slots,
+  so a long round can pass it, and then refs name the wrong type (TG's `REF()`,
+  `IS_NORMAL_LIST`, `GET_TYPEID`, `locate()`). Refs for 64-bit ids need their own design
+  pass that keeps those DM-side parsers working; not started.
 - `json_decode(T, flags)` ignores the flags.
 - `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probes `viscontents`, `vislists`): a
   kept reference to a deleted atom's vis list dies with it (`lists.rs` `kill`): a var
