@@ -1,0 +1,3 @@
+#define PROBE "implicitistype"
+#include "implicitistype.dm"
+#include "../_shared/oracle.dm"

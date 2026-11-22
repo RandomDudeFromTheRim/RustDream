@@ -2,11 +2,11 @@
 
 Scope: every s2c and c2s message DreamDaemon 516.1667 builds or dispatches, against `src/net/`
 (plus the VM producers in `runtime/execute.rs`, `runtime/client.rs`, `main.rs`). Read:
-`byond-re/ghidra/annotated/net/` (`ServerSideLink::HandleMsg`, `Server_DispatchLinkMsg`,
+`byond-re/ghidra/raw/byondcore.dll/` through `tools/decomp.py get`: `subsys_net` (`ServerSideLink::HandleMsg`, `Server_DispatchLinkMsg`,
 `ServerHandleClientMsg`, `ServerHandleKeyMsg`, `ServerSendClientFlags`, `Login_*`, `CheckBans*`,
 `Login_KickDuplicateKey`, `ServerSend*`, `BroadcastWorldName`, `ClientSocket::Shutdown`),
-`annotated/interp/` (`ServerMakeSoundMsg`, `Link_FinishLogin`, `Server_SendMobResync`, the
-`maybe_ServerSendMsg_*` builders), `annotated/appearance/ClientSendGarbageAppearances`,
+`subsys_interp` (`ServerMakeSoundMsg`, `Link_FinishLogin`, `Server_SendMobResync`, the
+`maybe_ServerSendMsg_*` builders), `subsys_appearance` `ClientSendGarbageAppearances`,
 `notes/_inherited/symbols-net-*.txt`, Fugue `proto/`, `net/session.cpp`, `model/world.cpp`,
 `model/prompt.h`, `app/choicefetches.h`, and `docs/NETWORK-TODO.md`. No captures folder exists
 in `byond-re`.
