@@ -2285,26 +2285,6 @@ pub fn atom_record_body(
     role: AtomRole,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
-    let missed = vm.icon_store.missed_ordinals();
-    let body = build_atom_record(vm, resources, object_id, appid, role, sink);
-    // A map record is kept until the atom changes again, so one that named a
-    // run-time icon before it had an ordinal is rebuilt on the next journal
-    // flush, after the declaration numbered it. Screen records and the own
-    // mob are rebuilt and compared on every pass already.
-    if role == AtomRole::Map && vm.icon_store.missed_ordinals() != missed {
-        vm.world.note_mutation(crate::runtime::MapMutation::Visual(object_id));
-    }
-    body
-}
-
-fn build_atom_record(
-    vm: &Vm<'_>,
-    resources: &[ResourceFile],
-    object_id: u32,
-    appid: u32,
-    role: AtomRole,
-    sink: &mut dyn OverlaySink,
-) -> Option<Vec<u8>> {
     let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
     let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);

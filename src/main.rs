@@ -638,7 +638,6 @@ fn sync_client_views(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
-    server.declare_vm_resources(vm);
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
         if let Some(target) = client_view_target(vm, client_id) {
@@ -655,7 +654,6 @@ fn refresh_client_huds(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
-    server.declare_vm_resources(vm);
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
@@ -1060,10 +1058,14 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// Apply VM map/appearance mutations to the long-lived wire scene. This is the
 /// only path that patches geometry after boot; it never rescans the VM into a
 /// full `WireWorld`.
+///
+/// Every network pass starts here or in `flush_outbound` (the login path
+/// declares on its own first), and both start by declaring the run-time icons
+/// the VM queued when it assigned them (`Vm::appearance_icon`), so no build in
+/// the pass names one without an ordinal. Only a build that converts an icon
+/// itself can still miss; a map record built so is journaled again
+/// (`net::server::map_body`) and rebuilt here once, after a second declaration.
 fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
-    // A record built naming a run-time icon not yet numbered queues it and
-    // journals the atom again (`net::wire::atom_record_body`): declare and
-    // rebuild once, so the record goes out with its icon this flush.
     for _ in 0..2 {
         server.declare_vm_resources(vm);
         let mutations = vm.take_map_mutations();
@@ -1094,8 +1096,7 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
-    // Animation bodies and stat rows can name run-time icons too; some callers
-    // flush with no map flush before.
+    // Opens a network pass when no map flush ran first (`flush_map_mutations`).
     server.declare_vm_resources(vm);
     // After the map flush, so the clients hold the records the frames name.
     server.send_animations(vm, vm.take_animations());

@@ -1328,7 +1328,30 @@ fn stat_frame_body(c: &mut Client, world: Option<&WireWorld>, frame: &crate::run
 /// values not yet on the scene interned into `world` first (once per value). Ids
 /// that interning recycled from another body are pushed to `recycled`, so the
 /// caller can make clients take them again.
+///
+/// The scene keeps a map record until the atom changes again. Run-time icons
+/// are declared at the start of each network pass, so a record can name one
+/// without an ordinal only when this build converted the icon itself; such a
+/// record is journaled again and rebuilt after the next declaration
+/// (`flush_map_mutations`). `snapshot` builds (animation steps, built from
+/// recorded fields) are not.
 fn map_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    world: &mut WireWorld,
+    object: u32,
+    appid: u32,
+    recycled: &mut Vec<u32>,
+) -> Option<Vec<u8>> {
+    let missed = vm.icon_store.missed_ordinals();
+    let body = map_body_snapshot(vm, resources, world, object, appid, recycled);
+    if vm.icon_store.missed_ordinals() != missed {
+        vm.world.note_mutation(MapMutation::Visual(object));
+    }
+    body
+}
+
+fn map_body_snapshot(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     world: &mut WireWorld,
@@ -1355,6 +1378,34 @@ fn screen_body(
     let body = screen_appearance_body(vm, resources, object, &mut sink);
     recycled.append(&mut sink.recycled);
     body
+}
+
+/// `RUSTYOND_WIRE_LOG=hud`: every 500 per-client HUD refreshes, the mean time
+/// spent on the screen fingerprint and on rebuilds, and how many were skipped.
+fn hud_timing(fingerprint: Duration, build: Option<Duration>) {
+    use std::cell::Cell;
+    thread_local! {
+        static SUMS: Cell<(u32, u32, Duration, Duration)> = const { Cell::new((0, 0, Duration::ZERO, Duration::ZERO)) };
+    }
+    SUMS.with(|sums| {
+        let (mut n, mut builds, mut fp, mut b) = sums.get();
+        n += 1;
+        fp += fingerprint;
+        if let Some(build) = build {
+            builds += 1;
+            b += build;
+        }
+        if n == 500 {
+            eprintln!(
+                "[hud] {n} refreshes: fingerprint {:.1} us each; {builds} rebuilds, {:.1} us each; {} skipped",
+                fp.as_secs_f64() * 1e6 / f64::from(n),
+                if builds == 0 { 0.0 } else { b.as_secs_f64() * 1e6 / f64::from(builds) },
+                n - builds,
+            );
+            (n, builds, fp, b) = (0, 0, Duration::ZERO, Duration::ZERO);
+        }
+        sums.set((n, builds, fp, b));
+    });
 }
 
 fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
@@ -1694,15 +1745,24 @@ impl Server {
         let Some(world) = self.world.as_mut() else { return false };
         // Rebuilding walks every screen atom and its overlays; skip it while
         // nothing the snapshot is built from changed.
+        let timing = crate::net::trace("hud").then(Instant::now);
         let fingerprint = super::wire::hud_fingerprint(vm, client_id);
+        let fingerprinted = timing.map(|t| t.elapsed());
         if self.clients[idx].hud.is_some() && fingerprint.is_some()
             && self.clients[idx].hud_fingerprint == fingerprint
         {
+            if let Some(spent) = fingerprinted {
+                hud_timing(spent, None);
+            }
             return true;
         }
         let previous = self.clients[idx].hud.as_ref();
         let missed = vm.icon_store.missed_ordinals();
+        let built = Instant::now();
         let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous);
+        if let Some(spent) = fingerprinted {
+            hud_timing(spent, Some(built.elapsed()));
+        }
         self.clients[idx].hud_fingerprint = fingerprint
             .filter(|_| vm.icon_store.missed_ordinals() == missed);
         for id in recycled {
@@ -2613,7 +2673,7 @@ impl Server {
                 let body = if on_hud {
                     screen_body(vm, &config.resources, world, object, &mut fresh)
                 } else {
-                    map_body(vm, &config.resources, world, object, 0, &mut fresh)
+                    map_body_snapshot(vm, &config.resources, world, object, 0, &mut fresh)
                 };
                 if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
                     slot.fields = saved;

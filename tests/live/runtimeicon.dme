@@ -55,6 +55,9 @@
 	..()
 	loc = locate(5, 5, 1)
 	new /mob/legs(locate(5, 6, 1))
+	// A client image with a run-time icon made now: the icon must reach the
+	// client in the same pass as the image.
+	client.images += image(masked("box"), locate(4, 4, 1))
 	world.log << "RUNTIMEICON: login at [x],[y],[z]"
 	spawn(3)
 		var/obj/box/B = new(locate(6, 5, 1))
