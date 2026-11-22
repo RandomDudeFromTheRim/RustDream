@@ -2,9 +2,10 @@
 
 Open items found after the parity push merged: two live observations on served TG, two
 independent branch reviews, and source re-verification of the fixers that relied on dd.exe
-probes. Each item names its evidence. Before fixing, read the decompiled function (or the
-annotated export) for the rule, then confirm with one probe; many items say "probe" because
-their function body is not yet in byond-re's annotated corpus.
+probes. Each item names its evidence. Before fixing, read the decompiled function for the
+rule, then confirm with one probe (`docs/FAITHFULNESS.md`). Items that say "probe" were
+written when only the annotated subset of byond-re existed; every function now has
+decompiled C in `ghidra/raw/`, so read it first.
 
 ## Live, served TG on the integrated build (top priority)
 - The whole map is washed out white, as if fully lit. Likely TG's lighting planes: plane
@@ -46,13 +47,10 @@ their function body is not yet in byond-re's annotated corpus.
 
 ## World/map re-verification
 - step_away / walk_away max 0 -> world-derived value (probably world.view+1?), rustyond hardcodes 5. Probe with world.view = 7.
-- Most world/map helpers absent from the corpus: probe-only until the corpus is extended (view family first).
+- Most world/map helpers were implemented from probes; read their source (view family first, `vision.rs` line of sight and lighting).
 
 ## Dispatch bug (network integrator)
 - A type declaring `proc/x` and overriding it later on the same type: dd.exe uses the last definition, rustyond the first (TG markings_bodypart_overlay.dm get_accessory; 40 [crash] lines at boot).
-
-## Docs
-- Add the source/docs/probe split to docs/FAITHFULNESS.md.
 
 ## 0x0026 appearance record review (Sonnet reviewer, 11158cf as merged in a91d10a) — 7 blocking
 1. Boot map records (wire.rs put_visual) send template tails; visual_key ignores tail vars -> atoms differing only in plane/colour/pixel_x share an appid. Build boot records via fill_live_record + live_record_body; key by encoded body.

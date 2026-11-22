@@ -134,16 +134,21 @@ The first suite run after that regenerates everything from dd.exe.
 
 ## Look things up before probing
 
-1. **The DM reference** documents almost every built-in and most quirks. It's a behavioural
+Source says what a function does in general, docs what it is supposed to do, a probe what
+it does for one input. Rules come from the source; probes confirm them
+(`docs/FAITHFULNESS.md`).
+
+1. **The byond-re decompilation** (`..\byond-re\ghidra\raw\`, every function) gives the
+   rule: every case, default and gate. Its README has the clean-room rules: behaviour only,
+   never code. Send a source-reader subagent for more than a few functions.
+2. **The DM reference** documents almost every built-in and most quirks. It's a behavioural
    description, so no clean-room handling is needed. Read it in place, never copy it in:
    `python tools/scripts/dmref.py /list/proc/Insert` (`-l /list/proc`, `-s "phrase"`).
-2. **OpenDream** (`..\OpenDream`, MIT) is a second DM implementation. It's useful for how a
-   type works, but check its behaviour against dd.exe.
-3. **dd.exe** settles anything the reference leaves open: write a probe under
-   `tests/probes_diff/<name>/<name>.dme` and run `run_diff.ps1 -Probe <name>`.
-
-`byond-re` (decompilation notes) has clean-room rules in its README: behaviour only, never
-code.
+3. **OpenDream** (`..\OpenDream`, MIT) is a second DM implementation. It's useful for how a
+   type works, but check its behaviour against the source or dd.exe.
+4. **dd.exe** confirms the rule with one or two checks aimed at the cases the source
+   branches on: write a probe under `tests/probes_diff/<name>/<name>.dme` and run
+   `run_diff.ps1 -Probe <name>`. It is not how a rule is found.
 
 ## Line endings
 

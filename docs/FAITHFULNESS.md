@@ -4,16 +4,37 @@ rustyond reproduces BYOND's runtime semantics. Every behaviour is justified by e
 not intuition. When evidence is missing, read the reference, decode the DMB or run the
 oracle; never add a fallback in its place.
 
-## Evidence, highest first
+## Evidence: source, docs, probe
 
-1. **The DM reference and on-disk sources** (`docs/MATERIALS.md`):
-   `python tools/scripts/dmref.py <entry>`, OpenDream (check it against dd.exe), and the
-   `..\byond-re` decompilation notes (behaviour only, never code).
-2. **Real `.dmb` bytes.** The format is the spec (`docs/dmb-format.md`). Diff two DMBs that
-   differ in exactly one construct; that is how `set waitfor`'s flag bit 0x04 was found.
-3. **The `dd.exe` oracle** settles what the above leave open: a probe under
-   `tests/probes_diff/` (`docs/TESTING.md`).
-4. **Guessing is forbidden.** If a behaviour isn't established, list it under "Known gaps"
+The three sources answer different questions:
+
+- **Source** (the decompiled engine): what a function does, in general: every case it
+  treats differently, every default and gate.
+- **Docs** (the DM reference): what it is supposed to do, in general.
+- **Probe** (dd.exe): what it does for one given input.
+
+A probe checks only the cases someone thought to write. It cannot show which inputs the
+engine handles differently, so a rule built from probes alone is right where it was tested
+and wrong wherever nobody wrote a case. Across a runtime that adds up to many mostly-right
+functions with bugs in the minority of inputs. Probes are unit tests, not a way to
+reverse-engineer. Work in this order:
+
+1. **Read the source for the rule.** `..\byond-re\ghidra\raw\<program>\<entry>.c` has the
+   decompiled C of every function of the four 516.1667 binaries (`INDEX.tsv` maps names);
+   `python tools/decomp.py get <addr|name>`, run in byond-re, annotates one on demand. No
+   function lacks a body. Clean room: write behaviour in your own words, never code (the
+   byond-re README). For more than a few functions, send a source-reader subagent.
+2. **Read the docs** for intent and naming: `python tools/scripts/dmref.py <entry>`, and
+   OpenDream (`docs/MATERIALS.md`), checked against the source or dd.exe.
+3. **Real `.dmb` bytes** for the compiled side. The format is the spec
+   (`docs/dmb-format.md`). Diff two DMBs that differ in exactly one construct; that is how
+   `set waitfor`'s flag bit 0x04 was found.
+4. **Probe to confirm** the rule the source gave, one or two checks aimed at the cases the
+   source branches on, under `tests/probes_diff/` (`docs/TESTING.md`). A probe sweep to
+   discover a rule is the wrong tool; a brief never names "dd.exe settles it" as the
+   method. Where only a probe established a rule, say so where the rule is written (the
+   module doc or the audit row) so it gets read against the source.
+5. **Guessing is forbidden.** If a behaviour isn't established, list it under "Known gaps"
    in `docs/RUNTIME-STATUS.md` and go find out; don't ship a heuristic.
 
 ## Rules
