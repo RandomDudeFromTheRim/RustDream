@@ -3,6 +3,7 @@
 mod binary;
 mod bytecode;
 mod commands;
+mod profiler;
 mod force_route;
 mod lifecycle;
 mod format;
@@ -457,6 +458,7 @@ fn dispatch_topics(
     topics: Vec<net::server::TopicInvocation>,
     server: &net::server::Server,
 ) {
+    let _stage = profiler::stage("topic execution");
     for topic in topics {
         let Some(client_id) = server.vm_client_for(topic.connection) else {
             eprintln!("[topic] connection={} has no VM client", topic.connection);
@@ -515,12 +517,14 @@ fn run_commands(
     }
     let started = serve_timing_enabled().then(std::time::Instant::now);
     let count = ready.len();
+    let execution = profiler::stage("command execution");
     for command in ready {
         match command {
             commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
             commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
         }
     }
+    drop(execution);
     vm.drain();
     if let Some(started) = started {
         eprintln!("[serve-stage] commands={count} elapsed_us={}", started.elapsed().as_micros());
@@ -652,6 +656,7 @@ fn sync_client_views(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
+    let _stage = profiler::stage("client views");
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
         if let Some(target) = client_view_target(vm, client_id) {
@@ -668,6 +673,7 @@ fn refresh_client_huds(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
+    let _stage = profiler::stage("HUD");
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
@@ -897,6 +903,7 @@ fn dispatch_mouse(
     server: &net::server::Server,
     hover: &mut HashMap<u64, HoverState>,
 ) {
+    let _stage = profiler::stage("mouse execution");
     for invocation in mouse {
         let Some(client_id) = server.vm_client_for(invocation.connection) else {
             hover.remove(&invocation.connection);
@@ -1005,6 +1012,7 @@ fn dispatch_mouse_ext(
     calls: Vec<net::server::MouseExtInvocation>,
     server: &net::server::Server,
 ) {
+    let _stage = profiler::stage("extended mouse execution");
     for invocation in calls {
         let Some(client_id) = server.vm_client_for(invocation.connection) else {
             continue;
@@ -1042,6 +1050,7 @@ fn dispatch_mouse_ext(
 /// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
+    let _stage = profiler::stage("outbound verb updates");
     let updates = vm.take_verb_updates();
     if updates.is_empty() {
         return;
@@ -1080,6 +1089,7 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// itself can still miss; a map record built so is journaled again
 /// (`net::server::map_body`) and rebuilt here once, after a second declaration.
 fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
+    let _stage = profiler::stage("map mutations");
     for _ in 0..2 {
         server.declare_vm_resources(vm);
         let mutations = vm.take_map_mutations();
@@ -1110,6 +1120,7 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    let _stage = profiler::stage("outbound messages");
     // Opens a network pass when no map flush ran first (`flush_map_mutations`).
     server.declare_vm_resources(vm);
     // After the map flush, so the clients hold the records the frames name.
@@ -3613,6 +3624,7 @@ fn run() {
                 // journaled and rebase that same wire scene in place.
                 let mut commands = commands::CommandQueue::default();
                 commands.enable_timing(serve_timing_enabled());
+                let mut capture = profiler::Control::from_env(vm.proc_paths);
                 let mut previous_poll = std::time::Instant::now();
                 // VM and map-send time since the current tick began, for
                 // `world.cpu` and `world.map_cpu`.
@@ -3628,6 +3640,13 @@ fn run() {
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
                 loop {
+                    if let Some(capture) = &mut capture {
+                        let was_active = profiler::active();
+                        capture.poll(vm.now.get());
+                        if !was_active && profiler::active() {
+                            previous_poll = std::time::Instant::now();
+                        }
+                    }
                     // One VM tick per `world.tick_lag` (deciseconds), read each
                     // time because DM code may change `world.fps` at runtime.
                     let tick_interval = std::time::Duration::from_secs_f64(
@@ -3636,14 +3655,20 @@ fn run() {
                     let wait = tick_interval
                         .saturating_sub(last_tick.elapsed())
                         .min(std::time::Duration::from_millis(10));
-                    if serve_timing_enabled() {
+                    if serve_timing_enabled() || profiler::active() {
                         let gap = previous_poll.elapsed();
-                        if gap.as_millis() >= 100 {
+                        if profiler::active() {
+                            profiler::record("poll gap", gap);
+                        }
+                        if serve_timing_enabled() && gap.as_millis() >= 100 {
                             eprintln!("[serve-lag] tick={} poll_gap_us={} tick_lag={}", vm.now.get(), gap.as_micros(), vm.world.tick_lag.get());
                         }
                         previous_poll = std::time::Instant::now();
                     }
-                    if let Err(e) = server.poll(wait) {
+                    let network_poll = profiler::stage("network poll (includes wait)");
+                    let poll_result = server.poll(wait);
+                    drop(network_poll);
+                    if let Err(e) = poll_result {
                         eprintln!("[net] server error: {e}");
                         break;
                     }
@@ -3667,17 +3692,23 @@ fn run() {
                         map_busy = std::time::Duration::ZERO;
                         last_tick = std::time::Instant::now();
                         vm.advance_tick();
+                        if profiler::active() {
+                            profiler::set_tick(vm.now.get());
+                        }
+                        let _tick_work = profiler::stage("tick work");
                         commands.new_tick();
                         let vm_started = serve_timing_enabled().then(std::time::Instant::now);
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         let ready = commands.take_ready();
                         run_commands(&vm, &mut server, ready);
+                        let world_work = profiler::stage("world tick and client Stat");
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
                         vm.set_stat_ready(server.stat_ready_clients());
                         vm.run_stat_cycles();
+                        drop(world_work);
                         if let Some(started) = vm_started && started.elapsed().as_millis() >= 100 {
                             eprintln!("[serve-stage] tick={} vm_us={}", vm.now.get(), started.elapsed().as_micros());
                         }
@@ -3813,6 +3844,9 @@ fn run() {
                         };
                         let connection = command.connection();
                         if !commands.push(command, instant) {
+                            if profiler::active() {
+                                profiler::command_dropped();
+                            }
                             eprintln!(
                                 "[rustyond] connection={connection}: more than {} commands waiting; command dropped",
                                 commands::MAX_BACKLOG
@@ -3855,6 +3889,9 @@ fn run() {
                         flush_outbound(&mut server, &vm);
                     }
                     busy += work_started.elapsed();
+                }
+                if let Some(capture) = capture {
+                    capture.shutdown();
                 }
                 return;
             }

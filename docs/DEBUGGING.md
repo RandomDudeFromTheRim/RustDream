@@ -59,6 +59,7 @@ Set to any value to enable unless noted.
 | Variable | Effect |
 |---|---|
 | `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`) and self (`[proself]`) time and per-opcode time (`[profop]`, `[proftarget]`), printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, at MC init, and with the memory log. Roughly doubles run time. |
+| `RUSTYOND_CAPTURE_FLAG` | [Live round profiler](PROFILER.md) with sampled DM call trees, serve timings, optional game-flow trace, and a local HTML report. |
 | `RUSTYOND_MEM_LOG` | Periodic `[mem]` lines: object/list/field counts and the top classes. |
 | `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot), `hud` (every 500 per-client HUD refreshes: mean fingerprint and rebuild time, skips). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |
 | `RUSTYOND_FORCE_DEBUG` | Extra output from the Voidcrew `--force-weird-route` path. |

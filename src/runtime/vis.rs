@@ -69,6 +69,10 @@ impl VisIndex {
         self.contents.get(&holder).copied()
     }
 
+    pub(crate) fn locs_list(&self, atom: u32) -> Option<u32> {
+        self.locs.get(&atom).copied()
+    }
+
     /// Holders whose `vis_contents` changed since the last call, in id order.
     pub(crate) fn take_dirty(&mut self) -> Vec<u32> {
         let mut out: Vec<u32> = self.dirty.drain().collect();

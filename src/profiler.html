@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Rustyond capture</title>
+<style>
+body{font:16px system-ui;background:#13181d;color:#e1e8ee;max-width:1180px;margin:2rem auto;padding:0 1rem}
+h1,h2{color:#f0f6fb} table{border-collapse:collapse;width:100%} th,td{padding:.45rem;text-align:left;border-bottom:1px solid #36424c}
+details{margin:.3rem 0 .3rem 1rem} summary{cursor:pointer;overflow-wrap:anywhere}
+pre{white-space:pre-wrap;overflow-wrap:anywhere} input,button{font:inherit}
+</style>
+<h1>Rustyond capture</h1>
+<p id="quality"></p>
+<h2>Serve timings</h2>
+<p>Stage timings can overlap. Queue time starts when the serve loop accepts a decoded command.</p>
+<table id="timings"><thead><tr><th>Stage</th><th>Count</th><th>Total ms</th><th>Mean ms</th><th>Max ms</th></tr></thead><tbody></tbody></table>
+<h2>Sampled DM call tree</h2>
+<p>Counts describe observed DM stacks at cooperative checkpoints.</p>
+<div id="tree"></div>
+<h2>Hitches and game trace</h2>
+<label>Filter events <input id="filter" type="search"></label>
+<div id="events"></div>
+<script>
+addEventListener("DOMContentLoaded", () => {
+    const data = JSON.parse(document.getElementById("capture").textContent);
+    const get = id => document.getElementById(id);
+    const ms = us => (us / 1000).toFixed(2);
+    const node = (tag, text) => {
+        const element = document.createElement(tag);
+        element.textContent = text;
+        return element;
+    };
+    const samples = data.stacks.reduce((sum, [, count]) => sum + count, 0);
+    get("quality").textContent =
+        `${ms(data.elapsed_us)} ms captured · ${samples} samples · ${data.missed} missed intervals · ${data.dropped} dropped samples · ${data.truncated} truncated stacks · ${data.frame_errors} VM frame errors · ${data.dropped_commands} dropped commands · ${data.evicted_events} evicted events`;
+    for (const row of data.timings) {
+        const tr = get("timings").tBodies[0].insertRow();
+        for (const value of [row.stage, row.count, ms(row.total_us), ms(row.total_us / row.count), ms(row.max_us)]) {
+            tr.insertCell().textContent = value;
+        }
+    }
+    const root = new Map();
+    for (const [path, count] of data.stacks) {
+        let level = root;
+        for (const name of path) {
+            if (!level.has(name)) level.set(name, {inclusive: 0, self: 0, children: new Map()});
+            const frame = level.get(name);
+            frame.inclusive += count;
+            level = frame.children;
+        }
+        const parent = path.slice(0, -1).reduce((level, name) => level.get(name).children, root);
+        parent.get(path.at(-1)).self += count;
+    }
+    function render(parent, frames) {
+        for (const [name, frame] of [...frames].sort((a, b) => b[1].inclusive - a[1].inclusive)) {
+            const label = `${frame.inclusive} samples (${frame.self} self) · ${name}`;
+            if (!frame.children.size) {
+                parent.append(node("div", label));
+                continue;
+            }
+            const detail = node("details", "");
+            detail.append(node("summary", label));
+            detail.addEventListener("toggle", () => {
+                if (detail.open) render(detail, frame.children);
+            }, {once: true});
+            parent.append(detail);
+        }
+    }
+    render(get("tree"), root);
+    const eventRows = data.events.map(event => [event, JSON.stringify(event)]);
+    function events() {
+        const query = get("filter").value.toLowerCase();
+        get("events").replaceChildren(...eventRows.filter(([, raw]) => raw.toLowerCase().includes(query)).map(([event]) => {
+            const detail = node("details", "");
+            const duration = event.duration_us === undefined ? "" : ` · ${ms(event.duration_us)} ms`;
+            detail.append(node("summary", `+${ms(event.at_us)} ms · tick ${event.tick} · ${event.kind}${duration} ${event.proc ?? ""}`),
+                node("pre", JSON.stringify(event, null, 2)));
+            return detail;
+        }));
+    }
+    get("filter").addEventListener("input", events);
+    events();
+});
+</script>

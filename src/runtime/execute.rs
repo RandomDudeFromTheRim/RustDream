@@ -164,22 +164,112 @@ impl Drop for OpTimer {
     }
 }
 
+fn capture_game_proc(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    (path.contains("/fnf_game_over/") && matches!(name,
+        "New" | "show_buttons" | "add_screen" | "show_body" | "hide_body" |
+        "pop_in" | "retry" | "give_up"))
+        || (path.contains("/fullscreen/fnf/button/") && name == "pop_in")
+        || (path.contains("/weird_route/") && matches!(name,
+            "New" | "prepare" | "put" | "hold" | "make_screen" | "play_scene"))
+        || matches!(name, "weird_route_build_factory" | "weird_route_build_lake")
+        || (path.contains("/fnf_battle/") && matches!(name, "start" | "begin_countdown" | "begin_song"))
+        || (path.contains("/fnf_hud/") && matches!(name, "Initialize" | "Destroy"))
+}
+
 impl<'a> Vm<'a> {
+    fn capture_src(&self, frame: &Frame, returned: Option<Val>) -> serde_json::Value {
+        use serde_json::{Map, json};
+
+        let owner = frame.src;
+        let field = |object, name| self.field_by_name(object, name);
+        let player = field(owner, "player");
+        let singer = field(owner, "singer");
+        let hud_mob = field(owner, "hud_owner").and_then(|hud| field(hud, "mymob"));
+        let client = [Some(owner), player, singer, hud_mob, Some(frame.usr)].into_iter().flatten()
+            .find_map(|object| field(object, "client").filter(|client| client.tag == 0x29));
+        let screen = client.and_then(|object| field(object, "screen")).filter(|v| v.tag == 0x28);
+        let describe = |value: Val| {
+            if value.tag != 0x29 {
+                return json!({"tag": value.tag, "data": value.data,
+                    "number": (value.tag == 0x2a).then(|| value.as_f32())});
+            }
+            let exists = self.objects.borrow().get(value.data as usize)
+                .is_some_and(|slot| slot.class_id != DELETED_CLASS);
+            let mut appearance = Map::new();
+            for name in ["alpha", "color", "plane", "layer", "screen_loc"] {
+                if let Some(v) = field(value, name) {
+                    appearance.insert(name.to_owned(), json!(self.render_val(&v).chars().take(160).collect::<String>()));
+                }
+            }
+            let (vis_list, locs) = {
+                let contents = self.contents.borrow();
+                (contents.vis.contents_list(value.data), contents.vis.locs_list(value.data))
+            };
+            let related_ids = |list: Option<u32>| list.map(|id| (1..=self.lists().len(id).min(12))
+                .map(|index| self.lists().index_get(id, Val::num(index as f32)).data)
+                .collect::<Vec<_>>());
+            let object_id = |value: Val| (value.tag == 0x29).then_some(value.data);
+            json!({"id": value.data, "exists": exists,
+                "in_screen": screen.map(|list| self.lists().contains(list.data, value)),
+                "appearance": appearance,
+                "vis_contents_len": vis_list.map(|id| self.lists().len(id)),
+                "vis_contents": related_ids(vis_list), "vis_locs": related_ids(locs),
+                "loc": field(value, "loc").and_then(object_id),
+                "rig": field(value, "limb_rig").and_then(object_id),
+                "hud": field(value, "hud_used").and_then(object_id)})
+        };
+        let mut observed = Map::new();
+        for name in ["retrying", "can_retry", "showing_body", "retry_button", "give_up_button",
+            "blackout", "figure", "singer", "player", "moffer", "left", "right", "npc", "healthbar",
+            "left_portrait", "right_portrait", "hud_owner", "came_from", "factory", "lake", "origin"] {
+            if let Some(value) = field(owner, name) {
+                observed.insert(name.to_owned(), describe(value));
+            }
+        }
+        let args: Vec<_> = frame.args.iter().take(4).filter(|value| value.tag == 0x29)
+            .copied().map(describe).collect();
+        json!({"src": describe(owner), "fields": observed, "object_args": args,
+            "returned": returned.filter(|value| value.tag == 0x29).map(describe),
+            "client": client.map(|value| value.data),
+            "screen_len": screen.map(|list| self.lists().len(list.data))})
+    }
+
     /// Run `words` from `pc`, landing runtime errors on this frame's open `try` blocks.
-    pub(crate) fn exec(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize) -> Result<Outcome, String> {
+    pub(crate) fn exec(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, pc: usize) -> Result<Outcome, String> {
+        self.exec_slice(words, f, depth, stack, pc, false)
+    }
+
+    pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
         self.open_tries.set(self.open_tries.get() + f.tries.len());
         let profile_proc = self.cur_proc.get();
+        let capture = crate::profiler::active();
+        let capture_root = capture && self.call_stack.borrow().len() == 1;
+        if capture_root {
+            crate::profiler::dm_root();
+        }
+        let trace_path = if capture && crate::profiler::trace_enabled() {
+            self.proc_paths.get(profile_proc).filter(|path| capture_game_proc(path))
+        } else {
+            None
+        };
+        let trace = trace_path.map(|path| crate::profiler::trace_start(
+            path, resumed, self.world.time.get(), self.capture_src(f, None),
+        ));
         let started = self.debug.profile.then(std::time::Instant::now);
         if started.is_some() {
             PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
         }
         loop {
-            let out = self.exec_body(words, f, depth, stack, pc);
+            let out = self.exec_body(words, f, depth, stack, pc, capture);
             // Byondapi's extra return after an await is not an error: no origin, no catch.
             let extra = matches!(&out, Err(e) if super::byondapi::is_extra_return(e));
             if let Err(e) = &out
                 && !extra
             {
+                if capture {
+                    crate::profiler::error();
+                }
                 self.capture_error_origin(f, e);
             }
             match out {
@@ -211,6 +301,25 @@ impl<'a> Vm<'a> {
                             entry.0 += 1;
                             entry.1 += (us - child_us).max(0.0);
                         });
+                    }
+                    if capture {
+                        crate::profiler::checkpoint_return(&self.call_stack, capture_root);
+                        if capture_root {
+                            crate::profiler::dm_root_end();
+                        }
+                    }
+                    if let Some((path, trace)) = trace_path.zip(trace) {
+                        let kind = match &other {
+                            Ok(Outcome::Done(_)) => "return",
+                            Ok(Outcome::Yielded) => "yield",
+                            Err(_) if extra => "await return",
+                            Err(_) => "error",
+                        };
+                        let returned = match &other {
+                            Ok(Outcome::Done(value)) => Some(*value),
+                            _ => None,
+                        };
+                        crate::profiler::trace_end(trace, kind, path, self.world.time.get(), self.capture_src(f, returned));
                     }
                     return other;
                 }
@@ -588,7 +697,7 @@ impl<'a> Vm<'a> {
         set.is_none_or(|v| self.truthy(&v))
     }
 
-    fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize) -> Result<Outcome, String> {
+    fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, capture: bool) -> Result<Outcome, String> {
         let mut budget: u64 = 0;
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
@@ -601,6 +710,9 @@ impl<'a> Vm<'a> {
         let mut last_aug_operand: Option<usize> = None;
         while pc < words.len() {
             budget += 1;
+            if capture && budget % 128 == 0 {
+                crate::profiler::checkpoint(&self.call_stack);
+            }
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
             }

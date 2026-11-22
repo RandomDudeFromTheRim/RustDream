@@ -1,0 +1,32 @@
+/world
+    fps = 100
+
+/world/New()
+    ..()
+    spawn(0)
+        sleep(5)
+        world.log << "CAPTURE_TEST_READY"
+        while(!fexists("run-profile"))
+            sleep(1)
+        var/datum/fnf_game_over/test = new
+        test.show_buttons()
+        world.log << "CAPTURE_TEST_DONE"
+        while(!fexists("quit-profile"))
+            sleep(1)
+        shutdown()
+
+/datum/fnf_game_over/proc/show_buttons()
+    var/result = 0
+    for(var/batch in 1 to 64)
+        result += work(batch)
+        sleep(0)
+    world.log << "CAPTURE_TEST checksum=[result]"
+
+/datum/fnf_game_over/proc/work(seed)
+    var/result = 0
+    for(var/i in 1 to 4000)
+        result += leaf(i + seed)
+    return result
+
+/datum/fnf_game_over/proc/leaf(i)
+    return (i % 17) * (i % 13)

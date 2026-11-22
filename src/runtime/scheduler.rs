@@ -437,7 +437,9 @@ impl<'a> Vm<'a> {
             // Suspended outer frames' `try` blocks still cover this frame's callees.
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
             let saved_tries = self.open_tries.replace(outer_tries);
-            let out = self.exec(&c.words, &mut c.f, 0, &mut c.stack, c.pc);
+            let parents = crate::profiler::resume_parents(frames[k + 1..].iter().rev().map(|frame| frame.proc));
+            let out = self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true);
+            drop(parents);
             self.open_tries.set(saved_tries);
             self.call_stack.borrow_mut().pop();
             self.trace.borrow_mut().pop();
@@ -525,6 +527,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn drain(&self) {
+        let _stage = crate::profiler::stage("VM drain");
         self.finish_headless_shutdown();
         self.byondapi_pump();
         let now = self.now.get();

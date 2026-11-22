@@ -46,7 +46,7 @@ impl CommandQueue {
     /// commands waiting.
     pub(crate) fn push(&mut self, command: Command, instant: bool) -> bool {
         let conn = command.connection();
-        let received = self.timing.then(std::time::Instant::now);
+        let received = (self.timing || crate::profiler::active()).then(std::time::Instant::now);
         match self.queues.iter_mut().find(|(c, _)| *c == conn) {
             Some((_, q)) if q.len() >= MAX_BACKLOG => return false,
             Some((_, q)) => q.push_back((command, instant, received)),
@@ -69,7 +69,13 @@ impl CommandQueue {
             let mut regular_taken = self.used.contains(conn);
             for (command, instant, received) in queue.drain(..) {
                 if (instant || !regular_taken) && let Some(received) = received {
-                    eprintln!("[command-wait] connection={conn} queued_us={}", received.elapsed().as_micros());
+                    let wait = received.elapsed();
+                    if crate::profiler::active() {
+                        crate::profiler::record("command queue wait", wait);
+                    }
+                    if self.timing {
+                        eprintln!("[command-wait] connection={conn} queued_us={}", wait.as_micros());
+                    }
                 }
                 if instant {
                     out.push(command);
