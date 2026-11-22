@@ -16,8 +16,9 @@
 
   -ReuseOracle reuses a probe's last oracle only while its key still matches: a hash of
   the probe's source files (everything git tracks or would track in its folder) and the
-  BYOND version. Any edit to a probe, or a new probe, reruns dd.exe for that probe, so a
-  reused oracle is never stale.
+  BYOND version. Any edit to a probe, or a new probe, reruns dd.exe for that probe. A probe
+  whose source reads the clock (realtime, timeofday, timezone, time2text, world.time) is
+  also keyed to the current UTC hour, so its oracle is retaken at least hourly.
 
   Probes run in parallel (-Jobs, default: the number of CPUs; -Jobs 1 runs them in this
   process one after another). Results and the summary are the same either way.
@@ -108,18 +109,29 @@ foreach ($rel in $listed) {
     $probeSources[$probeName].Add($rel)
 }
 
+# Source text that makes a probe's oracle depend on the time it runs.
+$clockPattern = 'realtime|timeofday|timezone|time2text|world[.]time(?![a-z_])'
+
 function Get-ProbeKey([string]$name) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $buf = [System.IO.MemoryStream]::new()
     $add = { param([byte[]]$b) $buf.Write($b, 0, $b.Length) }
     & $add ([System.Text.Encoding]::UTF8.GetBytes("byond=$byondBanner`n"))
+    $readsClock = $false
     $files = @()
     if ($probeSources.ContainsKey($name)) { $files = @($probeSources[$name] | Sort-Object) }
     foreach ($rel in $files) {
         $full = Join-Path $repoRoot $rel
         if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
         & $add ([System.Text.Encoding]::UTF8.GetBytes("file=$rel`n"))
-        & $add ([System.IO.File]::ReadAllBytes($full))
+        $bytes = [System.IO.File]::ReadAllBytes($full)
+        & $add $bytes
+        if ([System.Text.Encoding]::UTF8.GetString($bytes) -match $clockPattern) { $readsClock = $true }
+    }
+    # A probe that reads the clock has an oracle that goes stale with time, whatever its
+    # source: key it to the current UTC hour too, so a reused oracle is at most that old.
+    if ($readsClock) {
+        & $add ([System.Text.Encoding]::UTF8.GetBytes("clock=" + [DateTime]::UtcNow.ToString('yyyyMMddHH') + "`n"))
     }
     $hash = $sha.ComputeHash($buf.ToArray())
     return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
