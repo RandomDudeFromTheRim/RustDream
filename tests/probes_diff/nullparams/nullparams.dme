@@ -1,0 +1,7 @@
+/proc/nullparams()
+	var/list/modifiers
+	return "[isnull(list2params(modifiers))]|[list2params(modifiers)]|[list2params(list())]"
+
+/world/New()
+	text2file("nullparams=[nullparams()]", "oracle_nullparams.txt")
+	shutdown()

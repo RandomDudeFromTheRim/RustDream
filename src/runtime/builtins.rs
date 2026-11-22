@@ -79,6 +79,9 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn list_to_params(&self, f: &Frame, value: Val) -> Result<Val, String> {
+        if value.tag == 0 {
+            return Ok(Val { tag: 0x06, data: self.alloc_string(String::new()) });
+        }
         if value.tag != 0x28 {
             return Err("list2params requires a list".into());
         }
@@ -1659,6 +1662,9 @@ impl<'a> Vm<'a> {
     /// `M * x`, `M / x`, `M + N`, `M - N` and `~M`. None when neither operand is
     /// a matrix.
     pub(crate) fn matrix_arith(&self, f: &Frame, symbol: &str, a: Val, b: Val) -> Option<Result<Val, String>> {
+        if a.tag == 0x28 && matches!(symbol, "+" | "-") {
+            return None;
+        }
         let (ma, mb) = (self.matrix_components(f, a), self.matrix_components(f, b));
         if ma.is_none() && mb.is_none() {
             return None;

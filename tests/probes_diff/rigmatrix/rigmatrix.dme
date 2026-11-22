@@ -1,0 +1,35 @@
+/proc/rigmatrix()
+	var/list/chain = list()
+	var/list/alias = chain
+	var/matrix/M = matrix(1,0,3,0,1,4)
+	chain += M
+	chain += 12
+	var/list/copied = chain + M
+	return "[chain.len]|[alias.len]|[chain[1] == M]|[chain[2]]|[copied.len]|[copied[3] == M]"
+
+/proc/rigremove()
+	var/matrix/M = matrix()
+	var/list/chain = list(M, 2, M)
+	var/list/alias = chain
+	chain -= M
+	return "[chain.len]|[alias.len]|[chain[1] == M]|[chain[2]]"
+
+/world/New()
+	text2file("rigmatrix=[rigmatrix()]\nrigremove=[rigremove()]\nrigpose=[rigpose()]", "oracle_rigmatrix.txt")
+	shutdown()
+
+/proc/rigsegments(shift)
+	. = list()
+	for(var/i in 1 to 3)
+		. += matrix(1, 0, shift + i, 0, 1, -i)
+	. += shift
+	. += -3
+	. += 0
+
+/proc/rigpose()
+	var/list/rest = rigsegments(0)
+	var/list/moved = rigsegments(4)
+	var/matrix/first = rest[1]
+	var/matrix/next = moved[1]
+	var/matrix/composed = next * rest[3]
+	return "[rest.len]|[moved.len]|[rest[5]]|[moved[4]]|[first.c]|[next.c]|[istype(composed, /matrix)]"
