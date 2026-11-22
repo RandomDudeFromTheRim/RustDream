@@ -240,6 +240,8 @@ id desc
 id verb_category
 u8 a, u8 b
 u8 flags             bit 0x04 = waitfor (set: caller waits; cleared by `set waitfor = 0`)
+                     bit 0x01 = hidden, 0x02 = `set src = ...`, 0x20 = `set category = null`,
+                     0x40 = `set popup_menu = 0` (`popup_menu = 1` sets no bit)
 [u32, u8]            only when flags >= 0x80
 id code              list id: bytecode words
 id locals            list id
@@ -251,6 +253,9 @@ id args              list id
 - `set waitfor = 0` was pinned by diffing two dmbs that differ only by that line: the flags
   byte changes from `0x04` to `0x00`. The runtime then schedules the proc as an independent
   task and returns to the caller at once.
+- Bits 0x20 and 0x40 were pinned the same way (verbs and `/client/proc`s with one `set` line
+  each): a `/client/proc` with `set popup_menu = TRUE` has flags `0x04`, like a plain one.
+  The client hides a 0x20 verb's category and leaves a 0x40 verb out of right-click menus.
 - Bytecode is an array of u32 words; jump targets are absolute word offsets inside the proc.
   Variable and value operand encodings are in `dmasm-spec.md`.
 

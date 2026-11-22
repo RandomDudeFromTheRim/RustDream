@@ -45,8 +45,10 @@ pub enum Pointer {
 /// set bit; the slots are named by the bit they travel under.
 ///
 /// `wire::filters_any` fills these from the live DM `filters` list. The type
-/// numbering, parameter slots and per-type defaults were recovered from
-/// dd.exe captures of `filterwire` and compared byte for byte.
+/// numbering, per-type slot sets and this layout follow the engine's writer
+/// (maybe_Appearance__WriteToMsg): the flag byte is the filter's tag and the
+/// u32 its `name` string id (0 without one). The slot values are the filter
+/// object's (tests/probes_diff/filterdefaults pins the defaults).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterRecord {
     /// Filter type, 1..=14. 0 writes the single "no filter" byte.
