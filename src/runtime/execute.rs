@@ -2360,7 +2360,19 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let filter = *words.get(pc).unwrap_or(&0);
                     pc += 1;
-                    let top = stack.pop().unwrap_or(Val::null());
+                    let mut top = stack.pop().unwrap_or(Val::null());
+                    // `for (var/datum/T)` and `for (var/client/C)` with no `in`: the
+                    // compiler pushes `world` and then the loop var's type, and the
+                    // loop visits every instance of that type, datums and clients
+                    // included (dd.exe; tests/dd_worlds/typed_loops.dme). Atom types
+                    // use the filter bits on `world` instead.
+                    let typed = (kind == 5
+                        && matches!(top.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F)
+                        && stack.last() == Some(&WORLD))
+                        .then(|| {
+                            stack.pop();
+                            std::mem::replace(&mut top, WORLD)
+                        });
                     // `for (k, v in X)` over anything but a list iterates X like
                     // `for (k in X)`; KeyValueIter then gives v null (dd.exe).
                     let kind = if kind == 20 && top.tag != 0x28 { 5 } else { kind };
@@ -2390,6 +2402,21 @@ impl<'a> Vm<'a> {
                         _ if atom_contents => {
                             items = f.contained_atoms(top.data);
                         }
+                        _ if typed.is_some() => {
+                            let ty = typed.unwrap_or_else(Val::null);
+                            items = if ty.tag == 0x3b {
+                                self.vm_clients.borrow().iter().copied().map(Val::object).collect()
+                            } else {
+                                let count = f.objects.borrow().len();
+                                (0..count as u32)
+                                    .map(Val::object)
+                                    .filter(|&v| {
+                                        f.objects.borrow().get(v.data as usize).is_some_and(|o| o.class_id != DELETED_CLASS)
+                                            && self.istype_value(f, v, ty)
+                                    })
+                                    .collect()
+                            };
+                        }
                         _ if world_atoms => {
                             items = f.list_items(WORLD_CONTENTS.data);
                         }
@@ -2409,7 +2436,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    if (atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19)) && filter != 0 && filter & 0x1000 == 0 {
+                    if typed.is_none() && (atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19)) && filter != 0 && filter & 0x1000 == 0 {
                         items.retain(|item| {
                             let bit = match object_tag(f, item.data) {
                                 0x08 => 0x1,

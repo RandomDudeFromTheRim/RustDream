@@ -1,0 +1,2 @@
+#define CASE "a"
+#include "clientnew.dm"

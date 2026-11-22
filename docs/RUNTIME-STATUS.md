@@ -20,7 +20,7 @@ this table, when a change moves any of them.
 |---|---|
 | `cargo build --release` | 0 warnings |
 | `cargo test --release` | 156 passed (fast profile) |
-| Differential suite (`run_diff.ps1`) | `checks=1930 PASS=1889 FAIL=1 N-A=40` (fresh oracles). The FAIL is `loopbudget` T5, whose dd.exe oracle is timing-dependent (dd.exe answers `advanced=0` in about 1 of 4 fresh runs). N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| Differential suite (`run_diff.ps1`) | `checks=1936 PASS=1896 FAIL=0 N-A=40` (fresh oracles). N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=440` of 509 tests run (27 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 641 after 101 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
@@ -149,8 +149,10 @@ VM:
 - `world.cpu`/`world.map_cpu` are the last tick period's measured share; dd.exe's
   averaging is not pinned. `world.Profile()` returns null.
 - A background proc's first loop park in a tick resumes in that tick and later ones wait
-  for the next tick (dd.exe advances `world.time` under a spinning background loop,
-  `loopbudget` t5); dd.exe's exact rule for when it resumes in the same tick is not pinned.
+  for the next tick. dd.exe parks a background loop once its 50 ms slice is used up, so
+  events already due (a `spawn(0)`) run while it spins (`loopbudget` t5); when the parked
+  proc resumes, and whether `world.time` moves meanwhile, is not pinned (a timed check
+  gave different answers from run to run on dd.exe).
 - Verb dispatch: a `set src =` verb with several qualifying srcs takes the first (dd.exe
   picks at random); an argument with no `as` type takes any value; `in list(...)`
   argument pools and file/icon/sound arguments are not checked or are refused; a
@@ -176,7 +178,9 @@ VM:
 - An `/icon` added to `overlays` is held by reference, so a later `I.Blend()` (or any
   icon proc, which change the icon in place as in dd.exe) also changes the overlay;
   dd.exe converts it to an appearance when it is added. `atom.icon = I` takes a copy.
-- Generator values, like lists, objects and vectors, are never freed.
+- Generator values, like lists, objects and vectors, are never freed. An object nothing
+  refers to is not collected either: dd.exe deletes a new mob with no loc and no
+  reference (`tests/live/client_new.py` case d), rustyond keeps it.
 - Older items, not re-checked against current code: glide results assume a 32-pixel
   `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
 - Bits 11 and 20 of the class flags word (set on tgstation's `/atom`) aren't tied to a

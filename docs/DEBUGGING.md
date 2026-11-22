@@ -16,6 +16,7 @@ move it here.
 | `tools/scripts/watch_boot.py` | Headless boot (TG by default) with a status line every few seconds, ETA from the last run, and an automatic stop on stall or MC init. `--profile` adds the profiler. |
 | `tools/scripts/serve.py` | Starts dd.exe or rustyond servers with no window and a pidfile; `stop` ends only what it started; a watchdog ends forgotten servers. |
 | `tests/live/seeker.ps1` | Drives stock DreamSeeker on a hidden desktop (no focus, cursor, visible window or screen capture); several clients at once with `-ClientPid`. See `tests/live/README.md`. |
+| `tests/live/client_new.py` | Live check of `client/New`'s return value: serves the `tests/live/clientnew/case_*.dme` worlds on dd.exe and rustyond, connects one hidden DreamSeeker to each, and compares the `CN:` lines they log (connection kept or ended, the client's mob). Run under `machine_slot.py live`. |
 | `tests/live/devtools.py` | Reads a live client's browser controls (tgui pages) over WebView2's DevTools port: page list, JS eval, console and network errors. |
 | `tools/proxy/wire_relay.py` | Relay between client and server that logs every frame, one log per connection; `decode_capture.py` decrypts a log (`--hex N` for raw bytes), `compare_captures.py` diffs two. |
 | `tools/scripts/at_rev.py` | Builds any revision once into `.worktrees/` and prints (or runs a command with) its binary, for before/after comparisons. |

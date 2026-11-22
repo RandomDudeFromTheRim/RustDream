@@ -78,21 +78,30 @@ var/global/wout = ""
 	b_go()
 	return lb_get()
 
-// A background loop that runs for a second or two of wall time: does
-// world.time move while it spins (the proc gives the tick back when its slice
-// runs out)? 20 because rustyond's timeofday moves in whole seconds.
+// A `set background` loop gives the tick back: dd.exe checks the wall clock every
+// 10 back-jumps and parks the proc once its 50 ms slice has run out (byond-re
+// interp notes: JmpLoop, Interp_PushProcFrame). 3,000,000 iterations take well over
+// 50 ms on either engine (more under load, never less), so the spawn(0) queued
+// before the loop always runs while it is unfinished, and the loop still ends with
+// the full count. No clock value is compared (an earlier version compared
+// world.time before and after a 2 s timeofday spin, and dd.exe's answer varied).
 var/global/bw = ""
+var/global/bwg = 0
+var/global/bw_seen = -1
 
 /proc/bwait()
 	set background = 1
-	var/start = world.time
-	var/until = world.timeofday + 20
-	while (world.timeofday < until)
+	for (bwg = 0; bwg < 3000000; bwg++)
 		;
-	return world.time > start
+	return bwg
 
 /proc/bw_go()
-	bw = "advanced=[bwait()]"
+	bw = ""
+	bw_seen = -1
+	spawn(0)
+		bw_seen = bwg
+	var/r = bwait()
+	bw = "done=[r] spawn_ran_early=[bw_seen >= 0 && bw_seen < r]"
 
 /proc/bw_get()
 	return bw
