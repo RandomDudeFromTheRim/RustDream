@@ -103,8 +103,13 @@ From the repo root, run the hidden-client comparison:
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/live/check_layers.ps1
 ```
 
-The script saves DD and RustDream captures under `logs/`. The red player
-sits above the green cover even though the cover has a higher layer.
-The blue box on plane 1 is shifted up 13 DM pixels and the identical
-box on plane -1 is hidden by the floor. Compare the map region of the
-two captures. An optional `-BaselineExe` captures an older build.
+The script saves DD and rustyond captures under `logs/` and fails when the map
+region differs. The player has no icon of its own: it is drawn from a blue
+underlay and small red and green overlays (plus a blue one added after login),
+the way /tg/station builds a human. The blue box on plane 1 is shifted up 13 DM
+pixels and the identical box on plane -1 is hidden by the floor. Two screen
+objects sit at the bottom left: `1,1` is built from overlays (one added after
+login) and `2,1` copies an overlaid obj's `appearance`. A build that drops
+overlay lists for the own mob or screen objects shows an empty player tile and
+an empty or bare-blue screen tile. An optional `-BaselineExe` captures an older
+build.
