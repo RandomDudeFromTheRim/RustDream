@@ -1,0 +1,35 @@
+// dd.exe 516.1667 crashes or hangs on the second close of a /database that a query
+// ran on. Run: python tools/scripts/dd_world.py tests/dd_worlds/db_second_close.dme
+// CASE picks the variant: 1 Close then del, 2 Open again then Close, 3 Close twice,
+// 0 is case 1 without a query (that one exits cleanly).
+#define CASE 1
+
+/proc/out(t)
+	text2file(t, "log.txt")
+
+/world/New()
+	..()
+	fdel("second_close.db")
+	var/database/db = new("second_close.db")
+	if(CASE)
+		var/database/query/q = new("CREATE TABLE a (v)")
+		q.Execute(db)
+		out("query ran: [q.Error()]")
+	switch(CASE)
+		if(1, 0)
+			db.Close()
+			out("first close")
+			del db
+			out("second close (del) survived")
+		if(2)
+			db.Open("second_close.db")
+			out("first close (reopen)")
+			db.Close()
+			out("second close survived")
+		if(3)
+			db.Close()
+			out("first close")
+			db.Close()
+			out("second close survived")
+	out("DONE")
+	shutdown()

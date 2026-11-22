@@ -193,6 +193,10 @@ impl<'a> Vm<'a> {
             }
             return builtin.path.clone();
         }
+        // A /database renders as its file path, a /database/query as its text.
+        if let Some(text) = self.database_display(value) {
+            return text;
+        }
         let class = object.class_id as usize;
         let path = self.class_paths.get(class).map_or("", String::as_str);
         // BYOND stringifies a `/client` as its display `key`, not its type path

@@ -104,6 +104,8 @@ impl Vm<'_> {
             return;
         }
         self.run_world_del();
+        // process::exit skips destructors: close the databases first.
+        self.database_store.close_all();
         use std::io::Write;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();

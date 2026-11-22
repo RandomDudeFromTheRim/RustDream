@@ -88,7 +88,7 @@ Total = uses summed over all 11 codebases. "cb" = how many of the 11 use it.
 | `link()` (172, 11 cb) | Opens a URL in the client's browser | `Link` (0x007) unhandled | missing | TG, client | S |
 | `text2ascii()` with a char position (301 calls) | Returns a code point | `Text2AsciiChar` (0x14c) unhandled. `Text2Ascii` (0x0db) handled | partial | TG | S |
 | `newlist()` (174: vg 133, paradise 31) | Builds a list of new objects | `NewListTarget` (0x058) unhandled. The plain form is handled | partial | SS13 | S |
-| `/database` (native SQLite: 60 type refs; vg 32, aurora 15, cm 5) | SQLite database | `Database` (0x12b) and every `Db*` opcode (0xe9-0xf4) unhandled | missing | SS13 | L |
+| `/database` (native SQLite: 60 type refs; vg 32, aurora 15, cm 5) | SQLite database | `Database` (0x12b) in `runtime/database.rs`; the `Db*` opcodes (0xe9-0xf4) are the MySQL ones below | done | SS13 | L |
 | Legacy `_dm_db_*` MySQL built-ins (bay, aurora: whole DB layer) | Dantom.DB MySQL through libmysql | The same Db opcodes, unhandled | missing | SS13 | L |
 | `call_ext(lib, fn)(arglist(L))` (aurora's `dll_call` wrapper for rust_g) | Calls the native function with list args | `CallLibArgList` (0x117) unhandled | missing | SS13 | S |
 | byondapi `call_ext(lib, "byond:fn")` (tg 12, nova 12, monke 2, void 2, paradise 2 macro sites, aurora 1 macro) | byondapi call | `runtime/native.rs:14,30`: "not implemented yet" | missing | TG (optional), SS13 (paradise and aurora hard) | L |
@@ -132,7 +132,7 @@ These are the features tg, monke, void and nova never use, so a /tg/ boot exerci
 | `newlist()` | 170 (vg 133, paradise 31) | partial |
 | `set background` | 61 | unverified |
 | `isobj()` built-in (tg macros it) | 131 (cm 53, vg 78) | handled |
-| legacy `_dm_db_*` and `/database` | bay, aurora, vg, cm | missing |
+| legacy `_dm_db_*` and `/database` | bay, aurora, vg, cm | `/database` handled, `_dm_db_*` missing |
 | `md5`, `file2text`, `text2file`, `url_encode` built-ins (tg routes them to rust_g) | 50 / 43 / 13 / 21 (paradise, bay) | handled |
 | filter types `displace` (goon 17), `ripple`, `radial_blur`, `motion_blur`, `bloom` | 24 / 7 / 4 / 2 / 16 | not sent on the wire |
 | `goto` | 17 (goon, bay, vg) | handled |

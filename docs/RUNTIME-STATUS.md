@@ -13,7 +13,7 @@ DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). Th
 
 ## Verified results
 
-Measured on 2026-11-21 at the commit that last rewrote this file. Re-measure, and update
+Measured on 2026-11-22 at the commit that last rewrote this file. Re-measure, and update
 this table, when a change moves any of them.
 
 | Check | Result |
@@ -38,7 +38,8 @@ this table, when a change moves any of them.
   `docs/savefile-format.md`), `/sound` datums, `refcount()`, `shell()` (gated by
   `-trusted`/`-safe`/`-ultrasafe`, default safe as in dd.exe), `text2file`/`file2text`
   with dd.exe's CRLF translation, `world.realtime`/`timeofday`, `step*()` through `Move()`,
-  `locate()` by ref and by tag, `initial()`, engine built-in var defaults.
+  `locate()` by ref and by tag, `initial()`, engine built-in var defaults, `/database`
+  and `/database/query` (SQLite; probe `dbsqlite`, OpenDream `Database/*`).
 - **Native libraries.** `call_ext` loads real 64-bit libraries (`rust_g64.dll` for TG;
   `src/runtime/native.rs`).
 - **/tg/station.** The unmodified DMB boots to MC init with every subsystem initialized.
@@ -151,6 +152,26 @@ VM:
 - A DMB whose line ends were converted to CRLF is refused with a message; dd.exe converts
   it and loads. An even square compile-time view (`"14x14"`) reads back as a number, while
   dd.exe's loader sets `"WxH"` text for it (from the decompiled loader, not probed).
+- Numeric HTML entities decode as Windows-1252; dd.exe uses the machine's ANSI code page,
+  so on a non-1252 machine the two `textmath` HTML checks fail.
+- `/database` (`src/runtime/database.rs`) links a current SQLite; dd.exe embeds 3.7.12.1.
+  Error messages changed since 2012 differ, so code matching `ErrorMsg()` text sees
+  other words: a UNIQUE violation is "UNIQUE constraint failed: u.v" here and "column v
+  is not unique" on dd.exe, an unfinished statement is "incomplete input" here.
+  `SELECT 1` on a file that is not a database fails here and runs on dd.exe; newer SQL
+  features work here only. A `file` passed to `/database/query` `Add()` becomes `NULL`
+  with a diagnostic (dd.exe writes a blob of its resource reference). A second close of
+  a used database crashes dd.exe (`tests/dd_worlds/db_second_close.dme`); rustyond
+  reports it and carries on. Text from SQLite that dd.exe keeps raw but a Rust string
+  cannot hold (a lone 0xFF, a surrogate, a code point past U+10FFFF) reads as U+FFFD,
+  with a diagnostic.
+- The legacy MySQL built-ins (`_dm_db_*`, opcodes 0xe9-0xf4; Bay, Aurora) are not
+  implemented and not investigated to completion. byond-re's function metadata shows
+  dd.exe loading `libmariadb.dll` or `libmysql.dll` at run time and resolving 19
+  functions of the C API; the handlers themselves are not annotated. The database.rs
+  module notes list what is known and what an implementation needs.
+- Numbers of 2^31 and more that are whole print as integers here (`"[5e9]"` is
+  `5000000000`); dd.exe prints them with 6 significant digits (`5e+09`, `4.29497e+09`).
 
 Network (details and priorities in `docs/NETWORK-TODO.md`):
 

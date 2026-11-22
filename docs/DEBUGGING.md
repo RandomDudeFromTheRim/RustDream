@@ -11,6 +11,7 @@ move it here.
 | `cargo build --profile fast` | Debug build that rebuilds in ~2 s; overflow checks and debug assertions on. Release for TG boots. |
 | `tests/probes_diff/run_diff.ps1` | Differential suite against dd.exe. `-ReuseOracle -Build fast -Quiet` while iterating (~25 s); `-Probe a,b`; ends with a `FAILURES:` list. |
 | `tools/scripts/new_probe.py` | Creates a probe whose oracle is written from every `/proc/tN` (shared `tests/probes_diff/_shared/oracle.dm`). |
+| `tools/scripts/dd_world.py` | Compiles a one-off world (a `.dme`, or a directory holding one, e.g. `tests/dd_worlds/`) and runs it once on dd.exe (no window), then with `--ours fast` under rustyond too (`--only-ours` skips dd.exe). Each run stops on `done.txt`, exit or timeout and reports the world's `log.txt`, its output, the files it left, and whether it finished, exited, crashed or hung. For behaviour a `tN` probe can't hold: dd.exe crashing, bytes of a file a world writes, files after the world ends. |
 | `tools/scripts/machine_slot.py` | Runs a command while holding one of N machine-wide slots (`build` 3, `suite` 2, `tgboot` 1, `live` 1), so parallel agents queue for RAM-heavy builds, suites and TG boots instead of exhausting the 16 GB machine. |
 | `tools/scripts/watch_boot.py` | Headless boot (TG by default) with a status line every few seconds, ETA from the last run, and an automatic stop on stall or MC init. `--profile` adds the profiler. |
 | `tools/scripts/serve.py` | Starts dd.exe or rustyond servers with no window and a pidfile; `stop` ends only what it started; a watchdog ends forgotten servers. |
@@ -27,7 +28,6 @@ move it here.
 | `tools/scripts/dmref.py` | Looks up the DM reference. |
 | `tools/scripts/dmb_rewrite.py` | Rewrites a `.dmb` into another GEN / min-compatibility layout (514, 515, class compat 468..516), lossless or refused; `--show` prints the version-gated fields. Used by `run_diff.ps1 -DmbRewrite` and `tools/scripts/dmb_versions.py`. |
 | `tools/scripts/dmb_check.py` | Independent Python walk of a large-id 516 `.dmb` (all sections, with asserts), `--class PATH` field dump, `--string ID` string-table entry (the engine's fixed string ids, e.g. 5 = `Login`), `--exe` cross-check of `byond-dmb`'s section offsets. Checks `docs/dmb-format.md`. |
-| `tools/scripts/dd_world.py` | Compiles a scratch world and runs it once under dd.exe (no window) until it writes `done.txt`; `--ours fast` then runs the same `.dmb` under rustyond (`--only-ours` skips dd.exe). For behaviour a `tN` probe can't return, such as the bytes of a file dd.exe writes. |
 | `tools/scripts/savdump.py` | Decodes a `.sav` savefile block by block: header, nodes, unscrambled names and value bytes (`docs/savefile-format.md`). |
 
 ## Runtime switches (environment variables)
