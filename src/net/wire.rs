@@ -428,68 +428,82 @@ pub struct WireHudDiff {
     pub removals: usize,
     pub adds: usize,
     pub updates: usize,
+    /// Object ids DD gives fresh screen nodes in this frame, for `animate()`.
+    pub added_ids: Vec<u32>,
 }
 
 impl WireHudDiff {
-    /// Diff two screen snapshots the way stock DD does. DD keeps the screen
-    /// delta list in insertion order: each new entry is paired with the next
-    /// still-unmatched old entry for the same atom, skipped old entries are
-    /// removed, and unmatched new entries are appended. Duplicate screen atoms
-    /// are separate entries, so the second copy needs its own add.
+    /// Diff two screen snapshots the way stock DD does. DD walks its screen
+    /// delta list with a cursor: each new entry is matched against the next
+    /// node at or after the cursor with the same `(kind, object_id)`, and the
+    /// cursor advances past that node. If nothing matches, DD appends a new
+    /// node *and advances the cursor past it*. That last rule matters when a
+    /// UI block is replaced in place: the fresh UI nodes are appended ahead of
+    /// the old trailing item nodes, so those items can no longer be matched
+    /// and DD removes/re-adds them too.
     ///
-    /// The frame first walks old entries (updates and positional removals),
-    /// then appends the new entries. All records share one `0x0076` frame.
+    /// The frame first walks the resulting list (positional removals, updates
+    /// and appended adds in list order), all in one `0x0076` frame.
     pub fn between(old: Option<&WireHud>, new: &WireHud) -> Self {
         let old_placements: &[WireHudPlacement] = old
             .map(|h| h.placements.as_slice())
             .unwrap_or(&[]);
-        let mut matched_new = vec![None; new.placements.len()];
-        let mut matched_old = vec![None; old_placements.len()];
+        // The reconciler's list is the old delta list plus nodes appended
+        // during this pass. Appended nodes are searchable by the cursor.
+        let mut nodes: Vec<WireHudPlacement> = old_placements.to_vec();
+        let mut node_new_index: Vec<Option<usize>> = vec![None; nodes.len()];
         let mut cursor = 0usize;
+        let same_atom = |p: &WireHudPlacement, q: &WireHudPlacement| {
+            p.kind == q.kind && p.object_id == q.object_id
+        };
         for (new_index, q) in new.placements.iter().enumerate() {
             let mut found = None;
             let mut position = cursor;
-            while position < old_placements.len() {
-                if old_placements[position].object_id == q.object_id {
+            while position < nodes.len() {
+                if same_atom(&nodes[position], q) {
                     found = Some(position);
                     break;
                 }
                 position += 1;
             }
-            if let Some(position) = found {
-                matched_new[new_index] = Some(position);
-                matched_old[position] = Some(new_index);
-                cursor = position + 1;
-            }
+            let node = match found {
+                Some(position) => position,
+                None => {
+                    nodes.push(*q);
+                    node_new_index.push(None);
+                    nodes.len() - 1
+                }
+            };
+            node_new_index[node] = Some(new_index);
+            cursor = node + 1;
         }
 
         let mut diff = Self::default();
-        let mut w = Writer::with_capacity(
-            (old_placements.len() + new.placements.len()) * 14,
-        );
+        let mut w = Writer::with_capacity(nodes.len() * 14);
+        // Stock's removal index is the number of surviving nodes before the
+        // removed one, so runs of deletes repeat the same index.
+        let mut survivors = 0usize;
 
-        for (position, p) in old_placements.iter().enumerate() {
-            if let Some(new_index) = matched_old[position] {
-                let q = &new.placements[new_index];
+        for (node_index, p) in nodes.iter().enumerate() {
+            let Some(new_index) = node_new_index[node_index] else {
+                append_removal(&mut w, survivors);
+                diff.removals += 1;
+                continue;
+            };
+            let q = &new.placements[new_index];
+            if node_index < old_placements.len() {
                 if q != p {
                     q.append_body(&mut w, 3);
                     diff.push_appid(q.appid);
                     diff.updates += 1;
                 }
             } else {
-                // Stock computes each removal index against the list as it
-                // would be after earlier removals in the same frame, so a run
-                // of deletes can repeat the same index.
-                append_removal(&mut w, position - diff.removals);
-                diff.removals += 1;
-            }
-        }
-        for (new_index, p) in new.placements.iter().enumerate() {
-            if matched_new[new_index].is_none() {
-                p.append_body(&mut w, 2);
-                diff.push_appid(p.appid);
+                q.append_body(&mut w, 2);
+                diff.push_appid(q.appid);
                 diff.adds += 1;
+                diff.added_ids.push(q.object_id);
             }
+            survivors += 1;
         }
         diff.body = w.into_vec();
         diff
@@ -4027,13 +4041,19 @@ mod tests {
             placements: vec![p(4, 5, 9), b, p(3, 4, 10)],
             ..WireHud::default()
         };
+        // The first unmatched entry is appended, and DD's cursor then sits
+        // after it. The later b and 3 cannot match their old nodes behind the
+        // cursor, so the whole list is removed and re-added.
         let diff2 = WireHudDiff::between(Some(&old2), &new2);
-        assert_eq!(diff2.appids, [10, 9]);
-        assert_eq!((diff2.updates, diff2.removals, diff2.adds), (1, 1, 1));
+        assert_eq!(diff2.appids, [9, 7, 10]);
+        assert_eq!((diff2.updates, diff2.removals, diff2.adds), (0, 3, 3));
         let mut w2 = Writer::new();
         append_removal(&mut w2, 0);
-        new2.placements[2].append_body(&mut w2, 3);
+        append_removal(&mut w2, 0);
+        append_removal(&mut w2, 0);
         new2.placements[0].append_body(&mut w2, 2);
+        new2.placements[1].append_body(&mut w2, 2);
+        new2.placements[2].append_body(&mut w2, 2);
         assert_eq!(diff2.body, w2.into_vec());
 
         // Three deletes from [0,1,2,3,4,5] leave [0,3,5]. Stock emits
@@ -4090,6 +4110,42 @@ mod tests {
         append_removal(&mut w2, 0);
         a.append_body(&mut w2, 2);
         assert_eq!(diff2.body, w2.into_vec());
+    }
+
+    #[test]
+    fn hud_diff_readds_trailing_items_after_ui_block_replacement() {
+        let p = |id: u32, appid: u32| WireHudPlacement {
+            object_id: id,
+            ref_id: id,
+            key: id as u16 + 2,
+            ver: id as u16 + 2,
+            appid,
+            kind: 2,
+            icon: 0,
+        };
+        let base = p(1, 6);
+        let item1 = p(4, 10);
+        let item2 = p(5, 11);
+        let old = WireHud {
+            placements: vec![base, p(2, 7), p(3, 8), item1, item2],
+            ..WireHud::default()
+        };
+        let new = WireHud {
+            placements: vec![base, p(6, 12), p(7, 13), item1, item2],
+            ..WireHud::default()
+        };
+        let diff = WireHudDiff::between(Some(&old), &new);
+        assert_eq!((diff.updates, diff.removals, diff.adds), (0, 4, 4));
+        assert_eq!(diff.added_ids, [6, 7, 4, 5]);
+        assert_eq!(diff.appids, [12, 13, 10, 11]);
+        let mut w = Writer::new();
+        for _ in 0..4 {
+            append_removal(&mut w, 1);
+        }
+        for placement in &new.placements[1..] {
+            placement.append_body(&mut w, 2);
+        }
+        assert_eq!(diff.body, w.into_vec());
     }
 
     #[test]

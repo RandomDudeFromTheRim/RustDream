@@ -2138,12 +2138,9 @@ impl Server {
                 diff.removals, diff.adds, diff.updates
             );
         }
-        // New screen atoms get their animate() list once their placement is sent.
-        let added: Vec<u32> = hud.placements.iter()
-            .map(|p| p.object_id)
-            .filter(|id| !old.as_ref().is_some_and(|o| o.placements.iter().any(|p| p.object_id == *id)))
-            .collect();
-        self.clients[idx].anim_pending.extend(added);
+        // Only nodes DD emits as op 2 get a fresh animate() list. A replaced
+        // UI block also re-adds the trailing item atoms, not just the new UI.
+        self.clients[idx].anim_pending.extend(diff.added_ids.iter().copied());
         let mut appearances = 0usize;
         for appid in &diff.appids {
             let new_body = hud.appearances.iter()
