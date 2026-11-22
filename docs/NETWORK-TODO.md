@@ -3,6 +3,25 @@
 Companion to `NETWORK-PROTOCOL.md` (wire grammar) and `RUNTIME-STATUS.md` (runtime
 state and suite results).
 
+## FNF / Weird Route follow-up, 2026-11-22
+
+Main and experiments/new are merged. The two-reader
+[source review](audit/VOIDCREW-MERGED-REVIEW-2026-11-22.md) separates current
+implementation gaps from historical symptoms. Sound construction now executes
+the shipped `/sound/New` and sound delivery declares cached files before use.
+Live game audio still needs confirmation.
+
+- Trace and implement publication for a nullspace screen holder whose
+  `vis_contents` includes the client's own mob (FNF death figure). The current
+  map-held-object-only path omits this combination; establish the engine wire
+  route before implementing it.
+- Preserve the filter target across omitted-target animate continuations and
+  interpolate filter changes (Weird Route wave scene). Verify intermediate
+  frames and looping against DD, not just final server vars.
+- Replay FNF HUD, death buttons/audio and Weird Route on the merged build.
+  A ranged screen location alone is not evidence of a server rendering bug;
+  stock DreamSeeker parses and expands it.
+
 ## Verified against the oracle
 
 | Area | Evidence |

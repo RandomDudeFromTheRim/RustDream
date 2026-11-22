@@ -1,5 +1,33 @@
 # Runtime status (START HERE)
 
+## Merged source review, 2026-11-22
+
+Main `4f28f48` and experiments/new `1ef515d` are merged on mothgentake2;
+runtime review baseline `6f52b51`. Two source readers inspected actual
+byond-re engine functions against that baseline. Their
+[review and evidence](audit/VOIDCREW-MERGED-REVIEW-2026-11-22.md) identifies
+sound construction, animated-filter continuations, and screen-holder/self-mob
+`vis_contents` publication. The sound fix `6e8d29e` executes the shipped
+`/sound/New`, reuses file-cache identities, and declares mapped sound resources
+before playback messages. Soundargs is 13/13 vs live DD. Direct assignment of
+text to `.file` remains text, as in DD; it is not normalized during output.
+Filter interpolation/continuations and screen publication remain open.
+Historical FNF/Weird Route symptoms and actual audio need live game replay.
+
+Fast/release builds pass; 231 Rust tests pass. Differential: 2,272 checks,
+2,221 PASS, zero FAIL, 51 N/A. Hidden-client layers and runtimeicon fixtures
+match DD for initial/moved/returned map images (six images, 160,000 pixels each).
+Before the sound fix, the watched release boot reaches MC at tick 3,565 in
+92.21 seconds. The layers fixture was also rerun after the sound fix and
+still matches DD. These focused
+fixtures do not establish whole-cutscene parity. The loopbudget T3 harness
+now polls bounded completion before comparing the unchanged oracle result.
+
+Post-fix watched release boot reaches MC at tick 4,487 in 82.079 seconds
+(`logs/voidcrew-sound-fix-boot`, generated locally). The watcher reports two
+runtime error lines; that is not the total of game `SERVE-ERR` reports. Timing
+and tick differences between these two runs are not a performance benchmark.
+
 ## FNF and Overanimated review, 2026-11-22
 
 Merged main through `968507d` (new notes and oracle probes). The
