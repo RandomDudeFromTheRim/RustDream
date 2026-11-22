@@ -4,6 +4,8 @@ What rustyond still lacks before it matches DreamDaemon 516.1667 and serves stoc
 the way dd.exe does. Each area file has the full row-by-row inventory with evidence; this file
 ranks the work. Method and sources: `README.md`.
 
+The open fix queue after the push is `QUEUE.md`.
+
 ## Size of the gap
 
 | Area file | Gap rows | missing / wrong / partial / unverified | Checked OK |
