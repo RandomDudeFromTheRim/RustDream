@@ -365,6 +365,11 @@ struct Client {
     cache_centre: Option<(u16, u16, u16)>,
     /// The vision fields of `0x0007` as last sent (`VisionSent`).
     vision_sent: VisionSent,
+    /// The view origin last sent in `0x0007` flags 0x08/0x10 and the
+    /// `0x0008` header.
+    view_origin_sent: (u16, u16),
+    /// Area indices this client has an appearance binding for (`0x0020`).
+    areas_bound: HashSet<u32>,
     /// Appearance bodies already published to this connection. A VM snapshot
     /// can be replaced after login, and a viewport can move outside the cache
     /// footprint the snapshot was built around; both need fresh `0x0026`s.
@@ -470,6 +475,8 @@ impl Client {
             cache: None,
             cache_centre: None,
             vision_sent: VisionSent::fresh(),
+            view_origin_sent: (0, 0),
+            areas_bound: HashSet::new(),
             sent_appids: HashSet::new(),
             identity_mob: None,
             identity_appid: None,
@@ -584,7 +591,24 @@ impl Client {
     fn take_vision(&mut self, eye: &EyeState) -> VisionDelta {
         let delta = self.vision_sent.delta(eye);
         self.vision_sent.commit(&delta);
-        delta
+        VisionDelta { view_origin_sent: Some(self.view_origin_sent), ..delta }
+    }
+
+    /// Before a movement `0x0007`: the `0x0008` origin header dd.exe sends
+    /// when the view origin moves. The `0x0007` built with `take_vision`'s
+    /// delta carries the same change in 0x08/0x10.
+    fn send_view_origin(&mut self, world: &WireWorld, x: u16, y: u16, view: Viewport) {
+        let Some(now) = world.view_origin_clamped(x, y, view) else { return };
+        if let Some(body) = WireWorld::view_origin_body(self.view_origin_sent, now) {
+            self.send(S2C_INVIEW, &body);
+        }
+    }
+
+    /// Record the view origin a `0x0007` at `(x, y)` carried.
+    fn note_view_origin(&mut self, world: &WireWorld, x: u16, y: u16, view: Viewport) {
+        if let Some(now) = world.view_origin_clamped(x, y, view) {
+            self.view_origin_sent = now;
+        }
     }
 
     /// Send the map cache centred on `(x, y, z)` in full (`0x0061`/`0x0020`)
@@ -600,7 +624,9 @@ impl Client {
         for id in areas {
             self.ensure_appid(world, id);
         }
-        self.send(S2C_TURFGRID, &world.turf_grid_body_with(x, y, z, view));
+        let mut bound = std::mem::take(&mut self.areas_bound);
+        self.send(S2C_TURFGRID, &world.turf_grid_body_bound(x, y, z, view, &mut bound));
+        self.areas_bound = bound;
         self.cache = Some((ox, oy, z, w, h));
         self.cache_centre = Some((x, y, z));
     }
@@ -619,13 +645,23 @@ impl Client {
             self.send_full_cache(world, x, y, z, view);
             return;
         };
+        // DD keeps the cache, and its centre, while the recentred footprint
+        // still has the same origin (the eye near a world edge).
+        if world.cache_origin(x, y, view) == (oox, ooy) {
+            return;
+        }
         let cells = world.cache_gain(x, y, view, (oox, ooy));
         let (turfs, areas) = world.cell_appids(&cells, z);
-        for id in turfs.into_iter().chain(areas) {
+        for id in turfs {
             self.ensure_appid(world, id);
         }
-        let (map, area_grid) = world.cache_delta_bodies(x, y, z, view, (oox, ooy));
+        let mut bound = std::mem::take(&mut self.areas_bound);
+        let (map, area_grid) = world.cache_delta_bodies(x, y, z, view, (oox, ooy), &mut bound);
+        self.areas_bound = bound;
         self.send(S2C_MAPGRID_DELTA, &map);
+        for id in areas {
+            self.ensure_appid(world, id);
+        }
         self.send(S2C_TURFGRID, &area_grid);
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
         self.cache = Some((ox, oy, z, w, h));
@@ -1366,6 +1402,7 @@ impl Server {
                 client.reset_records();
                 client.cache = None;
                 client.cache_centre = None;
+                client.areas_bound.clear();
             }
             // The replacement snapshot owns a different player appid and name.
             // Refpublish the live identity on the next sync instead of leaving
@@ -1924,16 +1961,20 @@ impl Server {
             c.send(0x003e, &world.bounds_body_with(true, viewport));
         }
         c.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, viewport));
-        c.send(S2C_TURFGRID, &world.turf_grid_body_with(x, y, z, viewport));
+        let mut bound = std::mem::take(&mut c.areas_bound);
+        c.send(S2C_TURFGRID, &world.turf_grid_body_bound(x, y, z, viewport, &mut bound));
+        c.areas_bound = bound;
         let (ox, oy, w, h) = world.cache_rect(x, y, viewport);
         c.cache = Some((ox, oy, z, w, h));
         c.cache_centre = Some((x, y, z));
         c.sync_objects(world, None);
+        c.send_view_origin(world, x, y, viewport);
         let delta = c.take_vision(&eye);
         c.send(
             S2C_WORLDSTATE,
             &world.worldstate_for(x, y, z, dir, false, viewport, &eye, c.self_rec, &delta),
         );
+        c.note_view_origin(world, x, y, viewport);
         c.view_sent = Some(sent);
         if wire_log_enabled() {
             c.log(format!(
@@ -2359,6 +2400,7 @@ impl Server {
             let view = c.viewport_in(world);
             c.follow_eye(world, x, y, z, view);
             c.send(S2C_WORLDSTATE, &worldstate);
+            c.note_view_origin(world, x, y, view);
             if let Some(view) = c.view.clone() {
                 // The compact frames already moved the camera; do not let the
                 // generic view sync send a second full viewport refresh.
@@ -3312,7 +3354,10 @@ impl Server {
         for id in area_ids.iter().filter(|id| special(id)) {
             c.ensure_appid(snapshot, *id);
         }
-        c.send(S2C_TURFGRID, &snapshot.turf_grid_body_with(x, y, z, viewport));
+        c.areas_bound.clear();
+        let mut bound = std::mem::take(&mut c.areas_bound);
+        c.send(S2C_TURFGRID, &snapshot.turf_grid_body_bound(x, y, z, viewport, &mut bound));
+        c.areas_bound = bound;
         let (ox, oy, w, h) = snapshot.cache_rect(x, y, viewport);
         c.cache = Some((ox, oy, z, w, h));
         c.cache_centre = Some((x, y, z));
@@ -3333,6 +3378,9 @@ impl Server {
             S2C_WORLDSTATE,
             &snapshot.worldstate_for(x, y, z, dir, true, viewport, &eye, me, &delta),
         );
+        // The boot `0x0008` header and this frame both carry the origin.
+        c.view_origin_sent = (0, 0);
+        c.note_view_origin(snapshot, x, y, viewport);
         // Other mobs live in the mob table, which only `0x0007` addresses; send
         // them once the client's own eye frame has gone out.
         c.send_frames(mob_frames);
@@ -3440,11 +3488,13 @@ impl Server {
         let eye = c.view.as_ref().map(|view| view.eye_state)
             .unwrap_or_else(|| snapshot.eye_state());
         c.follow_eye(snapshot, x, y, z, viewport);
+        c.send_view_origin(snapshot, x, y, viewport);
         let delta = c.take_vision(&eye);
         c.send(
             S2C_WORLDSTATE,
             &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me, &delta),
         );
+        c.note_view_origin(snapshot, x, y, viewport);
         c.sync_objects(snapshot, None);
         // The stat panel learns the new loc from the next stat cycle's frame
         // (section 8): DD sends `0x006a` only at the end of a cycle.
@@ -4343,7 +4393,11 @@ mod tests {
         let at = |typ| t.iter().position(|&x| x == typ).unwrap();
         assert!(at(S2C_MAPGRID_DELTA) < at(S2C_TURFGRID) && at(S2C_TURFGRID) < at(S2C_WORLDSTATE));
         let (_, state) = frames.last().unwrap();
-        assert_eq!(state[0], 0x83);
+        // 0x03 x axis, 0x08 the view origin moved, 0x80 the vision sub-block;
+        // the origin also went out in a 0x0008 header just before.
+        assert_eq!(state[0], 0x8b);
+        let (typ, origin) = &frames[frames.len() - 2];
+        assert_eq!((*typ, origin[0]), (S2C_INVIEW, 0x03));
         assert!(state.windows(2).any(|w| w == [0x02, 25]));
         let (_, map) = &frames[at(S2C_MAPGRID_DELTA)];
         let world = server.world.as_ref().unwrap();

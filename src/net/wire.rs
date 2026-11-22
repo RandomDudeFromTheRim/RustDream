@@ -244,6 +244,7 @@ impl VisionSent {
                 .then_some(eye.see_invisible),
             pixel: (self.pixel != Some(eye.pixel)).then_some(eye.pixel),
             bounds: false,
+            view_origin_sent: None,
         }
     }
 
@@ -280,6 +281,10 @@ pub struct VisionDelta {
     pub pixel: Option<[i16; 4]>,
     /// Sub 0x40, the eye bounds; only in a frame with the eye block.
     pub bounds: bool,
+    /// The view origin this client was last sent. A movement frame adds
+    /// 0x08/0x10 for an axis whose origin differs (dd.exe, the
+    /// `check_vision.py` walk: 0x0b frames once the origin leaves 0).
+    pub view_origin_sent: Option<(u16, u16)>,
 }
 
 impl VisionDelta {
@@ -2761,21 +2766,63 @@ impl WireWorld {
     /// the view centre drifts more than 4 tiles from where the cache was last
     /// centred on the same z (byond-re 101e3f60 recentre test, 101dc390 turf
     /// message).
-    pub fn cache_delta_bodies(&self, x: u16, y: u16, z: u16, view: Viewport, old: (u16, u16)) -> (Vec<u8>, Vec<u8>) {
+    pub fn cache_delta_bodies(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        view: Viewport,
+        old: (u16, u16),
+        bound: &mut HashSet<u32>,
+    ) -> (Vec<u8>, Vec<u8>) {
         let (ox, oy) = self.origin(x, y, view);
         let cells = self.cache_gain(x, y, view, old);
         let mut map = Writer::with_capacity(cells.len() * 5 + 8);
         map.u16le(ox).u16le(oy).u16le(z);
         let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.turf_appid(cx, cy, z)).collect();
         encode_rle(&mut map, &ids);
-        let mut areas = Writer::with_capacity(cells.len() * 5 + 16);
-        let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.area_index(cx, cy, z)).collect();
-        encode_rle(&mut areas, &ids);
-        areas.u16le(self.area_appids.len().min(0xffff) as u16);
-        for &(area_id, appid) in &self.area_appids {
-            areas.u32le(area_id).u32le(appid);
+        (map.into_vec(), self.area_grid(&cells, z, bound))
+    }
+
+    /// The cache origin `(x, y)` a client centred on `(x, y)` gets.
+    pub fn cache_origin(&self, x: u16, y: u16, view: Viewport) -> (u16, u16) {
+        self.origin(x, y, view)
+    }
+
+    /// The view's origin tile as `0x0007` flags 0x08/0x10 and the `0x0008`
+    /// header carry it: centred on the eye, clamped to the world, and never
+    /// sent for a map that fits the view or an isometric one (`None`).
+    pub fn view_origin_clamped(&self, x: u16, y: u16, view: Viewport) -> Option<(u16, u16)> {
+        if self.map_format == MAP_ISOMETRIC || !self.scrolls(view) {
+            return None;
         }
-        (map.into_vec(), areas.into_vec())
+        let (ox, oy) = self.view_origin(x, y, view);
+        let width = view.view_w.saturating_add(2);
+        let height = view.view_h.saturating_add(2);
+        Some((
+            (ox.max(0) as u16).min(self.width.saturating_sub(width)),
+            (oy.max(0) as u16).min(self.height.saturating_sub(height)),
+        ))
+    }
+
+    /// `0x0008` with only the header's origin words that changed and empty
+    /// arrays: dd.exe sends one on each step that moves the view origin
+    /// (`tests/live/check_vision.py`).
+    pub fn view_origin_body(sent: (u16, u16), now: (u16, u16)) -> Option<Vec<u8>> {
+        if sent == now {
+            return None;
+        }
+        let mut w = Writer::with_capacity(16);
+        let mut flags = 0x01u8;
+        if now.0 != sent.0 { flags |= 0x02; }
+        if now.1 != sent.1 { flags |= 0x04; }
+        w.u8(flags);
+        if flags & 0x02 != 0 { w.u16le(now.0); }
+        if flags & 0x04 != 0 { w.u16le(now.1); }
+        for _ in 0..11 {
+            w.u8(0);
+        }
+        Some(w.into_vec())
     }
 
     /// Turf and area appids the given cells reference.
@@ -2830,18 +2877,37 @@ impl WireWorld {
         self.turf_grid_body_with(x, y, z, self.viewport())
     }
 
+    #[cfg(test)]
     pub fn turf_grid_body_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<u8> {
+        self.turf_grid_body_bound(x, y, z, view, &mut HashSet::new())
+    }
+
+    /// `0x0020` over the full cache footprint. `bound` holds the area indices
+    /// this client already has an appearance binding for; only the areas in
+    /// these cells that it lacks are bound (dd.exe binds an area the first
+    /// time a cell of it reaches the client, `tests/live/check_vision.py`).
+    pub fn turf_grid_body_bound(&self, x: u16, y: u16, z: u16, view: Viewport, bound: &mut HashSet<u32>) -> Vec<u8> {
         let (ox, oy) = self.origin(x, y, view);
         let cells = self.footprint(ox, oy, view);
+        self.area_grid(&cells, z, bound)
+    }
+
+    /// The `0x0020` body for `cells`: the area-index RLE, then the bindings
+    /// for areas among them not yet in `bound` (which this adds them to).
+    /// Unlike 0x0061, 0x0020 has no origin or layer header: the footprint the
+    /// preceding map refresh armed is implicit.
+    fn area_grid(&self, cells: &[(u16, u16)], z: u16, bound: &mut HashSet<u32>) -> Vec<u8> {
         let mut w = Writer::with_capacity(cells.len() * 5 + 16);
-        // Unlike 0x0061, 0x0020 has no origin or layer header. The footprint
-        // armed by the preceding 0x0061 is implicit; the first word here is the
-        // first RLE value.
         let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.area_index(cx, cy, z)).collect();
         encode_rle(&mut w, &ids);
-        w.u16le(self.area_appids.len().min(0xffff) as u16);
-        for &(area_id, appid) in &self.area_appids {
+        let present: HashSet<u32> = ids.iter().copied().collect();
+        let binds: Vec<(u32, u32)> = self.area_appids.iter().copied()
+            .filter(|(area, _)| present.contains(area) && !bound.contains(area))
+            .collect();
+        w.u16le(binds.len().min(0xffff) as u16);
+        for (area_id, appid) in binds {
             w.u32le(area_id).u32le(appid);
+            bound.insert(area_id);
         }
         w.into_vec()
     }
@@ -3444,12 +3510,18 @@ impl WireWorld {
         // 0x08/0x10 (the view's origin tile) for a scrolling non-isometric map.
         // 0x20 and 0x80 follow `delta`: what changed since the last frame.
         let scrolls = self.scrolls(view);
+        let moved_origin = match (initial, delta.view_origin_sent, self.view_origin_clamped(x, y, view)) {
+            (false, Some(sent), Some(now)) => {
+                (if now.0 != sent.0 { 0x08 } else { 0 }) | (if now.1 != sent.1 { 0x10 } else { 0 })
+            }
+            _ => 0,
+        };
         let flags: u8 = if initial {
             self.initial_worldstate_flags(x, y, view) & !0xa0
         } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 {
-            0x05
+            0x05 | moved_origin
         } else {
-            0x03
+            0x03 | moved_origin
         } | delta.flags();
         w.u8(flags);
         if flags & 0x02 != 0 {
@@ -4269,7 +4341,7 @@ mod tests {
         assert_eq!(cells.len(), 5 * cache_h as usize);
         let (nx, ny, _, _) = world.cache_rect(25, 20, view);
         assert!(cells.iter().all(|&(x, y)| x >= ox + cache_w && x < nx + cache_w && y >= ny));
-        let (map, areas) = world.cache_delta_bodies(25, 20, 0, view, (ox, oy));
+        let (map, areas) = world.cache_delta_bodies(25, 20, 0, view, (ox, oy), &mut HashSet::new());
         assert_eq!(&map[..6], &[nx as u8, 0, ny as u8, 0, 0, 0]);
         // y-outer, x-inner: the first new cell is the top-left of the new strip.
         assert_eq!(&map[6..10], &u32::from(cells[0].1 * 60 + cells[0].0).to_le_bytes());
