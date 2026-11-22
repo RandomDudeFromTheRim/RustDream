@@ -75,8 +75,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x17d Spaceship | `a <=> b`: overload, else -1/0/1 (null as 0, strings by text order), else `type mismatch: cannot compare` | no arm | missing | rare | S |
 | 0x17f NewPixloc | `pixloc(...)` | no arm | missing | rare | M |
 | 0x181 BoundPixloc | `bound_pixloc(atom, dir)` | no arm | missing | rare | M |
-| 0x128 Animate | runs `animate()` from its assoc argument list; pushes null | no-op: pops, pushes null (`execute.rs:1535`). TG 933 | missing | TG, client | L |
-| 0x129 NullAnimate | `animate(obj)`: stops animation | no-op (`execute.rs:3831`). TG 18 | missing | TG, client | M |
+| 0x128 Animate | runs `animate()` from its assoc argument list; pushes null | `runtime/animate.rs` (`animate` probe); `ANIMATION_SLICE` writes no vars, as dd.exe (probe T40/T41), but its slice node is not kept or sent (diagnosed). TG 933 | partial | TG, client | S |
 | 0x08b Walk | `walk(ref, dir, lag)` starts walking | pops args, does nothing (`execute.rs:1969`); known in RUNTIME-STATUS. TG 1 each for 0x8b..0x8f | missing | SS13 | M |
 | 0x08c WalkTo | `walk_to` | no-op (same arm) | missing | SS13 | M |
 | 0x08d WalkAway | `walk_away` (max 0 means world default) | no-op | missing | SS13 | M |
@@ -147,8 +146,8 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x10c WinSet | raises `bad client` when the target has no client | silently ignored (`execute.rs:3980`) | unverified | TG | S |
 | 0x018 Alert / 0x0c1 Input / 0x10d WinGet / 0x118 WinExists without a client | DD's result when the target has no connection is not pinned down | first button / default / `""` (`execute.rs:4139,4202,4058,4097`) | unverified | TG | S |
 
-Counts, with families expanded to single opcodes: **missing 79** (66 with no arm, 13 no-op
-arms), **wrong 56**, **partial 37**, **unverified 10**, **checked as matching 215** of 397 (no
+Counts, with families expanded to single opcodes: **missing 77** (66 with no arm, 11 no-op
+arms), **wrong 56**, **partial 38**, **unverified 10**, **checked as matching 216** of 397 (no
 difference found at opcode level). The matching set covers End, New (class/list/verb/builtin
 paths), Format, Output, OutputFormat, Test, Not, Jmp/Jnz/Jz, Ret, IsMob/IsObj/IsArea/IsTurf,
 EmptyList, NewList, View/OView/Range/ORange and their Target forms, Block/BlockTarget/

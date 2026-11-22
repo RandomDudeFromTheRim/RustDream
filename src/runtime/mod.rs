@@ -1,5 +1,6 @@
 //! Runtime values, VM execution, and scheduling.
 
+pub(crate) mod animate;
 mod appearance;
 mod arith;
 mod builtin_vars;

@@ -2087,6 +2087,35 @@ pub fn image_appearance_body(
     Some(live_record_body(vm, &record))
 }
 
+/// Build one screen atom's `0x0026` body (id 0) from the live VM, as the HUD
+/// builder does, for appearances that live outside a client's HUD table
+/// (animate() steps).
+pub fn screen_appearance_body(vm: &Vm<'_>, resources: &[ResourceFile], object_id: u32) -> Option<Vec<u8>> {
+    let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
+    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+    let kind = visual_kind(vm, class_id, tag);
+    let builder = Builder {
+        vm,
+        resources,
+        next_appid: 0,
+        by_object: HashMap::new(),
+        old_bodies: HashMap::new(),
+        by_key: HashMap::new(),
+        sent_appids: HashSet::new(),
+        default_turf_registered: false,
+        default_area_registered: false,
+        appearances: Vec::new(),
+        visible_objects: HashSet::new(),
+        area_appids: Vec::new(),
+        by_area: HashMap::new(),
+        next_area_index: 1,
+        default_turf_instance: None,
+        layered_bodies: HashMap::new(),
+        layered_values: HashMap::new(),
+    };
+    builder.hud_appearance_body(object_id, class_id as usize, kind, 0)
+}
+
 /// Read one client's live `screen` list into generated HUD frames.
 ///
 /// `appid_base` is the first unused id of the shared allocator: stock DD gives

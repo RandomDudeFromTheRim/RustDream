@@ -38,8 +38,12 @@ codebases).
    field), appearance_flags and the opacity bit are missing or wrong. Without the opacity bit
    DreamSeeker shows everything behind walls. TG's plane masters, lighting and every layered
    sprite depend on this. **L.**
-2. **animate()** is a no-op: no `0x00f0` frame, and the vars aren't even set to their final
-   values (6933 uses, the most-used gap). flick works only for some atoms. **L.**
+2. **animate()** sets the final values and keeps DD's step list (`runtime/animate.rs`).
+   `0x00f0` reaches the map objs/mobs a client holds, its own mob and its screen atoms, at
+   animate time and again when one comes into view; turfs, areas, images, client.color and
+   filters get no frame, and the layout is not yet compared with a DD capture or checked
+   live (6933 uses). flick is not covered by this work: it sends state names for screen
+   atoms and held records only, and diagnoses icon values. **M.**
 3. **client.images and image override** are sent (`0x0033`-`0x0035`, `src/net/images.rs`) in
    dd.exe's event order and `client.images` is a real special list; not yet checked on a live
    client. **S.**

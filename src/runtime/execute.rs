@@ -1766,8 +1766,8 @@ impl<'a> Vm<'a> {
                     stack.push(self.locate_type(f, kind, container));
                 }
                 0x128 => {
-                    // Animate: not implemented; it consumed its argument list and pushed null.
-                    stack.pop();
+                    let args = stack.pop().unwrap_or_else(Val::null);
+                    self.animate_op(f, args, depth)?;
                     stack.push(Val::null());
                 }
                 0x14a => {
@@ -4194,7 +4194,8 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(n));
                 }
                 0x129 => {
-                    let _ = stack.pop();
+                    let object = stack.pop().unwrap_or_else(Val::null);
+                    self.null_animate_op(f, object)?;
                     stack.push(Val::null());
                 }
                 0x56 => {
@@ -4594,12 +4595,18 @@ impl<'a> Vm<'a> {
                     let object = stack.pop().unwrap_or_else(Val::null);
                     let icon = stack.pop().unwrap_or_else(Val::null);
                     if let Some((object, kind)) = self.flick_target(object) {
-                        self.outbound.borrow_mut().push(Outbound::Flick {
-                            clients: Vec::new(),
-                            object,
-                            kind,
-                            state: self.wire_text(icon),
-                        });
+                        if icon.tag != 0x06 && icon.tag != 0x00 {
+                            // DD sends an icon value as an icon resource (a 0x006c variant
+                            // whose layout is not known yet), not as a state name.
+                            self.diagnose(f, "flick() with an icon value is not sent to clients".into());
+                        } else {
+                            self.outbound.borrow_mut().push(Outbound::Flick {
+                                clients: Vec::new(),
+                                object,
+                                kind,
+                                state: self.wire_text(icon),
+                            });
+                        }
                     }
                 }
                 // NOP.
@@ -5513,6 +5520,11 @@ impl<'a> Vm<'a> {
             }
         }
         Ok(var)
+    }
+
+    /// The normal var write, for runtime modules outside this file (animate()).
+    pub(crate) fn assign_var(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        self.assign(f, var, value, depth)
     }
 
     fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {

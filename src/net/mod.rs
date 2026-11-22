@@ -12,6 +12,7 @@
 //! stream cipher in `cipher.rs`. The handshake reply is encrypted with the base
 //! session key; all later frames use K_login.
 
+pub mod animate;
 pub mod appearance;
 pub mod bytes;
 pub mod cipher;

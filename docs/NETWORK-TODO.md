@@ -55,7 +55,19 @@ unverified.
 - `0x000a` (the `usr.contents` delta) is never sent.
 - `0x00c7` (flick target) and `0x006c` (flick state) are sent by `send_flick`
   for screen atoms and for map records the client holds; `aux` is the record's
-  generation key.
+  generation key. Icon-value flicks (the other `0x006c` variants) are not sent.
+- `0x00f0` (animate) is built by `net/animate.rs` from DD's sender layout for a
+  516.1667 client (a unit test decodes it the way Fugue's decoder does; Fugue's u16
+  `tag` is DD's sequence id and its u32 `TimeBase` the tag string). `Server::send_animations`
+  sends it to clients holding the obj/mob record, to the client whose own mob it is
+  (`self_rec`) and for a screen atom (HUD placement ref and ver, bodies from the HUD
+  builder), and again when a record, self binding or placement is first sent, as DD
+  does from Obj_AddUniqueValueRef. Each step's bodies are built once from the VM fields
+  recorded at that step and their ids kept per step until it leaves the list; a
+  recycled id is invalidated first. Not yet compared with a capture or checked live.
+  Missing: turfs/areas (kind 1/4), images (kind 0x0d), `client.color` (kind 5),
+  filters, the slice node, and the append form (`fresh` 0).
+  The own mob's frame names map-builder bodies, not its identity body.
 
 ### P2 — overlays on screen objects and the live mob
 

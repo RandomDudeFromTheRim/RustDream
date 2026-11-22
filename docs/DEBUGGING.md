@@ -40,6 +40,7 @@ Set to any value to enable unless noted.
 | `DM_DEBUG_LAYOUT` | DMB layout parsing: offsets, view size, icon size, map format. |
 | `DM_DEBUG_CLS` | Class table parsing and class defaults. |
 | `DM_DEBUG_INIT`, `DM_DEBUG_VAS`, `DM_DEBUG_SUB`, `DM_DEBUG_TOPIC` | Boot-time initializer, var-assignment, subsystem and topic tracing (see their call sites in `src/main.rs`). |
+| `DM_DEBUG_ANIMATE` | Each `animate()` argument list as the opcode receives it, and the step it recorded (`src/runtime/animate.rs`). |
 | `DM_DEBUG_MI`, `DM_DEBUG_NEW`, `DM_DEBUG_CALLEXT`, `DM_DEBUG_PARENT`, `DM_DEBUG_LEN`, `DM_DEBUG_STAGE`, `DM_DEBUG_ISIN`, `DM_DEBUG_ASSIGN`, `DM_DEBUG_DYN`, `DM_DEBUG_SOUND` | VM tracing for MC init frames, `new`, `call_ext`, `..()`, `len`, boot stages, `in`, assignments, dynamic strings and sounds (`DebugFlags` in `src/runtime/state.rs`). |
 
 When a question needs new tracing, add it behind one of these (or a new `DM_DEBUG_*`

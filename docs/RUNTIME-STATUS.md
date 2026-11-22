@@ -120,6 +120,16 @@ VM:
   reads 0 on instances, `initial()` and overlay snapshots; dd.exe gives 3. Found by
   `tests/probes_diff/overlays`, not yet probed on its own.
 - `"[M]"` for a `/mutable_appearance` with no name prints its type; dd.exe prints "".
+- `animate()`: `ANIMATION_SLICE` writes no vars, as dd.exe does, but keeps no slice node
+  and sends nothing for it (diagnosed); a relative `color` with a list of color strings
+  diagnoses and uses the new color; filter steps set the filter's vars but record no step.
+  The step-list bookkeeping is approximate: finished sequences are dropped by end time plus
+  DD's 3.5-tick grace, and superseded ones once their successor has started, rather than
+  by DD's per-step finish test (which also merges appearances); `ANIMATION_END_NOW` clears
+  the earlier steps where DD skips them to their end; the list is always re-sent whole
+  (`fresh` 1). None of this is compared with a DD capture yet.
+- `flick()` is outside the animate work: with an icon value (not a state name) it diagnoses
+  and sends nothing, and only screen atoms and held obj/mob records get the state frames.
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
@@ -134,6 +144,11 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - `/world/IsBanned` isn't called at login, and the connect topic isn't passed to
   `/client/New`.
 - The `/sound` `environment` var isn't sent (the wire message has no field for it yet).
+- `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
+- `0x00f0` (animate) is sent for map objs and mobs a client holds, its own mob and its
+  screen atoms, and again when one comes into view; turfs, areas, images, `client.color`
+  and filters get no frame (`[rustyond] animate(): no 0x00f0 frame ...`, once). The frame
+  is not yet compared with a DD capture or checked on a live client.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - `0x0026` records carry every var-tail field DD sends except `filters` (the parameter
   slots are not mapped yet; a one-time `[rustyond]` warning says so) and mouse pointers. Boot map records send
