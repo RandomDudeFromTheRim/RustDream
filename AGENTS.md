@@ -41,6 +41,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.p
 - Before calling network or login work done, also run a /tg/station boot with
   `python tools/scripts/watch_boot.py` (about 80 s to MC init; it stops itself on a stall)
   and the live client kit in `tests/live` (hidden desktop; safe while the user works).
+  While iterating and for live checks of TG behaviour, use TG's Runtime Station instead
+  (`python tools/scripts/build_tg.py LOW_MEMORY`, MC init about 21 s; TG's own
+  compile-flag presets, `docs/DEBUGGING.md` "/tg/station test builds"); boot the full
+  station once before merging.
 
 `docs/DEBUGGING.md` lists the shared tools (probe scaffold, boot watcher, server runner,
 baseline builds, edit specs, profiler) and every runtime debug switch.
@@ -146,7 +150,10 @@ it does for one input. Rules come from the source; probes confirm them
    `python tools/scripts/dmref.py /list/proc/Insert` (`-l /list/proc`, `-s "phrase"`).
 3. **OpenDream** (`..\OpenDream`, MIT) is a second DM implementation. It's useful for how a
    type works, but check its behaviour against the source or dd.exe.
-4. **dd.exe** confirms the rule with one or two checks aimed at the cases the source
+4. **/tg/station's source** (`..\tgstation`) says exactly which built-ins, vars and wire
+   features a TG behaviour uses. Read it before diagnosing anything seen on TG, instead of
+   guessing what TG probably does. It's ordinary source: no clean-room rule applies.
+5. **dd.exe** confirms the rule with one or two checks aimed at the cases the source
    branches on: write a probe under `tests/probes_diff/<name>/<name>.dme` and run
    `run_diff.ps1 -Probe <name>`. It is not how a rule is found.
 

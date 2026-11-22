@@ -111,7 +111,7 @@ fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::se
     let mut seen: HashSet<u32> = HashSet::new();
     let mut push = |id: u32, kind: u8, name: String, data: Vec<u8>| {
         if seen.insert(id) {
-            out.push(net::server::ResourceFile { id, kind, name, data });
+            out.push(net::server::ResourceFile { id, kind, name, data: data.into() });
         }
     };
     let mut push_key = |key: (u32, u8)| {
@@ -417,39 +417,33 @@ fn topic_list_value(vm: &Vm<'_>, list: Val, key: &str) -> Option<String> {
         .map(|value| vm.string_of(value.data))
 }
 
-/// BYOND textual refs are `[0x29xxxxxx]`; anything after `]` is hsrc_command.
-fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
-    let rest = text.strip_prefix("[0x").or_else(|| text.strip_prefix("[0X"))?;
-    let end = rest.find(']')?;
-    let packed = u32::from_str_radix(&rest[..end], 16).ok()?;
-    if packed >> 24 != 0x29 {
-        return None;
-    }
-    let id = packed & 0x00ff_ffff;
-    if vm.objects.borrow().get(id as usize).is_none() {
-        return None;
-    }
-    Some((Val::object(id), rest[end + 1..].to_string()))
-}
-
-/// Build the undocumented `hsrc` and `hsrc_command` arguments. A leading
-/// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. Those
-/// are the only two the engine reads (Client_CallTopic); `_src_` aliases are the
-/// world's own business (TG's `/client/Topic` handles them).
-pub(crate) fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
+/// The arguments of `client.Topic()` for an href (Client_CallTopic): `href,
+/// href_list`, then `hsrc` when one is named, then `hsrc_command` when the href's
+/// leading ref named it. An href starting `[ref]` names hsrc through the same
+/// text-ref reader as `locate()` (any type id, or a `[tag]`), and the text after
+/// its first `]` is the command. Otherwise `src` in href_list is read the same way,
+/// with no command. `_src_` aliases are the world's own business (TG's
+/// `/client/Topic`). tests/live/topic_ref.py.
+pub(crate) fn topic_args(vm: &Vm<'_>, href: Val, href_list: Val) -> Vec<Val> {
+    let text = vm.string_of(href.data);
+    let leading = params_decode(text.strip_prefix('?').unwrap_or(&text));
     let mut hsrc = Val::null();
-    let mut command = String::new();
-    let leading = href.strip_prefix('?').unwrap_or(href);
-    if let Some((target, rest)) = topic_ref_value(vm, &params_decode(leading)) {
-        hsrc = target;
-        command = rest;
-    } else if let Some(src) = topic_list_value(vm, href_list, "src")
-        && let Some((target, rest)) = topic_ref_value(vm, &src)
-    {
-        hsrc = target;
-        command = rest;
+    let mut command = None;
+    if leading.starts_with('[') && let Some(end) = leading.find(']') {
+        hsrc = vm.locate_text_ref(&leading, false).0;
+        if hsrc.tag != 0 {
+            command = Some(Val { tag: 0x06, data: vm.alloc_string(leading[end + 1..].to_string()) });
+        }
     }
-    (hsrc, Val { tag: 0x06, data: vm.alloc_string(command) })
+    if hsrc.tag == 0 && let Some(src) = topic_list_value(vm, href_list, "src") {
+        hsrc = vm.locate_text_ref(&src, false).0;
+    }
+    let mut args = vec![href, href_list];
+    if hsrc.tag != 0 {
+        args.push(hsrc);
+        args.extend(command);
+    }
+    args
 }
 
 /// Deliver c2s `0x0081` topics to the real DMB `/client/Topic`. `src` is the
@@ -473,18 +467,18 @@ fn dispatch_topics(
         let proc = class.and_then(|class| vm.class_method(class, "Topic"));
         let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
         let href_list = vm.params2list(&topic.href);
-        let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list);
+        let args = topic_args(vm, href, href_list);
         if net::trace("ui") {
+            let hsrc = args.get(2).copied().unwrap_or(Val::null());
             eprintln!(
                 "[topic] client={} proc={} href={:?} hsrc={} cmd={:?}",
                 client_id,
                 proc.and_then(|proc| vm.proc_paths.get(proc)).map_or("<built-in>", String::as_str),
                 topic.href,
                 if hsrc.tag == 0x29 { hsrc.data as i64 } else { -1 },
-                vm.string_of(hsrc_command.data),
+                args.get(3).map(|cmd| vm.string_of(cmd.data)),
             );
         }
-        let args = vec![href, href_list, hsrc, hsrc_command];
         let result = match proc {
             Some(proc) => vm.call_as(proc, args, 0, client, player),
             // No DM override: the built-in redirects to `hsrc.Topic()`.
@@ -506,7 +500,6 @@ fn run_commands(
     vm: &Vm<'_>,
     server: &mut net::server::Server,
     ready: Vec<commands::Command>,
-    verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
     if ready.is_empty() {
         return;
@@ -514,7 +507,7 @@ fn run_commands(
     for command in ready {
         match command {
             commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
-            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server, verb_proc_ids),
+            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
         }
     }
     vm.drain();
@@ -567,7 +560,7 @@ fn sync_player_identities(
         };
         let dir = vm.field_by_name(mob, "dir")
             .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
-        let Some(body) = net::wire::live_mob_appearance(vm, resources, mob.data, appid, dir) else {
+        let Some(body) = server.own_mob_body(vm, resources, mob.data, appid, dir) else {
             continue;
         };
         server.set_player_identity(connection, mob.data, appid, &body);
@@ -671,7 +664,6 @@ fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbInvocation>,
     server: &net::server::Server,
-    verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
     for verb in verbs {
         let Some(client_id) = server.vm_client_for(verb.connection) else {
@@ -688,10 +680,9 @@ fn dispatch_verbs(
             eprintln!("[verb] id={} outside DMB proc table", verb.id);
             continue;
         };
-        if !verb_proc_ids.contains(&proc_id) {
-            eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
-            continue;
-        }
+        // Any proc can be a verb: the engine checks no flag, category or path,
+        // only that src (or the client) has it in `verbs` (MobCommand runs it by
+        // name from src's verbs list), which `resolve_verb_src` enforces.
         let sent_src = verb_ref_val(
             vm,
             verb.src_kind,
@@ -762,7 +753,13 @@ fn dispatch_verbs(
                 verb.client, verb.id, verb.src_kind, verb.src_ref, player.tag
             );
         }
-        match vm.call_as(proc_id, args, 0, src, player) {
+        // The checks above use the sent proc's settings; what runs is src's own
+        // verb of that name (MobCommand calls it by name on src).
+        let Some(run) = vm.verb_to_run(src, proc_id) else {
+            eprintln!("[verb] client={} id={} {path}: src has no verb of that name", verb.client, verb.id);
+            continue;
+        };
+        match vm.call_as(run, args, 0, src, player) {
             Ok(_) => {}
             Err(error) => eprintln!("[verb] {path} error: {error}"),
         }
@@ -1061,9 +1058,21 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// Apply VM map/appearance mutations to the long-lived wire scene. This is the
 /// only path that patches geometry after boot; it never rescans the VM into a
 /// full `WireWorld`.
+///
+/// Every network pass starts here or in `flush_outbound` (the login path
+/// declares on its own first), and both start by declaring the run-time icons
+/// the VM queued when it assigned them (`Vm::appearance_icon`), so no build in
+/// the pass names one without an ordinal. Only a build that converts an icon
+/// itself can still miss; a map record built so is journaled again
+/// (`net::server::map_body`) and rebuilt here once, after a second declaration.
 fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
-    let mutations = vm.take_map_mutations();
-    if !mutations.is_empty() {
+    for _ in 0..2 {
+        server.declare_vm_resources(vm);
+        let mutations = vm.take_map_mutations();
+        if mutations.is_empty() {
+            break;
+        }
+        let missed = vm.icon_store.missed_ordinals();
         let trace = net::trace("map");
         for mutation in mutations {
             if trace {
@@ -1073,6 +1082,9 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
             // detachment and repeated moves all converge on the current state;
             // an arrow-key move's own frames are skipped there, not here.
             server.apply_map_mutation(vm, mutation);
+        }
+        if vm.icon_store.missed_ordinals() == missed {
+            break;
         }
     }
     server.flush_object_deltas();
@@ -1084,6 +1096,8 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// wire, then feed any winget answers back into parked procs. Runs between VM
 /// quiescence and the next poll, on the single VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    // Opens a network pass when no map flush ran first (`flush_map_mutations`).
+    server.declare_vm_resources(vm);
     // After the map flush, so the clients hold the records the frames name.
     server.send_animations(vm, vm.take_animations());
     let trace = net::trace("ui");
@@ -2179,13 +2193,9 @@ fn run() {
     // proc paths. A proc path `/mob/verb/foo` belongs to the `/mob` class.
     let mut verb_groups: HashMap<&str, Vec<u32>> = HashMap::new();
     for (i, path) in proc_paths.iter().enumerate() {
-        // `set popup_menu = TRUE` (flags 0x20) is how a /client/proc can be a
-        // verb without /verb/ in its path or a category, as TG's View Variables
-        // does. It seeds that owner's compiled verbs list just like a /verb/ path.
-        let verb_proc = proc_infos.get(i).is_some_and(|info| info.flags & 0x20 != 0);
-        let owner = path.rsplit_once("/verb/").or_else(|| {
-            if verb_proc { path.rsplit_once("/proc/") } else { None }
-        }).map(|(owner, _)| owner);
+        // Only `/verb/` procs seed a class's compiled verbs. A `/client/proc`
+        // becomes a verb only through `verbs += ...` (TG's admin verbs).
+        let owner = path.rsplit_once("/verb/").map(|(owner, _)| owner);
         if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
             verb_groups.entry(owner).or_default().push(i as u32);
         }
@@ -3160,6 +3170,8 @@ fn run() {
             ..Default::default()
         },
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
+        dead_lists: Default::default(),
+        lent_ids: Default::default(),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -3175,17 +3187,19 @@ fn run() {
         .filter(|(i, info)| {
             proc_paths.get(*i).is_some_and(|p| p.contains("/verb/"))
                 || strings.get(info.verb_cat as usize).is_some_and(|s| !s.is_empty())
-                // Context-menu verbs on ordinary procs are marked by
-                // `set popup_menu = TRUE`; TG's View Variables is one.
+                // Proc flag 0x20 is `set category = null` (hidden from the
+                // panels, still in right-click menus; 0x40 is `popup_menu = 0`).
+                // Such a proc can still be added to `verbs`, so the client needs
+                // its definition. Defining a verb is not giving it to anyone:
+                // dispatch still requires it in src's `verbs`.
                 || info.flags & 0x20 != 0
         })
         .map(|(i, _)| i)
         .collect();
-    // dd.exe also advertises proc ids named in a compiled class `verbs` list,
-    // even when the proc has no category and no `/verb/` in its path (TG's
-    // /client/proc/__avd_debug_variables is one). Those lists are DMB list ids
-    // recorded in `list_defaults`; DreamSeeker sends the same ids back in c2s
-    // verb frames, so the dispatcher must accept them too.
+    // A proc named in a compiled class `verbs` list is a verb of that class
+    // whatever its path (the engine builds an object's initial verbs from the
+    // class verb arrays, MakeProtoObjAppearance). Those lists are DMB list ids
+    // recorded in `list_defaults`; their procs need definitions too.
     if verbs_id != 0xFFFF {
         for fields in &list_defaults {
             if let Some(&(_, list_id)) = fields.iter().find(|(field, _)| *field == verbs_id) {
@@ -3243,7 +3257,7 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
@@ -3473,6 +3487,18 @@ fn run() {
                     config.verb_frames.len()
                 );
                 let addr = config.listen;
+                // Run-time icons boot already put on the map join the login
+                // resource list, so the snapshot can name them.
+                for (id, data) in vm.icon_store.take_client_pending() {
+                    let mut file = net::server::ResourceFile::new("", data);
+                    file.kind = 3;
+                    let ordinal = config.resources.iter().position(|r| r.id == file.id)
+                        .unwrap_or_else(|| {
+                            config.resources.push(file);
+                            config.resources.len() - 1
+                        });
+                    vm.icon_store.set_client_ordinal(id, ordinal as u32);
+                }
                 let wire_resources = config.resources.clone();
                 let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
                 eprintln!(
@@ -3557,7 +3583,7 @@ fn run() {
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         let ready = commands.take_ready();
-                        run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                        run_commands(&vm, &mut server, ready);
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
@@ -3638,6 +3664,7 @@ fn run() {
                                     pending_force_routes.push((client, mob));
                                 }
                             }
+                            server.declare_vm_resources(&vm);
                             // Generate the HUD before releasing the world burst:
                             // `set_vm_player` can send it immediately. Its ids
                             // must continue the current world snapshot.
@@ -3698,7 +3725,7 @@ fn run() {
                         }
                     }
                     let ready = commands.take_ready();
-                    run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                    run_commands(&vm, &mut server, ready);
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
@@ -3859,7 +3886,7 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,

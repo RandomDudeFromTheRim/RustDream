@@ -394,26 +394,34 @@ var/datum/thing/thread_obj
 /proc/th_read()
 	return API("thread_result")()
 
+// Waits until the worker thread has logged `parts` lines (up to 10 s), so a loaded
+// machine doesn't read the log before the thread is done.
+/proc/th_wait(parts)
+	var/r = th_read()
+	for(var/i in 1 to 100)
+		if(r && length(splittext(r, "|")) >= parts)
+			break
+		sleep(1)
+		r = th_read()
+	return r
+
 /proc/th_go42()
 	return th_go(0)
 /proc/t42()
 	th_go42()
-	sleep(5)
-	return th_read()
+	return th_wait(1)
 
 /proc/th_go45()
 	return th_go(1)
 /proc/t45()
 	th_go45()
-	sleep(5)
-	return th_read()
+	return th_wait(1)
 
 /proc/th_go46()
 	return th_go(2)
 /proc/t46()
 	th_go46()
-	sleep(5)
-	return th_read()
+	return th_wait(2)
 
 // WriteList on special lists: a vars list can't be cut; overlays take the value.
 // (dd.exe also refuses a non-verb on an atom's verbs list, "wrong type of value for

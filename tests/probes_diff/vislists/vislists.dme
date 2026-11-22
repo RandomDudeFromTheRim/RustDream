@@ -103,6 +103,14 @@
 	L.Add(B)
 	return "[before]|[length(L)]/[length(B.vis_locs)]"
 
+/proc/visdeadnull()
+	var/obj/A = new
+	var/obj/B = new
+	var/list/L = A.vis_contents
+	L.Add(B)
+	del A
+	return "[isnull(L)]/[islist(L)]/[length(L)]"
+
 /proc/visindexerror()
 	var/obj/A = new
 	var/obj/B = new
@@ -142,5 +150,5 @@
 	return "[added]|[length(L)]/[length(B.vis_locs)]"
 
 /world/New()
-	text2file("vis_lists=[vis_lists()]\nvis_alias=[vis_alias()]\nvis_simple_assign=[vis_simple_assign()]\nvis_shape=[vis_shape()]\nvis_disallowed=[vis_disallowed()]\nvis_reverse=[vis_reverse()]\nvis_reverse_assign=[vis_reverse_assign()]\nvis_deleted=[vis_deleted()]\nvis_refs=[vis_refs()]\nvis_vars=[vis_vars()]\nvisafterdelete=[visafterdelete()]\nvisindexerror=[visindexerror()]\nvisgrowerror=[visgrowerror()]", "oracle_vislists.txt")
+	text2file("vis_lists=[vis_lists()]\nvis_alias=[vis_alias()]\nvis_simple_assign=[vis_simple_assign()]\nvis_shape=[vis_shape()]\nvis_disallowed=[vis_disallowed()]\nvis_reverse=[vis_reverse()]\nvis_reverse_assign=[vis_reverse_assign()]\nvis_deleted=[vis_deleted()]\nvis_refs=[vis_refs()]\nvis_vars=[vis_vars()]\nvisafterdelete=[visafterdelete()]\nvisdeadnull=[visdeadnull()]\nvisindexerror=[visindexerror()]\nvisgrowerror=[visgrowerror()]", "oracle_vislists.txt")
 	shutdown()

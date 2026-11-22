@@ -56,6 +56,8 @@ def start(args):
     if listening(args.port):
         raise SystemExit(f"something else is already listening on {args.port}")
     dmb = Path(args.dmb).resolve()
+    from build_tg import warn_if_stale
+    warn_if_stale(dmb)
     if args.engine == "dd":
         cmd = [str(byond_bin() / "dd.exe"), dmb.name, str(args.port), "-trusted", "-invisible"]
     else:

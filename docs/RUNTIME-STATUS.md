@@ -111,11 +111,11 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 203 passed; 4 pre-existing flaky loopback socket tests failed |
-| Differential suite (`run_diff.ps1`) | `checks=2163 PASS=2115 FAIL=0 N-A=48` (`-ReuseOracle`). N/A is 46 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 216 passed (fix/runtime-icons, 2026-11-22) |
+| Differential suite (`run_diff.ps1`) | `checks=2252 PASS=2200 FAIL=1 N-A=51` (fresh oracles, 2026-11-22, integrate/visuals). The FAIL is the pre-existing `worldstate sleep_order`. N/A is 49 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=441` of 509 tests run (25 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
-| Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines |
+| Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals) |
 
 ## What works
 
@@ -177,6 +177,13 @@ VM:
   one, BLIND together with SEE_MOBS|SEE_OBJS|SEE_TURFS, and SEE_MOBS/OBJS/TURFS viewers()
   in the dark. Light sources farther away than the brightest one near the view are not
   counted.
+- Client vision: the `0x0007` vision fields (sight, see_in_dark, see_invisible,
+  client.pixel_*) follow `client.mob` live, and the map cache follows the eye
+  (`0x0014`), both matched byte for byte with dd.exe by `tests/live/check_vision.py`.
+  Not done: client.eye on another atom (eye kind 0), perspective, lazy_eye, and DD's
+  smaller movable window. TG lighting on a joined human is not yet compared with
+  dd.exe (the 0x0007 vision fields don't gate it: see_invisible 25 still shows
+  INVISIBILITY_LIGHTING 20 objects).
 - A probe that includes a `.dmm` must not set `world.maxx`/`maxy`/`maxz`: dd.exe then
   starts with a blank map of default turfs and areas (rustyond too).
 - A colour matrix assigned at run time (`A.color = list(...)`) is kept as given; dd.exe
@@ -195,13 +202,26 @@ VM:
 - Reading `contents` of a mob, obj or turf gives a snapshot. `+=`, `-=` and `=` move atoms
   as in dd.exe, and `contents.Add()`/`Remove()` don't. dd.exe's list is live (a saved
   `L = A.contents` follows later moves). Area contents is live.
-- Object refs print as `[0x29…]`; dd.exe prints `[0x<type><id>]` with its own type ids
-  (obj 0x02, mob 0x03, datum 0x21, list 0x0f, ...) and per-type id spaces. The topic
-  parser in `main.rs` reads the `0x29` form, so the two change together.
+- Text refs (`src/runtime/textref.rs`, probes `locateref`, `reftags`; live
+  `tests/live/topic_ref.py`) use dd.exe's type ids (turf 0x01 ... client 0x05, image
+  0x0d, datum and `/icon` 0x21, list 0x0f, alist 0x55, filter 0x53) and its reader:
+  `locate()` and a Topic href's hsrc resolve any live typed ref and give null for a
+  dead one. The ids are rustyond's own: one object table for every kind (dd.exe has
+  one per kind).
+- Ref ids past 0xFFFFFF: the engine's ref format has a 24-bit id field. It prints
+  `[0x` + hex of the 32-bit `type << 24 | id` + `]` (StringEditor::AddRef), so past
+  0xFFFFFF the OR spills into the type byte, and rustyond does exactly the same. dd.exe
+  reuses freed ids and stays below the limit; this VM never frees list or object slots,
+  so a long round can pass it, and then refs name the wrong type (TG's `REF()`,
+  `IS_NORMAL_LIST`, `GET_TYPEID`, `locate()`). Refs for 64-bit ids need their own design
+  pass covering both rustyond's ref format and the DM-side code that parses refs (TG's
+  `REF()`, `IS_NORMAL_LIST`, `GET_TYPEID`, `locate()` callers), which may itself change;
+  not started.
 - `json_decode(T, flags)` ignores the flags.
-- `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probe `viscontents`): a kept reference
-  to a deleted atom's `vis_contents` stays an empty list; dd.exe reads it as null. `L.type`
-  on any list reads as empty text (dd.exe: `/list`).
+- `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probes `viscontents`, `vislists`): a
+  kept reference to a deleted atom's vis list dies with it (`lists.rs` `kill`): a var
+  holding it reads null, as in dd.exe; a copy held inside another list is empty and
+  its procs fail as on null. `L.type` on any list reads as empty text (dd.exe: `/list`).
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
 - Byondapi (`src/runtime/byondapi.rs`) runs on 64-bit Windows only (no `libbyond.so`
   exports on Linux; there a `byond:` call gives null with a one-time warning). A runtime
@@ -263,19 +283,24 @@ VM:
   4% of pixels differ in the `tests/probes_icon/turnmap` measurements (more at 30 and 45
   degrees), and each such call prints a `[rustyond]` diagnostic. Right angles, odd sizes
   included, are exact, and `Turn(angle, 1)` gives the same pixels as `Turn(angle)` in both.
-- `ICON_OVERLAY`/`ICON_UNDERLAY` of a translucent source over a translucent or opaque
-  pixel round some channels one step differently from dd.exe (no single integer or float
-  formula tried fits every measured pixel; `iconproc` T37 keeps the offsets that agree).
-- An `/icon` added to `overlays` is held by reference, so a later `I.Blend()` (or any
-  icon proc, which change the icon in place as in dd.exe) also changes the overlay;
-  dd.exe converts it to an appearance when it is added. `atom.icon = I` takes a copy.
+- A run-time `/icon` an appearance uses (`atom.icon = I`, an image's icon, `overlays += I`)
+  becomes a cache file, and the clients get it as a rendered DMI (resource kind 3) declared
+  with an incremental `0x000e` before the appearance. The engine sends a short DDMI
+  operation string instead when the icon's operations fit (IconMath::SaveIcon,
+  IconOpString::Write) and the client replays it; rustyond does not build those strings,
+  and `length()`/`md5()` of such a cache file use the one-state reference form
+  `fcopy_rsc` already had, not the engine's operation string. What is drawn is the same.
+- A Blend that grows a 1-frame state to the other icon's frame count takes one state flag
+  bit from the other icon in the engine (FUN_10095880; not identified); rustyond copies
+  frame delays cyclically and leaves the flags alone.
 - Generator values, like lists, objects and vectors, are never freed. An object nothing
   refers to is not collected either: dd.exe deletes a new mob with no loc and no
   reference (`tests/live/client_new.py` case d), rustyond keeps it.
 - `"[M]"` for a `/mutable_appearance` with no name prints its type; dd.exe prints "".
 - `animate()`: `ANIMATION_SLICE` writes no vars, as dd.exe does, but keeps no slice node
   and sends nothing for it (diagnosed); a relative `color` with a list of color strings
-  diagnoses and uses the new color; filter steps set the filter's vars but record no step.
+  diagnoses and uses the new color; filter steps set the filter's vars and the owner's
+  appearance reaches clients at its end state, with no interpolated step.
   The step-list bookkeeping is approximate: finished sequences are dropped by end time plus
   DD's 3.5-tick grace, and superseded ones once their successor has started, rather than
   by DD's per-step finish test (which also merges appearances); `ANIMATION_END_NOW` clears
@@ -324,14 +349,24 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   and filters get no frame (`[rustyond] animate(): no 0x00f0 frame ...`, once). The frame
   is not yet compared with a DD capture or checked on a live client.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
-- `0x0026` records carry every var-tail field DD sends except mouse pointers. The `filters`
-  chain is built from live filter objects for all 14 types; minimal default and explicit
-  argument captures match dd.exe byte for byte. Boot map records send
-  the head (suffix and text included), the overlay lists and the opacity bit but not the
-  var tail; the full tail appears after the atom's first appearance change.
-- Overlays and underlays reach the client for map atoms only: screen objects and the
-  live player mob still send empty lists. Overlay ids are never recycled (appearance
-  values are never freed).
+- `0x0026` records carry every var-tail field DD sends except mouse pointers. Every
+  atom kind's flags word starts from its compiled class word (a turf compiled opaque
+  blocks sight). The `filters` chain is built from live filter objects for all 14 types:
+  slot sets, defaults, tags and name ids follow the engine (unit tests, `filterdefaults`
+  probe), not yet compared with a dd.exe byte capture. Boot map records are the full
+  live record; the default turf, default area and client appearance still send the
+  template var tail.
+- Verbs: the server accepts any proc in src's `verbs` (`verbs += /client/proc/x`
+  included), as the engine does, but a client can only send a verb it has a `0x0011`
+  definition for. rustyond sends definitions at login for `/verb/` procs, procs with a
+  category or proc flag 0x20, and procs in compiled class `verbs` lists. The engine
+  sends them lazily for any proc in a sent appearance's verbs, so a plain `/client/proc`
+  with no category, added at runtime, can't be invoked here (TG's admin verbs all set
+  a category, so they work).
+- Overlay and underlay bodies carry fewer vars than atom records: no maptext,
+  luminosity, glide_size, filters or icon_w/icon_z (`wire.rs` `appearance_value_body`
+  has its own filler). Overlay ids are never recycled (appearance values are never
+  freed).
 - Reading `transform` hands out the stored matrix, not a copy, so editing it changes the
   atom or mutable appearance (lowprio T4, overlays T61). Overlay snapshots keep their own
   copy.

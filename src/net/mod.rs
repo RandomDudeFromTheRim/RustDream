@@ -43,7 +43,7 @@ pub fn trace(category: &str) -> bool {
         let mut list = Vec::new();
         for token in value.split(',').map(str::trim) {
             match token {
-                "net" | "ui" | "map" => list.push(token.to_string()),
+                "net" | "ui" | "map" | "hud" => list.push(token.to_string()),
                 "all" => list.extend(["net", "ui", "map"].map(String::from)),
                 _ => list.extend(["net", "ui"].map(String::from)),
             }

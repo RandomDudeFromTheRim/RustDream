@@ -45,8 +45,10 @@ pub enum Pointer {
 /// set bit; the slots are named by the bit they travel under.
 ///
 /// `wire::filters_any` fills these from the live DM `filters` list. The type
-/// numbering, parameter slots and per-type defaults were recovered from
-/// dd.exe captures of `filterwire` and compared byte for byte.
+/// numbering, per-type slot sets and this layout follow the engine's writer
+/// (maybe_Appearance__WriteToMsg): the flag byte is the filter's tag and the
+/// u32 its `name` string id (0 without one). The slot values are the filter
+/// object's (tests/probes_diff/filterdefaults pins the defaults).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterRecord {
     /// Filter type, 1..=14. 0 writes the single "no filter" byte.
@@ -336,8 +338,9 @@ pub struct AppearanceRecord {
     pub maptext_offset: [i16; 2],
     pub dir: u8,
     /// The appearance word: bit 0 opacity, 1 density, 2 visible, 3-5
-    /// luminosity, 6-7 gender, 9 dir set, 12-13 mouse_opacity - 1, 14-15 and
-    /// 0x400 animate_movement, 21-31 appearance_flags bits 0-10.
+    /// luminosity, 6-7 gender, 9 dir-valid, 12-13 mouse_opacity - 1, 14-15 and
+    /// 0x400 animate_movement, 17 preserve-explicit-dir, 21-31 appearance_flags
+    /// bits 0-10.
     pub word: u32,
     pub pointers: [Pointer; 3],
     pub icon_ref: u32,

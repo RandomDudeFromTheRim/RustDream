@@ -11,10 +11,13 @@ move it here.
 | `cargo build --profile fast` | Debug build that rebuilds in ~2 s; overflow checks and debug assertions on. Release for TG boots. |
 | `tests/probes_diff/run_diff.ps1` | Differential suite against dd.exe. `-ReuseOracle -Build fast -Quiet` while iterating (~25 s); `-Probe a,b`; ends with a `FAILURES:` list. |
 | `tools/scripts/new_probe.py` | Creates a probe whose oracle is written from every `/proc/tN` (shared `tests/probes_diff/_shared/oracle.dm`). |
+| `tools/scripts/make_dmi.py` | Writes DMI fixtures (states, dirs, frames, movement, delays, per-pixel RGBA) from a JSON spec, e.g. `tests/probes_diff/iconblend/fixtures.json`. |
 | `tools/scripts/dd_world.py` | Compiles a one-off world (a `.dme`, or a directory holding one, e.g. `tests/dd_worlds/`) and runs it once on dd.exe (no window), then with `--ours fast` under rustyond too (`--only-ours` skips dd.exe). Each run stops on `done.txt`, exit or timeout and reports the world's `log.txt`, its output, the files it left, and whether it finished, exited, crashed or hung. For behaviour a `tN` probe can't hold: dd.exe crashing, bytes of a file a world writes, files after the world ends. |
 | `tools/scripts/machine_slot.py` | Runs a command while holding one of N machine-wide slots (`build` 3, `suite` 2, `tgboot` 1, `live` 1), so parallel agents queue for RAM-heavy builds, suites and TG boots instead of exhausting the 16 GB machine. |
 | `tools/scripts/watch_boot.py` | Headless boot (TG by default) with a status line every few seconds, ETA from the last run, and an automatic stop on stall or MC init. `--profile` adds the profiler. |
+| `tools/scripts/build_tg.py` | Builds /tg/station with one of its own compile-flag presets (`ABSOLUTE_MINIMUM`, `LOW_MEMORY`, `TESTING`...) or `-D` flags into `../tgstation/tgstation.<preset>.dmb`, leaving the normal `tgstation.dmb` alone. `watch_boot.py` and `serve.py` warn when a tgstation `.dmb` is older than the checkout's last commit or an uncommitted `.dm`/`.dme`/`.dmm`/`.dmf` edit, and print the rebuild command. The flags and presets come from TG's documented `tools/build/build_flags.jsonc`; `--list` prints them. See "/tg/station test builds" below. |
 | `tools/scripts/serve.py` | Starts dd.exe or rustyond servers with no window and a pidfile; `stop` ends only what it started; a watchdog ends forgotten servers. |
+| `tools/scripts/hud_timing.py` | Serves TG's Runtime Station with `RUSTYOND_WIRE_LOG=hud`, connects one hidden DreamSeeker and prints the per-client HUD refresh cost (fingerprint, rebuilds, skips); `--exe` measures a baseline copy. Run under `machine_slot.py live`. |
 | `tests/live/seeker.ps1` | Drives stock DreamSeeker on a hidden desktop (no focus, cursor, visible window or screen capture); several clients at once with `-ClientPid`. See `tests/live/README.md`. |
 | `tests/live/client_new.py` | Live check of `client/New`'s return value: serves the `tests/live/clientnew/case_*.dme` worlds on dd.exe and rustyond, connects one hidden DreamSeeker to each, and compares the `CN:` lines they log (connection kept or ended, the client's mob). Run under `machine_slot.py live`. |
 | `tests/live/devtools.py` | Reads a live client's browser controls (tgui pages) over WebView2's DevTools port: page list, JS eval, console and network errors. |
@@ -34,6 +37,21 @@ move it here.
 | `tools/scripts/savdump.py` | Decodes a `.sav` savefile block by block: header, nodes, unscrambled names and value bytes (`docs/savefile-format.md`). |
 | `tools/scripts/show_oracle.py PROBE [--fail [--words]]` | A probe's oracle one check at a time; `--fail` puts rustyond's value beside it and `--words` prints only the differing words of long `name=value` lines. |
 
+## /tg/station test builds
+
+/tg/station has compile flags for testing, documented in `../tgstation/tools/build/build_flags.jsonc` (the same file drives its VS Code build tasks). `tools/scripts/build_tg.py <preset>` builds one beside the normal `.dmb`; boot it with `watch_boot.py --dmb ../tgstation/tgstation.<preset>.dmb` or serve it with `serve.py --dmb ...`.
+
+None of TG's flags compiles code out: every subsystem initializes in every preset. They only choose which maps load (`SSmapping`), and the map decides what there is to run.
+
+- `LOW_MEMORY`: Runtime Station (`FORCE_MAP="runtimestation"`), `SKIP_LAVALAND`, `SKIP_SPACE_LEVELS`. A small real station: APCs, an SMES and RTG, lights, air alarms, pipes, airlocks, computers. MC init in about 21 s on rustyond (354k objects; the full station: about 105 s, 1.37M). Use it for TG boots while iterating and for live-client checks of TG behaviour (verbs, HUD, chat, tgui, lighting, power).
+- `ABSOLUTE_MINIMUM`: `runtimestation_minimal`, a 3 KB patch of space with one area, plus `MINIMAL_CENTCOM`, the two skips and `AUTOSTART_GAME` (no lobby). The station subsystems have almost nothing to process, and it boots no faster than `LOW_MEMORY` (about 20 s), so it is only worth it for checks that need no station at all.
+- The full station (`tgstation.dmb`, `watch_boot.py` with no `--dmb`) is still the check before merging: it also loads Lavaland, space ruins (`seedRuins` template placement) and away missions, and at 1.37M objects it is where per-tick whole-world costs show.
+- `TESTING`, `TESTING_LOW_MEMORY`, `MAP_TESTING`: TG's debug builds (`testing()` output, timer debug, live reference tracking).
+- Single flags with `-D`, for example `-D UNIT_TESTS` (run TG's unit tests and shut down) or `-D REFERENCE_TRACKING_STANDARD`.
+
+A client connecting from localhost gets TG's `!localhost!` admin rank (`ENABLE_LOCALHOST_RANK` in `config/config.txt`), so it sees admin verbs and context-menu entries that a remote player doesn't. Check player-facing behaviour with that in mind.
+
+## Runtime switches (environment variables)
 ## Runtime switches (environment variables)
 
 Set to any value to enable unless noted.
@@ -42,7 +60,7 @@ Set to any value to enable unless noted.
 |---|---|
 | `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`) and self (`[proself]`) time and per-opcode time (`[profop]`, `[proftarget]`), printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, at MC init, and with the memory log. Roughly doubles run time. |
 | `RUSTYOND_MEM_LOG` | Periodic `[mem]` lines: object/list/field counts and the top classes. |
-| `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |
+| `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot), `hud` (every 500 per-client HUD refreshes: mean fingerprint and rebuild time, skips). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |
 | `RUSTYOND_FORCE_DEBUG` | Extra output from the Voidcrew `--force-weird-route` path. |
 | `DM_DEBUG_LAYOUT` | DMB layout parsing: offsets, view size, icon size, map format. |
 | `DM_DEBUG_CLS` | Class table discovery when the layout walk fails. |

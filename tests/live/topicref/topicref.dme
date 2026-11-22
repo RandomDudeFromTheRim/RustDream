@@ -1,0 +1,35 @@
+// A connection topic that names a datum by its text ref reaches that datum's
+// Topic through the default client/Topic (Client_CallTopic reads the ref with
+// the same parser as locate()). tests/live/topic_ref.py serves this on dd.exe and
+// rustyond and connects with byond://host:port?<query>, where the query uses the
+// ref the world logged at boot: `src=<ref>;case=src` and `<ref>cmd;case=lead`.
+
+/world
+	name = "Live Test TopicRef"
+	mob = /mob/player
+	maxx = 5
+	maxy = 5
+	maxz = 1
+
+/turf
+/mob/player
+
+/datum/target/Topic(href, href_list)
+	world.log << "TR: datum Topic case=[href_list["case"]]"
+
+var/datum/target/target
+
+/proc/tr(t)
+	world.log << "TR: [t]"
+
+/world/New()
+	..()
+	global.target = new /datum/target
+	tr("ref=[ref(global.target)]")
+
+/client/Topic(href, href_list, hsrc)
+	var/cmd = length(args) >= 4 ? args[4] : "(none)"
+	tr("client Topic case=[href_list["case"]] hsrc=[hsrc == global.target ? "target" : (isnull(hsrc) ? "null" : "other")] cmd=[cmd]")
+	tr("client ref type=[copytext(ref(src), 1, 5)] usr ref type=[copytext(ref(usr), 1, 5)]")
+	..()
+	tr("done case=[href_list["case"]]")

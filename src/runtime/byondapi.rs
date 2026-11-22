@@ -371,32 +371,9 @@ impl<'a> Vm<'a> {
         table.with(|t| *t.borrow_mut().entry(key(v)).or_insert(0) += 1);
     }
 
-    fn instance_type(&self, id: u32) -> u8 {
-        let objects = self.objects.borrow();
-        let Some(slot) = objects.get(id as usize) else { return 0x21 };
-        let class = slot.class_id as usize;
-        match self.class_tags_rc.get(class) {
-            Some(0x08) => 0x03,
-            Some(0x09) => 0x02,
-            Some(0x0A) => 0x01,
-            Some(0x0B) => 0x04,
-            _ => {
-                let path = self.class_paths.get(class).map_or("", String::as_str);
-                let under = |base: &str| path == base || path.strip_prefix(base).is_some_and(|r| r.starts_with('/'));
-                if under("/client") {
-                    0x05
-                } else if under("/image") || under("/mutable_appearance") {
-                    0x0D
-                } else {
-                    0x21
-                }
-            }
-        }
-    }
-
     fn to_c(&self, v: Val) -> CByondValue {
         let ty = match v.tag {
-            0x29 => self.instance_type(v.data),
+            0x29 => self.instance_type_id(v.data),
             0x28 => 0x0F,
             t => t,
         };

@@ -7,12 +7,23 @@ rule, then confirm with one probe (`docs/FAITHFULNESS.md`). Items that say "prob
 written when only the annotated subset of byond-re existed; every function now has
 decompiled C in `ghidra/raw/`, so read it first.
 
-## Live, served TG on the integrated build (top priority)
-- The whole map is washed out white, as if fully lit. Likely TG's lighting planes: plane
-  masters with blend modes, render targets and filters; filters (0x0026 bit 0x800) are not
-  sent (see "0x0026 appearance record review" item 2). Confirm with a dd.exe capture.
-- Player mobs are invisible (also before this push). Likely human sprites built from
-  overlays and KEEP_TOGETHER render targets; check what the mob's 0x0026 records carry.
+## Live, served TG (top priority)
+Seen by the user on 2026-11-22 with a stock DreamSeeker on rustyond serving TG's Runtime
+Station (`build_tg.py LOW_MEMORY`, main at 92e1cc7):
+- Fixed: the map is no longer washed out white (filters are sent).
+- Fixed in code (fix/screen-overlays): the own mob and screen objects (the character-setup
+  preview included) send their overlay and underlay lists, members first; the live layers
+  fixture matches dd.exe. Not yet seen live as a TG human (the lobby renders).
+- Lighting does nothing: everything is fully lit. Likely the same cause: TG's lighting runs
+  through plane masters and render relays, screen objects built from overlays.
+- Walking past the received view range leaves a patch of darkness instead of new map: the
+  client's map cache is re-armed only by a view resync, not as the eye moves.
+- Walls don't block line of sight, although wall turfs should send the opacity bit (class
+  word since the contributor merge). Check what the wall records carry on the wire against
+  dd.exe on the same world, and the eye/vision block.
+
+## Test flakes
+- `byondapi` T45 (a worker thread's blocking `Byond_ThreadSync`, read after `th_wait`) failed once in a full suite run on 2026-11-22 and passed in every run alone and in the next full run. The failing value wasn't kept. If it recurs, keep `results.tsv` and check how the server thread services blocking ThreadSync calls while the world is busy.
 
 ## Client UI messages review (Sonnet reviewer, a91d10a)
 1. SECURITY: ftp()/run()/<< file read any host path (absolute, ..). DD runs a path-safety check (MakeFtpToClientMsg -> ServerCheckPathSafety) and sends nothing on failure. Probe what dd.exe accepts; reject paths resolving outside base_dir. execute.rs queue_file_send, builtins.rs file_bytes.
@@ -49,12 +60,17 @@ decompiled C in `ghidra/raw/`, so read it first.
 - step_away / walk_away max 0 -> world-derived value (probably world.view+1?), rustyond hardcodes 5. Probe with world.view = 7.
 - Most world/map helpers were implemented from probes; read their source (view family first, `vision.rs` line of sight and lighting).
 
-## Dispatch bug (network integrator)
-- A type declaring `proc/x` and overriding it later on the same type: dd.exe uses the last definition, rustyond the first (TG markings_bodypart_overlay.dm get_accessory; 40 [crash] lines at boot).
+## Left open by the contributor merge (2026-11-22)
+- Tag lookup walks every object (`client.rs` `locate_by_tag`), for `locate(tag)` and now also for a Topic href's `[tag]` or `src=[tag]`. The engine keeps an index: a two-way tree keyed by the interned tag string, updated by SetTag on every tag write by an atom, datum or client (an empty tag unregisters it) and on deletion. Which object wins when two share a tag is not read yet (the tree insert, FUN_10229c50).
+- A bare `src=tag` in a Topic href (no brackets) gives a null hsrc on the engine (LocateTextRef needs a `]`); not probed.
+- `animate()` of filter vars reaches clients as the end state; the engine sends an interpolated animate frame (SetSrc_Animate).
+- Verb definitions (`0x0011`) go out at login for `/verb/` procs, categorised or 0x20-flagged procs and compiled class verbs lists; the engine sends them lazily for any proc in a sent appearance's verbs (ServerSendAppearanceMsg -> ServerSendVerbMsg).
+- No dd.exe byte capture of filter records yet; HUD/screen objects keep their pixel offsets in their appearance (unchecked against the source).
+- No live TG Topic href check; the engine-level path is checked by `tests/live/topic_ref.py`.
+- A damaged savefile whose first use is a read (savefileedge T19) is read-only on both engines when no backup exists. When `<name>_bad_000.sav`/`.txt` already exist, dd.exe recovers it (backs it up under the next free number) and later writes succeed, while rustyond stays read-only. Read the engine's recovery condition (`savefile_vm.rs` `resolve_damage`).
 
 ## 0x0026 appearance record review (Sonnet reviewer, 11158cf as merged in a91d10a) — 7 blocking
 1. Boot map records (wire.rs put_visual) send template tails; visual_key ignores tail vars -> atoms differing only in plane/colour/pixel_x share an appid. Build boot records via fill_live_record + live_record_body; key by encoded body.
-2. Filters (0x800) never sent; FilterRecord::write is byte-correct (Fugue misframes 0x4000). Missing: DM param -> slot map and filter type numbers.
 3. live_word: luminosity bits 3-5 never set (DD writes both payload and word bits, clamp 0..7; negative -> 0xffffffff in second flag word).
 4. live_word / map_appearance_body: visible bit 0x4 not cleared when invisibility > 0 (HUD path does it). Ghosts etc.
 5. hud_number drops explicit 0 (plane/pixel/glide/blend fall back to class default). Use number_any; fix materialisation.
@@ -65,7 +81,7 @@ decompiled C in `ghidra/raw/`, so read it first.
 10. Colour matrix edge cases (1-entry list, existing matrix, MatrixToColor).
 11. clamp_i8/i16 limits ±127/±32767; plane wraps (FloatTos4c then short).
 12. Verb dedup by name id, not proc id; drop the capture-based reversal.
-13. Overlay/underlay bodies thin: share one filler with atoms.
+13. Overlay/underlay bodies thin: share one filler with atoms. Atom records now share one builder (`atom_record_body`); appearance values still have their own filler, missing maptext, luminosity, glide_size, filters and icon_w/z.
 14. Tests: dd.exe wire capture of a non-trivial tail (colour, alpha, matrix, transform, plane, pixel_w, luminosity, invisibility).
 
 ## Types/lifecycle re-verification (source: Atom_WriteBuiltinVar 13921, Mob_WriteVar 14892, World_WriteBuiltinVar 15242, Client_WriteVar 14460, Mob_AssignKey 36278 in interp/functions.c)

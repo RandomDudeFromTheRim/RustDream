@@ -1,0 +1,90 @@
+// Live vision fixture (check_vision.py): a 40x13 strip, so walking east leaves
+// the map cache the client got at login, with a wall that hides a box, an
+// invisible obj, and a dark east half. The player starts with TG's lobby
+// vision (/mob/dead: SEE_TURFS|SEE_MOBS|SEE_OBJS|SEE_SELF, see_in_dark 1e6,
+// see_invisible 60); the Join verb switches to a living mob's (0, 2, 25) and
+// Wide sets SEE_BLACKNESS, which does not fit the sight byte.
+
+/world
+	name = "Vision Test"
+	maxx = 40
+	maxy = 13
+	maxz = 1
+	view = 5
+	mob = /mob/player
+	turf = /turf/floor
+	area = /area/lit
+	fps = 10
+
+/area/lit
+	luminosity = 1
+
+/area/dark
+	luminosity = 0
+
+/turf/floor
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/turf/wall
+	icon = 'live.dmi'
+	icon_state = "wall"
+	density = 1
+	opacity = 1
+
+/obj/box
+	icon = 'live.dmi'
+	icon_state = "box"
+	name = "box"
+
+/obj/box/ghostly
+	name = "ghostly box"
+	invisibility = 30
+
+/mob/player
+	icon = 'live.dmi'
+	icon_state = "player"
+
+/mob/player/Login()
+	..()
+	if (!loc)
+		loc = locate(3, 7, 1)
+	sight = SEE_TURFS | SEE_MOBS | SEE_OBJS | SEE_SELF
+	see_in_dark = 1e6
+	see_invisible = 60
+	world.log << "VISION: login [key] at [x],[y] sight=[sight] dark=[see_in_dark] invis=[see_invisible]"
+
+/mob/player/Move()
+	. = ..()
+	world.log << "VISION: moved to [x],[y] result=[.]"
+
+/mob/player/verb/join()
+	set name = "Join"
+	sight = 0
+	see_in_dark = 2
+	see_invisible = 25
+	world.log << "VISION: join sight=[sight] dark=[see_in_dark] invis=[see_invisible]"
+
+/mob/player/verb/wide()
+	set name = "Wide"
+	sight = SEE_BLACKNESS | SEE_TURFS
+	world.log << "VISION: wide sight=[sight]"
+
+/world/New()
+	..()
+	for (var/x in 1 to 40)
+		for (var/y in 1 to 13)
+			if (x == 1 || y == 1 || x == 40 || y == 13)
+				new /turf/wall(locate(x, y, 1))
+	// A short wall east of the start, with a box behind it.
+	for (var/y in 5 to 9)
+		new /turf/wall(locate(6, y, 1))
+	new /obj/box(locate(8, 7, 1))
+	new /obj/box/ghostly(locate(4, 5, 1))
+	// The east half is dark; a box sits in it.
+	var/area/dark/dark = locate() || new /area/dark
+	for (var/x in 24 to 39)
+		for (var/y in 2 to 12)
+			dark.contents += locate(x, y, 1)
+	new /obj/box(locate(26, 7, 1))
+	world.log << "VISION: world ready"

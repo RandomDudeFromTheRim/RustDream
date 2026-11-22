@@ -44,7 +44,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x0d6 SoundDatumSendLegacy | legacy `target << /sound` datum | not decoded, no arm | missing | rare | S |
 | 0x0d8 BadInstruction | raises `BYOND Error: bad instruction: %hu` and skips | not decoded; rustyond's text is `unimplemented opcode 0x.. at word ..` | missing | rare | S |
 | 0x0df TurnOrFlipIcon | `icon.Turn()/Flip()` body opcode (mode 5 turn, 9 antialiased turn, 6 flip) | arm in `execute.rs`; the native icon value path is `icon_method_call` (probe `iconproc` T32); mode 9 gives the same pixels as mode 5 in dd.exe | done | rare | - |
-| 0x0e0 IconBlendSimple | `icon.Blend(icon, fn)` at 1,1 | no arm (stub only; natively intercepted) | missing | rare | S |
+| 0x0e0 IconBlendSimple | `icon.Blend(icon, fn)` at 1,1 | handled (`execute.rs`, `icon_blend` at 1,1; probe `iconblend`) | done | TG | S |
 | 0x0e1 IconIntensity | `icon.SetIntensity(r,g,b)` | no arm. TG 1 (stub only) | missing | rare | S |
 | 0x0e2 IconSwapColor | `icon.SwapColor(old,new)` | arm in `execute.rs` (probe `iconops` T32) | done | rare | - |
 | 0x0e9..0x0f4 DB* (12 opcodes: DbNewConnection, DbNewQuery, DbConnect, DbExecute, DbNextRow, DbErrorMsg, DbClose, DbIsConnected, DbRowsAffected, DbRowCount, DbQuote, DbColumns) | legacy `_dm_db_*` MySQL built-ins: dd.exe loads `libmariadb.dll` or `libmysql.dll` at run time and resolves 19 C API functions (0x102bbd10 in byond-re's function metadata) | no arms; not investigated to completion. What is known and what an implementation needs is in the `runtime/database.rs` module notes (handlers FUN_10134ee0/FUN_10134f80/FUN_10135010 and the DMDB helpers are not annotated; probing needs a MySQL or MariaDB server) | missing | SS13 (old codebases' dbcore) | L |

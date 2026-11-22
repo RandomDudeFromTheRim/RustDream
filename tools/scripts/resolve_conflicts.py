@@ -8,6 +8,8 @@ written unless every hunk is terminated and has exactly one valid pick.
 """
 import sys
 
+if len(sys.argv) != 3:
+    raise SystemExit(__doc__)
 path, picks = sys.argv[1], sys.argv[2].split(",")
 bad = [p for p in picks if p not in ("ours", "theirs", "both")]
 if bad:

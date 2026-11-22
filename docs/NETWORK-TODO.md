@@ -47,8 +47,32 @@ view()/viewers() follow dd.exe's line of sight, lighting, invisibility and sight
 client's view rectangle is sent and DreamSeeker is left to darken and hide. Whether dd.exe
 leaves out atoms behind walls, on dark tiles or with invisibility above the mob's
 `see_invisible` has not been captured (needs a wire log of a client next to a wall, a
-dark area and an invisibility 101 obj). A `sight`, `see_invisible` or `see_in_dark`
-change after login is not sent; dd.exe's message for it has not been captured either.
+dark area and an invisibility 101 obj). The engine source (101d6d30, MapObjectBag::Add)
+has no opacity, light or invisibility test in the map send, and a live capture
+(`tests/live/check_vision.py`) shows dd.exe sending an invisibility-30 obj to a client
+with see_invisible 25. `sight`, `see_invisible`, `see_in_dark` and `client.pixel_*`
+changes after login are sent as dd.exe sends them (per-client diff, `VisionSent`).
+
+Movables: DD collects them each tick from a window of view+2 (plus margins) around the
+view centre and names an obj that leaves it in the `new` array of the next `0x0008`
+(captured: the obj behind the player when the origin passes it). rustyond keeps every
+record inside the whole map cache instead.
+
+View origin: the engine's `0x0007` builder (byond-re 101e4d00) has no teleport path. Each
+axis bit (0x02 x, 0x04 y) is set when that tile differs from what the client was last sent,
+and each origin bit (0x08, 0x10) when the origin differs from the per-client record, which
+then holds exactly the value written. A `0x0008` header with its own origin record
+(101e6040) goes out just before it. rustyond keeps one record (`Client::view_origin_sent`)
+for both, and steps, teleports and resyncs all go through `send_view_origin` and
+`view_origin_clamped` (`teleports_send_and_record_the_clamped_view_origin`). The teleport
+`0x0007` still sends the x axis when neither axis changed, so the eye block goes out.
+With the eye in place, the only eye-block send is a glide size change: the engine compares
+the eye's two floats with what it sent and sets the x axis bit (`WireWorld::glide_body`).
+It does not compare `eye_flags` or `view_mode`; a change there goes out with the next frame
+that has the eye block. `sight`, `see_*` and `client.pixel_*` alone go in a `vision_body`.
+Open: the engine clamps the origin at 0 only (101d6d30), shifting it by a per-client bounds
+offset that 101e3f60 sets. rustyond clamps it at the far world edge too. No capture exists
+of a client standing at the east or north edge.
 
 ### P1 — viewport eye position is guessed for large worlds
 
@@ -165,7 +189,7 @@ area with no map cells has no area id and goes out as a null loc (also reported)
 
 Not derivable from Fugue, the RE notes or the DMB, so they stay literal and are
 commented at their definition: the `0x0072` digest and process word, the
-teleport `0x0008` preamble and `0x006a` stat body. (The `0x003b` words
+`0x006a` stat body. (The `0x003b` words
 `0x0204`/`0x01ea` are explained: DD's server protocol version 516 and minimum
 client version 490, `SERVER_PROTOCOL_VERSION` / `MIN_CLIENT_VERSION`.) Still
 constant in `0x003b`: flag bytes 0-2 and 4, the bit-31 extra flags word,
@@ -194,9 +218,11 @@ journal (`MapMutation`). What that covers now:
 - Area appearance changes only refresh the cached body (no capture of a live area
   change exists).
 
-Still not covered: area membership changes of a cell, `0x0020` area binds outside
-the boot footprint, and `0x0061` re-sends on plain arrow-key movement (the map
-cache is re-armed only by a view resync, so a long walk can leave the cache).
+The map cache follows the eye: past 4 tiles of drift from the centre it was sent for,
+a `0x0014` carries only the new cells and a `0x0020` binds only the areas new to the
+client (`Client::follow_eye`, matched with dd.exe by `tests/live/check_vision.py`).
+Still not covered: area membership changes of a cell, and the cache margins DD derives
+from client pixel offsets and dir (`0x003e` re-sends).
 
 ### Per-connection object state
 

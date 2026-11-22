@@ -1,19 +1,43 @@
+# Pixel-compare a live fixture world on dd.exe and rustyond (hidden desktop).
+# -Fixture layers (default): planes, offsets, opacity, a journaled filter.
+# -Fixture runtimeicon: a mob overlay and an obj whose icons are run-time Blends.
 param(
     [string]$Build = 'fast',
-    [string]$BaselineExe
+    [string]$BaselineExe,
+    [ValidateSet('layers', 'runtimeicon')]
+    [string]$Fixture = 'layers'
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $serve = Join-Path $repo 'tools/scripts/serve.py'
 $seeker = Join-Path $PSScriptRoot 'seeker.ps1'
-$dmb = Join-Path $PSScriptRoot 'layers.dmb'
+$fixtures = @{
+    layers = @{ Title = 'Layer Test'; Ready = 'LAYERS: login'; Prefix = 'mothgen-layer' }
+    runtimeicon = @{ Title = 'Runtime Icon Test'; Ready = 'RUNTIMEICON: login'; Prefix = 'runtimeicon' }
+}
+$fx = $fixtures[$Fixture]
+$dmb = Join-Path $PSScriptRoot "$Fixture.dmb"
 $state = Join-Path $env:TEMP 'rustyond-serve'
 $output = Join-Path $repo 'logs'
 $desktop = 'rustyond-layer-parity'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 
-$runs = @(@{ Port = 26171; Engine = 'dd'; Label = 'dd'; Ready = 'LAYERS: login' })
+# Rebuild the fixture when its source is newer than the .dmb (or it is missing).
+$dme = Join-Path $PSScriptRoot "$Fixture.dme"
+$liveDmi = Join-Path $PSScriptRoot 'live.dmi'
+if (-not (Test-Path $liveDmi)) {
+    python -I (Join-Path $PSScriptRoot 'make_dmi.py') $liveDmi
+    if ($LASTEXITCODE -ne 0) { throw "live.dmi was not written" }
+}
+if (-not (Test-Path $dmb) -or (Get-Item $dme).LastWriteTime -gt (Get-Item $dmb).LastWriteTime) {
+    . (Join-Path $PSScriptRoot '..\byond.ps1')
+    $dmExe = Join-Path (Assert-Byond) 'dm.exe'
+    & $dmExe $dme | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "$Fixture.dme did not compile" }
+}
+
+$runs = @(@{ Port = 26171; Engine = 'dd'; Label = 'dd'; Ready = $fx.Ready })
 if ($BaselineExe) {
     $runs += @{ Port = 26172; Engine = 'ours'; Label = 'before'; Ready = 'world burst sent'; Exe = $BaselineExe }
 }
@@ -28,19 +52,19 @@ foreach ($run in $runs) {
         python -I $serve @argsForServer
         if ($LASTEXITCODE -ne 0) { throw "Server did not start on port $($run.Port)" }
         $started = $true
-        & $seeker -Action start -Port $run.Port -Title 'Layer Test' -Desktop $desktop -WaitSec 25
+        & $seeker -Action start -Port $run.Port -Title $fx.Title -Desktop $desktop -WaitSec 25
         $log = Join-Path $state "$($run.Port).err"
         & $seeker -Action waitlog -Log $log -Pattern $run.Ready -WaitSec 15 -Desktop $desktop
         # Let the client paint the received map before PrintWindow.
         Start-Sleep -Milliseconds 1100
-        $capture = Join-Path $output "mothgen-layer-$($run.Label).png"
-        & $seeker -Action shot -Title 'Layer Test' -Desktop $desktop -Out $capture
-        & $seeker -Action keys -Title 'Layer Test' -Desktop $desktop -Keys 'right,right,right,right,right,right'
+        $capture = Join-Path $output "$($fx.Prefix)-$($run.Label).png"
+        & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out $capture
+        & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'right,right,right,right,right,right'
         Start-Sleep -Milliseconds 1100
-        & $seeker -Action shot -Title 'Layer Test' -Desktop $desktop -Out (Join-Path $output "mothgen-layer-$($run.Label)-moved.png")
-        & $seeker -Action keys -Title 'Layer Test' -Desktop $desktop -Keys 'left,left,left,left,left,left'
+        & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out (Join-Path $output "$($fx.Prefix)-$($run.Label)-moved.png")
+        & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'left,left,left,left,left,left'
         Start-Sleep -Milliseconds 1100
-        & $seeker -Action shot -Title 'Layer Test' -Desktop $desktop -Out (Join-Path $output "mothgen-layer-$($run.Label)-returned.png")
+        & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out (Join-Path $output "$($fx.Prefix)-$($run.Label)-returned.png")
     } finally {
         if ($started) {
             try { & $seeker -Action cleanup -Desktop $desktop }
@@ -51,8 +75,8 @@ foreach ($run in $runs) {
 
 Add-Type -AssemblyName System.Drawing
 foreach ($suffix in @('', '-moved', '-returned')) {
-    $oracle = [System.Drawing.Bitmap]::new((Join-Path $output "mothgen-layer-dd$suffix.png"))
-    $actual = [System.Drawing.Bitmap]::new((Join-Path $output "mothgen-layer-after$suffix.png"))
+    $oracle = [System.Drawing.Bitmap]::new((Join-Path $output "$($fx.Prefix)-dd$suffix.png"))
+    $actual = [System.Drawing.Bitmap]::new((Join-Path $output "$($fx.Prefix)-after$suffix.png"))
     try {
         $different = 0
         # Compare the fixture's map rectangle, excluding window chrome and status.
@@ -63,8 +87,8 @@ foreach ($suffix in @('', '-moved', '-returned')) {
                 }
             }
         }
-        if ($different) { throw "Layer parity$suffix differs at $different map pixels" }
-        Write-Host "Layer parity$suffix PASS (160000 map pixels)"
+        if ($different) { throw "$Fixture parity$suffix differs at $different map pixels" }
+        Write-Host "$Fixture parity$suffix PASS (160000 map pixels)"
     } finally {
         $oracle.Dispose()
         $actual.Dispose()

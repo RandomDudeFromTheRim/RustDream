@@ -70,7 +70,10 @@ python -I tools/proxy/decode_capture.py cap.txt --hex 32
 ```
 
 For TG, pass `-Title 'Station 13'` (from Git Bash a leading `/` in `-Title`
-is rewritten into a path).
+is rewritten into a path). Serve TG's Runtime Station for this
+(`python tools/scripts/build_tg.py LOW_MEMORY`, then
+`serve.py --dmb ../tgstation/tgstation.low_memory.dmb`) unless the check
+needs the full station. A localhost client is a TG admin (`!localhost!` rank).
 
 What to compare against dd.exe: the room and floor are drawn, the player is
 red at 2,2 (the first turf it can enter), the boxes and the wandering NPC are
@@ -86,6 +89,16 @@ connection its own `Guest-<id>`.
 Generated files (`live.dmi`, `live.dmb`, `live.rsc`, screenshots, logs) are not
 committed.
 
+## Vision and map follow
+
+`python tools/scripts/machine_slot.py live -- python -I tests/live/check_vision.py`
+runs `vision.dme` on dd.exe and rustyond behind the wire relay: login with TG's lobby
+vision, a `Join` verb (sight 0, see_invisible 25), twelve steps east past the map
+cache, and a `Wide` verb (SEE_BLACKNESS). It prints each engine's `0x0007` vision
+fields, map refreshes (`0x0061`/`0x0014`/`0x0020`) and origin-only `0x0008`s, and
+compares the four screenshots' map area. `--engines ours` reruns one side;
+`--summarize cap.txt` decodes saved captures (under `logs/`).
+
 ## Map planes and offsets
 
 The `client_new.py` fixture compares `/client/New` return values with DD. Run
@@ -100,8 +113,13 @@ From the repo root, run the hidden-client comparison:
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/live/check_layers.ps1
 ```
 
-The script saves DD and RustDream captures under `logs/`. The red player
-sits above the green cover even though the cover has a higher layer.
-The blue box on plane 1 is shifted up 13 DM pixels and the identical
-box on plane -1 is hidden by the floor. Compare the map region of the
-two captures. An optional `-BaselineExe` captures an older build.
+The script saves DD and rustyond captures under `logs/` and fails when the map
+region differs. The player has no icon of its own: it is drawn from a blue
+underlay and small red and green overlays (plus a blue one added after login),
+the way /tg/station builds a human. The blue box on plane 1 is shifted up 13 DM
+pixels and the identical box on plane -1 is hidden by the floor. Two screen
+objects sit at the bottom left: `1,1` is built from overlays (one added after
+login) and `2,1` copies an overlaid obj's `appearance`. A build that drops
+overlay lists for the own mob or screen objects shows an empty player tile and
+an empty or bare-blue screen tile. An optional `-BaselineExe` captures an older
+build.
