@@ -327,7 +327,7 @@ impl AppearanceVars {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppearanceRecord {
     pub id: u32,
-    pub name: String,
+    pub name: Vec<u8>,
     pub suffix: String,
     pub icon: u32,
     pub icon_state: String,
@@ -375,7 +375,7 @@ impl AppearanceRecord {
     pub fn decode(body: &[u8], wide_verbs: bool) -> Option<Self> {
         let mut r = Reader::new(body);
         let id = r.u32le()?;
-        let name = r.cstr_lossy()?;
+        let name = r.cstr()?.to_vec();
         let suffix = r.cstr_lossy()?;
         let icon = r.u32le()?;
         let icon_state = r.cstr_lossy()?;
@@ -427,7 +427,7 @@ impl AppearanceRecord {
             64 + self.name.len() + self.icon_state.len() + self.verbs.len() * 4
                 + (self.overlays.len() + self.underlays.len()) * 4,
         );
-        w.u32le(self.id).cstr(&self.name).cstr(&self.suffix).u32le(self.icon)
+        w.u32le(self.id).raw(&self.name).u8(0).cstr(&self.suffix).u32le(self.icon)
             .cstr(&self.icon_state).cstr(&self.text).cstr(&self.maptext);
         for (size, default) in self.maptext_size.into_iter().zip(default_maptext_size) {
             w.u16le(if size == 0 { default } else { size });
@@ -463,6 +463,7 @@ pub struct AppearanceParams<'a> {
     pub template: &'a [u8],
     pub id: u32,
     pub name: &'a str,
+    pub raw_name: Option<&'a [u8]>,
     /// The atom's `suffix`, the cstring DD writes right after `name`.
     pub suffix: &'a str,
     pub icon: u32,
@@ -526,7 +527,7 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(p.template)?;
     let template_maptext = record.maptext_size;
     record.id = p.id;
-    record.name = p.name.to_owned();
+    record.name = p.raw_name.unwrap_or(p.name.as_bytes()).to_vec();
     record.suffix = p.suffix.to_owned();
     record.icon = p.icon;
     record.icon_state = p.icon_state.to_owned();
@@ -698,6 +699,19 @@ mod tests {
             ..Default::default()
         }).unwrap();
         assert_eq!(got.as_slice(), template, "id {id} name {name:?}");
+    }
+
+    #[test]
+    fn appearance_name_keeps_article_markers_and_real_replacement_characters() {
+        for name in [b"\xff\x15Mothman".to_vec(), b"\xff\x16Mothman".to_vec(),
+            "Мотылёк".as_bytes().to_vec(), "�\u{16}Mothman".as_bytes().to_vec()]
+        {
+            let mut record = AppearanceRecord::template(crate::net::world::APP_MOB).unwrap();
+            record.name = name.clone();
+            let body = record.encode([32, 32]);
+            assert_eq!(&body[4..4 + name.len()], name.as_slice());
+            assert_eq!(AppearanceRecord::decode(&body, wide_verb_ids()).unwrap().name, name);
+        }
     }
 
     #[test]

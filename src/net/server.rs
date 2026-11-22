@@ -365,6 +365,7 @@ struct Client {
     /// atoms the client may name in input.
     held: HashMap<(Table, u32), Held>,
     held_by_object: HashMap<u32, (Table, u32)>,
+    vis_required: HashSet<u32>,
     /// Footprint the last `0x0061` armed: `(origin x, origin y, z, w, h)`.
     /// Turf refreshes outside it are left to the next full map refresh.
     cache: Option<(u16, u16, u16, u16, u16)>,
@@ -483,6 +484,7 @@ impl Client {
             view: None,
             held: HashMap::new(),
             held_by_object: HashMap::new(),
+            vis_required: HashSet::new(),
             cache: None,
             cache_centre: None,
             vision_sent: VisionSent::fresh(),
@@ -727,6 +729,7 @@ impl Client {
     fn reset_records(&mut self) {
         self.held.clear();
         self.held_by_object.clear();
+        self.vis_required.clear();
         self.vis_sent.clear();
         self.vis_touched.clear();
         self.vis_full = true;
@@ -780,7 +783,7 @@ impl Client {
                     consider(self, o, &mut updates);
                 }
                 let stale: Vec<u32> = self.held.iter()
-                    .filter(|(k, _)| !keep.contains(k))
+                    .filter(|(k, held)| !keep.contains(k) && !self.vis_required.contains(&held.object))
                     .map(|(_, held)| held.object)
                     .collect();
                 for object in stale {
@@ -803,6 +806,7 @@ impl Client {
                             }
                             consider(self, o, &mut updates);
                         }
+                        _ if self.vis_required.contains(&id) => {}
                         _ => {
                             if let Some(g) = self.unhold(id) {
                                 gone.push(g);
@@ -851,6 +855,51 @@ impl Client {
         unsent
     }
 
+    fn known_vis_ref(&self, object: u32) -> Option<(Table, u32)> {
+        if self.self_mob == Some(object) {
+            return Some((Table::Mob, self.self_rec.reference));
+        }
+        if let Some(p) = self.hud.as_ref().and_then(|h| h.placements.iter().find(|p| p.object_id == object)) {
+            return Some((Table::for_wire_kind(p.kind), p.ref_id));
+        }
+        self.held_by_object.get(&object).copied()
+    }
+
+    fn vis_root(&self, world: &WireWorld, object: u32) -> bool {
+        if self.self_mob == Some(object)
+            || self.hud.as_ref().is_some_and(|h| h.placements.iter().any(|p| p.object_id == object))
+        {
+            return true;
+        }
+        world.objects.get(object).is_some_and(|o| self.caches_cell(o.x, o.y, o.z))
+            && self.held_by_object.contains_key(&object)
+    }
+
+    fn reachable_vis(&self, world: &WireWorld, state: &VisState) -> HashSet<u32> {
+        let mut pending: Vec<u32> = state.holders.iter().filter_map(|(&id, holder)| {
+            let visible = match holder.place {
+                VisPlace::Turf(x, y, z) => self.caches_cell(x, y, z),
+                VisPlace::Movable(object) => self.vis_root(world, object),
+                _ => false,
+            };
+            visible.then_some(id)
+        }).collect();
+        let mut visited = HashSet::new();
+        let mut required = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) { continue; }
+            if let Some(holder) = state.holders.get(&id) {
+                for entry in &holder.items {
+                    if let VisEntry::Movable(object) = *entry {
+                        required.insert(object);
+                        pending.push(object);
+                    }
+                }
+            }
+        }
+        required
+    }
+
     /// The `0x00d8` records this connection needs now, in holder order, and how many
     /// entries it could not be told about. Only holders that changed, whose own or
     /// whose items' records this connection gained or lost, or (after a reset or a
@@ -890,7 +939,7 @@ impl Client {
                         Some(turf_record(x, y, z, 0xffff, Vec::new()))
                     }
                     Some(VisRecord::Atom { kind, reference, items }) if !items.is_empty()
-                        && self.held_by_object.get(&id).is_some_and(|&(t, r)| table_kind(t) == kind && r == reference) =>
+                        && self.known_vis_ref(id).is_some_and(|(t, r)| table_kind(t) == kind && r == reference) =>
                     {
                         Some(VisRecord::Atom { kind, reference, items: Vec::new() })
                     }
@@ -911,8 +960,8 @@ impl Client {
                     VisEntry::Turf { cell, x, y, z } if self.caches_cell(x, y, z) => {
                         items.push(VisItem { kind: VIS_TURF, value: cell });
                     }
-                    VisEntry::Movable(object) => match self.held_by_object.get(&object) {
-                        Some(&(table, reference)) => items.push(VisItem { kind: table_kind(table), value: reference }),
+                    VisEntry::Movable(object) => match self.known_vis_ref(object) {
+                        Some((table, reference)) => items.push(VisItem { kind: table_kind(table), value: reference }),
                         None => skipped += 1,
                     },
                     _ => skipped += 1,
@@ -922,7 +971,7 @@ impl Client {
                 VisPlace::Turf(x, y, z) if self.caches_cell(x, y, z) => {
                     Some(turf_record(x, y, z, turf_appid(x, y, z), items))
                 }
-                VisPlace::Movable(object) => self.held_by_object.get(&object).map(|&(table, reference)| {
+                VisPlace::Movable(object) => self.known_vis_ref(object).map(|(table, reference)| {
                     VisRecord::Atom { kind: table_kind(table), reference, items }
                 }),
                 _ => None,
@@ -1085,6 +1134,8 @@ pub struct Server {
     /// Every vis_contents holder the VM has, as the wire sees it (`flush_vis_contents`).
     vis: VisState,
     vis_scanned: bool,
+    vis_objects: HashMap<u32, WireObject>,
+    vis_dirty: HashSet<u32>,
 }
 
 /// Where a vis_contents holder is, for the wire.
@@ -1437,6 +1488,8 @@ impl Server {
             lifecycle: lifecycle::LinkGate::default(),
             vis: VisState::default(),
             vis_scanned: false,
+            vis_objects: HashMap::new(),
+            vis_dirty: HashSet::new(),
             animations: Default::default(),
         })
     }
@@ -1454,16 +1507,85 @@ impl Server {
         }
         self.vis.changed.clear();
         for holder in changed {
-            // A deleted or emptied holder reads as no items: it leaves the state, and
-            // connections that were shown its contents are told they are gone.
             self.vis.set(holder, Some(vis_holder(vm, world, holder)));
         }
-        let mut unsent = 0;
-        for c in &mut self.clients {
-            if !c.sent_refresh {
+        let requirements: Vec<_> = self.clients.iter().map(|c| {
+            if c.sent_refresh { c.reachable_vis(world, &self.vis) } else { HashSet::new() }
+        }).collect();
+        let needed: std::collections::BTreeSet<u32> = requirements.iter()
+            .flat_map(|ids| ids.iter().copied()).collect();
+        let dirty = std::mem::take(&mut self.vis_dirty);
+        let resources = &self.config.resources;
+        let world = self.world.as_mut().unwrap();
+        let stale: Vec<_> = self.vis_objects.keys().copied()
+            .filter(|id| !needed.contains(id) || world.objects.get(*id).is_some()).collect();
+        for id in stale {
+            if let Some(old) = self.vis_objects.remove(&id) {
+                world.release_appearance(old.appid);
+            }
+        }
+        let mut records = HashMap::new();
+        let mut recycled = Vec::new();
+        for id in needed {
+            if let Some(record) = world.objects.get(id) {
+                records.insert(id, record.clone());
                 continue;
             }
+            let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, id) else { continue };
+            if !self.vis_objects.contains_key(&id) || dirty.contains(&id) {
+                let Some(body) = map_body(vm, resources, world, id, 0, &mut recycled) else { continue };
+                let (appid, _, reused) = world.intern_appearance(body);
+                if reused { recycled.push(appid); }
+                if let Some(old) = self.vis_objects.get(&id) {
+                    world.release_appearance(old.appid);
+                }
+                let (reference, key) = world.refs.ensure(Table::for_kind(kind), id);
+                let (x, y, z) = vm_movable_wire_coords(vm, id).unwrap_or((0xffff, 0xffff, 0xffff));
+                self.vis_objects.insert(id, WireObject {
+                    object_id: id, appid, reference, key, kind, x, y, z,
+                    dir: vm_dir(vm, id).unwrap_or(2), pixel: super::wire::pixel_offsets(vm, id),
+                });
+            }
+            if let Some(record) = self.vis_objects.get(&id) {
+                records.insert(id, record.clone());
+            }
+        }
+        let mut unsent = 0;
+        for (c, required) in self.clients.iter_mut().zip(requirements) {
+            if !c.sent_refresh { continue; }
+            for id in &recycled { c.sent_appids.remove(id); }
+            let old = std::mem::replace(&mut c.vis_required, required);
+            c.vis_full |= old != c.vis_required;
+            let mut updates = Vec::new();
+            let ordered: std::collections::BTreeSet<_> = c.vis_required.iter().copied().collect();
+            for id in ordered {
+                if c.self_mob == Some(id) || c.hud.as_ref()
+                    .is_some_and(|h| h.placements.iter().any(|p| p.object_id == id))
+                {
+                    continue;
+                }
+                if let Some(record) = records.get(&id) {
+                    let table = Table::for_kind(record.kind);
+                    if c.held.get(&(table, record.reference)) != Some(&Held::of(record)) {
+                        c.ensure_appid(world, record.appid);
+                        updates.push(record);
+                    }
+                }
+            }
+            c.send_frames(WireWorld::object_frames(&updates));
+            for record in updates { c.hold(Table::for_kind(record.kind), record); }
             unsent += c.sync_vis(world, &self.vis);
+            // Remove only this connection's visual ownership; another holder may
+            // still use the same child, and the VM atom remains alive.
+            let mut gone = Vec::new();
+            for id in old.difference(&c.vis_required).copied().collect::<Vec<_>>() {
+                if !c.vis_root(world, id) && let Some(record) = c.unhold(id) { gone.push(record); }
+            }
+            for table in [Table::Obj, Table::Mob] {
+                let refs: Vec<_> = gone.iter().filter(|(t, _, _)| *t == table)
+                    .map(|&(_, reference, key)| (reference, key)).collect();
+                c.send_frames(WireWorld::offview_frames(table, &refs));
+            }
         }
         self.vis.changed.clear();
         note_unsent_vis(unsent);
@@ -1760,6 +1882,7 @@ impl Server {
         let missed = vm.icon_store.missed_ordinals();
         let built = Instant::now();
         let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous);
+        self.clients[idx].vis_full = true;
         if let Some(spent) = fingerprinted {
             hud_timing(spent, Some(built.elapsed()));
         }
@@ -1879,6 +2002,7 @@ impl Server {
         };
         client.anim_pending.extend(hud.placements.iter().map(|p| p.object_id));
         client.hud = Some(hud);
+        client.vis_full = true;
         true
     }
 
@@ -2276,6 +2400,11 @@ impl Server {
     /// journal that keeps only one entry per atom (or repeats one) still ends
     /// in the right place.
     pub fn apply_map_mutation(&mut self, vm: &Vm<'_>, mutation: MapMutation) {
+        match &mutation {
+            MapMutation::Visual(id) | MapMutation::Created(id) | MapMutation::Deleted(id)
+                | MapMutation::Moved { id, .. } => { self.vis_dirty.insert(*id); }
+            _ => {}
+        }
         match mutation {
             MapMutation::Visual(object) => self.apply_visual_mutation(vm, object),
             MapMutation::Created(object) => self.place_movable(vm, object),
@@ -4261,6 +4390,49 @@ mod tests {
         reader.feed(&server.clients[0].out);
         assert_eq!(reader.next().unwrap().unwrap().typ, S2C_SOUND);
         assert!(reader.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn screen_visual_graph_uses_self_identity_and_retains_shared_children() {
+        let (mut c, _peer) = loopback_client();
+        let world = crate::net::wire::capture_world_for_tests();
+        c.self_mob = Some(900);
+        c.self_rec = SelfRec { reference: 80, key: 7 };
+        c.hud = Some(WireHud {
+            appearances: Vec::new(),
+            placements: vec![
+                super::super::wire::WireHudPlacement { object_id: 777, ref_id: 40, key: 1, ver: 1, appid: 3, kind: 2, icon: 0xffff },
+                super::super::wire::WireHudPlacement { object_id: 778, ref_id: 41, key: 1, ver: 1, appid: 3, kind: 2, icon: 0xffff },
+            ],
+            ..Default::default()
+        });
+        let mut state = VisState::default();
+        state.set(777, Some(vis_movable_holder(777, &[900, 42])));
+        state.set(778, Some(vis_movable_holder(778, &[42])));
+        state.set(42, Some(vis_movable_holder(42, &[43])));
+        assert_eq!(c.known_vis_ref(777), Some((Table::Obj, 40)));
+        assert_eq!(c.known_vis_ref(900), Some((Table::Mob, 80)));
+        assert_eq!(c.reachable_vis(&world, &state), HashSet::from([900, 42, 43]));
+        state.set(777, None);
+        assert_eq!(c.reachable_vis(&world, &state), HashSet::from([42, 43]));
+        c.hold(Table::Obj, &vis_obj(42, 42, 1));
+        state.set(778, None);
+        assert!(c.reachable_vis(&world, &state).is_empty());
+    }
+
+    #[test]
+    fn map_sync_keeps_a_visual_child_until_visual_ownership_ends() {
+        let (mut c, _peer) = loopback_client();
+        c.sent_refresh = true;
+        let world = crate::net::wire::capture_world_for_tests();
+        c.cache = Some((0, 0, 0, 10, 10));
+        c.hold(Table::Obj, &vis_obj(42, 42, 1));
+        c.vis_required.insert(42);
+        c.sync_objects(&world, Some(&[42]));
+        assert!(c.held_by_object.contains_key(&42));
+        c.vis_required.clear();
+        c.sync_objects(&world, Some(&[42]));
+        assert!(!c.held_by_object.contains_key(&42));
     }
 
     fn vis_obj(object_id: u32, reference: u32, key: u16) -> WireObject {

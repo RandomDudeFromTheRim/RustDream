@@ -1,5 +1,23 @@
 # Runtime status (START HERE)
 
+## Live visual follow-up, 2026-11-22
+
+Preserved the stopped session in `logs/voidcrew-live-2026-11-22-postmerge`.
+Appearance names now preserve raw article bytes; interning no longer aliases
+real Unicode replacement characters to malformed UTF-8 strings. Hidden DD and
+Rust wire captures match all four name cases. Nullspace visual children are
+published recursively, using screen/self identities and retaining shared
+children. Explicit `icon = null` no longer resurrects a class icon in these
+records. The visualgraph fixture matches DD in all three 160,000-pixel images,
+including nested/shared parts, own mob in a screen holder, timed screen
+creation, and card movement into a container. Rust tests: 234 passed.
+
+Full game FNF/death-button behavior, titanium smoothing and input latency
+remain unresolved. The simple card retraction passes; the reported PDA hand
+visual still needs the actual game path checked. Native vcphys failed to load
+in the retained session, which explicitly disabled limb physics. No claim of
+full FNF or Weird Route parity follows from this fixture.
+
 ## Merged source review, 2026-11-22
 
 Main `4f28f48` and experiments/new `1ef515d` are merged on mothgentake2;

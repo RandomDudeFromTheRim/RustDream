@@ -4,8 +4,9 @@
 param(
     [string]$Build = 'fast',
     [string]$BaselineExe,
-    [ValidateSet('layers', 'runtimeicon')]
-    [string]$Fixture = 'layers'
+    [ValidateSet('layers', 'runtimeicon', 'visualgraph')]
+    [string]$Fixture = 'layers',
+    [switch]$CaptureWire
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,7 @@ $seeker = Join-Path $PSScriptRoot 'seeker.ps1'
 $fixtures = @{
     layers = @{ Title = 'Layer Test'; Ready = 'LAYERS: login'; Prefix = 'mothgen-layer' }
     runtimeicon = @{ Title = 'Runtime Icon Test'; Ready = 'RUNTIMEICON: login'; Prefix = 'runtimeicon' }
+    visualgraph = @{ Title = 'Visual Graph Test'; Ready = 'VISUALGRAPH: ready'; Prefix = 'visualgraph' }
 }
 $fx = $fixtures[$Fixture]
 $dmb = Join-Path $PSScriptRoot "$Fixture.dmb"
@@ -48,27 +50,49 @@ foreach ($run in $runs) {
         '--port', $run.Port, '--build', $Build, '--max-sec', 120, '--wait-sec', 25)
     if ($run.Exe) { $argsForServer += @('--exe', (Resolve-Path $run.Exe).Path) }
     $started = $false
+    $relay = $null
     try {
         python -I $serve @argsForServer
         if ($LASTEXITCODE -ne 0) { throw "Server did not start on port $($run.Port)" }
         $started = $true
-        & $seeker -Action start -Port $run.Port -Title $fx.Title -Desktop $desktop -WaitSec 25
+        $clientPort = $run.Port
+        if ($CaptureWire) {
+            $clientPort = $run.Port + 10
+            $capturePath = Join-Path $output "$($fx.Prefix)-$($run.Label).wire"
+            $relay = Start-Process -FilePath python -ArgumentList @('-I',
+                (Join-Path $repo 'tools/proxy/wire_relay.py'), $clientPort, $run.Port, $capturePath) `
+                -WindowStyle Hidden -PassThru
+        }
+        & $seeker -Action start -Port $clientPort -Title $fx.Title -Desktop $desktop -WaitSec 25
         $log = Join-Path $state "$($run.Port).err"
-        & $seeker -Action waitlog -Log $log -Pattern $run.Ready -WaitSec 15 -Desktop $desktop
+        if ($Fixture -eq 'visualgraph' -and $run.Engine -eq 'ours') {
+            $log = Join-Path $state "$($run.Port).out"
+        }
+        $ready = if ($Fixture -eq 'visualgraph') { $fx.Ready } else { $run.Ready }
+        & $seeker -Action waitlog -Log $log -Pattern $ready -WaitSec 15 -Desktop $desktop
         # Let the client paint the received map before PrintWindow.
         Start-Sleep -Milliseconds 1100
         $capture = Join-Path $output "$($fx.Prefix)-$($run.Label).png"
         & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out $capture
-        & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'right,right,right,right,right,right'
+        if ($Fixture -eq 'visualgraph') {
+            & $seeker -Action waitlog -Log $log -Pattern 'VISUALGRAPH: moved card_in_pda=1' -WaitSec 15 -Desktop $desktop
+        } else {
+            & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'right,right,right,right,right,right'
+        }
         Start-Sleep -Milliseconds 1100
         & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out (Join-Path $output "$($fx.Prefix)-$($run.Label)-moved.png")
-        & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'left,left,left,left,left,left'
+        if ($Fixture -ne 'visualgraph') {
+            & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'left,left,left,left,left,left'
+        }
         Start-Sleep -Milliseconds 1100
         & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out (Join-Path $output "$($fx.Prefix)-$($run.Label)-returned.png")
     } finally {
         if ($started) {
             try { & $seeker -Action cleanup -Desktop $desktop }
-            finally { python -I $serve stop --port $run.Port }
+            finally {
+                if ($relay -and -not $relay.HasExited) { $relay.Kill(); $relay.WaitForExit() }
+                python -I $serve stop --port $run.Port
+            }
         }
     }
 }

@@ -331,7 +331,9 @@ impl<'a> Vm<'a> {
                 map.entry(t.clone()).or_insert(i as u32);
             }
         }
-        if let Some(&id) = map.get(&s) {
+        if let Some(&id) = map.get(&s)
+            && self.string_raw.get(id as usize).is_none_or(|raw| raw.as_slice() == s.as_bytes())
+        {
             return id;
         }
         let base = self.strings.len() as u32;

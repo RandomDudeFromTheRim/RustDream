@@ -31,7 +31,7 @@ pub const MAP_ISOMETRIC: u16 = 1;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct VisualKey {
     kind: u8,
-    name: String,
+    name: Vec<u8>,
     icon: u32,
     icon_state: String,
     dir: u8,
@@ -731,6 +731,14 @@ fn text_of(vm: &Vm<'_>, value: Option<Val>) -> String {
     match value {
         Some(Val { tag: 0x06 | 0x0d, data }) => vm.string_of(data),
         _ => String::new(),
+    }
+}
+
+fn text_bytes_of(vm: &Vm<'_>, value: Option<Val>) -> Vec<u8> {
+    match value {
+        Some(Val { tag: 0x06 | 0x0d, data }) => vm.string_raw.get(data as usize)
+            .cloned().unwrap_or_else(|| vm.string_of(data).into_bytes()),
+        _ => Vec::new(),
     }
 }
 
@@ -1501,7 +1509,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     fn visual_key(
         kind: u8,
-        name: &str,
+        name: &[u8],
         icon: u32,
         icon_state: &str,
         dir: u8,
@@ -1545,7 +1553,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         &mut self,
         appid: u32,
         kind: u8,
-        name: String,
+        name: Vec<u8>,
         icon: u32,
         icon_state: String,
         dir: u8,
@@ -1570,14 +1578,14 @@ impl<'a, 'b> Builder<'a, 'b> {
             return appid;
         }
         let short = if extra.text.is_empty() {
-            short_label(kind, &icon_state, &name)
+            short_label(kind, &icon_state, &String::from_utf8_lossy(&name))
         } else {
             extra.text.clone()
         };
         let body = appearance(&AppearanceParams {
             template: template(kind, dir),
             id: appid,
-            name: &name,
+            raw_name: Some(&name),
             suffix: &extra.suffix,
             opaque: extra.opaque,
             icon,
@@ -1617,18 +1625,18 @@ impl<'a, 'b> Builder<'a, 'b> {
                     .and_then(|p| p.rsplit('/').next())
                     .unwrap_or("turf")
                     .to_string();
-                let mut name = text_of(self.vm, field_any(self.vm, id, "name"));
+                let mut name = text_bytes_of(self.vm, field_any(self.vm, id, "name"));
                 if name.is_empty() {
-                    name = class_name;
+                    name = class_name.into_bytes();
                 }
                 (
                     name,
-                    self.icon_ordinal(field_any(self.vm, id, "icon")),
+                    self.icon_ordinal(field_any_live(self.vm, id, "icon")),
                     text_of(self.vm, field_any(self.vm, id, "icon_state")),
                     num_of(field_any(self.vm, id, "layer"), default_layer(0x0a)),
                 )
             }
-            None => ("turf".to_string(), 0xffff, String::new(), default_layer(0x0a)),
+            None => (b"turf".to_vec(), 0xffff, String::new(), default_layer(0x0a)),
         };
         let extra = self.default_turf_instance
             .map(|id| visual_extra(self.vm, id))
@@ -1648,7 +1656,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let _ = self.put_visual(
                     1,
                     0x0b,
-                    "area".to_string(),
+                    b"area".to_vec(),
                     0xffff,
                     String::new(),
                     DIR_SOUTH,
@@ -1666,7 +1674,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.put_visual(
             1,
             0x0b,
-            "area".to_string(),
+            b"area".to_vec(),
             0xffff,
             String::new(),
             DIR_SOUTH,
@@ -2132,7 +2140,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     builder.put_visual(
         client_appid,
         0x20,
-        "client".to_string(),
+        b"client".to_vec(),
         0xffff,
         String::new(),
         DIR_SOUTH,
@@ -2306,7 +2314,7 @@ pub fn atom_record_body(
             .unwrap_or("object")
             .to_string();
     }
-    let icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
+    let icon = icon_ordinal(vm, resources, field_any_live(vm, object_id, "icon"));
     let icon_state = text_any(vm, object_id, "icon_state");
     let dir = match role {
         AtomRole::OwnMob { dir } => dir,
@@ -2342,7 +2350,8 @@ pub fn atom_record_body(
     };
     let mut record = AppearanceRecord::template(record_template)?;
     record.id = appid;
-    record.name = name;
+    let raw_name = text_bytes_of(vm, field_any(vm, object_id, "name"));
+    record.name = if raw_name.is_empty() { name.into_bytes() } else { raw_name };
     record.icon = icon;
     record.icon_state = icon_state;
     record.text = short;
@@ -2453,7 +2462,7 @@ fn appearance_value_body(
     if !own_text.is_empty() {
         record.text = own_text;
     }
-    record.name = name;
+    record.name = text_bytes_of(vm, Some(appearance_var(vm, value, "name")));
     record.suffix = text("suffix");
     record.icon = icon;
     record.icon_state = icon_state;
@@ -2530,8 +2539,8 @@ pub fn image_appearance_body(
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
     record.id = appid;
-    record.name = text_any(vm, object_id, "name");
-    record.icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
+    record.name = text_bytes_of(vm, field_any(vm, object_id, "name"));
+    record.icon = icon_ordinal(vm, resources, field_any_live(vm, object_id, "icon"));
     record.icon_state = text_any(vm, object_id, "icon_state");
     record.dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
     record.layer = number_any(vm, object_id, "layer").unwrap_or(-1.0);

@@ -20,6 +20,7 @@ connections.
 import argparse
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -110,6 +111,20 @@ def status(_args):
         print(f"{p.stem}: {info['engine']} pid {info['pid']} {state} {info['dmb']}")
 
 
+def archive(args):
+    target = Path(args.out).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    sources = [STATE / f"{args.port}.{suffix}" for suffix in ("out", "err", "json")]
+    present = [source for source in sources if source.is_file()]
+    if not present:
+        raise SystemExit(f"no server logs for port {args.port} in {STATE}")
+    if any((target / source.name).exists() for source in present):
+        raise SystemExit(f"archive already contains server files: {target}")
+    for source in present:
+        shutil.copy2(source, target / source.name)
+    print(f"archived {len(present)} server files to {target}")
+
+
 def watchdog(args):
     pidfile = STATE / f"{args.port}.json"
     while pidfile.exists():
@@ -140,10 +155,13 @@ def main():
     t.add_argument("--port", type=int)
     t.add_argument("--all", action="store_true")
     sub.add_parser("status")
+    a = sub.add_parser("archive", help="preserve logs before another run overwrites them")
+    a.add_argument("--port", type=int, required=True)
+    a.add_argument("--out", required=True)
     w = sub.add_parser("watchdog")
     w.add_argument("--port", type=int, required=True)
     args = ap.parse_args()
-    {"start": start, "stop": stop, "status": status, "watchdog": watchdog}[args.cmd](args)
+    {"start": start, "stop": stop, "status": status, "archive": archive, "watchdog": watchdog}[args.cmd](args)
 
 
 if __name__ == "__main__":
