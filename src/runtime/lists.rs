@@ -340,10 +340,20 @@ impl Lists<'_> {
         let akey = self.key(key);
         if !self.is_alist(id) && !self.assoc.borrow()[id as usize].contains(akey) {
             let mut lists = self.items.borrow_mut();
-            if let Some(items) = lists.get_mut(id as usize)
-                && !items.iter().any(|item| val_eq(item, &key))
-            {
-                items.push(key);
+            if let Some(items) = lists.get_mut(id as usize) {
+                // Equal cardinalities mean every vector entry is an associated
+                // key. A missing live datum key cannot already be in that vector.
+                // Deleted/retyped visual refs keep the scan: their tree rank can change.
+                let live_datum = key.tag == 0x29
+                    && self.objects.try_borrow().ok().and_then(|objects| {
+                        objects.get(key.data as usize)
+                            .and_then(|o| self.class_tags.get(o.class_id as usize)).copied()
+                    }) == Some(0x20);
+                let fully_associated =
+                    live_datum && self.assoc.borrow()[id as usize].len() == items.len();
+                if fully_associated || !items.iter().any(|item| val_eq(item, &key)) {
+                    items.push(key);
+                }
             }
         }
         self.assoc.borrow_mut()[id as usize].set(akey, key, value);

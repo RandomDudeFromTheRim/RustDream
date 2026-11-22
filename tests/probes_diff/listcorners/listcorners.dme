@@ -1,0 +1,3 @@
+#define PROBE "listcorners"
+#include "listcorners.dm"
+#include "../_shared/oracle.dm"
