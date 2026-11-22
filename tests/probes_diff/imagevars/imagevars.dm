@@ -6,6 +6,8 @@
 	tick_lag = 1
 
 /obj/holder
+/obj/holder/tilted
+	transform = matrix(2, 0, 0, 3, 4, 5)
 /image/custom
 	icon_state = "custom"
 
@@ -76,3 +78,48 @@
 /proc/t10()
 	var/image/named/I = new('grid.png', icon_state = "n", layer = 7)
 	return "[I.icon_state]|[I.layer]|[isnull(I.loc)]"
+
+// image(icon = atom) copies the atom's appearance, including its transform.
+/proc/t11()
+	var/obj/holder/H = new
+	var/image/I = image(icon = H)
+	return "[isnull(I.transform)]|[I.transform.a]|[I.transform.d]"
+
+/proc/t12()
+	var/obj/holder/H = new
+	H.transform = matrix(2, 0, 0, 3, 4, 5)
+	var/image/I = image(icon = H)
+	return "[I.transform.a]|[I.transform.d]|[I.transform.e]|[I.transform.f]"
+
+// A default transform read back from an appearance is a matrix, not null.
+/proc/t13()
+	var/obj/holder/H = new
+	var/mutable_appearance/A = H.appearance
+	return "[isnull(A.transform)]|[A.transform.a]|[A.transform.d]"
+
+// Copying an appearance into a mutable appearance restores the same matrix.
+/proc/t14()
+	var/obj/holder/H = new
+	var/mutable_appearance/M = new(H.appearance)
+	return "[isnull(M.transform)]|[M.transform.a]|[M.transform.d]"
+
+// A six-element list assigned to transform reads back as a matrix.
+/proc/t15()
+	var/obj/holder/H = new
+	H.transform = list(2, 0, 0, 3, 4, 5)
+	var/image/I = image(icon = H)
+	return "[isnull(I.transform)]|[I.transform.a]|[I.transform.d]|[I.transform.e]|[I.transform.f]"
+
+// Assigning null restores the default identity transform on read.
+/proc/t16()
+	var/obj/holder/H = new
+	H.transform = matrix(2, 0, 0, 3, 4, 5)
+	H.transform = null
+	var/image/I = image(icon = H)
+	return "[isnull(I.transform)]|[I.transform.a]|[I.transform.d]"
+
+// A compiled class transform is copied into the image as a matrix.
+/proc/t17()
+	var/obj/holder/tilted/H = new
+	var/image/I = image(icon = H)
+	return "[I.transform.a]|[I.transform.d]|[I.transform.e]|[I.transform.f]"

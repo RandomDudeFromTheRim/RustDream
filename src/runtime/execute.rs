@@ -6073,7 +6073,7 @@ impl<'a> Vm<'a> {
                 }
             }
             if cache.tag == super::appearance::APPEARANCE {
-                return Ok(self.appearance_field(cache, id));
+                return Ok(self.appearance_field_owned(f, cache, id));
             }
             if id == self.appearance_id() {
                 let owner = field_target(f).map_or_else(Val::null, |o| Val::object(o as u32));
