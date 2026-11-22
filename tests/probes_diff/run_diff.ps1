@@ -310,11 +310,12 @@ function Get-OursProcMap([string]$dmb, [string]$dir) {
     return $map
 }
 
-function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Seq) {
+function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Seq, [string]$UntilPrefix = '') {
     $so = New-TempName $dir 'ours_out'
     $se = New-TempName $dir 'ours_err'
     if ($Seq) {
         $args = @("`"$dmb`"", '--auto', '--quiet', '--exec-seq', (($ProcIdxs | ForEach-Object { "$_" }) -join ','))
+        if ($UntilPrefix) { $args += @('--exec-seq-until', $UntilPrefix) }
     } else {
         $args = @("`"$dmb`"", '--auto', '--quiet', '--exec', "$($ProcIdxs[0])")
     }
@@ -610,7 +611,8 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
                 $status = 'OURS_NOPROC'; $note = "missing proc(s): $($missing -join ',')"
             } else {
                 $idxs = @($procNames | ForEach-Object { [int]$procMap[$_] })
-                $r = Invoke-OursProc -dmb $cmp.Dmb -dir $dir -ProcIdxs $idxs -Seq ($idxs.Count -gt 1)
+                $until = if ($name -eq 'loopbudget' -and $key -eq 't5') { 'done=' } else { '' }
+                $r = Invoke-OursProc -dmb $cmp.Dmb -dir $dir -ProcIdxs $idxs -Seq ($idxs.Count -gt 1) -UntilPrefix $until
                 if ($r.Status -eq 'OK') {
                     $oursValue = $r.Value
                     if ($hasOracle) { $status = Compare-Values $oracleValue $oursValue } else { $status = 'ORACLE_MISSING' }

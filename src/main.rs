@@ -3983,15 +3983,23 @@ fn run() {
             initialize_globals(&vm);
             construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
         }
-        for idx in &exec_seq {
-            match vm.call(*idx, Vec::new(), 0, Val::null()) {
-                Ok(v) => println!("SEQ proc[{idx}] -> {} (tag 0x{:02x})",
-                    if v.tag == 0x06 { vm.string_of(v.data) } else { v.as_f32().to_string() }, v.tag),
+        let until = option_value(&args, "--exec-seq-until");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut sequence = exec_seq.iter().copied();
+        let mut next = sequence.next();
+        let mut polls = 0;
+        while let Some(idx) = next {
+            let complete = match vm.call(idx, Vec::new(), 0, Val::null()) {
+                Ok(v) => {
+                    let text = if v.tag == 0x06 { vm.string_of(v.data) } else { v.as_f32().to_string() };
+                    println!("SEQ proc[{idx}] -> {text} (tag 0x{:02x})", v.tag);
+                    until.is_none_or(|prefix| text.starts_with(prefix))
+                }
                 Err(e) => {
                     println!("SEQ proc[{idx}] error: {e}");
                     break;
                 }
-            }
+            };
             vm.drain();
             // One tick of wall time for library threads (Byondapi awaits).
             runtime::byondapi::wait_for_await_progress(std::time::Duration::from_secs_f64(
@@ -4000,6 +4008,15 @@ fn run() {
             vm.advance_tick();
             vm.drain();
             vm.world_tick();
+            next = sequence.next();
+            if next.is_none() && !complete {
+                if polls >= 1000 || std::time::Instant::now() >= deadline {
+                    eprintln!("EXEC sequence did not reach its completion prefix");
+                    std::process::exit(1);
+                }
+                polls += 1;
+                next = Some(idx);
+            }
         }
     }
 }

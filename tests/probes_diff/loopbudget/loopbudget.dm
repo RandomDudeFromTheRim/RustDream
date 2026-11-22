@@ -104,6 +104,8 @@ var/global/bw_seen = -1
 	bw = "done=[r] spawn_ran_early=[bw_seen >= 0 && bw_seen < r]"
 
 /proc/bw_get()
+	if(!bw)
+		return "pending=[bwg]"
 	return bw
 
 /proc/t5()
