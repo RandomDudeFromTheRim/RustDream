@@ -345,9 +345,7 @@ impl Vm<'_> {
                     self.vis_unlink_back(item.data, id);
                 }
             }
-            if let Some(items) = self.dmlists.borrow_mut().get_mut(list as usize) {
-                items.clear();
-            }
+            self.lists().kill(list);
         }
         if let Some(list) = locs {
             for holder in self.vis_items(list) {
@@ -355,17 +353,16 @@ impl Vm<'_> {
                     self.vis_remove(holder.data, Val::object(id));
                 }
             }
-            if let Some(items) = self.dmlists.borrow_mut().get_mut(list as usize) {
-                items.clear();
-            }
+            self.lists().kill(list);
         }
+        // Both lists die with their owner (lists.rs): a reference still held to
+        // one acts as null (dd.exe, probe vislists visafterdelete).
         let mut index = self.contents.borrow_mut();
-        if let Some(list) = index.vis.contents.remove(&id) {
-            index.vis.views.insert(list, (id, VisSide::Contents));
+        for list in contents.into_iter().chain(locs) {
+            index.vis.views.remove(&list);
         }
-        if let Some(list) = index.vis.locs.remove(&id) {
-            index.vis.views.insert(list, (id, VisSide::Locs));
-        }
+        index.vis.contents.remove(&id);
+        index.vis.locs.remove(&id);
         // The wire still has to drop what it knew of this holder.
         if contents.is_some() {
             index.vis.dirty.insert(id);

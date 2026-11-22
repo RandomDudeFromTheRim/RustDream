@@ -157,13 +157,19 @@ VM:
 - Reading `contents` of a mob, obj or turf gives a snapshot. `+=`, `-=` and `=` move atoms
   as in dd.exe, and `contents.Add()`/`Remove()` don't. dd.exe's list is live (a saved
   `L = A.contents` follows later moves). Area contents is live.
-- Object refs print as `[0x29…]`; dd.exe prints `[0x<type><id>]` with its own type ids
-  (obj 0x02, mob 0x03, datum 0x21, list 0x0f, ...) and per-type id spaces. The topic
-  parser in `main.rs` reads the `0x29` form, so the two change together.
+- Text refs (`src/runtime/textref.rs`, probes `locateref`, `reftags`; live
+  `tests/live/topic_ref.py`) use dd.exe's type ids (turf 0x01 ... client 0x05, image
+  0x0d, datum and `/icon` 0x21, list 0x0f, alist 0x55, filter 0x53) and its reader:
+  `locate()` and a Topic href's hsrc resolve any live typed ref and give null for a
+  dead one. The ids are rustyond's own: one object table for every kind (dd.exe has
+  one per kind), and list and object slots are never reused, so a long round can pass
+  id 0x1000000, where the 32-bit `type << 24 | id` (dd.exe's format too) spills into
+  the type byte; dd.exe reuses freed ids and stays below it.
 - `json_decode(T, flags)` ignores the flags.
-- `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probe `viscontents`): a kept reference
-  to a deleted atom's `vis_contents` stays an empty list; dd.exe reads it as null. `L.type`
-  on any list reads as empty text (dd.exe: `/list`).
+- `vis_contents`/`vis_locs` (`src/runtime/vis.rs`, probes `viscontents`, `vislists`): a
+  kept reference to a deleted atom's vis list dies with it (`lists.rs` `kill`): a var
+  holding it reads null, as in dd.exe; a copy held inside another list is empty and
+  its procs fail as on null. `L.type` on any list reads as empty text (dd.exe: `/list`).
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
 - Byondapi (`src/runtime/byondapi.rs`) runs on 64-bit Windows only (no `libbyond.so`
   exports on Linux; there a `byond:` call gives null with a one-time warning). A runtime

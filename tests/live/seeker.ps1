@@ -19,7 +19,10 @@ param(
     [int]$DevTools = 0,
     # shot / keys / text / close: act on this client when several run (the pid
     # `start` printed). Without it the first matching window is used.
-    [int]$ClientPid = 0
+    [int]$ClientPid = 0,
+    # start: a topic for the connection URL (byond://host:port?<Query>), which the
+    # built-in client/New passes to client.Topic.
+    [string]$Query = ''
 )
 # Drives a stock DreamSeeker for live tests WITHOUT touching the user's session:
 # the client runs on a separate desktop that is never shown, input is posted to
@@ -81,7 +84,9 @@ switch ($Action) {
         # Wait for a game window that was not there before, so a second client
         # does not report the first one's window.
         $before = @(Game-Windows | ForEach-Object { $_.Handle })
-        $id = [DesktopDriver]::Launch($Desktop, "`"$seeker`" byond://127.0.0.1:$Port", $env:TEMP)
+        $url = "byond://127.0.0.1:$Port"
+        if ($Query) { $url += "?$Query" }
+        $id = [DesktopDriver]::Launch($Desktop, "`"$seeker`" $url", $env:TEMP)
         $win = $null
         while (-not $win -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 300

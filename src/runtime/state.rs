@@ -149,6 +149,10 @@ pub(crate) struct WorldState {
     pub(crate) next_object_creation: Cell<u32>,
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
     pub(crate) dir_set: super::appearance::DirSet,
+    /// Lists killed with their owner (`runtime/lists.rs`).
+    pub(crate) dead_lists: RefCell<Vec<u64>>,
+    /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
+    pub(crate) lent_ids: super::textref::LentIds,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
     pub(crate) ticker: TickerWorld,
 }

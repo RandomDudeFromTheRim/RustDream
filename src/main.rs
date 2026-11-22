@@ -417,39 +417,33 @@ fn topic_list_value(vm: &Vm<'_>, list: Val, key: &str) -> Option<String> {
         .map(|value| vm.string_of(value.data))
 }
 
-/// BYOND textual refs are `[0x29xxxxxx]`; anything after `]` is hsrc_command.
-fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
-    let rest = text.strip_prefix("[0x").or_else(|| text.strip_prefix("[0X"))?;
-    let end = rest.find(']')?;
-    let packed = u32::from_str_radix(&rest[..end], 16).ok()?;
-    if packed >> 24 != 0x29 {
-        return None;
-    }
-    let id = packed & 0x00ff_ffff;
-    if vm.objects.borrow().get(id as usize).is_none() {
-        return None;
-    }
-    Some((Val::object(id), rest[end + 1..].to_string()))
-}
-
-/// Build the undocumented `hsrc` and `hsrc_command` arguments. A leading
-/// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. Those
-/// are the only two the engine reads (Client_CallTopic); `_src_` aliases are the
-/// world's own business (TG's `/client/Topic` handles them).
-pub(crate) fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
+/// The arguments of `client.Topic()` for an href (Client_CallTopic): `href,
+/// href_list`, then `hsrc` when one is named, then `hsrc_command` when the href's
+/// leading ref named it. An href starting `[ref]` names hsrc through the same
+/// text-ref reader as `locate()` (any type id, or a `[tag]`), and the text after
+/// its first `]` is the command. Otherwise `src` in href_list is read the same way,
+/// with no command. `_src_` aliases are the world's own business (TG's
+/// `/client/Topic`). tests/live/topic_ref.py.
+pub(crate) fn topic_args(vm: &Vm<'_>, href: Val, href_list: Val) -> Vec<Val> {
+    let text = vm.string_of(href.data);
+    let leading = params_decode(text.strip_prefix('?').unwrap_or(&text));
     let mut hsrc = Val::null();
-    let mut command = String::new();
-    let leading = href.strip_prefix('?').unwrap_or(href);
-    if let Some((target, rest)) = topic_ref_value(vm, &params_decode(leading)) {
-        hsrc = target;
-        command = rest;
-    } else if let Some(src) = topic_list_value(vm, href_list, "src")
-        && let Some((target, rest)) = topic_ref_value(vm, &src)
-    {
-        hsrc = target;
-        command = rest;
+    let mut command = None;
+    if leading.starts_with('[') && let Some(end) = leading.find(']') {
+        hsrc = vm.locate_text_ref(&leading, false).0;
+        if hsrc.tag != 0 {
+            command = Some(Val { tag: 0x06, data: vm.alloc_string(leading[end + 1..].to_string()) });
+        }
     }
-    (hsrc, Val { tag: 0x06, data: vm.alloc_string(command) })
+    if hsrc.tag == 0 && let Some(src) = topic_list_value(vm, href_list, "src") {
+        hsrc = vm.locate_text_ref(&src, false).0;
+    }
+    let mut args = vec![href, href_list];
+    if hsrc.tag != 0 {
+        args.push(hsrc);
+        args.extend(command);
+    }
+    args
 }
 
 /// Deliver c2s `0x0081` topics to the real DMB `/client/Topic`. `src` is the
@@ -473,18 +467,18 @@ fn dispatch_topics(
         let proc = class.and_then(|class| vm.class_method(class, "Topic"));
         let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
         let href_list = vm.params2list(&topic.href);
-        let (hsrc, hsrc_command) = topic_source_args(vm, &topic.href, href_list);
+        let args = topic_args(vm, href, href_list);
         if net::trace("ui") {
+            let hsrc = args.get(2).copied().unwrap_or(Val::null());
             eprintln!(
                 "[topic] client={} proc={} href={:?} hsrc={} cmd={:?}",
                 client_id,
                 proc.and_then(|proc| vm.proc_paths.get(proc)).map_or("<built-in>", String::as_str),
                 topic.href,
                 if hsrc.tag == 0x29 { hsrc.data as i64 } else { -1 },
-                vm.string_of(hsrc_command.data),
+                args.get(3).map(|cmd| vm.string_of(cmd.data)),
             );
         }
-        let args = vec![href, href_list, hsrc, hsrc_command];
         let result = match proc {
             Some(proc) => vm.call_as(proc, args, 0, client, player),
             // No DM override: the built-in redirects to `hsrc.Topic()`.
@@ -3160,6 +3154,8 @@ fn run() {
             ..Default::default()
         },
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
+        dead_lists: Default::default(),
+        lent_ids: Default::default(),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(

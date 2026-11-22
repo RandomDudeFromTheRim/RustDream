@@ -13,5 +13,31 @@
 	var/regex/R = regex(@"[[]")
 	return "[R.Find(ascii2text(91))]|[R.Find(ascii2text(93))]"
 
+/proc/rx(p, s)
+	var/regex/R = regex(p)
+	return "[R.Find(s)]"
+
+// A ] right after [ or [^ is a literal member; &&, -- and ~~ inside a class are
+// plain characters, not set operations.
+/proc/class_literals()
+	var/lb = ascii2text(91)
+	var/rb = ascii2text(93)
+	var/p1 = @"[]a]"
+	var/p2 = @"[]a[b]x"
+	var/p3 = @"[^]a]"
+	var/p4 = @"[^[]"
+	var/p5 = @"[a&&b]"
+	var/p6 = @"[a--b]"
+	var/p7 = @"[a~~b]"
+	var/list/out = list()
+	out += "[rx(p1, rb)][rx(p1, "a")]"
+	out += "[rx(p2, lb + "x")][rx(p2, "bx")]"
+	out += "[rx(p3, rb)][rx(p3, "c")]"
+	out += "[rx(p4, "a")][rx(p4, lb)]"
+	out += "[rx(p5, "&")][rx(p5, "b")]"
+	out += "[rx(p6, "-")][rx(p6, "b")]"
+	out += "[rx(p7, "~")][rx(p7, "b")]"
+	return jointext(out, "|")
+
 /world/New()
-	text2file("stutter_class=[stutter_class()]\nposix_class=[posix_class()]\nbracket_at_class_start=[bracket_at_class_start()]\n", "oracle_regexclass.txt")
+	text2file("stutter_class=[stutter_class()]\nposix_class=[posix_class()]\nbracket_at_class_start=[bracket_at_class_start()]\nclass_literals=[class_literals()]\n","oracle_regexclass.txt")

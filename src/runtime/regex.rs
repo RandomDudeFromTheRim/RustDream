@@ -363,35 +363,84 @@ impl Vm<'_> {
     }
 }
 
-// BYOND uses ASCII letters for these two escapes, including inside classes.
+/// Rewrite a DM pattern into the Rust regex dialect.
+///
+/// BYOND's class parser (the `[` case of its regex atom parser) differs from Rust's:
+/// a `]` or `-` right after `[` or `[^` is a literal member; `[`, `&` and `~` are plain
+/// characters, never a nested class or a set operation; a `-` is a range only between
+/// a member and a following character other than `]`, and a range ends the run, so the
+/// next `-` is literal. `\l`/`\L` use ASCII letters, inside classes too. A reversed
+/// range is a compile error in both dialects.
 fn translate_pattern(pattern: &str) -> String {
-    let mut translated = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars().peekable();
+    // Inside a class: whether the previous member can start a range.
     let mut in_class = false;
+    let mut pending = false;
+    let escape = |out: &mut String, c: char| {
+        out.push('\\');
+        out.push(c);
+    };
     while let Some(c) = chars.next() {
         if c == '\\' {
-            match chars.next() {
-                Some('l') => translated.push_str("[A-Za-z]"),
-                Some('L') => translated.push_str("[^A-Za-z]"),
-                Some(escaped) => {
-                    translated.push('\\');
-                    translated.push(escaped);
+            let next = chars.next();
+            match next {
+                Some('l') => out.push_str("[A-Za-z]"),
+                Some('L') => out.push_str("[^A-Za-z]"),
+                Some(e) => escape(&mut out, e),
+                None => out.push('\\'),
+            }
+            // A shorthand set cannot start a range; an escaped character can.
+            pending = in_class && !matches!(next, Some('d' | 'D' | 's' | 'S' | 'w' | 'W' | 'l' | 'L'));
+            continue;
+        }
+        if !in_class {
+            out.push(c);
+            if c == '[' {
+                in_class = true;
+                if chars.peek() == Some(&'^') {
+                    out.push(chars.next().unwrap_or('^'));
                 }
-                None => translated.push('\\'),
+                if let Some(&first @ (']' | '-')) = chars.peek() {
+                    chars.next();
+                    escape(&mut out, first);
+                }
+                pending = out.ends_with("\\]") || out.ends_with("\\-");
             }
-        } else {
-            match c {
-                // DM reads an opening bracket inside a class as a literal.
-                // The Rust regex parser would interpret it as a nested set.
-                '[' if in_class => translated.push('\\'),
-                '[' => in_class = true,
-                ']' => in_class = false,
-                _ => {}
+            continue;
+        }
+        match c {
+            ']' => {
+                in_class = false;
+                out.push(']');
             }
-            translated.push(c);
+            '-' if pending && !matches!(chars.peek(), None | Some(']')) => {
+                out.push('-');
+                // The range end is one character (or an escape); it closes the run.
+                match chars.next() {
+                    Some('\\') => {
+                        out.push('\\');
+                        if let Some(e) = chars.next() {
+                            out.push(e);
+                        }
+                    }
+                    Some(e @ ('[' | '-' | '&' | '~')) => escape(&mut out, e),
+                    Some(e) => out.push(e),
+                    None => {}
+                }
+                pending = false;
+            }
+            '[' | '-' | '&' | '~' => {
+                escape(&mut out, c);
+                pending = true;
+            }
+            _ => {
+                out.push(c);
+                pending = true;
+            }
         }
     }
-    translated
+    out
 }
 
 fn advance(text: &str, byte: usize) -> usize {

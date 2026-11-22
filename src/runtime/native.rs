@@ -265,19 +265,9 @@ mod sys {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::candidate_names;
-
-    #[test]
-    fn maps_32bit_names_to_64bit_first() {
-        assert_eq!(candidate_names("rust_g"), vec![format!("rust_g64{}", super::NATIVE_EXT), format!("rust_g{}", super::NATIVE_EXT)]);
-        assert_eq!(candidate_names("rust_g.dll"), vec!["rust_g64.dll", "rust_g.dll"]);
-        assert_eq!(candidate_names("./librust_g.so"), vec!["./librust_g64.so", "./librust_g.so"]);
-        assert_eq!(candidate_names("rust_g64.dll"), vec!["rust_g64.dll"]);
-        assert_eq!(candidate_names("lib/dir.v2/thing"), vec![format!("lib/dir.v2/thing64{}", super::NATIVE_EXT), format!("lib/dir.v2/thing{}", super::NATIVE_EXT)]);
-    }
-}
+/// The error of a call_ext to a function the library does not export: the system
+/// text for ERROR_PROC_NOT_FOUND, untrimmed (the engine formats it with
+/// FormatMessageW and keeps its trailing CRLF; probe callextmissing).
 pub(crate) fn missing_procedure_error() -> String {
     #[cfg(windows)]
     {
@@ -295,3 +285,16 @@ pub(crate) fn missing_procedure_error() -> String {
     "The specified procedure could not be found.".to_owned()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::candidate_names;
+
+    #[test]
+    fn maps_32bit_names_to_64bit_first() {
+        assert_eq!(candidate_names("rust_g"), vec![format!("rust_g64{}", super::NATIVE_EXT), format!("rust_g{}", super::NATIVE_EXT)]);
+        assert_eq!(candidate_names("rust_g.dll"), vec!["rust_g64.dll", "rust_g.dll"]);
+        assert_eq!(candidate_names("./librust_g.so"), vec!["./librust_g64.so", "./librust_g.so"]);
+        assert_eq!(candidate_names("rust_g64.dll"), vec!["rust_g64.dll"]);
+        assert_eq!(candidate_names("lib/dir.v2/thing"), vec![format!("lib/dir.v2/thing64{}", super::NATIVE_EXT), format!("lib/dir.v2/thing{}", super::NATIVE_EXT)]);
+    }
+}

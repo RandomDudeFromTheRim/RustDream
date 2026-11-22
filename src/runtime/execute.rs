@@ -380,19 +380,8 @@ impl<'a> Vm<'a> {
             v.tag == 0x28 && !f.lists().is_alist(v.data)
         } else if matches!(ty.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             self.is_object_type(f, v, ty)
-        } else if ty.tag == 0x29 {
-            // An object instance used as Type means that object's class. TG's
-            // isappearance() passes its magic /image instance here.
-            let expected = f.objects.borrow().get(ty.data as usize)
-                .map(|o| Val { tag: 0x20, data: o.class_id as u32 })
-                .unwrap_or_else(Val::null);
-            self.is_object_type(f, v, expected)
-        } else if ty.tag == super::appearance::APPEARANCE {
-            // An appearance used as Type matches /image values in dd.exe.
-            let image = self.class_paths.iter().position(|p| p == "/image")
-                .map(|id| Val { tag: 0x20, data: id as u32 })
-                .unwrap_or_else(Val::null);
-            self.is_object_type(f, v, image)
+        } else if let Some(matched) = self.istype_instance_or_appearance(f, v, ty) {
+            matched
         } else {
             false
         }
@@ -1274,7 +1263,7 @@ impl<'a> Vm<'a> {
                 }
                 0x148 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let id = self.alloc_string(self.ref_text(f, v));
+                    let id = self.alloc_string(self.ref_text(v));
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x14e => {
@@ -2518,7 +2507,7 @@ impl<'a> Vm<'a> {
                 0x5b => {
                     let tp = stack.pop().unwrap_or(Val::null());
                     let found = if tp.tag == 0x06 {
-                        self.locate_text(f, &self.string_of(tp.data))
+                        self.locate_text(&self.string_of(tp.data))
                     } else {
                         self.locate_type(f, tp, WORLD)
                     };
@@ -4062,7 +4051,7 @@ impl<'a> Vm<'a> {
                     }
                     argv.reverse();
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(f, v));
+                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(v));
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -4131,7 +4120,7 @@ impl<'a> Vm<'a> {
                     argv.reverse();
                     let target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(f, v));
+                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(v));
                     self.output(target, &out)?;
                 }
                 0x71 | 0x72 | 0x73 => {
@@ -5585,99 +5574,30 @@ impl<'a> Vm<'a> {
         Val { tag: 0x28, data: id }
     }
 
-    /// locate(text): a BYOND text ref, a `[tag]` ref, or a bare tag.
-    fn locate_text(&self, f: &Frame, text: &str) -> Val {
-        if let Some(value) = self.text_ref_value(f, text) {
-            return value;
-        } else if let Some(tag) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            // TG's REF() returns a tag-backed ref such as
-            // `[mob_2540]` for objects with DF_USE_TAG. BYOND's
-            // locate() resolves those by matching the datum tag.
-            return self.locate_by_tag(f, tag);
-        } else {
-            // A bare tag string. `get_armor_by_type()` builds one
-            // with `replacetext("[type]", "/", "-")` and passes it
-            // to `locate()` unwrapped; dd.exe matches any datum
-            // whose `tag` var equals it. Without this branch every
-            // armor lookup returned null, so
-            // `get_armor().generate_new_with_multipliers(...)`
-            // ran on null.
-            return self.locate_by_tag(f, text);
-        }
-    }
-
-    /// BYOND's text refs use an internal type id in the high byte. TG's
-    /// `GET_TYPEID()` macro reads that byte directly (notably `IS_NORMAL_LIST`,
-    /// which distinguishes 0x0f lists from 0x55 alists), so match it exactly.
-    fn ref_type_id(&self, f: &Frame, v: Val) -> u32 {
-        // A filter value has its own type id. TG's `isfilter()` compares the
-        // two-character TYPEID of a runtime-created filter against every value,
-        // so a datum reusing the generic 0x21 id would be read as a filter.
-        if self.is_filter(v) {
-            return 0x53;
-        }
-        match v.tag {
-            0x29 => {
-                if let Some(class) = f.objects.borrow().get(v.data as usize).map(|o| o.class_id) {
-                    if self.is_image_family(class) {
-                        return 0x0d;
-                    }
-                    return match object_tag(f, v.data) {
-                        0x0a => 0x01, // /turf
-                        0x09 => 0x02, // /obj
-                        0x08 => 0x03, // /mob
-                        0x0b => 0x04, // /area
-                        _ => 0x21,    // /datum
-                    };
-                }
-                let path = self.builtin_types.borrow().get(&v.data).map(|t| t.path.clone());
-                if path.as_deref().is_some_and(|p| {
-                    p == "/image" || p.ends_with("/image") || p.ends_with("/mutable_appearance")
-                }) {
-                    0x0d
-                } else {
-                    0x21
-                }
-            }
-            0x28 => {
-                if f.alist_ids.borrow().contains(&v.data) { 0x55 } else { 0x0f }
-            }
-            _ => v.tag as u32,
-        }
-    }
-
-    fn ref_text(&self, f: &Frame, v: Val) -> String {
-        format!("[0x{:x}]", (self.ref_type_id(f, v) << 24) | v.data)
-    }
-
-    /// Decode a text ref into a value. Accept BYOND's type ids as well as
-    /// rustyond's older internal tags, so saved hrefs keep working. A text ref
-    /// names the value directly, so it does not need to appear in `world.contents`.
-    fn text_ref_value(&self, f: &Frame, text: &str) -> Option<Val> {
-        let raw = text.strip_prefix("[0x")?.strip_suffix(']')?;
-        let raw = u32::from_str_radix(raw, 16).ok()?;
-        let type_id = raw >> 24;
-        let tag = match type_id {
-            0x01 | 0x02 | 0x03 | 0x04 | 0x0d | 0x21 | 0x29 | 0x53 => 0x29,
-            0x0f | 0x55 | 0x28 => 0x28,
-            0x3a => super::appearance::APPEARANCE,
+    /// istype(v, Type) where Type is an object instance (its class: TG's
+    /// isappearance() passes its magic /image instance) or an appearance (matches
+    /// /image values in dd.exe). None for any other Type.
+    pub(crate) fn istype_instance_or_appearance(&self, f: &Frame, v: Val, ty: Val) -> Option<bool> {
+        let class = match ty.tag {
+            0x29 => f.objects.borrow().get(ty.data as usize).map(|o| o.class_id),
+            super::appearance::APPEARANCE => self.world.dir_set.image_class(),
             _ => return None,
         };
-        let value = Val { tag, data: raw & 0x00ff_ffff };
-        let exists = match tag {
-            0x29 => object_tag(f, value.data) != 0,
-            0x28 => value.data != u32::MAX && f.dmlists.borrow().get(value.data as usize).is_some(),
-            super::appearance::APPEARANCE => self.appearances.borrow().entries.get(value.data as usize).is_some(),
-            _ => false,
-        };
-        exists.then_some(value)
+        let expected = class.map_or_else(Val::null, |class| Val { tag: 0x20, data: class });
+        Some(self.is_object_type(f, v, expected))
+    }
+
+    /// locate(text): a BYOND text ref, a `[tag]` ref, or a bare tag (TG's
+    /// `get_armor_by_type()` passes one unwrapped). `runtime/textref.rs`.
+    fn locate_text(&self, text: &str) -> Val {
+        self.locate_text_ref(text, true).0
     }
 
     fn locate_type(&self, f: &Frame, kind: Val, container: Val) -> Val {
         // locate(ref or tag) in container: the value it names, only when it is in
         // the container (OpenDream `Builtins/LocateIn.dm`; dd.exe, probe `worldfix`).
         if kind.tag == 0x06 {
-            let found = self.locate_text(f, &self.string_of(kind.data));
+            let found = self.locate_text(&self.string_of(kind.data));
             if found.tag == 0x00 {
                 return Val::null();
             }
@@ -6160,9 +6080,8 @@ impl<'a> Vm<'a> {
         }
         let is_transform = matches!(var, Var::Field(id) if *id == self.transform_id);
         let out = get_var(f, var);
-        if self.vis_view(out).is_some_and(|(owner, _)| {
-            f.objects.borrow().get(owner as usize).is_none_or(|o| o.class_id == DELETED_CLASS)
-        }) {
+        // A list that died with its owner reads as null (dd.exe, probe vislists).
+        if out.tag == 0x28 && f.lists().is_dead(out.data) {
             return Ok(Val::null());
         }
         if is_transform && out.tag == 0x29 && self.is_shared_transform(out.data)
