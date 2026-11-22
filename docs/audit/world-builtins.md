@@ -78,11 +78,12 @@ line-of-sight and lighting rules are open questions. Rows marked *dup* are also 
 | `alert` with no client | Returns at once (value to confirm) | Returns the first button | unverified | SS13 | S |
 | `animate()` *dup* | Sets the end vars at once, sends the animation, errors on a non-atom | Pops the args, pushes null (`execute.rs:1535`); OD `animate_bad_obj.dm` fails | missing | TG | L |
 | `flick(icon_value, obj)` *dup* | An icon value flicks that icon | Sends the rendered text as a state name (`execute.rs:4231`) | partial | SS13 | M |
-| `generator()` | Builds a /generator datum (TG particle definitions, 77 uses) | Opcode 0x15e unimplemented (runtime error) | missing | TG | M |
-| `icon.DrawBox()` | Fills a box (null clears). TG `beam.dm`, `event_logger.dm` | Opcode 0x105 unimplemented; method name missing from `icon_method_call` (`icons.rs:966`). Known gap | missing | TG | S |
-| `icon.SwapColor()` | Replaces one colour. TG `wanted_poster.dm` | Opcode 0xe2 unimplemented; method missing | missing | TG | M |
-| `icon.SetIntensity()` | Scales RGB. TG `RLD.dm` | Opcode 0xe1 unimplemented; method missing | missing | TG | S |
-| `icon.Turn()` / `icon.Flip()` | Rotate or mirror. TG `escape_menu.dm` | Opcode 0xdf unimplemented; methods missing | missing | TG | M |
+| `generator()` | Builds a /generator datum (TG particle definitions, 77 uses) | Implemented (`runtime/generator.rs`, probe `generator`): every type and distribution, ranges crossing zero, the draws degenerate ranges skip, descriptions, errors, `rand(G)`, subtypes. Gap: generator arithmetic and `turn()` | partial | TG | S |
+| `icon.DrawBox()` | Fills a box (null clears). TG `beam.dm`, `event_logger.dm` | Implemented, method and opcode 0x105 (probe `iconops`) | done | TG | - |
+| `icon.SwapColor()` | Replaces one colour. TG `wanted_poster.dm` | Implemented, method and opcode 0xe2 (probe `iconproc`) | done | TG | - |
+| `icon.SetIntensity()` | Scales RGB. TG `RLD.dm` | Implemented, method and opcode 0xe1 (probe `iconops`) | done | TG | - |
+| `icon.Turn()` / `icon.Flip()` | Rotate or mirror. TG `escape_menu.dm` | Implemented, methods and opcode 0xdf (probe `iconproc`). Right angles (odd sizes too) and Flip exact; dd.exe ignores the antialias flag, and so does rustyond. Other angles are not dd.exe's sampling (about 4% of pixels differ, `tests/probes_icon/turnmap`; diagnosed) | partial | TG | M |
+| /icon procs change the icon in place | `B = A; A.Turn(90)` changes B too, `A == B` stays true, every proc returns null; `atom.icon = A` takes a copy | Both the method and the opcode paths write into A's pixel slot (`icons.rs` `icon_in_place`); `.icon =` copies (probe `iconproc` T33-T36). An /icon in `overlays` still follows later changes | partial | TG | M |
 | `icon.Blend()` short form | Blend at 1,1 (opcode 0xe0) | Opcode 0xe0 unimplemented (0x119 form works) | missing | SS13 | S |
 | `icon.IconStates()` method | Same as `icon_states(icon)` | Missing from `icon_method_call` | missing | SS13 | S |
 | `icon_states(icon, mode)` | Mode picks tiled sub-states | Mode popped and ignored (`execute.rs:1814`) | partial | rare | S |

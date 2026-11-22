@@ -3112,6 +3112,7 @@ fn run() {
             proc_calls: Cell::new(0),
             type_field,
             builtin_types: RefCell::new(builtin_types_seed.clone()),
+            generators: RefCell::default(),
             shared_transform: Cell::new(identity_matrix),
             transform_id,
             savefiles: RefCell::new(SavefileStore::new(h.lhs)),
@@ -3691,6 +3692,7 @@ fn run() {
             proc_calls: Cell::new(0),
             type_field,
             builtin_types: RefCell::new(builtin_types_seed.clone()),
+            generators: RefCell::default(),
             shared_transform: Cell::new(identity_matrix),
             transform_id,
             savefiles: RefCell::new(SavefileStore::new(h.lhs)),
@@ -3718,6 +3720,10 @@ fn run() {
                 }
             }
             vm.drain();
+            // One tick of wall time for library threads (Byondapi awaits).
+            runtime::byondapi::wait_for_await_progress(std::time::Duration::from_secs_f64(
+                (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
+            ));
             vm.advance_tick();
             vm.drain();
             vm.world_tick();

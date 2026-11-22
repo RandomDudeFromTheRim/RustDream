@@ -12,6 +12,7 @@ mod dispatch;
 mod errors;
 mod execute;
 mod filters;
+mod generator;
 mod icons;
 mod lifecycle;
 mod lists;

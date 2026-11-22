@@ -165,6 +165,20 @@ VM:
   processes; `dir` order of a file loaded from disk can differ; whether a damaged file is
   recovered or read-only follows the first use, and dd.exe sometimes also depends on
   state rustyond can't see (`docs/savefile-format.md`, "Damaged files", "Not matched yet").
+- `generator()`: arithmetic and `turn()` on a generator (`/generator/proc/operator+`
+  etc.) are not implemented. Seeded generator values are not compared with dd.exe value for
+  value; the probe `generator` checks dd.exe's formulas and draw order.
+- `icon.Turn()` at angles other than multiples of 90 is not dd.exe's pixel sampling: about
+  4% of pixels differ in the `tests/probes_icon/turnmap` measurements (more at 30 and 45
+  degrees), and each such call prints a `[rustyond]` diagnostic. Right angles, odd sizes
+  included, are exact, and `Turn(angle, 1)` gives the same pixels as `Turn(angle)` in both.
+- `ICON_OVERLAY`/`ICON_UNDERLAY` of a translucent source over a translucent or opaque
+  pixel round some channels one step differently from dd.exe (no single integer or float
+  formula tried fits every measured pixel; `iconproc` T37 keeps the offsets that agree).
+- An `/icon` added to `overlays` is held by reference, so a later `I.Blend()` (or any
+  icon proc, which change the icon in place as in dd.exe) also changes the overlay;
+  dd.exe converts it to an appearance when it is added. `atom.icon = I` takes a copy.
+- Generator values, like lists, objects and vectors, are never freed.
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and

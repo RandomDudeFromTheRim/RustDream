@@ -195,6 +195,20 @@ pub(crate) fn set_dmb_version(version: u32) {
     DMB_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A tick of dd.exe takes wall time, so a library thread that will `Byond_Return`
+/// or queue a call has had time to run before the next tick. Headless tick loops
+/// that advance instantly (`--exec-seq`) call this between ticks: while a proc is
+/// parked on an await with no result yet and no thread job is queued, wait up to
+/// `limit` for one to arrive. Returns at once when nothing is awaited.
+pub(crate) fn wait_for_await_progress(limit: std::time::Duration) {
+    let waiting = || AWAITS.with(|a| a.borrow().values().any(|s| s.parked && s.result.is_none()));
+    let queued = || !JOBS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let end = std::time::Instant::now() + limit;
+    while waiting() && !queued() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Consumed by `call_as`: whether this proc call is a Byondapi (waitfor=0) call.
 pub(crate) fn take_nowait() -> bool {
     NOWAIT.with(|n| n.replace(false))

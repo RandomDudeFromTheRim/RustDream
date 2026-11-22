@@ -558,6 +558,12 @@ impl<'a> Vm<'a> {
             "/matrix" => (&["a", "b", "c", "d", "e", "f"], true),
             "/regex" => (&["name", "text", "group", "_binobj", "flags", "index", "next", "match"], true),
             "/database" | "/generator" => (&["_binobj"], true),
+            // dd.exe's order for /particles and its subtypes (tests/probes_diff/particlesdefaults).
+            p if p == "/particles" || p.starts_with("/particles/") => (&[
+                "icon", "icon_state", "transform", "color", "width", "height", "spawning", "count",
+                "bound1", "bound2", "gradient", "lifespan", "fade", "position", "velocity", "gravity",
+                "color_change", "friction", "drift", "scale", "rotation", "spin", "grow", "fadein",
+            ], true),
             "/savefile" => (&["cd", "name", "eof", "dir", "byond_version", "byond_build"], false),
             _ => return None,
         })

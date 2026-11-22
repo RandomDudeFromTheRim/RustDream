@@ -1,0 +1,3 @@
+#define PROBE "iconproc"
+#include "iconproc.dm"
+#include "../_shared/oracle.dm"
