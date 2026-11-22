@@ -753,7 +753,13 @@ fn dispatch_verbs(
                 verb.client, verb.id, verb.src_kind, verb.src_ref, player.tag
             );
         }
-        match vm.call_as(proc_id, args, 0, src, player) {
+        // The checks above use the sent proc's settings; what runs is src's own
+        // verb of that name (MobCommand calls it by name on src).
+        let Some(run) = vm.verb_to_run(src, proc_id) else {
+            eprintln!("[verb] client={} id={} {path}: src has no verb of that name", verb.client, verb.id);
+            continue;
+        };
+        match vm.call_as(run, args, 0, src, player) {
             Ok(_) => {}
             Err(error) => eprintln!("[verb] {path} error: {error}"),
         }

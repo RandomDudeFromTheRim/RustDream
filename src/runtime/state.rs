@@ -1576,7 +1576,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 {
                     f.world.note_mutation(MapMutation::Visual(o as u32));
                 }
-                super::filters::after_var_write(f, o as u32, id);
+                super::filters::after_var_write(f, o as u32, id, old != Some(val));
             }
         }
         Var::Global(n) => {

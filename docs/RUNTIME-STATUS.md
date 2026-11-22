@@ -307,9 +307,13 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   probe), not yet compared with a dd.exe byte capture. Boot map records are the full
   live record; the default turf, default area and client appearance still send the
   template var tail.
-- Verbs: any proc in src's `verbs` (`verbs += /client/proc/x` included) can be invoked,
-  as in the engine; definitions for flagged and categorised procs still go out at login
-  rather than lazily with the first appearance that names them.
+- Verbs: the server accepts any proc in src's `verbs` (`verbs += /client/proc/x`
+  included), as the engine does, but a client can only send a verb it has a `0x0011`
+  definition for. rustyond sends definitions at login for `/verb/` procs, procs with a
+  category or proc flag 0x20, and procs in compiled class `verbs` lists. The engine
+  sends them lazily for any proc in a sent appearance's verbs, so a plain `/client/proc`
+  with no category, added at runtime, can't be invoked here (TG's admin verbs all set
+  a category, so they work).
 - Overlays and underlays reach the client for map atoms only: screen objects and the
   live player mob still send empty lists. Overlay ids are never recycled (appearance
   values are never freed).

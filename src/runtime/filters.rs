@@ -79,17 +79,33 @@ thread_local! {
     static OWNERS: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
     /// String ids of `alpha`, `threshold`, the tag field and `type`, once a filter exists.
     static IDS: Cell<Option<[u32; 4]>> = const { Cell::new(None) };
+    /// The class id filter objects carry (the built-in /datum class), once one exists.
+    static FILTER_CLASS: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Forget that filter objects `ids` belong to an atom (removed or replaced).
+fn detach(ids: &[Val]) {
+    OWNERS.with(|o| {
+        let mut o = o.borrow_mut();
+        for v in ids {
+            o.remove(&v.data);
+        }
+    });
 }
 
 /// After a var write to object `object`: a write to an attached filter's var
 /// changes its owner's appearance (the engine copies the filter, re-interns it
 /// and re-applies the owner's appearance), and bloom's `alpha` and `threshold`
 /// share one colour slot.
-pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32) {
-    // Called on every object var write: no filter exists yet, or the cheap
-    // checks rule this write out, before any object lookup.
+pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool) {
+    // Called on every object var write: no filter exists yet, the value didn't
+    // change, or the object isn't of the class filters use, before any hashing.
     let Some([alpha, threshold, tag, type_id]) = IDS.with(Cell::get) else { return };
-    if field == tag {
+    if !changed || field == tag {
+        return;
+    }
+    let class = FILTER_CLASS.with(Cell::get);
+    if f.objects.borrow().get(object as usize).map(|slot| slot.class_id) != class {
         return;
     }
     if let Some(owner) = owner_of(object) {
@@ -211,6 +227,7 @@ impl Vm<'_> {
             fields.insert(id, value);
         }
         let class_id = self.builtin_class(FILTER_PATH, &mut fields);
+        FILTER_CLASS.with(|c| c.set(Some(class_id)));
         let mut objects = f.objects.borrow_mut();
         let id = objects.len() as u32;
         objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
@@ -292,20 +309,40 @@ impl Vm<'_> {
         }
     }
 
+    /// A filter's parameters with its tag left out: what the engine interns a
+    /// filter by (FilterBase::Compare covers type, name and every parameter).
+    fn filter_params(&self, f: &Frame, v: Val) -> Vec<(u32, Val)> {
+        let tag_id = self.alloc_string(TAG_FIELD.to_owned());
+        f.objects.borrow().get(v.data as usize)
+            .map(|slot| slot.fields.entries().filter(|(k, _)| *k != tag_id).collect())
+            .unwrap_or_default()
+    }
+
+    fn filter_name(&self, v: Val) -> String {
+        self.field_by_name(v, "name").map(|n| self.render_val(&n)).unwrap_or_default()
+    }
+
     /// A copy of filter `v` joining `owner`'s filters list, whose current
     /// entries are `siblings`. It keeps its tag unless that is 0 or another
     /// filter of its type there already has it (IdArray_AddFiltersFromValue).
+    /// A filter equal in parameters to one already there is the same interned
+    /// filter in the engine, so it carries that one's tag.
     fn attached_copy(&self, f: &Frame, owner: u32, v: Val, siblings: &[Val]) -> Val {
         let params: Vec<(u32, Val)> = f.objects.borrow().get(v.data as usize)
             .map(|slot| slot.fields.entries().collect())
             .unwrap_or_default();
         let kind = self.filter_type_name(v);
-        let taken: Vec<u8> = siblings.iter()
-            .filter(|s| self.is_filter(**s) && self.filter_type_name(**s) == kind)
-            .map(|s| self.filter_tag(*s))
+        let same_kind: Vec<Val> = siblings.iter().copied()
+            .filter(|s| self.is_filter(*s) && self.filter_type_name(*s) == kind)
             .collect();
-        let own = self.filter_tag(v);
-        let tag = if own != 0 && !taken.contains(&own) { own } else { next_tag(&taken) };
+        let interned = self.filter_params(f, v);
+        let tag = if let Some(twin) = same_kind.iter().find(|s| self.filter_params(f, **s) == interned) {
+            self.filter_tag(*twin)
+        } else {
+            let taken: Vec<u8> = same_kind.iter().map(|s| self.filter_tag(*s)).collect();
+            let own = self.filter_tag(v);
+            if own != 0 && !taken.contains(&own) { own } else { next_tag(&taken) }
+        };
         let copy = self.filter_object(f, params);
         let tag_id = self.alloc_string(TAG_FIELD.to_owned());
         if let Some(slot) = f.objects.borrow_mut().get_mut(copy.data as usize) {
@@ -315,58 +352,74 @@ impl Vm<'_> {
         copy
     }
 
-    /// Copies of the filters in `value` (one filter or a list of them), each
-    /// joining after `existing` and the copies before it.
-    fn filter_copies(&self, f: &Frame, owner: u32, existing: Vec<Val>, value: Val) -> Vec<Val> {
+    /// `list` with the filters in `value` (one filter or a list of them) added
+    /// one at a time (IdArray_AddFiltersFromValue): a named filter first removes
+    /// the last entry with its name, then a copy is appended. Unnamed filters
+    /// are always appended.
+    fn join_filters(&self, f: &Frame, owner: u32, mut list: Vec<Val>, value: Val) -> Vec<Val> {
         let items = if value.tag == 0x28 { f.list_items(value.data) } else { vec![value] };
-        let mut siblings = existing;
-        let mut copies = Vec::new();
         for item in items.into_iter().filter(|v| self.is_filter(*v)) {
-            let copy = self.attached_copy(f, owner, item, &siblings);
-            siblings.push(copy);
-            copies.push(copy);
+            let name = self.filter_name(item);
+            if !name.is_empty() && let Some(i) = list.iter().rposition(|&e| self.filter_name(e) == name) {
+                detach(&[list.remove(i)]);
+            }
+            let copy = self.attached_copy(f, owner, item, &list);
+            list.push(copy);
         }
-        copies
+        list
     }
 
-    /// `A.filters += x`: appends copies to A's filters list.
+    /// `A.filters += x`.
     pub(crate) fn add_filters(&self, f: &Frame, owner: u32, list: Val, value: Val) {
         if list.tag != 0x28 {
             return;
         }
-        let existing = f.list_items(list.data);
-        let copies = self.filter_copies(f, owner, existing, value);
-        f.lists().append(list.data, &copies, &[]);
+        let joined = self.join_filters(f, owner, f.list_items(list.data), value);
+        f.lists().replace_items(list.data, joined);
         note_filters_changed(f, owner);
     }
 
-    /// `A.filters -= x`: removes, for each filter in `x`, the first entry that
-    /// is it, has its non-empty `name`, has its type and tag, or has the same
-    /// parameters whatever the tag (LocSub_filters, FilterBase::Compare).
+    /// `A.filters -= x` (LocSub_filters), for each filter or name in `x`. Text
+    /// removes the last filter with that name. One of this atom's own entries is
+    /// found by its name, or by type and tag when unnamed; any other filter by
+    /// the last entry with equal parameters. Other values remove nothing.
     pub(crate) fn remove_filters(&self, f: &Frame, owner: u32, list: Val, value: Val) {
         if list.tag != 0x28 {
             return;
         }
-        let tag_id = self.alloc_string(TAG_FIELD.to_owned());
-        let params = |v: Val| -> Vec<(u32, Val)> {
-            f.objects.borrow().get(v.data as usize)
-                .map(|slot| slot.fields.entries().filter(|(k, _)| *k != tag_id).collect())
-                .unwrap_or_default()
-        };
-        let name = |v: Val| self.field_by_name(v, "name").map(|n| self.render_val(&n)).unwrap_or_default();
+        let params = |v: Val| self.filter_params(f, v);
+        let name = |v: Val| self.filter_name(v);
         let gone = if value.tag == 0x28 { f.list_items(value.data) } else { vec![value] };
         let mut items = f.list_items(list.data);
         let mut changed = false;
-        for g in gone.into_iter().filter(|v| self.is_filter(*v)) {
-            let (g_name, g_kind, g_tag, g_params) = (name(g), self.filter_type_name(g), self.filter_tag(g), params(g));
-            let hit = items.iter().position(|&e| {
-                e == g
-                    || (!g_name.is_empty() && name(e) == g_name)
-                    || (g_tag != 0 && self.filter_type_name(e) == g_kind && self.filter_tag(e) == g_tag)
-                    || params(e) == g_params
-            });
+        for g in gone {
+            // Every search runs from the end, so the last match goes.
+            let hit = if matches!(g.tag, 0x06 | 0x0d) {
+                // Text: the filter with that name.
+                let wanted = self.string_of(g.data);
+                items.iter().rposition(|&e| name(e) == wanted)
+            } else if !self.is_filter(g) {
+                None
+            } else if owner_of(g.data) == Some(owner) {
+                // An entry of this atom's own list: by name when it has one, else
+                // by type and tag. Equal unnamed filters share one interned id and
+                // tag in the engine, so the last of them goes.
+                let (g_name, g_kind, g_tag) = (name(g), self.filter_type_name(g), self.filter_tag(g));
+                items.iter().rposition(|&e| {
+                    if g_name.is_empty() {
+                        name(e).is_empty() && self.filter_type_name(e) == g_kind && self.filter_tag(e) == g_tag
+                    } else {
+                        name(e) == g_name
+                    }
+                })
+            } else {
+                // A standalone filter or another atom's: equal type, name and
+                // parameters, whatever the tag (FilterBase::Compare).
+                let g_params = params(g);
+                items.iter().rposition(|&e| params(e) == g_params)
+            };
             if let Some(i) = hit {
-                items.remove(i);
+                detach(&[items.remove(i)]);
                 changed = true;
             }
         }
@@ -379,8 +432,11 @@ impl Vm<'_> {
     /// `A.filters = x`: a fresh list of copies (empty for null). The caller's
     /// var write journals the change.
     pub(crate) fn filters_list_for(&self, f: &Frame, owner: u32, value: Val) -> Val {
-        let copies = self.filter_copies(f, owner, Vec::new(), value);
-        Val { tag: 0x28, data: f.push_list(copies) }
+        if let Some(old) = self.field_by_name(Val::object(owner), "filters").filter(|l| l.tag == 0x28) {
+            detach(&f.list_items(old.data));
+        }
+        let joined = self.join_filters(f, owner, Vec::new(), value);
+        Val { tag: 0x28, data: f.push_list(joined) }
     }
 
     /// How a filter prints: "" on its own, `name.filters[i]` once in a list.
