@@ -19,11 +19,11 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1626 PASS=1586 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 149 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1799 PASS=1751 FAIL=0 N-A=48` (fresh oracles). N/A is 46 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=366` of 509 tests run (100 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
-| Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 593 after 101 s; 0 runtime error lines; RSS about 3.1 GiB at MC init |
+| Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb (2026-11-22, after the appearance/network merges; walls now carry the opacity bit). Two clients on one machine now share one key (the guest computer id is parsed), so they drive the same mob; both draw the map, boxes and the moving NPC. Served TG, with two clients: lobby, HUD buttons, Status tab (map, shift time), tgui chat with ping, "2 players online", on both |
 
 ## What works
 
@@ -153,11 +153,10 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - vis_contents reaches clients only for entries the client already holds a record for
   (map objs and mobs in its view) and turfs inside its map cache; images, nullspace or
   off-view atoms and remote turfs are not sent yet (`docs/NETWORK-TODO.md`).
-- Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
-  its computer id in plain form, so every connection is a new guest with its own id.
-  dd.exe gives a machine one stable key and, when a second connection uses a key, ends
-  the older one ("Another connection has been made using your login key"). Neither is
-  implemented.
+- Keys are not authenticated. A machine gets one stable guest key from its computer id,
+  as on dd.exe, but when a second connection uses a key dd.exe ends the older one
+  ("Another connection has been made using your login key"); rustyond keeps both on the
+  same mob.
 - `client.images` changes are replayed as dd.exe sends them (`0x0033`-`0x0035`) but not yet
   checked on a live client; the remaining differences are listed in `docs/NETWORK-TODO.md`.
 - TG's verb panel asks for `spawn_menu_atom_data.json` before its asset mapping arrives

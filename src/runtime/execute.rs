@@ -684,8 +684,14 @@ impl<'a> Vm<'a> {
                             }
                         }
                         if positional.is_empty() {
-                            // `new T(arglist(L))` passes a plain list.
-                            f.list_items(list.data)
+                            // `new T(arglist(L))` passes a plain list: its unkeyed
+                            // items are positional. A keyed item is a named
+                            // argument, not a value (`sound(volume = 40)` has no
+                            // file; probe soundargs T3).
+                            let lists = f.lists();
+                            lists.items(list.data).into_iter()
+                                .filter(|item| lists.get(list.data, *item).is_none())
+                                .collect()
                         } else {
                             positional.sort_by_key(|(slot, _)| *slot);
                             let mut args = Vec::new();
