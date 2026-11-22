@@ -51,6 +51,10 @@ compiles it, takes the dd.exe oracle, runs rustyond and compares. Its last line 
   as well as `"[x]"`, so a mismatch says what differs.
 - **A movement or map probe needs its `.dmm`.** Without a map every `locate()` is null and
   `null == null` passes.
+- **Never print the wall clock.** An oracle is cached by source hash (`-ReuseOracle`), so a
+  check that returns today's date or hour fails tomorrow. Compare against the same run
+  instead (`time2text(v) == time2text(world.realtime + offset)`, `hour == realtime's UTC
+  hour`) and return the comparison, or use a fixed time value.
 - **Typed vars for `.len`.** `.len` on an untyped var doesn't compile; use `length(x)` or
   `var/list/L`.
 - **Fix the probe's compile errors first.** Don't debug the runtime against a probe dd.exe
