@@ -1408,6 +1408,50 @@ fn hud_timing(fingerprint: Duration, build: Option<Duration>) {
     });
 }
 
+/// `RUSTYOND_WIRE_LOG=hud_detail`: one line per rebuilt HUD snapshot, with the
+/// raw `client.screen` list (including duplicates and deleted IDs) beside the
+/// placements the wire snapshot actually carries. This is diagnostic only;
+/// it changes no state and no frames.
+fn hud_detail_trace(vm: &Vm<'_>, connection: u64, client_id: u32, hud: &WireHud) {
+    if !crate::net::trace("hud_detail") {
+        return;
+    }
+    let Some(screen) = vm.field_by_name(Val::object(client_id), "screen")
+        .filter(|v| v.tag == 0x28)
+    else {
+        eprintln!("[hud_detail] conn={connection} client={client_id} no screen list");
+        return;
+    };
+    let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
+    let objects = vm.objects.borrow();
+    let mut parts = Vec::with_capacity(items.len());
+    for item in items {
+        if item.tag != 0x29 {
+            continue;
+        }
+        let (state, path) = match objects.get(item.data as usize) {
+            None => ("MISSING", "?".to_string()),
+            Some(slot) if slot.class_id == crate::runtime::DELETED_CLASS => {
+                ("DELETED", String::new())
+            }
+            Some(slot) => (
+                "alive",
+                vm.class_paths.get(slot.class_id as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "?".to_string()),
+            ),
+        };
+        let short = path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&path);
+        parts.push(format!("{}:{state}:{short}", item.data));
+    }
+    drop(objects);
+    let placements: Vec<u32> = hud.placements.iter().map(|p| p.object_id).collect();
+    eprintln!(
+        "[hud_detail] conn={connection} client={client_id} screen=[{}] placements={placements:?}",
+        parts.join(",")
+    );
+}
+
 fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
     closed.sort_unstable();
     closed.dedup();
@@ -1763,6 +1807,7 @@ impl Server {
         if let Some(spent) = fingerprinted {
             hud_timing(spent, Some(built.elapsed()));
         }
+        hud_detail_trace(vm, connection, client_id, &hud);
         self.clients[idx].hud_fingerprint = fingerprint
             .filter(|_| vm.icon_store.missed_ordinals() == missed);
         for id in recycled {
@@ -1946,6 +1991,16 @@ impl Server {
             return true;
         }
         let old = self.clients[idx].hud.clone();
+        if crate::net::trace("hud_detail") {
+            let old_ids: Vec<u32> = old.as_ref()
+                .map(|h| h.placements.iter().map(|p| p.object_id).collect())
+                .unwrap_or_default();
+            let new_ids: Vec<u32> = hud.placements.iter().map(|p| p.object_id).collect();
+            eprintln!(
+                "[hud_detail] conn={connection} hud old={old_ids:?} new={new_ids:?} equal={}",
+                old.as_ref() == Some(&hud)
+            );
+        }
         if old.as_ref() == Some(&hud) {
             return true;
         }
@@ -1953,6 +2008,12 @@ impl Server {
         // then new-list additions. Appearance bodies go out in that same order
         // before the frame that references them.
         let diff = WireHudDiff::between(old.as_ref(), &hud);
+        if crate::net::trace("hud_detail") {
+            eprintln!(
+                "[hud_detail] conn={connection} diff removals={} adds={} updates={}",
+                diff.removals, diff.adds, diff.updates
+            );
+        }
         // New screen atoms get their animate() list once their placement is sent.
         let added: Vec<u32> = hud.placements.iter()
             .map(|p| p.object_id)

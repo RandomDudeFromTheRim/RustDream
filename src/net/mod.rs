@@ -30,10 +30,11 @@ pub mod world;
 
 /// `RUSTYOND_WIRE_LOG` tracing, by category. The variable holds a comma list of
 /// `net` (frames and per-client events), `ui` (outbound browse/output/winset,
-/// topics, verbs, mouse) and `map` (every map, journal and visual mutation: one
-/// line per turf change, millions during a /tg/station boot). `all` means all
-/// three; any other word (`1`, `yes`, ...) means `net,ui`, so the old "any
-/// value enables" still logs.
+/// topics, verbs, mouse), `map` (every map, journal and visual mutation: one
+/// line per turf change, millions during a /tg/station boot) and `hud_detail`
+/// (every HUD refresh's raw screen list and placement IDs). `all` means
+/// `net,ui,map`; any other word (`1`, `yes`, ...) means `net,ui`, so the old
+/// "any value enables" still logs.
 pub fn trace(category: &str) -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<Vec<String>> = OnceLock::new();
@@ -43,7 +44,7 @@ pub fn trace(category: &str) -> bool {
         let mut list = Vec::new();
         for token in value.split(',').map(str::trim) {
             match token {
-                "net" | "ui" | "map" | "hud" => list.push(token.to_string()),
+                "net" | "ui" | "map" | "hud" | "hud_detail" => list.push(token.to_string()),
                 "all" => list.extend(["net", "ui", "map"].map(String::from)),
                 _ => list.extend(["net", "ui"].map(String::from)),
             }
