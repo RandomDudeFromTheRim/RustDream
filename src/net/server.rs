@@ -20,7 +20,7 @@ use super::view::{ClientView, ViewTarget};
 use super::wire::{
     eye_state_for_vm, live_object_kind, map_appearance_body,
     screen_appearance_body, EyeState, LiveOverlays, SelfRec, Viewport,
-    WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
+    VisionDelta, VisionSent, WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
 use super::animate::WireAnimStep;
 use super::world;
@@ -359,6 +359,12 @@ struct Client {
     /// Footprint the last `0x0061` armed: `(origin x, origin y, z, w, h)`.
     /// Turf refreshes outside it are left to the next full map refresh.
     cache: Option<(u16, u16, u16, u16, u16)>,
+    /// The eye tile the cache was last centred on. DD recentres the cache when
+    /// the eye drifts more than `CACHE_SLACK` tiles from it on either axis, or
+    /// changes z (byond-re 101e3f60).
+    cache_centre: Option<(u16, u16, u16)>,
+    /// The vision fields of `0x0007` as last sent (`VisionSent`).
+    vision_sent: VisionSent,
     /// Appearance bodies already published to this connection. A VM snapshot
     /// can be replaced after login, and a viewport can move outside the cache
     /// footprint the snapshot was built around; both need fresh `0x0026`s.
@@ -462,6 +468,8 @@ impl Client {
             held: HashMap::new(),
             held_by_object: HashMap::new(),
             cache: None,
+            cache_centre: None,
+            vision_sent: VisionSent::fresh(),
             sent_appids: HashSet::new(),
             identity_mob: None,
             identity_appid: None,
@@ -569,6 +577,61 @@ impl Client {
             }
             self.send(S2C_APPEARANCE, body);
             self.sent_appids.insert(appid);
+        }
+    }
+
+    /// The vision fields the next `0x0007` must carry, marked as sent.
+    fn take_vision(&mut self, eye: &EyeState) -> VisionDelta {
+        let delta = self.vision_sent.delta(eye);
+        self.vision_sent.commit(&delta);
+        delta
+    }
+
+    /// Send the map cache centred on `(x, y, z)` in full (`0x0061`/`0x0020`)
+    /// with the appearance bodies its cells name.
+    fn send_full_cache(&mut self, world: &WireWorld, x: u16, y: u16, z: u16, view: Viewport) {
+        let (ox, oy, w, h) = world.cache_rect(x, y, view);
+        let cells = world.cache_gain(x, y, view, (u16::MAX, u16::MAX));
+        let (turfs, areas) = world.cell_appids(&cells, z);
+        for id in turfs {
+            self.ensure_appid(world, id);
+        }
+        self.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, view));
+        for id in areas {
+            self.ensure_appid(world, id);
+        }
+        self.send(S2C_TURFGRID, &world.turf_grid_body_with(x, y, z, view));
+        self.cache = Some((ox, oy, z, w, h));
+        self.cache_centre = Some((x, y, z));
+    }
+
+    /// Keep the map cache around a moving eye, as DD's per-tick turf pass does:
+    /// nothing while the eye stays within `CACHE_SLACK` tiles of the centre
+    /// the cache was sent for; past that, a `0x0014` with only the cells the
+    /// client lacks (a full `0x0061` on a z change).
+    fn follow_eye(&mut self, world: &WireWorld, x: u16, y: u16, z: u16, view: Viewport) {
+        let Some((cx, cy, cz)) = self.cache_centre else { return };
+        if cz == z && x.abs_diff(cx) <= CACHE_SLACK && y.abs_diff(cy) <= CACHE_SLACK {
+            return;
+        }
+        let old = self.cache.filter(|c| c.2 == z && cz == z);
+        let Some((oox, ooy, _, _, _)) = old else {
+            self.send_full_cache(world, x, y, z, view);
+            return;
+        };
+        let cells = world.cache_gain(x, y, view, (oox, ooy));
+        let (turfs, areas) = world.cell_appids(&cells, z);
+        for id in turfs.into_iter().chain(areas) {
+            self.ensure_appid(world, id);
+        }
+        let (map, area_grid) = world.cache_delta_bodies(x, y, z, view, (oox, ooy));
+        self.send(S2C_MAPGRID_DELTA, &map);
+        self.send(S2C_TURFGRID, &area_grid);
+        let (ox, oy, w, h) = world.cache_rect(x, y, view);
+        self.cache = Some((ox, oy, z, w, h));
+        self.cache_centre = Some((x, y, z));
+        if crate::net::trace("map") {
+            self.log(format!("cache follows eye to ({x},{y},{z}): {} new cells", cells.len()));
         }
     }
 
@@ -896,6 +959,12 @@ impl Client {
         Ok(())
     }
 }
+
+/// How far the eye may drift from the centre the map cache was sent for before
+/// DD recentres it: the cache half-size `view/2 + 5` minus the movable
+/// window's half-size `(view + 2)/2`, which is 4 for any view (byond-re
+/// ServerResizeClientMap 101caec0, 101e3f60).
+const CACHE_SLACK: u16 = 4;
 
 pub struct Server {
     listener: TcpListener,
@@ -1296,6 +1365,7 @@ impl Server {
                 client.sent_appids.clear();
                 client.reset_records();
                 client.cache = None;
+                client.cache_centre = None;
             }
             // The replacement snapshot owns a different player appid and name.
             // Refpublish the live identity on the next sync instead of leaving
@@ -1813,7 +1883,25 @@ impl Server {
         // the previous comparison noticing.
         let bounds_changed = c.view_sent.as_ref()
             .map_or(false, |sent| sent.viewport() != viewport);
-        if c.view_sent.as_ref() == Some(view) || !c.sent_refresh {
+        if !c.sent_refresh {
+            return true;
+        }
+        // DD diffs the vision fields every map tick: a change with the eye
+        // still in place goes out alone, in a `0x0007` without an eye block.
+        let only_vision = c.view_sent.as_ref().is_some_and(|sent| {
+            ClientView { eye_state: view.eye_state, ..sent.clone() } == *view
+        });
+        if only_vision {
+            let eye = view.eye_state;
+            let sent = view.clone();
+            let delta = c.take_vision(&eye);
+            if !delta.is_empty() {
+                c.send(S2C_WORLDSTATE, &WireWorld::vision_body(&delta));
+                if wire_log_enabled() {
+                    c.log(format!("vision update {delta:?}"));
+                }
+            }
+            c.view_sent = Some(sent);
             return true;
         }
         let sent = view.clone();
@@ -1839,10 +1927,12 @@ impl Server {
         c.send(S2C_TURFGRID, &world.turf_grid_body_with(x, y, z, viewport));
         let (ox, oy, w, h) = world.cache_rect(x, y, viewport);
         c.cache = Some((ox, oy, z, w, h));
+        c.cache_centre = Some((x, y, z));
         c.sync_objects(world, None);
+        let delta = c.take_vision(&eye);
         c.send(
             S2C_WORLDSTATE,
-            &world.worldstate_for(x, y, z, dir, false, viewport, &eye, c.self_rec),
+            &world.worldstate_for(x, y, z, dir, false, viewport, &eye, c.self_rec, &delta),
         );
         c.view_sent = Some(sent);
         if wire_log_enabled() {
@@ -2257,7 +2347,8 @@ impl Server {
             }
             let eye = c.view.as_ref().map(|view| view.eye_state)
                 .unwrap_or_else(|| world.eye_state());
-            let worldstate = world.teleport_worldstate_body_with_eye(x, y, z, c.self_rec, &eye);
+            let delta = c.take_vision(&eye);
+            let worldstate = world.teleport_worldstate_body_with_eye(x, y, z, c.self_rec, &eye, &delta);
             c.player_x = x;
             c.player_y = y;
             c.player_z = z;
@@ -2265,6 +2356,8 @@ impl Server {
                 view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
             }
             c.send(S2C_INVIEW, &preamble);
+            let view = c.viewport_in(world);
+            c.follow_eye(world, x, y, z, view);
             c.send(S2C_WORLDSTATE, &worldstate);
             if let Some(view) = c.view.clone() {
                 // The compact frames already moved the camera; do not let the
@@ -3222,6 +3315,7 @@ impl Server {
         c.send(S2C_TURFGRID, &snapshot.turf_grid_body_with(x, y, z, viewport));
         let (ox, oy, w, h) = snapshot.cache_rect(x, y, viewport);
         c.cache = Some((ox, oy, z, w, h));
+        c.cache_centre = Some((x, y, z));
         for id in obj_ids.iter().filter(|id| special(id)) {
             c.ensure_appid(snapshot, *id);
         }
@@ -3231,9 +3325,13 @@ impl Server {
         c.send_frames(obj_frames);
         let eye = c.view.as_ref().map(|view| view.eye_state)
             .unwrap_or_else(|| snapshot.eye_state());
+        // A world burst is a fresh link's first frame: every vision field
+        // goes out, with the pixel offset and the eye bounds.
+        c.vision_sent = VisionSent::fresh();
+        let delta = VisionDelta { bounds: true, ..c.take_vision(&eye) };
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_for(x, y, z, dir, true, viewport, &eye, me),
+            &snapshot.worldstate_for(x, y, z, dir, true, viewport, &eye, me, &delta),
         );
         // Other mobs live in the mob table, which only `0x0007` addresses; send
         // them once the client's own eye frame has gone out.
@@ -3341,9 +3439,11 @@ impl Server {
         let viewport = c.viewport_in(snapshot);
         let eye = c.view.as_ref().map(|view| view.eye_state)
             .unwrap_or_else(|| snapshot.eye_state());
+        c.follow_eye(snapshot, x, y, z, viewport);
+        let delta = c.take_vision(&eye);
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me),
+            &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me, &delta),
         );
         c.sync_objects(snapshot, None);
         // The stat panel learns the new loc from the next stat cycle's frame
@@ -4202,6 +4302,58 @@ mod tests {
         assert_eq!(&body[7..9], &key.to_le_bytes());
         assert_eq!(&body[9..13], &[0xff; 4]);
         assert_eq!(server.clients[1].resolve_ref(Table::Mob, ref_a), None);
+    }
+
+    #[test]
+    fn walking_recentres_the_map_cache_and_carries_vision_changes() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.width = 60;
+        world.height = 60;
+        world.turf_ids = vec![1; 3600];
+        world.turf_appids = vec![2; 3600];
+        world.turf_area_index = vec![0; 3600];
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((20, 20, 0)), dir: 2, view: (0, 0) };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let types = |frames: &[(u16, Vec<u8>)]| frames.iter().map(|(t, _)| *t).collect::<Vec<_>>();
+        // Four tiles east is inside DD's slack: no turf message.
+        for x in 21..=24 {
+            assert!(server.apply_moved_to(conn, 900, (x, 20, 0), 4));
+            server.poll(Duration::ZERO).unwrap();
+            let frames = a.read_until(S2C_WORLDSTATE);
+            assert!(!types(&frames).contains(&S2C_MAPGRID_DELTA), "step to {x}");
+        }
+        // The fifth recentres it: an incremental 0x0014 and its 0x0020, ahead
+        // of the world state. The mob's see_invisible changed meanwhile, so
+        // the movement frame carries it in the vision sub-block.
+        server.clients[0].view.as_mut().unwrap().eye_state.see_invisible = 25;
+        assert!(server.apply_moved_to(conn, 900, (25, 20, 0), 4));
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_WORLDSTATE);
+        let t = types(&frames);
+        let at = |typ| t.iter().position(|&x| x == typ).unwrap();
+        assert!(at(S2C_MAPGRID_DELTA) < at(S2C_TURFGRID) && at(S2C_TURFGRID) < at(S2C_WORLDSTATE));
+        let (_, state) = frames.last().unwrap();
+        assert_eq!(state[0], 0x83);
+        assert!(state.windows(2).any(|w| w == [0x02, 25]));
+        let (_, map) = &frames[at(S2C_MAPGRID_DELTA)];
+        let world = server.world.as_ref().unwrap();
+        let (ox, oy, _, _) = world.cache_rect(25, 20, world.viewport());
+        assert_eq!(&map[..6], &[ox as u8, 0, oy as u8, 0, 0, 0]);
+        assert_eq!(server.clients[0].cache_centre, Some((25, 20, 0)));
+        // The next step is back inside the slack around the new centre.
+        assert!(server.apply_moved_to(conn, 900, (26, 20, 0), 4));
+        server.poll(Duration::ZERO).unwrap();
+        assert!(!types(&a.read_until(S2C_WORLDSTATE)).contains(&S2C_MAPGRID_DELTA));
     }
 
     fn anim_input(object: u32, steps: &[(u64, &[u8], &[u8])]) -> super::super::animate::AnimInput {

@@ -176,7 +176,7 @@ pub struct WireWorld {
     /// The eye's `glide_size` (TG: 8.0, minimal world: 0.0).
     pub glide_size: f32,
     /// The mob's `sight` mask (minimal world: 0, stock TG: 0x3c).
-    pub sight: u8,
+    pub sight: u32,
     /// The mob's `see_in_dark`, the vision block's first payload byte.
     pub see_in_dark: u8,
     /// The mob's `see_invisible`, the vision block's second payload byte.
@@ -194,12 +194,142 @@ pub struct EyeState {
     pub eye_flags: u32,
     pub see_in_dark: u8,
     pub see_invisible: u8,
-    pub sight: u8,
+    /// `client.mob`'s sight word: `sight` (0..=65535) in the low 16 bits,
+    /// `see_infrared` at bit 16.
+    pub sight: u32,
     pub view_mode: u8,
     pub glide_size: f32,
     /// `client.pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`: the vision block's
     /// view offset (sub 0x10 carries x/y, sub 0x20 all four).
     pub pixel: [i16; 4],
+}
+
+/// What the engine last sent one client in the vision part of `0x0007`
+/// (flag 0x20 and the 0x80 sub-block). DD keeps this per link and diffs the
+/// client's mob against it on every map tick, so a mid-session change of
+/// `sight`, `see_in_dark`, `see_invisible` or `client.pixel_*` goes out in the
+/// next `0x0007`, with or without movement (byond-re 101e4d00, reset in
+/// ClearLink 101c7f60). A new mob does not reset it; its values are diffed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisionSent {
+    sight: u32,
+    see_in_dark: u8,
+    see_invisible: u8,
+    /// `None` until the first frame: a new link marks the pixel offset dirty.
+    pixel: Option<[i16; 4]>,
+    /// Force bits a fresh link sets: 1 sight, 2 see_in_dark, 4 see_invisible.
+    force: u8,
+}
+
+impl Default for VisionSent {
+    fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+impl VisionSent {
+    /// The state of a new link: sight 0, see_in_dark 2, see_invisible 0, with
+    /// all three forced so the first frame carries each of them.
+    pub fn fresh() -> Self {
+        Self { sight: 0, see_in_dark: 2, see_invisible: 0, pixel: None, force: 7 }
+    }
+
+    /// The fields of `eye` the next `0x0007` must carry.
+    pub fn delta(&self, eye: &EyeState) -> VisionDelta {
+        VisionDelta {
+            sight: (self.force & 1 != 0 || self.sight != eye.sight).then_some(eye.sight),
+            see_in_dark: (self.force & 2 != 0 || self.see_in_dark != eye.see_in_dark)
+                .then_some(eye.see_in_dark),
+            see_invisible: (self.force & 4 != 0 || self.see_invisible != eye.see_invisible)
+                .then_some(eye.see_invisible),
+            pixel: (self.pixel != Some(eye.pixel)).then_some(eye.pixel),
+            bounds: false,
+        }
+    }
+
+    /// Record that `delta` went out.
+    pub fn commit(&mut self, delta: &VisionDelta) {
+        if let Some(sight) = delta.sight {
+            self.sight = sight;
+            self.force &= !1;
+        }
+        if let Some(v) = delta.see_in_dark {
+            self.see_in_dark = v;
+            self.force &= !2;
+        }
+        if let Some(v) = delta.see_invisible {
+            self.see_invisible = v;
+            self.force &= !4;
+        }
+        if let Some(pixel) = delta.pixel {
+            self.pixel = Some(pixel);
+        }
+    }
+}
+
+/// The vision fields one `0x0007` carries; `None` leaves a field out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VisionDelta {
+    /// Flag 0x20 (u8) below 0x100, else sub 0x04 (u32).
+    pub sight: Option<u32>,
+    /// Sub 0x01.
+    pub see_in_dark: Option<u8>,
+    /// Sub 0x02.
+    pub see_invisible: Option<u8>,
+    /// Subs 0x10 (x, y) and 0x20 (x, y, w, z).
+    pub pixel: Option<[i16; 4]>,
+    /// Sub 0x40, the eye bounds; only in a frame with the eye block.
+    pub bounds: bool,
+}
+
+impl VisionDelta {
+    pub fn is_empty(&self) -> bool {
+        self.sight.is_none() && self.see_in_dark.is_none() && self.see_invisible.is_none()
+            && self.pixel.is_none() && !self.bounds
+    }
+
+    /// The `0x0007` flag bits this delta adds (0x20, 0x80).
+    fn flags(&self) -> u8 {
+        let narrow = self.sight.is_some_and(|s| s < 0x100);
+        (if narrow { 0x20 } else { 0 }) | (if self.sub() != 0 { 0x80 } else { 0 })
+    }
+
+    fn sub(&self) -> u8 {
+        let wide = self.sight.is_some_and(|s| s >= 0x100);
+        let mut sub = 0;
+        if self.see_in_dark.is_some() { sub |= 0x01; }
+        if self.see_invisible.is_some() { sub |= 0x02; }
+        if wide { sub |= 0x04; }
+        if self.pixel.is_some() { sub |= 0x30; }
+        if self.bounds { sub |= 0x40; }
+        sub
+    }
+
+    /// Flag 0x20's payload: the sight byte, when it fits one.
+    fn write_sight(&self, w: &mut Writer) {
+        if let Some(sight) = self.sight.filter(|&s| s < 0x100) {
+            w.u8(sight as u8);
+        }
+    }
+
+    /// The 0x80 sub-block, `bounds` being the eye bounds' far corner.
+    fn write_sub(&self, w: &mut Writer, bounds: (u16, u16)) {
+        let sub = self.sub();
+        if sub == 0 {
+            return;
+        }
+        w.u8(sub);
+        if let Some(v) = self.see_in_dark { w.u8(v); }
+        if let Some(v) = self.see_invisible { w.u8(v); }
+        if let Some(sight) = self.sight.filter(|&s| s >= 0x100) { w.u32le(sight); }
+        if let Some([px, py, pw, pz]) = self.pixel {
+            w.u16le(px as u16).u16le(py as u16);
+            w.u16le(px as u16).u16le(py as u16).u16le(pw as u16).u16le(pz as u16);
+        }
+        if self.bounds {
+            w.u16le(0).u16le(0).u16le(bounds.0).u16le(bounds.1);
+        }
+    }
 }
 
 /// One live `/client/screen` entry, ready for an `0x0076` record.
@@ -717,16 +847,38 @@ pub fn eye_state_for_vm(vm: &Vm<'_>, id: u32, view_mode: u8) -> Option<EyeState>
     if slot.class_id == crate::runtime::DELETED_CLASS {
         return None;
     }
+    drop(objects);
+    let vision = live_vision(vm, id);
     Some(EyeState {
         eye_flags: eye_flags(vm, id),
-        see_in_dark: eye_number(vm, id, "see_in_dark", 2.0) as u8,
-        see_invisible: eye_number(vm, id, "see_invisible", 0.0) as u8,
-        sight: eye_number(vm, id, "sight", 0.0) as u8,
+        see_in_dark: vision.see_in_dark,
+        see_invisible: vision.see_invisible,
+        sight: vision.sight,
         view_mode,
         glide_size: eye_number(vm, id, "glide_size", 0.0),
         // The caller fills the bound client's offset.
         pixel: [0; 4],
     })
+}
+
+/// The live vision values of `client.mob` as the engine stores them: `sight`
+/// clamped to 0..=65535 and truncated, with `see_infrared` as bit 16;
+/// `see_in_dark` and `see_invisible` clamped to 0..=255 and truncated
+/// (byond-re: the mob var writer 10175b20, FloatTou1c 1024ba50).
+pub struct LiveVision {
+    pub sight: u32,
+    pub see_in_dark: u8,
+    pub see_invisible: u8,
+}
+
+pub fn live_vision(vm: &Vm<'_>, mob: u32) -> LiveVision {
+    let vars = vm.mob_vision_vars(mob);
+    let clamp = |v: f32, max: f32| if v.is_finite() { v.clamp(0.0, max) as u32 } else if v > 0.0 { max as u32 } else { 0 };
+    LiveVision {
+        sight: clamp(vars.sight, 65535.0) | if vars.see_infrared != 0.0 { 0x1_0000 } else { 0 },
+        see_in_dark: clamp(vars.see_in_dark, 255.0) as u8,
+        see_invisible: clamp(vars.see_invisible, 255.0) as u8,
+    }
 }
 
 fn text_any(vm: &Vm<'_>, id: u32, name: &str) -> String {
@@ -2117,21 +2269,9 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         } else {
             0.0
         },
-        sight: if player.object_id != 0 {
-            eye_number(vm, player.object_id, "sight", 0.0) as u8
-        } else {
-            0
-        },
-        see_in_dark: if player.object_id != 0 {
-            eye_number(vm, player.object_id, "see_in_dark", 2.0) as u8
-        } else {
-            2
-        },
-        see_invisible: if player.object_id != 0 {
-            eye_number(vm, player.object_id, "see_invisible", 0.0) as u8
-        } else {
-            0
-        },
+        sight: if player.object_id != 0 { live_vision(vm, player.object_id).sight } else { 0 },
+        see_in_dark: if player.object_id != 0 { live_vision(vm, player.object_id).see_in_dark } else { 2 },
+        see_invisible: if player.object_id != 0 { live_vision(vm, player.object_id).see_invisible } else { 0 },
         eye_flags: player_flags,
         layered_appids: builder.layered_values,
     }
@@ -2603,6 +2743,60 @@ impl WireWorld {
         )
     }
 
+    /// The cells of the cache centred on `(x, y)` that a client holding the
+    /// cache at `old` (its origin) does not have, in wire order. The client
+    /// keeps the overlap and drops the rest by geometry.
+    pub fn cache_gain(&self, x: u16, y: u16, view: Viewport, old: (u16, u16)) -> Vec<(u16, u16)> {
+        let (ox, oy) = self.origin(x, y, view);
+        let (cache_w, cache_h) = view.cache();
+        let kept = |cx: u16, cy: u16| {
+            cx >= old.0 && u32::from(cx - old.0) < u32::from(cache_w)
+                && cy >= old.1 && u32::from(cy - old.1) < u32::from(cache_h)
+        };
+        self.footprint(ox, oy, view).into_iter().filter(|&(cx, cy)| !kept(cx, cy)).collect()
+    }
+
+    /// `0x0014` for a cache recentred on `(x, y)` from origin `old`, and the
+    /// `0x0020` that follows it, over the same new cells. DD sends this when
+    /// the view centre drifts more than 4 tiles from where the cache was last
+    /// centred on the same z (byond-re 101e3f60 recentre test, 101dc390 turf
+    /// message).
+    pub fn cache_delta_bodies(&self, x: u16, y: u16, z: u16, view: Viewport, old: (u16, u16)) -> (Vec<u8>, Vec<u8>) {
+        let (ox, oy) = self.origin(x, y, view);
+        let cells = self.cache_gain(x, y, view, old);
+        let mut map = Writer::with_capacity(cells.len() * 5 + 8);
+        map.u16le(ox).u16le(oy).u16le(z);
+        let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.turf_appid(cx, cy, z)).collect();
+        encode_rle(&mut map, &ids);
+        let mut areas = Writer::with_capacity(cells.len() * 5 + 16);
+        let ids: Vec<u32> = cells.iter().map(|&(cx, cy)| self.area_index(cx, cy, z)).collect();
+        encode_rle(&mut areas, &ids);
+        areas.u16le(self.area_appids.len().min(0xffff) as u16);
+        for &(area_id, appid) in &self.area_appids {
+            areas.u32le(area_id).u32le(appid);
+        }
+        (map.into_vec(), areas.into_vec())
+    }
+
+    /// Turf and area appids the given cells reference.
+    pub fn cell_appids(&self, cells: &[(u16, u16)], z: u16) -> (Vec<u32>, Vec<u32>) {
+        let binds: HashMap<u32, u32> = self.area_appids.iter().copied().collect();
+        let mut turfs = Vec::new();
+        let mut areas = Vec::new();
+        for &(cx, cy) in cells {
+            turfs.push(self.turf_appid(cx, cy, z));
+            if let Some(&appid) = binds.get(&self.area_index(cx, cy, z)) {
+                areas.push(appid);
+            }
+        }
+        for list in [&mut turfs, &mut areas] {
+            list.sort_unstable();
+            list.dedup();
+            list.retain(|&id| id != 0xffff);
+        }
+        (turfs, areas)
+    }
+
     pub(crate) fn turf_appid(&self, x: u16, y: u16, z: u16) -> u32 {
         if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
@@ -3010,9 +3204,10 @@ impl WireWorld {
         z: u16,
         me: SelfRec,
         state: &EyeState,
+        delta: &VisionDelta,
     ) -> Vec<u8> {
         let mut w = Writer::with_capacity(62);
-        w.u8(0x0b);
+        w.u8(0x0b | delta.flags());
         w.u16le(x).u16le(x);
         w.u8(1).u8(state.view_mode);
         // The teleport eye block keeps sight enabled even when the live
@@ -3023,6 +3218,9 @@ impl WireWorld {
         // flags&0x08: the view's left origin tile.
         let view_span = self.view_w.saturating_add(2);
         w.u16le(x.saturating_sub((view_span.saturating_sub(1)) / 2));
+        delta.write_sight(&mut w);
+        let bounds = (self.width.saturating_sub(1), self.height.saturating_sub(1));
+        delta.write_sub(&mut w, bounds);
         w.u8(0); // new
         w.u8(1);
         w.u32le(me.reference).u16le(me.key).u16le(x).u16le(y).u16le(z);
@@ -3133,7 +3331,18 @@ impl WireWorld {
         view: Viewport,
         eye: &EyeState,
     ) -> Vec<u8> {
-        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self())
+        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self(), &Self::test_delta(eye, initial))
+    }
+
+    /// The vision delta a fresh link sends first (initial) or a frame with no
+    /// vision change carries (movement).
+    #[cfg(test)]
+    pub fn test_delta(eye: &EyeState, initial: bool) -> VisionDelta {
+        if initial {
+            VisionDelta { bounds: true, ..VisionSent::fresh().delta(eye) }
+        } else {
+            VisionDelta::default()
+        }
     }
 
     /// `0x0007` for one live client: its own mob record is `me`, the ref and key
@@ -3148,8 +3357,25 @@ impl WireWorld {
         view: Viewport,
         eye: &EyeState,
         me: SelfRec,
+        delta: &VisionDelta,
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me)
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me, delta)
+    }
+
+    /// A `0x0007` that carries only a vision change (flags 0x01 plus 0x20/0x80,
+    /// no eye block): DD sends one on the next map tick after `sight`,
+    /// `see_in_dark`, `see_invisible` or `client.pixel_*` changes while the
+    /// eye stays put (byond-re 101e4d00). The object arrays are empty.
+    pub fn vision_body(delta: &VisionDelta) -> Vec<u8> {
+        let delta = VisionDelta { bounds: false, ..*delta };
+        let mut w = Writer::with_capacity(32);
+        w.u8(0x01 | delta.flags());
+        delta.write_sight(&mut w);
+        delta.write_sub(&mut w, (0, 0));
+        for _ in 0..11 {
+            w.u8(0);
+        }
+        w.into_vec()
     }
 
     /// The eye's position as `0x0007` reports it. A map too small to scroll
@@ -3190,7 +3416,8 @@ impl WireWorld {
         initial: bool,
         eye: (u16, u16),
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &self.eye_state(), self.preview_self())
+        let state = self.eye_state();
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &state, self.preview_self(), &Self::test_delta(&state, initial))
     }
 
     /// As `worldstate_body_at`, for a runtime-negotiated viewport and with the
@@ -3206,6 +3433,7 @@ impl WireWorld {
         view: Viewport,
         state: &EyeState,
         me: SelfRec,
+        delta: &VisionDelta,
     ) -> Vec<u8> {
         // The initial frame carries the player's base appearance (7), while a
         // movement frame carries the directional one (6/8/9/10).
@@ -3214,14 +3442,15 @@ impl WireWorld {
         // Flag bits: 0x02 X axis, 0x04 Y axis, 0x06 eye block, 0x20 sight,
         // 0x40 DM value, 0x80 vision sub-block. The initial frame also carries
         // 0x08/0x10 (the view's origin tile) for a scrolling non-isometric map.
+        // 0x20 and 0x80 follow `delta`: what changed since the last frame.
         let scrolls = self.scrolls(view);
         let flags: u8 = if initial {
-            self.initial_worldstate_flags(x, y, view)
+            self.initial_worldstate_flags(x, y, view) & !0xa0
         } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 {
             0x05
         } else {
             0x03
-        };
+        } | delta.flags();
         w.u8(flags);
         if flags & 0x02 != 0 {
             w.u16le(x).u16le(eye.0);
@@ -3252,29 +3481,19 @@ impl WireWorld {
             w.u16le((oy.max(0) as u16).min(self.height.saturating_sub(height)));
 
         }
-        if flags & 0x20 != 0 {
-            w.u8(state.sight);
-        }
+        delta.write_sight(&mut w);
         if flags & 0x40 != 0 {
             // A DM list value: kind 4, then two refs, captured order (0, 1).
             w.u8(4).u32le(0).u32le(1);
         }
-        if flags & 0x80 != 0 {
-            w.u8(0x73);
-            w.u8(state.see_in_dark).u8(state.see_invisible);
-            // Sub 0x10: client.pixel_x/y; sub 0x20: client.pixel_x/y/w/z.
-            let [px, py, pw, pz] = state.pixel;
-            w.u16le(px as u16).u16le(py as u16);
-            w.u16le(px as u16).u16le(py as u16).u16le(pw as u16).u16le(pz as u16);
-            // Vision bounds: the last tile the camera may reach, or 0xffff when
-            // the whole map already fits the view.
-            let (bx, by) = if scrolls {
-                (self.width.saturating_sub(1), self.height.saturating_sub(1))
-            } else {
-                (0xffff, 0xffff)
-            };
-            w.u16le(0).u16le(0).u16le(bx).u16le(by);
-        }
+        // Vision bounds: the last tile the camera may reach, or 0xffff when
+        // the whole map already fits the view.
+        let bounds = if scrolls {
+            (self.width.saturating_sub(1), self.height.saturating_sub(1))
+        } else {
+            (0xffff, 0xffff)
+        };
+        delta.write_sub(&mut w, bounds);
         // Object arrays: only the player's record. The initial frame adds a
         // zeroed pixel record; movement frames carry only the four arrays.
         // Generation key of the player's mob record. Stock allocates the key
@@ -3931,7 +4150,7 @@ mod tests {
         let view = world.viewport();
         let eye = world.eye_state();
         let me = SelfRec { reference: 5, key: 9 };
-        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me);
+        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me, &VisionDelta::default());
         // The movement frame ends with new=0, then pos/bind/dir/appearance,
         // each one record naming the self ref and key.
         let record = [5u8, 0, 0, 0, 9, 0];
@@ -3966,6 +4185,99 @@ mod tests {
         let moving = world.worldstate_body_at(4, 5, 0, DIR_SOUTH, false, (4, 5));
         assert!(moving.windows(4).any(|w| w == 0x6020_0000u32.to_le_bytes()));
         assert!(!moving.windows(4).any(|w| w == 0x6020_0200u32.to_le_bytes()));
+    }
+
+    fn eye(sight: u32, see_in_dark: u8, see_invisible: u8) -> EyeState {
+        EyeState { sight, see_in_dark, see_invisible, ..EyeState::default() }
+    }
+
+    #[test]
+    fn a_fresh_link_sends_every_vision_field_and_then_only_changes() {
+        // DD's reset forces sight, see_in_dark and see_invisible into the first
+        // frame and marks the pixel offset dirty (101c7f60, 101e4d00).
+        let mut sent = VisionSent::fresh();
+        let lobby = eye(0x3c, 255, 60);
+        let first = sent.delta(&lobby);
+        assert_eq!((first.sight, first.see_in_dark, first.see_invisible), (Some(0x3c), Some(255), Some(60)));
+        assert_eq!(first.pixel, Some([0; 4]));
+        sent.commit(&first);
+        assert!(sent.delta(&lobby).is_empty());
+        // Values equal to the reset state still go out the first time.
+        let mut plain = VisionSent::fresh();
+        let d = plain.delta(&eye(0, 2, 0));
+        assert_eq!((d.sight, d.see_in_dark, d.see_invisible), (Some(0), Some(2), Some(0)));
+        plain.commit(&d);
+        // Joining: the human drops the lobby's SEE_TURFS|SEE_OBJS|SEE_MOBS and
+        // see_invisible; only the changed fields are carried.
+        let human = eye(0, 255, 25);
+        let d = sent.delta(&human);
+        assert_eq!((d.sight, d.see_in_dark, d.see_invisible, d.pixel), (Some(0), None, Some(25), None));
+        // flags 0x01|0x20|0x80, sight byte, sub 0x02, see_invisible, empty arrays.
+        let mut want = vec![0xa1, 0x00, 0x02, 25];
+        want.extend([0; 11]);
+        assert_eq!(WireWorld::vision_body(&d), want);
+    }
+
+    #[test]
+    fn sight_above_a_byte_goes_in_vision_sub_bit_4() {
+        // SEE_BLACKNESS (1 << 10) and see_infrared (bit 16) do not fit flag
+        // 0x20's byte: DD sends the whole word in sub 0x04 instead.
+        let d = VisionSent::fresh().delta(&eye(0x1_0400 | 0x3c, 2, 0));
+        let body = WireWorld::vision_body(&VisionDelta { pixel: None, ..d });
+        let mut want = vec![0x81, 0x07, 2, 0];
+        want.extend(0x1_043cu32.to_le_bytes());
+        want.extend([0; 11]);
+        assert_eq!(body, want);
+
+        let world = capture_world();
+        let state = eye(0x400, 2, 0);
+        let initial = VisionDelta { bounds: true, ..VisionSent::fresh().delta(&state) };
+        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, true, world.viewport(), &state, world.preview_self(), &initial);
+        assert_eq!(body[0] & 0xa0, 0x80, "no sight byte when sight is wide");
+        assert!(body.windows(5).any(|w| w == [0x77, 2, 0, 0x00, 0x04]));
+    }
+
+    #[test]
+    fn movement_frames_carry_changed_vision() {
+        let world = capture_world();
+        let state = eye(0x3c, 2, 0);
+        let d = VisionDelta { sight: Some(0x3c), ..VisionDelta::default() };
+        let body = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &d);
+        assert_eq!(body[0], 0x23);
+        let plain = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &VisionDelta::default());
+        // The sight byte sits right after the eye block and nothing else moves.
+        // [flags][x pair 4][eye block 22] then the sight byte.
+        let mut expect = plain.clone();
+        expect[0] = 0x23;
+        expect.insert(27, 0x3c);
+        assert_eq!(body, expect);
+    }
+
+    #[test]
+    fn a_recentred_cache_sends_only_the_cells_the_client_lacks() {
+        let mut world = capture_world();
+        world.width = 60;
+        world.height = 60;
+        world.turf_ids = vec![1; 3600];
+        world.turf_appids = (0..3600).collect();
+        world.turf_area_index = vec![0; 3600];
+        let view = world.viewport();
+        let (cache_w, cache_h) = view.cache();
+        let (ox, oy, _, _) = world.cache_rect(20, 20, view);
+        // Five tiles east: five new columns.
+        let cells = world.cache_gain(25, 20, view, (ox, oy));
+        assert_eq!(cells.len(), 5 * cache_h as usize);
+        let (nx, ny, _, _) = world.cache_rect(25, 20, view);
+        assert!(cells.iter().all(|&(x, y)| x >= ox + cache_w && x < nx + cache_w && y >= ny));
+        let (map, areas) = world.cache_delta_bodies(25, 20, 0, view, (ox, oy));
+        assert_eq!(&map[..6], &[nx as u8, 0, ny as u8, 0, 0, 0]);
+        // y-outer, x-inner: the first new cell is the top-left of the new strip.
+        assert_eq!(&map[6..10], &u32::from(cells[0].1 * 60 + cells[0].0).to_le_bytes());
+        assert_eq!(cells[0], (ox + cache_w, ny));
+        // The area grid is one run over the same cells, then the bindings.
+        assert!(areas.ends_with(&[1, 0, 0, 0, 0, 0, 1, 0, 0, 0]));
+        // A jump with nothing in common sends the whole new footprint.
+        assert_eq!(world.cache_gain(55, 55, view, (ox, oy)).len(), cache_w as usize * cache_h as usize);
     }
 
     #[test]
