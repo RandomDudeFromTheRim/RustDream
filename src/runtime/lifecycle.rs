@@ -1,0 +1,225 @@
+//! World shutdown, engine calls that may sleep, and the login verdicts the
+//! engine takes from DM procs.
+//!
+//! `del world`, `shutdown()` (opcode 0x05d, or 0x0b6 with a null address) and
+//! the built-in `world/Del` behind `..()` all ask for a shutdown. As on
+//! DreamDaemon the request is recorded and the calling proc carries on; the
+//! shutdown itself runs at the next scheduler pass: `world/Del` is called once,
+//! then the process ends (the serve loop closes its links first).
+//!
+//! The engine calls some procs and acts on their result (`world/IsBanned`,
+//! `client/New`). When such a proc sleeps, DreamDaemon waits for it and acts
+//! when it returns. `hook_suspended_call` tags the sleeping call; when the
+//! scheduler finishes it, the result is queued for `take_hook_results`.
+
+use super::state::*;
+use std::cell::{Cell, RefCell};
+
+#[derive(Default)]
+pub(crate) struct WorldLifecycle {
+    shutdown: Cell<bool>,
+    /// `world/Del` already ran for this shutdown.
+    del_ran: Cell<bool>,
+    /// The network serve loop ends the world itself (it closes links first).
+    serve_loop: Cell<bool>,
+    next_hook: Cell<u32>,
+    /// Engine calls that slept and have since returned: (hook id, result).
+    hook_results: RefCell<Vec<(u32, Val)>>,
+}
+
+/// What `world/IsBanned` decided for a login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BanVerdict {
+    Allow,
+    /// Refuse; the text, when present, follows "Banned by host: ".
+    Deny(Option<String>),
+}
+
+/// One entry of an `IsBanned` result list, as the verdict reads it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BanEntry {
+    pub(crate) truthy: bool,
+    /// The entry's text, when it is a string.
+    pub(crate) text: Option<String>,
+}
+
+/// The verdict for an `IsBanned` result: `truthy` is the result's truth and
+/// `entry` reads one entry of it when it is a list (None when it is not).
+/// A false result allows the login. A true one refuses it, unless it is a
+/// list whose `"Login"` entry is true. A refusing list's `"message"` entry
+/// (or, when that is false, its `"desc"` entry) is the text shown, when it
+/// is non-empty text.
+pub(crate) fn decide_ban(truthy: bool, entry: Option<&dyn Fn(&str) -> BanEntry>) -> BanVerdict {
+    if !truthy {
+        return BanVerdict::Allow;
+    }
+    let Some(entry) = entry else { return BanVerdict::Deny(None) };
+    if entry("Login").truthy {
+        return BanVerdict::Allow;
+    }
+    let mut message = entry("message");
+    if !message.truthy {
+        message = entry("desc");
+    }
+    BanVerdict::Deny(message.text.filter(|text| !text.is_empty()))
+}
+
+impl Vm<'_> {
+    /// Ask for a shutdown: idempotent, deferred to the next scheduler pass.
+    pub(crate) fn request_shutdown(&self) {
+        self.lifecycle.shutdown.set(true);
+    }
+
+    pub(crate) fn shutdown_pending(&self) -> bool {
+        self.lifecycle.shutdown.get()
+    }
+
+    /// Run `world/Del` for the pending shutdown, once. It may not hold the
+    /// shutdown up: a `world/Del` that sleeps is left behind (DD instead lets
+    /// it sleep for up to 30 seconds).
+    pub(crate) fn run_world_del(&self) {
+        if self.lifecycle.del_ran.replace(true) {
+            return;
+        }
+        let Some(proc) = self.world_proc("Del") else { return };
+        let suspended = self.suspended.replace(false);
+        if let Err(error) = self.call_as(proc, Vec::new(), 0, WORLD, Val::null()) {
+            eprintln!("world/Del error: {error}");
+        }
+        if self.suspended.get() {
+            eprintln!("[rustyond] world/Del slept; the shutdown does not wait for it (dd.exe waits up to 30 s)");
+        }
+        self.suspended.set(suspended);
+    }
+
+    /// The network serve loop takes over shutting down (`shutdown_pending`).
+    pub(crate) fn hand_shutdown_to_serve_loop(&self) {
+        self.lifecycle.serve_loop.set(true);
+    }
+
+    /// Headless runs end the process once the shutdown's `world/Del` ran.
+    /// The serve loop handles its own shutdown (it closes the links first).
+    pub(crate) fn finish_headless_shutdown(&self) {
+        if !self.shutdown_pending() || self.lifecycle.serve_loop.get() {
+            return;
+        }
+        self.run_world_del();
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(0);
+    }
+
+    /// Tag the call that just slept (the newest pending task's outermost
+    /// frame) so its return value is reported by `take_hook_results`.
+    pub(crate) fn hook_suspended_call(&self) -> Option<u32> {
+        let id = self.lifecycle.next_hook.get().wrapping_add(1);
+        self.lifecycle.next_hook.set(id);
+        let mut pending = self.pending.borrow_mut();
+        let frame = pending.last_mut().and_then(|task| task.frames.last_mut())?;
+        frame.hook = Some(id);
+        Some(id)
+    }
+
+    /// A hooked call slept again while resuming: its outermost frame is now the
+    /// newest task's last frame.
+    pub(crate) fn rehook_newest_task(&self, id: u32) {
+        let mut pending = self.pending.borrow_mut();
+        if let Some(frame) = pending.last_mut().and_then(|task| task.frames.last_mut()) {
+            frame.hook = Some(id);
+        }
+    }
+
+    pub(crate) fn deliver_hook(&self, id: u32, value: Val) {
+        self.lifecycle.hook_results.borrow_mut().push((id, value));
+    }
+
+    /// Hooked calls that returned since the previous call.
+    pub(crate) fn take_hook_results(&self) -> Vec<(u32, Val)> {
+        std::mem::take(&mut *self.lifecycle.hook_results.borrow_mut())
+    }
+
+    /// The built-in `/world` procs reached through `..()` or a call with no
+    /// DM override, where rustyond implements them.
+    pub(crate) fn world_builtin(&self, name: &str, src: Val, f: &Frame) -> Option<Result<Val, String>> {
+        if src != WORLD {
+            return None;
+        }
+        match name {
+            // Default action: shut the world down.
+            "Del" => {
+                self.request_shutdown();
+                Some(Ok(Val::null()))
+            }
+            "Reboot" => {
+                self.diagnose(
+                    f,
+                    "world/Reboot's default action (reload the world and reconnect clients) is not implemented; the world keeps running".to_owned(),
+                );
+                Some(Ok(Val::null()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The verdict for a `world/IsBanned` result (`decide_ban`).
+    pub(crate) fn ban_verdict(&self, result: Val) -> BanVerdict {
+        let entry = |key: &str| {
+            let key = Val { tag: 0x06, data: self.alloc_string(key.to_owned()) };
+            let value = self.lists().get(result.data, key).unwrap_or(Val::null());
+            BanEntry {
+                truthy: self.truthy(&value),
+                text: (value.tag == 0x06).then(|| self.string_of(value.data)),
+            }
+        };
+        let list = (result.tag == 0x28).then_some(&entry as &dyn Fn(&str) -> BanEntry);
+        decide_ban(self.truthy(&result), list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn verdict(entries: &[(&str, BanEntry)]) -> BanVerdict {
+        let map: HashMap<&str, BanEntry> = entries.iter().cloned().collect();
+        let entry = move |key: &str| map.get(key).cloned().unwrap_or_default();
+        decide_ban(true, Some(&entry))
+    }
+
+    fn text(s: &str) -> BanEntry {
+        BanEntry { truthy: !s.is_empty(), text: Some(s.to_owned()) }
+    }
+
+    fn num(n: f32) -> BanEntry {
+        BanEntry { truthy: n != 0.0, text: None }
+    }
+
+    #[test]
+    fn false_results_allow_and_true_non_lists_refuse_silently() {
+        // null, 0 and "" are false.
+        assert_eq!(decide_ban(false, None), BanVerdict::Allow);
+        // 1, "yes", an object: refused with no text.
+        assert_eq!(decide_ban(true, None), BanVerdict::Deny(None));
+    }
+
+    #[test]
+    fn list_login_entry_admits_a_banned_key() {
+        assert_eq!(verdict(&[("Login", num(1.0)), ("message", text("x"))]), BanVerdict::Allow);
+        // A false Login entry does not.
+        assert_eq!(verdict(&[("Login", num(0.0)), ("message", text("x"))]), BanVerdict::Deny(Some("x".into())));
+    }
+
+    #[test]
+    fn list_message_then_desc_is_the_shown_text() {
+        assert_eq!(verdict(&[("message", text("go away"))]), BanVerdict::Deny(Some("go away".into())));
+        assert_eq!(
+            verdict(&[("message", text("")), ("desc", text("from desc"))]),
+            BanVerdict::Deny(Some("from desc".into()))
+        );
+        // A non-text message shows nothing; an empty list refuses silently.
+        assert_eq!(verdict(&[("message", num(5.0))]), BanVerdict::Deny(None));
+        assert_eq!(verdict(&[]), BanVerdict::Deny(None));
+    }
+}

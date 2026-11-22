@@ -26,7 +26,7 @@ move it here.
 | `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |
 | `tools/scripts/dmref.py` | Looks up the DM reference. |
 | `tools/scripts/dmb_rewrite.py` | Rewrites a `.dmb` into another GEN / min-compatibility layout (514, 515, class compat 468..516), lossless or refused; `--show` prints the version-gated fields. Used by `run_diff.ps1 -DmbRewrite` and `tools/scripts/dmb_versions.py`. |
-| `tools/scripts/dmb_check.py` | Independent Python walk of a large-id 516 `.dmb` (all sections, with asserts), `--class PATH` field dump, `--exe` cross-check of `byond-dmb`'s section offsets. Checks `docs/dmb-format.md`. |
+| `tools/scripts/dmb_check.py` | Independent Python walk of a large-id 516 `.dmb` (all sections, with asserts), `--class PATH` field dump, `--string ID` string-table entry (the engine's fixed string ids, e.g. 5 = `Login`), `--exe` cross-check of `byond-dmb`'s section offsets. Checks `docs/dmb-format.md`. |
 
 ## Runtime switches (environment variables)
 

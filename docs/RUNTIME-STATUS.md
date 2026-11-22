@@ -63,8 +63,11 @@ VM:
 - `refcount()` doesn't count references held on outer frames' operand stacks. On worlds
   with 200k+ objects and lists it reuses a reachability snapshot until the snapshot is 20
   walk-times old, so it can be stale.
-- `/world/Reboot()` has no built-in behind `..()`, so a passed TG restart vote leaves the
-  world in its ending state instead of rebooting.
+- `/world/Reboot()` has no built-in behind `..()` (it prints a `[rustyond]` line), so a
+  passed TG restart vote leaves the world in its ending state instead of rebooting.
+- A `world/Del` run by `del world`/`shutdown()` that sleeps is not waited for (dd.exe
+  waits up to 30 s); `startup()` child worlds are not supported.
+- `world.Export`/`Import` are unimplemented.
 - `json_decode` is strict JSON: dd.exe also accepts comments, NaN/Infinity, unquoted and
   number keys and the `{"__number__":...}` form, decodes trailing text ("[1,2] x") as
   null, and words its parse errors differently ("Unknown value at x (character 1)").
@@ -102,10 +105,6 @@ VM:
   nothing, and `statpanel(panel)` is never the current panel.
 - `target << link(url)`, `ftp(file, name)` and `run(file)` send nothing: the wire layer has
   no message for them.
-- With `world.loop_checks` on (TG's default), a proc is switched to the background (it
-  prints dd.exe's "Infinite loop suspected" text and sleeps a tick) after 50M instructions
-  in one run; dd.exe's budget is a per-tick slice, so the point differs.
-- `shutdown()` (0x5d) is unimplemented.
 - `json_decode(T, flags)` ignores the flags.
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
 - byondapi (`call_ext("byond:…")`) isn't implemented.
@@ -154,9 +153,12 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
-  dd.exe gives a machine one stable key and, when a second connection uses a key, ends
-  the older one ("Another connection has been made using your login key"). Neither is
-  implemented.
+  When a second connection uses a ckey, rustyond ends the one with the older input
+  with `0x0000` reason 3 as dd.exe does ("Another connection has been made using your
+  login key"); the initial input tick of a link is unverified.
+- `world/Reboot()`'s built-in (s2c `0x001e`, recycled links, an in-process DMB reload)
+  and `world.Export` are missing; inbound world Topic (`0x0083`) answers number and text
+  results only, and what dd.exe sends for other results is not known.
 - TG's verb panel asks for `spawn_menu_atom_data.json` before its asset mapping arrives
   and gets a 404; not yet compared with dd.exe.
 - TG's first chat message per ckey has an empty `sequence` and fails to parse in the

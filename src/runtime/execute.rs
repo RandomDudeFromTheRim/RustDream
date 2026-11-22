@@ -1377,7 +1377,7 @@ impl<'a> Vm<'a> {
                             stack: stack.clone(),
                             f: f.clone(),
                             proc: self.cur_proc.get(),
-                            action: ResumeAction::None,
+                            action: ResumeAction::None, hook: None,
                         }],
                         wake,
                         winget: None,
@@ -1416,7 +1416,7 @@ impl<'a> Vm<'a> {
                                 stack: Vec::new(),
                                 f: spawned,
                                 proc: self.cur_proc.get(),
-                                action: ResumeAction::None,
+                                action: ResumeAction::None, hook: None,
                             }],
                             wake: self.now.get().saturating_add(ticks),
                             winget: None,
@@ -1545,6 +1545,9 @@ impl<'a> Vm<'a> {
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v;
                             f.flag = false;
+                        } else if let Some(result) = self.world_builtin(name, f.src, f) {
+                            out = result?;
+                            f.flag = self.truthy(&out);
                         } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
                             if self.suspended.get() {
@@ -4082,6 +4085,9 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     if v.tag == 0x29 {
                         self.delete_object(f, v, depth)?;
+                    } else if v == WORLD {
+                        // `del world` is ShutdownWorld: deferred, the proc carries on.
+                        self.request_shutdown();
                     } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
                         // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
                         // probe `worldfix`).
@@ -4370,7 +4376,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4409,7 +4415,7 @@ impl<'a> Vm<'a> {
                                     stack: stack.clone(),
                                     f: f.clone(),
                                     proc: self.cur_proc.get(),
-                                    action: ResumeAction::None,
+                                    action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX,
                                 winget: Some(req),
@@ -4448,7 +4454,7 @@ impl<'a> Vm<'a> {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
                                     stack: stack.clone(), f: f.clone(),
-                                    proc: self.cur_proc.get(), action: ResumeAction::None,
+                                    proc: self.cur_proc.get(), action: ResumeAction::None, hook: None,
                                 }],
                                 wake: u64::MAX, winget: None,
                                 prompt: Some(PromptWait {
@@ -4512,7 +4518,7 @@ impl<'a> Vm<'a> {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
                                         stack: stack.clone(), f: f.clone(),
-                                        proc: self.cur_proc.get(), action: ResumeAction::None,
+                                        proc: self.cur_proc.get(), action: ResumeAction::None, hook: None,
                                     }],
                                     wake: u64::MAX, winget: None,
                                     prompt: Some(PromptWait {
@@ -4675,6 +4681,19 @@ impl<'a> Vm<'a> {
                         std::cmp::Ordering::Equal => 0.0,
                         std::cmp::Ordering::Greater => 1.0,
                     }));
+                }
+                // shutdown(): DD's ShutdownWorld, deferred; the proc carries on.
+                0x5d => self.request_shutdown(),
+                // shutdown(addr, natural): a null address is this world.
+                0xb6 => {
+                    let _natural = stack.pop().unwrap_or_else(Val::null);
+                    let addr = stack.pop().unwrap_or_else(Val::null);
+                    if addr.tag == 0x00 {
+                        self.request_shutdown();
+                    } else {
+                        self.diagnose(f, "shutdown() of a child world: startup() worlds are not supported".to_owned());
+                    }
+                    stack.push(Val::null());
                 }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }

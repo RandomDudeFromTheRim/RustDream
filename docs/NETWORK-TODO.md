@@ -165,12 +165,53 @@ A login's computer id follows DD's key handler: the byte six from the end of
 the `0x001a` body codes the tail length, the tail holds a 16-byte machine
 digest, and the id is the resource CRC of the digest's lowercase hex (up to its
 last nonzero byte). The leading cstring is the connect URL's TopicData, never
-the key (`Server::login_topic`; not yet passed to `client/New`). With no hub,
-every player is `Guest-<computer id>`. Two clients on one machine therefore
-share one key, as on dd.exe; dd.exe then ends the older connection
-(`Login_KickDuplicateKey`), which rustyond does not do yet. A body without a
+the key; it is passed to `client/New(TopicData)`, and the built-in `client/New`
+calls `client/Topic` with it once the mob is bound. With no hub, every player is
+`Guest-<computer id>`. Two clients on one machine therefore share one key, as
+on dd.exe, and the second connection is resolved as `Login_KickDuplicateKey`
+does: links match on ckey, and since every rustyond key is a guest (equal login
+priority) the link whose latest input tick is not later than the other's gets
+`0x0000` reason 3 (a tie drops the newcomer). An older link that is ended has
+its `client/Del` run before the newcomer's `client/New`. Unverified: rustyond
+starts a link's input tick at its connect time; the annotation does not show
+the initial value, and two Guest clients on dd.exe have not been compared. A
+body without a
 valid guest check word is logged (dd.exe refuses a guest record with reason 6)
 but kept, because rustyond cannot tell a guest record from a member's.
+
+## World lifecycle on the wire
+
+With the VM serving, a login waits for `world/IsBanned(key, address,
+computer_id, "seeker")` before the link gets its config, skin and resource
+frames, as in DD's `CheckBans`; an `IsBanned` that sleeps is waited for (the
+engine hooks the suspended call and finishes the login when it returns). A
+refusal sends `0x00b6` "Banned by host: <message>" (when the result list has a
+`message`, or else a `desc`) and `0x0000` reason 10. Once `client/New`
+returns, however long it sleeps, a client with no mob gets `0x0000` reason 0
+and is deleted (`Link_FinishLogin`). New's return value is not read: dd.exe's
+check ignores it, so a `client/New` that calls `..()` and returns null keeps
+its client, despite the DM reference. A `0x0083` world Topic on a fresh link
+(TGS, status tools) calls `world/Topic(T, "ip[:port]", null, Keys)` (Keys is
+null unless flag 2 names a key) and gets `0x0083 [0x2a][f32]` or
+`[0x06][cstring]` back, also after a sleep. DD's per-IP limiter applies
+(`ServerRecordSrv2SrvMessage`: loopback and the world's own address exempt; 100
+messages within 5 s or 200 within 10 s ban the IP for the session and drop the
+link). A shutdown (`del world`, `shutdown()`) runs `world/Del` and closes every
+link.
+
+Unverified against dd.exe: the reply bytes (the reply callback is not
+decompiled; the format matches OpenDream and status tools), what DD sends for
+a null or object result (rustyond sends nothing and prints a `[rustyond]`
+line), and whether DD closes a topic link after replying (rustyond leaves it
+open, so idle topic links are not timed out). A login from an IP the limiter
+banned is logged but not refused (dd.exe treats it as a host ban).
+
+Still missing (re-queued as their own packages): `world/Reboot()`'s built-in
+(s2c `0x001e` to every link, the recycled-link re-handshake, and reloading the
+DMB in-process; `run()` has to keep the `Server` across a VM rebuild; `..()`
+prints a `[rustyond]` line and the world keeps running), `world.Export` to
+`byond://` and `http://`, `world.Import`, c2s `0x002a`, `0x0000` reasons 6-9,
+and the encrypted key tail of `0x0083`.
 
 ## Things that are correct but look wrong
 

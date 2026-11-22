@@ -11,6 +11,7 @@ mod errors;
 mod execute;
 mod filters;
 mod icons;
+mod lifecycle;
 mod lists;
 mod movement;
 mod native;
@@ -30,6 +31,7 @@ mod walk;
 
 pub(crate) use state::*;
 pub(crate) use lists::Assoc;
+pub(crate) use lifecycle::BanVerdict;
 pub(crate) use execute::{local_utc_offset_hours, params_decode};
 pub(crate) use text::ckey;
 pub(crate) use icons::IconStore;

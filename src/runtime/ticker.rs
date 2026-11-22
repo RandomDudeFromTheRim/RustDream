@@ -144,6 +144,7 @@ impl<'a> Vm<'a> {
                 f: f.clone(),
                 proc: self.cur_proc.get(),
                 action: ResumeAction::None,
+                hook: None,
             }],
             wake,
             winget: None,

@@ -4,6 +4,7 @@ mod binary;
 mod bytecode;
 mod commands;
 mod force_route;
+mod lifecycle;
 mod format;
 mod net;
 mod opcodes;
@@ -329,28 +330,18 @@ fn start_client(
         .or_else(|| vm.find_new_proc(client_class));
     // Without a DM `/client/New`, BYOND's built-in one still binds the mob and
     // calls its `Login()`.
+    // `client/New(TopicData)`: the connect URL's query, or null without one.
+    let topic_data = if login.topic.is_empty() { Val::null() } else { text(&login.topic) };
     let result = match new_proc {
-        Some(proc) => vm.call_as(proc, vec![Val::null()], 0, client, usr),
+        Some(proc) => vm.call_as(proc, vec![topic_data], 0, client, usr),
         None => {
             let mut frame = vm.standalone_frame(client, 0);
             frame.usr = usr;
-            vm.client_builtin("New", client, &[Val::null()], &frame, 0)
+            vm.client_builtin("New", client, &[topic_data], &frame, 0)
                 .unwrap_or(Ok(Val::null()))
         }
     };
-    let slept = vm.suspended.replace(false);
     match result {
-        // A null return refuses the connection (DM reference, client/New;
-        // DoEventNewLink). One that slept has not returned yet.
-        Ok(value) if value.tag == 0x00 && !slept => {
-            eprintln!("[net] /client/New returned null: refusing connection={} object={client_id}", login.connection);
-            vm.vm_clients.borrow_mut().retain(|&id| id != client_id);
-            if let Some(slot) = vm.objects.borrow_mut().get_mut(client_id as usize) {
-                slot.class_id = runtime::DELETED_CLASS;
-            }
-            // The caller binds the connection to this id and then drops it.
-            return Some(client_id);
-        }
         Ok(_) => eprintln!(
             "[net] /client/New started connection={} object={client_id}",
             login.connection
@@ -445,7 +436,7 @@ fn topic_ref_value(vm: &Vm<'_>, text: &str) -> Option<(Val, String)> {
 /// `?[0x...]command` wins; otherwise `src=[0x...]` in href_list is used. Those
 /// are the only two the engine reads (Client_CallTopic); `_src_` aliases are the
 /// world's own business (TG's `/client/Topic` handles them).
-fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
+pub(crate) fn topic_source_args(vm: &Vm<'_>, href: &str, href_list: Val) -> (Val, Val) {
     let mut hsrc = Val::null();
     let mut command = String::new();
     let leading = href.strip_prefix('?').unwrap_or(href);
@@ -3112,6 +3103,7 @@ fn run() {
             savefiles: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
+            lifecycle: Default::default(),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
@@ -3244,6 +3236,11 @@ fn run() {
                 // A client proc error is reported like a normal runtime error,
                 // not used to tear down the server.
                 vm.serve = true;
+                // Logins wait for world/IsBanned; a shutdown closes the links.
+                vm.hand_shutdown_to_serve_loop();
+                server.set_login_gate(true);
+                let serve_started = std::time::Instant::now();
+                let mut pending_logins = lifecycle::PendingLogins::default();
                 eprintln!("[net] listening on {addr}");
                 // Ticks run continuously while serving, as in dd.exe (`--ticks`
                 // is still accepted and changes nothing). The first snapshot is
@@ -3277,6 +3274,15 @@ fn run() {
                         eprintln!("[net] server error: {e}");
                         break;
                     }
+                    if vm.shutdown_pending() {
+                        lifecycle::shutdown_serve(&vm, &mut server);
+                        break;
+                    }
+                    // DD's tick counter runs on wall time (duplicate-key
+                    // resolution reads it).
+                    server.set_tick((serve_started.elapsed().as_secs_f64() * 10.0
+                        / f64::from(vm.world.tick_lag.get()).max(0.01)) as u64);
+                    lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins);
                     let work_started = std::time::Instant::now();
                     if last_tick.elapsed() >= tick_interval {
                         // dd.exe's tick: sleeping and spawned procs, then the
@@ -3324,8 +3330,10 @@ fn run() {
                             addr: "127.0.0.1:0".parse().unwrap(),
                             build: 516,
                             computer_id: "0".to_owned(),
+                            topic: String::new(),
                         };
                         let _ = start_client(&vm, &login, true, true);
+                        vm.suspended.set(false);
                         vm.drain();
                         flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
@@ -3334,16 +3342,33 @@ fn run() {
                     // Each login gets its own `/client` and its own mob. Bind the
                     // object before running New so winset/winget output reaches
                     // the connection that asked for it.
+                    // Logins whose sleeping IsBanned has returned go first.
+                    let mut admitted = pending_logins.poll(&vm, &mut server);
                     for login in server.take_logins() {
+                        match lifecycle::gate_login(&vm, &mut server, &login, &mut pending_logins) {
+                            lifecycle::Gate::Admit => admitted.push(login),
+                            lifecycle::Gate::Wait => {}
+                            lifecycle::Gate::Stop => {
+                                vm.drain();
+                                flush_outbound(&mut server, &vm);
+                            }
+                        }
+                    }
+                    for login in admitted {
                         let route_ready = vm.master_completed.get().is_some();
-                        let refused = |id: u32| vm.objects.borrow().get(id as usize)
-                            .is_some_and(|slot| slot.class_id == runtime::DELETED_CLASS);
-                        let started = start_client(&vm, &login, force_weird_route, route_ready);
-                        if let Some(client_id) = started.filter(|&id| refused(id)) {
-                            // `/client/New` returned null: drop the connection.
-                            server.bind_vm_client(login.connection, client_id);
-                            server.disconnect_vm_client(client_id);
-                        } else if let Some(client_id) = started {
+                        let started_client = start_client(&vm, &login, force_weird_route, route_ready);
+                        let new_slept = vm.suspended.replace(false);
+                        if let Some(client_id) = started_client {
+                            // DD checks the mob once New returns, however long it sleeps.
+                            if new_slept {
+                                pending_logins.watch_new(&vm, &login, client_id);
+                            } else if lifecycle::refuse_unbound_client(&vm, &mut server, &login, client_id) {
+                                vm.drain();
+                                flush_outbound(&mut server, &vm);
+                                continue;
+                            }
+                        }
+                        if let Some(client_id) = started_client {
                             if force_weird_route && !route_ready {
                                 let client = Val::object(client_id);
                                 if let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
@@ -3655,6 +3680,7 @@ fn run() {
             savefiles: RefCell::new(HashMap::new()),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
+            lifecycle: Default::default(),
             class_inits: class_inits.clone(),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),

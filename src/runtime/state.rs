@@ -1895,6 +1895,9 @@ pub(crate) struct Cont {
     pub(crate) f: Frame,
     pub(crate) proc: usize,
     pub(crate) action: ResumeAction,
+    /// Set on the outermost frame of an engine call that slept
+    /// (`runtime/lifecycle.rs`): its return value is reported under this id.
+    pub(crate) hook: Option<u32>,
 }
 
 /// The DM value an `input()`/`alert()` answer resolves to. Wire kinds 2/1/0
@@ -2128,6 +2131,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) last_savefile_slot: RefCell<Option<(u32, String, usize, usize)>>,
     /// `world.SetConfig` storage: config set -> parameter -> value.
     pub(crate) config_sets: RefCell<HashMap<String, HashMap<String, Val>>>,
+    /// Pending world shutdown (`runtime/lifecycle.rs`).
+    pub(crate) lifecycle: super::lifecycle::WorldLifecycle,
     pub(crate) class_inits: Vec<u32>,
     pub(crate) parents_rc: Rc<Vec<u32>>,
     /// Compiled appearance words from the DMB class table, for wire generation.
