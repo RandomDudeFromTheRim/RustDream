@@ -1441,8 +1441,19 @@ fn template(kind: u8, dir: u8) -> &'static [u8] {
     }
 }
 
+/// A run-time icon's ordinal in the clients' resource list, once the server
+/// has declared it (`Server::declare_vm_resources`).
+fn dynamic_icon_ordinal(vm: &Vm<'_>, value: Val) -> Option<u32> {
+    (value.tag == 0x0c && value.data & 0x8000_0000 != 0)
+        .then(|| vm.icon_store.client_ordinal(value.data))
+        .flatten()
+}
+
 fn icon_ordinal_for(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
-    let Some(value) = value else { return 0xffff };
+    let Some(value) = value.map(|value| vm.appearance_icon(value)) else { return 0xffff };
+    if let Some(ordinal) = dynamic_icon_ordinal(vm, value) {
+        return ordinal;
+    }
     if !matches!(value.tag, 0x0c | 0x27) {
         return 0xffff;
     }
@@ -2232,7 +2243,10 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
 
 /// Resolve a VM icon var to the ordinal used in a `0x0026` body.
 fn icon_ordinal_value(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
-    let Some(value) = value else { return 0xffff };
+    let Some(value) = value.map(|value| vm.appearance_icon(value)) else { return 0xffff };
+    if let Some(ordinal) = dynamic_icon_ordinal(vm, value) {
+        return ordinal;
+    }
     if !matches!(value.tag, 0x0c | 0x27) {
         return 0xffff;
     }

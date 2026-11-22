@@ -638,6 +638,7 @@ fn sync_client_views(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
+    server.declare_vm_resources(vm);
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
         if let Some(target) = client_view_target(vm, client_id) {
@@ -654,6 +655,7 @@ fn refresh_client_huds(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
+    server.declare_vm_resources(vm);
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
@@ -1059,6 +1061,7 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// only path that patches geometry after boot; it never rescans the VM into a
 /// full `WireWorld`.
 fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
+    server.declare_vm_resources(vm);
     let mutations = vm.take_map_mutations();
     if !mutations.is_empty() {
         let trace = net::trace("map");
@@ -3240,7 +3243,7 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
@@ -3470,6 +3473,18 @@ fn run() {
                     config.verb_frames.len()
                 );
                 let addr = config.listen;
+                // Run-time icons boot already put on the map join the login
+                // resource list, so the snapshot can name them.
+                for (id, data) in vm.icon_store.take_client_pending() {
+                    let mut file = net::server::ResourceFile::new("", data);
+                    file.kind = 3;
+                    let ordinal = config.resources.iter().position(|r| r.id == file.id)
+                        .unwrap_or_else(|| {
+                            config.resources.push(file);
+                            config.resources.len() - 1
+                        });
+                    vm.icon_store.set_client_ordinal(id, ordinal as u32);
+                }
                 let wire_resources = config.resources.clone();
                 let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
                 eprintln!(
@@ -3635,6 +3650,7 @@ fn run() {
                                     pending_force_routes.push((client, mob));
                                 }
                             }
+                            server.declare_vm_resources(&vm);
                             // Generate the HUD before releasing the world burst:
                             // `set_vm_player` can send it immediately. Its ids
                             // must continue the current world snapshot.
@@ -3846,7 +3862,7 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,

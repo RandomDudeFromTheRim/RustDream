@@ -323,6 +323,20 @@ pub(crate) struct IconStore<'a> {
     /// that distinction here without changing the cache entries themselves.
     pub(crate) resource_meta: RefCell<HashMap<u32, (usize, Vec<u8>)>>,
     pub(crate) icons: RefCell<Vec<Rc<Icon>>>,
+    /// Run-time icons appearances use, and what the clients know of them.
+    pub(crate) appearance: RefCell<AppearanceIcons>,
+}
+
+/// An `/icon` an appearance uses becomes a cache entry, one per distinct icon;
+/// the server declares each to the clients before an appearance names it.
+#[derive(Default)]
+pub(crate) struct AppearanceIcons {
+    /// Cache entries made for appearances, by the CRC of their bytes.
+    by_crc: HashMap<u32, Vec<u32>>,
+    /// Dynamic cache entries an appearance uses that no client list has yet.
+    pending: Vec<u32>,
+    /// Dynamic cache entry -> its ordinal in the clients' resource list.
+    ordinals: HashMap<u32, u32>,
 }
 
 impl IconStore<'_> {
@@ -370,6 +384,56 @@ impl IconStore<'_> {
             tag: 0x0c,
             data: data_id,
         }
+    }
+
+    /// The cache entry for an icon's DMI bytes, made once per distinct icon
+    /// (byondcore IconMath::SaveIcon reuses an existing entry for the same icon).
+    pub(crate) fn appearance_resource(&self, bytes: Vec<u8>, reference: Vec<u8>) -> Val {
+        let crc = crate::net::resource::res_id(&bytes);
+        let known = self.appearance.borrow().by_crc.get(&crc).and_then(|ids| {
+            ids.iter().copied().find(|&id| self.resource(id).is_some_and(|data| *data == bytes[..]))
+        });
+        if let Some(id) = known {
+            return Val { tag: 0x0c, data: id };
+        }
+        let len = reference.len();
+        let resource = self.cache_resource(String::new(), bytes);
+        self.set_resource_meta(resource.data, len, reference);
+        self.appearance.borrow_mut().by_crc.entry(crc).or_default().push(resource.data);
+        resource
+    }
+
+    /// Note that an appearance uses dynamic cache entry `id`, so the clients
+    /// must get it before that appearance.
+    pub(crate) fn want_on_client(&self, id: u32) {
+        if id & DYNAMIC_RESOURCE == 0 {
+            return;
+        }
+        let mut icons = self.appearance.borrow_mut();
+        if !icons.ordinals.contains_key(&id) && !icons.pending.contains(&id) {
+            icons.pending.push(id);
+        }
+    }
+
+    /// The dynamic cache entries waiting for a client ordinal, with their bytes.
+    pub(crate) fn take_client_pending(&self) -> Vec<(u32, Vec<u8>)> {
+        let pending = std::mem::take(&mut self.appearance.borrow_mut().pending);
+        pending.into_iter()
+            .filter_map(|id| Some((id, self.resource(id)?.into_owned())))
+            .collect()
+    }
+
+    pub(crate) fn set_client_ordinal(&self, id: u32, ordinal: u32) {
+        self.appearance.borrow_mut().ordinals.insert(id, ordinal);
+    }
+
+    /// The clients' resource-list ordinal of dynamic cache entry `id`.
+    pub(crate) fn client_ordinal(&self, id: u32) -> Option<u32> {
+        let ordinal = self.appearance.borrow().ordinals.get(&id).copied();
+        if ordinal.is_none() {
+            self.want_on_client(id);
+        }
+        ordinal
     }
 
     pub(crate) fn set_resource_meta(&self, id: u32, len: usize, hash: Vec<u8>) {
@@ -514,13 +578,48 @@ impl Icon {
             .find(|state| state.name == name && state.moving == moving)
     }
 
-    fn select(&self, name: &str, moving: bool, dir: i32, frame: usize) -> Result<Self, String> {
+    /// `icon(file, state, dir, frame, moving)`: the first state named `name` of
+    /// each movement flag, or of the flag `moving` gives (which is then cleared).
+    /// The kept states lose their name, so a later Blend pairs "" with ""
+    /// (byondcore extractIcon).
+    fn select(&self, name: &str, moving: Option<bool>, dir: i32, frame: usize) -> Result<Self, String> {
         // dd.exe does not runtime when `icon(file, state)` names a state the DMI
         // does not contain: it leaves the icon as the whole file. TG relies on
         // this for mask states that only exist in some icon revisions.
-        let Some(original) = self.state(name, moving) else {
+        if !self.states.iter().any(|state| state.name == name) {
             return Ok(self.clone());
+        }
+        let flags: &[bool] = match moving {
+            Some(moving) => if moving { &[true] } else { &[false] },
+            None => &[false, true],
         };
+        let mut kept: Vec<&State> = self.states.iter()
+            .filter(|state| state.name == name && flags.contains(&state.moving))
+            .collect();
+        let mut seen = Vec::new();
+        kept.retain(|state| if seen.contains(&state.moving) { false } else { seen.push(state.moving); true });
+        let mut states = Vec::new();
+        for original in kept {
+            // A state without that direction or frame is dropped.
+            let dir_index = DIRECTIONS.iter().position(|&value| value == dir);
+            if (dir != 0 && dir_index.is_none_or(|index| index >= original.directions))
+                || (frame != 0 && frame > original.frames)
+            {
+                continue;
+            }
+            let mut state = self.select_state(original, dir, frame)?;
+            state.moving = moving.is_none() && original.moving;
+            states.push(state);
+        }
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            states,
+            ref_state: Some(name.to_owned()),
+        })
+    }
+
+    fn select_state(&self, original: &State, dir: i32, frame: usize) -> Result<State, String> {
         let mut state = State::new(String::new());
         state.frames = if frame == 0 { original.frames } else { 1 };
         state.directions = if dir == 0 { original.directions } else { 1 };
@@ -541,53 +640,236 @@ impl Icon {
                 );
             }
         }
-        Ok(Self {
-            width: self.width,
-            height: self.height,
-            states: vec![state],
-            ref_state: Some(original.name.clone()),
-        })
+        Ok(state)
     }
 }
 
-fn blend_pixel(dst: Pixel, src: Pixel, mode: u8) -> Pixel {
-    let a = u32::from(dst[3]);
-    let b = u32::from(src[3]);
-    if mode == 6 {
-        return blend_pixel(src, dst, 3);
+
+/// The engine's alpha table: `a * b / 255`, rounded half up (byondcore
+/// InitAlphaTable). Every icon-with-icon blend scales channels through it.
+fn alpha_mul(a: u8, b: u8) -> u8 {
+    ((f32::from(b) * (f32::from(a) / 255.0) + 0.5) as u32).min(255) as u8
+}
+
+/// The per-pixel operation of an icon-with-icon `Blend`. DM's `ICON_AND` is the
+/// same operation as `ICON_ADD` (byondcore: one function serves both).
+#[derive(Clone, Copy)]
+enum IconOp {
+    Add,
+    Subtract,
+    Multiply,
+    Or,
+    Overlay,
+    Underlay,
+}
+
+impl IconOp {
+    /// DM's `ICON_*` function number. Anything else leaves the icon unchanged.
+    fn from_function(function: u8) -> Option<Self> {
+        Some(match function {
+            0 | 4 => Self::Add,
+            1 => Self::Subtract,
+            2 => Self::Multiply,
+            3 => Self::Overlay,
+            5 => Self::Or,
+            6 => Self::Underlay,
+            _ => return None,
+        })
     }
-    let intersection = (a * b / 255) as u8;
-    let union = (a + b - u32::from(intersection)) as u8;
-    let mut out = [
-        0,
-        0,
-        0,
-        if matches!(mode, 3 | 5) {
-            union
-        } else {
-            intersection
-        },
-    ];
-    // ICON_OVERLAY and ICON_OR pass the other pixel through where one side is
-    // transparent (dd.exe, tests/probes_diff/iconops).
-    if matches!(mode, 3 | 5) {
-        if a == 0 {
-            return src;
+
+    /// Blending with a colour `c` (byondcore addIconCol, subIconCol,
+    /// multIconCol, orIconCol, overlayIconCol, underlayIconCol). Add, subtract
+    /// and multiply change every pixel's colour and scale its alpha by the
+    /// colour's, and a fully transparent colour clears the icon; the other three
+    /// treat the colour as a solid icon of that colour.
+    fn apply_color(self, s: &mut Pixel, c: Pixel) {
+        match self {
+            Self::Add | Self::Subtract | Self::Multiply => {
+                if c[3] == 0 {
+                    *s = [0, 0, 0, 0];
+                    return;
+                }
+                for i in 0..3 {
+                    s[i] = match self {
+                        Self::Add => s[i].saturating_add(c[i]),
+                        Self::Subtract => s[i].saturating_sub(c[i]),
+                        _ => alpha_mul(s[i], c[i]),
+                    };
+                }
+                s[3] = alpha_mul(c[3], s[3]);
+            }
+            _ => self.apply(s, c),
         }
-        if b == 0 {
-            return dst;
+    }
+
+    /// `s` is the blended icon's pixel, `m` the other icon's.
+    fn apply(self, s: &mut Pixel, m: Pixel) {
+        let add = |a: u8, b: u8| a.saturating_add(b);
+        let inverse = |a: u8, b: u8| 255 - alpha_mul(255 - a, 255 - b);
+        match self {
+            Self::Add | Self::Subtract | Self::Multiply => {
+                // Transparent pixels stay; where the other icon is
+                // transparent the result is its (transparent) pixel.
+                if s[3] == 0 {
+                    return;
+                }
+                if m[3] == 0 {
+                    *s = m;
+                    return;
+                }
+                for i in 0..3 {
+                    s[i] = match self {
+                        Self::Add => add(s[i], m[i]),
+                        Self::Subtract => s[i].saturating_sub(m[i]),
+                        _ => alpha_mul(s[i], m[i]),
+                    };
+                }
+                s[3] = alpha_mul(s[3], m[3]);
+            }
+            Self::Or => {
+                if m[3] == 0 {
+                    return;
+                }
+                if s[3] == 0 {
+                    *s = m;
+                    return;
+                }
+                for i in 0..3 {
+                    s[i] = add(s[i], m[i]);
+                }
+                s[3] = inverse(s[3], m[3]);
+            }
+            Self::Overlay => {
+                if m[3] == 0 {
+                    return;
+                }
+                if s[3] == 0 || m[3] == 255 {
+                    *s = m;
+                    return;
+                }
+                let a = m[3];
+                for i in 0..3 {
+                    s[i] = add(alpha_mul(255 - a, s[i]), alpha_mul(a, m[i]));
+                }
+                s[3] = inverse(a, s[3]);
+            }
+            Self::Underlay => {
+                if s[3] == 0 {
+                    *s = m;
+                    return;
+                }
+                if m[3] == 0 || s[3] == 255 {
+                    return;
+                }
+                let a = s[3];
+                for i in 0..3 {
+                    s[i] = add(alpha_mul(a, s[i]), alpha_mul(255 - a, m[i]));
+                }
+                s[3] = inverse(a, m[3]);
+            }
         }
     }
-    for i in 0..3 {
-        out[i] = match mode {
-            0 | 4 | 5 => dst[i].saturating_add(src[i]),
-            1 => dst[i].saturating_sub(src[i]),
-            2 => ((u32::from(dst[i]) * u32::from(src[i]) + 127) / 255) as u8,
-            3 => ((u32::from(dst[i]) * (255 - b) + u32::from(src[i]) * b + 127) / 255) as u8,
-            _ => unreachable!(),
-        };
+}
+
+/// The other icon's state a blended state pairs with: the last state scanned
+/// decides. A state with the same movement flag and name ends the scan; one with
+/// the same flag but another name clears the choice (remembering it when it is
+/// unnamed); one with the other flag becomes the choice. With no choice left the
+/// last unnamed same-flag state is used, else the first state (byondcore
+/// FUN_10095880).
+fn paired_state<'s>(states: &'s [State], state: &State) -> Option<&'s State> {
+    let mut chosen = None;
+    let mut unnamed = None;
+    for other in states {
+        chosen = Some(other);
+        if other.moving == state.moving {
+            if other.name == state.name {
+                break;
+            }
+            chosen = None;
+            if other.name.is_empty() {
+                unnamed = Some(other);
+            }
+        }
     }
-    out
+    chosen.or(unnamed).or_else(|| states.first())
+}
+
+/// Give `state` at least `dirs` directions and `frames` frames. New directions
+/// copy each frame's first direction; new frames repeat the existing ones in
+/// order (byondcore FUN_10095880).
+fn grow_state(state: &mut State, dirs: usize, frames: usize) {
+    let (old_dirs, old_frames) = (state.directions, state.frames);
+    let (dirs, frames) = (dirs.max(old_dirs), frames.max(old_frames));
+    if (dirs, frames) == (old_dirs, old_frames) || state.tiles.len() < old_dirs * old_frames {
+        return;
+    }
+    let mut tiles = Vec::with_capacity(dirs * frames);
+    for frame in 0..frames {
+        let from = frame % old_frames;
+        for dir in 0..dirs {
+            let dir = if dir < old_dirs { dir } else { 0 };
+            tiles.push(state.tiles[from * old_dirs + dir].clone());
+        }
+    }
+    if frames > old_frames {
+        let delays: Vec<String> = state.delay.as_deref()
+            .map(|delay| delay.split(',').map(str::to_owned).collect())
+            .unwrap_or_default();
+        state.delay = (!delays.is_empty()).then(|| {
+            (0..frames).map(|f| delays[f % delays.len()].as_str()).collect::<Vec<_>>().join(",")
+        });
+    }
+    state.tiles = tiles;
+    state.directions = dirs;
+    state.frames = frames;
+}
+
+/// `base.Blend(other, function, x, y)` with an icon operand. Each state of
+/// `base` pairs with one state of `other` (`paired_state`) and is first grown to
+/// that state's directions and frames. Frame f takes the other state's frame
+/// f mod its frame count, direction d its direction d (its first one when it
+/// has fewer). The other icon's lower-left pixel lands at 0-based column `x`,
+/// row `y` from the bottom; it is clipped, never scaled, and pixels outside it
+/// are untouched (byondcore FUN_10095880). `op` None blends nothing.
+fn blend_icons(base: &mut Icon, other: &Icon, op: Option<IconOp>, x: i64, y: i64) {
+    if other.states.is_empty() {
+        return;
+    }
+    let (width, height) = (base.width, base.height);
+    for state in &mut base.states {
+        let Some(mask) = paired_state(&other.states, state) else { continue };
+        if state.directions < mask.directions || state.frames < mask.frames {
+            grow_state(state, mask.directions, mask.frames);
+        }
+        let Some(op) = op else { continue };
+        for frame in 0..state.frames {
+            let mask_frame = frame % mask.frames.max(1);
+            for dir in 0..state.directions {
+                let mask_dir = if dir < mask.directions { dir } else { 0 };
+                let Some(overlay) = mask.tiles.get(mask_frame * mask.directions + mask_dir) else {
+                    continue;
+                };
+                let Some(pixels) = state.tiles.get_mut(frame * state.directions + dir) else {
+                    continue;
+                };
+                for sy in 0..other.height {
+                    let dy = y + sy as i64;
+                    if !(0..height as i64).contains(&dy) {
+                        continue;
+                    }
+                    for sx in 0..other.width {
+                        let dx = x + sx as i64;
+                        if !(0..width as i64).contains(&dx) {
+                            continue;
+                        }
+                        let m = overlay[(other.height - sy - 1) * other.width + sx];
+                        op.apply(&mut pixels[(height - dy as usize - 1) * width + dx as usize], m);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The parameters of `image()` and `new /image()`, in order.
@@ -741,6 +1023,7 @@ impl Vm<'_> {
                 .ok_or_else(|| format!("bad arg name '{name}'"))?;
             values[slot] = Some(value);
         }
+        values[0] = values[0].map(|icon| self.appearance_icon(icon));
         Ok(values)
     }
 
@@ -904,7 +1187,7 @@ impl Vm<'_> {
         if arg(1).tag != 0 {
             icon = Rc::new(icon.select(
                 &self.render_val(&arg(1)),
-                self.truthy(&arg(4)),
+                (arg(4).tag != 0).then(|| self.truthy(&arg(4))),
                 arg(2).as_f32() as i32,
                 arg(3).as_f32() as usize,
             )?);
@@ -993,7 +1276,7 @@ impl Vm<'_> {
         x: Val,
         y: Val,
     ) -> Result<Val, String> {
-        let mode = if mode.tag == 0 { 3.0 } else { mode.as_f32() };
+        let mode = if mode.tag == 0 { 0.0 } else { mode.as_f32() };
         if !(0.0..=6.0).contains(&mode) || mode.fract() != 0.0 {
             return Err(format!("unsupported IconBlend mode {mode}"));
         }
@@ -1019,53 +1302,26 @@ impl Vm<'_> {
         } else {
             None
         };
-        let source = if color.is_none() {
-            Some(self.read_icon(source)?)
-        } else {
-            None
-        };
-        let (x, y) = (
-            i64::from(x.as_f32() as i32) - 1,
-            i64::from(y.as_f32() as i32) - 1,
-        );
-        for state in &mut base.states {
-            for (index, pixels) in state.tiles.iter_mut().enumerate() {
-                if let Some(color) = color {
-                    for pixel in pixels {
-                        *pixel = blend_pixel(*pixel, color, mode as u8);
-                    }
-                    continue;
-                }
-                let source = source.as_ref().unwrap();
-                let Some(other) = source
-                    .state(&state.name, state.moving)
-                    .or_else(|| source.state("", false))
-                else {
-                    continue;
-                };
-                let dir = DIRECTIONS[index % state.directions];
-                let frame = index / state.directions % other.frames + 1;
-                let Some(overlay) = other.tile(dir, frame) else {
-                    continue;
-                };
-                for sy in 0..source.height {
-                    let dy = y + sy as i64;
-                    if !(0..base.height as i64).contains(&dy) {
-                        continue;
-                    }
-                    for sx in 0..source.width {
-                        let dx = x + sx as i64;
-                        if !(0..base.width as i64).contains(&dx) {
-                            continue;
+        if let Some(color) = color {
+            if let Some(op) = IconOp::from_function(mode as u8) {
+                for state in &mut base.states {
+                    for pixels in &mut state.tiles {
+                        for pixel in pixels {
+                            op.apply_color(pixel, color);
                         }
-                        let src = overlay[(source.height - sy - 1) * source.width + sx];
-                        let dst =
-                            &mut pixels[(base.height - dy as usize - 1) * base.width + dx as usize];
-                        *dst = blend_pixel(*dst, src, mode as u8);
                     }
                 }
             }
+            return Ok(self.store_icon(result));
         }
+        let source = self.read_icon(source)?;
+        // The opcode hands x and y over as 16-bit numbers; a missing one reads
+        // as 0 (`icon.Blend(I, f)` compiles to 0x0e0, which passes 1,1).
+        let (x, y) = (
+            i64::from(x.as_f32() as i32 as i16) - 1,
+            i64::from(y.as_f32() as i32 as i16) - 1,
+        );
+        blend_icons(base, &source, IconOp::from_function(mode as u8), x, y);
         Ok(self.store_icon(result))
     }
 
@@ -1449,15 +1705,26 @@ impl Vm<'_> {
         base
     }
 
-    /// A separate copy of an icon value's (or /icon object's) pixels, for a holder that
-    /// must not follow later in-place changes (`atom.icon = I`, iconproc T36).
-    pub(crate) fn icon_snapshot(&self, value: Val) -> Val {
-        let Some(slot) = self.icon_slot(value) else {
-            return value;
+    /// The value an appearance's `icon` keeps for `value`. An `/icon` is dumped
+    /// into the resource cache and the holder keeps that cache file, so later
+    /// changes to the /icon don't reach it and `A.icon == I` is false (DM
+    /// reference, atom icon var; byondcore IconMath::AddToCache). Every dynamic
+    /// cache file used this way is queued for the clients.
+    pub(crate) fn appearance_icon(&self, value: Val) -> Val {
+        let value = if value.tag == PIXELS || (value.tag == 0x29 && self.is_icon(value)) {
+            match (self.icon_file_bytes(value), self.icon_ref_bytes(value)) {
+                (Some(bytes), Some(reference)) => self.icon_store.appearance_resource(bytes, reference),
+                _ => return value,
+            }
+        } else {
+            value
         };
-        let pixels = self.icon_store.icons.borrow().get(slot as usize).cloned();
-        pixels.map_or(value, |pixels| self.store_icon(pixels))
+        if value.tag == 0x0c {
+            self.icon_store.want_on_client(value.data);
+        }
+        value
     }
+
 
     /// `Turn(angle, antialias)`: /icon/proc/Turn runs TurnOrFlipIcon mode 5, or mode 9
     /// with antialias set. dd.exe 516 gives the same pixels either way

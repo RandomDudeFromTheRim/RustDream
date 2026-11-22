@@ -79,8 +79,7 @@
 	return px(I)
 /proc/t18()
 	return "[blended(ICON_ADD, 1, 1)]|[blended(ICON_SUBTRACT, 1, 1)]"
-// ICON_OVERLAY and ICON_UNDERLAY of a translucent source: t23 and t37 keep the offsets
-// where every pixel agrees with dd.exe (docs/RUNTIME-STATUS.md, Known gaps).
+// ICON_OVERLAY and ICON_UNDERLAY of a translucent source (t37 and t40 cover more offsets).
 /proc/t19()
 	return "[blended(ICON_MULTIPLY, 1, 1)]"
 /proc/t20()
@@ -201,9 +200,7 @@
 	A.Scale(2, 2)
 	return "[px(icon(O.icon)) == before]:[px(icon(O.icon))]"
 
-// ICON_OVERLAY and ICON_UNDERLAY of a translucent icon over translucent pixels, at the
-// offsets where every pixel matches. Other offsets still differ by one step in a few
-// channels (docs/RUNTIME-STATUS.md, Known gaps).
+// ICON_OVERLAY and ICON_UNDERLAY of a translucent icon over translucent pixels.
 /proc/t37()
 	return "[blended(ICON_OVERLAY, 1, 1)]|[blended(ICON_UNDERLAY, 0, 0)]"
 
@@ -216,3 +213,7 @@
 	var/icon/J = icon('sq.png')
 	J.Turn(90, 1)
 	return "[px(I) == turned('big.png', 135)]|[px(J)]"
+// ICON_OVERLAY and ICON_UNDERLAY at the offsets t23/t37 left out: each channel is
+// rounded through the engine's alpha table term by term (FUN_10095880).
+/proc/t40()
+	return "[blended(ICON_OVERLAY, 0, 0)]|[blended(ICON_OVERLAY, 2, 2)]|[blended(ICON_OVERLAY, 2, 1)]|[blended(ICON_UNDERLAY, 1, 1)]|[blended(ICON_UNDERLAY, 2, 2)]|[blended(ICON_UNDERLAY, 1, 2)]"

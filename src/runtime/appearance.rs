@@ -510,8 +510,8 @@ impl<'a> Vm<'a> {
         let raw = match v.tag {
             APPEARANCE => v,
             0x06 => self.intern_appearance(f, floating(ids.icon_state, v), false),
-            0x0c | 0x27 | super::icons::PIXELS => self.intern_appearance(f, floating(ids.icon, v), false),
-            0x29 if self.is_icon(v) => self.intern_appearance(f, floating(ids.icon, v), false),
+            0x0c | 0x27 | super::icons::PIXELS => self.intern_appearance(f, floating(ids.icon, self.appearance_icon(v)), false),
+            0x29 if self.is_icon(v) => self.intern_appearance(f, floating(ids.icon, self.appearance_icon(v)), false),
             0x29 if self.has_appearance_var(f, v) => self.read_appearance(f, v),
             0x08..=0x0B | 0x20 => self.prototype_appearance(f, v.data),
             _ => return (Val::null(), Val::null()),
