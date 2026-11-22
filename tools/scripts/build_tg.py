@@ -85,6 +85,50 @@ def preset_defines(flags, preset_id):
     return preset["id"], defines
 
 
+# What dm.exe compiles in. Icons are left out: TG rewrites some at run time
+# (SSmap_previews regenerates icons/obj/fluff/map_previews.dmi every boot).
+SOURCE_SUFFIXES = {".dm", ".dme", ".dmm", ".dmf"}
+
+
+def stale_reason(dmb):
+    """Why a .dmb in the tgstation checkout is older than its source, or None.
+
+    Compares the build's time with the checkout's last commit and with any
+    uncommitted edit to a tracked source file (git status, about 0.1 s).
+    """
+    dmb = Path(dmb).resolve()
+    if dmb.parent != TG.resolve() or not dmb.is_file():
+        return None
+    built = dmb.stat().st_mtime
+    git = lambda *a: winproc.run(["git", "-C", str(TG), *a], capture_output=True, text=True).stdout
+    try:
+        head = int(git("log", "-1", "--format=%ct").strip() or 0)
+        if head > built:
+            return "the tgstation checkout has commits newer than this build"
+        for line in git("status", "--porcelain", "-uno").splitlines():
+            path = TG / line[3:].strip().strip('"')
+            if path.suffix in SOURCE_SUFFIXES and path.is_file() and path.stat().st_mtime > built:
+                return f"{line[3:].strip()} was edited after this build"
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def rebuild_hint(dmb):
+    """The command that rebuilds a tgstation .dmb."""
+    name = Path(dmb).stem
+    if name == "tgstation":
+        return r"..\tgstation\tools\build\build.bat (TG's own build)"
+    return f"python tools/scripts/build_tg.py {name.split('.', 1)[1].upper()}"
+
+
+def warn_if_stale(dmb):
+    """Print a warning when a tgstation .dmb is older than its source."""
+    reason = stale_reason(dmb)
+    if reason:
+        print(f"warning: {Path(dmb).name} may be stale: {reason}. Rebuild: {rebuild_hint(dmb)}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("preset", nargs="?", help="a preset id from build_flags.jsonc")
