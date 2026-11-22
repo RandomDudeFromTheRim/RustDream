@@ -9,7 +9,7 @@ full inventory.
 
 | Source | Path | Notes |
 |---|---|---|
-| Annotated byondcore.dll 516.1667 | `../byond-re/ghidra/annotated/{interp,net,appearance,loaders,shared}/` (`INDEX.tsv` per folder maps address -> function name -> file) | Ground truth for engine behaviour. Clean room: write behaviour in your own words; never paste decompiled code or pseudocode mirroring it into this repo |
+| Decompiled byondcore.dll 516.1667 (also byondwin.dll, dreamseeker.exe, dreamdaemon.exe) | `../byond-re/ghidra/raw/<program>/<entry>.c` (`INDEX.tsv` per program maps entry -> name; tag `subsys_{interp,net,appearance,loaders,shared}` gives the area, `conf_*` marks annotated). Read one with `python tools/decomp.py get <addr\|name>` inside byond-re, which annotates on demand | Ground truth for engine behaviour. Clean room: write behaviour in your own words; never paste decompiled code or pseudocode mirroring it into this repo |
 | Opcode table | `../byond-re/ghidra/annotated/interp/OPCODES.md` | All 397 opcodes with stack effects and semantics |
 | Behaviour notes | `../byond-re/notes/` | Reviewed specs |
 | DM reference as text | `../byond-re/docs/byond-516.1667/ref-text/` (`INDEX.tsv`: entry -> file) | Documented behaviour of every built-in |
