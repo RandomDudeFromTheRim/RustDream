@@ -55,6 +55,9 @@
 	figure.screen_loc = "2,1"
 	figure.vis_contents += src
 	client.screen += figure
+	// Repeated additions must not create duplicate client.screen membership.
+	client.screen += screen
+	client.screen.Add(screen)
 	pda = new /obj/holder(locate(9, 8, 1))
 	card = new /obj/part(locate(9, 8, 1))
 	card.pixel_y = 8
@@ -70,4 +73,9 @@
 			card.loc = pda
 			left.vis_contents.Cut()
 			figure.vis_contents.Cut()
+			client.screen -= screen
+			var/list/order = list()
+			for(var/atom/movable/S in client.screen)
+				order += S.screen_loc
+			world.log << "VISUALGRAPH: order=[jointext(order, ";")]"
 			world.log << "VISUALGRAPH: moved card_in_pda=[card.loc == pda]"

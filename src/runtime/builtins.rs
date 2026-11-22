@@ -561,9 +561,29 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// `list += value` mutates the list in place in BYOND (aliases see the change). A list
-    /// operand appends all of its items and carries their values over (dd.exe).
+    fn client_screen_owner(&self, list: u32) -> Option<u32> {
+        self.vm_clients.borrow().iter().copied().find(|&client| {
+            self.field_by_name(Val::object(client), "screen")
+                .is_some_and(|screen| screen.tag == 0x28 && screen.data == list)
+        })
+    }
+
+    fn client_screen_add(&self, f: &Frame, list: Val, value: Val) -> bool {
+        if list.tag != 0x28 || self.client_screen_owner(list.data).is_none() { return false; }
+        let values = if value.tag == 0x28 { f.list_items(value.data) } else { vec![value] };
+        for value in values {
+            let movable = value.tag == 0x29 && self.objects.borrow().get(value.data as usize)
+                .is_some_and(|o| matches!(self.class_tags_rc.get(o.class_id as usize), Some(0x08 | 0x09)));
+            let present = f.dmlists.borrow().get(list.data as usize)
+                .is_some_and(|items| items.iter().any(|item| val_eq(item, &value)));
+            if movable && !present { f.lists().append(list.data, &[value], &[]); }
+        }
+        true
+    }
+
+    /// `list += value` mutates the list in place; client.screen adds are unique.
     pub(crate) fn dm_add_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
+        if self.client_screen_add(f, a, b) { return a; }
         if self.vis_add_value(a, b) {
             return a;
         }
@@ -625,7 +645,7 @@ impl<'a> Vm<'a> {
             let mut removed = Vec::new();
             if lists.is_alist(a.data) {
                 for r in &rm {
-                    if lists.remove_key(a.data, *r) && r.tag == 0x29 {
+                    if lists.remove_key(a.data, *r) && r.tag == 0x29 && screen_client.is_some() {
                         removed.push(r.data);
                     }
                 }
@@ -634,7 +654,8 @@ impl<'a> Vm<'a> {
                     let position = f.dmlists.borrow().get(a.data as usize)
                         .and_then(|l| l.iter().rposition(|x| val_eq(x, r)));
                     if let Some(position) = position {
-                        if let Some(id) = f.dmlists.borrow().get(a.data as usize)
+                        if screen_client.is_some()
+                            && let Some(id) = f.dmlists.borrow().get(a.data as usize)
                             .and_then(|l| l.get(position))
                             .filter(|v| v.tag == 0x29)
                             .map(|v| v.data)
@@ -1175,6 +1196,10 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
+        if name == "Add" && self.client_screen_owner(id).is_some() {
+            for &value in argv { self.client_screen_add(f, Val { tag: 0x28, data: id }, value); }
+            return Ok(Val::null());
+        }
         // A list that died with its owner acts as null (lists.rs `kill`).
         if f.lists().is_dead(id) {
             return Err(format!("Cannot execute null.{name}()."));
