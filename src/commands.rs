@@ -1,0 +1,158 @@
+//! Per-client command queue for the serve loop.
+//!
+//! dd.exe lets a player run one regular command per tick; `set instant` verbs
+//! (and the built-in mouse commands) may run any number of times and jump
+//! ahead of queued regular commands. A command that arrives between ticks runs
+//! at once when its client still has this tick's regular command free;
+//! otherwise it waits in order and runs in a later tick after the sleepers
+//! (DM reference: `instant` verb setting, `world/Tick`, `world.tick_usage`).
+//! Movement keys are regular commands. The server hands over each poll's
+//! verbs and steps in arrival order (`Server::take_commands`).
+//!
+//! A client's backlog is capped at `MAX_BACKLOG` waiting commands; further
+//! commands are dropped with a `[rustyond]` diagnostic. dd.exe's own limit (if
+//! any) is not pinned.
+
+use std::collections::{HashSet, VecDeque};
+
+pub(crate) use crate::net::server::ClientCommand as Command;
+
+/// Most commands one client may have waiting (rustyond's limit).
+pub(crate) const MAX_BACKLOG: usize = 64;
+
+impl Command {
+    pub(crate) fn connection(&self) -> u64 {
+        match self {
+            Command::Move(m) => m.connection,
+            Command::Verb(v) => v.connection,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CommandQueue {
+    /// Connections in arrival order, each with its waiting commands.
+    queues: Vec<(u64, VecDeque<(Command, bool)>)>,
+    /// Connections that already ran their regular command this tick.
+    used: HashSet<u64>,
+}
+
+impl CommandQueue {
+    /// Queue a command; `instant` marks a `set instant` verb. Returns false
+    /// (and drops the command) when its client already has `MAX_BACKLOG`
+    /// commands waiting.
+    pub(crate) fn push(&mut self, command: Command, instant: bool) -> bool {
+        let conn = command.connection();
+        match self.queues.iter_mut().find(|(c, _)| *c == conn) {
+            Some((_, q)) if q.len() >= MAX_BACKLOG => return false,
+            Some((_, q)) => q.push_back((command, instant)),
+            None => self.queues.push((conn, VecDeque::from([(command, instant)]))),
+        }
+        true
+    }
+
+    /// A new tick: every client gets one regular command again.
+    pub(crate) fn new_tick(&mut self) {
+        self.used.clear();
+    }
+
+    /// The commands that may run now, in order: each client's instant commands,
+    /// then its next regular command if it has not used this tick's one.
+    pub(crate) fn take_ready(&mut self) -> Vec<Command> {
+        let mut out = Vec::new();
+        for (conn, queue) in &mut self.queues {
+            let mut rest = VecDeque::with_capacity(queue.len());
+            let mut regular_taken = self.used.contains(conn);
+            for (command, instant) in queue.drain(..) {
+                if instant {
+                    out.push(command);
+                } else if !regular_taken {
+                    regular_taken = true;
+                    self.used.insert(*conn);
+                    out.push(command);
+                } else {
+                    rest.push_back((command, instant));
+                }
+            }
+            *queue = rest;
+        }
+        self.queues.retain(|(_, q)| !q.is_empty());
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queues.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::server::MoveIntent;
+
+    fn step(connection: u64, dir: u8) -> Command {
+        Command::Move(MoveIntent { connection, dir })
+    }
+
+    fn dirs(cmds: &[Command]) -> Vec<(u64, u8)> {
+        cmds.iter()
+            .map(|c| match c {
+                Command::Move(m) => (m.connection, m.dir),
+                Command::Verb(_) => (0, 0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_regular_command_per_client_per_tick() {
+        let mut q = CommandQueue::default();
+        q.push(step(1, 1), false);
+        q.push(step(1, 2), false);
+        q.push(step(2, 4), false);
+        assert_eq!(dirs(&q.take_ready()), vec![(1, 1), (2, 4)]);
+        // Same tick: client 1's second step waits.
+        assert!(q.take_ready().is_empty());
+        q.new_tick();
+        assert_eq!(dirs(&q.take_ready()), vec![(1, 2)]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn instant_commands_jump_the_queue() {
+        let mut q = CommandQueue::default();
+        q.push(step(1, 1), false);
+        q.push(step(1, 2), false);
+        assert_eq!(dirs(&q.take_ready()), vec![(1, 1)]);
+        q.push(step(1, 8), true);
+        q.push(step(1, 4), true);
+        // Both instants run now, ahead of the waiting regular step.
+        assert_eq!(dirs(&q.take_ready()), vec![(1, 8), (1, 4)]);
+        q.new_tick();
+        assert_eq!(dirs(&q.take_ready()), vec![(1, 2)]);
+    }
+
+    #[test]
+    fn used_slot_survives_until_next_tick() {
+        let mut q = CommandQueue::default();
+        q.push(step(1, 1), false);
+        assert_eq!(q.take_ready().len(), 1);
+        q.push(step(1, 2), false);
+        assert!(q.take_ready().is_empty());
+        assert!(!q.is_empty());
+    }
+
+    #[test]
+    fn backlog_is_capped_per_client() {
+        let mut q = CommandQueue::default();
+        for _ in 0..MAX_BACKLOG {
+            assert!(q.push(step(1, 1), false));
+        }
+        assert!(!q.push(step(1, 2), false));
+        // Another client's queue is separate.
+        assert!(q.push(step(2, 1), false));
+        // Running one frees a slot.
+        assert_eq!(q.take_ready().len(), 2);
+        assert!(q.push(step(1, 4), false));
+    }
+}

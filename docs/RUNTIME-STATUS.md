@@ -22,7 +22,7 @@ this table, when a change moves any of them.
 | `cargo test --release` | 84 passed |
 | Differential suite (`run_diff.ps1`) | `checks=1421 PASS=1381 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=366` of 509 tests run (100 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
+| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 812 after 110 s on a shared machine; 0 runtime error lines; RSS about 2.7 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks (the same build gave 735 at 82 s and 761 at 103 s) |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
 
 ## What works
@@ -117,6 +117,21 @@ VM:
   ("Undefined variable /T/var/type"); rustyond allows it.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
+- A verbs list iterates oldest-first; dd.exe's iterates newest-first. A class's `verbs`
+  default lacks the entries dd.exe lists for verb overrides (`/mob/sub/x()` overriding
+  `/mob/verb/x`); verb dispatch matches an override to its base verb (`verbaccess` probe).
+- `world.cpu`/`world.map_cpu` are the last tick period's measured share; dd.exe's
+  averaging is not pinned. `world.Profile()` returns null.
+- A background proc's first loop park in a tick resumes in that tick and later ones wait
+  for the next tick (dd.exe advances `world.time` under a spinning background loop,
+  `loopbudget` t5); dd.exe's exact rule for when it resumes in the same tick is not pinned.
+- Verb dispatch: a `set src =` verb with several qualifying srcs takes the first (dd.exe
+  picks at random); an argument with no `as` type takes any value; `in list(...)`
+  argument pools and file/icon/sound arguments are not checked or are refused; a
+  client's command backlog is capped at 64 (dd.exe's limit is not pinned). The refusal
+  logic has unit tests but no dd.exe comparison (no headless probe can send a command).
+- Still open in the tick package: `world.tick_usage` keeps growing while input runs
+  between ticks, `world.Profile()`, `sleep(0)`/`sleep(-1)`, and the recursion limit.
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and

@@ -192,6 +192,13 @@ pub struct TopicInvocation {
     pub href: String,
 }
 
+/// A verb or arrow-key step a client sent, for the tick loop's command queue.
+#[derive(Debug)]
+pub enum ClientCommand {
+    Move(MoveIntent),
+    Verb(VerbInvocation),
+}
+
 /// A decoded arrow-key step. The VM performs the move through the atom's real
 /// `Move()` chain; the server only serializes the resulting position.
 #[derive(Clone, Debug)]
@@ -720,6 +727,9 @@ pub struct Server {
     verbs: Vec<VerbInvocation>,
     /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
     moves: Vec<MoveIntent>,
+    /// Arrival order of `moves` and `verbs` (true: the next verb), so the
+    /// tick loop can run each client's commands in the order it sent them.
+    command_order: Vec<bool>,
     /// Decoded mouse commands waiting for the VM's `/client` mouse procs.
     mouse: Vec<MouseInvocation>,
     /// Decoded topic hrefs waiting for the VM's `/client/Topic`.
@@ -803,7 +813,7 @@ impl Server {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
-            verbs: Vec::new(), moves: Vec::new(), mouse: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            verbs: Vec::new(), moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
@@ -879,14 +889,23 @@ impl Server {
         self.listener.local_addr()
     }
 
-    /// Verbs decoded since the previous poll, for the main thread to dispatch.
-    pub fn take_verbs(&mut self) -> Vec<VerbInvocation> {
-        std::mem::take(&mut self.verbs)
-    }
-
-    /// Arrow-key steps decoded since the previous poll, for the VM's `Move()`.
-    pub fn take_moves(&mut self) -> Vec<MoveIntent> {
-        std::mem::take(&mut self.moves)
+    /// Verbs and arrow-key steps decoded since the previous poll, in the
+    /// order they arrived.
+    pub fn take_commands(&mut self) -> Vec<ClientCommand> {
+        let mut verbs = std::mem::take(&mut self.verbs).into_iter();
+        let mut moves = std::mem::take(&mut self.moves).into_iter();
+        let mut out: Vec<ClientCommand> = std::mem::take(&mut self.command_order)
+            .into_iter()
+            .filter_map(|verb| if verb {
+                verbs.next().map(ClientCommand::Verb)
+            } else {
+                moves.next().map(ClientCommand::Move)
+            })
+            .collect();
+        // Anything queued without an order entry keeps verbs-then-moves order.
+        out.extend(verbs.map(ClientCommand::Verb));
+        out.extend(moves.map(ClientCommand::Move));
+        out
     }
 
     /// Mouse commands decoded since the previous poll, for the main thread.
@@ -2407,6 +2426,7 @@ impl Server {
     fn move_player(&mut self, idx: usize, dir: u8) {
         let connection = self.clients[idx].conn_id;
         self.moves.push(MoveIntent { connection, dir });
+        self.command_order.push(false);
     }
 
     /// Serialize a VM-confirmed mob move to the owning connection. `turf` is the
@@ -2808,6 +2828,7 @@ impl Server {
                                 args,
                                 refs,
                             });
+                            self.command_order.push(true);
                         }
                         _ => {}
                     }

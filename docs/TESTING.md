@@ -18,7 +18,7 @@ and test commands, and what results to expect, are in `AGENTS.md`; the tools are
 | `--boot` | Run the global initializer and `/world/New` |
 | `--serve N` | Run the scheduler for N ticks after boot |
 | `--until-mc N` | Keep serving until the Master controller finishes initializing, or tick N |
-| `--listen ADDR` | Serve DreamSeeker on `ADDR` (e.g. `127.0.0.1:25567`); add `--ticks` to run DM ticks while serving |
+| `--listen ADDR` | Serve DreamSeeker on `ADDR` (e.g. `127.0.0.1:25567`); DM ticks run continuously while serving (`--ticks` is accepted and ignored) |
 | `--skin F`, `--rsc F`, `--asset F` | Extra skin, resource archive or asset files to serve |
 | `--disasm N` | Disassemble proc index N (with `--auto --quiet`) |
 | `--error-sites` | `ERROR-SITE {json}` lines per distinct runtime-error site at the end of the run |

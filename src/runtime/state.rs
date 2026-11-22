@@ -147,6 +147,88 @@ pub(crate) struct WorldState {
     /// `new /turf/...` allocates a new number even though it reuses the slot.
     /// The wire layer needs this order to match stock appearance ids.
     pub(crate) next_object_creation: Cell<u32>,
+    /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
+    pub(crate) ticker: TickerWorld,
+}
+
+/// The tick loop's world state. `Default` is a world with dd.exe's loop
+/// checks on and no `cpu`/`map_cpu` var ids.
+pub(crate) struct TickerWorld {
+    /// Back-jumps a non-background frame may take before dd.exe's "Infinite
+    /// loop suspected" switch: `LOOP_BUDGET`, or `u32::MAX` when the DMB was
+    /// compiled with `loop_checks = 0` (world header flag bit 1).
+    pub(crate) loop_budget: u32,
+    /// `world.cpu` and `world.map_cpu`, measured by the serve loop over the
+    /// last tick period.
+    pub(crate) cpu: Cell<f32>,
+    pub(crate) map_cpu: Cell<f32>,
+    pub(crate) cpu_id: u32,
+    pub(crate) map_cpu_id: u32,
+}
+
+impl Default for TickerWorld {
+    fn default() -> Self {
+        Self {
+            loop_budget: LOOP_BUDGET,
+            cpu: Cell::new(0.0),
+            map_cpu: Cell::new(0.0),
+            cpu_id: u32::MAX,
+            map_cpu_id: u32::MAX,
+        }
+    }
+}
+
+/// dd.exe's per-frame loop budget: 0x100000 back-jumps (measured: a spinning
+/// `for` loop parks after 1048575 increments).
+pub(crate) const LOOP_BUDGET: u32 = 0x10_0000;
+
+/// A frame's loop slice. A background frame gets 10 back-jumps at a time and
+/// keeps refilling them until 50 ms of wall time have passed, then parks.
+/// `Default` is a fresh foreground frame under dd.exe's default budget.
+#[derive(Clone, Copy)]
+pub(crate) struct LoopSlice {
+    pub(crate) left: u32,
+    pub(crate) background: bool,
+    pub(crate) deadline: Option<Instant>,
+    /// The tick in which this frame last parked on its loop budget. A frame
+    /// parks for the same tick once; a second park in that tick waits for
+    /// the next one, so a never-ending background loop cannot hold the tick.
+    pub(crate) parked_tick: Option<u64>,
+}
+
+impl Default for LoopSlice {
+    fn default() -> Self {
+        Self::new(false, LOOP_BUDGET)
+    }
+}
+
+impl LoopSlice {
+    pub(crate) const BACKGROUND_SLICE: u32 = 10;
+    pub(crate) const BACKGROUND_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+
+    pub(crate) fn new(background: bool, budget: u32) -> Self {
+        if background {
+            Self::background_now()
+        } else {
+            Self { left: budget, background: false, deadline: None, parked_tick: None }
+        }
+    }
+
+    /// A fresh background slice, as when a background frame starts.
+    pub(crate) fn background_now() -> Self {
+        Self {
+            left: Self::BACKGROUND_SLICE,
+            background: true,
+            deadline: Some(Instant::now() + Self::BACKGROUND_TIME),
+            parked_tick: None,
+        }
+    }
+
+    /// A background frame resuming: a fresh slice and deadline, keeping the
+    /// tick it last parked in.
+    pub(crate) fn resumed(self) -> Self {
+        Self { parked_tick: self.parked_tick, ..Self::background_now() }
+    }
 }
 
 pub(crate) struct MapGrid {
@@ -242,6 +324,8 @@ impl WorldState {
                 Val::num((elapsed / lag_ms * 100.0) as f32)
             }
             id if id == self.fps_id => Val::num(10.0 / self.tick_lag.get()),
+            id if id == self.ticker.cpu_id => Val::num(self.ticker.cpu.get()),
+            id if id == self.ticker.map_cpu_id => Val::num(self.ticker.map_cpu.get()),
             id if id == self.log_id => self.log.get(),
             id if id == self.maxz_id => Val::num(self.grid.borrow().dimensions.2 as f32),
             _ => self
@@ -405,6 +489,8 @@ pub(crate) struct Frame {
     /// Last `DbgFile` string id executed (`errors::NO_FILE` before any) and `DbgLine`.
     pub(crate) dbg_file: u32,
     pub(crate) dbg_line: u32,
+    /// Loop budget (`set background`, `world.loop_checks`).
+    pub(crate) loop_slice: LoopSlice,
 }
 
 /// One open `try`: `Try` sits at `start`, its catch block begins at `catch_pc`, and a
@@ -1748,6 +1834,38 @@ pub(crate) struct ProcInfo {
     pub(crate) flags: u8,
     pub(crate) flags_ext: u32,
     pub(crate) ext_byte: u8,
+}
+
+/// Bits of a proc's settings word: the header flags byte, or the extended word
+/// when that byte has 0x80 (pinned with dm.exe 516 output, see
+/// `runtime/ticker.rs`).
+#[allow(dead_code)] // the full bit set documents the DMB encoding
+pub(crate) mod proc_flags {
+    pub(crate) const HIDDEN: u32 = 0x01;
+    /// `set src = List` rather than `set src in List`.
+    pub(crate) const SRC_EQUALS: u32 = 0x02;
+    pub(crate) const WAITFOR: u32 = 0x04;
+    pub(crate) const BACKGROUND: u32 = 0x100;
+    pub(crate) const INSTANT: u32 = 0x200;
+}
+
+impl ProcInfo {
+    /// The proc's settings word (`proc_flags`).
+    pub(crate) fn settings(&self) -> u32 {
+        Self::settings_of(self.flags, self.flags_ext)
+    }
+
+    pub(crate) fn settings_of(flags: u8, flags_ext: u32) -> u32 {
+        if flags & 0x80 != 0 { flags_ext } else { u32::from(flags) }
+    }
+
+    pub(crate) fn is_instant(&self) -> bool {
+        self.settings() & proc_flags::INSTANT != 0
+    }
+
+    pub(crate) fn is_background(&self) -> bool {
+        self.settings() & proc_flags::BACKGROUND != 0
+    }
 }
 
 /// Post-call behaviour of a suspended frame when the callee's value is delivered.

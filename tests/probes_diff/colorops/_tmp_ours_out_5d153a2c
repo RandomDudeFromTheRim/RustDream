@@ -1,0 +1,51 @@
+gen=516 lhs=514 rhs=468 flags=0x00000340 large=false base=0
+grid=0x0x0 total_str=23250
+classes=24 classes_end=0x59e
+  class[0] name=1890 parent=65535 objName=1891 flags=0x0 varTable=65535
+  class[1] name=136 parent=2 objName=1892 flags=0x4 varTable=65535
+  class[2] name=135 parent=0 objName=368 flags=0x4 varTable=65535
+  class[3] name=132 parent=1 objName=80 flags=0x6 varTable=65535
+  class[4] name=131 parent=1 objName=1883 flags=0x4 varTable=65535
+  class[5] name=157 parent=0 objName=65535 flags=0x4 varTable=65535
+  class[6] name=280 parent=5 objName=65535 flags=0x4 varTable=65535
+  class[7] name=133 parent=2 objName=81 flags=0x4 varTable=65535
+  class[8] name=134 parent=2 objName=82 flags=0xc varTable=65535
+  class[9] name=164 parent=65535 objName=69 flags=0x0 varTable=65535
+CLS[0] nameId=1890 varTable=65535 initVars=65535 initializer=65535
+CLS[1] nameId=136 varTable=65535 initVars=65535 initializer=65535
+CLS[2] nameId=135 varTable=65535 initVars=65535 initializer=65535
+CLS[3] nameId=132 varTable=65535 initVars=65535 initializer=65535
+CLS[4] nameId=131 varTable=65535 initVars=65535 initializer=65535
+CLS[5] nameId=157 varTable=65535 initVars=65535 initializer=65535
+CLS[6] nameId=280 varTable=65535 initVars=65535 initializer=65535
+CLS[7] nameId=133 varTable=65535 initVars=65535 initializer=65535
+LAYOUT classes@0x38/24
+  mobtypes@0x59e/1
+  strings@0x5a5/1898
+  lists@0x67e7
+  procs@0xefbf
+  vars@0x108b9
+  sb7@0x10dc7
+  instances@0x10dc9 end=0x10e03
+AUTO layout lists@0x67e7 procs@0xefbf
+DISCOVER failed
+AUTO strings start=0x5a7 n=1898
+lists=442 lists_end=0xefbf
+procs=376
+procs_end=0x108b9
+vars=184 vars_end=0x10dc7
+  var[0] type=0x2a value=1065353216 name="NORTH"
+  var[1] type=0x2a value=1073741824 name="SOUTH"
+  var[2] type=0x2a value=1082130432 name="EAST"
+  var[3] type=0x2a value=1090519040 name="WEST"
+  var[4] type=0x2a value=1084227584 name="NORTHEAST"
+  var[5] type=0x2a value=1091567616 name="NORTHWEST"
+  var[6] type=0x2a value=1086324736 name="SOUTHEAST"
+  var[7] type=0x2a value=1092616192 name="SOUTHWEST"
+  var[8] type=0x2a value=1098907648 name="UP"
+  var[9] type=0x2a value=1107296256 name="DOWN"
+  var[10] type=0x2a value=1065353216 name="BLIND"
+  var[11] type=0x2a value=1082130432 name="SEE_MOBS"
+MAP turf types: []
+MAP 0x0x0 cells=0 turfs=0() areas=0() extras=0 objects=0
+EXEC ok result="grt (0.5,'red',1,'blue') @0.25=#ff0000" (string)

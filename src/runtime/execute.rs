@@ -607,35 +607,6 @@ impl<'a> Vm<'a> {
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
             }
-            if budget > LOOP_CHECK_BUDGET {
-                budget = 0;
-                // dd.exe has no limit while `world.loop_checks` is off (TG). With it on,
-                // a long-running proc is "switched to background": it reports this and
-                // sleeps, then carries on. dd.exe's own budget is per tick slice; this
-                // one counts instructions (`[rustyond]` difference).
-                if self.loop_checks_on() {
-                    let path = self.proc_paths.get(self.cur_proc.get()).map_or("?", String::as_str);
-                    eprintln!(
-                        "Infinite loop suspected--switching proc to background.\n\
-                         If it is not an infinite loop, either do 'set background=1' or set world.loop_checks=0.\n\
-                         proc name: {path}"
-                    );
-                    self.pending.borrow_mut().push(TaskState {
-                        frames: vec![Cont {
-                            words: words.to_vec(),
-                            pc,
-                            stack: stack.clone(),
-                            f: f.clone(),
-                            proc: self.cur_proc.get(),
-                            action: ResumeAction::None,
-                        }],
-                        wake: self.now.get() + 1,
-                        winget: None,
-                        prompt: None,
-                    });
-                    return Ok(Outcome::Yielded);
-                }
-            }
             let here = pc;
             let op = words[pc];
             if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
@@ -994,6 +965,9 @@ impl<'a> Vm<'a> {
                 }
                 0x0f8 => {
                     pc = *words.get(pc).unwrap_or(&0) as usize;
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x0f9 => {
                     let l = *words.get(pc).unwrap_or(&0) as usize;
@@ -1001,12 +975,18 @@ impl<'a> Vm<'a> {
                     if f.flag {
                         pc = l;
                     }
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x0fa => {
                     let l = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     if !f.flag {
                         pc = l;
+                    }
+                    if self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
                     }
                 }
                 0x0fb => {
@@ -1085,6 +1065,9 @@ impl<'a> Vm<'a> {
                     let dest = *words.get(pc).ok_or("missing try jump label")? as usize;
                     self.leave_tries(f, dest);
                     pc = dest;
+                    if op == 0x12f && self.loop_back_jump(words, f, stack, pc) {
+                        return Ok(Outcome::Yielded);
+                    }
                 }
                 0x130 | 0x131 | 0x151 | 0x152 => {
                     let end = stack.pop().unwrap_or_else(Val::null);
@@ -1408,6 +1391,11 @@ impl<'a> Vm<'a> {
                     let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
                     let mut spawned = f.clone();
                     spawned.detached_spawn = true;
+                    // A spawned body starts its own loop budget, as a new frame does.
+                    spawned.loop_slice = LoopSlice::new(
+                        self.procs.get(self.cur_proc.get()).is_some_and(ProcInfo::is_background),
+                        self.world.ticker.loop_budget,
+                    );
                     // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
                     spawned.tries.clear();
                     if delay < 0.0 {
@@ -6101,7 +6089,6 @@ fn text_index_write_error(index: Val) -> &'static str {
 }
 
 /// Instructions one `exec_body` run may execute before the `world.loop_checks` check.
-const LOOP_CHECK_BUDGET: u64 = 50_000_000;
 
 fn push_vector(vm: &Vm<'_>, dim: u8, coords: [f32; 3]) -> Val {
     let mut vecs = vm.vectors.borrow_mut();

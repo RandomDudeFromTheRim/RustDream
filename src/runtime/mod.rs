@@ -25,6 +25,7 @@ mod spatial;
 mod state;
 mod text;
 mod vision;
+pub(crate) mod ticker;
 mod walk;
 
 pub(crate) use state::*;

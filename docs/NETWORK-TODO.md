@@ -24,17 +24,21 @@ on `m.loc == expected` alone.
 
 ## Known gaps, in priority order
 
-### P1 — verb invocation source for mob verbs
+### P2 — verb refusals and argument pools
 
-Voidcrew's log showed `/mob/verb/up` and `/mob/verb/say_verb` running with
-`src` = `/client`, so `usr.can_z_move()` and `say()` resolved on the client and
-reported undefined procs. Client verbs (src kinds `0x08`/`0x00`) still dispatch
-with `src` = `/client`. A mob verb sent with a `0x02` object src now dispatches
-with `src` = the client's **current** `mob`: the wire ref can name the mob that
-owned the verb when the client cached it (often the lobby mob), which made TG's
-`/mob/verb/abandon_mob` read `stat` from the old object and answer "You must be
-dead to use this!" after ghosting. Object verbs still resolve through the wire
-ref map and need a capture of their `0x0002` src refs before further changes.
+Verb dispatch now checks what dd.exe checks (`runtime/ticker.rs`): the src must have
+the verb in `verbs` and be within its `set src` range, and a `set src =` verb takes its
+src from that range, so mob verbs (default `src = usr`) run on the client's current mob
+whatever src ref the client cached; with no `set src`, a verb defined on `/atom` or
+`/atom/movable` takes the default of the object it runs on. Each argument is checked
+against its `as` type and atom pool (its `in` clause, or `view()` without one). Verbs
+and movement keys reach the tick's command queue in the order the client sent them;
+their map changes go out at the next tick's flush. Still missing: `in list(...)`
+argument pools, file/icon/sound uploads, the random choice among several `set src =`
+candidates, and whatever dd.exe sends the client when it refuses a command (rustyond
+only logs `[verb] ... refused`). None of the refusals is compared with dd.exe yet; the
+live kit is the place to do it. Object verbs still resolve through the wire ref map and
+need a capture of their `0x0002` src refs.
 
 ### P1 — per-client culling and mid-session vision updates are unverified
 

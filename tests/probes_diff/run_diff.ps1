@@ -90,6 +90,16 @@ $seqSpecs = @{
         't2' = @('lc_del_start', 'lc_del_read')
         't3' = @('lc_tick_start', 'lc_tick_read')
     }
+    'loopbudget' = @{
+        # A spin that outlasts its background slice finishes over later ticks;
+        # the extra get steps give it those ticks (dd.exe's tN just waits).
+        't1' = @('lb_go', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get')
+        't3' = @('w_go', 'w_get', 'w_get', 'w_get', 'w_get', 'w_get', 'w_get', 'w_get', 'w_get')
+        't4' = @('b_go', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get', 'lb_get')
+        't5' = @('bw_go', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get',
+                 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get',
+                 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get', 'bw_get')
+    }
     'worldstate' = @{
         'sleep_time' = @('measure', 'read_measurement', 'read_measurement', 'read_measurement')
     }
