@@ -431,21 +431,46 @@ pub struct WireHudDiff {
 }
 
 impl WireHudDiff {
-    /// Diff two screen snapshots the way stock DD does:
-    /// walk the old list and emit an update or a positional removal for each
-    /// entry, then walk the new list and emit additions. All records share one
-    /// `0x0076` frame.
+    /// Diff two screen snapshots the way stock DD does. DD keeps the screen
+    /// delta list in insertion order: each new entry is paired with the next
+    /// still-unmatched old entry for the same atom, skipped old entries are
+    /// removed, and unmatched new entries are appended. Duplicate screen atoms
+    /// are separate entries, so the second copy needs its own add.
+    ///
+    /// The frame first walks old entries (updates and positional removals),
+    /// then appends the new entries. All records share one `0x0076` frame.
     pub fn between(old: Option<&WireHud>, new: &WireHud) -> Self {
         let old_placements: &[WireHudPlacement] = old
             .map(|h| h.placements.as_slice())
             .unwrap_or(&[]);
+        let mut matched_new = vec![None; new.placements.len()];
+        let mut matched_old = vec![None; old_placements.len()];
+        let mut cursor = 0usize;
+        for (new_index, q) in new.placements.iter().enumerate() {
+            let mut found = None;
+            let mut position = cursor;
+            while position < old_placements.len() {
+                if old_placements[position].object_id == q.object_id {
+                    found = Some(position);
+                    break;
+                }
+                position += 1;
+            }
+            if let Some(position) = found {
+                matched_new[new_index] = Some(position);
+                matched_old[position] = Some(new_index);
+                cursor = position + 1;
+            }
+        }
+
         let mut diff = Self::default();
         let mut w = Writer::with_capacity(
             (old_placements.len() + new.placements.len()) * 14,
         );
 
         for (position, p) in old_placements.iter().enumerate() {
-            if let Some(q) = new.placements.iter().find(|q| q.object_id == p.object_id) {
+            if let Some(new_index) = matched_old[position] {
+                let q = &new.placements[new_index];
                 if q != p {
                     q.append_body(&mut w, 3);
                     diff.push_appid(q.appid);
@@ -459,8 +484,8 @@ impl WireHudDiff {
                 diff.removals += 1;
             }
         }
-        for p in &new.placements {
-            if !old_placements.iter().any(|q| q.object_id == p.object_id) {
+        for (new_index, p) in new.placements.iter().enumerate() {
+            if matched_new[new_index].is_none() {
                 p.append_body(&mut w, 2);
                 diff.push_appid(p.appid);
                 diff.adds += 1;
@@ -4028,6 +4053,43 @@ mod tests {
         append_removal(&mut w3, 1);
         append_removal(&mut w3, 2);
         assert_eq!(diff3.body, w3.into_vec());
+    }
+
+    #[test]
+    fn hud_diff_keeps_duplicate_and_reordered_screen_entries() {
+        let p = |id: u32, ver: u16, appid: u32| WireHudPlacement {
+            object_id: id,
+            ref_id: id,
+            key: id as u16 + 2,
+            ver,
+            appid,
+            kind: 2,
+            icon: 0,
+        };
+
+        // A screen atom can appear twice, as TG's click_catcher does. The
+        // second entry is a separate client node even though the wire ref and
+        // appearance are identical; dropping it shifts every later removal.
+        let a = p(1, 2, 6);
+        let old = WireHud { placements: vec![a], ..WireHud::default() };
+        let new = WireHud { placements: vec![a, a], ..WireHud::default() };
+        let diff = WireHudDiff::between(Some(&old), &new);
+        assert_eq!((diff.updates, diff.removals, diff.adds), (0, 0, 1));
+        let mut w = Writer::new();
+        a.append_body(&mut w, 2);
+        assert_eq!(diff.body, w.into_vec());
+
+        // DD also preserves screen order: moving an entry past an unmatched
+        // one removes it from its old slot and appends it at the new end.
+        let b = p(2, 3, 7);
+        let old2 = WireHud { placements: vec![a, b], ..WireHud::default() };
+        let new2 = WireHud { placements: vec![b, a], ..WireHud::default() };
+        let diff2 = WireHudDiff::between(Some(&old2), &new2);
+        assert_eq!((diff2.updates, diff2.removals, diff2.adds), (0, 1, 1));
+        let mut w2 = Writer::new();
+        append_removal(&mut w2, 0);
+        a.append_body(&mut w2, 2);
+        assert_eq!(diff2.body, w2.into_vec());
     }
 
     #[test]

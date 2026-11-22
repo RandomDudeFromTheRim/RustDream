@@ -593,6 +593,17 @@ impl<'a> Vm<'a> {
             return a;
         }
         if a.tag == 0x28 {
+            // `RUSTYOND_WIRE_LOG=hud_detail`: identify the list as a client's
+            // `screen` before touching it, so the trace can show exactly which
+            // objects DM asked to remove and which were actually found.
+            let screen_client = if crate::net::trace("hud_detail") {
+                self.vm_clients.borrow().iter().copied().find(|&client| {
+                    self.field_by_name(Val::object(client), "screen")
+                        .is_some_and(|screen| screen.tag == 0x28 && screen.data == a.data)
+                })
+            } else {
+                None
+            };
             let lists = f.lists();
             let before = lists.len(a.data);
             let mut rm = if b.tag == 0x28 {
@@ -600,22 +611,53 @@ impl<'a> Vm<'a> {
             } else {
                 vec![b]
             };
+            if let Some(client) = screen_client {
+                let rhs: Vec<u32> = rm.iter()
+                    .filter(|v| v.tag == 0x29)
+                    .map(|v| v.data)
+                    .collect();
+                eprintln!("[hud_detail] screen_sub client={client} list={} rhs={rhs:?}", a.data);
+            }
             // dd.exe quirk: `AL -= AL` on an alist removes only its first key.
             if b == a && lists.is_alist(a.data) {
                 rm.truncate(1);
             }
+            let mut removed = Vec::new();
             if lists.is_alist(a.data) {
                 for r in &rm {
-                    lists.remove_key(a.data, *r);
+                    if lists.remove_key(a.data, *r) && r.tag == 0x29 {
+                        removed.push(r.data);
+                    }
                 }
             } else {
                 for r in &rm {
                     let position = f.dmlists.borrow().get(a.data as usize)
                         .and_then(|l| l.iter().rposition(|x| val_eq(x, r)));
                     if let Some(position) = position {
+                        if let Some(id) = f.dmlists.borrow().get(a.data as usize)
+                            .and_then(|l| l.get(position))
+                            .filter(|v| v.tag == 0x29)
+                            .map(|v| v.data)
+                        {
+                            removed.push(id);
+                        }
                         lists.cut(a.data, position..position + 1);
                     }
                 }
+            }
+            if let Some(client) = screen_client {
+                let rhs: Vec<u32> = rm.iter()
+                    .filter(|v| v.tag == 0x29)
+                    .map(|v| v.data)
+                    .collect();
+                let not_found: Vec<u32> = rhs.into_iter()
+                    .filter(|id| !removed.contains(id))
+                    .collect();
+                eprintln!(
+                    "[hud_detail] screen_sub done client={client} removed={removed:?} not_found={not_found:?} len {} -> {}",
+                    before,
+                    lists.len(a.data)
+                );
             }
             if lists.len(a.data) != before {
                 self.mark_verbs_list_dirty(a.data);
