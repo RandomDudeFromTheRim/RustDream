@@ -1,14 +1,459 @@
-//! Generic desktop 0x0026 appearance builder.
+//! The desktop `0x0026` appearance record.
 //!
-//! The stock desktop frame layout is not documented, but the captured
-//! minimal-world records in `world.rs` give us one authoritative template per
-//! atom kind. A record consists of a variable head (id, name, suffix, icon
-//! resource ordinal, icon state, `text`) followed by a fixed tail
-//! that contains atom type flags, direction and layer. Rebuilding the head and
-//! copying/patching the tail reproduces stock records byte-for-byte and lets
-//! VM-derived atoms emit their own appearances.
+//! [`AppearanceRecord`] holds every field the record carries, in the order
+//! DreamDaemon writes them: id, name, suffix, icon, icon_state, text, maptext
+//! and its box, dir, the appearance word, the three mouse-pointer slots, a u32
+//! icon reference, the verb ids, the overlay and underlay ids, layer,
+//! screen_loc, then the variable tail ([`AppearanceVars`]): a mask followed by
+//! one payload per set bit in ascending bit order.
+//!
+//! The captured minimal-world records in `world.rs` still serve as the
+//! defaults for each atom kind (their word, pointer slots and tail are what a
+//! built-in atom of that kind has), so a builder decodes the template, sets
+//! the fields it knows from the live atom and encodes. [`appearance`] is the
+//! short form for callers that only change the head.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::bytes::{Reader, Writer};
+
+/// DreamDaemon writes verb ids as 4 bytes only when the world uses large ids
+/// and has at least 0xffff procs; otherwise as 2 bytes. It is a single
+/// process-wide switch decided when the DMB loads, so it is one here too.
+static WIDE_VERB_IDS: AtomicBool = AtomicBool::new(false);
+
+/// Decide the verb id width for the loaded world (`large_ids` and proc count).
+pub fn set_wide_verb_ids(large_ids: bool, proc_count: usize) {
+    WIDE_VERB_IDS.store(large_ids && proc_count >= 0xffff, Ordering::Relaxed);
+}
+
+pub fn wide_verb_ids() -> bool {
+    WIDE_VERB_IDS.load(Ordering::Relaxed)
+}
+
+/// One mouse-pointer slot (`mouse_over_pointer`, `mouse_drag_pointer`,
+/// `mouse_drop_pointer`): a small number, or tag 2 plus the appearance id of
+/// the pointer icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Number(u8),
+    Appearance(u32),
+}
+
+/// One `filters` entry as the record carries it. The record writes the
+/// filter type, a flag byte, a u32 id, a parameter mask and one payload per
+/// set bit; the slots are named by the bit they travel under.
+///
+/// Which DM filter parameter lands in which slot is not wired yet (rustyond
+/// does not know the engine's parameter-to-slot table), so no builder fills
+/// these from DM `filters`; see `docs/audit/appearance.md`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterRecord {
+    /// Filter type, 1..=14. 0 writes the single "no filter" byte.
+    pub kind: u8,
+    pub flags: u8,
+    pub id: u32,
+    pub num_1: Option<f32>,
+    pub color_2: Option<u32>,
+    pub num_4: Option<f32>,
+    pub num_8: Option<f32>,
+    pub num_10: Option<f32>,
+    pub flags_20: Option<u16>,
+    pub num_40: Option<f32>,
+    pub icon_100: Option<u32>,
+    pub name_200: Option<String>,
+    /// Bit 0x400: a colour matrix; `Some(None)` writes the identity matrix.
+    pub matrix_400: Option<Option<[f32; 20]>>,
+    pub num_800: Option<f32>,
+    pub num_1000: Option<f32>,
+    pub byte_2000: Option<u8>,
+    /// Bit 0x4000: a transform; `Some(None)` writes only the absent marker.
+    pub transform_4000: Option<Option<[f32; 6]>>,
+}
+
+impl FilterRecord {
+    #[allow(dead_code)] // the hook for the filters package
+    pub fn new(kind: u8) -> Self {
+        FilterRecord {
+            kind, flags: 0, id: 0, num_1: None, color_2: None, num_4: None, num_8: None,
+            num_10: None, flags_20: None, num_40: None, icon_100: None, name_200: None,
+            matrix_400: None, num_800: None, num_1000: None, byte_2000: None, transform_4000: None,
+        }
+    }
+
+    fn mask(&self) -> u32 {
+        let mut mask = 0;
+        let mut set = |present: bool, bit: u32| if present { mask |= bit };
+        set(self.num_1.is_some(), 0x1);
+        set(self.color_2.is_some(), 0x2);
+        set(self.num_4.is_some(), 0x4);
+        set(self.num_8.is_some(), 0x8);
+        set(self.num_10.is_some(), 0x10);
+        set(self.flags_20.is_some(), 0x20);
+        set(self.num_40.is_some(), 0x40);
+        set(self.icon_100.is_some(), 0x100);
+        set(self.name_200.is_some(), 0x200);
+        set(self.matrix_400.is_some(), 0x400);
+        set(self.num_800.is_some(), 0x800);
+        set(self.num_1000.is_some(), 0x1000);
+        set(self.byte_2000.is_some(), 0x2000);
+        set(self.transform_4000.is_some(), 0x4000);
+        mask
+    }
+
+    pub fn write(&self, w: &mut Writer) {
+        w.u8(self.kind);
+        if self.kind == 0 {
+            return;
+        }
+        w.u8(self.flags).u32le(self.id);
+        write_mask(w, self.mask());
+        let num = |w: &mut Writer, v: Option<f32>| if let Some(v) = v { w.f32le(v); };
+        num(w, self.num_1);
+        if let Some(c) = self.color_2 { w.u32le(c); }
+        num(w, self.num_4);
+        num(w, self.num_8);
+        num(w, self.num_10);
+        if let Some(f) = self.flags_20 { w.u16le(f); }
+        num(w, self.num_40);
+        if let Some(icon) = self.icon_100 { w.u32le(icon); }
+        if let Some(name) = &self.name_200 { w.cstr(name); }
+        if let Some(matrix) = self.matrix_400 {
+            for v in matrix.unwrap_or(IDENTITY_COLOR_MATRIX) { w.f32le(v); }
+        }
+        num(w, self.num_800);
+        num(w, self.num_1000);
+        if let Some(b) = self.byte_2000 { w.u8(b); }
+        if let Some(transform) = self.transform_4000 {
+            match transform {
+                Some(m) => {
+                    w.u8(1);
+                    for v in m { w.f32le(v); }
+                }
+                None => { w.u8(0); }
+            }
+        }
+    }
+}
+
+/// The 4x5 identity colour matrix (RGBA rows, then the constant row).
+pub const IDENTITY_COLOR_MATRIX: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0,
+];
+
+pub const IDENTITY_TRANSFORM: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+/// A mask is one byte when it fits in seven bits, else a u32 with bit 0x80
+/// set as the width marker (0x80 carries no payload of its own).
+fn write_mask(w: &mut Writer, mask: u32) {
+    if mask < 0x80 {
+        w.u8(mask as u8);
+    } else {
+        w.u32le(mask | 0x80);
+    }
+}
+
+fn read_mask(r: &mut Reader<'_>) -> Option<u32> {
+    let first = *r.take(1)?.first()?;
+    if first & 0x80 == 0 {
+        return Some(u32::from(first));
+    }
+    r.p -= 1;
+    Some(r.u32le()? & !0x80)
+}
+
+/// The variable tail of a `0x0026` record. A payload is sent exactly when its
+/// value differs from the built-in default, in this bit order:
+/// 0x1 infra_luminosity, 0x2 luminosity, 0x4 invisibility, 0x8 pixel_x/y/w/z,
+/// 0x10 glide_size, 0x20 transform, 0x40 colour word (RGBA, alpha in the
+/// fourth byte), 0x100 blend_mode, 0x200 plane, 0x400 colour matrix,
+/// 0x800 filters, 0x1000 render_source then render_target, 0x2000 vis_flags,
+/// 0x4000 the second flag word (bit 0 = TILE_MOVER), 0x8000 icon_w/icon_z.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppearanceVars {
+    pub infra_luminosity: u8,
+    pub luminosity: i8,
+    pub invisibility: u8,
+    /// `pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`.
+    pub pixel: [i16; 4],
+    pub glide_size: f32,
+    /// The six DM matrix components (a..f); `None` is the identity.
+    pub transform: Option<[f32; 6]>,
+    /// RGBA bytes. Opaque white is the default and is not sent.
+    pub color: [u8; 4],
+    pub blend_mode: u8,
+    pub plane: i16,
+    /// A colour matrix that does not reduce to a plain colour.
+    pub color_matrix: Option<[f32; 20]>,
+    /// `None` when the atom has no filters.
+    pub filters: Option<Vec<FilterRecord>>,
+    pub render_source: String,
+    pub render_target: String,
+    pub vis_flags: u16,
+    /// Second flag word: `appearance_flags` bit 11 (TILE_MOVER) moves to bit 0.
+    pub flags2: u32,
+    pub icon_wz: [i16; 2],
+}
+
+impl Default for AppearanceVars {
+    fn default() -> Self {
+        AppearanceVars {
+            infra_luminosity: 0,
+            luminosity: 0,
+            invisibility: 0,
+            pixel: [0; 4],
+            glide_size: 0.0,
+            transform: None,
+            color: [255; 4],
+            blend_mode: 0,
+            plane: 0,
+            color_matrix: None,
+            filters: None,
+            render_source: String::new(),
+            render_target: String::new(),
+            vis_flags: 0,
+            flags2: 0,
+            icon_wz: [0; 2],
+        }
+    }
+}
+
+impl AppearanceVars {
+    pub fn mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut set = |present: bool, bit: u32| if present { mask |= bit };
+        set(self.infra_luminosity != 0, 0x0001);
+        set(self.luminosity != 0, 0x0002);
+        set(self.invisibility != 0, 0x0004);
+        set(self.pixel != [0; 4], 0x0008);
+        set(self.glide_size != 0.0, 0x0010);
+        set(self.transform.is_some(), 0x0020);
+        set(self.color != [255; 4], 0x0040);
+        set(self.blend_mode != 0, 0x0100);
+        set(self.plane != 0, 0x0200);
+        set(self.color_matrix.is_some(), 0x0400);
+        set(self.filters.is_some(), 0x0800);
+        set(!self.render_source.is_empty() || !self.render_target.is_empty(), 0x1000);
+        set(self.vis_flags != 0, 0x2000);
+        set(self.flags2 != 0, 0x4000);
+        set(self.icon_wz != [0; 2], 0x8000);
+        mask
+    }
+
+    pub fn write(&self, w: &mut Writer) {
+        let mask = self.mask();
+        write_mask(w, mask);
+        if mask & 0x1 != 0 { w.u8(self.infra_luminosity); }
+        if mask & 0x2 != 0 { w.u8(self.luminosity as u8); }
+        if mask & 0x4 != 0 { w.u8(self.invisibility); }
+        if mask & 0x8 != 0 {
+            for value in self.pixel { w.u16le(value as u16); }
+        }
+        if mask & 0x10 != 0 { w.f32le(self.glide_size); }
+        if let Some(transform) = self.transform {
+            for value in transform { w.f32le(value); }
+        }
+        if mask & 0x40 != 0 { w.raw(&self.color); }
+        if mask & 0x100 != 0 { w.u8(self.blend_mode); }
+        if mask & 0x200 != 0 { w.u16le(self.plane as u16); }
+        if let Some(matrix) = self.color_matrix {
+            for value in matrix { w.f32le(value); }
+        }
+        if let Some(filters) = &self.filters {
+            w.u8(filters.len().min(255) as u8);
+            for filter in filters.iter().take(255) {
+                filter.write(w);
+            }
+        }
+        if mask & 0x1000 != 0 {
+            w.cstr(&self.render_source).cstr(&self.render_target);
+        }
+        if mask & 0x2000 != 0 { w.u16le(self.vis_flags); }
+        if mask & 0x4000 != 0 { w.u32le(self.flags2); }
+        if mask & 0x8000 != 0 {
+            w.u16le(self.icon_wz[0] as u16).u16le(self.icon_wz[1] as u16);
+        }
+    }
+
+    /// Decode a tail; used for the captured templates. Filters are not
+    /// decoded (no capture carries them).
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        let mask = read_mask(r)?;
+        let mut v = AppearanceVars::default();
+        let f32_at = |r: &mut Reader<'_>| r.u32le().map(f32::from_bits);
+        if mask & 0x1 != 0 { v.infra_luminosity = r.u8()?; }
+        if mask & 0x2 != 0 { v.luminosity = r.u8()? as i8; }
+        if mask & 0x4 != 0 { v.invisibility = r.u8()?; }
+        if mask & 0x8 != 0 {
+            for slot in &mut v.pixel { *slot = r.u16le()? as i16; }
+        }
+        if mask & 0x10 != 0 { v.glide_size = f32_at(r)?; }
+        if mask & 0x20 != 0 {
+            let mut m = [0.0; 6];
+            for slot in &mut m { *slot = f32_at(r)?; }
+            v.transform = Some(m);
+        }
+        if mask & 0x40 != 0 { v.color.copy_from_slice(r.take(4)?); }
+        if mask & 0x100 != 0 { v.blend_mode = r.u8()?; }
+        if mask & 0x200 != 0 { v.plane = r.u16le()? as i16; }
+        if mask & 0x400 != 0 {
+            let mut m = [0.0; 20];
+            for slot in &mut m { *slot = f32_at(r)?; }
+            v.color_matrix = Some(m);
+        }
+        if mask & 0x800 != 0 {
+            return None;
+        }
+        if mask & 0x1000 != 0 {
+            v.render_source = r.cstr_lossy()?;
+            v.render_target = r.cstr_lossy()?;
+        }
+        if mask & 0x2000 != 0 { v.vis_flags = r.u16le()?; }
+        if mask & 0x4000 != 0 { v.flags2 = r.u32le()?; }
+        if mask & 0x8000 != 0 {
+            v.icon_wz = [r.u16le()? as i16, r.u16le()? as i16];
+        }
+        Some(v)
+    }
+}
+
+/// Every field of one `0x0026` record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppearanceRecord {
+    pub id: u32,
+    pub name: String,
+    pub suffix: String,
+    pub icon: u32,
+    pub icon_state: String,
+    pub text: String,
+    pub maptext: String,
+    /// `maptext_width`, `maptext_height`; 0 is sent as the world icon size.
+    pub maptext_size: [u16; 2],
+    pub maptext_offset: [i16; 2],
+    pub dir: u8,
+    /// The appearance word: bit 0 opacity, 1 density, 2 visible, 3-5
+    /// luminosity, 6-7 gender, 9 dir set, 12-13 mouse_opacity - 1, 14-15 and
+    /// 0x400 animate_movement, 21-31 appearance_flags bits 0-10.
+    pub word: u32,
+    pub pointers: [Pointer; 3],
+    pub icon_ref: u32,
+    pub verbs: Vec<u32>,
+    /// `None` follows [`wide_verb_ids`].
+    pub wide_verbs: Option<bool>,
+    /// Appearance ids, sorted by layer by the caller; each must already have
+    /// been sent to the client.
+    pub overlays: Vec<u32>,
+    pub underlays: Vec<u32>,
+    pub layer: f32,
+    pub screen_loc: String,
+    pub vars: AppearanceVars,
+}
+
+fn put_pointer(w: &mut Writer, pointer: Pointer) {
+    match pointer {
+        Pointer::Number(n) => { w.u8(n); }
+        Pointer::Appearance(id) => { w.u8(2).u32le(id); }
+    }
+}
+
+fn read_pointer(r: &mut Reader<'_>) -> Option<Pointer> {
+    Some(match r.u8()? {
+        2 => Pointer::Appearance(r.u32le()?),
+        n => Pointer::Number(n),
+    })
+}
+
+impl AppearanceRecord {
+    /// Decode a record. Verb ids are read at the given width.
+    pub fn decode(body: &[u8], wide_verbs: bool) -> Option<Self> {
+        let mut r = Reader::new(body);
+        let id = r.u32le()?;
+        let name = r.cstr_lossy()?;
+        let suffix = r.cstr_lossy()?;
+        let icon = r.u32le()?;
+        let icon_state = r.cstr_lossy()?;
+        let text = r.cstr_lossy()?;
+        let maptext = r.cstr_lossy()?;
+        let maptext_size = [r.u16le()?, r.u16le()?];
+        let maptext_offset = [r.u16le()? as i16, r.u16le()? as i16];
+        let dir = r.u8()?;
+        let word = r.u32le()?;
+        let pointers = [read_pointer(&mut r)?, read_pointer(&mut r)?, read_pointer(&mut r)?];
+        let icon_ref = r.u32le()?;
+        let verb_count = r.u16le()?;
+        let mut verbs = Vec::with_capacity(verb_count as usize);
+        for _ in 0..verb_count {
+            verbs.push(if wide_verbs { r.u32le()? } else { u32::from(r.u16le()?) });
+        }
+        let ids = |r: &mut Reader<'_>| -> Option<Vec<u32>> {
+            let n = r.u16le()?;
+            (0..n).map(|_| r.u32le()).collect()
+        };
+        let overlays = ids(&mut r)?;
+        let underlays = ids(&mut r)?;
+        let layer = f32::from_bits(r.u32le()?);
+        let screen_loc = r.cstr_lossy()?;
+        let vars = AppearanceVars::read(&mut r)?;
+        if !r.is_empty() {
+            return None;
+        }
+        Some(AppearanceRecord {
+            id, name, suffix, icon, icon_state, text, maptext, maptext_size, maptext_offset, dir,
+            word, pointers, icon_ref, verbs, wide_verbs: Some(wide_verbs), overlays, underlays,
+            layer, screen_loc, vars,
+        })
+    }
+
+    /// A captured template as the defaults for a new record. Its verb width
+    /// is left to the world.
+    pub fn template(template: &[u8]) -> Option<Self> {
+        let mut record = Self::decode(template, false)?;
+        record.wide_verbs = None;
+        Some(record)
+    }
+
+    /// Encode. `default_maptext_size` is the world icon size, which replaces a
+    /// 0 maptext width or height.
+    pub fn encode(&self, default_maptext_size: [u16; 2]) -> Vec<u8> {
+        let wide = self.wide_verbs.unwrap_or_else(wide_verb_ids);
+        let mut w = Writer::with_capacity(
+            64 + self.name.len() + self.icon_state.len() + self.verbs.len() * 4
+                + (self.overlays.len() + self.underlays.len()) * 4,
+        );
+        w.u32le(self.id).cstr(&self.name).cstr(&self.suffix).u32le(self.icon)
+            .cstr(&self.icon_state).cstr(&self.text).cstr(&self.maptext);
+        for (size, default) in self.maptext_size.into_iter().zip(default_maptext_size) {
+            w.u16le(if size == 0 { default } else { size });
+        }
+        w.u16le(self.maptext_offset[0] as u16).u16le(self.maptext_offset[1] as u16)
+            .u8(self.dir).u32le(self.word);
+        for pointer in self.pointers {
+            put_pointer(&mut w, pointer);
+        }
+        w.u32le(self.icon_ref);
+        let verbs = &self.verbs[..self.verbs.len().min(usize::from(u16::MAX))];
+        w.u16le(verbs.len() as u16);
+        for &verb in verbs {
+            if wide { w.u32le(verb); } else { w.u16le(verb as u16); }
+        }
+        for list in [&self.overlays, &self.underlays] {
+            let list = &list[..list.len().min(usize::from(u16::MAX))];
+            w.u16le(list.len() as u16);
+            for &id in list {
+                w.u32le(id);
+            }
+        }
+        // Any negative layer (FLOAT_LAYER and friends) goes out as -1.
+        w.f32le(if self.layer < 0.0 { -1.0 } else { self.layer });
+        w.cstr(&self.screen_loc);
+        self.vars.write(&mut w);
+        w.into_vec()
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct AppearanceParams<'a> {
@@ -19,177 +464,54 @@ pub struct AppearanceParams<'a> {
     pub suffix: &'a str,
     pub icon: u32,
     pub icon_state: &'a str,
+    /// The `text` string (the map label).
     pub short: &'a str,
     pub dir: u8,
     pub layer: Option<f32>,
-    /// Verb proc ids advertised in the appearance's narrow verb list.
+    /// Verb proc ids advertised in the appearance's verb list.
     pub verbs: &'a [u16],
-    /// Override the template's atom-type flags, used by HUD appearances.
+    /// Override the template's appearance word.
     pub aflags: Option<u32>,
-    /// `opacity`: bit 0 of the flags word (DS computes line of sight from it).
+    /// `opacity`: bit 0 of the appearance word (DS computes line of sight from it).
     pub opaque: bool,
-    /// Override the template's empty `screen_loc` for HUD appearances.
+    /// Override the template's empty `screen_loc`.
     pub screen_loc: Option<&'a str>,
-    /// Non-default appearance vars encoded after `screen_loc`.
-    pub vars: Option<&'a AppearanceVars<'a>>,
+    /// Replace the template's variable tail.
+    pub vars: Option<&'a AppearanceVars>,
 }
 
-/// The variable-tail payload of a `0x0026` appearance. Fugue's decoder names
-/// the widths, and DD's appearance serializer the meaning of the bits we emit
-/// here. Payloads follow the mask in ascending bit order.
-#[derive(Clone, Debug, Default)]
-pub struct AppearanceVars<'a> {
-    /// Mask 0x2: `luminosity`, one byte, when nonzero.
-    pub luminosity: Option<u8>,
-    pub invisibility: Option<u8>,
-    /// `pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`.
-    pub pixel: Option<[i16; 4]>,
-    pub glide_size: Option<f32>,
-    /// The six DM matrix components, in wire order.
-    pub transform: Option<[f32; 6]>,
-    /// RGBA bytes, r first. `alpha` is the colour word's top byte, so it
-    /// travels here (mask 0x40, sent when the word is not all ones).
-    pub color: Option<[u8; 4]>,
-    pub blend_mode: Option<u8>,
-    pub plane: Option<i16>,
-    /// `TILE_MOVER` (appearance_flags bit 11) is bit 0 of the high flags word,
-    /// mask 0x4000, not part of `aflags`.
-    pub tile_mover: bool,
-    pub render_source: &'a str,
-    pub render_target: &'a str,
-    /// Mask 0x8000, written last: `icon_w`, `icon_z` as two s16 when either
-    /// is nonzero.
-    pub icon_wz: Option<[i16; 2]>,
-}
-
-impl AppearanceVars<'_> {
-    /// Whether any payload is present, so the builder writes the tail.
-    pub fn any(&self) -> bool {
-        self.mask() != 0
-    }
-
-    fn mask(&self) -> u32 {
-        let mut mask = 0u32;
-        if self.luminosity.is_some() { mask |= 0x0002 }
-        if self.invisibility.is_some() { mask |= 0x0004 }
-        if self.pixel.is_some() { mask |= 0x0008 }
-        if self.glide_size.is_some() { mask |= 0x0010 }
-        if self.transform.is_some() { mask |= 0x0020 }
-        if self.color.is_some() { mask |= 0x0040 }
-        if self.blend_mode.is_some() { mask |= 0x0100 }
-        if self.plane.is_some() { mask |= 0x0200 }
-        if self.tile_mover { mask |= 0x4000 }
-        if !self.render_source.is_empty() || !self.render_target.is_empty() { mask |= 0x1000 }
-        if self.icon_wz.is_some() { mask |= 0x8000 }
-        mask
-    }
-
-    fn write(&self, w: &mut Writer) {
-        let mask = self.mask();
-        // The first mask byte doubles as the width marker: any mask above 0x7f
-        // is written as a u32 with 0x80 set, which the client reads back in
-        // place. Bit 0x80 is only that marker, not a payload of its own.
-        if mask > 0x7f {
-            w.u32le(mask | 0x80);
-        } else {
-            w.u8(mask as u8);
-        }
-        if let Some(luminosity) = self.luminosity { w.u8(luminosity); }
-        if let Some(invisibility) = self.invisibility { w.u8(invisibility); }
-        if let Some(pixel) = self.pixel {
-            for value in pixel { w.u16le(value as u16); }
-        }
-        if let Some(glide) = self.glide_size { w.u32le(glide.to_bits()); }
-        if let Some(transform) = self.transform {
-            for value in transform { w.u32le(value.to_bits()); }
-        }
-        if let Some(color) = self.color { w.raw(&color); }
-        if let Some(blend) = self.blend_mode { w.u8(blend); }
-        if let Some(plane) = self.plane { w.u16le(plane as u16); }
-        if mask & 0x1000 != 0 {
-            w.cstr(self.render_source).cstr(self.render_target);
-        }
-        // The high flags word; TILE_MOVER is its bit 0.
-        if self.tile_mover { w.u32le(1); }
-        if let Some([icon_w, icon_z]) = self.icon_wz {
-            w.u16le(icon_w as u16).u16le(icon_z as u16);
-        }
-    }
-}
-
-/// Skip a template's head: `[id u32][name\0][suffix\0][icon u32][icon_state\0]
-/// [text\0]`.
-fn template_tail(template: &[u8]) -> Option<&[u8]> {
-    let mut r = Reader::new(template);
-    r.u32le()?; // template appearance id
-    let _name = r.cstr()?;
-    let _suffix = r.cstr()?;
-    let _icon = r.u32le()?;
-    let _state = r.cstr()?;
-    let _text = r.cstr()?;
-    Some(&template[r.p..])
-}
-
-/// Build one 0x0026 body from a captured stock template plus VM-derived fields.
+/// Build one 0x0026 body from a captured stock template plus head fields.
 pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
-    let template_tail = template_tail(p.template)?;
-    if template_tail.len() < 16 {
-        return None;
+    let mut record = AppearanceRecord::template(p.template)?;
+    let template_maptext = record.maptext_size;
+    record.id = p.id;
+    record.name = p.name.to_owned();
+    record.suffix = p.suffix.to_owned();
+    record.icon = p.icon;
+    record.icon_state = p.icon_state.to_owned();
+    record.text = p.short.to_owned();
+    record.dir = p.dir;
+    if let Some(layer) = p.layer {
+        record.layer = layer;
     }
-    let mut tail = template_tail.to_vec();
-    // `tail[9]` is the direction. `tail[10]` is the atom-kind flag byte, and
-    // `tail[11]` marks whether the icon has directional states; keep both from
-    // the template so the stock renderer treats the atom the same way.
-    tail[9] = p.dir;
-
-    // Tail offsets: 9 is the direction, 10..14 the atom-type flags, 21..23 the
-    // verb count. The layer is the last f32 before `screen_loc` and the var mask.
-    if let Some(aflags) = p.aflags {
-        tail[10..14].copy_from_slice(&aflags.to_le_bytes());
+    record.verbs = p.verbs.iter().map(|&v| u32::from(v)).collect();
+    if let Some(word) = p.aflags {
+        record.word = word;
     }
     if p.opaque {
-        tail[10] |= 0x01;
+        record.word |= 1;
     }
-    let trailer = if tail.ends_with(&[0x00, 0x02, 0x01]) { 3 } else { 2 };
-    let layer_at = tail.len().checked_sub(4 + trailer)?;
-    if let Some(layer) = p.layer {
-        // DD writes any negative layer (FLOAT_LAYER and below) as -1.
-        let layer = if layer < 0.0 { -1.0f32 } else { layer };
-        tail[layer_at..layer_at + 4].copy_from_slice(&layer.to_le_bytes());
+    if let Some(screen_loc) = p.screen_loc {
+        record.screen_loc = screen_loc.to_owned();
     }
-
-    // In every captured 0x0026 template the verb count sits at tail offset 21,
-    // immediately after the three atom slots and icon reference. The count is
-    // u16, but each following verb id occupies a full u32 (the high half is
-    // zero in every stock capture). Stock DD fills this list with the proc ids
-    // available on that atom; an empty list makes DreamSeeker ignore
-    // Byond.command("Who") from the stat panel.
-    if tail.len() < 23 || p.verbs.len() > usize::from(u16::MAX) {
-        return None;
+    if let Some(vars) = p.vars {
+        record.vars = vars.clone();
     }
-    let mut w = Writer::with_capacity(
-        p.name.len() + p.suffix.len() + p.icon_state.len() + p.short.len() + tail.len() + p.verbs.len() * 4 + 2,
-    );
-    w.u32le(p.id).cstr(p.name).cstr(p.suffix).u32le(p.icon)
-        .cstr(p.icon_state).cstr(p.short)
-        .raw(&tail[..21])
-        .u16le(p.verbs.len() as u16);
-    for &verb in p.verbs {
-        w.u32le(u32::from(verb));
-    }
-    if p.screen_loc.is_some() || p.vars.is_some() {
-        let empty = AppearanceVars::default();
-        let vars = p.vars.unwrap_or(&empty);
-        w.raw(&tail[23..layer_at + 4]);
-        w.cstr(p.screen_loc.unwrap_or(""));
-        vars.write(&mut w);
-    } else {
-        w.raw(&tail[23..]);
-    }
-    Some(w.into_vec())
+    Some(record.encode(template_maptext))
 }
 
-/// Short label stock DS puts after `icon_state`.
+/// The `text` DS draws for an atom without an icon, when the atom does not
+/// set `text` itself.
 ///
 /// Mob records use the icon state when it exists; turf, area and obj records
 /// use the atom's name. This is why a turf named `alpha` with `icon_state =
@@ -204,6 +526,120 @@ pub fn short_label(kind: u8, icon_state: &str, name: &str) -> String {
         icon_state
     };
     source.chars().next().map(|c| c.to_string()).unwrap_or_default()
+}
+
+/// One entry of a DM colour-matrix list, as `color = list(...)` holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MatrixEntry {
+    Num(f32),
+    /// A colour string, parsed: RGB and the alpha byte when the string had one.
+    Color(Option<([u8; 3], Option<u8>)>),
+    /// A nested list of numbers (one row).
+    Row(Vec<f32>),
+    /// Anything else (reads as 0 where a number is expected).
+    Other,
+}
+
+/// The colour matrix a `color = list(...)` assignment produces, starting from
+/// the atom's current plain colour `rgba`, or `None` when the list is not a
+/// colour matrix (or reduces to a plain colour).
+///
+/// - 9 to 12 numbers fill the RGB rows (rr rg rb, gr gg gb, br bg bb) and then
+///   the RGB constants; alpha keeps the current alpha.
+/// - 16 or more numbers fill the full 20-entry matrix in order.
+/// - 3 to 5 entries are rows: a colour string gives r, g, b (and a, if the
+///   string has alpha) divided by 255; a number n zeroes the row and puts
+///   n/255 on its diagonal; a nested list gives up to four values.
+pub fn color_matrix(entries: &[MatrixEntry], rgba: [u8; 4]) -> Option<ColorValue> {
+    let mut m = [0.0f32; 20];
+    for i in 0..4 {
+        m[i * 5] = f32::from(rgba[i]) / 255.0;
+    }
+    let num = |e: &MatrixEntry| match e {
+        MatrixEntry::Num(n) => *n,
+        _ => 0.0,
+    };
+    let n = entries.len();
+    if n == 1 {
+        return None;
+    }
+    if n >= 16 {
+        for (slot, e) in m.iter_mut().zip(entries) {
+            *slot = num(e);
+        }
+    } else if (9..=12).contains(&n) {
+        let mut at = 0usize;
+        for e in entries {
+            if at & 3 == 3 {
+                at += 1;
+            }
+            if at == 12 {
+                at = 16;
+            }
+            m[at] = num(e);
+            at += 1;
+        }
+        m[15] = f32::from(rgba[3]) / 255.0;
+    } else if (3..=5).contains(&n) {
+        for (row, e) in entries.iter().enumerate() {
+            let at = row * 4;
+            match e {
+                MatrixEntry::Num(v) => {
+                    m[at..at + 4].fill(0.0);
+                    if row < 4 {
+                        m[at + row] = v / 255.0;
+                    }
+                }
+                MatrixEntry::Row(values) => {
+                    for (k, v) in values.iter().take(4).enumerate() {
+                        m[at + k] = *v;
+                    }
+                }
+                MatrixEntry::Color(Some((rgb, alpha))) => {
+                    for k in 0..3 {
+                        m[at + k] = f32::from(rgb[k]) / 255.0;
+                    }
+                    if let Some(a) = alpha {
+                        m[at + 3] = f32::from(*a) / 255.0;
+                    }
+                }
+                MatrixEntry::Color(None) | MatrixEntry::Other => {}
+            }
+        }
+    } else {
+        return None;
+    }
+    Some(reduce_matrix(m))
+}
+
+/// A colour value after a matrix assignment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColorValue {
+    Plain([u8; 4]),
+    Matrix([f32; 20]),
+}
+
+/// A matrix with only diagonal entries, each a whole multiple of 1/255, and
+/// no constants is a plain colour.
+///
+/// [rustyond] The engine's exact reduction test (tolerance, out-of-range
+/// diagonals) is not settled; this exact-multiple rule is ours.
+fn reduce_matrix(m: [f32; 20]) -> ColorValue {
+    let mut rgba = [0u8; 4];
+    for (i, &v) in m.iter().enumerate() {
+        let (row, col) = (i / 4, i % 4);
+        if row < 4 && row == col {
+            let scaled = v * 255.0;
+            let byte = scaled.round();
+            if !(0.0..=255.0).contains(&byte) || (scaled - byte).abs() > 1e-3 {
+                return ColorValue::Matrix(m);
+            }
+            rgba[row] = byte as u8;
+        } else if v != 0.0 {
+            return ColorValue::Matrix(m);
+        }
+    }
+    ColorValue::Plain(rgba)
 }
 
 #[cfg(test)]
@@ -226,6 +662,22 @@ mod tests {
         check(world::APP_FLOOR, 2, "floor", 0, "floor", "f", 2, 2.0);
         check(world::APP_AREA, 1, "area", 0xffff, "", "a", 2, 1.0);
         check(world::APP_OBSTACLE, 3, "player", 1, "player", "p", 2, 3.0);
+    }
+
+    #[test]
+    fn captured_records_round_trip() {
+        for template in [
+            world::APP_MOB, world::APP_CLIENT, world::APP_FLOOR, world::APP_AREA,
+            world::APP_OBSTACLE, world::APP_DIR_EAST, world::APP_DIR_SOUTH,
+            world::APP_DIR_WEST, world::APP_DIR_NORTH,
+        ] {
+            let record = AppearanceRecord::decode(template, false).unwrap();
+            assert_eq!(record.encode([32, 32]), template);
+        }
+        // The area template's tail is luminosity 1 (mask 0x2).
+        let area = AppearanceRecord::decode(world::APP_AREA, false).unwrap();
+        assert_eq!(area.vars.luminosity, 1);
+        assert_eq!(area.pointers, [Pointer::Number(0), Pointer::Number(0), Pointer::Number(1)]);
     }
 
     #[test]
@@ -257,10 +709,10 @@ mod tests {
     #[test]
     fn var_tail_widths_and_order() {
         let vars = AppearanceVars {
-            luminosity: Some(3),
-            color: Some([255, 255, 255, 0x80]),
-            tile_mover: true,
-            icon_wz: Some([-2, 5]),
+            luminosity: 3,
+            color: [255, 255, 255, 0x80],
+            flags2: 1,
+            icon_wz: [-2, 5],
             ..Default::default()
         };
         let got = appearance(&AppearanceParams {
@@ -278,7 +730,7 @@ mod tests {
             ..Default::default()
         }).unwrap();
         // The suffix is a cstring right after the name.
-        assert_eq!(&got[4..11], b"rock\0x\0");
+        assert_eq!(&got[4..11], b"rock x ");
         // Mask 0x2 | 0x40 | 0x4000 | 0x8000 (u32 form with 0x80), then the
         // payloads in bit order: luminosity byte, RGBA, high flags word, icon_w/z.
         let mask = 0x0002u32 | 0x0040 | 0x4000 | 0x8000 | 0x80;
@@ -306,24 +758,138 @@ mod tests {
     }
 
     #[test]
-    fn verb_ids_are_stock_sized() {
-        let got = appearance(&AppearanceParams {
-            template: world::APP_CLIENT,
-            id: 4,
-            name: "client",
-            icon: 0xffff,
-            icon_state: "",
-            short: "c",
-            dir: 2,
-            layer: Some(0.0),
-            verbs: &[0x1234, 0x5678],
-            ..Default::default()
-        }).unwrap();
+    fn verb_id_width_follows_the_world() {
+        let mut record = AppearanceRecord::template(world::APP_CLIENT).unwrap();
+        record.verbs = vec![0x1234, 0x5678];
         // The tail starts at byte 19 in APP_CLIENT, so the verb count is at 40.
-        assert_eq!(&got[40..42], &2u16.to_le_bytes());
-        assert_eq!(&got[42..50], &[
-            0x34, 0x12, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-        ]);
-        assert_eq!(got.len(), world::APP_CLIENT.len() + 8);
+        record.wide_verbs = Some(true);
+        let wide = record.encode([32, 32]);
+        assert_eq!(&wide[40..42], &2u16.to_le_bytes());
+        assert_eq!(&wide[42..50], &[0x34, 0x12, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00]);
+        assert_eq!(wide.len(), world::APP_CLIENT.len() + 8);
+        record.wide_verbs = Some(false);
+        let narrow = record.encode([32, 32]);
+        assert_eq!(&narrow[42..46], &[0x34, 0x12, 0x78, 0x56]);
+        assert_eq!(narrow.len(), world::APP_CLIENT.len() + 4);
+        assert_eq!(AppearanceRecord::decode(&narrow, false).unwrap().verbs, vec![0x1234, 0x5678]);
+    }
+
+    #[test]
+    fn head_fields_in_order() {
+        let mut record = AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+        record.suffix = "x".into();
+        record.maptext = "<b>hi</b>".into();
+        record.maptext_size = [0, 64];
+        record.maptext_offset = [-4, 8];
+        record.pointers[0] = Pointer::Appearance(77);
+        record.overlays = vec![10, 11];
+        record.underlays = vec![12];
+        record.layer = -2.5;
+        let body = record.encode([32, 32]);
+        let back = AppearanceRecord::decode(&body, false).unwrap();
+        assert_eq!(back.suffix, "x");
+        assert_eq!(back.maptext, "<b>hi</b>");
+        // A zero width is sent as the world icon size.
+        assert_eq!(back.maptext_size, [32, 64]);
+        assert_eq!(back.maptext_offset, [-4, 8]);
+        assert_eq!(back.pointers[0], Pointer::Appearance(77));
+        assert_eq!(back.overlays, vec![10, 11]);
+        assert_eq!(back.underlays, vec![12]);
+        assert_eq!(back.layer, -1.0);
+    }
+
+    #[test]
+    fn var_tail_order_and_widths() {
+        let vars = AppearanceVars {
+            infra_luminosity: 3,
+            luminosity: 2,
+            invisibility: 60,
+            pixel: [1, -2, 3, -4],
+            glide_size: 8.0,
+            transform: Some([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]),
+            color: [0x10, 0x20, 0x30, 0x80],
+            blend_mode: 2,
+            plane: -7,
+            color_matrix: Some(IDENTITY_COLOR_MATRIX),
+            filters: Some(vec![]),
+            render_source: "src".into(),
+            render_target: "*tgt".into(),
+            vis_flags: 0x0102,
+            flags2: 1,
+            icon_wz: [5, -6],
+        };
+        let mut w = Writer::new();
+        vars.write(&mut w);
+        let b = w.into_vec();
+        assert_eq!(&b[..4], &(0xff7fu32 | 0x80).to_le_bytes());
+        let mut at = 4;
+        let mut take = |n: usize| { let s = b[at..at + n].to_vec(); at += n; s };
+        assert_eq!(take(3), [3, 2, 60]);
+        assert_eq!(take(8), [1, 0, 0xfe, 0xff, 3, 0, 0xfc, 0xff]);
+        assert_eq!(take(4), 8.0f32.to_le_bytes());
+        assert_eq!(take(24)[..4], 2.0f32.to_le_bytes());
+        assert_eq!(take(4), [0x10, 0x20, 0x30, 0x80]);
+        assert_eq!(take(1), [2]);
+        assert_eq!(take(2), (-7i16).to_le_bytes());
+        assert_eq!(take(80)[..4], 1.0f32.to_le_bytes());
+        assert_eq!(take(1), [0]);
+        assert_eq!(take(9), *b"src\0*tgt\0");
+        assert_eq!(take(2), [2, 1]);
+        assert_eq!(take(4), [1, 0, 0, 0]);
+        assert_eq!(take(4), [5, 0, 0xfa, 0xff]);
+        assert_eq!(at, b.len());
+        // Alpha alone travels in the colour word, not in bit 0x1.
+        let alpha = AppearanceVars { color: [255, 255, 255, 0x40], ..Default::default() };
+        let mut w = Writer::new();
+        alpha.write(&mut w);
+        assert_eq!(w.into_vec(), [0x40, 0xff, 0xff, 0xff, 0x40]);
+    }
+
+    #[test]
+    fn filter_record_layout() {
+        let mut f = FilterRecord::new(4);
+        f.flags = 1;
+        f.id = 9;
+        f.num_1 = Some(2.0);
+        f.name_200 = Some("n".into());
+        f.transform_4000 = Some(None);
+        let mut w = Writer::new();
+        f.write(&mut w);
+        let b = w.into_vec();
+        assert_eq!(&b[..6], &[4, 1, 9, 0, 0, 0]);
+        assert_eq!(&b[6..10], &(0x4201u32 | 0x80).to_le_bytes());
+        assert_eq!(&b[10..14], &2.0f32.to_le_bytes());
+        assert_eq!(&b[14..], &[b'n', 0, 0]);
+        let mut w = Writer::new();
+        FilterRecord::new(0).write(&mut w);
+        assert_eq!(w.into_vec(), [0]);
+    }
+
+    #[test]
+    fn color_matrix_forms() {
+        let n = |v: &[f32]| v.iter().map(|&x| MatrixEntry::Num(x)).collect::<Vec<_>>();
+        let white = [255; 4];
+        // A 9-entry identity reduces back to the plain colour.
+        assert_eq!(
+            color_matrix(&n(&[1., 0., 0., 0., 1., 0., 0., 0., 1.]), white),
+            Some(ColorValue::Plain(white)),
+        );
+        // Greyscale keeps the current alpha in aa and puts constants in row 5.
+        let grey = color_matrix(&n(&[0.3, 0.3, 0.3, 0.6, 0.6, 0.6, 0.1, 0.1, 0.1, 0.5, 0.5, 0.5]),
+            [255, 255, 255, 128]).unwrap();
+        let ColorValue::Matrix(m) = grey else { panic!() };
+        assert_eq!(&m[..4], &[0.3, 0.3, 0.3, 0.0]);
+        assert_eq!(m[15], 128.0 / 255.0);
+        assert_eq!(&m[16..], &[0.5, 0.5, 0.5, 0.0]);
+        // Row strings: red row only, others from the current colour.
+        let rows = vec![
+            MatrixEntry::Color(Some(([0, 255, 0], None))),
+            MatrixEntry::Color(Some(([255, 0, 0], None))),
+            MatrixEntry::Num(255.0),
+        ];
+        let ColorValue::Matrix(m) = color_matrix(&rows, white).unwrap() else { panic!() };
+        assert_eq!(&m[..8], &[0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&m[8..12], &[0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(color_matrix(&n(&[1., 2.]), white), None);
     }
 }

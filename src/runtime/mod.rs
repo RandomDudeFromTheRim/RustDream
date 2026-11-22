@@ -5,7 +5,7 @@ mod arith;
 mod builtin_vars;
 mod builtins;
 mod client;
-mod colors;
+pub(crate) mod colors;
 mod dispatch;
 mod errors;
 mod execute;

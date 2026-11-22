@@ -128,6 +128,10 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   `/client/New`.
 - The `/sound` `environment` var isn't sent (the wire message has no field for it yet).
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
+- `0x0026` records carry every var-tail field DD sends except `filters` (the parameter
+  slots are not mapped yet; a one-time `[rustyond]` warning says so), overlays/underlays
+  and mouse pointers. Boot map records still send only the head and the opacity bit; the
+  full tail appears after the atom's first appearance change.
 - Keys are not authenticated, and stock DreamSeeker 516's guest credential doesn't hold
   its computer id in plain form, so every connection is a new guest with its own id.
   dd.exe gives a machine one stable key and, when a second connection uses a key, ends
