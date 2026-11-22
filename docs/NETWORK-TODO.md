@@ -36,6 +36,16 @@ owned the verb when the client cached it (often the lobby mob), which made TG's
 dead to use this!" after ghosting. Object verbs still resolve through the wire
 ref map and need a capture of their `0x0002` src refs before further changes.
 
+### P1 — per-client culling and mid-session vision updates are unverified
+
+view()/viewers() follow dd.exe's line of sight, lighting, invisibility and sight flags
+(`src/runtime/vision.rs`), but the map send does not use them: every turf and atom in the
+client's view rectangle is sent and DreamSeeker is left to darken and hide. Whether dd.exe
+leaves out atoms behind walls, on dark tiles or with invisibility above the mob's
+`see_invisible` has not been captured (needs a wire log of a client next to a wall, a
+dark area and an invisibility 101 obj). A `sight`, `see_invisible` or `see_in_dark`
+change after login is not sent; dd.exe's message for it has not been captured either.
+
 ### P1 — viewport eye position is guessed for large worlds
 
 The `0x0007` world state reports the eye at `(view - 1) / 2`. That reproduces the 12x12

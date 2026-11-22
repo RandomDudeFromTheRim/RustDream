@@ -891,7 +891,7 @@ impl<'a> Vm<'a> {
         Some(Ok(object))
     }
 
-    fn string_ids(&self, name: &str) -> Vec<u32> {
+    pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {
         let index = self.static_string_ids.get_or_init(|| {
             let mut index: HashMap<String, Vec<u32>> = HashMap::new();
             for (i, text) in self.strings.iter().enumerate() {

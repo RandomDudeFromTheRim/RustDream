@@ -81,7 +81,7 @@ appearances (Fugue `render/scene.cpp`).
 | sight/see_invisible changes | DS needs a new vision block | only the initial `0x0007` carries 0x20/0x80; movement frames don't (`wire.rs:2493-2499`) | wrong | TG | M |
 | eye value choice | the mob's live value | the maximum over live and class values, so lowering see_invisible or clearing sight bits is ignored (`wire.rs:502-559`) | wrong | TG | M |
 | per-client visibility | atoms with invisibility above the viewer's see_invisible are not offered to it (Verb_MatchNameInList); map send follows the view | everything in the cache rectangle is sent; DS hides by invisibility itself (`wire.rs:1957-1979,2695-2699`) | unverified | TG | L |
-| darkness | turfs out of light and beyond see_in_dark are dark | not modelled | unverified | SS13 | L |
+| darkness | turfs out of light and beyond see_in_dark are dark | view() models it (`vision.rs`); the map send still sends every atom in the view rectangle and leaves darkness to DS | unverified | SS13 | L |
 | map cache follow | the cache is re-armed as the eye moves | only a view resync re-arms it (`docs/NETWORK-TODO.md`) | partial | TG | M |
 | eye position, large worlds | stock values for a world larger than the window | guessed (`NETWORK-TODO.md` P1) | unverified | TG | M |
 | SIDE_MAP | camera extras for SIDE_MAP | top-down path (`wire.rs:2373-2384`) | unverified | TG | S |
