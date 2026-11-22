@@ -1267,7 +1267,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
     }
 }
 
-fn intern_text(f: &Frame, text: String) -> u32 {
+pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
     let mut map = f.intern.borrow_mut();
     if map.is_empty() {
         for (i, known) in f.strings.iter().enumerate() {
@@ -1453,7 +1453,7 @@ fn is_visual_field(f: &Frame, id: u32) -> bool {
             | "mouse_opacity" | "maptext" | "maptext_width" | "maptext_height" | "maptext_x"
             | "maptext_y" | "suffix" | "text" | "luminosity" | "mouse_over_pointer"
             | "mouse_drag_pointer" | "mouse_drop_pointer" | "icon_w" | "icon_z" | "vis_flags"
-            | "infra_luminosity" | "screen_loc"
+            | "infra_luminosity" | "screen_loc" | "filters"
     )
 }
 
@@ -1576,6 +1576,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 {
                     f.world.note_mutation(MapMutation::Visual(o as u32));
                 }
+                super::filters::after_var_write(f, o as u32, id);
             }
         }
         Var::Global(n) => {

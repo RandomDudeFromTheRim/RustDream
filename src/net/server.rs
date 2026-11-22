@@ -18,7 +18,7 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    client_pixel_offset, eye_state_for_vm, live_object_kind, map_appearance_body,
+    eye_state_for_vm, live_object_kind, map_appearance_body,
     screen_appearance_body, EyeState, LiveOverlays, SelfRec, Viewport,
     WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
@@ -1801,7 +1801,7 @@ impl Server {
         view.eye = target.eye;
         if let Some(mut eye) = eye_state_for_vm(vm, target.mob, world.view_mode) {
             if let Some(client) = c.vm_client {
-                eye.pixel = client_pixel_offset(vm, client);
+                eye.pixel = super::wire::pixel_offsets(vm, client);
             }
             view.eye_state = eye;
         }
@@ -1870,7 +1870,7 @@ impl Server {
             .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode))
             .map(|mut eye| {
                 if let Some(client) = client {
-                    eye.pixel = client_pixel_offset(vm, client);
+                    eye.pixel = super::wire::pixel_offsets(vm, client);
                 }
                 eye
             });

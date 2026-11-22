@@ -250,7 +250,8 @@ VM:
 - `"[M]"` for a `/mutable_appearance` with no name prints its type; dd.exe prints "".
 - `animate()`: `ANIMATION_SLICE` writes no vars, as dd.exe does, but keeps no slice node
   and sends nothing for it (diagnosed); a relative `color` with a list of color strings
-  diagnoses and uses the new color; filter steps set the filter's vars but record no step.
+  diagnoses and uses the new color; filter steps set the filter's vars and the owner's
+  appearance reaches clients at its end state, with no interpolated step.
   The step-list bookkeeping is approximate: finished sequences are dropped by end time plus
   DD's 3.5-tick grace, and superseded ones once their successor has started, rather than
   by DD's per-step finish test (which also merges appearances); `ANIMATION_END_NOW` clears
@@ -299,11 +300,16 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   and filters get no frame (`[rustyond] animate(): no 0x00f0 frame ...`, once). The frame
   is not yet compared with a DD capture or checked on a live client.
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
-- `0x0026` records carry every var-tail field DD sends except mouse pointers. The `filters`
-  chain is built from live filter objects for all 14 types; minimal default and explicit
-  argument captures match dd.exe byte for byte. Boot map records send
-  the head (suffix and text included), the overlay lists and the opacity bit but not the
-  var tail; the full tail appears after the atom's first appearance change.
+- `0x0026` records carry every var-tail field DD sends except mouse pointers. Every
+  atom kind's flags word starts from its compiled class word (a turf compiled opaque
+  blocks sight). The `filters` chain is built from live filter objects for all 14 types:
+  slot sets, defaults, tags and name ids follow the engine (unit tests, `filterdefaults`
+  probe), not yet compared with a dd.exe byte capture. Boot map records are the full
+  live record; the default turf, default area and client appearance still send the
+  template var tail.
+- Verbs: any proc in src's `verbs` (`verbs += /client/proc/x` included) can be invoked,
+  as in the engine; definitions for flagged and categorised procs still go out at login
+  rather than lazily with the first appearance that names them.
 - Overlays and underlays reach the client for map atoms only: screen objects and the
   live player mob still send empty lists. Overlay ids are never recycled (appearance
   values are never freed).

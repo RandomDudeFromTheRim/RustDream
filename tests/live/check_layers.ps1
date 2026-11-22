@@ -13,6 +13,15 @@ $output = Join-Path $repo 'logs'
 $desktop = 'rustyond-layer-parity'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 
+# Rebuild the fixture when its source is newer than the .dmb (or it is missing).
+$dme = Join-Path $PSScriptRoot 'layers.dme'
+if (-not (Test-Path $dmb) -or (Get-Item $dme).LastWriteTime -gt (Get-Item $dmb).LastWriteTime) {
+    . (Join-Path $PSScriptRoot '..\byond.ps1')
+    $dmExe = Join-Path (Assert-Byond) 'dm.exe'
+    & $dmExe $dme | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "layers.dme did not compile" }
+}
+
 $runs = @(@{ Port = 26171; Engine = 'dd'; Label = 'dd'; Ready = 'LAYERS: login' })
 if ($BaselineExe) {
     $runs += @{ Port = 26172; Engine = 'ours'; Label = 'before'; Ready = 'world burst sent'; Exe = $BaselineExe }

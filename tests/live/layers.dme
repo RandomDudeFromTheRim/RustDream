@@ -14,6 +14,13 @@
 	icon = 'live.dmi'
 	icon_state = "floor"
 
+// A wall compiled opaque: its appearance word carries bit 0 from the class
+// word, so the client hides what is behind it (line of sight).
+/turf/wall
+	icon = 'live.dmi'
+	icon_state = "box"
+	opacity = 1
+
 /obj/box
 	name = "layer box"
 	icon = 'live.dmi'
@@ -39,6 +46,12 @@
 	loc = locate(5, 5, 1)
 	plane = 3
 	world.log << "LAYERS: login plane=[plane] at [x],[y],[z]"
+	// A filter added after login reaches the client only if the change is
+	// journaled.
+	spawn(3)
+		lower_box.filters += filter(type = "outline", size = 2, color = "#ff0000")
+
+var/global/obj/box/lower_box
 
 /world/New()
 	..()
@@ -47,5 +60,10 @@
 	upper.pixel_y = 13
 	var/obj/box/lower = new(locate(6, 5, 1))
 	lower.plane = -1
+	lower_box = lower
 	new /obj/cover(locate(5, 5, 1))
 	new /obj/multiply(locate(7, 5, 1))
+	// The wall column at x = 3 hides the box at x = 2 from the player at 5,5.
+	for (var/y in 3 to 7)
+		new /turf/wall(locate(3, y, 1))
+	new /obj/box(locate(2, 5, 1))

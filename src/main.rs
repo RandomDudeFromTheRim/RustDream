@@ -500,7 +500,6 @@ fn run_commands(
     vm: &Vm<'_>,
     server: &mut net::server::Server,
     ready: Vec<commands::Command>,
-    verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
     if ready.is_empty() {
         return;
@@ -508,7 +507,7 @@ fn run_commands(
     for command in ready {
         match command {
             commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
-            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server, verb_proc_ids),
+            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
         }
     }
     vm.drain();
@@ -665,7 +664,6 @@ fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbInvocation>,
     server: &net::server::Server,
-    verb_proc_ids: &std::collections::HashSet<usize>,
 ) {
     for verb in verbs {
         let Some(client_id) = server.vm_client_for(verb.connection) else {
@@ -682,10 +680,9 @@ fn dispatch_verbs(
             eprintln!("[verb] id={} outside DMB proc table", verb.id);
             continue;
         };
-        if !verb_proc_ids.contains(&proc_id) {
-            eprintln!("[verb] id={} is not a /verb/ proc ({path})", verb.id);
-            continue;
-        }
+        // Any proc can be a verb: the engine checks no flag, category or path,
+        // only that src (or the client) has it in `verbs` (MobCommand runs it by
+        // name from src's verbs list), which `resolve_verb_src` enforces.
         let sent_src = verb_ref_val(
             vm,
             verb.src_kind,
@@ -2173,13 +2170,9 @@ fn run() {
     // proc paths. A proc path `/mob/verb/foo` belongs to the `/mob` class.
     let mut verb_groups: HashMap<&str, Vec<u32>> = HashMap::new();
     for (i, path) in proc_paths.iter().enumerate() {
-        // `set popup_menu = TRUE` (flags 0x20) is how a /client/proc can be a
-        // verb without /verb/ in its path or a category, as TG's View Variables
-        // does. It seeds that owner's compiled verbs list just like a /verb/ path.
-        let verb_proc = proc_infos.get(i).is_some_and(|info| info.flags & 0x20 != 0);
-        let owner = path.rsplit_once("/verb/").or_else(|| {
-            if verb_proc { path.rsplit_once("/proc/") } else { None }
-        }).map(|(owner, _)| owner);
+        // Only `/verb/` procs seed a class's compiled verbs. A `/client/proc`
+        // becomes a verb only through `verbs += ...` (TG's admin verbs).
+        let owner = path.rsplit_once("/verb/").map(|(owner, _)| owner);
         if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
             verb_groups.entry(owner).or_default().push(i as u32);
         }
@@ -3171,17 +3164,19 @@ fn run() {
         .filter(|(i, info)| {
             proc_paths.get(*i).is_some_and(|p| p.contains("/verb/"))
                 || strings.get(info.verb_cat as usize).is_some_and(|s| !s.is_empty())
-                // Context-menu verbs on ordinary procs are marked by
-                // `set popup_menu = TRUE`; TG's View Variables is one.
+                // Proc flag 0x20 is `set category = null` (hidden from the
+                // panels, still in right-click menus; 0x40 is `popup_menu = 0`).
+                // Such a proc can still be added to `verbs`, so the client needs
+                // its definition. Defining a verb is not giving it to anyone:
+                // dispatch still requires it in src's `verbs`.
                 || info.flags & 0x20 != 0
         })
         .map(|(i, _)| i)
         .collect();
-    // dd.exe also advertises proc ids named in a compiled class `verbs` list,
-    // even when the proc has no category and no `/verb/` in its path (TG's
-    // /client/proc/__avd_debug_variables is one). Those lists are DMB list ids
-    // recorded in `list_defaults`; DreamSeeker sends the same ids back in c2s
-    // verb frames, so the dispatcher must accept them too.
+    // A proc named in a compiled class `verbs` list is a verb of that class
+    // whatever its path (the engine builds an object's initial verbs from the
+    // class verb arrays, MakeProtoObjAppearance). Those lists are DMB list ids
+    // recorded in `list_defaults`; their procs need definitions too.
     if verbs_id != 0xFFFF {
         for fields in &list_defaults {
             if let Some(&(_, list_id)) = fields.iter().find(|(field, _)| *field == verbs_id) {
@@ -3553,7 +3548,7 @@ fn run() {
                         vm.drain();
                         launch_pending_routes(&vm, &mut pending_force_routes);
                         let ready = commands.take_ready();
-                        run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                        run_commands(&vm, &mut server, ready);
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
@@ -3694,7 +3689,7 @@ fn run() {
                         }
                     }
                     let ready = commands.take_ready();
-                    run_commands(&vm, &mut server, ready, &verb_proc_ids);
+                    run_commands(&vm, &mut server, ready);
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);

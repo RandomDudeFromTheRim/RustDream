@@ -3841,10 +3841,15 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                     }
-                    // `A.filters += filter(...)` stores copies (dd.exe).
-                    if op == 0x45 && self.is_filters_var(f, &var) && a.tag == 0x28 {
+                    // `A.filters += filter(...)` stores copies (dd.exe); `-=`
+                    // matches by identity, name, type and tag, or parameters.
+                    if matches!(op, 0x45 | 0x46) && self.is_filters_var(f, &var) && a.tag == 0x28 {
                         if let Some(owner) = field_target(f) {
-                            self.add_filters(f, owner as u32, a, b);
+                            if op == 0x45 {
+                                self.add_filters(f, owner as u32, a, b);
+                            } else {
+                                self.remove_filters(f, owner as u32, a, b);
+                            }
                             continue;
                         }
                     }
