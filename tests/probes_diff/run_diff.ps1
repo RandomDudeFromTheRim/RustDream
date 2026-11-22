@@ -611,7 +611,14 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
                 $status = 'OURS_NOPROC'; $note = "missing proc(s): $($missing -join ',')"
             } else {
                 $idxs = @($procNames | ForEach-Object { [int]$procMap[$_] })
-                $until = if ($name -eq 'loopbudget' -and $key -eq 't5') { 'done=' } else { '' }
+                $until = ''
+                if ($name -eq 'loopbudget') {
+                    $until = switch ($key) {
+                        't3' { 's0;r=' }
+                        't5' { 'done=' }
+                        default { '' }
+                    }
+                }
                 $r = Invoke-OursProc -dmb $cmp.Dmb -dir $dir -ProcIdxs $idxs -Seq ($idxs.Count -gt 1) -UntilPrefix $until
                 if ($r.Status -eq 'OK') {
                     $oursValue = $r.Value
