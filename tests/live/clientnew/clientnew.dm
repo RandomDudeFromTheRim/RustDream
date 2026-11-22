@@ -8,7 +8,11 @@
 //   b  return null without ..()
 //   c  set mob to a new mob itself, no ..(), return null
 //   d  ..() then return a different mob than client.mob
-//   e  control: return ..()
+//   e  ..() then return 1
+//   f  sleep(10), then return ..()
+//   seq  (case_seq.dme) one connection after another in one session, taking
+//        b, c, d, e, f in turn; 3 s after each New the world logs whether the
+//        client is still there and its mob ("conn N settled").
 
 /world
 	name = "Live Test ClientNew"
@@ -59,9 +63,21 @@
 		L += C
 	return L
 
+var/global/conn_n = 0
+var/global/list/seq_order = list("b", "c", "d", "e", "f")
+
 /client/New()
+	var/which = CASE
+	if (which == "seq")
+		conn_n++
+		which = conn_n <= seq_order.len ? seq_order[conn_n] : "e"
+		cn("conn [conn_n] case=[which]")
+		var/n = conn_n
+		var/client/me = src
+		spawn(30)
+			cn("conn [n] settled client=[me ? "yes" : "gone"] mob=[mobinfo(me ? me.mob : null)]")
 	cn("client/New mob=[mobinfo(mob)]")
-	switch (CASE)
+	switch (which)
 		if ("a")
 			var/r = ..()
 			cn("a ..() returned [mobinfo(r)] mob=[mobinfo(mob)]")
@@ -77,8 +93,17 @@
 			var/mob/other/O = new
 			cn("d ..() returned [mobinfo(r)], returning /mob/other")
 			return O
+		if ("e")
+			var/r = ..()
+			cn("e ..() returned [mobinfo(r)], returning 1")
+			return 1
+		if ("f")
+			sleep(10)
+			cn("f slept, mob=[mobinfo(mob)]")
+			var/r = ..()
+			cn("f ..() returned [mobinfo(r)]")
+			return r
 	var/r = ..()
-	cn("e ..() returned [mobinfo(r)]")
 	return r
 
 /client/Del()
