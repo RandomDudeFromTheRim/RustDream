@@ -2,6 +2,10 @@
 // the engine's per-type defaults (FilterBase default setter), and writes to them.
 /obj/fd
 
+// rays' size default is half the world icon width (32 here, not 16).
+/world
+	icon_size = 64
+
 // dm_filter does not declare these for the compiler; `:` needs some type that does.
 /datum/fd_names
 	var/density

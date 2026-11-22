@@ -917,20 +917,59 @@ fn filter_record(vm: &Vm<'_>, resources: &[ResourceFile], value: Val) -> Option<
     }
     let kind = filter_kind(&text_any(vm, value.data, "type"))?;
     let id = value.data;
-    let mut rec = FilterRecord::new(kind);
-    rec.flags = match vm.filter_tag(value) { 0 => 1, tag => tag };
-    rec.id = field_any(vm, id, "name")
+    let tag = match vm.filter_tag(value) { 0 => 1, tag => tag };
+    let name = field_any(vm, id, "name")
         .filter(|v| matches!(v.tag, 0x06 | 0x0d) && !vm.string_of(v.data).is_empty())
         .map_or(0, |v| v.data);
-    let num = |name: &str, default: f32| Some(number_any(vm, id, name).unwrap_or(default));
+    filter_slots(kind, tag, name, &VmFilter { vm, resources, id })
+}
+
+/// What a filter record reads from one filter object, so the per-type slot
+/// sets can be tested without a VM.
+trait FilterParams {
+    fn num(&self, name: &str) -> Option<f32>;
+    /// A colour slot as little-endian RGBA; `alpha` replaces the top byte.
+    fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32>;
+    fn matrix(&self) -> [f32; 20];
+    fn icon(&self, default: u32) -> u32;
+    fn render_source(&self) -> String;
+    fn transform(&self) -> Option<[f32; 6]>;
+    fn half_icon_width(&self) -> f32;
+}
+
+struct VmFilter<'v, 'a> {
+    vm: &'v Vm<'a>,
+    resources: &'v [ResourceFile],
+    id: u32,
+}
+
+impl FilterParams for VmFilter<'_, '_> {
+    fn num(&self, name: &str) -> Option<f32> { number_any(self.vm, self.id, name) }
+    fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
+        filter_color_word(self.vm, self.id, name, alpha)
+    }
+    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.vm, self.id, IDENTITY_COLOR_MATRIX) }
+    fn icon(&self, default: u32) -> u32 { filter_icon(self.vm, self.resources, self.id, default) }
+    fn render_source(&self) -> String { text_any(self.vm, self.id, "render_source") }
+    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.vm, self.id) }
+    fn half_icon_width(&self) -> f32 { f32::from(self.vm.world.tile_w) * 0.5 }
+}
+
+/// The record for a filter of wire type `kind` with tag byte `tag` and name
+/// string id `name`: every slot of the type's mask, from `p`.
+fn filter_slots(kind: u8, tag: u8, name: u32, p: &dyn FilterParams) -> Option<FilterRecord> {
+    let mut rec = FilterRecord::new(kind);
+    rec.flags = tag;
+    rec.id = name;
+    let num = |name: &str, default: f32| Some(p.num(name).unwrap_or(default));
     let flags = |name: &str, default: u16| {
-        Some(number_any(vm, id, name).map_or(default, |v| v.clamp(0.0, 65535.0) as u16))
+        Some(p.num(name).map_or(default, |v| v.clamp(0.0, 65535.0) as u16))
     };
     let colour = |name: &str, alpha: Option<f32>, default: [u8; 4]| {
-        Some(filter_color_word(vm, id, name, alpha).unwrap_or_else(|| color_word(default)))
+        Some(p.colour(name, alpha).unwrap_or_else(|| color_word(default)))
     };
-    let matrix = || Some(Some(filter_color_matrix(vm, id, IDENTITY_COLOR_MATRIX)));
-    let source = || Some(text_any(vm, id, "render_source"));
+    let matrix = || Some(Some(p.matrix()));
+    let source = || Some(p.render_source());
     match kind {
         1 => { // blur
             rec.num_1 = num("size", 1.0);
@@ -971,7 +1010,7 @@ fn filter_record(vm: &Vm<'_>, resources: &[ResourceFile], value: Val) -> Option<
             rec.num_4 = num("x", 0.0);
             rec.num_8 = num("y", 0.0);
             rec.flags_20 = flags("flags", 0);
-            rec.icon_100 = Some(filter_icon(vm, resources, id, 65535));
+            rec.icon_100 = Some(p.icon(65535));
             rec.name_200 = source();
         }
         8 => { // displace
@@ -979,7 +1018,7 @@ fn filter_record(vm: &Vm<'_>, resources: &[ResourceFile], value: Val) -> Option<
             rec.num_4 = num("x", 0.0);
             rec.num_8 = num("y", 0.0);
             rec.flags_20 = flags("flags", 0);
-            rec.icon_100 = Some(filter_icon(vm, resources, id, 0));
+            rec.icon_100 = Some(p.icon(0));
             rec.name_200 = source();
         }
         9 => { // color: `space` is the flags slot
@@ -993,7 +1032,7 @@ fn filter_record(vm: &Vm<'_>, resources: &[ResourceFile], value: Val) -> Option<
             rec.num_10 = num("offset", 0.0);
         }
         12 => { // rays: `density` is the repeat slot, `threshold` the falloff slot
-            rec.num_1 = num("size", f32::from(vm.world.tile_w) * 0.5);
+            rec.num_1 = num("size", p.half_icon_width());
             rec.num_4 = num("x", 0.0);
             rec.num_8 = num("y", 0.0);
             rec.num_10 = num("offset", 0.0);
@@ -1007,15 +1046,15 @@ fn filter_record(vm: &Vm<'_>, resources: &[ResourceFile], value: Val) -> Option<
             rec.num_4 = num("x", 0.0);
             rec.num_8 = num("y", 0.0);
             rec.flags_20 = flags("flags", 0);
-            rec.icon_100 = Some(filter_icon(vm, resources, id, 65535));
+            rec.icon_100 = Some(p.icon(65535));
             rec.name_200 = source();
             rec.matrix_400 = matrix();
-            rec.byte_2000 = Some(number_any(vm, id, "blend_mode").map_or(0, |v| v.clamp(0.0, 255.0) as u8));
-            rec.transform_4000 = Some(filter_transform(vm, id));
+            rec.byte_2000 = Some(p.num("blend_mode").map_or(0, |v| v.clamp(0.0, 255.0) as u8));
+            rec.transform_4000 = Some(p.transform());
         }
         14 => { // bloom: `threshold` is the colour slot, `alpha` its top byte
             rec.num_1 = num("size", 0.0);
-            rec.color_2 = colour("threshold", number_any(vm, id, "alpha"), [0, 0, 0, 0]);
+            rec.color_2 = colour("threshold", p.num("alpha"), [0, 0, 0, 0]);
             rec.num_10 = num("offset", 0.0);
         }
         _ => return None,
@@ -3984,6 +4023,78 @@ mod tests {
         r.take(8).unwrap();
         assert_eq!(r.u8(), Some(DIR_SOUTH));
         assert_eq!(r.u32le(), Some(0x0440_0000));
+    }
+
+    /// A filter object for `filter_slots`: numbers and RGBA colour words by name.
+    #[derive(Default)]
+    struct MockFilter {
+        nums: HashMap<&'static str, f32>,
+        colours: HashMap<&'static str, u32>,
+        icon_width: f32,
+    }
+
+    impl FilterParams for MockFilter {
+        fn num(&self, name: &str) -> Option<f32> { self.nums.get(name).copied() }
+        fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
+            let c = *self.colours.get(name)?;
+            Some(match alpha {
+                Some(a) => (c & 0x00ff_ffff) | ((a as u32) << 24),
+                None => c,
+            })
+        }
+        fn matrix(&self) -> [f32; 20] { IDENTITY_COLOR_MATRIX }
+        fn icon(&self, default: u32) -> u32 { default }
+        fn render_source(&self) -> String { String::new() }
+        fn transform(&self) -> Option<[f32; 6]> { None }
+        fn half_icon_width(&self) -> f32 { self.icon_width * 0.5 }
+    }
+
+    fn slots(kind: u8, nums: &[(&'static str, f32)]) -> FilterRecord {
+        let p = MockFilter { nums: nums.iter().copied().collect(), icon_width: 32.0, ..Default::default() };
+        filter_slots(kind, 1, 0, &p).unwrap()
+    }
+
+    #[test]
+    fn filter_records_send_every_slot_of_the_type() {
+        // drop_shadow with nothing given: the engine defaults, colour #00000080.
+        let r = slots(3, &[]);
+        assert_eq!((r.num_1, r.num_4, r.num_8, r.num_10), (Some(0.0), Some(1.0), Some(-1.0), Some(0.0)));
+        assert_eq!(r.color_2, Some(u32::from_le_bytes([0, 0, 0, 0x80])));
+        assert_eq!((r.flags_20, r.num_40, r.matrix_400), (None, None, None));
+        // A later `F.x = 3` is what the object holds, so it is what is sent.
+        assert_eq!(slots(3, &[("x", 3.0)]).num_4, Some(3.0));
+        // radial_blur and angular_blur differ only in the size default.
+        assert_eq!(slots(10, &[]).num_1, Some(1.0));
+        assert_eq!(slots(11, &[]).num_1, Some(0.01));
+        // ripple's `radius` travels in the offset slot.
+        assert_eq!(slots(6, &[("radius", 4.0)]).num_10, Some(4.0));
+        // rays: size defaults to half the world icon width.
+        let p = MockFilter { icon_width: 64.0, ..Default::default() };
+        let rays = filter_slots(12, 1, 0, &p).unwrap();
+        assert_eq!((rays.num_1, rays.flags_20, rays.num_40, rays.num_800), (Some(32.0), Some(3), Some(20.0), Some(0.5)));
+        assert_eq!(rays.matrix_400, Some(Some(IDENTITY_COLOR_MATRIX)));
+    }
+
+    #[test]
+    fn bloom_alpha_is_the_threshold_colours_top_byte() {
+        let mut p = MockFilter::default();
+        p.colours.insert("threshold", u32::from_le_bytes([0xff, 0x80, 0, 0xff]));
+        p.nums.insert("alpha", 100.0);
+        let r = filter_slots(14, 1, 0, &p).unwrap();
+        assert_eq!(r.color_2, Some(u32::from_le_bytes([0xff, 0x80, 0, 100])));
+        assert_eq!((r.num_1, r.num_10, r.num_4), (Some(0.0), Some(0.0), None));
+    }
+
+    #[test]
+    fn filter_record_carries_tag_and_name_id() {
+        let rec = filter_slots(1, 3, 0x1234, &MockFilter::default()).unwrap();
+        let mut w = super::super::bytes::Writer::new();
+        rec.write(&mut w);
+        let b = w.into_vec();
+        // type, tag byte, name string id, mask (size only), size.
+        assert_eq!(&b[..7], &[1, 3, 0x34, 0x12, 0, 0, 0x01]);
+        assert_eq!(&b[7..], &1.0f32.to_le_bytes());
+        assert!(filter_slots(15, 1, 0, &MockFilter::default()).is_none());
     }
 
     #[test]

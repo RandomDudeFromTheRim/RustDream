@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use super::state::*;
 
 /// The `builtin_types` path that marks a filter object. It is not a type path, so
-/// `istype(F, /dm_filter)` and `istype(F, /dm_filter)` stay false as in dd.exe.
+/// `istype(F, /dm_filter)` and `istype(F, /datum)` stay false as in dd.exe.
 pub(crate) const FILTER_PATH: &str = "filter";
 
 /// Hidden field holding a filter's tag byte: 0 for a `filter()` result, assigned
@@ -86,15 +86,19 @@ thread_local! {
 /// and re-applies the owner's appearance), and bloom's `alpha` and `threshold`
 /// share one colour slot.
 pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32) {
+    // Called on every object var write: no filter exists yet, or the cheap
+    // checks rule this write out, before any object lookup.
     let Some([alpha, threshold, tag, type_id]) = IDS.with(Cell::get) else { return };
-    let is_filter = f.objects.borrow().get(object as usize).is_some_and(|slot| slot.fields.get(&tag).is_some());
-    if !is_filter || field == tag {
+    if field == tag {
         return;
     }
     if let Some(owner) = owner_of(object) {
         note_filters_changed(f, owner);
     }
     if field != alpha && field != threshold {
+        return;
+    }
+    if !f.objects.borrow().get(object as usize).is_some_and(|slot| slot.fields.get(&tag).is_some()) {
         return;
     }
     let (kind, colour, alpha_val) = {

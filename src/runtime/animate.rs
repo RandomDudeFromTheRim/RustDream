@@ -417,7 +417,11 @@ impl Vm<'_> {
         if target.write != target.owner {
             // A filter step changes the filter, which the owner's recorded fields don't
             // hold; a frame built from them would animate nothing and supersede the
-            // owner's own sequence on the client.
+            // owner's own sequence on the client. The writes above journal the
+            // owner's appearance (filters::after_var_write), so the client gets the
+            // end state at once. The engine instead sends an ordinary animate frame
+            // for the owner between two appearances that differ in the filter
+            // (SetSrc_Animate); interpolating filters is not modelled yet.
             return Ok(());
         }
         let now = self.world.time.get();
