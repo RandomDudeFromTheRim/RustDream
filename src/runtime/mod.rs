@@ -4,6 +4,7 @@ mod appearance;
 mod arith;
 mod builtin_vars;
 mod builtins;
+pub(crate) mod byondapi;
 mod client;
 mod colors;
 mod database;

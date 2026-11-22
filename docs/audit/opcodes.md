@@ -133,7 +133,7 @@ decode table (`opcodes.rs`): 0x006, 0x026, 0x04f, 0x09c, 0x09d, 0x0bd, 0x0ce, 0x
 | 0x159 Num2TextRadix | `num2text(n, digits, radix)` with padding to `digits` and fraction digits | `digits` ignored, fraction truncated (`execute.rs:1058`). TG 40 | partial | TG | S |
 | 0x0dd/0x114 IconStates(Mode) | mode 1/2 filter movement/non-movement states | mode popped and ignored (`execute.rs:1815`) | partial | rare | S |
 | 0x0a7 TypesOf | each result keeps its own path tag | every result gets the first argument's tag (`execute.rs:2818`); `typesof(/obj, /mob)` tags mobs as objs | partial | SS13 | S |
-| 0x116 CallLib | non-string lib: `call_ext() must have a library name` unless a proc (`byond:` await path); load failures are runtime errors | proc/byondapi path missing; failure returns null (`execute.rs:785`) | partial | SS13 | M |
+| 0x116 CallLib | non-string lib: `call_ext() must have a library name` unless a proc (`byond:` await path); load failures are runtime errors | byondapi (`byond:`, `byond,await:`) implemented, its load failures are runtime errors; non-string lib check missing; string-interface failure returns null (`execute.rs:785`) | partial | SS13 | M |
 | 0x02b CallPath / 0x0cb | text path through TextToType; external handle raises `call_ext() must be used for external calls` | only `/`-prefixed proc paths; no external check (`execute.rs:1223`, `3017`) | partial | rare | S |
 | 0x039..0x03c Tl/Tg/Tle/Tge | `operator<` etc. overloads (with mirrored fallbacks and `<=>`) before the built-in rules | no overload lookup; an object on the left is `type mismatch` (`arith.rs:245`) | partial | rare | M |
 | 0x03d UnaryNeg | `operator-` overload; `bad object` | numeric/vector only (`execute.rs:3318`) | partial | rare | S |

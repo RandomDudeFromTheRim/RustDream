@@ -19,8 +19,8 @@ this table, when a change moves any of them.
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1421 PASS=1381 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 102 passed |
+| Differential suite (`run_diff.ps1`) | `checks=1656 PASS=1616 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=366` of 509 tests run (100 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 812 after 110 s on a shared machine; 0 runtime error lines; RSS about 2.7 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks (the same build gave 735 at 82 s and 761 at 103 s) |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
@@ -41,7 +41,11 @@ this table, when a change moves any of them.
   `locate()` by ref and by tag, `initial()`, engine built-in var defaults, `/database`
   and `/database/query` (SQLite; probe `dbsqlite`, OpenDream `Database/*`).
 - **Native libraries.** `call_ext` loads real 64-bit libraries (`rust_g64.dll` for TG;
-  `src/runtime/native.rs`).
+  `src/runtime/native.rs`). Byondapi (`call_ext(lib, "byond:fn")`, `"byond,await:fn"`)
+  passes values, and all 54 `Byond_*`/`ByondValue_*` exports of 516.1667 are served from
+  a generated `byondcore.dll` (`src/runtime/byondapi.rs`), with dd.exe's error texts,
+  temporary/persistent references, other-thread calls and `Byond_ThreadSync`, checked
+  against dd.exe with one test library built for both (`tests/probes_diff/byondapi`).
 - **/tg/station.** The unmodified DMB boots to MC init with every subsystem initialized.
 - **Network.** Login, the world/map/appearance bursts, verbs, topics, mouse input
   (including hover), `input()`/`alert()` prompts, `browse`/`browse_rsc`, winset/winget and
@@ -110,7 +114,29 @@ VM:
   no message for them.
 - `json_decode(T, flags)` ignores the flags.
 - `/exception` has `name`, `desc`, `file` and `line`, not `caller`/`callee`.
-- byondapi (`call_ext("byond:…")`) isn't implemented.
+- Byondapi (`src/runtime/byondapi.rs`) runs on 64-bit Windows only (no `libbyond.so`
+  exports on Linux; there a `byond:` call gives null with a one-time warning). A runtime
+  error in a Byondapi call with no `try` open kills the calling proc in dd.exe at once,
+  unwinding through the library; rustyond can't unwind through foreign frames, so the
+  library function runs on to its return (its later Byondapi calls fail without effect,
+  but its own side effects still happen), its result is dropped and the error is raised
+  at the `call_ext()` site. `Byond_CRASH()` works the same deferred way. DM pointers
+  don't exist, so `Byond_ReadPointer`/`WritePointer` always fail. Byondapi references
+  only feed `Byond_Refcount` (rustyond has no refcount garbage collection). The `/list`
+  type path shares rustyond's list tag, so a library sees it as a list (0x0F, dd.exe
+  0x28). `Byond_WriteList` on an atom's `verbs` list takes any value (dd.exe: "wrong type
+  of value for list"), and `Byond_XYZ` fails on a forged obj reference (dd.exe reads an
+  unused slot and succeeds).
+- Await (`byond,await:`): after the resume, dd.exe 516.1667's first proc return returns
+  one level too many (the returning proc's caller ends with its own `.`); rustyond does
+  the same (probe `byondapi` t37-t40, t44). When the resumed chain sleeps again before any
+  proc returns, rustyond drops that extra return and prints a `[rustyond]` diagnostic;
+  dd.exe's behaviour there isn't measured. A `Byond_Return()` made during the call takes
+  effect at the next scheduler drain.
+- /tg/station ships 32-bit `dreamluau.dll` and `navmap_pathfinder.dll`; rustyond needs
+  their 64-bit builds (`dreamluau64.dll`, `navmap_pathfinder64.dll`) next to the DMB.
+  Without them dreamluau calls give null (a shimmed library) and navmap's version check
+  raises the load error, which TG catches to use its DM pathfinder.
 - `vis_locs` is computed by scanning every atom's `vis_contents`, and deleting an atom
   doesn't take it out of other atoms' `vis_contents`.
 - Reading `world.cache_lifespan` should raise "Cannot read from world.cache_lifespan."; it

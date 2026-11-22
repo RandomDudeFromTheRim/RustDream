@@ -1,0 +1,3 @@
+#define PROBE "byondapi"
+#include "byondapi.dm"
+#include "../_shared/oracle.dm"

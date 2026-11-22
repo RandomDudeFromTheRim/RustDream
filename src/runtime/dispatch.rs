@@ -502,7 +502,9 @@ impl<'a> Vm<'a> {
                 return Err(format!("[rustyond] call depth limit {HARD_RECURSION_LIMIT} reached"));
             }
         }
-        let waitfor = self.procs.get(idx).is_none_or(|proc| proc.waitfor);
+        // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
+        let api_call = super::byondapi::take_nowait();
+        let waitfor = !api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor);
         self.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
         if self.boot_progress.is_some() {
@@ -607,6 +609,10 @@ impl<'a> Vm<'a> {
                 // means the MC is ready. Completion tracking is independent of
                 // whether the caller waits for this proc.
                 self.record_completion(idx);
+                // The first return after a Byondapi await also ends the caller.
+                if super::byondapi::take_extra_return() {
+                    return Err(super::byondapi::EXTRA_RETURN_MARK.into());
+                }
                 Ok(v)
             }
             Ok(Outcome::Yielded) => {
@@ -615,6 +621,8 @@ impl<'a> Vm<'a> {
                 self.suspended.set(waitfor);
                 Ok(if waitfor { Val::null() } else { f.dot })
             }
+            // This proc's callee was that first return: it ends here with its `.`.
+            Err(e) if super::byondapi::is_extra_return(&e) => Ok(f.dot),
             // A caller up the chain has an open `try`: unwind to it unreported.
             Err(e) if self.open_tries.get() > 0 => Err(e),
             Err(e) => {

@@ -1482,7 +1482,10 @@ fn main() {
         .stack_size(128 * 1024 * 1024)
         .spawn(run)
         .expect("spawn VM worker");
-    worker.join().unwrap();
+    let joined = worker.join();
+    // Library threads still waiting on the world get an error instead of hanging.
+    runtime::byondapi::end_world();
+    joined.unwrap();
 }
 
 fn run() {
@@ -1618,6 +1621,7 @@ fn run() {
         }
         return;
     }    let h = parse_header(&data);
+    runtime::byondapi::set_dmb_version(h.vgen);
     println!(
         "gen={} lhs={} rhs={} flags=0x{:08x} large={} base={}",
         h.vgen, h.lhs, h.rhs, h.flags, h.large, h.base
