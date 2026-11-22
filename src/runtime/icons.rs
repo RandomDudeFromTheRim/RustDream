@@ -789,7 +789,13 @@ impl Vm<'_> {
 
     /// The arguments of `image()` / `new /image()` by `IMAGE_ARGS` slot. A text
     /// second argument is the icon_state (loc omitted).
-    fn image_args(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<[Option<Val>; 7], String> {
+    fn image_args(
+        &self,
+        f: &Frame,
+        argv: &[Val],
+        arglist: Val,
+        extra_named: &[(String, Val)],
+    ) -> Result<[Option<Val>; 7], String> {
         const NAMES: [&str; 7] = IMAGE_ARGS;
         // An arglist's keyed items are named arguments; the rest are positional.
         let list_store = f.lists();
@@ -813,8 +819,9 @@ impl Vm<'_> {
                 *target = value;
             }
         }
-        for (key, value) in named {
-            let name = self.render_val(&key);
+        let named = named.into_iter().map(|(key, value)| (self.render_val(&key), value))
+            .chain(extra_named.iter().cloned());
+        for (name, value) in named {
             let slot = NAMES
                 .iter()
                 .position(|&param| param == name)
@@ -845,14 +852,21 @@ impl Vm<'_> {
         }
     }
 
-    /// `new /image(icon, loc, icon_state, layer, dir)` with no `New` of its own: the
-    /// supplied arguments on the image just created. Unsupplied ones keep the class
-    /// defaults.
-    pub(crate) fn init_image_args(&self, f: &Frame, image: u32, argv: &[Val]) {
-        if argv.is_empty() {
-            return;
+    /// `new /image(icon, loc, icon_state, layer, dir)` with no `New` of its own (or
+    /// `..()` from one): the supplied arguments, positional or named, on the image
+    /// just created. Unsupplied ones keep the class defaults (dd.exe,
+    /// tests/probes_diff/imagevars and overlays).
+    pub(crate) fn apply_image_args(
+        &self,
+        f: &Frame,
+        image: u32,
+        argv: &[Val],
+        named: &[(String, Val)],
+    ) -> Result<(), String> {
+        if argv.is_empty() && named.is_empty() {
+            return Ok(());
         }
-        let Ok(values) = self.image_args(f, argv, Val::null()) else { return };
+        let values = self.image_args(f, argv, Val::null(), named)?;
         let supplied: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate()
             .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
             .collect();
@@ -862,11 +876,12 @@ impl Vm<'_> {
             }
         }
         self.image_take_source(f, image, &values);
+        Ok(())
     }
 
     pub(crate) fn new_image(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<Val, String> {
         const NAMES: [&str; 7] = IMAGE_ARGS;
-        let values = self.image_args(f, argv, arglist)?;
+        let values = self.image_args(f, argv, arglist, &[])?;
         let class_id = self
             .class_paths
             .iter()

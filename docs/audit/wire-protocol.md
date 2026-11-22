@@ -102,7 +102,7 @@ rustyond sends 0x0001, 0x0007, 0x0008, 0x0009, 0x000e, 0x0011, 0x0018, 0x001e, 0
 | 0x00d8 / 0x00f1 | 0x00d8 carries turf (tag 1) and obj/mob (tag 2/3) vis_contents; stock captures also send 0x00f1 for the holder turfs first | 0x00d8 sent (`src/net/vis.rs`, byte tests from the visanim/zas/dragout captures), turf entries only inside the client's cache; the preceding 0x00f1 is not | partial | client | S |
 | 0x000a usr.contents | add/remove/bind deltas of `usr.contents` (verbs and `in usr` arguments) | never sent | missing | TG | M |
 | 0x0012 / 0x0014 | map refresh when the window origin moves | re-sends 0x0061 only on a view resync | partial | client | M |
-| images 0x0033-0x0035 | create / delete (deferred, flushed per link) / modify for `client.images` | none | missing | TG | L |
+| images 0x0033-0x0035 | create / delete (deferred, flushed per link) / modify for `client.images` | VM add/remove/update events replayed in order: removals queued and flushed before the next `0x0033` or at tick end (`src/net/images.rs`); not yet checked live, remaining differences in `docs/NETWORK-TODO.md` | partial | TG | S |
 | animate 0x00f0 | per step from/to appid, time, loop, easing, flags; chain flag; version-gated fields | opcode consumes its args and returns null (`execute.rs:1536`) | missing | TG | L |
 | flick 0x00c7 / 0x006c | flick target and state | implemented for screen atoms and held records | unverified | client | S |
 | 0x0101 | [arg][type][data] about an atom, deferred until the client can see it | none | missing | rare | M |

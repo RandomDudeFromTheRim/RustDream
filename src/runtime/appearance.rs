@@ -314,23 +314,23 @@ impl<'a> Vm<'a> {
     }
 
     /// Built-in `New` for the image family: `new /mutable_appearance(source)` copies
-    /// `source`'s appearance, `new /image(...)` takes the `image()` arguments.
-    /// Returns None when `src` is in neither family.
-    pub(crate) fn image_builtin_new(&self, src: Val, argv: &[Val], f: &Frame) -> Option<Val> {
+    /// `source`'s appearance. Returns None when `src` isn't a mutable appearance.
+    pub(crate) fn image_builtin_new(&self, src: Val, argv: &[Val], f: &Frame) -> Option<Result<Val, String>> {
         if !self.is_mutable_appearance(f, src) {
-            let class = f.objects.borrow().get(src.data as usize).map(|o| o.class_id)?;
-            if src.tag != 0x29 || !self.is_image_family(class) {
-                return None;
+            // `..()` from an /image New override: the built-in takes image()'s
+            // arguments. Named arguments of the DM New are bound to its
+            // parameters by now, so `..()` forwards them positionally.
+            if self.is_image_value(f, src) {
+                return Some(self.apply_image_args(f, src.data, argv, &[]).map(|()| Val::null()));
             }
-            self.init_image_args(f, src.data, argv);
-            return Some(Val::null());
+            return None;
         }
         if let Some(&source) = argv.first()
             && matches!(source.tag, 0x29 | APPEARANCE)
         {
             self.copy_appearance_vars(f, src.data, source, true);
         }
-        Some(Val::null())
+        Some(Ok(Val::null()))
     }
 
     fn is_default_value(&self, ids: &VarIds, id: u32, v: Val) -> bool {
@@ -847,7 +847,7 @@ impl<'a> Vm<'a> {
 
     /// Built-in defaults for a new image-family object that its class table lacks
     /// (dd.exe: an empty mutable appearance has dir 2, plane 0, alpha 255; an image
-    /// is on FLOAT_PLANE).
+    /// is on FLOAT_PLANE; both have override 0 and zero pixel offsets).
     pub(crate) fn image_defaults(&self, class_id: u32, fields: &mut HashMap<u32, Val>) {
         let mut c = Some(class_id as usize);
         let mut mutable = false;
@@ -860,7 +860,12 @@ impl<'a> Vm<'a> {
             c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
         }
         let plane = if mutable { 0.0 } else { FLOAT_PLANE };
-        for (name, value) in [("dir", 2.0), ("plane", plane), ("alpha", 255.0)] {
+        // dd.exe: a /mutable_appearance has an `override` var too (imagevars t9).
+        let defaults = [
+            ("dir", 2.0), ("plane", plane), ("alpha", 255.0), ("override", 0.0),
+            ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0), ("pixel_z", 0.0),
+        ];
+        for (name, value) in defaults {
             fields.entry(self.alloc_string(name.to_owned())).or_insert(Val::num(value));
         }
     }

@@ -40,8 +40,9 @@ codebases).
    sprite depend on this. **L.**
 2. **animate()** is a no-op: no `0x00f0` frame, and the vars aren't even set to their final
    values (6933 uses, the most-used gap). flick works only for some atoms. **L.**
-3. **client.images and image override** are not sent (`0x0033`-`0x0035`); `client.images` reads
-   null (191 TG uses). **M.**
+3. **client.images and image override** are sent (`0x0033`-`0x0035`, `src/net/images.rs`) in
+   dd.exe's event order and `client.images` is a real special list; not yet checked on a live
+   client. **S.**
 4. **Visibility.** `view()` and the per-client footprint ignore luminosity/darkness,
    invisibility/see_invisible and sight flags; later sight/see_invisible changes never reach the
    client; client.pixel_*/color/perspective are not sent. The exact line-of-sight rule is not in

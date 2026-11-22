@@ -652,6 +652,7 @@ fn refresh_client_huds(
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
+    server.refresh_client_images(vm, resources);
 }
 
 fn dispatch_verbs(
@@ -2989,6 +2990,7 @@ fn run() {
             outbound: RefCell::new(Vec::new()),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
+            client_images: RefCell::new(Default::default()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
@@ -3510,6 +3512,7 @@ fn run() {
             outbound: RefCell::new(Vec::new()),
             verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
+            client_images: RefCell::new(Default::default()),
             winget_next: Cell::new(0),
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),

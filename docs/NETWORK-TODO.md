@@ -65,6 +65,7 @@ empty lists, so TG's HUD buttons and the player's own worn items are drawn witho
 overlays. Both need the overlay bodies built first and given lower ids than the parent
 (the HUD burst sends bodies in id order), and the HUD rebuild must reuse the previous
 build's overlay ids so an unchanged screen object keeps its appid.
+
 ### P1 — vis_contents records for atoms the client has not been sent
 
 `Server::flush_vis_contents` sends `0x00d8` (`src/net/vis.rs`, byte-checked against the
@@ -85,6 +86,26 @@ captures:
 - image holders and image entries (wire type unknown), and screen-object holders (HUD
   records are a separate path);
 - the `0x00f1` dd.exe sends for a holder turf just before its `0x00d8`.
+
+### P2 — `client.images` (`0x0033`-`0x0035`) is untested live
+
+The VM records each `client.images` change as an event (`src/runtime/client_images.rs`):
+an add, a removal (`-=`, `Remove`, `Cut`, `client.images = L`, deleting the image),
+and an update when an image's visual var or loc changes or its loc obj/mob is
+deleted. `src/net/images.rs` replays them in order the way byond-re's senders do:
+an add publishes the `0x0026`, flushes the client's pending removals as one
+`0x0034` (newest first), then sends `0x0033`; an update sends `0x0035` to every
+client holding the image; what is still queued goes out at the end of the tick.
+The loc and vis_contents use `NetRef_EncodeTypeId` / raw value types (area: kind 4
+with its area id). The image's `0x0026` has no name fallback, no verbs and the
+word `0x04` plus `override` (`0x40000`). Not yet seen by a stock DreamSeeker.
+Known differences from dd.exe: every frame carries the image as it is after the
+tick's VM work, so two writes in one tick give two identical `0x0035`; image ids
+are handed out at first send, not at image creation; `animate()` on an image is
+not replayed on `0x0033`; a non-default image `mouse_opacity` is not encoded in the
+word; index writes, `len`, `Swap`, `Splice`, `&=` and `^=` on `client.images`
+change the list without sending anything (a `[rustyond]` line says so once); an
+area with no map cells has no area id and goes out as a null loc (also reported).
 
 ### Captured constants still replayed
 

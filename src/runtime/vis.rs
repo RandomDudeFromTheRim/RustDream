@@ -109,20 +109,6 @@ impl Vm<'_> {
         ids
     }
 
-    fn is_image_class(&self, class_id: u32) -> bool {
-        let mut c = Some(class_id as usize);
-        for _ in 0..64 {
-            let Some(id) = c else { return false };
-            match self.class_paths.get(id).map(String::as_str) {
-                Some("/image") => return true,
-                None => return false,
-                _ => {}
-            }
-            c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
-        }
-        false
-    }
-
     fn vis_kind(&self, id: u32) -> Option<VisKind> {
         let class = self.objects.borrow().get(id as usize).map(|slot| slot.class_id)?;
         if class == DELETED_CLASS {

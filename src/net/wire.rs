@@ -140,6 +140,8 @@ pub struct WireWorld {
     pub turf_area_index: Vec<u32>,
     /// `(compact area index, appearance id)` bindings sent by `0x0020`.
     pub area_appids: Vec<(u32, u32)>,
+    /// Compact area index (the area's wire id) per VM area object.
+    pub area_index: HashMap<u32, u32>,
     /// Every map movable on a turf, keyed by VM object id. The boot preview
     /// player is kept in `player` instead.
     pub objects: ObjectIndex,
@@ -1836,6 +1838,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         turf_appids,
         turf_area_index,
         area_appids: builder.area_appids,
+        area_index: builder.by_area,
         objects: ObjectIndex::from_objects(objects),
         player: player.clone(),
         base_appid: player_appid,
@@ -2053,6 +2056,34 @@ fn appearance_value_body(
     let layered = layered_ids(vm, resources, value, sink);
     record.overlays = sort_layered(&layered.over, false);
     record.underlays = sort_layered(&layered.under, true);
+    Some(live_record_body(vm, &record))
+}
+
+/// Appearance-word bit for `image.override` (the image replaces its loc's own
+/// appearance on that client).
+pub const IMAGE_OVERRIDE_BIT: u32 = 0x40000;
+
+/// The `0x0026` body of a `/image`. An image is not an atom: no name fallback
+/// to the type, no density, opacity, verbs or mouse-proc bits, so its word is
+/// the visible bit plus `override`. `text` is only what the image sets.
+pub fn image_appearance_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    appid: u32,
+) -> Option<Vec<u8>> {
+    let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
+    record.id = appid;
+    record.name = text_any(vm, object_id, "name");
+    record.icon = icon_ordinal_value(vm, resources, field_any(vm, object_id, "icon"));
+    record.icon_state = text_any(vm, object_id, "icon_state");
+    record.dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
+    record.layer = number_any(vm, object_id, "layer").unwrap_or(-1.0);
+    // No derived label: `text` is only what the image sets (filled below).
+    record.text = String::new();
+    let overrides = field_any(vm, object_id, "override").is_some_and(|v| v.truthy());
+    record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
+    fill_live_record(vm, object_id, &mut record);
     Some(live_record_body(vm, &record))
 }
 
@@ -3390,6 +3421,7 @@ mod tests {
             turf_appids: Vec::new(),
             turf_area_index: Vec::new(),
             area_appids: Vec::new(),
+            area_index: HashMap::new(),
             player: WireObject {
                 object_id: 0, reference: 0, key: 1, appid: 0,
                 x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
