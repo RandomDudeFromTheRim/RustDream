@@ -60,6 +60,8 @@ def main():
 
     exe = Path(args.exe) if args.exe else REPO / "target" / args.build / "byond-dmb.exe"
     dmb = Path(args.dmb).resolve()
+    if not dmb.is_file():
+        sys.exit(f"no such .dmb: {dmb}")
     tick_limit = [] if "--until-mc" in args.extra else ["--until-mc", "3000"]
     cmd = [str(exe), dmb.name, "--auto", "--boot", "--boot-progress", *tick_limit, "--quiet", "--error-sites", *args.extra]
     logs = Path(args.logs)
