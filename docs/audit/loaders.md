@@ -23,17 +23,17 @@ object not in the DM reference.
 
 | item | DD behaviour (own words, short) | rustyond now (file:line) | status | impact | size |
 |---|---|---|---|---|---|
-| Savefile on disk | `new /savefile(path)` opens or creates a node-tree file and loads it, so data survives reboots | in-memory map keyed by object id. The path is ignored and nothing is written (`state.rs:1856`, `appearance.rs:288`) | missing | TG (persistent scars `data/player_saves/*/scars.sav`, pAI `pai.sav`, Poly, Ian, Runtime, Punpun) | L |
-| Savefile binary format interop | Servers moving from DD already have `.sav` files in DD's binary format | no reader or writer | missing | TG/SS13 | L |
-| Savefile `cd` (relative, absolute, `..`) | settable path. Reads and writes resolve against it | absent | missing | TG (`json_savefile.dm:75`, `sql_message_system.dm:730`) | M |
-| Savefile `dir` | list of child node names. Removing an entry deletes the node | absent | missing | TG (legacy prefs import) | M |
-| Savefile `eof` | read: whether the node buffer is exhausted. Write 1 seeks to the end, -1 clears the buffer (SetSavefileEOF) | absent | missing | TG (`json_savefile.dm:80`) | M |
-| Savefile `name`, `byond_version`, `byond_build` | file name. Per-file version vars (TG sets `/savefile/byond_version`) | absent | missing | TG (write only) | S once there is a file model |
-| Savefile value encoding | strings, numbers, typepaths (code 3 for tags 08..0B, 20, 26, 3F), images, lists/assoc, objects via `Write()`/`Read()` with a `type` entry. Unknown ref types print "Attempted to write ref type" and store null (Savefile_EncodeValue) | raw `Val` kept in memory | missing | TG/SS13 | L |
-| `ExportText` | full text format: nested nodes, lists, objects, escaping, base64 file data | strings get `{"..."}` with only `"` escaped, numbers bare, icons via `icon_export_text`, everything else `render_val` (`execute.rs:4258-4271`) | partial | TG (`icon2base64` path works) | M |
-| `ImportText` | parses the text format into nodes (SavefileTextParser) | in dispatch (`dispatch.rs:31`) but not handled (`builtins.rs:858-871`) | missing | rare | M |
-| `Lock`/`Unlock`/`Flush` | real file lock with a success result. Flush writes pending data | all return null (`builtins.rs:869`) | wrong | rare | M (return value not pinned) |
-| Object dedup and cycles in savefiles | refcounted dedup while writing objects | absent | missing | rare | L |
+| Savefile on disk | `new /savefile(path)` opens or creates a node-tree file and loads it, so data survives reboots | `savefile_vm.rs` opens and creates the file (with directories); handles on one path share one tree; the file is written when the outermost operation ends, through a temporary file renamed over it; `fdel` of an open file deletes its savefiles as dd.exe does, which bounds TG's `icon2base64`; a damaged file is recovered (`_bad_NNN` backup) or read-only as dd.exe decides on first use | done (savefileread, savefileops, savefileedge T19-T23, T43) | TG (persistent scars `data/player_saves/*/scars.sav`, pAI `pai.sav`) | L |
+| Savefile binary format interop | Servers moving from DD already have `.sav` files in DD's binary format | `savefile.rs` reads and writes dd.exe's block/node layout and value encoding (`docs/savefile-format.md`); flat files are byte-identical, and each engine reads the other's fixture | done (savefileread, savefileops T8) | TG/SS13 | L |
+| Savefile `cd` (relative, absolute, `..`) | settable path. Reads and writes resolve against it | `cd` set/read with dd.exe's dot rule; nodes made by `cd` are saved only once they hold data | done (savefileops T1) | TG (`json_savefile.dm:75`, `sql_message_system.dm:730`) | M |
+| Savefile `dir` | list of child node names. Removing an entry deletes the node | one live list per handle that follows `cd`, in string-id order, object directories hidden; `Add`/`+=`/`Remove`/`-=`/`Cut`/`dir[i] = x` edit the file. Order of a file loaded from disk can differ | done (savefileops T2, T12) | TG (legacy prefs import) | M |
+| Savefile `eof` | read: whether the node buffer is exhausted. Write 1 seeks to the end, -1 clears the buffer (SetSavefileEOF) | as dd.exe | done (savefileops T1) | TG (`json_savefile.dm:80`) | M |
+| Savefile `name`, `byond_version`, `byond_build` | file name. Per-file version vars (TG sets `/savefile/byond_version`) | `name` is the given path (a random hex name for a temporary file); the version vars start at the world default (514 for a pre-515 DMB), take the header on first use, and decide the long-string form | done (savefileops T7, T9) | TG (write only) | S |
+| Savefile value encoding | strings, numbers, typepaths (code 3 for tags 08..0B, 20, 26, 3F), images, lists/assoc, objects via `Write()`/`Read()` with a `type` entry. Unknown ref types print "Attempted to write ref type" and store null (Savefile_EncodeValue) | null, text, files, type/proc paths, numbers, lists, alists, matrices, objects, icons and savefiles as dd.exe writes them; images, appearances, clients, pixlocs, vectors and turf reads are diagnosed and null | partial (those types) | TG/SS13 | L |
+| `ExportText` | full text format: nested nodes, lists, objects, escaping, base64 file data | `savefile.rs export_text`: dd.exe's escapes, `%.32g` numbers, `filedata(...)` with BYOND's crc and the rsc name of an unchanged file | done (savefileops T3, T10) | TG (`icon2base64`) | M |
+| `ImportText` | parses the text form into nodes with DM syntax: paths, `{ }` and indentation blocks, comments; values kept up to an error; returns 1 or 0 | `savefile.rs import_text`: the same grammar, partial values kept on error, `file()` sources | done (savefileedge T1-T15, T26-T40; `import_matches_dd`) | rare | M |
+| `Lock`/`Unlock`/`Flush` | real file lock with a success result. Flush writes pending data | `Lock`/`Unlock` return 1 (dd.exe with no competitor, temporary files too), `Flush` writes and returns null (savefileedge T18). No lock between processes | partial (cross-process lock) | rare | M |
+| Object dedup and cycles in savefiles | refcounted dedup while writing objects and lists | objects written once per `<<` and referenced by relative path; lists written once per `<<` and referenced as tag 0x0C (directory, offset), cycles included; alists copied as dd.exe does; nesting past 256 is cut with a diagnostic | done (savefilecycle) | rare | L |
 | `/database`, `/database/query` | built-in SQLite (open, Execute, NextRow, GetColumn, GetRowData, Columns, RowsAffected, ErrorMsg) | names only (`dispatch.rs:37-41`), type tag 0x24 (`appearance.rs:300-309`). No sqlite dependency | missing | rare (no use in TG, Monkestation or Voidcrew) | L |
 | Zip library object | `DM_ZipFile_Open/Close/Extract/Import/Remove/ClearContents` | absent | missing | rare | M |
 | DMB header robustness | rejects GEN < 222 and LHS > 516, accepts CRLF-converted files, `#!` line | `expect`/`assert` panics on bad input or `\r` (`binary.rs:66-91`) | missing | rare | S |
@@ -130,9 +130,7 @@ typing, and the icon `ExportText` shape TG's `icon2base64` splits.
 - Does dd.exe read a `tEXt` (uncompressed) DMI `Description`, and does it unescape `\"` in
   state names? Probe: a hand-made PNG, then `icon_states()`.
 - DD's DMI writer atlas width (`fcopy(icon)` of a 5-state icon, then compare bytes).
-- DD's on-disk savefile header and node encoding. ExportText escapes and number formatting.
-  Probe: write a number, string, list, assoc list, object and typepath, then `ExportText("/")`.
-- What `Lock()` returns with and without a competing lock.
+- What `Lock()` returns with a competing lock (another process). Without one it is 1.
 - Whether the large-516 `flags_hi`, transform and colour blocks carry `plane`, `alpha`,
   `color` and `blend_mode` class defaults. Probe: a large-id DMB (TG-sized, or flags bit 30)
   with one class setting each, read back with `initial()`.

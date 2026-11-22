@@ -1,0 +1,3 @@
+#define PROBE "savefilecycle"
+#include "savefilecycle.dm"
+#include "../_shared/oracle.dm"

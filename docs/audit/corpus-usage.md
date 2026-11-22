@@ -99,8 +99,8 @@ Total = uses summed over all 11 codebases. "cb" = how many of the 11 use it.
 | `world.OpenPort()` (60, TGS DMAPI), `world.IsBanned()` default (25), `world.IsSubscribed()` (5) | Engine defaults | Diagnosed | missing | TG | S |
 | `world.GetScores/SetScores` (goon 5) | Hub scores | Diagnosed | missing | SS13 | S |
 | `client.SoundQuery()` (15), `client.AllowUpload` default (10), `client.RenderIcon` (cm 4), `client.Center` (4) | Engine defaults | Diagnosed | missing | SS13 | S-M |
-| `datum.Write()` default (9; savefile `<<` of datums: goon 692, aurora 271, vg 76 savefile I/O sites) | Writes the object's saved vars | Diagnosed | missing | SS13 | M |
-| `savefile.ExportText()` (32; goon 19) / `ImportText()` (16; goon 12, vg 4) | Savefile as text | `DmsExportText` (0x102) and `DmsParse` (0x101) unhandled | missing | SS13 | M |
+| `datum.Write()` default (9; savefile `<<` of datums: goon 692, aurora 271, vg 76 savefile I/O sites) | Writes the object's saved vars | `savefile_vm.rs default_write`/`default_read`, also behind `..()` | done | SS13 | M |
+| `savefile.ExportText()` (32; goon 19) / `ImportText()` (16; goon 12, vg 4) | Savefile as text | proc calls on the savefile, handled (`savefile_vm.rs savefile_method`). Opcodes 0x101/0x102 are DM Script, not savefiles | done | SS13 | M |
 | Client vars with no engine effect: `perspective` (317), `mouse_pointer_icon` (149), `inactivity` (85), `show_popup_menus` (39), `control_freak` (29), `preload_rsc` (27), `authenticate` (21), `show_map` (16), `virtual_eye` (11), `command_text` (6), `lazy_eye` (goon 4) | Change what the client sees or does, or report idle time | None of these names appears in `src/`, so they are plain vars | missing | TG, client | S-M each |
 | `world.map_cpu` (34) | Map-send CPU share | Name absent from `src/` | missing | TG | S |
 | `set background = 1` (61: goon 16, bay 21, vg 13, cm 11) | Proc sleeps on its own in long loops | `background` is never read in `src/` | unverified | SS13 | S |
@@ -137,7 +137,7 @@ These are the features tg, monke, void and nova never use, so a /tg/ boot exerci
 | filter types `displace` (goon 17), `ripple`, `radial_blur`, `motion_blur`, `bloom` | 24 / 7 / 4 / 2 / 16 | not sent on the wire |
 | `goto` | 17 (goon, bay, vg) | handled |
 | operator overloads `operator[]`, `+`, `-`, `+=`, `-=`, `\|=` | goon, cm, bay, vg, bee | handled through DM procs; unverified |
-| `savefile.ImportText`, `Lock`, `Flush`; `client.Import` | goon, vg | missing |
+| `savefile.ImportText`, `Lock`, `Flush`; `client.Import` | goon, vg | savefile procs handled; `client.Import` missing |
 | `client.North..Southwest/Center` overrides | cm, bay, vg, aurora | the default `Center` is diagnosed |
 | `pixloc`, `bound_pixloc`, `obounds` | goon, vg | pixloc missing |
 | `virtual_eye`, `show_map`, `lazy_eye`, `command_text` client vars | goon, cm, bay, vg, paradise, aurora | no effect |

@@ -32,8 +32,10 @@ this table, when a change moves any of them.
   places where rustyond knows it differs from dd.exe (an unimplemented built-in, `new` of
   an unsupported type value). They are counted like errors but don't unwind.
 - **Built-ins** checked against dd.exe by the suite: lists and alists, text and regex,
-  math, `matrix()` and the matrix procs, `filter()` objects, savefiles (including
-  `icon2base64()`'s round trip), `/sound` datums, `refcount()`, `shell()` (gated by
+  math, `matrix()` and the matrix procs, `filter()` objects, savefiles on disk in
+  dd.exe's `.sav` format (files either engine writes load in the other; `cd`, `dir`,
+  `eof`, `<<`/`>>`, objects through `Write()`/`Read()`, `ExportText`/`ImportText`;
+  `docs/savefile-format.md`), `/sound` datums, `refcount()`, `shell()` (gated by
   `-trusted`/`-safe`/`-ultrasafe`, default safe as in dd.exe), `text2file`/`file2text`
   with dd.exe's CRLF translation, `world.realtime`/`timeofday`, `step*()` through `Move()`,
   `locate()` by ref and by tag, `initial()`, engine built-in var defaults.
@@ -131,6 +133,11 @@ VM:
   logic has unit tests but no dd.exe comparison (no headless probe can send a command).
 - Still open in the tick package: `world.tick_usage` keeps growing while input runs
   between ticks, `world.Profile()`, `sleep(0)`/`sleep(-1)`, and the recursion limit.
+- Savefiles: a second handle on an open file doesn't copy dd.exe's first-path quirk;
+  turfs, appearances, images and clients are not stored (diagnosed); no locking between
+  processes; `dir` order of a file loaded from disk can differ; whether a damaged file is
+  recovered or read-only follows the first use, and dd.exe sometimes also depends on
+  state rustyond can't see (`docs/savefile-format.md`, "Damaged files", "Not matched yet").
 - Older items, not re-checked against current code: in large-id DMBs (TG) the class
   overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
   `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and

@@ -23,39 +23,6 @@ QObYZgAAAEl6VFh0RGVzY3JpcHRpb24AAHicU1ZwcnX39FNw8fXkKkstKs7Mz1OwVTDRM+DiLM9M\n\
 KckAcoyNuDgzUjPTM0ogHGUFVz8XsAYA8dsPbUt93jsAAAAMSURBVAiZY2AY3AAAAKAAAeUbT64A\n\
 AAAASUVORK5CYII=\n";
 
-fn base64_lines(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut column = 0usize;
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        let quad = [
-            ALPHABET[(b0 >> 2) as usize],
-            ALPHABET[((b0 & 3) << 4 | b1 >> 4) as usize],
-            ALPHABET[((b1 & 15) << 2 | b2 >> 6) as usize],
-            ALPHABET[(b2 & 63) as usize],
-        ];
-        for (i, c) in quad.into_iter().enumerate() {
-            if (chunk.len() == 1 && i >= 1) || (chunk.len() == 2 && i == 3) {
-                out.push('=');
-            } else {
-                out.push(c as char);
-            }
-        }
-        column += 4;
-        if column == 76 {
-            out.push('\n');
-            column = 0;
-        }
-    }
-    if column != 0 {
-        out.push('\n');
-    }
-    out
-}
-
 fn base64_decode(s: &str) -> Vec<u8> {
     fn nibble(c: u8) -> Option<u8> {
         match c {
@@ -726,62 +693,6 @@ impl Vm<'_> {
             .get(value.data as usize)
             .and_then(|object| self.class_paths.get(object.class_id as usize))
             .is_some_and(|path| path == "/icon")
-    }
-
-    fn empty_icon_export() -> String {
-        format!(
-            ". = object(\".0\")\n.0\n\ttype = /icon\n\ticon = filedata(\"name=;ext=.dmi;length=182;crc32=0x1aa01630;encoding=base64\",{{\"\n{}\"}})\n",
-            EMPTY_ICON_BASE64
-        )
-    }
-
-    /// `savefile.ExportText()` for an icon, in BYOND's `filedata(...)` syntax.
-    pub(crate) fn icon_export_text(&self, value: Val) -> Option<String> {
-        // `new /icon()` can be an object (tag 0x29) rather than a decoded icon
-        // value. The canonical empty icon has a fixed representation; check the
-        // object's class before using it so other datums are unaffected.
-        if value.tag == 0x29 {
-            let is_icon = self
-                .objects
-                .borrow()
-                .get(value.data as usize)
-                .and_then(|object| self.class_paths.get(object.class_id as usize))
-                .is_some_and(|path| path == "/icon");
-            if is_icon {
-                return Some(Self::empty_icon_export());
-            }
-        }
-        let (bytes, encoded) = if value.tag == 0x0c {
-            let bytes = self.icon_store.resource(value.data)?.into_owned();
-            let b64 = base64_lines(&bytes);
-            (bytes, b64)
-        } else if value.tag == PIXELS {
-            let icons = self.icon_store.icons.borrow();
-            let icon = icons.get(value.data as usize)?;
-            if icon.width == 0 || icon.height == 0
-                || (icon.width == 32 && icon.height == 32 && icon.states.is_empty())
-            {
-                return Some(Self::empty_icon_export());
-            }
-            let bytes = icon.file_bytes();
-            let b64 = base64_lines(&bytes);
-            (bytes, b64)
-        } else {
-            return None;
-        };
-        let crc = crc32fast::hash(&bytes);
-        if value.tag == 0x0c {
-            // A resource-cache entry serialises as a bare filedata block. Only
-            // a native /icon value gets the object wrapper.
-            return Some(format!(
-                ". = filedata(\"name=;ext=.dmi;length={};crc32=0x{crc:08x};encoding=base64\",{{\"\n{}\"}})\n",
-                bytes.len(), encoded
-            ));
-        }
-        Some(format!(
-            ". = object(\".0\")\n.0\n\ttype = /icon\n\ticon = filedata(\"name=;ext=.dmi;length={};crc32=0x{crc:08x};encoding=base64\",{{\"\n{}\"}})\n",
-            bytes.len(), encoded
-        ))
     }
 
     pub(crate) fn new_image(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<Val, String> {

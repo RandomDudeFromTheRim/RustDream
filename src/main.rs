@@ -2752,6 +2752,8 @@ fn run() {
         .filter_map(|n| strings.iter().position(|s| s == n).map(|i| i as u32))
         .collect();
     let mut class_var_order: Vec<Vec<u32>> = Vec::new();
+    // Declared vars a savefile's default Write() stores: not tmp, global or const.
+    let mut class_saved_vars: Vec<Vec<u32>> = Vec::new();
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
             let mut chain: Vec<usize> = Vec::new();
@@ -2767,6 +2769,7 @@ fn run() {
             }
             chain.reverse();
             let mut order: Vec<u32> = Vec::new();
+            let mut saved: Vec<u32> = Vec::new();
             let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
             for ci in chain {
                 let c = &l.class_list[ci];
@@ -2779,6 +2782,10 @@ fn run() {
                                 let fid = var_names[vi];
                                 if seen.insert(fid) {
                                     order.push(fid);
+                                    // The pair's flag: 1 global/static, 3 const, 4 tmp.
+                                    if pairs[k + 1] == 0 {
+                                        saved.push(fid);
+                                    }
                                 }
                             }
                             k += 2;
@@ -2803,9 +2810,11 @@ fn run() {
                 }
             }
             class_var_order.push(order);
+            class_saved_vars.push(saved);
         }
     }
     let class_var_order = Rc::new(class_var_order);
+    let class_saved_vars = Rc::new(class_saved_vars);
     let builtin_var_ids = Rc::new(builtin_var_ids);
     let world_var_ids = Rc::new(world_var_ids);
     let vars_proxies = Rc::new(RefCell::new(HashMap::new()));
@@ -3100,7 +3109,8 @@ fn run() {
             builtin_types: RefCell::new(builtin_types_seed.clone()),
             shared_transform: Cell::new(identity_matrix),
             transform_id,
-            savefiles: RefCell::new(HashMap::new()),
+            savefiles: RefCell::new(SavefileStore::new(h.lhs)),
+            class_saved_vars: class_saved_vars.clone(),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
             lifecycle: Default::default(),
@@ -3677,7 +3687,8 @@ fn run() {
             builtin_types: RefCell::new(builtin_types_seed.clone()),
             shared_transform: Cell::new(identity_matrix),
             transform_id,
-            savefiles: RefCell::new(HashMap::new()),
+            savefiles: RefCell::new(SavefileStore::new(h.lhs)),
+            class_saved_vars: class_saved_vars.clone(),
             last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
             lifecycle: Default::default(),

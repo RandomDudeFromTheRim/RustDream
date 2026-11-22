@@ -381,6 +381,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn file_bytes(&self, file: Val) -> Option<std::borrow::Cow<'_, [u8]>> {
         match file.tag {
             0x0c => self.icon_store.resource(file.data),
+            0x29 if self.is_savefile(file) => self.savefile_bytes(file.data).map(std::borrow::Cow::Owned),
             PIXELS | 0x29 => self.icon_file_bytes(file).map(std::borrow::Cow::Owned),
             0x06 | 0x27 => std::fs::read(self.resolve_path(&self.string_of(file.data)))
                 .ok().map(std::borrow::Cow::Owned),
@@ -530,6 +531,9 @@ impl<'a> Vm<'a> {
     fn mark_verbs_list_dirty(&self, id: u32) {
         if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
             self.mark_verbs_dirty(owner);
+        }
+        if let Err(why) = self.savefile_dir_changed(id) {
+            eprintln!("[rustyond] savefile dir edit not applied: {why}");
         }
     }
 
@@ -799,7 +803,10 @@ impl<'a> Vm<'a> {
                     let dst_raw = argv.get(1).map(path_of).unwrap_or_default();
                     let ok = match cname {
                         "fcopy" => self.copy_path(a0, &dst_raw),
-                        "fdel" => self.delete_path(&path_of(&a0)),
+                        "fdel" => {
+                            self.savefile_fdel(f, &self.resolve_path(&path_of(&a0)));
+                            self.delete_path(&path_of(&a0))
+                        }
                         _ => std::fs::rename(self.resolve_path(&path_of(&a0)), self.resolve_path(&dst_raw))
                             .is_ok(),
                     };
@@ -944,21 +951,8 @@ impl<'a> Vm<'a> {
                 .borrow()
                 .get(&target.data)
                 .is_some_and(|t| t.path == "/savefile");
-            if is_savefile {
-                match cname {
-                    "ExportText" => {
-                        let key = argv
-                            .first()
-                            .map(|v| self.render_val(v))
-                            .unwrap_or_default();
-                        let value = self.savefile_read(target.data, &key);
-                        let text = self.export_text(&value);
-                        let id = self.alloc_string(text);
-                        return Some(Ok(Val { tag: 0x06, data: id }));
-                    }
-                    "Flush" | "Lock" | "Unlock" => return Some(Ok(Val::null())),
-                    _ => {}
-                }
+            if is_savefile && let Some(result) = self.savefile_method(target.data, cname, argv) {
+                return Some(result);
             }
         }
         if cname == "ispath" || cname == "islist" || cname == "istype" || cname == "isnum"
@@ -1071,7 +1065,11 @@ impl<'a> Vm<'a> {
                     | "Swap" | "Splice"
             );
             if known {
-                return Some(self.list_method(cname, target.data, argv, f));
+                let result = self.list_method(cname, target.data, argv, f);
+                if let Err(why) = self.savefile_dir_changed(target.data) {
+                    return Some(Err(why));
+                }
+                return Some(result);
             }
         }
         None

@@ -2120,11 +2120,11 @@ pub(crate) struct Vm<'a> {
     /// Interned string id of the atom `transform` var, whose value is copied on
     /// read like BYOND's built-in matrix-valued vars.
     pub(crate) transform_id: u32,
-    /// Keyed values held by a `/savefile` datum: object id -> key -> value.
-    /// A savefile is BYOND's serialisation store (`f["key"] << v`,
-    /// `v >> f["key"]`, `f.ExportText("key")`), and TG's `icon2base64()` relies
-    /// on the icon-into-savefile round trip.
-    pub(crate) savefiles: RefCell<HashMap<u32, HashMap<String, Val>>>,
+    /// Open `/savefile` handles and their trees (`savefile_vm.rs`).
+    pub(crate) savefiles: RefCell<super::savefile_vm::SavefileStore>,
+    /// Per class: the declared vars a savefile's default `Write()` stores, in
+    /// declaration order (no tmp, global, static or const vars).
+    pub(crate) class_saved_vars: Rc<Vec<Vec<u32>>>,
     /// The most recent savefile `Index`, as `(object, key, frame address, stack
     /// position of the pushed value)`. `Index` produces a plain value, so the
     /// `<<`/`>>` that consumes that exact stack slot reads the binding from here.
