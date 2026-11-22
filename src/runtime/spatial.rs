@@ -19,6 +19,19 @@ impl Vm<'_> {
             .filter(|&id| id != u32::MAX)
     }
 
+    /// A turf named by its flat cell id, as DreamSeeker sends for an `in world`
+    /// verb argument (`[7][cell u32]`). The wire grid is zero-based and uses
+    /// the same cell order as `turf_at`.
+    pub(crate) fn turf_by_cell(&self, cell: u32) -> Option<u32> {
+        self.world
+            .grid
+            .borrow()
+            .turfs
+            .get(cell as usize)
+            .copied()
+            .filter(|&id| id != u32::MAX)
+    }
+
     pub(crate) fn resize_z(&self, f: &Frame, value: Val, depth: usize) -> Result<(), String> {
         let n = value.as_f32();
         // On an empty map a maxz below 1 is accepted and kept (`maxz--` from 0 is
