@@ -1,0 +1,2 @@
+#define CASE "seq"
+#include "clientnew.dm"
