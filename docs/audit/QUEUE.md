@@ -11,9 +11,9 @@ decompiled C in `ghidra/raw/`, so read it first.
 Seen by the user on 2026-11-22 with a stock DreamSeeker on rustyond serving TG's Runtime
 Station (`build_tg.py LOW_MEMORY`, main at 92e1cc7):
 - Fixed: the map is no longer washed out white (filters are sent).
-- The player's own mob and the character-setup preview mob are invisible; mobs placed on the
-  map render. Overlays and underlays reach the client for map atoms only; screen objects and
-  the live player mob send empty overlay lists, and a TG human is built from overlays.
+- Fixed in code (fix/screen-overlays): the own mob and screen objects (the character-setup
+  preview included) send their overlay and underlay lists, members first; the live layers
+  fixture matches dd.exe. Not yet seen live as a TG human (the lobby renders).
 - Lighting does nothing: everything is fully lit. Likely the same cause: TG's lighting runs
   through plane masters and render relays, screen objects built from overlays.
 - Walking past the received view range leaves a patch of darkness instead of new map: the
@@ -78,7 +78,7 @@ Station (`build_tg.py LOW_MEMORY`, main at 92e1cc7):
 10. Colour matrix edge cases (1-entry list, existing matrix, MatrixToColor).
 11. clamp_i8/i16 limits ±127/±32767; plane wraps (FloatTos4c then short).
 12. Verb dedup by name id, not proc id; drop the capture-based reversal.
-13. Overlay/underlay bodies thin: share one filler with atoms.
+13. Overlay/underlay bodies thin: share one filler with atoms. Atom records now share one builder (`atom_record_body`); appearance values still have their own filler, missing maptext, luminosity, glide_size, filters and icon_w/z.
 14. Tests: dd.exe wire capture of a non-trivial tail (colour, alpha, matrix, transform, plane, pixel_w, luminosity, invisibility).
 
 ## Types/lifecycle re-verification (source: Atom_WriteBuiltinVar 13921, Mob_WriteVar 14892, World_WriteBuiltinVar 15242, Client_WriteVar 14460, Mob_AssignKey 36278 in interp/functions.c)
