@@ -3559,6 +3559,20 @@ impl Server {
                     self.clients[idx].send(S2C_INPUT_CHOICES, &body);
                 }
             }
+            C2S_ATOM_ARG_RESOLVE => {
+                // A right-click verb's `in world` atom argument: DS cannot
+                // encode a turf's ref directly, so it sends the name and DM
+                // ref from the popup row and waits for a ResolveReply before
+                // it sends the verb frame. dd.exe's reply is [kind][cell][0].
+                if let Some((_mask, text)) = parse_atom_arg_resolve(body) {
+                    let (kind, value) =
+                        atom_arg_ref_from_text(&text).unwrap_or((0, 0x0000_ffff));
+                    let reply = input_resolved(kind, value);
+                    self.clients[idx]
+                        .log(format!("atom arg resolve {text:?} -> {kind}:{value}"));
+                    self.clients[idx].send(S2C_INPUT_RESOLVED, &reply);
+                }
+            }
             C2S_INPUT_RESOLVE => {
                 // [choice\0][id u32][u32 0]: answer with the registered DMValue.
                 if let Some(req) = parse_input_resolve(body) {

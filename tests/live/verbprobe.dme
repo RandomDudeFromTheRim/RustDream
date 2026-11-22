@@ -5,6 +5,7 @@
 //   * "Debug Probe" is a /client/proc listed in /client.verbs with no category
 //     (the __avd_debug_variables shape);
 //   * "Probe Target" takes the right-clicked atom as an obj/mob/turf argument.
+//   * "Debug Turf" is a category-less /client/proc taking a turf, like TG VV.
 // Each successful call writes a LIVE: line to the server log.
 
 /world
@@ -21,6 +22,10 @@
 	icon = 'live.dmi'
 	icon_state = "floor"
 
+/turf/floor/probe
+	icon_state = "wall"
+	name = "probe wall"
+
 /obj/target
 	icon = 'live.dmi'
 	icon_state = "box"
@@ -33,6 +38,15 @@
 	set popup_menu = TRUE
 	set category = null
 	world.log << "LIVE: client debug verb key=[src.key]"
+
+/client/proc/debug_turf(T as turf in view())
+	set name = "Debug Turf"
+	set desc = ""
+	set hidden = FALSE
+	set popup_menu = TRUE
+	set category = null
+	var/atom/A = T
+	world.log << "LIVE: client debug turf [A] ref=[ref(A)] at [A.x],[A.y],[A.z] type=[A.type]"
 
 /mob/player
 	icon = 'live.dmi'
@@ -53,7 +67,18 @@
 	set name = "Probe Target"
 	world.log << "LIVE: probe target [T] ref=[ref(T)]"
 
+/mob/player/verb/probe_turf(T as turf in view())
+	set name = "Probe Turf"
+	var/atom/A = T
+	world.log << "LIVE: probe turf [A] ref=[ref(A)] at [A.x],[A.y],[A.z] type=[A.type]"
+
+/mob/player/verb/probe_turf_world(T as turf in world)
+	set name = "Probe Turf World"
+	var/atom/A = T
+	world.log << "LIVE: probe turf world [A] ref=[ref(A)] at [A.x],[A.y],[A.z] type=[A.type]"
+
 /world/New()
 	..()
 	new /obj/target(locate(5, 5, 1))
+	new /turf/floor/probe(locate(6, 5, 1))
 	world.log << "LIVE: world ready"
