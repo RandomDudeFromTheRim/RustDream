@@ -77,11 +77,12 @@ proc/part(state, scale, dx, dy, layer = FLOAT_LAYER)
 	client.screen += C
 	world.log << "LAYERS: login plane=[plane] at [x],[y],[z]"
 	// A filter added after login reaches the client only if the change is
-	// journaled; so must overlays added later.
+	// journaled; so must overlays added later, and a screen object's move.
 	spawn(3)
 		lower_box.filters += filter(type = "outline", size = 2, color = "#ff0000")
 		overlays += part("box", 0.3, -8, 9)
 		S.overlays += part("box", 0.25, -8, -8)
+		C.screen_loc = "3,1"
 
 /obj/screen_part
 	icon = null

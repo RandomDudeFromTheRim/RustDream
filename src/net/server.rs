@@ -345,6 +345,10 @@ struct Client {
     hud: Option<WireHud>,
     /// Whether the first HUD batch (op 2) has been sent; later ones use op 3.
     hud_sent: bool,
+    /// `hud_fingerprint` of the screen the stored `hud` was built from; `None`
+    /// forces the next refresh to build (also after a build that missed a
+    /// run-time icon ordinal).
+    hud_fingerprint: Option<u64>,
     keepalive: u16,
     last_keepalive: Instant,
     connected: Instant,
@@ -467,6 +471,7 @@ impl Client {
             vm_bound: false,
             hud: None,
             hud_sent: false,
+            hud_fingerprint: None,
             keepalive: 0,
             last_keepalive: Instant::now(),
             connected: Instant::now(),
@@ -1331,7 +1336,7 @@ fn map_body(
     appid: u32,
     recycled: &mut Vec<u32>,
 ) -> Option<Vec<u8>> {
-    let mut sink = LiveOverlays { world, recycled: Vec::new() };
+    let mut sink = LiveOverlays::new(world);
     let body = map_appearance_body(vm, resources, object, appid, &mut sink);
     recycled.append(&mut sink.recycled);
     body
@@ -1346,7 +1351,7 @@ fn screen_body(
     object: u32,
     recycled: &mut Vec<u32>,
 ) -> Option<Vec<u8>> {
-    let mut sink = LiveOverlays { world, recycled: Vec::new() };
+    let mut sink = LiveOverlays::new(world);
     let body = screen_appearance_body(vm, resources, object, &mut sink);
     recycled.append(&mut sink.recycled);
     body
@@ -1579,7 +1584,7 @@ impl Server {
         dir: u8,
     ) -> Option<Vec<u8>> {
         let world = self.world.as_mut()?;
-        let mut sink = LiveOverlays { world, recycled: Vec::new() };
+        let mut sink = LiveOverlays::new(world);
         let body = super::wire::live_mob_appearance(vm, resources, mob, appid, dir, &mut sink);
         for id in sink.recycled {
             self.invalidate_appid(id);
@@ -1687,8 +1692,19 @@ impl Server {
             return false;
         };
         let Some(world) = self.world.as_mut() else { return false };
+        // Rebuilding walks every screen atom and its overlays; skip it while
+        // nothing the snapshot is built from changed.
+        let fingerprint = super::wire::hud_fingerprint(vm, client_id);
+        if self.clients[idx].hud.is_some() && fingerprint.is_some()
+            && self.clients[idx].hud_fingerprint == fingerprint
+        {
+            return true;
+        }
         let previous = self.clients[idx].hud.as_ref();
+        let missed = vm.icon_store.missed_ordinals();
         let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous);
+        self.clients[idx].hud_fingerprint = fingerprint
+            .filter(|_| vm.icon_store.missed_ordinals() == missed);
         for id in recycled {
             self.invalidate_appid(id);
         }
