@@ -772,7 +772,7 @@ mod tests {
             ..Default::default()
         }).unwrap();
         // The suffix is a cstring right after the name.
-        assert_eq!(&got[4..11], b"rock x ");
+        assert_eq!(&got[4..11], b"rock\0x\0");
         // Mask 0x2 | 0x40 | 0x4000 | 0x8000 (u32 form with 0x80), then the
         // payloads in bit order: luminosity byte, RGBA, high flags word, icon_w/z.
         let mask = 0x0002u32 | 0x0040 | 0x4000 | 0x8000 | 0x80;

@@ -83,7 +83,8 @@ mutable_appearance defaults, `filter()` object semantics, appearance id internin
 Closed by the full `0x0026` record (`src/net/appearance.rs` `AppearanceRecord`/`AppearanceVars`,
 unit tests there): field order and every var-tail bit with DD's send conditions, the opacity bit
 (map and screen atoms), the live mob word (`eye_flags`), negative layer as -1, verb id width (4
-bytes only for large-id worlds with 0xffff+ procs), alpha in the colour word, every colour string
+bytes only for large-id worlds with 0xffff+ procs; the handshake's third flag byte, `0x0011`
+and c2s verbs follow the same switch, checked against a dd.exe capture of `tests/live`), alpha in the colour word, every colour string
 form, colour matrices (`color = list(...)`, 9-12 / 16-20 numbers or 3-5 rows; reduced to a plain
 colour when only the diagonal is set), luminosity, infra_luminosity, transform from the atom's
 `/matrix`, vis_flags, the TILE_MOVER u32, icon_w/icon_z. [rustyond] The diagonal reduction

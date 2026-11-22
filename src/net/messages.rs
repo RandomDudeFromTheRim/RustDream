@@ -912,7 +912,9 @@ pub enum VerbArg {
 }
 
 /// c2s 0x0002 unified input. The verb shape sent by stock DreamSeeker 516 is
-/// `[02 00][id u16][reserved u16][src kind u8][src ref u32][argc u8][args...]`;
+/// `[02 00][id][src kind u8][src ref u32][argc u8][args...]`, the id 4 bytes
+/// in a wide-id world and 2 otherwise (the handshake's wide flag; a dd.exe
+/// capture of `tests/live` sends `[02 00][03 00][02][01 00 00 00][00]`);
 /// `id` is the DMB proc index advertised by the `0x0011` verb frames.
 /// One value in a c2s mouse command. Stock DreamSeeker encodes `location` as
 /// either an atom reference (tag 0) or a text string (tag 2, for secondary map
@@ -1058,7 +1060,8 @@ fn parse_mouse(body: &[u8], sub: u8) -> Option<MouseCommand> {
     None
 }
 
-pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
+/// `wide`: the world's verb id width (`super::appearance::wide_verb_ids`).
+pub fn parse_input(body: &[u8], wide: bool) -> Option<InputCommand> {
     let sub = *body.first()?;
     match sub {
         0 => Some(InputCommand::Move { dir: *body.get(2).unwrap_or(&0) }),
@@ -1068,7 +1071,11 @@ pub fn parse_input(body: &[u8]) -> Option<InputCommand> {
                 return None;
             }
             let id = r.u16le()?;
-            let _reserved = r.u16le()?;
+            if wide {
+                // The high half of a 4-byte id; verb ids above 0xffff are not
+                // advertised (`build_verb_frames`).
+                r.u16le()?;
+            }
             let src_kind = r.u8()?;
             let src_ref = r.u32le()?;
             let argc = r.u8()? as usize;
@@ -1278,10 +1285,23 @@ mod tests {
     }
 
     #[test]
+    fn verb_input_narrow_ids() {
+        // dd.exe on tests/live (a small world): `Where` is proc 3 on the own mob.
+        let frame = [0x02, 0x00, 0x03, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00];
+        match parse_input(&frame, false).unwrap() {
+            InputCommand::Verb { id, src_kind, src_ref, args } => {
+                assert_eq!((id, src_kind, src_ref), (3, 2, 1));
+                assert!(args.is_empty());
+            }
+            other => panic!("expected verb, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn verb_input_layout() {
         // Toggle Status Bar: id 34724, client src, no args.
         let frame = [0x02, 0x00, 0xa4, 0x87, 0, 0, 0x08, 0, 0, 0, 0, 0x00];
-        match parse_input(&frame).unwrap() {
+        match parse_input(&frame, true).unwrap() {
             InputCommand::Verb { id, src_kind, src_ref, args } => {
                 assert_eq!(id, 34724);
                 assert_eq!(src_kind, 8);
@@ -1294,7 +1314,7 @@ mod tests {
         // Say: id 43662, own mob src, one text argument.
         let mut frame = vec![0x02, 0x00, 0x8e, 0xaa, 0, 0, 0x02, 0x4c, 0x0a, 0x00, 0x00, 0x01, 0x02];
         frame.extend_from_slice(b"hello\0");
-        match parse_input(&frame).unwrap() {
+        match parse_input(&frame, true).unwrap() {
             InputCommand::Verb { id, src_kind, src_ref, args } => {
                 assert_eq!(id, 43662);
                 assert_eq!(src_kind, 2);
@@ -1315,7 +1335,7 @@ mod tests {
         body.extend_from_slice(&[0x00, 0x03, 0x0d, 0x00, 0x18, 0x00]);
         body.extend_from_slice(b"\x02main.map\0");
         body.extend_from_slice(b"\x02icon-x=16;icon-y=16;left=1;button=left;screen-loc=9:16,7:16\0");
-        match parse_input(&body).unwrap() {
+        match parse_input(&body, true).unwrap() {
             InputCommand::Mouse(mouse) => {
                 assert_eq!(mouse.sub, 3);
                 assert!(matches!(mouse.over, MouseValue::Atom { kind: 3, x: 13, y: 24, .. }));
@@ -1338,7 +1358,7 @@ mod tests {
         body.extend_from_slice(
             b"\x02icon-x=16;icon-y=16;screen-loc=9:16,7:16\0",
         );
-        match parse_input(&body).unwrap() {
+        match parse_input(&body, true).unwrap() {
             InputCommand::Mouse(mouse) => {
                 assert_eq!(mouse.sub, 8);
                 assert!(matches!(mouse.over, MouseValue::Atom { kind: 1, ref_id: 0, .. }));
@@ -1354,7 +1374,7 @@ mod tests {
             0x08, 0x00, 0xff, 0xff, 0x00, 0xff, 0xff, 0x00, 0x00, 0x03, 0x00, 0x00, 0xff, 0xff,
             0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x02, 0x00,
         ];
-        match parse_input(&leave).unwrap() {
+        match parse_input(&leave, true).unwrap() {
             InputCommand::Mouse(mouse) => {
                 assert_eq!(mouse.sub, 8);
                 assert!(matches!(mouse.over, MouseValue::Atom { kind: 0, .. }));
@@ -1378,7 +1398,7 @@ mod tests {
         body.extend_from_slice(
             b"\x02icon-x=16;icon-y=14;left=1;button=left;screen-loc=10:9,11:28\0",
         );
-        match parse_input(&body).unwrap() {
+        match parse_input(&body, true).unwrap() {
             InputCommand::Mouse(mouse) => {
                 assert_eq!(mouse.sub, 3);
                 assert!(matches!(
@@ -1631,7 +1651,7 @@ mod tests {
             b.extend_from_slice(t.as_bytes());
             b.push(0);
         }
-        let Some(InputCommand::MouseExt(c)) = parse_input(&b) else { panic!("not parsed") };
+        let Some(InputCommand::MouseExt(c)) = parse_input(&b, true) else { panic!("not parsed") };
         assert_eq!(c.proc_name(), Some("MouseWheel"));
         assert_eq!(c.args.len(), 6);
         assert!(matches!(c.args[0], MouseValue::Atom { kind: 1, ref_id: 0x12, .. }));
@@ -1647,13 +1667,13 @@ mod tests {
             d.extend_from_slice(t.as_bytes());
             d.push(0);
         }
-        let Some(InputCommand::MouseExt(c)) = parse_input(&d) else { panic!("not parsed") };
+        let Some(InputCommand::MouseExt(c)) = parse_input(&d, true) else { panic!("not parsed") };
         assert_eq!(c.proc_name(), Some("MouseDrop"));
         assert_eq!(c.args.len(), 7);
         assert!(matches!(c.args[1], MouseValue::Atom { kind: 3, x: 2, y: 3, .. }));
         assert!(matches!(&c.args[3], MouseValue::Text(t) if t.is_empty()));
         // Trailing bytes are not a valid command.
         d.push(0);
-        assert!(parse_input(&d).is_none());
+        assert!(parse_input(&d, true).is_none());
     }
 }

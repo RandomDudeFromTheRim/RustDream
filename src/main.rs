@@ -1367,6 +1367,7 @@ fn build_verb_frames(
     strings: &[String],
     lists: &[Vec<u32>],
     verb_proc_ids: &std::collections::HashSet<usize>,
+    wide_ids: bool,
 ) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     for (index, info) in proc_infos.iter().enumerate() {
@@ -1381,8 +1382,11 @@ fn build_verb_frames(
         let desc = strings.get(info.desc as usize).map_or("", String::as_str);
         let category = strings.get(info.verb_cat as usize).map_or("", String::as_str);
         let mut body = Vec::with_capacity(name.len() + desc.len() + category.len() + 12);
+        // The proc id, 4 bytes in a wide-id world (DD's Put2or4c).
         body.extend_from_slice(&id.to_le_bytes());
-        body.extend_from_slice(&[0, 0]);
+        if wide_ids {
+            body.extend_from_slice(&[0, 0]);
+        }
         cstr_append(&mut body, name);
         cstr_append(&mut body, desc);
         cstr_append(&mut body, category);
@@ -1457,7 +1461,7 @@ mod verb_frame_tests {
         .concat();
         let lists = vec![Vec::new(), Vec::new(), args];
         let ids: HashSet<usize> = [0].into_iter().collect();
-        let frames = build_verb_frames(&[key_down_info()], &strings, &lists, &ids);
+        let frames = build_verb_frames(&[key_down_info()], &strings, &lists, &ids, true);
         assert_eq!(frames.len(), 1);
 
         let mut expected = vec![
@@ -3186,11 +3190,16 @@ fn run() {
                 );
                 let Some(mut config) = build_server_config(path, &args, listen, default_verb_category)
                 else { return };
+                // DD fixes the proc id width once, when the DMB loads; the
+                // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
+                net::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
+                let wide_ids = net::appearance::wide_verb_ids();
                 config.verb_frames = build_verb_frames(
                     &proc_infos,
                     strings.as_slice(),
                     &lists,
                     &verb_proc_ids,
+                    wide_ids,
                 );
                 let all_proc_ids: std::collections::HashSet<usize> = (0..proc_infos.len()).collect();
                 config.verb_definitions = build_verb_frames(
@@ -3198,6 +3207,7 @@ fn run() {
                     strings.as_slice(),
                     &lists,
                     &all_proc_ids,
+                    wide_ids,
                 ).into_iter().filter_map(|frame| {
                     let id = u16::from_le_bytes([frame[0], frame[1]]);
                     Some((id, frame))

@@ -2909,11 +2909,13 @@ impl Server {
         // Pick a K_login we control and encode the nonce so Fugue derives exactly it.
         let key = base.wrapping_add(0x1357_9bdf);
         let nonce = nonce_for_key(base, key);
-        // Stock-style reply: field2=490 and all three flag bytes set. Fugue's
-        // fake-stock servers use exactly this shape, including a 16-byte nonce.
-        // Stock 516.1667 TG sends [1, 1, 3]; the last bit is what makes the
-        // client honour the skin resource in 0x00ef and request missing assets.
-        let reply = make_reply_plain(self.config.version, 490, [1, 1, 3], &nonce);
+        // Stock-style reply: field2=490 and three flag bytes. The third is 1, or
+        // 3 when the world uses wide (4-byte) proc ids (DD's handshake writer;
+        // stock 516.1667 sends [1, 1, 3] for TG and [1, 1, 1] for tests/live):
+        // the client then reads verb ids in 0x0011, 0x0026 and writes them in
+        // c2s 0x0002 at that width.
+        let ids_flag = if super::appearance::wide_verb_ids() { 3 } else { 1 };
+        let reply = make_reply_plain(self.config.version, 490, [1, 1, ids_flag], &nonce);
         let c = &mut self.clients[idx];
         c.send_raw_frame(S2C_HANDSHAKE, encrypt_body(&reply, base));
         c.reader.set_mode(C2sMode::Sequenced);
@@ -3562,7 +3564,7 @@ impl Server {
             C2S_POLL_MOBS => self.answer_poll(idx, Table::Mob, body),
             C2S_POLL_OBJS => self.answer_poll(idx, Table::Obj, body),
             C2S_INPUT => {
-                if let Some(cmd) = parse_input(body) {
+                if let Some(cmd) = parse_input(body, super::appearance::wide_verb_ids()) {
                     self.clients[idx].log(format!("input {cmd:?}"));
                     let mut wanted: Vec<(u8, u32)> = Vec::new();
                     match &cmd {
