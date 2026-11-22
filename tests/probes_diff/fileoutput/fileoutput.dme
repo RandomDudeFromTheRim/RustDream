@@ -1,0 +1,13 @@
+/proc/nested_file_output()
+	var/path = "tmp/fileoutput-[world.realtime]-[rand(1, 1000000)]/profiler/sample.txt"
+	var/out = file(path)
+	var/before = fexists(out)
+	out << "first"
+	out << "second"
+	var/result = replacetext(file2text(out), "\n", "|")
+	fdel(out)
+	return "[before]:[result]"
+
+/world/New()
+	text2file("nested_file_output=[nested_file_output()]", "oracle_fileoutput.txt")
+	shutdown()

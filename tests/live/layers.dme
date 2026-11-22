@@ -1,0 +1,51 @@
+// Two identical blue boxes use different planes. The upper box is also
+// offset so a client that drops the variable tail visibly changes the scene.
+#include "layers.dmf"
+
+/world
+	name = "Layer Test"
+	maxx = 19
+	maxy = 19
+	view = 4
+	turf = /turf/floor
+	mob = /mob/player
+
+/turf/floor
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/obj/box
+	name = "layer box"
+	icon = 'live.dmi'
+	icon_state = "box"
+
+/obj/cover
+	icon = 'live.dmi'
+	icon_state = "npc"
+	layer = 10
+
+/obj/multiply
+	icon = 'live.dmi'
+	icon_state = "npc"
+	blend_mode = BLEND_MULTIPLY
+	layer = 11
+
+/mob/player
+	icon = 'live.dmi'
+	icon_state = "player"
+
+/mob/player/Login()
+	..()
+	loc = locate(5, 5, 1)
+	plane = 3
+	world.log << "LAYERS: login plane=[plane] at [x],[y],[z]"
+
+/world/New()
+	..()
+	var/obj/box/upper = new(locate(4, 5, 1))
+	upper.plane = 1
+	upper.pixel_y = 13
+	var/obj/box/lower = new(locate(6, 5, 1))
+	lower.plane = -1
+	new /obj/cover(locate(5, 5, 1))
+	new /obj/multiply(locate(7, 5, 1))

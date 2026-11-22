@@ -278,3 +278,20 @@ mod tests {
         assert_eq!(candidate_names("lib/dir.v2/thing"), vec![format!("lib/dir.v2/thing64{}", super::NATIVE_EXT), format!("lib/dir.v2/thing{}", super::NATIVE_EXT)]);
     }
 }
+pub(crate) fn missing_procedure_error() -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FormatMessageW(flags: u32, source: *const std::ffi::c_void, code: u32,
+                language: u32, buffer: *mut u16, size: u32, arguments: *const std::ffi::c_void) -> u32;
+        }
+        let mut buffer = [0u16; 1024];
+        // SAFETY: writable UTF-16 buffer; FROM_SYSTEM uses no source or inserts.
+        let len = unsafe { FormatMessageW(0x1200, std::ptr::null(), 127, 0,
+            buffer.as_mut_ptr(), buffer.len() as u32, std::ptr::null()) };
+        if len != 0 { return String::from_utf16_lossy(&buffer[..len as usize]); }
+    }
+    "The specified procedure could not be found.".to_owned()
+}
+

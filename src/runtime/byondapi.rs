@@ -738,7 +738,7 @@ impl<'a> Vm<'a> {
                 if super::native::shimmed_library(library) {
                     return Ok(ApiCall::Value(Val::null()));
                 }
-                return Err("The specified procedure could not be found.".to_owned());
+                return Err(super::native::missing_procedure_error());
             }
         };
         let argv: Vec<CByondValue> = args.iter().map(|v| self.to_c(*v)).collect();

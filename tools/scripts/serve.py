@@ -12,7 +12,8 @@ Servers start with no console window, in the DMB's folder, with their output in
 waitlog`, for readiness lines). Each start writes a pidfile; `stop` ends only
 pids from those files, so other dd.exe or byond-dmb processes on the machine
 (the user's, another session's) are never touched. --max-sec (default 900)
-stops a forgotten server by itself. `start` returns once the port accepts
+stops a forgotten server by itself. Use `--max-sec 0` for a server that
+stays up until explicitly stopped. `start` returns once the port accepts
 connections.
 """
 
@@ -44,6 +45,8 @@ def listening(port):
 
 
 def start(args):
+    if args.max_sec < 0:
+        raise SystemExit("--max-sec must be nonnegative")
     STATE.mkdir(exist_ok=True)
     pidfile = STATE / f"{args.port}.json"
     if pidfile.exists():
@@ -61,8 +64,9 @@ def start(args):
     out = open(STATE / f"{args.port}.out", "w")
     err = open(STATE / f"{args.port}.err", "w")
     proc = popen(cmd, cwd=dmb.parent, stdout=out, stderr=err)
+    deadline = time.time() + args.max_sec if args.max_sec else None
     pidfile.write_text(json.dumps({"pid": proc.pid, "engine": args.engine, "dmb": str(dmb), "cmd": cmd,
-                                   "deadline": time.time() + args.max_sec}))
+                                   "deadline": deadline}))
     # A detached watchdog ends the server at --max-sec even if nobody stops it.
     watchdog = [sys.executable, "-I", str(Path(__file__).resolve()), "watchdog", "--port", str(args.port)]
     popen(watchdog, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
@@ -111,7 +115,7 @@ def watchdog(args):
         if not alive(info["pid"]):
             pidfile.unlink(missing_ok=True)
             return
-        if time.time() > info["deadline"]:
+        if info["deadline"] is not None and time.time() > info["deadline"]:
             stop_port(args.port)
             return
         time.sleep(5)

@@ -1,0 +1,146 @@
+/proc/vis_lists()
+	var/obj/A = new
+	var/obj/B = new
+	var/empty = "[islist(A.vis_contents)][islist(B.vis_locs)][length(A.vis_contents)]"
+	A.vis_contents |= B
+	var/added = "[length(A.vis_contents)][length(B.vis_locs)][A in B.vis_locs]"
+	var/list/alias = A.vis_contents
+	A.vis_contents = null
+	return "[empty]|[added]|[length(alias)][length(A.vis_contents)][length(B.vis_locs)]"
+
+/proc/vis_alias()
+	var/obj/A = new
+	var/obj/B = new
+	var/obj/C = new
+	var/list/L = A.vis_contents
+	L.Add(B, B, null, "x")
+	var/added = "[length(L)]/[length(B.vis_locs)]"
+	L.Remove(B)
+	L.Add(C)
+	var/changed = "[length(L)]/[length(B.vis_locs)]/[length(C.vis_locs)]"
+	L.Cut()
+	return "[added]|[changed]|[length(L)]/[length(C.vis_locs)]"
+
+/proc/vis_reverse()
+	var/obj/A = new
+	var/obj/B = new
+	var/list/L = B.vis_locs
+	L.Add(A)
+	return "[length(A.vis_contents)]/[length(L)]"
+
+/proc/vis_reverse_assign()
+	var/obj/A = new
+	var/obj/B = new
+	B.vis_locs = list(A)
+	return "[length(A.vis_contents)]/[length(B.vis_locs)]"
+
+/proc/vis_deleted()
+	var/obj/A = new
+	var/obj/B = new
+	var/list/alias = A.vis_contents
+	A.vis_contents += B
+	del B
+	return "[length(alias)]/[length(A.vis_contents)]"
+
+/proc/vis_shape()
+	var/obj/A = new
+	var/obj/B = new
+	var/obj/C = new
+	var/list/L = A.vis_contents
+	var/result = ""
+	var/why = ""
+	try
+		L.Insert(1, B)
+	catch(var/exception/E1)
+		why = E1.name
+	result += "insert=[length(L)]/[why]|"
+	L.Add(B,C)
+	why = ""
+	try
+		L.Swap(1,2)
+	catch(var/exception/E2)
+		why = E2.name
+	result += "swap=[L[1] == C]/[why]|"
+	why = ""
+	try
+		L.Splice(1,2,B)
+	catch(var/exception/E3)
+		why = E3.name
+	result += "splice=[length(L)]/[why]|"
+
+	why = ""
+	try
+		L.len = 0
+	catch(var/exception/E4)
+		why = E4.name
+	return "[result]len=[length(L)]/[why]"
+
+/proc/vis_disallowed()
+	var/obj/A = new
+	var/datum/D = new
+	var/I = new /image
+	var/area/Z = new
+	A.vis_contents = list(A, D, I, Z, "x", 1)
+	return "[length(A.vis_contents)]/[A in A.vis_contents]/[D in A.vis_contents]/[I in A.vis_contents]/[Z in A.vis_contents]/["x" in A.vis_contents]/[1 in A.vis_contents]"
+
+/proc/vis_simple_assign()
+	var/obj/A = new
+	var/obj/B = new
+	var/obj/C = new
+	var/list/alias = A.vis_contents
+	A.vis_contents = list(B,B,C)
+	var/assigned = "[alias == A.vis_contents]/[length(alias)]/[length(B.vis_locs)]/[length(C.vis_locs)]"
+	A.vis_contents = B
+	return "[assigned]|[length(alias)]/[length(B.vis_locs)]/[length(C.vis_locs)]"
+
+/proc/visafterdelete()
+	var/obj/A = new
+	var/obj/B = new
+	var/list/L = A.vis_contents
+	L.Add(B)
+	del A
+	var/before = "[length(L)]/[length(B.vis_locs)]"
+	L.Add(B)
+	return "[before]|[length(L)]/[length(B.vis_locs)]"
+
+/proc/visindexerror()
+	var/obj/A = new
+	var/obj/B = new
+	A.vis_contents.Add(B)
+	var/list/L = A.vis_contents
+	L[1] = new /obj
+	return "unexpected"
+
+/proc/visgrowerror()
+	var/obj/A = new
+	A.vis_contents.len = 2
+	return "unexpected"
+
+/proc/vis_set(obj/front, obj/back)
+	if(back)
+		front.vis_contents += back
+	else
+		front.vis_contents.Cut()
+
+/proc/vis_refs()
+	var/obj/A = new
+	var/obj/B = new
+	var/a = refcount(A)
+	var/b = refcount(B)
+	vis_set(A, B)
+	var/added = "[refcount(A) - a]/[refcount(B) - b]"
+	vis_set(A, null)
+	return "[added]|[refcount(A) - a]/[refcount(B) - b]"
+
+/proc/vis_vars()
+	var/obj/A = new
+	var/obj/B = new
+	var/list/L = A.vars["vis_contents"]
+	A.vars["vis_contents"] = list(B)
+	var/added = "[L == A.vis_contents]/[B in L]/[A in B.vars["vis_locs"]]"
+	A.vars["vis_contents"] = null
+	return "[added]|[length(L)]/[length(B.vis_locs)]"
+
+/world/New()
+	text2file("vis_lists=[vis_lists()]\nvis_alias=[vis_alias()]\nvis_simple_assign=[vis_simple_assign()]\nvis_shape=[vis_shape()]\nvis_disallowed=[vis_disallowed()]\nvis_reverse=[vis_reverse()]\nvis_reverse_assign=[vis_reverse_assign()]\nvis_deleted=[vis_deleted()]\nvis_refs=[vis_refs()]\nvis_vars=[vis_vars()]\nvisafterdelete=[visafterdelete()]\nvisindexerror=[visindexerror()]\nvisgrowerror=[visgrowerror()]", "oracle_vislists.txt")
+	shutdown()

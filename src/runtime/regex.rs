@@ -79,7 +79,7 @@ impl Vm<'_> {
         }
         let flags_value = flags;
         let flags = self.render_val(&flags);
-        let engine_pattern = translate_letter_classes(&pattern);
+        let engine_pattern = translate_pattern(&pattern);
         let engine = RegexBuilder::new(&engine_pattern)
             .case_insensitive(flags.contains('i'))
             .multi_line(flags.contains('m'))
@@ -364,9 +364,10 @@ impl Vm<'_> {
 }
 
 // BYOND uses ASCII letters for these two escapes, including inside classes.
-fn translate_letter_classes(pattern: &str) -> String {
+fn translate_pattern(pattern: &str) -> String {
     let mut translated = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
+    let mut in_class = false;
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
@@ -379,6 +380,14 @@ fn translate_letter_classes(pattern: &str) -> String {
                 None => translated.push('\\'),
             }
         } else {
+            match c {
+                // DM reads an opening bracket inside a class as a literal.
+                // The Rust regex parser would interpret it as a nested set.
+                '[' if in_class => translated.push('\\'),
+                '[' => in_class = true,
+                ']' => in_class = false,
+                _ => {}
+            }
             translated.push(c);
         }
     }

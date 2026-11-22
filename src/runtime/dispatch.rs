@@ -90,7 +90,7 @@ impl<'a> Vm<'a> {
             let cp = self.class_paths.get(c)?;
             [format!("{cp}/proc/{name}"), format!("{cp}/verb/{name}"), format!("{cp}/{name}")]
                 .iter()
-                .find_map(|path| self.proc_index.get(path).copied())
+                .filter_map(|path| self.proc_index.get(path).copied()).max()
         })
     }
 

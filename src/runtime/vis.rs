@@ -361,10 +361,10 @@ impl Vm<'_> {
         }
         let mut index = self.contents.borrow_mut();
         if let Some(list) = index.vis.contents.remove(&id) {
-            index.vis.views.remove(&list);
+            index.vis.views.insert(list, (id, VisSide::Contents));
         }
         if let Some(list) = index.vis.locs.remove(&id) {
-            index.vis.views.remove(&list);
+            index.vis.views.insert(list, (id, VisSide::Locs));
         }
         // The wire still has to drop what it knew of this holder.
         if contents.is_some() {
