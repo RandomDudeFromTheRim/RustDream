@@ -681,6 +681,22 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     }
 }
 
+/// Whether this class is `/client` or a subtype, including the invented class used
+/// when a DMB never declares `/client`.
+fn frame_class_is_client(f: &Frame, cid: usize) -> bool {
+    cid == BUILTIN_CLIENT_CLASS as usize || f.world.dir_set.is_client_class(cid as u32)
+}
+
+/// The `builtin_var_ids` key for this class. Clients need their own entry even
+/// though their object tag is the generic datum tag.
+fn builtin_var_tag(f: &Frame, cid: usize) -> u8 {
+    if frame_class_is_client(f, cid) {
+        CLIENT_BUILTIN_VARS_TAG
+    } else {
+        f.class_tags.get(cid).copied().unwrap_or(0x20)
+    }
+}
+
 /// BYOND `.vars` returns a *live* associative list of the object's variables:
 /// declared vars in declaration order, then the built-in vars for the class's
 /// object-tree type. Reads/writes through the list alias the object's vars.
@@ -747,7 +763,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
                     }
                 }
             }
-            let tag = f.class_tags.get(cid).copied().unwrap_or(0x20);
+            let tag = builtin_var_tag(f, cid);
             if let Some(list) = f.builtin_var_ids.get(&tag) {
                 for id in list {
                     if seen.insert(*id) {
@@ -798,7 +814,7 @@ pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
             return true;
         }
     }
-    let tag = f.class_tags.get(cid).copied().unwrap_or(0x20);
+    let tag = builtin_var_tag(f, cid);
     if let Some(list) = f.builtin_var_ids.get(&tag) {
         if list.contains(&id) {
             return true;
@@ -1768,6 +1784,10 @@ pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 /// this id sits outside the class table like `DELETED_CLASS`, so lookups find
 /// no DM procs or defaults and fall through to the built-in client behaviour.
 pub(crate) const BUILTIN_CLIENT_CLASS: u32 = u32::MAX - 2;
+
+/// Key in `builtin_var_ids` for a client's built-in vars. A `/client` carries the
+/// generic datum tag (0x20), so this list is selected by class identity instead.
+pub(crate) const CLIENT_BUILTIN_VARS_TAG: u8 = 0x3b;
 
 /// The identity of an object that came from a BYOND built-in type rather than a
 /// DMB class. Those types are compiled as a type-path value, so they have no

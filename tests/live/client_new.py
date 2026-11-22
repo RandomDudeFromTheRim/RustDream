@@ -1,8 +1,9 @@
 """Live check of client/New's return value on dd.exe and rustyond.
 
-Serves each world in tests/live/clientnew/ (case_a.dme .. case_e.dme; the cases are
-described in clientnew.dm) on dd.exe and on rustyond, connects one stock DreamSeeker
-on the hidden test desktop (seeker.ps1), waits for the world's `CN: done` line and
+Serves each world in tests/live/clientnew/ (case_a.dme .. case_f.dme, case_v.dme;
+the cases are described in clientnew.dm) on dd.exe and on rustyond, connects one
+stock DreamSeeker on the hidden test desktop (seeker.ps1), waits for the world's
+`CN: done` line and
 prints the `CN:` lines each engine logged, side by side per case. Exit code 1 when
 any case differs between the engines.
 

@@ -2898,6 +2898,18 @@ fn run() {
                 .collect()
         };
         const DATUM: &[&str] = &["tag", "type", "parent_type", "vars"];
+        // dd.exe's client.vars order, from tests/live/clientnew/case_v.dme.
+        const CLIENT: &[&str] = &[
+            "mob", "eye", "lazy_eye", "preload_rsc", "command_text", "command_prompt",
+            "authenticate", "mouse_pointer_icon", "screen", "view", "images", "perspective",
+            "virtual_eye", "edge_limit", "pixel_x", "pixel_y", "control_freak", "pixel_z",
+            "address", "byond_version", "CGI", "ckey", "computer_id", "dir", "gender",
+            "inactivity", "key", "pixel_step_size", "script", "show_map",
+            "show_popup_menus", "show_verb_panel", "statobj", "statpanel", "verbs",
+            "connection", "glide_size", "bounds", "bound_x", "bound_y", "bound_width",
+            "bound_height", "color", "pixel_w", "tick_lag", "fps", "byond_build",
+            "tag", "type", "parent_type", "vars",
+        ];
         const OBJ: &[&str] = &[
             "animate_movement", "loc", "x", "y", "z", "screen_loc", "pixel_step_size",
             "bounds", "locs", "step_x", "step_y", "step_size", "bound_x", "bound_y",
@@ -2957,6 +2969,7 @@ fn run() {
         ];
         for (tag, names) in [
             (0x20u8, DATUM),
+            (CLIENT_BUILTIN_VARS_TAG, CLIENT),
             (0x09, OBJ),
             (0x08, MOB),
             (0x0A, TURF),
