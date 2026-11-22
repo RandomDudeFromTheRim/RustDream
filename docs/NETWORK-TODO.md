@@ -66,6 +66,10 @@ then holds exactly the value written. A `0x0008` header with its own origin reco
 for both, and steps, teleports and resyncs all go through `send_view_origin` and
 `view_origin_clamped` (`teleports_send_and_record_the_clamped_view_origin`). The teleport
 `0x0007` still sends the x axis when neither axis changed, so the eye block goes out.
+With the eye in place, the only eye-block send is a glide size change: the engine compares
+the eye's two floats with what it sent and sets the x axis bit (`WireWorld::glide_body`).
+It does not compare `eye_flags` or `view_mode`; a change there goes out with the next frame
+that has the eye block. `sight`, `see_*` and `client.pixel_*` alone go in a `vision_body`.
 Open: the engine clamps the origin at 0 only (101d6d30), shifting it by a per-client bounds
 offset that 101e3f60 sets. rustyond clamps it at the far world edge too. No capture exists
 of a client standing at the east or north edge.

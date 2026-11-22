@@ -3474,6 +3474,29 @@ impl WireWorld {
         w.into_vec()
     }
 
+    /// A `0x0007` for an eye whose glide size changed while it stayed put:
+    /// the engine sets the x axis bit then, so the eye block carries the new
+    /// value (byond-re 101e4d00, the only eye-block send without movement).
+    /// `eye_flags` and `view_mode` are not compared there; a change in them
+    /// waits for the next frame that carries the eye block. The object arrays
+    /// are empty.
+    pub fn glide_body(&self, x: u16, y: u16, view: Viewport, state: &EyeState, delta: &VisionDelta) -> Vec<u8> {
+        let delta = VisionDelta { bounds: false, ..*delta };
+        let mut w = Writer::with_capacity(48);
+        w.u8(0x03 | delta.flags());
+        w.u16le(x).u16le(self.eye_position(x, y, view).0);
+        w.u8(1).u8(state.view_mode);
+        w.u32le(state.eye_flags).u32le(0);
+        w.f32le(state.glide_size).f32le(self.tile_w as f32);
+        w.u16le(x).u16le(y);
+        delta.write_sight(&mut w);
+        delta.write_sub(&mut w, (0, 0));
+        for _ in 0..11 {
+            w.u8(0);
+        }
+        w.into_vec()
+    }
+
     /// The eye's position as `0x0007` reports it. A map too small to scroll
     /// reports the centre of the view; a larger one reports the tile.
     fn eye_position(&self, x: u16, y: u16, view: Viewport) -> (u16, u16) {
@@ -4318,6 +4341,20 @@ mod tests {
         let mut want = vec![0xa1, 0x00, 0x02, 25];
         want.extend([0; 11]);
         assert_eq!(WireWorld::vision_body(&d), want);
+    }
+
+    #[test]
+    fn a_glide_change_alone_sends_the_eye_block_on_the_x_axis() {
+        let world = capture_world();
+        let mut state = world.eye_state();
+        state.glide_size = 2.5;
+        let body = world.glide_body(4, 5, world.viewport(), &state, &VisionDelta::default());
+        // flags 0x03, x and eye x, then the eye block with the new glide size
+        // at offset 15 (kind, view_mode, flags, 0, glide).
+        assert_eq!(body[0], 0x03);
+        assert_eq!(&body[1..3], &4u16.to_le_bytes());
+        assert_eq!(&body[15..19], &2.5f32.to_le_bytes());
+        assert_eq!(body.len(), 1 + 4 + 22 + 11);
     }
 
     #[test]

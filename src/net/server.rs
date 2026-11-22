@@ -1992,8 +1992,15 @@ impl Server {
         if only_vision {
             let eye = view.eye_state;
             let sent = view.clone();
+            // Of the eye block's values only the glide size is compared with
+            // what was sent; eye_flags and view_mode ride on the next frame
+            // that carries the eye block (byond-re 101e4d00).
+            let glided = c.view_sent.as_ref()
+                .is_some_and(|old| old.eye_state.glide_size.to_bits() != eye.glide_size.to_bits());
             let delta = c.take_vision(&eye);
-            if !delta.is_empty() {
+            if glided {
+                c.send(S2C_WORLDSTATE, &world.glide_body(x, y, viewport, &eye, &delta));
+            } else if !delta.is_empty() {
                 c.send(S2C_WORLDSTATE, &WireWorld::vision_body(&delta));
                 if wire_log_enabled() {
                     c.log(format!("vision update {delta:?}"));
