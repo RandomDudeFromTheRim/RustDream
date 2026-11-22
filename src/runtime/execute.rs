@@ -5927,6 +5927,12 @@ impl<'a> Vm<'a> {
         {
             return Ok(self.initial_type_var(f, id == f.parent_type_id));
         }
+        if let Var::Initial(inner) = var
+            && let Var::Field(id) = **inner
+            && let Some(value) = self.initial_builtin_quirk(f, id)
+        {
+            return Ok(value);
+        }
         self.ensure_overlay_list(f, var);
         if let Var::Field(id) = *var {
             let cache = f.cache.get();
@@ -5963,12 +5969,49 @@ impl<'a> Vm<'a> {
         }
         let is_transform = matches!(var, Var::Field(id) if *id == self.transform_id);
         let out = get_var(f, var);
-        if is_transform && out.tag == 0x29 && out.data == self.shared_transform.get()
+        if is_transform && out.tag == 0x29 && self.is_shared_transform(out.data)
             && let Some(copy) = self.copy_matrix_value(f, out)
         {
             return Ok(copy);
         }
+        // A colour matrix reads as a new list each time, so writing into it leaves the
+        // atom's (and its class's) value alone (dd.exe, compiledbuiltins T15). dd.exe
+        // refuses writes into a run-time colour matrix list; rustyond copies that too.
+        if out.tag == 0x28
+            && let Var::Field(id) = *var
+            && self.strings.get(id as usize).is_some_and(|s| s == "color")
+            && f.cache.get().tag == 0x29
+        {
+            return Ok(Val { tag: 0x28, data: f.lists().copy(out.data, None) });
+        }
         Ok(out)
+    }
+
+    /// `initial()` of built-in atom vars whose class value is not what an instance
+    /// reads (dd.exe, probe `compiledbuiltins`): `initial(animate_movement)` and
+    /// `initial(override)` are null, and a mob's `initial(sight)` is the whole
+    /// sight word from the mob type table, `see_infrared` at bit 16 included.
+    fn initial_builtin_quirk(&self, f: &Frame, id: u32) -> Option<Val> {
+        let subject = f.cache.get();
+        let class = if subject.tag == 0x29 {
+            f.objects.borrow().get(subject.data as usize).map(|o| o.class_id)?
+        } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B) {
+            subject.data
+        } else {
+            return None;
+        };
+        let tag = *f.class_tags.get(class as usize)?;
+        if !matches!(tag, 0x08..=0x0B) {
+            return None;
+        }
+        match self.strings.get(id as usize).map(String::as_str) {
+            Some("animate_movement" | "override") => Some(Val::null()),
+            Some("sight") if tag == 0x08 => {
+                let vision = self.mob_vision.get(class as usize).copied().flatten()?;
+                Some(Val::num(vision.word as f32))
+            }
+            _ => None,
+        }
     }
 
     /// `initial(x.type)` / `initial(x.parent_type)`, which is also what `T::type` and

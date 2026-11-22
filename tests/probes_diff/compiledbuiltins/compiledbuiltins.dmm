@@ -1,0 +1,14 @@
+"a" = (/turf,/area)
+"c" = (/turf/cb,/area)
+"o" = (/turf,/obj/cb,/area)
+"m" = (/turf,/mob/cbm,/area)
+"h" = (/turf,/obj/hidden,/area)
+"v" = (/turf,/mob/viewer,/area)
+"z" = (/turf,/area/cb)
+(1,1,1) = {"
+aaaaz
+aaaaa
+amhaa
+aovaa
+caaaa
+"}

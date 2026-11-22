@@ -25,6 +25,7 @@ move it here.
 | `tools/cargo.ps1` | cargo for Windows PowerShell 5.1 with the real exit code (5.1 reports stderr output as failure). |
 | `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |
 | `tools/scripts/dmref.py` | Looks up the DM reference. |
+| `tools/scripts/show_oracle.py PROBE [--fail [--words]]` | A probe's oracle one check at a time; `--fail` puts rustyond's value beside it and `--words` prints only the differing words of long `name=value` lines. |
 | `tools/scripts/dmb_check.py` | Independent Python walk of a large-id 516 `.dmb` (all sections, with asserts), `--class PATH` field dump, `--exe` cross-check of `byond-dmb`'s section offsets. Checks `docs/dmb-format.md`. |
 
 ## Runtime switches (environment variables)
@@ -38,7 +39,8 @@ Set to any value to enable unless noted.
 | `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |
 | `RUSTYOND_FORCE_DEBUG` | Extra output from the Voidcrew `--force-weird-route` path. |
 | `DM_DEBUG_LAYOUT` | DMB layout parsing: offsets, view size, icon size, map format. |
-| `DM_DEBUG_CLS` | Class table parsing and class defaults. |
+| `DM_DEBUG_CLS` | Class table discovery when the layout walk fails. |
+| `DM_DUMP_CLASS=/obj/x,/mob/y` | Print those classes' entry fields (text, desc, maptext, flags word, mob vision), raw entry bytes, and their overrides, var_list and builtin-overrides lists with names and values. Works on small- and large-id files; diff two one-override compiles with it to place a field. |
 | `DM_DEBUG_INIT`, `DM_DEBUG_VAS`, `DM_DEBUG_SUB`, `DM_DEBUG_TOPIC` | Boot-time initializer, var-assignment, subsystem and topic tracing (see their call sites in `src/main.rs`). |
 | `DM_DEBUG_ANIMATE` | Each `animate()` argument list as the opcode receives it, and the step it recorded (`src/runtime/animate.rs`). |
 | `DM_DEBUG_MI`, `DM_DEBUG_NEW`, `DM_DEBUG_CALLEXT`, `DM_DEBUG_PARENT`, `DM_DEBUG_LEN`, `DM_DEBUG_STAGE`, `DM_DEBUG_ISIN`, `DM_DEBUG_ASSIGN`, `DM_DEBUG_DYN`, `DM_DEBUG_SOUND` | VM tracing for MC init frames, `new`, `call_ext`, `..()`, `len`, boot stages, `in`, assignments, dynamic strings and sounds (`DebugFlags` in `src/runtime/state.rs`). |

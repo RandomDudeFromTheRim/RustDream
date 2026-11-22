@@ -231,7 +231,9 @@
 
 // world.timezone (local offset in hours) and timeofday (local time of day).
 /proc/t16()
-	return "tz=[world.timezone]|hour=[round(world.timeofday / 36000)]|range=[world.timeofday >= 0 && world.timeofday < 864000]"
+	// timeofday is GMT: its hour is the UTC hour of realtime (checked, not printed, so the
+	// oracle does not depend on when it runs).
+	return "tz=[world.timezone]|hour=[round(world.timeofday / 36000) == text2num(time2text(world.realtime, "hh", 0))]|range=[world.timeofday >= 0 && world.timeofday < 864000]"
 
 // vis_flags exists on movables and turfs only.
 /proc/t17()

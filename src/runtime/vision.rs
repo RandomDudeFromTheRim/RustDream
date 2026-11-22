@@ -320,7 +320,7 @@ impl Vm<'_> {
                 .or(compiled.map(|c| c as f32))
                 .unwrap_or(default)
         };
-        let sight = var("sight", table.map(|t| t.sight), 0.0) as i32;
+        let sight = var("sight", table.map(|t| t.sight()), 0.0) as i32;
         Sight {
             see_in_dark: var("see_in_dark", table.map(|t| u32::from(t.see_in_dark)), 2.0),
             see_invisible: var("see_invisible", table.map(|t| u32::from(t.see_invisible)), 0.0),

@@ -20,7 +20,7 @@ this table, when a change moves any of them.
 |---|---|
 | `cargo build --release` | 0 warnings |
 | `cargo test --release` | 84 passed |
-| Differential suite (`run_diff.ps1`) | `checks=1621 PASS=1581 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| Differential suite (`run_diff.ps1`) | `checks=1626 PASS=1586 FAIL=0 N-A=40`. N/A is 38 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=366` of 509 tests run (100 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 735 after 82 s; 0 runtime error lines; RSS about 2.7 GiB at MC init |
 | Live client (`tests/live`) | Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, a wandering NPC, arrow-key movement, the `Where` verb. Two clients on one server each see the other and its movement. Served TG, with two clients: lobby, HUD, Status tab (map, shift time, manifest), fancy tgui chat with ping, on both |
@@ -73,11 +73,9 @@ VM:
   layouts; a few corners of multi-wall layouts still differ (a wall end beside a
   three-tile pillar, `viewrules` blockers 12,9;12,10;11,11, and a wall with a corner).
   Light sources farther away than the brightest one near the view are not counted.
-- Compiled overrides of built-in atom vars kept in a DMB class's override list by
-  built-in var number (`luminosity`, `invisibility`, `see_in_dark` outside the mob type
-  table, ...) read as the engine default: `/obj/x luminosity = 3` reads 0 and an area's
-  `luminosity = 0` reads 1. Run-time assignments work. (Mob `sight`,
-  `see_in_dark` and `see_invisible` come from the DMB mob type table and are read.)
+- A colour matrix assigned at run time (`A.color = list(...)`) is kept as given; dd.exe
+  reads it back as a 20-number list it refuses writes into ("cannot write to indexed value
+  in this type of list"). rustyond returns a copy on every read.
 - `bound_width`/`bound_height` read 32 whatever `world.icon_size` is (bounds() uses the
   icon size).
 - A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists
@@ -112,9 +110,6 @@ VM:
   ("Undefined variable /T/var/type"); rustyond allows it.
 - `locate("[tag]")` and `locate("tag")` scan every object; there is no tag index.
 - Matrix `Interpolate` on sheared or flipped matrices differs from dd.exe.
-- A compiled override of a built-in appearance var on an `/obj` subtype (`pixel_x = 3`)
-  reads 0 on instances, `initial()` and overlay snapshots; dd.exe gives 3. Found by
-  `tests/probes_diff/overlays`, not yet probed on its own.
 - `"[M]"` for a `/mutable_appearance` with no name prints its type; dd.exe prints "".
 - `animate()`: `ANIMATION_SLICE` writes no vars, as dd.exe does, but keeps no slice node
   and sends nothing for it (diagnosed); a relative `color` with a list of color strings
@@ -126,11 +121,11 @@ VM:
   (`fresh` 1). None of this is compared with a DD capture yet.
 - `flick()` is outside the animate work: with an icon value (not a state name) it diagnoses
   and sends nothing, and only screen atoms and held obj/mob records get the state frames.
-- Older items, not re-checked against current code: in large-id DMBs (TG) the class
-  overrides of `plane`, `alpha`, `color`, `blend_mode`, `pixel_z`/`pixel_w`, `filters`,
-  `render_source`/`render_target`, `vis_flags` and `icon_w`/`icon_z` are not located and
-  are dropped (a probe needs a DMB with header `rhs >= 516`); glide results assume a
-  32-pixel `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
+- Older items, not re-checked against current code: glide results assume a 32-pixel
+  `icon_size`; `GLOB.vars["x"]` doesn't alias the live global as dd.exe's does.
+- Bits 11 and 20 of the class flags word (set on tgstation's `/atom`) aren't tied to a
+  var (`docs/dmb-format.md`). The large-id class layout is checked on `tgstation.dmb` and
+  by a unit test, not by a dd.exe probe (no probe compiles to large ids).
 - A DMB whose line ends were converted to CRLF is refused with a message; dd.exe converts
   it and loads. An even square compile-time view (`"14x14"`) reads back as a number, while
   dd.exe's loader sets `"WxH"` text for it (from the decompiled loader, not probed).

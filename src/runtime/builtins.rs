@@ -1447,6 +1447,12 @@ impl<'a> Vm<'a> {
 
     /// BYOND returns a fresh matrix when an atom's `transform` var is read, so
     /// `A.transform.Scale(2)` mutates only the temporary and leaves `A` alone.
+    /// The identity matrix or a class's compiled `transform`: shared by every atom
+    /// that still has its class value.
+    pub(crate) fn is_shared_transform(&self, id: u32) -> bool {
+        (self.shared_transform.get()..self.shared_transform_end.max(self.shared_transform.get() + 1)).contains(&id)
+    }
+
     pub(crate) fn copy_matrix_value(&self, f: &Frame, v: Val) -> Option<Val> {
         if v.tag != 0x29 {
             return None;
@@ -1612,7 +1618,7 @@ impl<'a> Vm<'a> {
         // Every atom's default `transform` points at one identity matrix. Copy
         // it before a mutating proc so `atom.transform.Scale(x)` gives that atom
         // its own matrix instead of rescaling the whole map.
-        if src.data == self.shared_transform.get() {
+        if self.is_shared_transform(src.data) {
             return self.new_matrix(f, result).map(Ok);
         }
         self.write_matrix(f, src, result);
