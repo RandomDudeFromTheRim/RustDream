@@ -901,6 +901,7 @@ impl<'a> Vm<'a> {
                         }
                     };
                     let obj = Val { tag: 0x29, data: id };
+                    f.world.dir_set.init_image_family(id, class_id);
                     if matches!(tag, 0x08 | 0x09 | 0x0a | 0x0b) {
                         if replaced_turf {
                             f.world.note_mutation(MapMutation::Visual(id));

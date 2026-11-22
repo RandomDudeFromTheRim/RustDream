@@ -527,3 +527,25 @@
 	// Not checked: p. dd.exe copies m.transform on read, so X.Scale leaves m alone;
 	// rustyond hands out the stored matrix (lowprio T4).
 	return "[o.overlays[1]:transform:a]"
+
+// An explicit image dir survives a mutable-appearance copy.
+/proc/t62()
+	var/obj/o = new
+	var/image/i = image(null, null, "s", 5, 4)
+	var/mutable_appearance/m = new(i)
+	o.overlays += m
+	return d(o.overlays[1])
+
+// An explicit dir of 0 clears the dir metadata, so the overlay keeps dir 0.
+/proc/t63()
+	var/obj/o = new
+	o.overlays += image(null, null, "s", 5, 0)
+	return d(o.overlays[1])
+
+// A runtime dir write after an explicit image dir keeps the explicit dir.
+/proc/t64()
+	var/obj/o = new
+	var/image/i = image(null, null, "s", 5, 4)
+	i.dir = 8
+	o.overlays += i
+	return d(o.overlays[1])
