@@ -4290,6 +4290,63 @@ mod tests {
             .collect()
     }
 
+    /// A record naming overlay/underlay members: id `id`, `icon_state` `state`.
+    fn layered_body(id: u32, state: &str, overlays: Vec<u32>, underlays: Vec<u32>) -> Vec<u8> {
+        let mut record = super::super::appearance::AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+        record.id = id;
+        record.icon_state = state.to_string();
+        record.overlays = overlays;
+        record.underlays = underlays;
+        record.encode([32, 32])
+    }
+
+    #[test]
+    fn own_mob_and_screen_records_go_out_after_their_overlay_members() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0) };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        // Members are interned into the scene, as `LiveOverlays` does; one has
+        // its own overlay, which must go out before it.
+        let world = server.world.as_mut().unwrap();
+        // As `from_vm` reserves them (the capture fixture does not).
+        let boot: Vec<u32> = world.appearances.keys().copied().chain([world.player.appid]).collect();
+        world.appids.reserve_boot(boot);
+        let (inner, _, _) = world.intern_appearance(layered_body(0, "inner", vec![], vec![]));
+        let (over, _, _) = world.intern_appearance(layered_body(0, "over", vec![inner], vec![]));
+        let (under, _, _) = world.intern_appearance(layered_body(0, "under", vec![], vec![]));
+        let player = world.player.appid;
+        let mob = layered_body(player, "body", vec![over, 0xffff], vec![under]);
+        assert!(server.set_player_identity(conn, 900, player, &mob));
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_REFBIND);
+        let ids: Vec<u32> = appearances(&frames).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![inner, over, under, player]);
+        // The same members are not sent twice; a new screen object naming one
+        // of them and a new member sends only the new member, then the object.
+        let world = server.world.as_mut().unwrap();
+        let (badge, _, _) = world.intern_appearance(layered_body(0, "badge", vec![], vec![]));
+        let hud_id = world.alloc_appid();
+        let hud = WireHud {
+            appearances: vec![(hud_id, layered_body(hud_id, "screen", vec![badge, over], vec![]))],
+            placements: vec![crate::net::wire::WireHudPlacement { object_id: 777, ref_id: 40, key: 1, ver: 1, appid: hud_id, kind: 2, icon: 0xffff }],
+        };
+        assert!(server.update_client_hud(conn, hud));
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_HUD);
+        let ids: Vec<u32> = appearances(&frames).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![badge, hud_id]);
+    }
+
     #[test]
     fn animate_frames_resend_recycled_appearances_and_follow_new_records() {
         use super::super::animate::S2C_ANIMATE;
