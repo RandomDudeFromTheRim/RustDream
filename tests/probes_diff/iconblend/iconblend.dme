@@ -1,0 +1,3 @@
+#define PROBE "iconblend"
+#include "iconblend.dm"
+#include "../_shared/oracle.dm"

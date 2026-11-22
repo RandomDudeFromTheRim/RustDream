@@ -3240,7 +3240,7 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
@@ -3846,7 +3846,7 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
             name_id,
