@@ -488,9 +488,14 @@ fn dmi_states(metadata: &str) -> Result<(usize, usize, Vec<State>), String> {
                 .parse::<usize>()
                 .map_err(|_| format!("invalid DMI value {value:?}"))
         };
+        // The engine applies width, height, dirs and frames only when the
+        // value is above 0; 0, a negative or an unreadable value leaves the
+        // default (32 for the size, 1 for a state's dirs and frames), and
+        // the state is kept (byondcore FUN_100a59c0).
+        let positive = || value.parse::<i64>().ok().filter(|&n| n > 0).map(|n| n as usize);
         match key.trim() {
-            "width" => width = number()?,
-            "height" => height = number()?,
+            "width" => width = positive().unwrap_or(width),
+            "height" => height = positive().unwrap_or(height),
             "state" => {
                 let name = value
                     .strip_prefix('"')
@@ -499,12 +504,13 @@ fn dmi_states(metadata: &str) -> Result<(usize, usize, Vec<State>), String> {
                 states.push(State::new(name.to_owned()));
             }
             "dirs" => {
-                states
-                    .last_mut()
-                    .ok_or("DMI dirs without state")?
-                    .directions = number()?
+                let state = states.last_mut().ok_or("DMI dirs without state")?;
+                state.directions = positive().unwrap_or(state.directions);
             }
-            "frames" => states.last_mut().ok_or("DMI frames without state")?.frames = number()?,
+            "frames" => {
+                let state = states.last_mut().ok_or("DMI frames without state")?;
+                state.frames = positive().unwrap_or(state.frames);
+            }
             "movement" => {
                 states
                     .last_mut()
@@ -825,7 +831,9 @@ fn paired_state<'s>(states: &'s [State], state: &State) -> Option<&'s State> {
 fn grow_state(state: &mut State, dirs: usize, frames: usize) {
     let (old_dirs, old_frames) = (state.directions, state.frames);
     let (dirs, frames) = (dirs.max(old_dirs), frames.max(old_frames));
-    if (dirs, frames) == (old_dirs, old_frames) || state.tiles.len() < old_dirs * old_frames {
+    if old_dirs == 0 || old_frames == 0
+        || (dirs, frames) == (old_dirs, old_frames) || state.tiles.len() < old_dirs * old_frames
+    {
         return;
     }
     let mut tiles = Vec::with_capacity(dirs * frames);
@@ -2038,5 +2046,25 @@ mod client_ordinal_tests {
         // An entry with no bytes is not a miss the declaration could fix.
         assert_eq!(store.client_ordinal(id + 5), None);
         assert_eq!(store.missed_ordinals(), 2);
+    }
+}
+
+#[cfg(test)]
+mod dmi_header_tests {
+    use super::*;
+
+    #[test]
+    fn non_positive_sizes_dirs_and_frames_keep_the_defaults() {
+        let text = "# BEGIN DMI\nversion = 4.0\n\twidth = 0\n\theight = -3\nstate = \"a\"\n\tdirs = 0\n\tframes = 0\nstate = \"b\"\n\tdirs = -4\n\tframes = 3\n# END DMI\n";
+        let (width, height, states) = dmi_states(text).unwrap();
+        assert_eq!((width, height), (32, 32));
+        assert_eq!((states[0].directions, states[0].frames), (1, 1));
+        assert_eq!((states[1].directions, states[1].frames), (1, 3));
+        // Growing such a state never divides by a zero count.
+        let mut state = State::new("z".into());
+        state.directions = 0;
+        state.frames = 0;
+        grow_state(&mut state, 4, 2);
+        assert_eq!((state.directions, state.frames), (0, 0));
     }
 }
