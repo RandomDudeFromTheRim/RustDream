@@ -57,17 +57,17 @@ appearances (Fugue `render/scene.cpp`).
 | particles | inview particles array | not sent | missing | TG, client | L |
 | step/bounds arrays | inview step_x/step_y and bound_* arrays | only one zeroed pixel record on the initial frame (`wire.rs:2573-2580`) | missing | SS13 | M |
 | client.color | rides on the client's own appearance (client appearance, animate kind 5) | client appearance has no var tail (`wire.rs:1466-1476`) | missing | TG (client_colour), client | M |
-| client.pixel_x/y/w/z | `0x0007` vision sub-block 0x10 (x,y) and 0x20 (x,y,w,z) | written from the client's vars (`wire.rs:pixel_offsets`, the same helper as a movable's inview offsets) whenever a vision block is sent; a mid-session change sends none (open question below) | partial | TG, client | S |
+| client.pixel_x/y/w/z | `0x0007` vision sub-block 0x10 (x,y) and 0x20 (lazy offset + x/y, w, z), sent on the first frame and when they change (byond-re 101e4d00, dirty bit set by the client var writer) | read from the client's vars at each view sync and diffed like the other vision fields (`VisionSent`); the lazy-eye offset is always 0 | partial | TG, client | S |
 | client.eye on another atom | eye descriptor kind 0 with a typed ref | always kind 1 (own mob); only the position follows the eye (`wire.rs:2516`) | partial | TG | M |
 | perspective | EYE_PERSPECTIVE sees from the eye; EDGE_PERSPECTIVE stops scrolling at the map edge | not read; the view origin is always clamped (`wire.rs:2361-2370,1881-1887`) | missing | SS13 | M |
 | lazy_eye | eye lags the mob by up to N tiles | not read | missing | rare | M |
 | client.view number | a number is a radius: 2n+1 tiles | treated as a diameter (`src/main.rs:576-579`) | wrong | SS13 | S |
-| sight width | sight above 0xff (SEE_PIXELS, SEE_THRU, SEE_BLACKNESS) goes in vision sub-bit 0x4 as u32 | u8 only, high bits lost (`wire.rs:2537,613`) | partial | TG | M |
-| sight/see_invisible changes | DS needs a new vision block | only the initial `0x0007` carries 0x20/0x80; movement frames don't (`wire.rs:2493-2499`) | wrong | TG | M |
-| eye value choice | the mob's live value | the maximum over live and class values, so lowering see_invisible or clearing sight bits is ignored (`wire.rs:502-559`) | wrong | TG | M |
+| sight width | the sight word (sight clamped to 0..65535, see_infrared at bit 16) goes in flag 0x20 as a byte below 0x100, else in vision sub-bit 0x4 as u32 (101e4d00) | as the engine (`VisionDelta`); unit tests, matches dd.exe live (`tests/live/check_vision.py`, SEE_BLACKNESS) | done | TG | M |
+| sight/see_invisible changes | DD diffs sight, see_in_dark and see_invisible against what it last sent the link on every map tick; a change goes out in the next `0x0007`, alone (flags 0x01) or in a movement frame; a fresh link forces all three (ClearLink 101c7f60) | as the engine: per-client `VisionSent` (`wire.rs`), sent from the view sync, movement and teleport frames; matches dd.exe byte for byte live (login, Join verb, walk, SEE_BLACKNESS) | done | TG | M |
+| eye value choice | `client.mob`'s live values, never `client.eye`'s, clamped as stored (see_in_dark/see_invisible 0..255) | `Vm::mob_vision_vars` (shared with view()), `wire.rs:live_vision` | done | TG | M |
 | per-client visibility | atoms with invisibility above the viewer's see_invisible are not offered to it (Verb_MatchNameInList); map send follows the view | everything in the cache rectangle is sent; DS hides by invisibility itself (`wire.rs:1957-1979,2695-2699`) | unverified | TG | L |
 | darkness | turfs out of light and beyond see_in_dark are dark | view() models it (`vision.rs`); the map send still sends every atom in the view rectangle and leaves darkness to DS | unverified | SS13 | L |
-| map cache follow | the cache is re-armed as the eye moves | only a view resync re-arms it (`docs/NETWORK-TODO.md`) | partial | TG | M |
+| map cache follow | DD recentres the turf cache when the view centre drifts more than 4 tiles from where it was last sent (z change: full `0x0061`), sending `0x0014` with only the new cells, then `0x0020` binding only areas new to the client (101e3f60, 101dc390); nothing while the clamped origin stays the same | as the engine (`Client::follow_eye`); the view-origin `0x0008` header and `0x0007` 0x08/0x10 follow each step; matches dd.exe live (`check_vision.py`). Movables are still kept for the whole cache, where DD keeps a view+2 window and retracts objs leaving it (`new` array) | partial | TG | M |
 | eye position, large worlds | stock values for a world larger than the window | guessed (`NETWORK-TODO.md` P1) | unverified | TG | M |
 | SIDE_MAP | camera extras for SIDE_MAP | top-down path (`wire.rs:2373-2384`) | unverified | TG | S |
 | ISOMETRIC bounds | extent in Y shrinks to half a tile for isometric (Map_IsRectOutsideViewBounds) | only camera extras special-case it | unverified | rare | M |
@@ -104,8 +104,6 @@ rule (exact multiples of 1/255) is ours; the engine's MatrixToColor is not decom
 - Which var is mask bit 0x1 (var id 0xb4, probably infra_luminosity)?
 - Movement-animation encoding (bits 14-15 plus 0x400, var 0xa5) and the dir-valid bit (0x200):
   when does DD set them? A capture of a SLIDE_STEPS obj and a directional obj.
-- Does a mid-session change of sight, see_invisible or client.pixel_x send a `0x0007` vision
-  block, and how does sight above 0xff split between flag 0x20 and sub-bit 0x4?
 - Read-back of `color` (`"red"` vs `"#ff0000"`) and the alpha/colour interplay for
   `"#rrggbbaa"`; clamp of luminosity and alpha on plain var writes.
 - Default view clamping at the world edge without EDGE_PERSPECTIVE, and SIDE_MAP camera extras.
