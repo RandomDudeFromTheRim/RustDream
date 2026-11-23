@@ -1,5 +1,28 @@
 # Runtime status (START HERE)
 
+## First measured Rust optimization pass, 2026-11-23
+
+`c75be39` replaces boxed field iterators with a concrete borrowed iterator.
+`3252f0f` pre-indexes immutable method paths, eliminating repeated path-string
+allocation during named dispatch while preserving inheritance and namespace
+precedence. The index borrows table strings and does not grow on misses.
+
+Three alternating release runs: inherited named calls median 0.982553 s to
+0.429364 s (2.29x); mixed-field heap walking 0.167584 s to 0.115405 s
+(31.1% less time). These are targeted fixture gains, not a measured whole-game
+speedup. No scheduling, refcount cache age or game subsystem work was changed.
+
+Release regression: 237 Rust tests pass; differential checks=2306 PASS=2255
+FAIL=0 N-A=51. Five new live-DD checks cover field references and named dispatch.
+A watched full Voidcrew release boot reaches MC at tick 4809 in 69.798 s,
+with two runtime-error lines. This single run is a regression check, not a
+controlled station-wide speedup measurement. The server remains stopped.
+[Measurements and implementation](audit/RUST-PERFORMANCE-CHANGES-2026-11-23.md)
+records the runs; [remaining candidates](audit/RUST-PERFORMANCE-SCOUT-2026-11-23.md)
+include lighting-list membership, repeated view construction and continuation
+copies. Replaying the same full-station actions is required to measure the
+round improvement.
+
 ## Game-over colour and default-turf context menus, 2026-11-23
 
 `dfbb1e4` fixes the wire publisher ignoring explicit null colours and reviving
