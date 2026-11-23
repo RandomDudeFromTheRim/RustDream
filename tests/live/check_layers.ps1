@@ -13,7 +13,7 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $serve = Join-Path $repo 'tools/scripts/serve.py'
 $seeker = Join-Path $PSScriptRoot 'seeker.ps1'
 $fixtures = @{
-    layers = @{ Title = 'Layer Test'; Ready = 'LAYERS: login'; Prefix = 'mothgen-layer' }
+    layers = @{ Title = 'Layer Test'; Ready = 'LAYERS: login'; Prefix = 'layers' }
     runtimeicon = @{ Title = 'Runtime Icon Test'; Ready = 'RUNTIMEICON: login'; Prefix = 'runtimeicon' }
 }
 $fx = $fixtures[$Fixture]
