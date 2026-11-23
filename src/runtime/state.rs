@@ -2101,6 +2101,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) proc_class: &'a [u32],
     pub(crate) proc_suffix: &'a [String],
     pub(crate) proc_index: &'a HashMap<String, usize>,
+    pub(crate) method_index: std::cell::OnceCell<HashMap<&'a str, HashMap<&'a str, usize>>>,
     pub(crate) previous_proc: &'a [Option<usize>],
     pub(crate) type_order: &'a [usize],
     pub(crate) proc_paths: &'a [String],

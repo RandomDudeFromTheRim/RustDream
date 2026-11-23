@@ -170,7 +170,7 @@ impl Walk<'_, '_> {
     }
 }
 
-impl Vm<'_> {
+impl<'a> Vm<'a> {
     fn heap_size(&self) -> usize {
         self.objects.borrow().len() + self.dmlists.borrow().len()
     }
@@ -196,7 +196,7 @@ impl Vm<'_> {
         }
     }
 
-    fn walk(&self) -> Walk<'_, '_> {
+    fn walk(&self) -> Walk<'_, 'a> {
         let mut walk = Walk {
             vm: self,
             seen_objects: vec![false; self.objects.borrow().len()],

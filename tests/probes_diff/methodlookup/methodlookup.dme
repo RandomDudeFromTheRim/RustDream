@@ -1,0 +1,3 @@
+#define PROBE "methodlookup"
+#include "methodlookup.dm"
+#include "../_shared/oracle.dm"

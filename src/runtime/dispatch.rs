@@ -2,6 +2,21 @@
 
 use super::state::*;
 use std::cell::Cell;
+use std::collections::HashMap;
+
+fn index_class_methods(procs: &HashMap<String, usize>) -> HashMap<&str, HashMap<&str, usize>> {
+    let mut index: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+    for (path, &proc) in procs {
+        let Some((owner, name)) = path.rsplit_once('/') else { continue };
+        for owner in [Some(owner), owner.strip_suffix("/proc"), owner.strip_suffix("/verb")]
+            .into_iter().flatten()
+        {
+            index.entry(owner).or_default().entry(name)
+                .and_modify(|old| *old = (*old).max(proc)).or_insert(proc);
+        }
+    }
+    index
+}
 
 /// DM's built-in procs, by the type that defines them. A call that reaches one of these
 /// with no DM override and no rustyond implementation is a gap in rustyond, not the
@@ -86,11 +101,10 @@ impl<'a> Vm<'a> {
 
     /// The proc or verb `name` (underscored) that `class` resolves, nearest class first.
     pub(crate) fn class_method(&self, class: usize, name: &str) -> Option<usize> {
+        let methods = self.method_index.get_or_init(|| index_class_methods(self.proc_index));
         self.class_chain(Some(class)).find_map(|c| {
             let cp = self.class_paths.get(c)?;
-            [format!("{cp}/proc/{name}"), format!("{cp}/verb/{name}"), format!("{cp}/{name}")]
-                .iter()
-                .filter_map(|path| self.proc_index.get(path).copied()).max()
+            methods.get(cp.as_str()).and_then(|names| names.get(name)).copied()
         })
     }
 
@@ -637,4 +651,29 @@ impl<'a> Vm<'a> {
         result
     }
 
+}
+
+#[cfg(test)]
+mod method_index_tests {
+    use super::*;
+
+    #[test]
+    fn index_matches_exact_path_lookup_and_namespace_precedence() {
+        let procs: HashMap<String, usize> = [
+            ("/base/ping", 9), ("/base/proc/ping", 2),
+            ("/base/verb/ping", 7), ("/base/proc/other", 4),
+            ("/proc/global", 5), ("/base/proc/proc/deep", 11),
+            ("/base/child/proc/ping", 1),
+        ].into_iter().map(|(path, id)| (path.to_owned(), id)).collect();
+        let index = index_class_methods(&procs);
+        for class in ["", "/base", "/base/proc", "/base/verb", "/base/child", "/absent"] {
+            for name in ["ping", "other", "deep", "global", "absent"] {
+                let expected = [format!("{class}/proc/{name}"),
+                    format!("{class}/verb/{name}"), format!("{class}/{name}")]
+                    .iter().filter_map(|path| procs.get(path).copied()).max();
+                assert_eq!(index.get(class).and_then(|names| names.get(name)).copied(),
+                    expected, "{class}/{name}");
+            }
+        }
+    }
 }
