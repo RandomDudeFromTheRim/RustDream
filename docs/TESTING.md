@@ -28,7 +28,6 @@ and test commands, and what results to expect, are in `AGENTS.md`; the tools are
 | `--audit-queue t1,t2,...` | Print the scheduler queue at those ticks (needs `--boot`) |
 | `--headless-round N`, `--round-sim N` | Drive a headless round (setup tick limit N) / run N round ticks; used by `tests/probes_round` |
 | `--lenient` | Keep going past errors (diagnostic only, never the real path) |
-| `--force-weird-route` | Voidcrew diagnostic route; with it, `--local-force-login` adds one synthetic client after MC init |
 | `--diagnose-skip-ship-loader` | Voidcrew diagnostic: skip the ship loader during boot |
 
 ## Writing a probe
