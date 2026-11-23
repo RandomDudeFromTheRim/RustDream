@@ -9,6 +9,17 @@
 use super::state::*;
 use std::collections::HashMap;
 
+#[inline]
+fn cached_tag_value(slot: &ObjSlot, ids: &[u32], defaults: &(usize, Vec<Option<Val>>)) -> Option<Val> {
+    ids.iter().enumerate().find_map(|(index, field)| {
+        slot.fields.get(field).copied().or_else(|| {
+            (index < defaults.0).then(|| {
+                defaults.1.get(slot.class_id as usize * defaults.0 + index).copied().flatten()
+            }).flatten()
+        })
+    })
+}
+
 fn wire_log() -> bool {
     crate::net::trace("net")
 }
@@ -33,15 +44,23 @@ impl<'a> Vm<'a> {
     /// it per object made each call scan the whole string table that many times.
     pub(crate) fn locate_by_tag(&self, tag: &str) -> Val {
         let ids = self.string_ids("tag");
+        let defaults = self.tag_class_defaults.get_or_init(|| {
+            let mut values = Vec::with_capacity(self.class_defaults.len() * ids.len());
+            for class in 0..self.class_defaults.len() {
+                for &field in &ids {
+                    values.push(class_default_value(&self.class_defaults,
+                        &self.class_tags_rc, class as u32, field));
+                }
+            }
+            (ids.len(), values)
+        });
         let objects = self.objects.borrow();
         for (id, slot) in objects.iter().enumerate() {
             if self.class_tags_rc.get(slot.class_id as usize).is_none_or(|&class_tag| class_tag == 0) {
                 continue;
             }
             // As `field_by_name`: the first populated binding is the object's tag.
-            let value = ids.iter().find_map(|field| {
-                object_field_from(slot, *field, &self.class_defaults, self.class_tags_rc.as_slice())
-            });
+            let value = cached_tag_value(slot, &ids, defaults);
             if value.is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag) {
                 return Val::object(id as u32);
             }
@@ -970,5 +989,48 @@ impl<'a> Vm<'a> {
             class = parent;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tag_default_tests {
+    use super::*;
+
+    #[test]
+    fn cached_defaults_preserve_alias_order_nulls_and_live_writes() {
+        let ids = [11, 12];
+        let tags = [0x20, 0x0a];
+        let rows = vec![vec![(11, Val::null()), (12, Val { tag: 0x06, data: 7 })],
+            vec![(12, Val { tag: 0x3e, data: 0 })], vec![]];
+        let mut values = Vec::new();
+        for class in 0..rows.len() {
+            for &field in &ids {
+                values.push(class_default_value(&rows, &tags, class as u32, field));
+            }
+        }
+        let cached = (ids.len(), values);
+        for class_id in 0..rows.len() as u32 {
+            let mut slot = ObjSlot { class_id, ..Default::default() };
+            for (field, value) in [(12, Val { tag: 0x06, data: 20 }),
+                (11, Val::null()), (11, Val { tag: 0x06, data: 21 }),
+                (12, Val::null())]
+            {
+                let expected = ids.iter().find_map(|&id| object_field_from(&slot, id, &rows, &tags));
+                assert_eq!(cached_tag_value(&slot, &ids, &cached), expected);
+                slot.fields.insert(field, value);
+            }
+            assert_eq!(cached_tag_value(&slot, &ids, &cached),
+                ids.iter().find_map(|&id| object_field_from(&slot, id, &rows, &tags)));
+        }
+    }
+
+    #[test]
+    fn runtime_tag_name_after_empty_cache_still_reads_instance_fields() {
+        let cached = (0, Vec::new());
+        let mut slot = ObjSlot::default();
+        assert_eq!(cached_tag_value(&slot, &[99], &cached), None);
+        let value = Val { tag: 0x06, data: 22 };
+        slot.fields.insert(99, value);
+        assert_eq!(cached_tag_value(&slot, &[99], &cached), Some(value));
     }
 }
