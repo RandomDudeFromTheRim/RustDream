@@ -667,6 +667,8 @@ impl<'a> Vm<'a> {
                         removed.push(r.data);
                     }
                 }
+            } else if screen_client.is_none() && before >= 64 && rm.len() >= 16 {
+                lists.subtract_items(a.data, &rm);
             } else {
                 for r in &rm {
                     let position = f.dmlists.borrow().get(a.data as usize)

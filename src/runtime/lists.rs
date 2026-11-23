@@ -14,7 +14,7 @@
 //! numbers by value.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::state::*;
 
@@ -448,6 +448,46 @@ impl Lists<'_> {
             let range = range.start.min(items.len())..range.end.min(items.len());
             items.drain(range).collect()
         };
+        self.forget(id, &removed);
+    }
+
+    /// Batch the ordinary-list last-occurrence removals without repeated shifts.
+    pub(crate) fn subtract_items(&self, id: u32, rhs: &[Val]) {
+        fn equality_key(v: Val) -> Option<(u8, u32)> {
+            match v.tag {
+                0 => Some((0, 0)),
+                0x2A if v.as_f32().is_nan() => None,
+                0x2A if v.as_f32() == 0.0 => Some((0x2A, 0)),
+                tag => Some((tag, v.data)),
+            }
+        }
+        let mut remaining = HashMap::<(u8, u32), usize>::with_capacity(rhs.len());
+        for &value in rhs {
+            if let Some(key) = equality_key(value) {
+                *remaining.entry(key).or_default() += 1;
+            }
+        }
+        let mut removed = Vec::new();
+        {
+            let mut lists = self.items.borrow_mut();
+            let Some(items) = lists.get_mut(id as usize) else { return };
+            let mut keep = vec![true; items.len()];
+            for (index, &value) in items.iter().enumerate().rev() {
+                if let Some(count) = equality_key(value).and_then(|key| remaining.get_mut(&key))
+                    && *count != 0
+                {
+                    *count -= 1;
+                    keep[index] = false;
+                    removed.push(value);
+                }
+            }
+            let mut index = 0;
+            items.retain(|_| {
+                let retain = keep[index];
+                index += 1;
+                retain
+            });
+        }
         self.forget(id, &removed);
     }
 
