@@ -1,0 +1,3 @@
+#define PROBE "emptyinsert"
+#include "emptyinsert.dm"
+#include "../_shared/oracle.dm"
