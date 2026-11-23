@@ -59,7 +59,6 @@ Set to any value to enable unless noted.
 | `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`) and self (`[proself]`) time and per-opcode time (`[profop]`, `[proftarget]`), printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, at MC init, and with the memory log. Roughly doubles run time. |
 | `RUSTYOND_MEM_LOG` | Periodic `[mem]` lines: object/list/field counts and the top classes. |
 | `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot), `hud` (every 500 per-client HUD refreshes: mean fingerprint and rebuild time, skips). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |
-| `RUSTYOND_FORCE_DEBUG` | Extra output from the Voidcrew `--force-weird-route` path. |
 | `DM_DEBUG_LAYOUT` | DMB layout parsing: offsets, view size, icon size, map format. |
 | `DM_DEBUG_CLS` | Class table discovery when the layout walk fails. |
 | `DM_DUMP_CLASS=/obj/x,/mob/y` | Print those classes' entry fields (text, desc, maptext, flags word, mob vision), raw entry bytes, and their overrides, var_list and builtin-overrides lists with names and values. Works on small- and large-id files; diff two one-override compiles with it to place a field. |

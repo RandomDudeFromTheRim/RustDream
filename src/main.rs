@@ -3,7 +3,6 @@
 mod binary;
 mod bytecode;
 mod commands;
-mod force_route;
 mod lifecycle;
 mod format;
 mod net;
@@ -20,7 +19,6 @@ use binary::*;
 use bytecode::*;
 use format::*;
 use runtime::*;
-use force_route::{force_weird_route, launch_pending_routes, launch_weird_route};
 
 fn parse_listen_addr(s: &str) -> Option<std::net::SocketAddr> {
     let normalized = if s.starts_with(':') {
@@ -280,8 +278,6 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
 fn start_client(
     vm: &Vm<'_>,
     login: &net::server::ClientLogin,
-    force_route: bool,
-    launch_route: bool,
 ) -> Option<u32> {
     // A world that never declares `/client` has no class for it; BYOND still
     // creates a built-in client, which this id stands for.
@@ -316,11 +312,6 @@ fn start_client(
         vm.set_field_by_name(client, name, value);
     }
     vm.vm_clients.borrow_mut().push(client_id);
-    let forced_mob = if force_route {
-        force_weird_route(vm, client, login)
-    } else {
-        None
-    };
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
     // so a reconnect can tell it is reusing an old mob.
     let usr = vm.login_mob_hint(client);
@@ -347,13 +338,6 @@ fn start_client(
             login.connection
         ),
         Err(error) => eprintln!("[net] /client/New error: {error}"),
-    }
-    if let Some(mob) = forced_mob {
-        if launch_route {
-            launch_weird_route(vm, client, mob);
-        } else {
-            eprintln!("[force] parked weird-route launch until MC completes");
-        }
     }
     Some(client_id)
 }
@@ -1632,9 +1616,6 @@ fn run() {
     let server_mode = args.iter().any(|a| a == "--listen");
     let quiet = (args.iter().any(|a| a == "--quiet") || server_mode)
         && !args.iter().any(|a| a == "--verbose");
-    // Diagnostic harness: give every connecting client a human mob and start the
-    // Voidcrew Weird Route on it, without needing an admin verb or a live round.
-    let force_weird_route = args.iter().any(|a| a == "--force-weird-route");
     // A wire server must boot the DMB: desktop frames come from the VM, never
     // from captured fixtures.
     let boot = args.iter().any(|a| a == "--boot") || listen.is_some();
@@ -3537,13 +3518,6 @@ fn run() {
                 // `world.cpu` and `world.map_cpu`.
                 let mut busy = std::time::Duration::ZERO;
                 let mut map_busy = std::time::Duration::ZERO;
-                // Diagnostic harness: create one synthetic forced client after MC
-                // completes, so the Weird Route can be checked without a live
-                // DreamSeeker. Production logins still come from the wire.
-                let local_force_login =
-                    args.iter().any(|a| a == "--local-force-login") && force_weird_route;
-                let mut local_login_done = false;
-                let mut pending_force_routes: Vec<(Val, Val)> = Vec::new();
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
                 loop {
@@ -3581,7 +3555,6 @@ fn run() {
                         vm.advance_tick();
                         commands.new_tick();
                         vm.drain();
-                        launch_pending_routes(&vm, &mut pending_force_routes);
                         let ready = commands.take_ready();
                         run_commands(&vm, &mut server, ready);
                         vm.world_tick();
@@ -3610,24 +3583,6 @@ fn run() {
                         flush_map_mutations(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
                     }
-                    if local_force_login && !local_login_done && vm.master_completed.get().is_some() {
-                        local_login_done = true;
-                        eprintln!("[force] diagnostic local login after master_completed");
-                        let login = net::server::ClientLogin {
-                            connection: u64::MAX,
-                            key: "Guest-0".to_owned(),
-                            addr: "127.0.0.1:0".parse().unwrap(),
-                            build: 516,
-                            computer_id: "0".to_owned(),
-                            topic: String::new(),
-                        };
-                        let _ = start_client(&vm, &login, true, true);
-                        vm.suspended.set(false);
-                        vm.drain();
-                        flush_map_mutations(&mut server, &vm);
-                        flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
-                    }
                     // Each login gets its own `/client` and its own mob. Bind the
                     // object before running New so winset/winget output reaches
                     // the connection that asked for it.
@@ -3644,8 +3599,7 @@ fn run() {
                         }
                     }
                     for login in admitted {
-                        let route_ready = vm.master_completed.get().is_some();
-                        let started_client = start_client(&vm, &login, force_weird_route, route_ready);
+                        let started_client = start_client(&vm, &login);
                         let new_slept = vm.suspended.replace(false);
                         if let Some(client_id) = started_client {
                             // DD checks the mob once New returns, however long it sleeps.
@@ -3658,12 +3612,6 @@ fn run() {
                             }
                         }
                         if let Some(client_id) = started_client {
-                            if force_weird_route && !route_ready {
-                                let client = Val::object(client_id);
-                                if let Some(mob) = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29) {
-                                    pending_force_routes.push((client, mob));
-                                }
-                            }
                             server.declare_vm_resources(&vm);
                             // Generate the HUD before releasing the world burst:
                             // `set_vm_player` can send it immediately. Its ids
