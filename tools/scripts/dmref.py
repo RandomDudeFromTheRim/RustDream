@@ -19,7 +19,7 @@ import re
 import sys
 
 DEFAULT = r"C:\Program Files (x86)\BYOND\help\ref\info.html"
-ANCHOR = re.compile(r"<a name=\"?([^\">\s]+)\"?>", re.I)
+ANCHOR = re.compile(r"<a\s+name=\"?([^\">\s]+)\"?[^>]*>", re.I)
 
 
 def load(path):
