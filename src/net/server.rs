@@ -4352,6 +4352,26 @@ mod tests {
         }
     }
 
+    fn recv_handshake(server: &mut Server, stream: &mut TcpStream, reader: &mut FrameReader) -> Frame {
+        stream.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(frame) = reader.next().unwrap() {
+                stream.set_nonblocking(false).unwrap();
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "handshake reply deadline expired");
+            server.poll(Duration::from_millis(1)).unwrap();
+            let mut buf = [0u8; 4096];
+            match stream.read(&mut buf) {
+                Ok(0) => panic!("server closed during handshake"),
+                Ok(n) => reader.feed(&buf[..n]),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => panic!("handshake read failed: {e}"),
+            }
+        }
+    }
+
     #[test]
     fn disconnect_removal_is_descending_and_unique() {
         // Phase 1 can close 3, phase 2 can add 1 and repeat 3: removing in the
@@ -4718,7 +4738,7 @@ mod tests {
             stream.write_all(&encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap()).unwrap();
             server.poll(Duration::ZERO).unwrap();
             let mut reader = FrameReader::new();
-            let reply = recv_frame(&mut stream, &mut reader);
+            let reply = recv_handshake(server, &mut stream, &mut reader);
             let plain = decrypt_body(&reply.payload, base).unwrap();
             let key = login_key(base, &plain[11..]);
             let mut client = Self { stream, reader, key, seq: 7 };
@@ -5177,7 +5197,7 @@ mod tests {
         stream.write_all(&encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap()).unwrap();
         server.poll(Duration::ZERO).unwrap();
 
-        let reply = recv_frame(&mut stream, &mut reader);
+        let reply = recv_handshake(&mut server, &mut stream, &mut reader);
         assert_eq!(reply.typ, S2C_HANDSHAKE);
         let plain = decrypt_body(&reply.payload, base).expect("handshake reply must decrypt under base key");
         assert!(plain.len() >= 11);
