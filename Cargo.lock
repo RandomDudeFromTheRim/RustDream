@@ -63,6 +63,7 @@ dependencies = [
  "md-5",
  "png",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha1",
 ]

@@ -16,6 +16,7 @@ mod execute;
 mod filters;
 mod generator;
 mod icons;
+mod json;
 mod lifecycle;
 mod lists;
 mod movement;

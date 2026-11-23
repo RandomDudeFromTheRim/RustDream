@@ -1272,10 +1272,10 @@ impl<'a> Vm<'a> {
                             text.len() + 1
                         ));
                     }
-                    let parsed = serde_json::from_str::<serde_json::Value>(&text);
+                    let parsed = serde_json::from_str::<Box<serde_json::value::RawValue>>(&text);
                     match parsed {
                         Ok(j) => {
-                            let out = self.json_to_val(f, &j);
+                            let out = self.json_raw_to_val(f, &j)?;
                             stack.push(out);
                         }
                         // dd.exe words its parser errors differently; the prefix matches.
