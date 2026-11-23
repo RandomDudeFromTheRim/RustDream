@@ -1,59 +1,5 @@
 # Runtime status (START HERE)
 
-## Voidcrew boot and movement fixes, 2026-11-22
-
-The i686 Rust target is installed. The Byondapi fixture now builds both oracle
-(32-bit DD) and runtime (64-bit Rustyond) DLLs and passes all 45 checks. Full
-differential validation after the dispatch fix reports 2,183 checks, 2,132 passes,
-zero failures, 51 N/A and no skipped fixtures. All 207 Rust tests pass.
-
-Proc lookup now chooses the latest same-type definition across the `/proc/name`
-and `/name` spellings and preserves its predecessor for `..()`. The new
-`dispatchlatest` oracle probe returns `last:first` in both engines. This corrects
-Voidcrew's overridden mapping path. The release reached MC at tick 3,760 in
-87.35 seconds with about 1,911 MiB RSS and a 255x255x2 world. The diagnostic run
-used `--until-mc 300000 --boot-wall-limit 300 --boot-max-rss-mib 4096`.
-The initial tick budget also expired while waiting for native asynchronous TTS
-HTTP completion. Native HTTP uses wall time, whereas this headless driver advances
-simulated ticks as quickly as it can. The boot watcher now honors explicit tick
-limits and fails a run that exits without MC completion.
-
-Map snapshots use the live appearance encoder and deduplicate complete bodies.
-The initial player burst retains the connection's live mob appearance. Movable
-in-view records carry their pixel offsets, and blend modes include class defaults.
-The hidden-client layer fixture includes multiply blending and viewport scrolling;
-its map rectangle matches DD exactly at login, after moving six tiles right, and
-after returning (160,000 pixels per image). Full Voidcrew lighting is still awaiting
-an interactive comparison. MC completion does not imply error-free boot; the raw
-boot logs retain 35 captured VM errors, with two structured error sites. These
-include the absent TTS service, missing font asset, icon-preview errors, and
-remaining runtime semantics requiring separate reductions.
-
-## Integration on mothgentake2, 2026-11-22
-
-Integrated main `3162af5` through experiments/general `d6b54f0` (87 main
-commits and seven additional commits). The newer appearance and visibility
-systems replace the earlier local implementations. Local regex, file-output,
-transform-reset and visibility probes remain. Integration fixes preserve nested
-file output, scalar/null transform reset, visibility through `.vars`, and null
-aliases after deleting a visibility-list owner. Missing native-procedure errors
-use Windows system text on Windows; numeric locale handling is unchanged.
-
-Verification on this machine: fast and release builds pass, 207 Rust tests pass,
-and the differential suite reports 2,138 checks, 2,086 passes, zero failures,
-51 N/A and one skipped fixture. Byondapi is skipped because its oracle library
-requires the missing `i686-pc-windows-msvc` Rust target. Prior branch results
-below describe their original verification environments.
-
-The integrated release's watched Voidcrew-Mothgen boot reached the 3,000-tick
-limit before MC completed (about 21 seconds, 1,183 MiB RSS). It reported zero
-error-site rows but captured 35 VM errors, including null icon-method calls.
-This run does not establish successful Voidcrew boot parity.
-
-The hidden `client_new.py --build fast --seq` validation could not establish
-client connections. The test was stopped and its servers were closed. Live
-client validation remains unresolved on this machine.
-
 rustyond runs compiled BYOND 516 worlds (`.dmb` + `.rsc`) headless and serves them to stock
 DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). The runtime is
 64-bit only. This file describes the current state; git log has the history.
@@ -392,10 +338,3 @@ limits the oracle to subsystem init.
   `rust_g64.dll` next to its `rust_g.dll`.
 - OpenDream checkout (`..\OpenDream`) for the corpus.
 - `..\byond-re`: local-only decompilation notes (clean-room rules in its README).
-
-## Voidcrew work on mothgentake2
-
-The [Voidcrew audit](audit/VOIDCREW-MOTHGEN-2026-11-21.md) tracks the live
-runtime sites. The hidden layer fixture matches stock DreamSeeker on the
-full map region, including the player plane and movable pixel offsets.
-Direct file output creates missing parent directories as DreamDaemon does.
