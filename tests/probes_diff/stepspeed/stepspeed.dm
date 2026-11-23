@@ -19,7 +19,9 @@
 	var/mob/M = mk(5, 5)
 	var/a = step(M, NORTH)
 	var/b = step(M, NORTH, 4)
-	return "[a]|[b]|[pos(M)]|after"
+	var/p = pos(M)
+	del M
+	return "[a]|[b]|[p]|after"
 
 /proc/t2()
 	var/mob/M = mk(5, 5)

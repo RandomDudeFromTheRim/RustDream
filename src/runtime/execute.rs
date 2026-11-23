@@ -2301,8 +2301,12 @@ impl<'a> Vm<'a> {
                         0x86 => self.step_dir(f, from, target.as_f32() as i32),
                         0x87 => self.step_to(f, from, target, extra),
                         0x88 => self.step_away(f, from, target, extra),
-                        // dd.exe: step_towards does not step onto Trg's own turf.
-                        0x89 if self.dist_between(f, from, target) <= 1.0 => Val::null(),
+                        // A zero-length step_towards is a no-op; get_step_towards (0x93)
+                        // still reports the mover's own turf for the same target. A
+                        // turf target is itself a valid destination, which is TG's
+                        // projectile call shape. Density is handled by Move's normal
+                        // Enter/Cross checks, not by a step_towards-specific gate.
+                        0x89 if self.dist_between(f, from, target) <= 0.0 => Val::null(),
                         0x89 => self.step_towards(f, from, target),
                         _ => self.step_random(f, from),
                     };
