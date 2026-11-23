@@ -503,6 +503,11 @@ impl<'a> Vm<'a> {
                 self.assign_client_mob(f, owner, value, depth)?;
                 return Ok(true);
             }
+            if self.string_of(field) == "screen" {
+                let value = self.client_screen_assign(f, value);
+                set_var(f, Var::Field(field), value);
+                return Ok(true);
+            }
             // `statobj`/`statpanel` also reset the stat panels; the value is stored as usual.
             let name = self.string_of(field);
             if matches!(name.as_str(), "statobj" | "statpanel") {

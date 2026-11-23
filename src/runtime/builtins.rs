@@ -581,6 +581,24 @@ impl<'a> Vm<'a> {
         true
     }
 
+    /// Direct `client.screen = list(...)` is just as keyed as the add paths:
+    /// a second reference to the same movable collapses to one entry (dd.exe).
+    pub(crate) fn client_screen_assign(&self, f: &Frame, value: Val) -> Val {
+        if value.tag != 0x28 {
+            return value;
+        }
+        let mut kept = Vec::with_capacity(f.list_items(value.data).len());
+        for item in f.list_items(value.data) {
+            let movable = item.tag == 0x29 && self.objects.borrow().get(item.data as usize)
+                .is_some_and(|o| matches!(self.class_tags_rc.get(o.class_id as usize), Some(0x08 | 0x09)));
+            if movable && kept.iter().any(|prior| val_eq(prior, &item)) {
+                continue;
+            }
+            kept.push(item);
+        }
+        Val { tag: 0x28, data: f.lists().create(kept, false) }
+    }
+
     /// `list += value` mutates the list in place; client.screen adds are unique.
     pub(crate) fn dm_add_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
         if self.client_screen_add(f, a, b) { return a; }
