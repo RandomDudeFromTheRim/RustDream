@@ -1,5 +1,25 @@
 # Runtime status (START HERE)
 
+## Game-over colour and default-turf context menus, 2026-11-23
+
+`dfbb1e4` fixes the wire publisher ignoring explicit null colours and reviving
+a parent's tint. FNF figure/button children clear a black fullscreen parent
+with color=null; the saved capture confirms their creation and screen membership.
+The expanded hidden-client fixture differed at 5,941 pixels before the fix,
+then matched DD in all three 160,000-pixel images. Full FNF death replay remains
+the check for any additional game-specific issue.
+
+`dc57c7c` publishes the default turf's verbs instead of an empty list. A native
+context-menu comparison initially omitted Floor under rustyond while DD listed
+it; the fixed menus match pixel-for-pixel. The extra catcher entry reported in
+TG was not reproduced in this focused fixture, so its complete game path is
+not claimed verified. The reusable hidden-desktop check is
+tests/live/check_context_menu.ps1 -Build release.
+
+Release regression: 235 Rust tests pass; differential checks=2301 PASS=2250
+FAIL=0 N-A=51. [Evidence and scope](audit/GAMEOVER-CONTEXT-2026-11-23.md)
+separates the confirmed bugs from remaining full-game verification.
+
 ## Captured round stalls and lighting list cost, 2026-11-23
 
 Merged more-parity `623bc8d` via `5a4ac73`: ordered HUD reconciliation now
