@@ -1,0 +1,32 @@
+#include "layers.dmf"
+
+/world
+	name = "Animation Sequence Test"
+	maxx = 19
+	maxy = 19
+	view = 4
+	turf = /turf/floor
+	mob = /mob/player
+
+/turf/floor
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/obj/marker
+	icon = 'live.dmi'
+	icon_state = "box"
+
+/mob/player/Login()
+	..()
+	loc = locate(9,9,1)
+	var/obj/A = new /obj/marker(locate(8,9,1))
+	var/obj/B = new /obj/marker(locate(10,9,1))
+	var/obj/C = new /obj/marker(locate(9,10,1))
+	spawn(5)
+		animate(A, pixel_x = 4, time = 100)
+		animate(B, pixel_y = 2, time = 100)
+		animate(A, pixel_x = 8, time = 100, flags = ANIMATION_CONTINUE)
+		animate(C, pixel_x = 4, time = 100)
+		animate(C, pixel_x = 8, time = 1, flags = ANIMATION_PARALLEL|ANIMATION_CONTINUE)
+		animate(alpha = 0, time = 0, flags = ANIMATION_CONTINUE)
+		world.log << "ANIMATION_SEQUENCES: ready"

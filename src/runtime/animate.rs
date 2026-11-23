@@ -367,7 +367,7 @@ impl Vm<'_> {
         let (target, mut chain) = match args.object {
             Some(object) => {
                 let target = self.animate_target(f, object)?;
-                (target, continue_flag && last_alive.is_some_and(|(id, _)| id == target.owner))
+                (target, continue_flag)
             }
             None => {
                 let Some((id, _)) = last_alive else {
@@ -462,7 +462,9 @@ impl Vm<'_> {
             if step.command.is_some() {
                 step.flags |= STEP_HAS_COMMAND;
             }
-            if chain && let Some(head) = last_head(&mut anim.steps) {
+            if chain && flags & ANIMATION_PARALLEL == 0
+                && let Some(head) = last_head(&mut anim.steps)
+            {
                 // Another step of the same sequence: it lengthens the sequence.
                 head.duration += step_time;
                 if head.loops > 0 {
