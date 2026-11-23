@@ -4,6 +4,7 @@
 param(
     [string]$Build = 'fast',
     [string]$BaselineExe,
+    [string]$RuntimeExe,
     [ValidateSet('layers', 'runtimeicon', 'visualgraph')]
     [string]$Fixture = 'layers',
     [switch]$CaptureWire
@@ -44,6 +45,7 @@ if ($BaselineExe) {
     $runs += @{ Port = 26172; Engine = 'ours'; Label = 'before'; Ready = 'world burst sent'; Exe = $BaselineExe }
 }
 $runs += @{ Port = 26173; Engine = 'ours'; Label = 'after'; Ready = 'world burst sent' }
+if ($RuntimeExe) { $runs[-1].Exe = $RuntimeExe }
 
 foreach ($run in $runs) {
     $argsForServer = @('start', '--engine', $run.Engine, '--dmb', $dmb,

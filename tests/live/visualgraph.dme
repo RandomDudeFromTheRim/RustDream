@@ -30,6 +30,11 @@
 /obj/black_parent/clear_child
 	color = null
 
+/obj/black_parent/clear_holder
+	icon = null
+	icon_state = null
+	color = null
+
 /mob/player
 	icon = 'live.dmi'
 	icon_state = "player"
@@ -78,6 +83,10 @@
 	reset_figure.color = null
 	reset_figure.screen_loc = "4,2"
 	client.screen += reset_figure
+	var/obj/black_parent/clear_holder/null_holder = new
+	null_holder.screen_loc = "5,1"
+	null_holder.vis_contents += src
+	client.screen += null_holder
 	// The game-over callback adds independent screen buttons after a timer.
 	spawn(3)
 		var/obj/black_parent/clear_child/button = new
