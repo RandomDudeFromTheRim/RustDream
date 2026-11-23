@@ -22,6 +22,14 @@
 	icon_state = "box"
 	name = "\proper Мотылёк"
 
+/obj/black_parent
+	icon = 'live.dmi'
+	icon_state = "npc"
+	color = "#000000"
+
+/obj/black_parent/clear_child
+	color = null
+
 /mob/player
 	icon = 'live.dmi'
 	icon_state = "player"
@@ -63,9 +71,16 @@
 	card.pixel_y = 8
 	var/obj/part/replacement = new(locate(11, 10, 1))
 	replacement.name = "�[ascii2text(22)]Mothman"
+	var/obj/black_parent/clear_child/clear_figure = new
+	clear_figure.screen_loc = "4,1"
+	client.screen += clear_figure
+	var/obj/black_parent/reset_figure = new
+	reset_figure.color = null
+	reset_figure.screen_loc = "4,2"
+	client.screen += reset_figure
 	// The game-over callback adds independent screen buttons after a timer.
 	spawn(3)
-		var/obj/part/button = new
+		var/obj/black_parent/clear_child/button = new
 		button.screen_loc = "3,1"
 		client.screen += button
 		world.log << "VISUALGRAPH: ready"

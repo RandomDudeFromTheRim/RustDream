@@ -681,7 +681,8 @@ fn field_any_ex(vm: &Vm<'_>, id: u32, name: &str, honor_null_own: bool) -> Optio
     for _ in 0..64 {
         if let Some(defaults) = vm.class_defaults.get(class_id as usize) {
             if let Some(value) = ids.iter().find_map(|&field| {
-                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value).and_then(non_null)
+                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value)
+                    .filter(|value| honor_null_own || non_null(*value).is_some())
             }) {
                 return Some(value);
             }
@@ -691,7 +692,8 @@ fn field_any_ex(vm: &Vm<'_>, id: u32, name: &str, honor_null_own: bool) -> Optio
         // as `screen_loc` that failed to materialize on the live instance.
         if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
             if let Some(value) = ids.iter().find_map(|&field| {
-                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value).and_then(non_null)
+                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value)
+                    .filter(|value| honor_null_own || non_null(*value).is_some())
             }) {
                 return Some(value);
             }
@@ -709,8 +711,9 @@ fn field_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
     field_any_ex(vm, id, name, false)
 }
 
-/// Like `field_any`, but an explicit runtime `null` wins over the class
-/// default. `screen_loc = null` is how TG hides HUD elements.
+/// Like `field_any`, but explicit nulls stop inheritance. TG clears inherited
+/// appearance fields this way, including HUD positions and colour.
+
 fn field_any_live(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
     field_any_ex(vm, id, name, true)
 }
@@ -974,7 +977,7 @@ fn text_any_live(vm: &Vm<'_>, id: u32, name: &str) -> String {
 /// when it is set, else from the string's alpha, else opaque.
 fn color_any(vm: &Vm<'_>, id: u32) -> [u8; 4] {
     let mut rgba = [255u8; 4];
-    let text = text_any(vm, id, "color");
+    let text = text_any_live(vm, id, "color");
     if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
         rgba[..3].copy_from_slice(&rgb.to_be_bytes()[1..]);
         if let Some(alpha) = alpha {
