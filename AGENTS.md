@@ -142,9 +142,11 @@ Source says what a function does in general, docs what it is supposed to do, a p
 it does for one input. Rules come from the source; probes confirm them
 (`docs/FAITHFULNESS.md`).
 
-1. **The byond-re decompilation** (`..\byond-re\ghidra\raw\`, every function) gives the
-   rule: every case, default and gate. Its README has the clean-room rules: behaviour only,
-   never code. Send a source-reader subagent for more than a few functions.
+1. **The byond-re decompilation** gives the rule: every case, default and gate. Read each
+   function with `python tools/decomp.py get <addr|name>` in `..\byond-re` (it annotates the
+   function first if nobody has); grep `ghidra\raw\` only to find candidates. Its README has
+   the clean-room rules: behaviour only, never code. Send a source-reader subagent for more
+   than a few functions, and put the `decomp.py get` rule in its brief.
 2. **The DM reference** documents almost every built-in and most quirks. It's a behavioural
    description, so no clean-room handling is needed. Read it in place, never copy it in:
    `python tools/scripts/dmref.py /list/proc/Insert` (`-l /list/proc`, `-s "phrase"`).
