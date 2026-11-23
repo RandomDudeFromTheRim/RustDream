@@ -57,6 +57,7 @@ impl Vm<'_> {
                 match f.vars_proxies.borrow().get(&list.data).copied() {
                     Some(VarProxy::World) => (WORLD, key.data),
                     Some(VarProxy::Obj(object)) => (Val::object(object), key.data),
+                    Some(VarProxy::Global) => return self.global_var_write(f, key.data, value),
                     None => return Ok(false),
                 }
             }
@@ -76,10 +77,48 @@ impl Vm<'_> {
             }
         }
         let owner = match proxy {
+            VarProxy::Global => return self.global_var_write(f, id, value),
             VarProxy::World => WORLD,
             VarProxy::Obj(object) => Val::object(object),
         };
         self.builtin_write(f, owner, id, value)
+    }
+
+    pub(crate) fn global_var_read(&self, f: &Frame, key: Val) -> Result<Val, String> {
+        match key.tag {
+            0x06 => {
+                let i = f.global_vars.entries.binary_search_by_key(&key.data, |&(name, _, _)| name)
+                    .map_err(|_| format!("Global var {} does not exist.", self.string_of(key.data)))?;
+                let value = f.globals.borrow()[f.global_vars.entries[i].1];
+                Ok(if value.tag == 0x52 { make_global_vars(f) } else { value })
+            }
+            0x2a => {
+                let i = key.as_f32();
+                if !(i >= 1.0) || i as usize > f.global_vars.entries.len() {
+                    return Err("list index out of bounds".into());
+                }
+                Ok(Val { tag: 0x06, data: f.global_vars.entries[i as usize - 1].0 })
+            }
+            _ => Err("bad index".into()),
+        }
+    }
+
+    pub(crate) fn global_index_write(&self, f: &Frame, key: Val, value: Val) -> Result<(), String> {
+        match key.tag {
+            0x06 => self.global_var_write(f, key.data, value).map(|_| ()),
+            0x2a => Err("cannot write to indexed value in this type of list".into()),
+            _ => Err("bad index".into()),
+        }
+    }
+
+    fn global_var_write(&self, f: &Frame, id: u32, value: Val) -> Result<bool, String> {
+        let name = self.string_of(id);
+        let i = f.global_vars.entries.binary_search_by_key(&id, |&(name, _, _)| name)
+            .map_err(|_| format!("Global var {name} does not exist."))?;
+        let (_, slot, flags) = f.global_vars.entries[i];
+        if flags & 2 != 0 { return Err(format!("Cannot modify {name}.")); }
+        f.globals.borrow_mut()[slot] = value;
+        Ok(true)
     }
 
     fn builtin_write(&self, f: &Frame, owner: Val, id: u32, value: Val) -> Result<bool, String> {

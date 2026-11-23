@@ -1949,6 +1949,7 @@ fn run() {
 
     let globals: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
     let mut var_names: Vec<u32> = Vec::new();
+    let mut global_var_entries = Vec::new();
     let objects: Rc<RefCell<Vec<ObjSlot>>> = Rc::new(RefCell::new(Vec::new()));
     let mut next_created = 1u32;
     let lists_h: Rc<RefCell<Vec<Vec<Val>>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2066,6 +2067,21 @@ fn run() {
             }
         }
     }
+
+    if h.vgen >= 512 && h.lhs >= 512 {
+        let mut trailer = Reader::new(&data, procs_end);
+        let count = trailer.id(h.large) as usize;
+        for _ in 0..count { trailer.u8(); trailer.u32(); trailer.id(h.large); }
+        if let Some(index) = lists.get(trailer.u32() as usize) {
+            for pair in index.chunks_exact(2) {
+                if let Some(&name) = var_names.get(pair[0] as usize) {
+                    global_var_entries.push((name, pair[0] as usize, pair[1]));
+                }
+            }
+            global_var_entries.sort_by_key(|&(name, _, _)| name);
+        }
+    }
+    let global_vars = Rc::new(GlobalVars { entries: global_var_entries, list: Cell::new(None) });
 
     if layout.is_none() {
         if let (Some((classes, class_end)), Some((str_start, str_count, _))) =
@@ -3337,10 +3353,13 @@ fn run() {
             var_names: &var_names,
             world: world.clone(),
             large_ids: h.large,
+            instance_prototypes: layout.as_ref().map(|l| l.inst_list.iter()
+                .zip(&l.instance_initializers).map(|(&(tag, data), &init)| (Val { tag, data }, init)).collect()).unwrap_or_default(),
             mob_classes,
             mob_vision: mob_vision_rc.clone(),
             lists: &lists,
             procs: &proc_infos,
+            proc_refs: RefCell::new(Vec::new()),
             len_id: strings
                 .iter()
                 .position(|s| s == "len")
@@ -3369,6 +3388,7 @@ fn run() {
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
             globals: globals.clone(),
+            global_vars: global_vars.clone(),
             objects: objects.clone(),
             dmlists: lists_h.clone(),
             assoc: assoc_h.clone(),
@@ -3445,6 +3465,19 @@ fn run() {
             config_sets: RefCell::new(HashMap::new()),
             lifecycle: Default::default(),
             class_inits: class_inits.clone(),
+            class_init_overrides: layout.as_ref().map(|l| l.class_list.iter().map(|c| {
+                let mut names = Vec::new();
+                if let Some(words) = lists.get(c.overrides as usize) {
+                    let mut pc = 0;
+                    while pc < words.len() {
+                        let var = words[pc] as usize; pc += 1;
+                        decode_value_val(words, &mut pc);
+                        if let Some(&name) = var_names.get(var) { names.push(name); }
+                    }
+                }
+                names
+            }).collect()).unwrap_or_default(),
+            class_init_programs: RefCell::new(HashMap::new()),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
@@ -3977,10 +4010,13 @@ fn run() {
             var_names: &var_names,
             world,
             large_ids: h.large,
+            instance_prototypes: layout.as_ref().map(|l| l.inst_list.iter()
+                .zip(&l.instance_initializers).map(|(&(tag, data), &init)| (Val { tag, data }, init)).collect()).unwrap_or_default(),
             mob_classes,
             mob_vision: mob_vision_rc.clone(),
             lists: &lists,
             procs: &proc_infos,
+            proc_refs: RefCell::new(Vec::new()),
             len_id: strings
                 .iter()
                 .position(|s| s == "len")
@@ -4009,6 +4045,7 @@ fn run() {
             class_tags_rc: class_tags_rc.clone(),
             parent_type_id,
             globals: globals.clone(),
+            global_vars: global_vars.clone(),
             objects: objects.clone(),
             dmlists: lists_h.clone(),
             assoc: assoc_h.clone(),
@@ -4085,6 +4122,19 @@ fn run() {
             config_sets: RefCell::new(HashMap::new()),
             lifecycle: Default::default(),
             class_inits: class_inits.clone(),
+            class_init_overrides: layout.as_ref().map(|l| l.class_list.iter().map(|c| {
+                let mut names = Vec::new();
+                if let Some(words) = lists.get(c.overrides as usize) {
+                    let mut pc = 0;
+                    while pc < words.len() {
+                        let var = words[pc] as usize; pc += 1;
+                        decode_value_val(words, &mut pc);
+                        if let Some(&name) = var_names.get(var) { names.push(name); }
+                    }
+                }
+                names
+            }).collect()).unwrap_or_default(),
+            class_init_programs: RefCell::new(HashMap::new()),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),

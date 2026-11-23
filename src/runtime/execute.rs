@@ -547,6 +547,40 @@ impl<'a> Vm<'a> {
         Some(push_vector(self, va.dim, r))
     }
 
+    pub(crate) fn vector_builtin(&self, value: Val, name: &str, args: &[Val]) -> Option<Result<Val, String>> {
+        let a = vector_of(self, value)?;
+        let error = |message: &str| Some(Err(message.to_owned()));
+        match name {
+            "Dot" | "Interpolate" => {
+                let count = if name == "Dot" { 1 } else { 2 };
+                if args.len() != count { return error("wrong number of arguments"); }
+                let Some(b) = vector_of(self, args[0]) else { return error("bad vector"); };
+                let result = if name == "Dot" {
+                    let xy = a.x * b.x + a.y * b.y;
+                    Val::num(if a.dim.min(b.dim) == 3 { xy + a.z * b.z } else { xy })
+                } else {
+                    let t = args[1].as_f32();
+                    let blend = |x, y| if t == 0.0 { x } else if t == 1.0 { y } else { x + (y - x) * t };
+                    push_vector(self, a.dim.max(b.dim), [blend(a.x, b.x), blend(a.y, b.y), blend(a.z, b.z)])
+                };
+                Some(Ok(result))
+            }
+            "Normalize" => {
+                let size = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt();
+                if size != 0.0 {
+                    let inverse = 1.0 / size;
+                    if let Some(a) = self.vectors.borrow_mut().get_mut(value.data as usize) {
+                        a.x *= inverse;
+                        a.y *= inverse;
+                        a.z *= inverse;
+                    }
+                }
+                Some(Ok(value))
+            }
+            _ => None,
+        }
+    }
+
     /// `new /list(a, b, ...)`: a list of `dims[0]` lists of `dims[1]` ... nulls.
     fn dimensional_list(&self, f: &Frame, dims: &[usize]) -> Val {
         let items = match dims {
@@ -799,7 +833,12 @@ impl<'a> Vm<'a> {
                         args.reverse();
                         args
                     };
-                    let tp = stack.pop().unwrap_or(Val::null());
+                    let mut tp = stack.pop().unwrap_or(Val::null());
+                    let prototype_init = if tp.tag == PROTOTYPE_TAG {
+                        let &(kind, init) = self.instance_prototypes.get(tp.data as usize).ok_or("bad type")?;
+                        tp = kind;
+                        Some(init)
+                    } else { None };
                     if tp.tag == 0x28 {
                         // `new /list(a, b, ...)` nests one list per dimension. Each size is
                         // truncated; a negative or non-number size is 0 (dd.exe).
@@ -1037,6 +1076,9 @@ impl<'a> Vm<'a> {
                         set_loc(f, id, location);
                     }
                     self.run_initializers(class_id, obj, depth)?;
+                    if let Some(init) = prototype_init.filter(|&init| init != 0xFFFF && init != u32::MAX) {
+                        self.call_frame(init as usize, Vec::new(), depth + 1, obj, f)?;
+                    }
                     if let Some(proc) = constructor {
                         if depth > 200 {
                             return Err("new depth exceeded".into());
@@ -1312,7 +1354,6 @@ impl<'a> Vm<'a> {
                 }
                 0x13d | 0x13e => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    f.cache.set(v);
                     let label = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     if v.tag == 0x00 {
@@ -1320,6 +1361,8 @@ impl<'a> Vm<'a> {
                             stack.push(v);
                         }
                         pc = label;
+                    } else {
+                        f.cache.set(v);
                     }
                 }
                 0x13f => {
@@ -2655,6 +2698,7 @@ impl<'a> Vm<'a> {
                 }
                 0x60 => {
                     let mut v = decode_value_val(words, &mut pc);
+                    if v.tag == 0x29 { v.tag = PROTOTYPE_TAG; }
                     if v.tag == 0x08 {
                         v.data = *self.mob_classes.get(v.data as usize)
                             .ok_or_else(|| format!("invalid mob type {}", v.data))?;
@@ -2968,6 +3012,14 @@ impl<'a> Vm<'a> {
                 0x7b => {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
+                    if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
+                        stack.push(self.global_var_read(f, idx)?);
+                        continue;
+                    }
+                    if let Some(result) = self.call_operator(f, lst, "[]", idx, depth)? {
+                        stack.push(result);
+                        continue;
+                    }
                     list_index_in_bounds(f, lst, idx)?;
                     // A list var read off a typepath (`P.ammo_type[1]`) is not a list.
                     if matches!(lst.tag, 0x00 | 0x2A) || is_typepath_list_default(lst) {
@@ -3045,6 +3097,13 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
+                    if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
+                        self.global_index_write(f, idx, value)?;
+                        continue;
+                    }
+                    if self.call_operator_args(f, lst, "[]=", vec![idx, value], depth)?.is_some() {
+                        continue;
+                    }
                     if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some() {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
@@ -3060,7 +3119,7 @@ impl<'a> Vm<'a> {
                                 let handled = match proxy {
                                     VarProxy::Obj(owner) => self
                                         .assign_player_field(f, owner, idx.data, value, depth)?,
-                                    VarProxy::World => false,
+                                    VarProxy::World | VarProxy::Global => false,
                                 };
                                 // `A.vars["icon"] = I` keeps a cache file of I,
                                 // as `A.icon = I` does.
@@ -3239,6 +3298,10 @@ impl<'a> Vm<'a> {
                 }
                 0x81 => {
                     let v = stack.pop().unwrap_or(Val::null());
+                    if let Some(result) = self.call_operator_args(f, v, "~", Vec::new(), depth)? {
+                        stack.push(result);
+                        continue;
+                    }
                     if v.tag == 0x29 && let Some(result) = self.matrix_arith(f, "~", v, Val::null()) {
                         stack.push(result?);
                         continue;
@@ -4205,7 +4268,7 @@ impl<'a> Vm<'a> {
                     }
                     argv.reverse();
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(v));
+                    let out = self.format_in(f, &pat, &argv, depth)?;
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -4274,7 +4337,7 @@ impl<'a> Vm<'a> {
                     argv.reverse();
                     let target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = dm_format_str(&pat, &argv, |v, code, article| self.render_interpolation(v, code, article), |v| self.ref_text(v));
+                    let out = self.format_in(f, &pat, &argv, depth)?;
                     self.output(target, &out)?;
                 }
                 0x71 | 0x72 | 0x73 => {
@@ -5915,6 +5978,11 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
+        if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
+            && f.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
+        {
+            return self.global_index_write(f, f.cache_key.get(), value);
+        }
         if let Var::Field(id) = var && self.is_filter(f.cache.get()) {
             return self.filter_write(f, f.cache.get(), id, value);
         }
@@ -5965,7 +6033,17 @@ impl<'a> Vm<'a> {
         }
         // Overlays lists: no indexed writes, and `len` may only shrink (dd.exe).
         if matches!(var, Var::CacheIndex) {
-            self.overlay_index_write(f.cache.get())?;
+            let receiver = f.cache.get();
+            let key = f.cache_key.get();
+            if receiver.tag != 0x28 {
+                if let Some(result) = self.call_operator_args(f, receiver, "[]=", vec![key, value], depth)? {
+                    let _ = result;
+                    return Ok(());
+                }
+                return Err(if key.tag == 0x2a { "cannot write to indexed value in this type of list" } else { "bad index" }.into());
+            }
+            self.check_list_index(f)?;
+            self.overlay_index_write(receiver)?;
         }
         if matches!(var, Var::Field(id) if id == f.len_id)
             && self.overlay_len_write(f, f.cache.get(), value)?
@@ -6104,9 +6182,71 @@ impl<'a> Vm<'a> {
         Ok(Val { tag: 0x06, data: self.alloc_string(character.to_string()) })
     }
 
+    fn is_saved_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        let field = match var {
+            Var::SetCache(base, member) => {
+                f.cache.set(self.read_var(f, base)?);
+                return self.is_saved_var(f, member);
+            }
+            Var::Field(id) => Some(*id),
+            Var::CacheIndex if f.cache_key.get().tag == 0x06 => {
+                let proxy = f.vars_proxies.borrow().get(&f.cache.get().data).copied();
+                if let Some(VarProxy::Obj(owner)) = proxy {
+                    f.cache.set(Val::object(owner));
+                    Some(f.cache_key.get().data)
+                } else { None }
+            }
+            _ => { self.read_var(f, var)?; None }
+        };
+        let saved = field.is_some_and(|id| {
+            let receiver = f.cache.get();
+            if receiver.tag != 0x29 { return false; }
+            let objects = f.objects.borrow();
+            let Some(object) = objects.get(receiver.data as usize) else { return false };
+            let class = object.class_id as usize;
+            if f.class_var_order.get(class).is_some_and(|vars| vars.contains(&id)) {
+                return self.class_saved_vars.get(class).is_some_and(|vars| vars.contains(&id));
+            }
+            matches!(self.string_of(id).as_str(),
+                "name" | "desc" | "suffix" | "text" | "icon" | "icon_state" |
+                "luminosity" | "opacity" | "density" | "dir" | "cd" | "eof" |
+                "gender" | "sight" | "key" | "contents" | "tag" | "overlays" |
+                "underlays" | "layer" | "mouse_drop_zone" | "screen_loc" | "see_in_dark" |
+                "infra_luminosity" | "invisibility" | "see_invisible" | "see_infrared" |
+                "pixel_x" | "pixel_y" | "pixel_step_size" | "pixel_z" | "bounds" |
+                "step_x" | "step_y" | "step_size" | "glide_size" | "maptext" |
+                "maptext_width" | "maptext_height" | "transform" | "alpha" | "color" |
+                "blend_mode" | "maptext_x" | "maptext_y" | "plane" | "appearance_flags" |
+                "pixel_w" | "vis_contents" | "filters" | "render_source" | "render_target" |
+                "vis_flags" | "icon_w" | "icon_z")
+        });
+        Ok(Val::num(f32::from(saved)))
+    }
+
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
+            && f.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
+        {
+            return self.global_var_read(f, f.cache_key.get());
+        }
+        if matches!(var, Var::Caller | Var::Callee) {
+            return Ok(self.active_proc_ref(f, matches!(var, Var::Caller)));
+        }
         if let Var::Field(id) = *var && self.is_filter(f.cache.get()) {
             return self.filter_read(f, f.cache.get(), id);
+        }
+        if let Var::Field(id) = *var && f.cache.get().tag == super::proc_refs::PROC_REF {
+            return self.proc_ref_var(f.cache.get(), id);
+        }
+        if let Var::IsSaved(inner) = var {
+            return self.is_saved_var(f, inner);
+        }
+        if let Var::Field(id) = *var {
+            let receiver = f.cache.get();
+            if receiver.tag == 0 {
+                return Err(format!("Cannot read null.{}", self.string_of(id)));
+            }
+
         }
         if is_typepath_list_default(f.cache.get()) {
             match var {
@@ -6233,7 +6373,7 @@ impl<'a> Vm<'a> {
         let transform_owner = if vars_transform {
             f.vars_proxies.borrow().get(&f.cache.get().data).copied().and_then(|proxy| match proxy {
                 VarProxy::Obj(owner) => Some(Val::object(owner)),
-                VarProxy::World => None,
+                VarProxy::World | VarProxy::Global => None,
             })
         } else {
             is_transform
@@ -6241,6 +6381,21 @@ impl<'a> Vm<'a> {
                 .flatten()
         };
         let mut out = get_var(f, var);
+        if out.tag == 0 && let Var::Field(id) = *var {
+            let receiver = f.cache.get();
+            if receiver.tag == 0x29 && !self.builtin_types.borrow().contains_key(&receiver.data) {
+                let objects = f.objects.borrow();
+                if let Some(object) = objects.get(receiver.data as usize)
+                    && object.fields.get(&id).is_none()
+                    && !vars_known(f, object.class_id as usize, id)
+                    && !(self.is_image_family(object.class_id)
+                        && super::client_images::IMAGE_VISUAL_VARS.contains(&self.string_of(id).as_str()))
+                {
+                    let path = self.class_paths.get(object.class_id as usize).map_or("", String::as_str);
+                    return Err(format!("undefined variable {path}/var/{}", self.string_of(id)));
+                }
+            }
+        }
         if is_transform && out.tag == 0 && transform_owner.is_some_and(|owner| self.has_appearance_var(f, owner)) {
             out = Val::object(self.shared_transform.get());
         }

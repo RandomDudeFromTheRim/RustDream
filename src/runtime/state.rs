@@ -401,6 +401,8 @@ pub(crate) enum Var {
     Local(usize),
     Src,
     Usr,
+    Caller,
+    Callee,
     Dot,
     Cache,
     CacheKey,
@@ -411,6 +413,7 @@ pub(crate) enum Var {
     StaticProc(u32),
     DynamicProc(u32),
     Initial(Box<Var>),
+    IsSaved(Box<Var>),
     Global(usize),
     SetCache(Box<Var>, Box<Var>),
     Other,
@@ -425,15 +428,23 @@ pub(crate) struct IterState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VarProxy {
+    Global,
     World,
     Obj(u32),
 }
 
 pub(crate) const VEC_TAG: u8 = 0x2b;
+/// A compiled prototype reference, distinct from the VM's live object handles.
+pub(crate) const PROTOTYPE_TAG: u8 = 0x73;
 /// The typepath values dm.exe pushes for `/list`, `/alist` and `/vector`.
 pub(crate) const LIST_TYPE: Val = Val { tag: 0x28, data: 0 };
 pub(crate) const ALIST_TYPE: Val = Val { tag: 0x59, data: 10 };
 pub(crate) const VECTOR_TYPE: Val = Val { tag: 0x59, data: 12 };
+
+pub(crate) struct GlobalVars {
+    pub(crate) entries: Vec<(u32, usize, u32)>,
+    pub(crate) list: Cell<Option<u32>>,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Vector {
@@ -446,6 +457,8 @@ pub(crate) struct Vector {
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub(crate) detached_spawn: bool,
+    pub(crate) proc_index: usize,
+    pub(crate) proc_ref: RefCell<Option<Rc<super::proc_refs::ProcRef>>>,
     pub(crate) world: Rc<WorldState>,
     pub(crate) args: Vec<Val>,
     pub(crate) args_list: Cell<Option<u32>>,
@@ -458,6 +471,7 @@ pub(crate) struct Frame {
     pub(crate) contents: Rc<RefCell<ContentsIndex>>,
     pub(crate) flag: bool,
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
+    pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
     pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
@@ -534,6 +548,8 @@ pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
         AM_SRC => Var::Src,
         AM_ARGS => Var::Args,
         AM_USR => Var::Usr,
+        AM_CALLER => Var::Caller,
+        AM_CALLEE => Var::Callee,
         AM_DOT => Var::Dot,
         AM_CACHE => Var::Cache,
         AM_CACHE_KEY => Var::CacheKey,
@@ -549,7 +565,8 @@ pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
             let inner = decode_var(words, i);
             Var::Initial(Box::new(inner))
         }
-        AM_IS_SAVED | AM_PTR_REF | AM_PTR_DEREF => {
+        AM_IS_SAVED => Var::IsSaved(Box::new(decode_var(words, i))),
+        AM_PTR_REF | AM_PTR_DEREF => {
             let _inner = decode_var(words, i);
             Var::Other
         }
@@ -705,6 +722,17 @@ fn builtin_var_tag(f: &Frame, cid: usize) -> u8 {
 /// BYOND `.vars` returns a *live* associative list of the object's variables:
 /// declared vars in declaration order, then the built-in vars for the class's
 /// object-tree type. Reads/writes through the list alias the object's vars.
+pub(crate) fn make_global_vars(f: &Frame) -> Val {
+    let id = f.global_vars.list.get().unwrap_or_else(|| {
+        let keys = f.global_vars.entries.iter().map(|&(name, _, _)| Val { tag: 0x06, data: name }).collect();
+        let id = f.push_list(keys);
+        f.vars_proxies.borrow_mut().insert(id, VarProxy::Global);
+        f.global_vars.list.set(Some(id));
+        id
+    });
+    Val { tag: 0x28, data: id }
+}
+
 pub(crate) fn make_vars_list(f: &Frame) -> Val {
     make_vars_list_with(f, &[], true)
 }
@@ -736,6 +764,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     // Every read hands out the same list (`D.vars["vars"] == D.vars`, OpenDream
     // List/vars_list). The proxy id is kept in the owner's own `vars` slot.
     let memo = match proxy {
+        VarProxy::Global => return make_global_vars(f),
         VarProxy::World => f.world.dynamic_fields.borrow().get(&f.vars_id).copied(),
         VarProxy::Obj(oid) => f.objects.borrow().get(oid as usize).and_then(|slot| slot.fields.get(&f.vars_id).copied()),
     };
@@ -747,6 +776,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     let mut keys: Vec<Val> = Vec::new();
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     match proxy {
+        VarProxy::Global => unreachable!(),
         VarProxy::World => {
             for id in f.world_var_ids.iter() {
                 if seen.insert(*id) {
@@ -793,6 +823,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     f.vars_proxies.borrow_mut().insert(id, proxy);
     let list = Val { tag: 0x28, data: id };
     match proxy {
+        VarProxy::Global => unreachable!(),
         VarProxy::World => {
             f.world.dynamic_fields.borrow_mut().insert(f.vars_id, list);
         }
@@ -830,6 +861,11 @@ pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
 
 pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
     match proxy {
+        VarProxy::Global => {
+            let value = f.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name).ok()
+                .and_then(|i| f.globals.borrow().get(f.global_vars.entries[i].1).copied()).unwrap_or_else(Val::null);
+            if value.tag == 0x52 { make_global_vars(f) } else { value }
+        }
         VarProxy::World => f.world.get(name),
         VarProxy::Obj(oid) => {
             let cid = match f.objects.borrow().get(oid as usize) {
@@ -859,6 +895,12 @@ pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
 
 pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
     match proxy {
+        VarProxy::Global => {
+            if let Ok(i) = f.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name) {
+                let (_, slot, flags) = f.global_vars.entries[i];
+                if flags & 2 == 0 { f.globals.borrow_mut()[slot] = val; }
+            }
+        }
         VarProxy::World => f.world.set(name, val),
         VarProxy::Obj(oid) => {
             let cid = match f.objects.borrow().get(oid as usize) {
@@ -1278,13 +1320,16 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
             }
             Val::null()
         }
-        Var::Global(n) => f.globals.borrow().get(*n).copied().unwrap_or(Val::null()),
+        Var::Global(n) => {
+            let value = f.globals.borrow().get(*n).copied().unwrap_or(Val::null());
+            if value.tag == 0x52 { make_global_vars(f) } else { value }
+        }
         Var::SetCache(lhs, rhs) => {
             let target = get_var(f, lhs);
             f.cache.set(target);
             get_var(f, rhs)
         }
-        Var::Other => Val::null(),
+        Var::Caller | Var::Callee | Var::IsSaved(_) | Var::Other => Val::null(),
     }
 }
 
@@ -1503,8 +1548,14 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             }
         }
         Var::Dot => f.dot = val,
-        Var::Src => f.src = val,
-        Var::Usr => f.usr = val,
+        Var::Src => {
+            f.src = val;
+            if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.src.set(val); }
+        }
+        Var::Usr => {
+            f.usr = val;
+            if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.usr.set(val); }
+        }
         Var::Cache => f.cache.set(val),
         Var::CacheKey => f.cache_key.set(val),
         Var::CacheIndex => {
@@ -1616,6 +1667,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
 /// bytecode pushes (0x60) and map instances already do.
 pub(crate) fn remap_mob_type(v: Val, mob_classes: &[u32]) -> Val {
     match (v.tag, mob_classes.get(v.data as usize)) {
+        (0x29, _) => Val { tag: PROTOTYPE_TAG, data: v.data },
         (0x08, Some(&class)) => Val { tag: 0x08, data: class },
         _ => v,
     }
@@ -2079,12 +2131,15 @@ pub(crate) struct Vm<'a> {
     /// large-ID worlds reserve `0x200` instead.
     pub(crate) large_ids: bool,
     pub(crate) mob_classes: &'a [u32],
+    pub(crate) instance_prototypes: Vec<(Val, u32)>,
     pub(crate) mob_vision: Rc<Vec<Option<MobVision>>>,
     pub(crate) lists: &'a [Vec<u32>],
     pub(crate) procs: &'a [ProcInfo],
+    pub(crate) proc_refs: RefCell<Vec<std::rc::Weak<super::proc_refs::ProcRef>>>,
     /// Interned string id of `len` (built-in list length var).
     pub(crate) len_id: u32,
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
+    pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
     pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
@@ -2220,6 +2275,8 @@ pub(crate) struct Vm<'a> {
     /// Pending world shutdown (`runtime/lifecycle.rs`).
     pub(crate) lifecycle: super::lifecycle::WorldLifecycle,
     pub(crate) class_inits: Vec<u32>,
+    pub(crate) class_init_overrides: Vec<Vec<u32>>,
+    pub(crate) class_init_programs: RefCell<HashMap<u32, Option<Rc<super::initializers::Initializer>>>>,
     pub(crate) parents_rc: Rc<Vec<u32>>,
     /// Compiled appearance words from the DMB class table, for wire generation.
     pub(crate) class_flags_rc: Rc<Vec<u32>>,

@@ -44,7 +44,7 @@ pub(crate) struct ClientImages {
 /// The image vars whose writes change what a client draws (DM reference
 /// `/image/var`, plus the appearance vars an image also carries). dd.exe's
 /// `Image_WriteVar` sends `0x0035` when one of these changes.
-const IMAGE_VISUAL_VARS: &[&str] = &[
+pub(crate) const IMAGE_VISUAL_VARS: &[&str] = &[
     "alpha", "appearance", "appearance_flags", "blend_mode", "color", "desc", "dir",
     "filters", "icon", "icon_state", "icon_w", "icon_z", "invisibility", "layer", "loc",
     "maptext", "maptext_height", "maptext_width", "maptext_x", "maptext_y",

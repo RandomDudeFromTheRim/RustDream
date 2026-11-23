@@ -83,6 +83,8 @@ impl<'a> Vm<'a> {
     pub(crate) fn standalone_frame(&self, src: Val, _depth: usize) -> Frame {
         Frame {
             detached_spawn: false,
+            proc_index: usize::MAX,
+            proc_ref: std::cell::RefCell::new(None),
             world: self.world.clone(),
             args: Vec::new(),
             args_list: std::cell::Cell::new(None),
@@ -95,6 +97,7 @@ impl<'a> Vm<'a> {
             contents: self.contents.clone(),
             flag: false,
             globals: self.globals.clone(),
+            global_vars: self.global_vars.clone(),
             objects: self.objects.clone(),
             dmlists: self.dmlists.clone(),
             assoc: self.assoc.clone(),

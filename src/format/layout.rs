@@ -331,6 +331,7 @@ pub(crate) fn parse_classes(data: &[u8], h: &Header, off: usize) -> Option<(Vec<
 pub(crate) struct Layout {
     pub(crate) class_list: Vec<ClassInfo>,
     pub(crate) inst_list: Vec<(u8, u32)>,
+    pub(crate) instance_initializers: Vec<u32>,
     pub(crate) classes: usize,
     pub(crate) class_count: usize,
     pub(crate) mobtypes: usize,
@@ -547,10 +548,11 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         return None;
     }
     let mut inst_list: Vec<(u8, u32)> = Vec::with_capacity(inst_count.min(65536));
+    let mut instance_initializers = Vec::with_capacity(inst_count);
     for _ in 0..inst_count {
         let tag = ir.u8();
         let val = ir.u32();
-        ir.id(h.large);
+        instance_initializers.push(ir.id(h.large));
         if ir.p > data.len() {
             return None;
         }
@@ -592,6 +594,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     Some(Layout {
         class_list,
         inst_list,
+        instance_initializers,
         classes,
         class_count,
         mobtypes,
@@ -711,10 +714,11 @@ pub(crate) fn compute_layout_from_offsets(
         return None;
     }
     let mut inst_list = Vec::with_capacity(inst_count.min(65536));
+    let mut instance_initializers = Vec::with_capacity(inst_count);
     for _ in 0..inst_count {
         let tag = ir.u8();
         let val = ir.u32();
-        ir.id(h.large);
+        instance_initializers.push(ir.id(h.large));
         if ir.p > data.len() {
             return None;
         }
@@ -758,6 +762,7 @@ pub(crate) fn compute_layout_from_offsets(
     Some(Layout {
         class_list,
         inst_list,
+        instance_initializers,
         classes,
         class_count,
         mobtypes: 0,

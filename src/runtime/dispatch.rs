@@ -7,7 +7,13 @@ use std::collections::HashMap;
 fn index_class_methods(procs: &HashMap<String, usize>) -> HashMap<&str, HashMap<&str, usize>> {
     let mut index: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     for (path, &proc) in procs {
-        let Some((owner, name)) = path.rsplit_once('/') else { continue };
+        let split = path.rfind("/operator").filter(|&at| {
+            let symbol = &path[at + 9..];
+            !symbol.is_empty() && !symbol.chars().any(|c| c.is_alphanumeric() || c == '_')
+        });
+        let parts = split.map(|at| (&path[..at], &path[at + 1..]))
+            .or_else(|| path.rsplit_once('/'));
+        let Some((owner, name)) = parts else { continue };
         for owner in [Some(owner), owner.strip_suffix("/proc"), owner.strip_suffix("/verb")]
             .into_iter().flatten()
         {
@@ -141,6 +147,9 @@ impl<'a> Vm<'a> {
             return result;
         }
         if let Some(result) = self.matrix_builtin(f, target, name, argv) {
+            return result;
+        }
+        if let Some(result) = self.vector_builtin(target, name, argv) {
             return result;
         }
         let Some((path, roots)) = self.call_type_paths(target) else {
@@ -457,37 +466,13 @@ impl<'a> Vm<'a> {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// Runs generated class initializers before New().
-    pub(crate) fn run_initializers(&self, class_id: u32, obj: Val, depth: usize) -> Result<(), String> {
-        let mut chain: Vec<usize> = Vec::new();
-        let mut ci = class_id as usize;
-        for _ in 0..64 {
-            chain.push(ci);
-            let p = self.class_parents.get(ci).copied().unwrap_or(0xFFFF);
-            if p == 0xFFFF || (p as usize) >= self.class_parents.len() {
-                break;
-            }
-            ci = p as usize;
-        }
-        chain.reverse();
-        for c in chain {
-            let init = self.class_inits.get(c).copied().unwrap_or(0xFFFF);
-            if init == 0xFFFF || init == 0 {
-                continue;
-            }
-            if (init as usize) >= self.proc_paths.len() {
-                continue;
-            }
-            let _ = self.call(init as usize, Vec::new(), depth + 1, obj)?;
-            if self.suspended.get() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn call(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val) -> Result<Val, String> {
         self.call_as(idx, args, depth, src, Val::null())
+    }
+
+    pub(crate) fn call_frame_nowait(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, f: &Frame) -> Result<Val, String> {
+        let _caller = super::refcount::ActiveFrame::enter(f);
+        self.call_as_waitfor(idx, args, depth, src, f.usr, Some(false))
     }
 
     /// A proc call made from inside `f`. DM's `usr` is the user who started the
@@ -505,6 +490,14 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn call_as(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val) -> Result<Val, String> {
+        self.call_as_waitfor(idx, args, depth, src, usr, None)
+    }
+
+    fn call_as_waitfor(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val, wait_override: Option<bool>) -> Result<Val, String> {
+        self.call_as_program(idx, args, depth, src, usr, wait_override, None)
+    }
+
+    pub(crate) fn call_as_program(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val, wait_override: Option<bool>, program: Option<&[u32]>) -> Result<Val, String> {
         if depth > DD_RECURSION_LIMIT {
             // dd.exe's safety check, which `world.loop_checks = 0` turns off. Past that
             // rustyond still stops at its own (stack-bound) limit.
@@ -518,7 +511,7 @@ impl<'a> Vm<'a> {
         }
         // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
         let api_call = super::byondapi::take_nowait();
-        let waitfor = !api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor);
+        let waitfor = wait_override.unwrap_or(!api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor));
         self.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
         if self.boot_progress.is_some() {
@@ -541,13 +534,15 @@ impl<'a> Vm<'a> {
                 self.genesis_seen.set(true);
             }
         }
-        let code = self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?;
+        let code = program.unwrap_or(self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?);
         let nlocals = self.lists.get(p.locals).map(|v| v.len()).unwrap_or(0);
         let nargs = self.lists.get(p.args).map_or(0, |v| v.len() / 4);
         let mut argv = args;
         argv.resize(argv.len().max(nargs), Val::null());
         let mut f = Frame {
             detached_spawn: false,
+            proc_index: idx,
+            proc_ref: std::cell::RefCell::new(None),
             world: self.world.clone(),
             args: argv,
             args_list: Cell::new(None),
@@ -560,6 +555,7 @@ impl<'a> Vm<'a> {
             contents: self.contents.clone(),
             flag: false,
             globals: self.globals.clone(),
+            global_vars: self.global_vars.clone(),
             objects: self.objects.clone(),
             dmlists: self.dmlists.clone(),
             assoc: self.assoc.clone(),
@@ -664,10 +660,12 @@ mod method_index_tests {
             ("/base/verb/ping", 7), ("/base/proc/other", 4),
             ("/proc/global", 5), ("/base/proc/proc/deep", 11),
             ("/base/child/proc/ping", 1),
+            ("/base/proc/operator/", 12), ("/base/proc/operator/=", 13),
+            ("/operator/New", 14),
         ].into_iter().map(|(path, id)| (path.to_owned(), id)).collect();
         let index = index_class_methods(&procs);
-        for class in ["", "/base", "/base/proc", "/base/verb", "/base/child", "/absent"] {
-            for name in ["ping", "other", "deep", "global", "absent"] {
+        for class in ["", "/base", "/base/proc", "/base/verb", "/base/child", "/operator", "/absent"] {
+            for name in ["ping", "other", "deep", "global", "absent", "operator/", "operator/=", "New"] {
                 let expected = [format!("{class}/proc/{name}"),
                     format!("{class}/verb/{name}"), format!("{class}/{name}")]
                     .iter().filter_map(|path| procs.get(path).copied()).max();

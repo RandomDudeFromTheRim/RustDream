@@ -174,6 +174,23 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn render_interpolation(&self, value: Val, code: u8, article: u8) -> String {
+        self.render_interpolation_named(value, code, article, None)
+    }
+
+    pub(crate) fn format_in(&self, f: &Frame, pat: &[u8], args: &[Val], depth: usize) -> Result<String, String> {
+        let error = std::cell::RefCell::new(None);
+        let out = dm_format_str(pat, args, |value, code, article| {
+            if error.borrow().is_some() { return String::new(); }
+            let name = match self.call_operator_args(f, value, "\"\"", Vec::new(), depth) {
+                Ok(value) => value.filter(|v| v.tag == 0x06),
+                Err(e) => { *error.borrow_mut() = Some(e); return String::new(); }
+            };
+            self.render_interpolation_named(value, code, article, name)
+        }, |v| self.ref_text(v));
+        match error.into_inner() { Some(e) => Err(e), None => Ok(out) }
+    }
+
+    fn render_interpolation_named(&self, value: Val, code: u8, article: u8, converted: Option<Val>) -> String {
         // `\a`, `\A`, `\the`, `\The` (6..=9) also apply to text, which is its own
         // name, and turn a number into "" (dd.exe, OpenDream Text/StringInterpolation).
         let articled = (6..=9).contains(&article);
@@ -181,7 +198,7 @@ impl<'a> Vm<'a> {
             return String::new();
         }
         if articled && value.tag == 0x06 {
-            return self.article_text(value, code, article);
+            return self.article_text(value, code, article, false);
         }
         if value.tag != 0x29 {
             return self.render_val(&value);
@@ -215,7 +232,7 @@ impl<'a> Vm<'a> {
             .then(|| self.field_by_name(value, "key"))
             .flatten()
             .filter(|key| key.tag != 0x00);
-        let name = client_key
+        let name = converted.or(client_key)
             .or_else(|| object_field_from(
                 object,
                 self.name_id,
@@ -227,13 +244,14 @@ impl<'a> Vm<'a> {
         if !atom && !articled {
             return self.render_val(&name);
         }
+        let plural = self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
         drop(objects);
-        self.article_text(name, code, article)
+        self.article_text(name, code, article, plural)
     }
 
     /// A name with the article `article` asks for: none for a proper noun (a `\proper`
     /// marker, or a capital first letter without `\improper`).
-    fn article_text(&self, name: Val, code: u8, article: u8) -> String {
+    fn article_text(&self, name: Val, code: u8, article: u8, plural: bool) -> String {
         let text = self.render_val(&name);
         if text.is_empty() {
             return text;
@@ -241,6 +259,10 @@ impl<'a> Vm<'a> {
         let marker = (name.tag == 0x06)
             .then(|| self.string_raw.get(name.data as usize)).flatten()
             .and_then(|raw| raw.strip_prefix(&[0xFF])).and_then(|raw| raw.first());
+        let marker = marker.copied().or_else(|| {
+            text.strip_prefix('\u{fffd}').and_then(|s| s.as_bytes().first().copied())
+                .filter(|b| matches!(b, 0x15 | 0x16))
+        });
         let text = if matches!(marker, Some(0x15 | 0x16)) {
             text.trim_start_matches('\u{fffd}').trim_start_matches(['\u{15}', '\u{16}'])
         } else { &text };
@@ -250,14 +272,16 @@ impl<'a> Vm<'a> {
         // (OpenDream Text/StringInterpolation3), are treated as proper, so even
         // an explicit `\the`/`\a` prints them bare. `\improper` still overrides.
         let first = text.chars().next();
-        let proper = marker == Some(&0x15)
-            || marker != Some(&0x16)
+        let proper = marker == Some(0x15)
+            || marker != Some(0x16)
                 && first.is_some_and(|c| c.is_uppercase() || !c.is_alphabetic());
         if proper || text.is_empty() {
             return text.to_owned();
         }
         let vowel = text.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']);
         let prefix = match (article, code) {
+            (6, _) if plural => "some ",
+            (7, _) if plural => "Some ",
             (6, _) if vowel => "an ",
             (6, _) => "a ",
             (7, _) if vowel => "An ",

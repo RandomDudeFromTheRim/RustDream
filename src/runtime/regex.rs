@@ -340,7 +340,7 @@ impl Vm<'_> {
                 while args.len() > 1 && args.last().is_some_and(|v| v.tag == 0x00) {
                     args.pop();
                 }
-                let result = self.call_frame(index, args, depth + 1, Val::null(), f)?;
+                let result = self.call_frame_nowait(index, args, depth + 1, Val::null(), f)?;
                 out.push_str(&self.render_val(&result));
             } else {
                 expand(&mut out, &text, spans, &replacement);

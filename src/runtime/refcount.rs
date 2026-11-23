@@ -42,6 +42,16 @@ thread_local! {
     static SNAPSHOT: RefCell<Option<(Instant, Duration, usize, HashMap<u64, u32>)>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn with_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
+    ACTIVE.with(|active| {
+        let active = active.borrow();
+        // SAFETY: each pointer is registered by an ActiveFrame guard whose
+        // shared frame borrow outlives this call. No reference is retained here.
+        let frames: Vec<&Frame> = active.iter().map(|&frame| unsafe { &*frame }).collect();
+        visit(&frames)
+    })
+}
+
 /// Heaps at or above this many objects plus lists use the reused snapshot.
 const SNAPSHOT_THRESHOLD: usize = 200_000;
 
