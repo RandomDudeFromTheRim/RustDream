@@ -255,3 +255,9 @@
 // timeofday is GMT: its hour matches time2text's GMT hour.
 /proc/t19()
 	return "match=[round(world.timeofday / 36000) == text2num(time2text(world.realtime, "hh", 0))]"
+
+// An area inherits atom's spatial vars: loc reads null, x/y/z read its turfs'.
+/proc/t20()
+	var/area/A = locate(/area/sub)
+	var/area/W = locate(/area) in world
+	return "loc=[isnull(A.loc)],[isnull(W.loc)]|coord=[A.x],[A.y],[A.z]|vars=[isnull(A.vars["loc"])],[A.vars["x"]],[A.vars["y"]],[A.vars["z"]]|has=[("loc" in A.vars)],[("x" in A.vars)]"

@@ -856,6 +856,12 @@ pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
             return true;
         }
     }
+    // An area inherits the atom's spatial vars, but dd.exe does not list them in
+    // an area's `.vars`. They are still readable (loc null; x/y/z from its turfs),
+    // so accept them here without changing the vars list.
+    if tag == 0x0B && (id == f.loc_id_spatial || id == f.x_id || id == f.y_id || id == f.z_id) {
+        return true;
+    }
     false
 }
 

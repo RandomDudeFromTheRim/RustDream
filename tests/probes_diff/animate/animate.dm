@@ -360,3 +360,15 @@
 	catch (var/e)
 		return err(e)
 	return "[O.alpha]"
+
+// Continuing a filter animation writes the filter, not its owner (TG's wave filter).
+/proc/t42()
+	var/obj/O = mk()
+	O.filters += filter(type = "wave", size = 1, offset = 0)
+	var/dm_filter/F = O.filters[1]
+	animate(F, offset = 4, time = 10)
+	try
+		animate(offset = 0, time = 0)
+	catch (var/e)
+		return err(e)
+	return "[F.offset]"

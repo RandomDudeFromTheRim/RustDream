@@ -1019,7 +1019,8 @@ impl<'a> Vm<'a> {
         // dd.exe: a /mutable_appearance has an `override` var too (imagevars t9).
         let defaults = [
             ("dir", 2.0), ("plane", plane), ("alpha", 255.0), ("override", 0.0),
-            ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0), ("pixel_z", 0.0),
+            ("opacity", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0),
+            ("pixel_z", 0.0),
         ];
         for (name, value) in defaults {
             fields.entry(self.alloc_string(name.to_owned())).or_insert(Val::num(value));

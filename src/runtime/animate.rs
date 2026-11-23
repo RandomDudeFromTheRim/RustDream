@@ -114,8 +114,10 @@ pub(crate) struct AnimUpdate {
 
 #[derive(Default)]
 struct Registry {
-    /// The last animated object and its creation number (ids are reused).
-    last: Option<(u32, u32)>,
+    /// The last animated target and its owner's creation number (ids are reused).
+    /// A filter target stays a filter: continuing it must write the filter's vars,
+    /// not the atom that owns the step list.
+    last: Option<(Target, u32)>,
     objects: HashMap<u32, ObjAnim>,
     seq: u16,
     next_uid: u64,
@@ -182,7 +184,7 @@ impl Vm<'_> {
         let Ok(target) = self.animate_target(f, object) else { return Ok(()) };
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
-            r.last = Some((target.owner, self.creation_of(target.owner)));
+            r.last = Some((target, self.creation_of(target.owner)));
             if r.objects.remove(&target.owner).is_some_and(|a| !a.steps.is_empty()) {
                 r.mark(target.owner, true);
             }
@@ -360,8 +362,8 @@ impl Vm<'_> {
     fn animate_apply(&self, f: &mut Frame, args: Args, depth: usize) -> Result<(), String> {
         let continue_flag = args.flags & ANIMATION_CONTINUE != 0;
         let last = REGISTRY.with(|r| r.borrow().last);
-        let last_alive = last.filter(|&(id, created)| {
-            f.objects.borrow().get(id as usize)
+        let last_alive = last.filter(|&(target, created)| {
+            f.objects.borrow().get(target.owner as usize)
                 .is_some_and(|slot| slot.class_id != DELETED_CLASS && slot.created == created)
         });
         let (target, mut chain) = match args.object {
@@ -370,10 +372,10 @@ impl Vm<'_> {
                 (target, continue_flag)
             }
             None => {
-                let Some((id, _)) = last_alive else {
+                let Some((target, _)) = last_alive else {
                     return Err("nothing to animate".into());
                 };
-                (Target { write: id, owner: id }, true)
+                (target, true)
             }
         };
         // A filter's own vars go through the filter; everything else must be animatable.
@@ -397,7 +399,7 @@ impl Vm<'_> {
             flags |= ANIMATION_PARALLEL;
         }
         let creation = self.creation_of(target.owner);
-        REGISTRY.with(|r| r.borrow_mut().last = Some((target.owner, creation)));
+        REGISTRY.with(|r| r.borrow_mut().last = Some((target, creation)));
         if flags & ANIMATION_SLICE != 0 {
             // DD's slice branch writes no vars: it adds or updates a slice node at the
             // head of the step list (time, loop, start, and `delay` as the slice point).

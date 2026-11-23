@@ -123,3 +123,17 @@
 	var/obj/holder/tilted/H = new
 	var/image/I = image(icon = H)
 	return "[I.transform.a]|[I.transform.d]|[I.transform.e]|[I.transform.f]"
+
+// A mutable appearance's opacity is a real appearance var (TG's jerrycan highlight).
+/proc/t18()
+	var/mutable_appearance/M = new
+	var/before = "[M.opacity]"
+	M.opacity = 1
+	return "[before]|[M.opacity]"
+
+// An image's opacity, for the image-family branch of the same var write.
+/proc/t19()
+	var/image/I = image('grid.png')
+	var/before = "[I.opacity]"
+	I.opacity = 1
+	return "[before]|[I.opacity]"
