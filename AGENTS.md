@@ -65,6 +65,10 @@ baseline builds, edit specs, profiler) and every runtime debug switch.
   captures. GUI tests run on a hidden desktop (`tests/live/DesktopDriver.cs`); child
   processes start with no window (`tools/scripts/winproc.py`); `tests/live/window_watch.ps1`
   verifies a tool shows nothing. If a test truly needs the real screen, ask first.
+- **Ask the user to look.** For a visual check (is the mob drawn, does the HUD look right),
+  ask permission to open a visible DreamSeeker on a server you started and say what to look
+  at. It takes them seconds; hidden-desktop screenshots and captures take agents minutes. The
+  hidden kit is for automated regression runs.
 
 ### Running things from an agent's tools (Windows)
 
