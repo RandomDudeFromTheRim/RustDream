@@ -2910,6 +2910,9 @@ impl<'a> Vm<'a> {
                     {
                         out = copy;
                     }
+                    if lst.tag == 0x28 && self.is_filter(out) && self.filter_list_owner(f, lst).is_some() {
+                        out = self.mark_inline_from_list(f, lst, out);
+                    }
                     stack.push(out);
                 }
                 0x7c => {
@@ -2928,10 +2931,34 @@ impl<'a> Vm<'a> {
                     }
                     self.overlay_index_write(lst)?;
                     list_index_in_bounds(f, lst, idx)?;
+                    // Only a filter value can introduce a previously unseen attached
+                    // list. Every other write asks the ownership cache, so ordinary
+                    // list writes never scan the whole object table.
+                    let owner = if value.tag == 0x29 && self.is_filter(value) {
+                        self.filter_list_owner(f, lst)
+                    } else {
+                        self.known_filter_list_owner(lst)
+                    };
+                    if let Some(owner) = owner
+                        && self.filter_list_index_set(f, owner, lst, idx, value)?
+                    {
+                        continue;
+                    }
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
+                                // `A.vars["filters"] = x` is the same var write as
+                                // `A.filters = x`, including scalar-filter and null
+                                // normalisation. It bypasses `assign`, so do it here.
+                                if let VarProxy::Obj(owner) = proxy
+                                    && idx.data == self.filters_id()
+                                    && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
+                                {
+                                    let list = self.filters_list_for(f, owner, value);
+                                    vars_set(f, proxy, idx.data, list);
+                                    continue;
+                                }
                                 let handled = match proxy {
                                     VarProxy::Obj(owner) => self
                                         .assign_player_field(f, owner, idx.data, value, depth)?,
@@ -5804,6 +5831,13 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
+        // Storing a duplicate-name list proxy in a local resolves the stale inline
+        // form; only the direct list read fails in animate() (animate T49/T55).
+        let value = if matches!(var, Var::Local(_)) {
+            self.normalise_inline_filter(f, value)
+        } else {
+            value
+        };
         // An image a client shows sends 0x0035 when a visual var changes.
         let image_write = self.image_write_watch(f, &var);
         self.assign_resolved(f, var, value, depth)?;
@@ -5814,6 +5848,32 @@ impl<'a> Vm<'a> {
     }
 
     fn assign_resolved(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        let filter_receiver = {
+            let cache = f.cache.get();
+            (cache.tag == 0x29 && self.is_filter(cache)).then_some(cache)
+        };
+        // A proxy to a filter that left its owner's list is stale. It still reads
+        // its old fields, but dd.exe rejects writes through it with `bad filter`.
+        if let Some(cache) = filter_receiver
+            && matches!(var, Var::Field(_))
+            && self.is_detached_filter(cache)
+        {
+            return Err("bad filter".into());
+        }
+        if self.is_filter_vars_access(f, &var) {
+            return Err("filter argument vars not found".into());
+        }
+        if let Var::Field(_) = var {
+            if let Some(cache) = filter_receiver {
+                let resolved = self.resolve_filter_ref(f, cache);
+                if resolved != cache {
+                    f.cache.set(resolved);
+                    let result = self.assign_resolved(f, var, value, depth);
+                    f.cache.set(cache);
+                    return result;
+                }
+            }
+        }
         if f.cache.get() == WORLD {
             if matches!(var, Var::Field(id) if id == f.world.maxz_id) {
                 return self.resize_z(f, value, depth);
@@ -6003,6 +6063,11 @@ impl<'a> Vm<'a> {
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x06 {
             return self.text_index(f.cache.get(), f.cache_key.get());
         }
+        // Filters do not have the generic `vars` pseudo-list: dd.exe treats `vars`
+        // as an unknown filter argument and throws before any index is used.
+        if self.is_filter_vars_access(f, var) {
+            return Err("filter argument vars not found".into());
+        }
         if let Var::SetCache(base, member) = var {
             let receiver = self.read_var(f, base)?;
             f.cache.set(receiver);
@@ -6123,6 +6188,20 @@ impl<'a> Vm<'a> {
                 .then(|| field_target(f).map(|owner| Val::object(owner as u32)))
                 .flatten()
         };
+        // A duplicate-name filter proxy reads through to the newest live filter with
+        // its name, falling back to its own empty-named stub (filterprobe T43/T44).
+        if let Var::Field(_) = var {
+            let cache = f.cache.get();
+            if cache.tag == 0x29 && self.is_filter(cache) {
+                let resolved = self.resolve_filter_ref(f, cache);
+                if resolved != cache {
+                    f.cache.set(resolved);
+                    let out = get_var(f, var);
+                    f.cache.set(cache);
+                    return Ok(out);
+                }
+            }
+        }
         let out = get_var(f, var);
         // A list that died with its owner reads as null (dd.exe, probe vislists).
         if out.tag == 0x28 && f.lists().is_dead(out.data) {

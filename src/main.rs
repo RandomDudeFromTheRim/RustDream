@@ -3213,6 +3213,7 @@ fn run() {
         tile_h,
         map_format,
         next_object_creation: Cell::new(next_created),
+        filter_epoch: Cell::new(next_filter_epoch()),
         ticker: runtime::TickerWorld {
             loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
             cpu_id: strings.iter().position(|s| s == "cpu").map_or(u32::MAX, |i| i as u32),

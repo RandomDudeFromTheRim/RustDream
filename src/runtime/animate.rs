@@ -180,9 +180,10 @@ impl Vm<'_> {
     /// argument parsing, which this opcode skips.
     pub(crate) fn null_animate_op(&self, f: &mut Frame, object: Val) -> Result<(), String> {
         let Ok(target) = self.animate_target(f, object) else { return Ok(()) };
+        // NullAnimate is a one-shot SetSrc_Animate in dd.exe: it stops the object but
+        // never writes the remembered animate target (animate T47).
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
-            r.last = Some((target.owner, self.creation_of(target.owner)));
             if r.objects.remove(&target.owner).is_some_and(|a| !a.steps.is_empty()) {
                 r.mark(target.owner, true);
             }
@@ -367,15 +368,32 @@ impl Vm<'_> {
         let (target, mut chain) = match args.object {
             Some(object) => {
                 let target = self.animate_target(f, object)?;
-                (target, continue_flag && last_alive.is_some_and(|(id, _)| id == target.owner))
+                (target, continue_flag && last_alive.is_some_and(|(id, _)| id == target.write))
             }
             None => {
                 let Some((id, _)) = last_alive else {
                     return Err("nothing to animate".into());
                 };
-                (Target { write: id, owner: id }, true)
+                // A chained call continues the filter that was animated last, not
+                // the filter's owner: TG's sm_delam relies on this (probe animate T42).
+                let owner = self.filter_owner(Val::object(id)).unwrap_or(id);
+                (Target { write: id, owner }, true)
             }
         };
+        // A filter value read directly out of a filters list whose name has several
+        // slots is a stale inline proxy in dd.exe (animate T49/T53/T54).
+        if args.object.is_some_and(|o| self.is_filter(o) && self.is_inline_filter_ref(f, o)) {
+            return Err("list index out of bounds".into());
+        }
+        // dd.exe resolves an animate filter target through its owner's current
+        // filters list before validating named args. A deleted owner or removed
+        // filter makes the first filter var look unknown, not a missing object.
+        if self.is_filter(Val::object(target.write))
+            && !self.filter_target_live(f, Val::object(target.write), target.owner)
+            && let Some((name, _)) = args.vars.first()
+        {
+            return Err(format!("bad arg name '{name}'"));
+        }
         // A filter's own vars go through the filter; everything else must be animatable.
         if target.write == target.owner {
             for (name, _) in &args.vars {
@@ -397,7 +415,7 @@ impl Vm<'_> {
             flags |= ANIMATION_PARALLEL;
         }
         let creation = self.creation_of(target.owner);
-        REGISTRY.with(|r| r.borrow_mut().last = Some((target.owner, creation)));
+        REGISTRY.with(|r| r.borrow_mut().last = Some((target.write, self.creation_of(target.write))));
         if flags & ANIMATION_SLICE != 0 {
             // DD's slice branch writes no vars: it adds or updates a slice node at the
             // head of the step list (time, loop, start, and `delay` as the slice point).
