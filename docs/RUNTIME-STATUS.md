@@ -1,5 +1,43 @@
 # Runtime status (START HERE)
 
+## Captured round stalls and lighting list cost, 2026-11-23
+
+Merged more-parity `623bc8d` via `5a4ac73`: ordered HUD reconciliation now
+advances its cursor over appended UI entries. This is separate from keyed
+client.screen insertion (`66fabcc`); both fixes remain. The release hidden
+visualgraph comparison matches DD in all three 160,000-pixel images.
+
+The sampled profiler is implemented (`e71452f`); see [PROFILER.md](PROFILER.md).
+Two flushed playtest captures measured VM drain slices up to 4.157 s / 1.460 s,
+with networking poll gaps up to 4.166 s / 1.477 s. Lighting is prominent; the
+second window also shows atmos and projectile work. Weird Route continued
+from reservation into factory construction, with repeated resumes/yields; it
+did not finish before shutdown. A lost continuation is not established.
+
+The association-insertion experiment `f5f6c5e` was withdrawn in `e458783`: args
+alias writes can invalidate its assumed tree/vector invariant. A fresh DD
+check additionally exposes existing unsupported association indexing on args;
+the failing reproducer is retained under tests/probes_pending/argsassoc.
+
+The retained optimization batches large ordinary-list subtraction, matching
+last-occurrence removal per RHS entry and preserving order, duplicates, aliases
+and association cleanup. Five new checks match live DD. A 30,000-element
+release benchmark median fell from 0.270674 s to 0.055453 s (4.9x for that
+workload). Actual ship-lighting/FNF improvement needs replay; this is not a
+measured whole-game speedup. Latest more-parity `495b3e0` is also merged; it
+extends keyed client.screen membership to direct assignment.
+
+Final release validation: 235 Rust tests pass; differential checks=2301
+PASS=2250 FAIL=0 N-A=51. The incoming merge removes one obsolete unit test.
+All three post-merge hidden-client visualgraph images match DD.
+The watched full Voidcrew release boot reaches MC at tick 4558 in 86.150 s
+(two runtime-error lines); this is a regression check, not a round speedup
+measurement. The server is stopped and saved capture/log artifacts remain
+local. [Evidence and remaining work](audit/LIVE-LIGHTING-2026-11-23.md) records
+stage timing limits and the benchmark. Next: repeat ship-lighting/Weird Route
+captures, attribute remaining lighting/atmos/GC costs, then diagnose FNF player
+animation, death buttons and projectile wire timing separately.
+
 ## More-parity and live-round investigation, 2026-11-23
 
 Merged experiments/more-parity through `c46cc3b`, including transform copying,
