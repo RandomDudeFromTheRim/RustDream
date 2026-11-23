@@ -142,6 +142,13 @@ Source says what a function does in general, docs what it is supposed to do, a p
 it does for one input. Rules come from the source; probes confirm them
 (`docs/FAITHFULNESS.md`).
 
+**Source code is always the primary source.** Probes of any kind (dd.exe probes, live
+DreamSeeker runs, wire captures, screenshot diffs) are tests: they catch regressions and
+bugs that can't be found in the code. They take a long time, so run one only with a good
+reason, never to find out how something behaves while the source is on disk. Diagnose a bug
+from the decompilation and rustyond's code; run the relevant regression checks once, after
+the fix. A brief for a subagent says this too.
+
 1. **The byond-re decompilation** gives the rule: every case, default and gate. Read each
    function with `python tools/decomp.py get <addr|name>` in `..\byond-re` (it annotates the
    function first if nobody has); grep `ghidra\raw\` only to find candidates. Its README has
