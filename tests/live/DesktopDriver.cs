@@ -139,6 +139,14 @@ public static class DesktopDriver
         foreach (char ch in text) PostMessage(hwnd, WM_CHAR, (IntPtr)ch, (IntPtr)1);
     }
 
+    /// Posts a right click in client coordinates on a hidden-desktop window.
+    public static void RightClick(IntPtr hwnd, int x, int y, bool shift)
+    {
+        IntPtr position = (IntPtr)((y << 16) | (x & 0xffff));
+        PostMessage(hwnd, 0x0204, (IntPtr)(2 | (shift ? 4 : 0)), position);
+        PostMessage(hwnd, 0x0205, (IntPtr)(shift ? 4 : 0), position);
+    }
+
     public static void Close(IntPtr hwnd) { PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }
 
     /// Renders a window into a PNG without looking at the screen. flags 2 is

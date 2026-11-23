@@ -1687,7 +1687,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         let aflags = self.default_turf_instance
             .and_then(|id| object_class_id(self.vm, id))
             .and_then(|class| self.vm.class_flags_rc.get(class as usize).copied());
-        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &[], visible, &extra, aflags, &Layered::default())
+        let verbs = self.default_turf_instance
+            .map(|id| verb_ids(self.vm, field_any(self.vm, id, "verbs")))
+            .unwrap_or_default();
+        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &verbs, visible, &extra, aflags, &Layered::default())
     }
 
     /// Appearance 1 is always the implicit default `/area`, even when no cell

@@ -1,0 +1,43 @@
+#include "layers.dmf"
+
+/world
+	name = "Context Menu Test"
+	maxx = 19
+	maxy = 19
+	view = 4
+	turf = /turf/floor
+	mob = /mob/player
+
+/turf/floor
+	name = "Floor"
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/atom/verb/Inspect()
+	set src in view()
+	usr << "INSPECT:[type]"
+
+/obj/catcher
+	name = "catch_clicks"
+	icon = 'live.dmi'
+	icon_state = "floor"
+	plane = -100
+	mouse_opacity = 2
+	screen_loc = "1,1 to 9,9"
+
+/obj/box
+	name = "Box"
+	icon = 'live.dmi'
+	icon_state = "box"
+
+/mob/player
+	name = "Player"
+	icon = 'live.dmi'
+	icon_state = "player"
+
+/mob/player/Login()
+	..()
+	loc = locate(9,9,1)
+	new /obj/box(locate(8,9,1))
+	client.screen += new /obj/catcher
+	world.log << "CONTEXTMENU: ready"
