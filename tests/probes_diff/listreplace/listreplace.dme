@@ -1,0 +1,3 @@
+#define PROBE "listreplace"
+#include "listreplace.dm"
+#include "../_shared/oracle.dm"

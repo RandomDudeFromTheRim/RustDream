@@ -243,6 +243,26 @@ pub(crate) struct Lists<'a> {
     pub(crate) class_tags: &'a [u8],
 }
 
+fn equality_key(v: Val) -> Option<(u8, u32)> {
+    match v.tag {
+        0 => Some((0, 0)),
+        0x2A if v.as_f32().is_nan() => None,
+        0x2A if v.as_f32() == 0.0 => Some((0x2A, 0)),
+        tag => Some((tag, v.data)),
+    }
+}
+
+fn disappeared_keys(old: &[Val], new: &[Val]) -> Vec<Val> {
+    if old.len() >= 64 && new.len() >= 64 {
+        let present: HashSet<_> = new.iter().copied().filter_map(equality_key).collect();
+        old.iter().copied().filter(|value| {
+            equality_key(*value).is_none_or(|key| !present.contains(&key))
+        }).collect()
+    } else {
+        old.iter().filter(|value| !new.iter().any(|item| val_eq(item, value))).copied().collect()
+    }
+}
+
 impl Lists<'_> {
     pub(crate) fn key(&self, v: Val) -> AKey {
         match v.tag {
@@ -416,7 +436,7 @@ impl Lists<'_> {
         let gone: Vec<Val> = {
             let lists = self.items.borrow();
             lists.get(id as usize).map(|old| {
-                old.iter().filter(|o| !items.iter().any(|n| val_eq(n, o))).copied().collect()
+                disappeared_keys(old, &items)
             }).unwrap_or_default()
         };
         if let Some(slot) = self.items.borrow_mut().get_mut(id as usize) {
@@ -453,14 +473,6 @@ impl Lists<'_> {
 
     /// Batch the ordinary-list last-occurrence removals without repeated shifts.
     pub(crate) fn subtract_items(&self, id: u32, rhs: &[Val]) {
-        fn equality_key(v: Val) -> Option<(u8, u32)> {
-            match v.tag {
-                0 => Some((0, 0)),
-                0x2A if v.as_f32().is_nan() => None,
-                0x2A if v.as_f32() == 0.0 => Some((0x2A, 0)),
-                tag => Some((tag, v.data)),
-            }
-        }
         let mut remaining = HashMap::<(u8, u32), usize>::with_capacity(rhs.len());
         for &value in rhs {
             if let Some(key) = equality_key(value) {
@@ -606,6 +618,26 @@ impl Vm<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_membership_matches_value_equality_for_mixed_keys() {
+        let pool = [Val::null(), Val { tag: 0, data: 17 },
+            Val::num(0.0), Val::num(-0.0), Val::num(1.0),
+            Val::num(f32::NAN), Val::num(f32::from_bits(0x7fc00001)),
+            Val { tag: 0x29, data: 1 }, Val { tag: 0x29, data: 2 },
+            Val { tag: 0x06, data: 1 }, Val { tag: 0x28, data: 1 }];
+        for length in [0, 1, 63, 64, 128] {
+            let old: Vec<_> = pool.into_iter().cycle().take(length).collect();
+            for offset in 0..pool.len() {
+                let new: Vec<_> = pool[offset..].iter().copied().cycle().take(length).collect();
+                let expected: Vec<_> = old.iter().filter(|value|
+                    !new.iter().any(|item| val_eq(item, value))).copied().collect();
+                let actual = disappeared_keys(&old, &new);
+                assert_eq!(actual.iter().map(|v| (v.tag, v.data)).collect::<Vec<_>>(),
+                    expected.iter().map(|v| (v.tag, v.data)).collect::<Vec<_>>());
+            }
+        }
+    }
 
     #[test]
     fn numbers_order_by_value() {
