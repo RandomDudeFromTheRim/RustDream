@@ -1304,7 +1304,7 @@ impl<'a> Vm<'a> {
                 0x13b => {
                     // `filter()` builds its named-argument list just before this opcode.
                     let args = stack.pop().unwrap_or_else(Val::null);
-                    stack.push(self.make_filter(f, args));
+                    stack.push(self.make_filter(f, args)?);
                 }
                 0x13c => {
                     let v = *stack.last().unwrap_or(&Val::null());
@@ -5915,6 +5915,9 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
+        if let Var::Field(id) = var && self.is_filter(f.cache.get()) {
+            return self.filter_write(f, f.cache.get(), id, value);
+        }
         // An image a client shows sends 0x0035 when a visual var changes.
         let image_write = self.image_write_watch(f, &var);
         self.assign_resolved(f, var, value, depth)?;
@@ -6102,6 +6105,9 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if let Var::Field(id) = *var && self.is_filter(f.cache.get()) {
+            return self.filter_read(f, f.cache.get(), id);
+        }
         if is_typepath_list_default(f.cache.get()) {
             match var {
                 Var::CacheIndex => return Err("cannot read from list".into()),

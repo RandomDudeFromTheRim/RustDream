@@ -26,6 +26,18 @@ const TYPES: &[&str] = &[
     "motion_blur", "outline", "radial_blur", "rays", "ripple", "wave",
 ];
 
+fn has_parameter(kind: &str, name: &str) -> bool {
+    if defaults(kind).iter().any(|(field, _)| *field == name) {
+        return true;
+    }
+    match kind {
+        "alpha" | "displace" => matches!(name, "icon" | "render_source" | "flags"),
+        "color" | "rays" => name == "color",
+        "layer" => matches!(name, "icon" | "render_source" | "color" | "transform"),
+        _ => false,
+    }
+}
+
 /// A default parameter value.
 enum Default {
     Num(f32),
@@ -191,6 +203,90 @@ pub(crate) fn note_filters_changed(f: &Frame, owner: u32) {
 }
 
 impl Vm<'_> {
+    fn filter_matrix(&self, f: &Frame, value: Val) -> [f32; 20] {
+        use crate::net::appearance::{color_matrix, ColorValue, MatrixEntry};
+        let diagonal = |rgba: [u8; 4]| {
+            let mut matrix = [0.0; 20];
+            for (i, channel) in rgba.into_iter().enumerate() {
+                matrix[i * 5] = f32::from(channel) / 255.0;
+            }
+            matrix
+        };
+        let parsed_color = |value: Val| super::colors::parse(&self.string_of(value.data)).map(|(rgb, alpha)| {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            ([r, g, b], alpha)
+        });
+        if value.tag == 0x06 {
+            return parsed_color(value).map_or_else(|| diagonal([255; 4]), |(rgb, alpha)| {
+                diagonal([rgb[0], rgb[1], rgb[2], alpha.unwrap_or(255)])
+            });
+        }
+        if value.tag == 0x28 {
+            let entries: Vec<_> = f.list_items(value.data).into_iter().map(|value| match value.tag {
+                0x2a => MatrixEntry::Num(value.as_f32()),
+                0x06 => MatrixEntry::Color(parsed_color(value)),
+                0x28 => MatrixEntry::Row(f.list_items(value.data).iter().map(Val::as_f32).collect()),
+                _ => MatrixEntry::Other,
+            }).collect();
+            return match color_matrix(&entries, [255; 4]) {
+                Some(ColorValue::Matrix(matrix)) => matrix,
+                Some(ColorValue::Plain(rgba)) => diagonal(rgba),
+                None => diagonal([255; 4]),
+            };
+        }
+        diagonal([255; 4])
+    }
+
+    fn filter_parameter(&self, f: &Frame, kind: &str, name: &str, value: Val) -> Result<Val, String> {
+        if name == "color" && matches!(kind, "color" | "rays" | "layer") {
+            let matrix = self.filter_matrix(f, value);
+            return Ok(Val { tag: 0x28, data: f.push_list(matrix.into_iter().map(Val::num).collect()) });
+        }
+        if name == "color" {
+            let text = if value.tag == 0 { "#ffffff".to_owned() } else { self.string_of(value.data) };
+            if value.tag != 0 && value.tag != 0x06 || super::colors::parse(&text).is_none() {
+                return Err("bad color".into());
+            }
+            let (text, _) = bloom_colour(&text, None);
+            return Ok(Val { tag: 0x06, data: self.alloc_string(text) });
+        }
+        if name == "transform" {
+            return Ok(self.matrix_components(f, value).and_then(|m| self.new_matrix(f, m)).unwrap_or_else(Val::null));
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn filter_read(&self, f: &Frame, filter: Val, id: u32) -> Result<Val, String> {
+        let name = self.string_of(id);
+        let kind = self.filter_type_name(filter);
+        if !matches!(name.as_str(), "type" | "name") && !has_parameter(&kind, &name) {
+            return Err(format!("filter argument {name} not found\n"));
+        }
+        let value = self.field_by_name(filter, &name).unwrap_or_else(Val::null);
+        if name == "color" && matches!(kind.as_str(), "color" | "rays" | "layer") {
+            let matrix = self.filter_matrix(f, value);
+            return Ok(Val { tag: 0x28, data: f.push_list(matrix.into_iter().map(Val::num).collect()) });
+        }
+        if name == "transform" {
+            let matrix = self.matrix_components(f, value).unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            return self.new_matrix(f, matrix).ok_or_else(|| "bad matrix".to_owned());
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn filter_write(&self, f: &Frame, filter: Val, id: u32, value: Val) -> Result<(), String> {
+        let name = self.string_of(id);
+        let kind = self.filter_type_name(filter);
+        if name == "type" || name != "name" && !has_parameter(&kind, &name) {
+            return Err(format!("filter argument {name} not found\n"));
+        }
+        let value = self.filter_parameter(f, &kind, &name, value)?;
+        let old = f.objects.borrow_mut()[filter.data as usize].fields.insert(id, value);
+        after_var_write(f, filter.data, id, old != Some(value));
+        if name == "name" { return Err(format!("filter argument {name} not found\n")); }
+        Ok(())
+    }
+
     /// Whether `var` is the `filters` var of an atom or image-family object.
     pub(crate) fn is_filters_var(&self, f: &Frame, var: &Var) -> bool {
         let Var::Field(id) = *var else { return false };
@@ -238,9 +334,9 @@ impl Vm<'_> {
 
     /// `filter(type = ..., param = ...)` from its named-argument list. Every
     /// slot the type has is filled: the given value or the engine default.
-    pub(crate) fn make_filter(&self, f: &Frame, args: Val) -> Val {
+    pub(crate) fn make_filter(&self, f: &Frame, args: Val) -> Result<Val, String> {
         if args.tag != 0x28 {
-            return Val::null();
+            return Ok(Val::null());
         }
         let mut params: Vec<(u32, Val)> = Vec::new();
         let mut kind = None;
@@ -262,8 +358,15 @@ impl Vm<'_> {
             }
         }
         let Some(kind) = kind.filter(|k| TYPES.contains(&k.as_str())) else {
-            return Val::null();
+            return Ok(Val::null());
         };
+        for (id, value) in &mut params {
+            let name = self.string_of(*id);
+            if name != "type" && name != "name" && !has_parameter(&kind, &name) {
+                return Err(format!("filter argument {name} not found\n"));
+            }
+            *value = self.filter_parameter(f, &kind, &name, *value)?;
+        }
         for (name, default) in defaults(&kind) {
             let id = self.alloc_string((*name).to_owned());
             if params.iter().any(|(k, _)| *k == id) {
@@ -291,7 +394,7 @@ impl Vm<'_> {
             let current = self.field_by_name(filter, "threshold").unwrap_or(Val::null());
             self.set_bloom_pair(f, filter, current, alpha);
         }
-        filter
+        Ok(filter)
     }
 
     /// Store bloom's `threshold` colour and `alpha` after a write to either:
