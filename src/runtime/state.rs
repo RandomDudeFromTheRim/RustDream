@@ -1651,6 +1651,34 @@ pub(crate) enum Fields {
     Dense(Vec<(u32, Val)>),
 }
 
+pub(crate) struct FieldEntries<'a> {
+    fields: &'a Fields,
+    index: usize,
+}
+
+impl Iterator for FieldEntries<'_> {
+    type Item = (u32, Val);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = match self.fields {
+            Fields::Inline { ids, values, len } if self.index < *len as usize =>
+                Some((ids[self.index], values[self.index])),
+            Fields::Inline { .. } => None,
+            Fields::Dense(entries) => entries.get(self.index).copied(),
+        };
+        self.index += usize::from(item.is_some());
+        item
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.fields.len() - self.index;
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for FieldEntries<'_> {}
+impl std::iter::FusedIterator for FieldEntries<'_> {}
+
 impl Default for Fields {
     fn default() -> Self {
         Fields::Inline { ids: [0; INLINE_FIELDS], values: [Val::null(); INLINE_FIELDS], len: 0 }
@@ -1663,13 +1691,8 @@ impl Fields {
     }
 
     /// `(field id, value)` pairs in id order.
-    pub(crate) fn entries(&self) -> Box<dyn Iterator<Item = (u32, Val)> + '_> {
-        match self {
-            Fields::Inline { ids, values, len } => {
-                Box::new(ids[..*len as usize].iter().copied().zip(values[..*len as usize].iter().copied()))
-            }
-            Fields::Dense(entries) => Box::new(entries.iter().copied()),
-        }
+    pub(crate) fn entries(&self) -> FieldEntries<'_> {
+        FieldEntries { fields: self, index: 0 }
     }
 
     pub(crate) fn get(&self, id: &u32) -> Option<&Val> {
@@ -2432,6 +2455,28 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_entries_preserve_sorted_order_and_exhaustion() {
+        for count in 0..10 {
+            let mut fields = Fields::default();
+            for id in (0..count).rev() {
+                fields.insert(id, Val::num(id as f32));
+            }
+            let mut entries = fields.entries();
+            for id in 0..count {
+                assert_eq!(entries.len(), (count - id) as usize);
+                let (key, value) = entries.next().unwrap();
+                assert_eq!(key, id);
+                assert_eq!(value.as_f32(), id as f32);
+            }
+            assert_eq!(entries.len(), 0);
+            assert!(entries.next().is_none());
+            assert!(entries.next().is_none());
+            fields.clear();
+            assert!(fields.entries().next().is_none());
+        }
+    }
 
     #[test]
     fn world_timeofday_is_deciseconds_since_midnight() {
