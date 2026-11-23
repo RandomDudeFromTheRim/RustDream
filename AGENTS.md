@@ -65,6 +65,10 @@ baseline builds, edit specs, profiler) and every runtime debug switch.
   captures. GUI tests run on a hidden desktop (`tests/live/DesktopDriver.cs`); child
   processes start with no window (`tools/scripts/winproc.py`); `tests/live/window_watch.ps1`
   verifies a tool shows nothing. If a test truly needs the real screen, ask first.
+- **Ask the user to look.** For a visual check (is the mob drawn, does the HUD look right),
+  ask permission to open a visible DreamSeeker on a server you started and say what to look
+  at. It takes them seconds; hidden-desktop screenshots and captures take agents minutes. The
+  hidden kit is for automated regression runs.
 
 ### Running things from an agent's tools (Windows)
 
@@ -141,6 +145,13 @@ The first suite run after that regenerates everything from dd.exe.
 Source says what a function does in general, docs what it is supposed to do, a probe what
 it does for one input. Rules come from the source; probes confirm them
 (`docs/FAITHFULNESS.md`).
+
+**Source code is always the primary source.** Probes of any kind (dd.exe probes, live
+DreamSeeker runs, wire captures, screenshot diffs) are tests: they catch regressions and
+bugs that can't be found in the code. They take a long time, so run one only with a good
+reason, never to find out how something behaves while the source is on disk. Diagnose a bug
+from the decompilation and rustyond's code; run the relevant regression checks once, after
+the fix. A brief for a subagent says this too.
 
 1. **The byond-re decompilation** gives the rule: every case, default and gate. Read each
    function with `python tools/decomp.py get <addr|name>` in `..\byond-re` (it annotates the
