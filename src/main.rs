@@ -556,15 +556,13 @@ fn dispatch_moves(
 /// mob during setup (observer, human, ghost, respawn), and without a fresh
 /// `0x0026` + `0x0009` pair DreamSeeker keeps showing the lobby mob in right
 /// click menus, VV and admin href sources even though the viewport follows the
-/// new body.
+/// new body. The body is interned before publication: a changed live look must
+/// get a new appid, not overwrite the boot id the client already cached.
 fn sync_player_identities(
     vm: &Vm<'_>,
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
-    let Some(boot_appid) = server.world().map(|world| world.player.appid) else {
-        return;
-    };
     for (connection, client_id) in server.active_vm_clients() {
         let client = Val::object(client_id);
         let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
@@ -573,17 +571,16 @@ fn sync_player_identities(
         let dir = vm.field_by_name(mob, "dir")
             .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
         // A step already published this connection's own stepped appearance.
-        // Rebuilding at the boot id on every tick would send a second `0x0026`
-        // and rebind `0x0009` to the unstepped look, cancelling the turn. When
-        // the same mob is still bound, refresh its current identity in place.
-        let (appid, moved) = match server.client_identity_for(connection, mob.data) {
-            Some((appid, old_dir, flagged)) => (appid, old_dir != dir || flagged),
-            None => (boot_appid, false),
-        };
-        let Some(body) = server.own_mob_body(vm, resources, mob.data, appid, dir, moved) else {
+        // Rebuilding on every tick would send a second `0x0026` and rebind
+        // `0x0009` to the unstepped look, cancelling the turn. When the same mob
+        // is still bound, refresh its current identity with the same body check
+        // the appearance tree uses.
+        let moved = server.client_identity_for(connection, mob.data)
+            .is_some_and(|(_, old_dir, flagged)| old_dir != dir || flagged);
+        let Some(body) = server.own_mob_body(vm, resources, mob.data, 0, dir, moved) else {
             continue;
         };
-        server.set_player_identity(connection, mob.data, appid, &body);
+        server.set_live_player_identity(connection, mob.data, body);
     }
 }
 
@@ -3869,7 +3866,15 @@ fn run() {
                         }
                     }
                     let ready = commands.take_ready();
+                    let ran_commands = !ready.is_empty();
                     run_commands(&vm, &mut server, &wire_resources, ready);
+                    // An instant verb can replace `client.mob` between ticks.
+                    // Refresh before the next network poll so its `0x0009` and
+                    // appearance requests name the new appid, not the one the
+                    // last tick cached.
+                    if ran_commands {
+                        sync_client_views(&vm, &mut server, &wire_resources);
+                    }
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);

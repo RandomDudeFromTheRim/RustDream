@@ -1748,10 +1748,6 @@ impl Server {
         Some((id, body))
     }
 
-    pub fn world(&self) -> Option<&WireWorld> {
-        self.world.as_ref()
-    }
-
     /// Bound address, useful when `config.listen` uses port 0.
     #[cfg(test)]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -1883,10 +1879,10 @@ impl Server {
 
     /// Refresh the desktop's self/player record after `client.mob` changes.
     ///
-    /// `appid` is the current snapshot's player appid, which its inview record
-    /// already names. Refreshing that record in place avoids a duplicate self
-    /// atom; `0x0009` then points DreamSeeker's context menu and `usr` at the
-    /// new mob's name, icon and verbs.
+    /// `appid` is the appearance this connection will bind with `0x0009`. Before
+    /// the world burst, stage the new identity only: the burst publishes the body
+    /// and binding after `0x0071` establishes the self ref. Sending them earlier
+    /// would give one appid two different bodies when the burst renames it.
     pub fn set_player_identity(
         &mut self,
         connection: u64,
@@ -1905,17 +1901,82 @@ impl Server {
         {
             return false;
         }
-        if let Some(world) = self.world.as_ref() {
-            c.send_appearance(world, body);
-        } else {
-            c.send(S2C_APPEARANCE, body);
+        if c.sent_refresh {
+            if let Some(world) = self.world.as_ref() {
+                c.send_appearance(world, body);
+            } else {
+                c.send(S2C_APPEARANCE, body);
+            }
+            c.send(S2C_REFBIND, &WireWorld::refbind_body(c.self_rec.reference, appid));
+            c.sent_appids.insert(appid);
         }
-        c.send(S2C_REFBIND, &WireWorld::refbind_body(c.self_rec.reference, appid));
-        c.sent_appids.insert(appid);
         c.identity_mob = Some(mob);
         c.identity_appid = Some(appid);
         c.identity_body = Some(body.to_vec());
         true
+    }
+
+    /// Intern `probe` (built with id 0) as this connection's next identity body.
+    ///
+    /// Shared by the tick refresh and the movement path: both keep the id
+    /// already bound when the look is unchanged, and otherwise intern a body,
+    /// release the old user count and invalidate recycled ids on every link.
+    fn intern_identity_body(&mut self, idx: usize, probe: Vec<u8>) -> Option<(u32, Vec<u8>)> {
+        if probe.len() < 4 {
+            return None;
+        }
+        let previous = self.clients.get(idx)?.identity_appid;
+        let previous_body = self.clients.get(idx)?.identity_body.clone();
+        // DD's appearance tree interns by body, not by mob or direction.
+        let unchanged = previous.filter(|_| {
+            previous_body.as_deref().is_some_and(|body| body.len() >= 4 && body[4..] == probe[4..])
+        });
+        let (appid, body, recycled) = if let Some(old) = unchanged {
+            let mut body = probe;
+            body[..4].copy_from_slice(&old.to_le_bytes());
+            (old, body, false)
+        } else {
+            self.world.as_mut()?.intern_appearance(probe)
+        };
+        let released = previous.filter(|old| *old != appid);
+        if let Some(old) = released {
+            if let Some(world) = self.world.as_mut() {
+                world.release_appearance(old);
+            }
+            // Other links may still hold this id legitimately. Only the link
+            // changing identity must forget it; a recycled id is handled below.
+            if let Some(c) = self.clients.get_mut(idx) {
+                c.sent_appids.remove(&old);
+            }
+        }
+        if recycled {
+            // The id may still carry its former body on other links.
+            for c in &mut self.clients {
+                c.sent_appids.remove(&appid);
+            }
+        }
+        Some((appid, body))
+    }
+
+    /// Intern a live own-mob appearance and publish it as this client's identity.
+    ///
+    /// The boot snapshot's player appid is a permanent id whose body is already
+    /// in every client's appearance tree. A live `client.mob` whose overlays,
+    /// icon or name differ is a different appearance: DD interns a new id rather
+    /// than rewriting the boot id, because a link sends each appid only once and
+    /// DreamSeeker keeps the body it first bound to. Reusing the boot id left
+    /// clothes and hair hidden until a direction change happened to intern a
+    /// fresh look.
+    pub fn set_live_player_identity(
+        &mut self,
+        connection: u64,
+        mob: u32,
+        body: Vec<u8>,
+    ) -> Option<u32> {
+        let idx = self.clients.iter().position(|c| c.conn_id == connection)?;
+        let (appid, body) = self.intern_identity_body(idx, body)?;
+        self.set_player_identity(connection, mob, appid, &body);
+        Some(appid)
     }
 
     /// The mob-table record a connection uses for its own mob. The boot
@@ -2490,6 +2551,13 @@ impl Server {
         // client sees EOF, no message. (s2c 0x001e is the world-reboot frame,
         // which makes DreamSeeker reconnect.)
         let mut client = self.clients.remove(i);
+        // A live identity owns one user count on its interned appid. Mirror the
+        // socket-disconnect path so a DM kick does not pin the body forever.
+        if let Some(world) = self.world.as_mut() {
+            if let Some(appid) = client.identity_appid {
+                world.release_appearance(appid);
+            }
+        }
         let _ = client.flush();
         let _ = client.stream.shutdown(std::net::Shutdown::Both);
         eprintln!("[net] kicked {} ({:?})", client.addr, client.connected.elapsed());
@@ -3497,6 +3565,14 @@ impl Server {
 
         for i in removal_order(closed) {
             let c = self.clients.remove(i);
+            if let Some(world) = self.world.as_mut() {
+                // A live identity owns one user count on its interned id. Other
+                // clients may still use the same look, so release rather than
+                // removing the body directly.
+                if let Some(appid) = c.identity_appid {
+                    world.release_appearance(appid);
+                }
+            }
             if let Some(object) = c.vm_client {
                 self.closed_clients.push(object);
             }
@@ -3806,6 +3882,10 @@ impl Server {
         let mut inview_items = map_items.clone();
         inview_items.extend(hud_objects.iter());
         let display_key = c.display_key.clone();
+        // A live identity has its own interned appid and body. The boot player's
+        // id is only a placeholder for connections whose VM mob is not bound.
+        let identity_appid = c.identity_appid.unwrap_or(player_appid);
+        let identity_body = c.identity_body.clone();
 
         c.sent_refresh = true;
         c.pending_world = false;
@@ -3838,12 +3918,18 @@ impl Server {
         c.skin_installed();
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
-        if let Some(body) = c.identity_body.as_deref().or_else(|| snapshot.appearance_body(player_appid)) {
-            let body = WireWorld::appearance_with_name(body, &display_key);
-            c.send_appearance(snapshot, &body);
-            c.sent_appids.insert(player_appid);
+        let named_boot_body = if identity_body.is_none() {
+            snapshot.appearance_body(player_appid)
+                .map(|body| WireWorld::appearance_with_name(body, &display_key))
+        } else {
+            None
+        };
+        let player_body = identity_body.as_deref().or(named_boot_body.as_deref());
+        if let Some(body) = player_body {
+            c.send_appearance(snapshot, body);
+            c.sent_appids.insert(identity_appid);
         }
-        c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, player_appid));
+        c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, identity_appid));
         if let Some(body) = snapshot.appearance_body(client_appid) {
             c.send(S2C_APPEARANCE, body);
             c.sent_appids.insert(client_appid);
@@ -3892,7 +3978,7 @@ impl Server {
         let delta = VisionDelta { bounds: true, ..c.take_vision(&eye) };
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_for(x, y, z, dir, true, viewport, &eye, me, &delta, snapshot.base_appid),
+            &snapshot.worldstate_for(x, y, z, dir, true, viewport, &eye, me, &delta, identity_appid),
         );
         // The boot `0x0008` header and this frame both carry the origin.
         c.view_origin_sent = (0, 0);
@@ -3900,7 +3986,7 @@ impl Server {
         // Other mobs live in the mob table, which only `0x0007` addresses; send
         // them once the client's own eye frame has gone out.
         c.send_frames(mob_frames);
-        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, player_appid, snapshot.turf_stat_ref(x, y, z)));
+        c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, identity_appid, snapshot.turf_stat_ref(x, y, z)));
         // One line per connection: the point from which the client has the map,
         // which tests wait for before sending input (tests/live).
         eprintln!("[net] world burst sent to {}", c.addr);
@@ -4012,38 +4098,13 @@ impl Server {
         let Some(probe) = self.own_mob_body(vm, resources, mob, 0, dir, moved) else {
             return;
         };
-        let previous = self.clients[idx].identity_appid;
-        let previous_body = self.clients[idx].identity_body.clone();
-        let Some(world) = self.world.as_mut() else { return };
         // `Atom_SetDir` does not intern when the appearance is unchanged (the
-        // first step in the boot direction). Keep that appid rather than
-        // allocating a second, identical look under a new id.
-        let unchanged = previous.filter(|_| {
-            previous_body.as_deref().is_some_and(|body| body.len() >= 4 && body[4..] == probe[4..])
-        });
-        let (appid, body, recycled) = if let Some(old) = unchanged {
-            let mut body = probe;
-            body[..4].copy_from_slice(&old.to_le_bytes());
-            (old, body, false)
-        } else {
-            world.intern_appearance(probe)
+        // first step in the boot direction). `intern_identity_body` keeps that
+        // appid rather than allocating a second, identical look under a new id,
+        // and drops the replaced body's user count on a real turn.
+        let Some((appid, body)) = self.intern_identity_body(idx, probe) else {
+            return;
         };
-        // The stepped body replaces this connection's previous identity. Drop
-        // that user count so a sequence of turns does not pin every old look.
-        let released = previous.filter(|old| *old != appid);
-        if let Some(old) = released {
-            world.release_appearance(old);
-        }
-        if recycled {
-            // The id may still be cached under the body it had before. Every
-            // client must fetch the new body again before a record names it.
-            for c in &mut self.clients {
-                c.sent_appids.remove(&appid);
-            }
-        }
-        if let Some(old) = released {
-            self.invalidate_appid(old);
-        }
         let c = &mut self.clients[idx];
         c.identity_mob = Some(mob);
         c.identity_appid = Some(appid);
@@ -4654,6 +4715,107 @@ mod tests {
         c.identity_body = Some(body);
         assert_eq!(server.client_identity_for(conn, 77), Some((123, 4, true)));
         assert_eq!(server.client_identity_for(conn, 78), None);
+    }
+
+    #[test]
+    fn live_identity_is_interned_and_bound() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        let boot_appid = world.player.appid;
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+
+        // MockClient may release its burst during login or defer it until a mob
+        // is bound. Either way the live identity must be published under a new
+        // appid and every self binding must name that id.
+        let need_burst = !server.clients[0].sent_refresh;
+        if !need_burst {
+            let _ = a.read_until(S2C_STAT_PANEL);
+        }
+        let body = layered_body(0, "live character", vec![], vec![]);
+        let appid = server.set_live_player_identity(conn, 900, body).unwrap();
+        assert_ne!(appid, boot_appid, "a live look must not overwrite the boot id");
+        if need_burst {
+            assert!(server.bind_target(conn,
+                ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0) },
+                None));
+        }
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_REFBIND);
+        let ids: Vec<u32> = appearances(&frames).into_iter().map(|(id, _)| id).collect();
+        assert!(ids.contains(&appid));
+        assert!(!ids.contains(&boot_appid), "the boot body must not be republished as the player");
+        let binds: Vec<u32> = frames.iter()
+            .filter(|(t, _)| *t == S2C_REFBIND)
+            .map(|(_, b)| le32(&b[4..]).unwrap())
+            .collect();
+        assert!(!binds.is_empty());
+        assert!(binds.iter().all(|id| *id == appid), "every self binding must use the live id");
+        assert_eq!(server.clients[0].identity_appid, Some(appid));
+    }
+
+    #[test]
+    fn live_identity_change_releases_old_appid_and_rebinds() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0) };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+
+        let first = server.set_live_player_identity(conn, 900,
+            layered_body(0, "first look", vec![], vec![])).unwrap();
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_REFBIND);
+        assert!(appearances(&frames).iter().any(|(id, _)| *id == first));
+        assert!(frames.iter()
+            .filter(|(t, _)| *t == S2C_REFBIND)
+            .all(|(_, b)| le32(&b[4..]) == Some(first)));
+        assert!(server.clients[0].sent_appids.contains(&first));
+
+        let second = server.set_live_player_identity(conn, 900,
+            layered_body(0, "second look", vec![], vec![])).unwrap();
+        assert_ne!(second, first);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_REFBIND);
+        assert!(appearances(&frames).iter().any(|(id, _)| *id == second));
+        assert!(frames.iter()
+            .filter(|(t, _)| *t == S2C_REFBIND)
+            .all(|(_, b)| le32(&b[4..]) == Some(second)));
+        assert!(!server.clients[0].sent_appids.contains(&first));
+        assert!(server.clients[0].sent_appids.contains(&second));
+        assert!(server.world.as_ref().unwrap().appearance_body(first).is_none());
+    }
+
+    #[test]
+    fn vm_kick_releases_the_live_identity() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let _a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        assert!(server.bind_vm_client(conn, 77));
+        let appid = server.set_live_player_identity(conn, 900,
+            layered_body(0, "kicked look", vec![], vec![])).unwrap();
+        assert!(server.world.as_ref().unwrap().appearance_body(appid).is_some());
+        assert!(server.disconnect_vm_client(77));
+        assert!(server.world.as_ref().unwrap().appearance_body(appid).is_none());
     }
 
     #[test]

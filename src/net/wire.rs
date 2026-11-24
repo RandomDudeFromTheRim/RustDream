@@ -157,7 +157,9 @@ pub struct WireWorld {
     /// single-client captures use for the self record. Live clients bind their
     /// own `client.mob` and carry its ref in their `SelfRec`.
     pub player: WireObject,
-    /// The player's base appearance, used by the initial `0x0007`.
+    /// The boot preview's appearance. Live frames name each client's own
+    /// identity appid instead; this stays with the captured scene for tests.
+    #[allow(dead_code)]
     pub base_appid: u32,
     /// Player appearance id for each of the four BYOND directions.
     pub player_apps: HashMap<u8, u32>,
@@ -2310,6 +2312,14 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         builder.appearances.iter().map(|(id, _)| *id).chain([client_appid, player_appid]),
     );
     let appearances: BTreeMap<u32, Vec<u8>> = builder.appearances.into_iter().collect();
+    // DD interns every published appearance, including the boot snapshot's.
+    // Register their bodies so a live look identical to one of them reuses its
+    // id instead of allocating a second appid for the same bytes.
+    for (&id, body) in &appearances {
+        if body.len() >= 4 {
+            appids.remember(id, body[4..].to_vec());
+        }
+    }
 
     WireWorld {
         width,
@@ -3689,7 +3699,8 @@ impl WireWorld {
     /// `0x0007` for one live client: its own mob record is `me`, the ref and key
     /// that client's `client.mob` holds in the mob table. `self_appid` is that
     /// client's own-mob appearance, which may differ from another client's for
-    /// the same dir; the initial frame ignores it and uses the boot appid.
+    /// the same dir. The initial frame names it too: a live identity has its own
+    /// interned appid, while the boot appid is only the caller's fallback.
     pub fn worldstate_for(
         &self,
         x: u16,
@@ -3803,9 +3814,8 @@ impl WireWorld {
         delta: &VisionDelta,
         self_appid: u32,
     ) -> Vec<u8> {
-        // The initial frame carries the player's boot appearance; later frames
-        // carry the caller's own interned identity appid for this connection.
-        let appid = if initial { self.base_appid } else { self_appid };
+        // Every frame names the caller's own identity appid. The boot snapshot's
+        // id is only a fallback chosen before a live identity is available.
         let mut w = Writer::with_capacity(if initial { 128 } else { 77 });
         // Flag bits: 0x02 X axis, 0x04 Y axis, 0x06 eye block, 0x20 sight,
         // 0x40 DM value, 0x80 vision sub-block. The initial frame also carries
@@ -3882,7 +3892,7 @@ impl WireWorld {
                 0 => { w.u16le(x).u16le(y).u16le(z); }
                 1 => { w.u32le(0xffff); }
                 2 => { w.u8(dir); }
-                _ => { w.u32le(appid); }
+                _ => { w.u32le(self_appid); }
             }
         }
         if initial {
@@ -4688,6 +4698,12 @@ mod tests {
         assert!(a.windows(4).any(|w| w == 100u32.to_le_bytes()));
         assert!(b.windows(4).any(|w| w == 200u32.to_le_bytes()));
         assert!(!b.windows(4).any(|w| w == 100u32.to_le_bytes()));
+        // A fresh link's 0x0007 must bind the same live id as its 0x0009 and
+        // 0x0026; falling back to the boot id here showed the cached overlays.
+        let initial = world.worldstate_for(4, 5, 0, DIR_EAST, true, view, &eye, me,
+            &WireWorld::test_delta(&eye, true), 300);
+        assert!(initial.windows(4).any(|w| w == 300u32.to_le_bytes()));
+        assert!(!initial.windows(4).any(|w| w == world.base_appid.to_le_bytes()));
     }
 
     #[test]
