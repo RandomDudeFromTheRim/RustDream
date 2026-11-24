@@ -3769,6 +3769,10 @@ fn run() {
                         }
                     }
                     for login in admitted {
+                        // The world's timing frame belongs to the head of the
+                        // login data, not to the delayed mob-bound burst: TG's
+                        // /client/New can set client.fps before its mob exists.
+                        server.send_initial_timing(login.connection);
                         let started_client = start_client(&vm, &login);
                         let new_slept = vm.suspended.replace(false);
                         if let Some(client_id) = started_client {

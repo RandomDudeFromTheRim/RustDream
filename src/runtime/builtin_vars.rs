@@ -28,8 +28,31 @@ fn is_rule_var(name: &str) -> bool {
             | "movement_mode" | "tick_usage" | "map_cpu" | "type" | "verbs" | "address" | "gender"
             | "vars" | "script" | "inactivity" | "authenticate" | "parent_type" | "virtual_eye"
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
-            | "group" | "vis_contents" | "vis_locs"
+            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag"
     )
+}
+
+/// `client.fps` and `client.tick_lag` both reduce to a client frame duration in
+/// milliseconds in `Client_WriteVar` (10174a70): `1000/fps` or `lag*100`. Zero
+/// and negative values store `0`, which `FUN_101e1f60` replaces with the world
+/// tick at send time.
+fn client_frame_ms(name: &str, value: f32) -> u32 {
+    if name == "fps" {
+        if value == 0.0 { 0 } else { (1000.0 / value).round() as u32 }
+    } else {
+        (value * 100.0).round() as u32
+    }
+}
+
+/// Body of the live `0x0037`: `[world tick ms][client frame ms]`.
+fn client_timing_body(name: &str, value: f32, world_tick_ms: u32) -> Vec<u8> {
+    let frame_ms = match client_frame_ms(name, value) {
+        0 => world_tick_ms,
+        frame_ms => frame_ms,
+    };
+    let mut body = world_tick_ms.to_le_bytes().to_vec();
+    body.extend_from_slice(&frame_ms.to_le_bytes());
+    body
 }
 
 impl Vm<'_> {
@@ -158,6 +181,21 @@ impl Vm<'_> {
                 return Err(error);
             }
         }
+        if is_client && matches!(name, "fps" | "tick_lag") {
+            // `Client_WriteVar` (10174a70) stores `fps` as 1000/fps and
+            // `tick_lag` as lag*100 in the link's client-frame field, then
+            // `FUN_101e1f60` sends a fresh 0x0037: `[world tick ms][client ms]`.
+            // Both are writable and still stored as ordinary DM fields; only
+            // the client's repaint/glide rate changes. This matters on TG,
+            // where /client/New applies the 100-fps preference.
+            let body = client_timing_body(name, value.as_f32(), crate::net::wire::tick_ms(self));
+            self.outbound.borrow_mut().push(Outbound::Frame {
+                clients: vec![owner.data],
+                typ: 0x0037,
+                body,
+            });
+            return Ok(false);
+        }
         if owner.tag != 0x29 {
             return Ok(false);
         }
@@ -201,5 +239,39 @@ impl Vm<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{client_frame_ms, client_timing_body, is_rule_var};
+
+    #[test]
+    fn client_timing_vars_reach_the_builtin_write_hook() {
+        assert!(is_rule_var("fps"));
+        assert!(is_rule_var("tick_lag"));
+    }
+
+    #[test]
+    fn client_timing_matches_byond_conversion() {
+        assert_eq!(client_frame_ms("fps", 100.0), 10);
+        assert_eq!(client_frame_ms("fps", 20.0), 50);
+        assert_eq!(client_frame_ms("fps", 0.0), 0);
+        assert_eq!(client_frame_ms("fps", -1.0), 0);
+        assert_eq!(client_frame_ms("tick_lag", 0.5), 50);
+        assert_eq!(client_frame_ms("tick_lag", 1.0), 100);
+        assert_eq!(client_frame_ms("tick_lag", 0.0), 0);
+    }
+
+    #[test]
+    fn a_zero_client_rate_follows_the_world_tick() {
+        // FUN_101e1f60 (101e1f60.c:25-30) stores 0 for a zero/negative rate and
+        // then sends the world's tick value in its place.
+        assert_eq!(client_timing_body("fps", 100.0, 100), [100, 0, 0, 0, 10, 0, 0, 0]);
+        assert_eq!(client_timing_body("fps", 20.0, 100), [100, 0, 0, 0, 50, 0, 0, 0]);
+        assert_eq!(client_timing_body("fps", 0.0, 100), [100, 0, 0, 0, 100, 0, 0, 0]);
+        assert_eq!(client_timing_body("fps", -1.0, 100), [100, 0, 0, 0, 100, 0, 0, 0]);
+        assert_eq!(client_timing_body("tick_lag", 0.5, 100), [100, 0, 0, 0, 50, 0, 0, 0]);
+        assert_eq!(client_timing_body("tick_lag", 0.0, 100), [100, 0, 0, 0, 100, 0, 0, 0]);
     }
 }

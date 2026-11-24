@@ -29,14 +29,14 @@ use crate::runtime::{MapMutation, Val, Vm};
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
 /// the wire but need tens of thousands of client pulls for TG's RSC.
 const RES_CHUNK: usize = 512 * 1024;
-/// Pre-map timing frame: `[tick ms][client frame ms]`. The tick is
-/// `world.tick_lag`; dd.exe sends `[100][100]` for a 10 fps world. The second
-/// frame (`[tick][10]`) was seen in a stock TG capture; without it DreamSeeker
-/// had no repaint interval there and left the map control black, so it is
-/// kept with the tick derived.
-fn init_timing(tick_ms: u32, frame_ms: u32) -> Vec<u8> {
+/// Pre-map timing frame: `[tick ms][client frame ms]`. dd.exe's world settings
+/// send `[100][100]` for a 10 fps world; a live `client.fps` / `client.tick_lag`
+/// write sends the follow-up frame with the client's own rate. The `[tick][10]`
+/// seen in stock TG is exactly its `/client/New` `fps = 100` write, so it must
+/// come from the VM hook rather than be hardcoded here.
+fn init_timing(tick_ms: u32) -> Vec<u8> {
     let mut out = tick_ms.to_le_bytes().to_vec();
-    out.extend_from_slice(&frame_ms.to_le_bytes());
+    out.extend_from_slice(&tick_ms.to_le_bytes());
     out
 }
 /// Stock DreamSeeker holds a skin-dependent winget for up to three seconds and
@@ -340,6 +340,10 @@ struct Client {
     res_listed: bool,
     transfers: HashMap<u32, Transfer>,
     sent_refresh: bool,
+    /// The world's initial `0x0037` has gone out. This can precede the world
+    /// burst: a sleeping `/client/New` may set `client.fps` before its mob is
+    /// bound, and that write's frame must not overtake the world's timing.
+    timing_sent: bool,
     vm_bound: bool,
     /// The generated `client.screen` HUD for this connection, if any.
     hud: Option<WireHud>,
@@ -469,6 +473,7 @@ impl Client {
             res_listed: false,
             transfers: HashMap::new(),
             sent_refresh: false,
+            timing_sent: false,
             vm_bound: false,
             hud: None,
             hud_sent: false,
@@ -3601,6 +3606,28 @@ impl Server {
         }
     }
 
+    /// Send the world's initial timing frame when a login is admitted.
+    ///
+    /// DD puts `[tick][tick]` at the head of the login data. Waiting for the
+    /// mob-bound world burst to release it let a `client.fps` write from a
+    /// sleeping TG `/client/New` overtake it, which left the client applying a
+    /// 10 ms repaint interval before it knew the world's 50 ms tick.
+    pub fn send_initial_timing(&mut self, connection: u64) -> bool {
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+            return false;
+        };
+        if self.clients[idx].timing_sent {
+            return true;
+        }
+        let Some(tick_ms) = self.world.as_ref().map(|world| world.tick_ms) else {
+            return false;
+        };
+        let c = &mut self.clients[idx];
+        c.send(0x0037, &init_timing(tick_ms));
+        c.timing_sent = true;
+        true
+    }
+
     /// Second half of world init, sent after the client has declared/preloaded
     /// resources (its 0x00b7). Every body is derived from the VM snapshot and
     /// the DMB/RSC data: viewport grids, appearances, the player binding and
@@ -3700,9 +3727,8 @@ impl Server {
         c.player_z = z;
         c.player_dir = dir;
         let me = c.self_rec;
-        // Timing and tile size must precede the viewport grids or DreamSeeker
-        // never starts its repaint timer.
-        c.send(0x0037, &init_timing(snapshot.tick_ms, snapshot.tick_ms));
+        // Timing went out at login admission; tile size must still precede the
+        // viewport grids or DreamSeeker never starts its repaint timer.
         c.send(0x00c8, &tile_size(snapshot.tile_w, snapshot.tile_h, snapshot.map_format));
         c.send(0x003e, &snapshot.bounds_body_with(false, viewport));
         if config.client_script.is_empty() {
@@ -3722,7 +3748,6 @@ impl Server {
         // so the connection cannot hang with a full pending buffer.
         c.skin_installed();
         c.send(0x0072, &world_info(&snapshot.world_name));
-        c.send(0x0037, &init_timing(snapshot.tick_ms, 10));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         if let Some(body) = c.identity_body.as_deref().or_else(|| snapshot.appearance_body(player_appid)) {
             let body = WireWorld::appearance_with_name(body, &display_key);

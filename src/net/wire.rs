@@ -1830,7 +1830,10 @@ impl<'a, 'b> Builder<'a, 'b> {
 }
 
 /// `world.tick_lag` (deciseconds) as whole milliseconds.
-fn tick_ms(vm: &Vm<'_>) -> u32 {
+///
+/// Also used by a live `client.fps` / `client.tick_lag` write: dd.exe's
+/// `FUN_101e1f60` puts the current world tick first in the same `0x0037`.
+pub(crate) fn tick_ms(vm: &Vm<'_>) -> u32 {
     let lag = vm.world.tick_lag.get();
     if lag.is_finite() && lag > 0.0 { (lag * 100.0).round().clamp(1.0, 60_000.0) as u32 } else { 50 }
 }
