@@ -273,7 +273,11 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
 - `0x00f0` (animate) is sent for map objs and mobs a client holds, its own mob and its
   screen atoms, and again when one comes into view; turfs, areas, images, `client.color`
   and filters get no frame (`[rustyond] animate(): no 0x00f0 frame ...`, once). The frame
-  is not yet compared with a DD capture or checked on a live client.
+  is not yet compared with a DD capture as a whole. Pixel-only steps keep the movable's
+  pixel offsets in the endpoint `0x0026` bodies, so `from`/`to` appids differ as they do
+  on dd.exe; checked live against dd.exe by
+  `tests/live/check_animation_sequences.py --pixel-only` (the case that makes nullspace
+  `vis_contents` children such as FNF notes move).
 - DD's mob ref numbering and some appearance flag bits differ on the wire (nothing visible).
 - `0x0026` records carry every var-tail field DD sends except mouse pointers. Every
   atom kind's flags word starts from its compiled class word (a turf compiled opaque

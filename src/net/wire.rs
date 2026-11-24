@@ -2310,11 +2310,16 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
 /// screen list, the client's own mob), overlays and underlays included
 /// (ServerSendAppearanceMsg has no gate by kind or record; the screen-list
 /// writer and the mob resync both name the atom's own appearance id). The roles
-/// differ only in how rustyond derives the record's fixed fields.
+/// differ in how rustyond derives the record's fixed fields, and in whether a
+/// movable's pixel offsets belong in the record or its inview entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomRole {
     /// A map turf, area, obj or mob.
     Map,
+    /// One end of an `animate()` step. DD interns the atom's effective appearance
+    /// here, so a movable's pixel offsets stay in the `0x0026` even though its
+    /// ordinary map record carries them in the inview array instead.
+    AnimationStep,
     /// A `client.screen` entry (map_view objects in secondary map controls too).
     Screen,
     /// The client's own mob, facing `dir`.
@@ -2343,6 +2348,22 @@ pub fn map_appearance_body(
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     atom_record_body(vm, resources, object_id, appid, AtomRole::Map, sink)
+}
+
+/// Build the `0x0026` record for one end of an `animate()` step.
+///
+/// Unlike a normal map movable, the effective appearance DD interns for an
+/// animation carries its pixel offsets in the variable tail. Keeping them here
+/// gives the client distinct `from`/`to` appearances to interpolate, including
+/// for nullspace objects reached through `vis_contents`.
+pub fn animation_appearance_body(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object_id: u32,
+    appid: u32,
+    sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
+    atom_record_body(vm, resources, object_id, appid, AtomRole::AnimationStep, sink)
 }
 
 /// The one `0x0026` record builder for atoms: map atoms, screen objects and the
@@ -2379,7 +2400,9 @@ pub fn atom_record_body(
         // sends bit 0. `live_word` then applies the vars set on the instance. A
         // plain `/obj` has no density bit: the compiled word has none, whatever
         // the VM's movable default reads.
-        AtomRole::Map => (template(kind, dir), name_initial(&name), class_flags),
+        AtomRole::Map | AtomRole::AnimationStep => {
+            (template(kind, dir), name_initial(&name), class_flags)
+        }
         AtomRole::Screen => {
             // HUD appearances use the first character of the object name, not
             // the icon state; the controlled screen probe pins this down.
@@ -2415,10 +2438,11 @@ pub fn atom_record_body(
     }
     record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs")).into_iter().map(u32::from).collect();
     fill_live_record(vm, resources, object_id, &mut record);
-    // A map movable's pixel offsets travel in its inview record (the fifth
-    // `0x0008`/`0x0007` array, `pixel_offsets`); the engine sends obj and mob
-    // appearances with the offsets zeroed, or the client would add both.
-    // Turfs and areas keep them in the appearance.
+    // A normal map movable's pixel offsets travel in its inview record (the
+    // fifth `0x0008`/`0x0007` array, `pixel_offsets`); the engine sends obj and
+    // mob map appearances with the offsets zeroed, or the client would add both.
+    // Animation steps use `AnimationStep` instead and keep them in the body;
+    // turfs and areas keep them in every appearance.
     if role == AtomRole::Map && matches!(kind, 0x08 | 0x09) {
         record.vars.pixel = [0; 4];
     }

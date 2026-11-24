@@ -18,7 +18,7 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    eye_state_for_vm, live_object_kind, map_appearance_body,
+    animation_appearance_body, eye_state_for_vm, live_object_kind, map_appearance_body,
     screen_appearance_body, EyeState, LiveOverlays, SelfRec, Viewport,
     VisionDelta, VisionSent, WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
@@ -1412,6 +1412,21 @@ fn map_body_snapshot(
 ) -> Option<Vec<u8>> {
     let mut sink = LiveOverlays::new(world);
     let body = map_appearance_body(vm, resources, object, appid, &mut sink);
+    recycled.append(&mut sink.recycled);
+    body
+}
+
+/// One animation-step endpoint's `0x0026`, with overlay members interned as for
+/// `map_body_snapshot` but with the movable's pixel offsets kept in the body.
+fn animation_body_snapshot(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    world: &mut WireWorld,
+    object: u32,
+    recycled: &mut Vec<u32>,
+) -> Option<Vec<u8>> {
+    let mut sink = LiveOverlays::new(world);
+    let body = animation_appearance_body(vm, resources, object, 0, &mut sink);
     recycled.append(&mut sink.recycled);
     body
 }
@@ -2831,8 +2846,9 @@ impl Server {
     /// current list to every client that started holding an animated object since
     /// the last call. Each new step's before and after appearances are built from the
     /// VM fields recorded at that step: with the HUD builder for a client's screen
-    /// atom, the map builder otherwise. Turfs, areas, images, `client.color` and
-    /// filters are not covered.
+    /// atom, the animation-step builder otherwise. Unlike a normal map record, that
+    /// builder keeps a movable's pixel offsets in the appearance, as DD's effective
+    /// appearance does. Turfs, areas, images, `client.color` and filters are not covered.
     pub fn send_animations(&mut self, vm: &Vm<'_>, updates: Vec<crate::runtime::animate::AnimUpdate>) {
         use super::animate::{AnimInput, AnimStepInput, WireAnimStep};
         let now = vm.world.time.get();
@@ -2860,7 +2876,7 @@ impl Server {
                 let body = if on_hud {
                     screen_body(vm, &config.resources, world, object, &mut fresh)
                 } else {
-                    map_body_snapshot(vm, &config.resources, world, object, 0, &mut fresh)
+                    animation_body_snapshot(vm, &config.resources, world, object, &mut fresh)
                 };
                 if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
                     slot.fields = saved;

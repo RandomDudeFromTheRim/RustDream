@@ -22,6 +22,7 @@
 	var/obj/A = new /obj/marker(locate(8,9,1))
 	var/obj/B = new /obj/marker(locate(10,9,1))
 	var/obj/C = new /obj/marker(locate(9,10,1))
+	var/obj/D = new /obj/marker(locate(9,8,1))
 	spawn(5)
 		animate(A, pixel_x = 4, time = 100)
 		animate(B, pixel_y = 2, time = 100)
@@ -29,4 +30,8 @@
 		animate(C, pixel_x = 4, time = 100)
 		animate(C, pixel_x = 8, time = 1, flags = ANIMATION_PARALLEL|ANIMATION_CONTINUE)
 		animate(alpha = 0, time = 0, flags = ANIMATION_CONTINUE)
+		// A pixel-only step must send two different appearances: DD interns the
+		// effective appearances with pixel_z, not the stripped map-record bodies.
+		D.pixel_z = -40
+		animate(D, pixel_z = 20, time = 37)
 		world.log << "ANIMATION_SEQUENCES: ready"

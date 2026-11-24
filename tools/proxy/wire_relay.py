@@ -8,6 +8,7 @@ data gets its own log: the first one writes <log_path>, later ones
 anything (a port probe) writes no log and takes no number.
 """
 
+import os
 import socket
 import struct
 import sys
@@ -118,6 +119,9 @@ class Connection:
         if self.file is not None:
             self.file.close()
 
+
+if os.path.dirname(log_path):
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
 
 relay = socket.socket()
 relay.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
