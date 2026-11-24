@@ -2438,6 +2438,14 @@ pub fn atom_record_body(
     }
     record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs")).into_iter().map(u32::from).collect();
     fill_live_record(vm, resources, object_id, &mut record);
+    // `hud_number` deliberately falls back to a nonzero DMB default when a live
+    // HUD var reads zero. An animation step's zero is a real endpoint value: DD
+    // derives it from the fields written by animate(), so read those fields
+    // directly and keep an explicit zero in the body.
+    if role == AtomRole::AnimationStep {
+        record.vars.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
+            .map(|name| number_any(vm, object_id, name).map_or(0, clamp_i16));
+    }
     // A normal map movable's pixel offsets travel in its inview record (the
     // fifth `0x0008`/`0x0007` array, `pixel_offsets`); the engine sends obj and
     // mob map appearances with the offsets zeroed, or the client would add both.

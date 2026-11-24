@@ -16,6 +16,11 @@
 	icon = 'live.dmi'
 	icon_state = "box"
 
+// A nonzero class default exposes steps whose endpoint is an explicit zero:
+// the wire body must carry 0, not the compiled default.
+/obj/marker/zero_default
+	pixel_z = 12
+
 /mob/player/Login()
 	..()
 	loc = locate(9,9,1)
@@ -23,6 +28,10 @@
 	var/obj/B = new /obj/marker(locate(10,9,1))
 	var/obj/C = new /obj/marker(locate(9,10,1))
 	var/obj/D = new /obj/marker(locate(9,8,1))
+	var/obj/marker/zero_default/Z = new /obj/marker/zero_default(locate(8,8,1))
+	var/obj/H = new /obj/marker()
+	H.screen_loc = "CENTER"
+	client.screen += H
 	spawn(5)
 		animate(A, pixel_x = 4, time = 100)
 		animate(B, pixel_y = 2, time = 100)
@@ -34,4 +43,11 @@
 		// effective appearances with pixel_z, not the stripped map-record bodies.
 		D.pixel_z = -40
 		animate(D, pixel_z = 20, time = 37)
+		// A screen atom's endpoint keeps screen_loc and the screen word bit,
+		// and still carries its pixel offsets.
+		H.pixel_z = -40
+		animate(H, pixel_z = 20, time = 53)
+		// An explicit zero endpoint must not fall back to the class default.
+		Z.pixel_z = 40
+		animate(Z, pixel_z = 0, time = 67)
 		world.log << "ANIMATION_SEQUENCES: ready"
