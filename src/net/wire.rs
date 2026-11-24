@@ -1385,11 +1385,22 @@ fn fill_live_record(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, record: &m
     v.filters = filters_any(vm, resources, id);
 }
 
+/// `animate_movement` as BYOND packs it into the appearance word
+/// (`Appearance::SetAnimVar`): a saturating float-to-u32, bits 14-15 from
+/// `value - 1`, and bit 10 when the value is zero (NO_STEPS).
+fn animate_movement_bits(value: f32) -> u32 {
+    // `f32 as u32` matches FloatTou4c: negative/NaN become 0 and large values
+    // saturate at u32::MAX. The subtraction wraps before the two-bit mask.
+    let value = value as u32;
+    (u32::from(value == 0) << 10) | ((value.wrapping_sub(1) & 3) << 14)
+}
+
 /// The appearance word bits a live atom's vars change from its compiled class
 /// word: bit 0 from `opacity`, bit 1 from `density`, bits 12-13 from
-/// `mouse_opacity` (stored as value - 1), bits 21-31 from `appearance_flags`
-/// bits 0-10. A var that is not set on the instance keeps `base`, which is the
-/// class word DD compiled into the DMB and already carries the engine defaults.
+/// `mouse_opacity` (stored as value - 1), bit 10 and bits 14-15 from
+/// `animate_movement`, bits 21-31 from `appearance_flags` bits 0-10. A var
+/// that is not set on the instance keeps `base`, which is the class word DD
+/// compiled into the DMB and already carries the engine defaults.
 ///
 /// Reading class defaults here would add bits DD never sends: a plain `/obj`
 /// has no density bit on the wire even though the VM reports the movable
@@ -1405,6 +1416,9 @@ fn live_word(vm: &Vm<'_>, id: u32, base: u32) -> u32 {
     if let Some(mouse) = own_number(vm, id, "mouse_opacity") {
         let encoded = (i32::from(clamp_i8(mouse)) - 1) as u32 & 3;
         word = (word & !0x3000) | (encoded << 12);
+    }
+    if let Some(animation) = own_number(vm, id, "animate_movement") {
+        word = (word & !0xc400) | animate_movement_bits(animation);
     }
     if let Some(flags) = own_number(vm, id, "appearance_flags") {
         word = (word & !(0x7ff << 21)) | ((flags.clamp(0.0, 65535.0) as u32 & 0x7ff) << 21);
@@ -4557,6 +4571,19 @@ mod tests {
         let mut want = vec![0xa1, 0x00, 0x02, 25];
         want.extend([0; 11]);
         assert_eq!(WireWorld::vision_body(&d), want);
+    }
+
+    #[test]
+    fn animate_movement_bits_follow_byond_packing() {
+        // Appearance::SetAnimVar converts with FloatTou4c, then writes
+        // (value - 1) & 3 into bits 14-15 and bit 10 for a zero value.
+        assert_eq!(animate_movement_bits(1.0), 0);
+        assert_eq!(animate_movement_bits(2.0), 0x4000);
+        assert_eq!(animate_movement_bits(3.0), 0x8000);
+        assert_eq!(animate_movement_bits(0.0), 0xc400);
+        assert_eq!(animate_movement_bits(-1.0), 0xc400);
+        assert_eq!(animate_movement_bits(4.0), 0xc000);
+        assert_eq!(animate_movement_bits(f32::NAN), 0xc400);
     }
 
     #[test]

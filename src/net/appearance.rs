@@ -338,9 +338,9 @@ pub struct AppearanceRecord {
     pub maptext_offset: [i16; 2],
     pub dir: u8,
     /// The appearance word: bit 0 opacity, 1 density, 2 visible, 3-5
-    /// luminosity, 6-7 gender, 9 dir-valid, 12-13 mouse_opacity - 1, 14-15 and
-    /// 0x400 animate_movement, 17 preserve-explicit-dir, 21-31 appearance_flags
-    /// bits 0-10.
+    /// luminosity, 6-7 gender, 9 dir-valid, 12-13 mouse_opacity - 1, 14-15
+    /// animate_movement with bit 0x400 marking a zero value, 17
+    /// preserve-explicit-dir, 21-31 appearance_flags bits 0-10.
     pub word: u32,
     pub pointers: [Pointer; 3],
     pub icon_ref: u32,

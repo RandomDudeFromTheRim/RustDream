@@ -1558,7 +1558,7 @@ fn is_visual_field(f: &Frame, id: u32) -> bool {
             | "invisibility" | "pixel_x" | "pixel_y" | "pixel_w" | "pixel_z"
             | "glide_size" | "plane" | "blend_mode" | "render_source" | "render_target"
             | "appearance_flags" | "verbs" | "transform" | "opacity" | "density"
-            | "mouse_opacity" | "maptext" | "maptext_width" | "maptext_height" | "maptext_x"
+            | "mouse_opacity" | "animate_movement" | "maptext" | "maptext_width" | "maptext_height" | "maptext_x"
             | "maptext_y" | "suffix" | "text" | "luminosity" | "mouse_over_pointer"
             | "mouse_drag_pointer" | "mouse_drop_pointer" | "icon_w" | "icon_z" | "vis_flags"
             | "infra_luminosity" | "screen_loc" | "filters"
