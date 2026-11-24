@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::bytecode::*;
 use crate::format::MobVision;
@@ -118,6 +118,15 @@ pub(crate) fn next_filter_epoch() -> u64 {
     NEXT_FILTER_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
+/// BYOND treats ordinary timers more than half a second late as backlogged.
+/// This is independent of `world.tick_usage`, which is instantaneous elapsed
+/// time in the current tick and may legitimately exceed 100.
+pub(crate) const TIMER_BACKLOG_LATENESS: Duration = Duration::from_millis(500);
+
+pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
+    now.saturating_duration_since(due) > TIMER_BACKLOG_LATENESS
+}
+
 pub(crate) struct WorldState {
     pub(crate) grid: RefCell<MapGrid>,
     /// VM-owned journal drained by the net layer after each VM quiescence.
@@ -128,9 +137,14 @@ pub(crate) struct WorldState {
     pub(crate) journal_enabled: Cell<bool>,
     pub(crate) time: Cell<f64>,
     pub(crate) tick_lag: Cell<f32>,
-    /// Wall-clock start of the current tick, used to synthesize
-    /// `world.tick_usage` so DM's TICK_CHECK/CHECK_TICK macros sleep.
+    /// Wall-clock start of the current tick. `world.tick_usage` is elapsed time
+    /// from here, as in dd.exe; it is not the backlog gate used by `sleep(-1)`.
     pub(crate) tick_started: Cell<Instant>,
+    /// When the current server tick was due. dd.exe's `TimeLib::Backlogged` is a
+    /// fresh timer-lateness probe: ordinary timers more than 500 ms overdue make
+    /// `sleep(-1)` park. Rustyond has no global timer list, so the tick deadline
+    /// is the representative timer. Kept separate from `tick_usage`.
+    pub(crate) tick_deadline: Cell<Instant>,
     pub(crate) log: Cell<Val>,
     pub(crate) fields: HashMap<u32, Val>,
     pub(crate) dynamic_fields: RefCell<HashMap<u32, Val>>,
@@ -320,6 +334,17 @@ impl WorldState {
             .as_secs_f64()
             - BYOND_EPOCH_UNIX as f64;
         (secs * 10.0) as f32
+    }
+
+    /// The serve loop advances the tick deadline each tick; headless modes get
+    /// one from `advance_tick`. A future or mildly overdue deadline is not a
+    /// backlog, even when `world.tick_usage` has passed 100.
+    pub(crate) fn set_tick_deadline(&self, deadline: Instant) {
+        self.tick_deadline.set(deadline);
+    }
+
+    pub(crate) fn backlogged(&self) -> bool {
+        timer_backlogged(Instant::now(), self.tick_deadline.get())
     }
 
     pub(crate) fn get(&self, id: u32) -> Val {
@@ -2552,6 +2577,15 @@ mod tests {
             fields.clear();
             assert!(fields.entries().next().is_none());
         }
+    }
+
+    #[test]
+    fn timer_backlog_requires_more_than_500ms_late() {
+        let due = Instant::now();
+        assert!(!timer_backlogged(due, due));
+        assert!(!timer_backlogged(due + Duration::from_millis(500), due));
+        assert!(timer_backlogged(due + Duration::from_millis(501), due));
+        assert!(!timer_backlogged(due, due + Duration::from_millis(1)));
     }
 
     #[test]

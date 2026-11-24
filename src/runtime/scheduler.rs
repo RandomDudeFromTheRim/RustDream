@@ -348,7 +348,11 @@ impl<'a> Vm<'a> {
     pub(crate) fn advance_tick(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
-        self.world.tick_started.set(std::time::Instant::now());
+        let started = std::time::Instant::now();
+        self.world.tick_started.set(started);
+        self.world.set_tick_deadline(started + std::time::Duration::from_secs_f64(
+            (f64::from(self.world.tick_lag.get()) / 10.0).max(0.001),
+        ));
         super::byondapi::end_tick();
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
         self.maybe_dump_proc_profile();

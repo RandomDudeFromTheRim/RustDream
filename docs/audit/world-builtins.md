@@ -43,8 +43,8 @@ line-of-sight and lighting rules are open questions. Rows marked *dup* are also 
 | `del(list)` | Frees the list | No-op. Known gap | missing | SS13 | M |
 | `del(client)` *dup* | Disconnects the client | Ignored (`spatial.rs:281`); TG kicks with `qdel(client)` | missing | TG | M |
 | `del(world)` / `shutdown()` / `startup()` *dup* | Shut down / launch a world | `del(world)` ignored; opcodes 0x5d, 0x5e, 0xb6 unimplemented. TG `world.dm:216` calls `shutdown()`; every OD test ends on 0x5d | missing | TG | M |
-| `sleep(n)`, n < 0 *dup* | -5 < n < 0: continue unless the server is behind; n <= -5: no sleep | Always sleeps one tick (`execute.rs:1141-1142`) | wrong | TG | S |
-| `sleep(0)` *dup* | Re-queues within the same tick | Waits a full tick (`max(1)`) | wrong | TG | M |
+| `sleep(n)`, n < 0 *dup* | -5 < n < 0: continue unless DD's first eligible ordinary timer is >500 ms overdue, then zero-wake; n <= -5: no sleep | Tick-deadline proxy in `execute.rs:1564-1589`; no full timer list; NaN zero-wakes (`lifecycle2` T6/T7/T8) | partial | TG | S |
+| `sleep(0)` *dup* | Re-queues within the same tick on modern DMBs | Zero wake (`execute.rs:1580-1585`); ordering not pinned (`worldstate`) | partial | TG | M |
 | `walk*()` *dup* | Starts or stops a walker | No-op (`execute.rs:1970`). Known gap | missing | SS13 | L |
 | `step_away` / `get_step_away` obstacles | Picks a passable step away from Trg | Moves straight away by sign, ignoring density | unverified | SS13 | M |
 | `step_away(.., max=0)` | 0 means a world-derived default distance | Explicit 0 refuses every step (`spatial.rs:636`) | wrong | rare | S |

@@ -1563,16 +1563,28 @@ impl<'a> Vm<'a> {
                 }
                 0x24 => {
                     let raw = stack.pop().unwrap_or(Val::null()).as_f32();
+                    // FloatTos4c(NaN) clamps to zero in dd.exe, so this zero-wakes too.
+                    let nan = raw.is_nan();
                     // A negative sleep is a backlog check: -5 < n < 0 yields only
-                    // when the tick is overrun, n <= -5 never (OPCODES 0x024;
-                    // dd.exe, tests/probes_diff/lifecycle2 T1).
-                    if raw < 0.0
-                        && (raw <= -5.0 || self.world.get(self.world.tick_usage_id).as_f32() <= 100.0)
-                    {
+                    // when dd.exe's timer-lateness probe says pending timers are
+                    // more than 500 ms overdue; n <= -5 never yields. This is a
+                    // separate signal from `world.tick_usage`: a tick can run past
+                    // 100% without any timer being that late. (OPCODES 0x024;
+                    // byond-re TimeLib::Backlogged 0x1028c0d0.)
+                    let backlogged = !nan && raw < 0.0 && raw > -5.0 && self.world.backlogged();
+                    if raw < 0.0 && !backlogged && !nan {
                         continue;
                     }
-                    let d = raw.max(0.0);
-                    let ticks = if raw == 0.0 { 0 } else { ((d / self.world.tick_lag.get()).ceil() as u64).max(1) };
+                    // dd.exe passes the negative delay to the sleep helper, which
+                    // clamps it to zero and leaves the wake count at zero for
+                    // modern DMBs: a backlogged sleep(-1) is a zero wake, like
+                    // sleep(0), not a full tick. (byond-re 0x101771f0.)
+                    let (d, ticks) = if nan || raw == 0.0 || backlogged {
+                        (0.0, 0)
+                    } else {
+                        let d = raw;
+                        (d, ((d / self.world.tick_lag.get()).ceil() as u64).max(1))
+                    };
                     let wake = self.now.get() + ticks;
                     self.audit_master_sleep(here, d, wake);
                     self.pending.borrow_mut().push(TaskState {

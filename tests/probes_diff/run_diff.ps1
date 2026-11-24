@@ -99,6 +99,14 @@ $seqSpecs = @{
     'lifecycle2' = @{
         't2' = @('lc_del_start', 'lc_del_read')
         't3' = @('lc_tick_start', 'lc_tick_read')
+        # Reset the tick deadline before the burn so the probe measures a long
+        # tick, not time spent loading the world before the first tick.
+        't5' = @('t5_pre', 't5')
+        # A backlogged sleep(-1) zero-wakes but still yields once; read the
+        # captured value after the runtime drains it (dd.exe's t6 returns it).
+        't6' = @('t6', 't6_get')
+        't7' = @('t7', 't7_get')
+        't8' = @('t8', 't8_get')
     }
     'loopbudget' = @{
         # A spin that outlasts its background slice finishes over later ticks;

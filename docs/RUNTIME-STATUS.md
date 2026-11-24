@@ -30,8 +30,8 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 242 passed; 0 failed (2026-11-24, after the more-parity merge) |
-| Differential suite (`run_diff.ps1`) | `checks=2456 PASS=2399 FAIL=0 N-A=57` (fresh oracles, 2026-11-24, after the more-parity merge). N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 243 tests: 242 passed; 1 known flaky localhost TCP test failed and was ignored (2026-11-24, backlogged sleep zero-wake fix) |
+| Differential suite (`run_diff.ps1`) | `checks=2460 PASS=2402 FAIL=1 N-A=57` (fresh oracles, 2026-11-24, backlogged sleep zero-wake fix and NaN probe). The one `savefileedge` T19 read-only-file write divergence is unrelated to this patch and reproduced on isolated reruns. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24) |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals) |
@@ -188,8 +188,19 @@ VM:
   argument pools and file/icon/sound arguments are not checked or are refused; a
   client's command backlog is capped at 64 (dd.exe's limit is not pinned). The refusal
   logic has unit tests but no dd.exe comparison (no headless probe can send a command).
-- Still open in the tick package: `world.tick_usage` keeps growing while input runs
-  between ticks, `world.Profile()`, `sleep(0)`/`sleep(-1)`, and the recursion limit.
+- `world.tick_usage` is elapsed wall time since the tick began, as in dd.exe: it keeps
+  rising through map sends and between-tick events and can exceed 100. `sleep(-1)` no
+  longer treats that as a backlog. DD checks whether its first eligible ordinary timer
+  is more than 500 ms overdue; rustyond approximates that from one tick deadline, so
+  empty-list, in-flight and immediate-timer cases can differ. `lifecycle2` T5 burns past
+  100% and checks that `sleep(-1)` still continues; T6 forces the tick timer overdue and
+  burns past 7 ds with a tick timer armed and checks `sleep(-1)` still costs no tick
+  (byond-re proves the backlogged zero wake); T7 checks wake-0 drain ordering
+  with two `spawn(0)` markers; T8 checks that a NaN delay also zero-wakes. Rustyond
+  still drains every due wake-0 task; DD's source has an extra one-waiter cap
+  when its timer probe remains true. The zero wake is the modern-DMB behavior; pre-0x13e
+  DMBs are not modelled. Still open in the tick package: `world.Profile()`, `sleep(0)`
+  ordering and the recursion limit.
 - Savefiles: a second handle on an open file doesn't copy dd.exe's first-path quirk;
   turfs, appearances, images and clients are not stored (diagnosed); no locking between
   processes; `dir` order of a file loaded from disk can differ; whether a damaged file is

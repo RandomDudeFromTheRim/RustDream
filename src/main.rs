@@ -3234,6 +3234,8 @@ fn run() {
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
         tick_started: Cell::new(std::time::Instant::now()),
+        tick_deadline: Cell::new(std::time::Instant::now()
+            + std::time::Duration::from_secs_f64((f64::from(tick_lag) / 10.0).max(0.001))),
         log: Cell::new(CONSOLE_LOG),
         dynamic_fields: RefCell::new(HashMap::new()),
         fields: world_fields,
@@ -3665,6 +3667,9 @@ fn run() {
                     let tick_interval = std::time::Duration::from_secs_f64(
                         (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
                     );
+                    // The tick is a timer too: `sleep(-1)` must see timer
+                    // lateness, not `world.tick_usage`, as its backlog gate.
+                    vm.world.set_tick_deadline(last_tick + tick_interval);
                     let wait = tick_interval
                         .saturating_sub(last_tick.elapsed())
                         .min(std::time::Duration::from_millis(10));
