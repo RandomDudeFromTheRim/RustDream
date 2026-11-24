@@ -1331,19 +1331,13 @@ impl Vm<'_> {
         let mut result = self.icon_pixels(base)?;
         let base = Rc::make_mut(&mut result);
         let color = if source.tag == 0x06 {
+            // Blend accepts the same colour strings as the rest of DM: #rgb,
+            // #rgba, #rrggbb, #rrggbbaa and HTML colour names.
             let text = self.string_of(source.data);
-            let hex = text
-                .strip_prefix('#')
-                .ok_or("expected an icon or hex color")?;
-            if !matches!(hex.len(), 6 | 8) {
-                return Err("invalid icon blend color".into());
-            }
-            let parsed = u32::from_str_radix(hex, 16).map_err(|_| "invalid icon blend color")?;
-            Some(if hex.len() == 6 {
-                (parsed << 8 | 255).to_be_bytes()
-            } else {
-                parsed.to_be_bytes()
-            })
+            let (rgb, alpha) =
+                super::colors::parse(text.as_ref()).ok_or("invalid icon blend color")?;
+            let [_, r, g, b] = rgb.to_be_bytes();
+            Some([r, g, b, alpha.unwrap_or(255)])
         } else {
             None
         };
