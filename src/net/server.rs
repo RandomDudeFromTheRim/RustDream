@@ -4106,11 +4106,9 @@ impl Server {
                 // ref from the popup row and waits for a ResolveReply before
                 // it sends the verb frame. dd.exe's reply is [kind][cell][0].
                 if let Some((_mask, text)) = parse_atom_arg_resolve(body) {
-                    let (kind, value) =
-                        atom_arg_ref_from_text(&text).unwrap_or((0, 0x0000_ffff));
+                    let (kind, value) = atom_arg_ref_from_text(&text).unwrap_or((0, 0x0000_ffff));
                     let reply = input_resolved(kind, value);
-                    self.clients[idx]
-                        .log(format!("atom arg resolve {text:?} -> {kind}:{value}"));
+                    self.clients[idx].log(format!("atom arg resolve {text:?} -> {kind}:{value}"));
                     self.clients[idx].send(S2C_INPUT_RESOLVED, &reply);
                 }
             }

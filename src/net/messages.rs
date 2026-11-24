@@ -1388,7 +1388,9 @@ mod tests {
 
         // TG's View Variables is `in world`, so the client sends a turf cell id
         // (kind 7) rather than wire coordinates.
-        let frame = [0x02, 0x00, 0x73, 0x70, 0x08, 0, 0, 0, 0, 0x01, 0x00, 0x07, 0xfe, 0x89, 0x01, 0x00];
+        let frame = [
+            0x02, 0x00, 0x73, 0x70, 0x08, 0, 0, 0, 0, 0x01, 0x00, 0x07, 0xfe, 0x89, 0x01, 0x00,
+        ];
         match parse_input(&frame, false).unwrap() {
             InputCommand::Verb { args, .. } => match &args[0] {
                 VerbArg::Atom { kind, ref_id, x, y } => {
@@ -1524,7 +1526,10 @@ mod tests {
             parse_atom_arg_resolve(&body),
             Some((0x20, "probe-wall.0x1000029".to_owned()))
         );
-        assert_eq!(atom_arg_ref_from_text("probe-wall.0x1000029"), Some((7, 0x29)));
+        assert_eq!(
+            atom_arg_ref_from_text("probe-wall.0x1000029"),
+            Some((7, 0x29))
+        );
         assert_eq!(input_resolved(7, 0x29), [7, 0x29, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(atom_arg_ref_from_text("obj.0x2002092"), Some((1, 0x2092)));
         assert_eq!(atom_arg_ref_from_text("datum.0x21000001"), None);

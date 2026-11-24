@@ -361,14 +361,189 @@
 		return err(e)
 	return "[O.alpha]"
 
-// Continuing a filter animation writes the filter, not its owner (TG's wave filter).
+// Chaining after a filter target continues the filter, not its owner (TG sm_delam).
 /proc/t42()
 	var/obj/O = mk()
-	O.filters += filter(type = "wave", size = 1, offset = 0)
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	animate(O.filters[1], offset = 10, time = 10)
+	animate(offset = 0, time = 10)
 	var/dm_filter/F = O.filters[1]
-	animate(F, offset = 4, time = 10)
+	return "[F.offset]"
+
+// A later explicit atom target takes over the chain.
+/proc/t43()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	animate(O.filters[1], offset = 5, time = 10)
 	try
-		animate(offset = 0, time = 0)
+		animate(O, alpha = 20, time = 10)
+		animate(offset = 0, time = 10)
 	catch (var/e)
 		return err(e)
-	return "[F.offset]"
+	var/dm_filter/F = O.filters[1]
+	. = "[F.offset]|[O.alpha]"
+
+// The last target stays the filter even after the atom's list is replaced.
+/proc/t44()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	var/dm_filter/F = O.filters[1]
+	animate(F, offset = 10, time = 10)
+	try
+		O.filters = null
+		animate(offset = 0, time = 10)
+	catch (var/e)
+		return err(e)
+	. = "[F.offset]"
+
+// animate(null) preserves the last target rather than recording one.
+/proc/t45()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	var/dm_filter/F = O.filters[1]
+	animate(F, offset = 5, time = 10)
+	animate(null)
+	animate(offset = 0, time = 10)
+	. = "[F.offset]"
+
+// Stopping the filter target with animate(F) preserves the chain.
+/proc/t46()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	var/dm_filter/F = O.filters[1]
+	animate(F, offset = 5, time = 10)
+	animate(F)
+	try
+		animate(offset = 0, time = 10)
+	catch (var/e)
+		return err(e)
+	. = "[F.offset]"
+
+// Stopping a different atom takes over the chain.
+/proc/t47()
+	var/obj/O = mk()
+	var/obj/P = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	var/dm_filter/F = O.filters[1]
+	animate(F, offset = 5, time = 10)
+	animate(P)
+	try
+		animate(offset = 0, time = 10)
+	catch (var/e)
+		return err(e)
+	. = "[F.offset]|[P.alpha]"
+
+// A filter read from a copied list still animates its owner's live filter.
+/proc/t48()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	var/list/L = O.filters.Copy()
+	var/dm_filter/F = L[1]
+	animate(F, offset = 5, time = 10)
+	animate(offset = 0, time = 10)
+	. = "[F.offset]|[O.filters[1].offset]"
+
+// Named lookup after duplicate-name += chooses the newest shared filter.
+/proc/t49()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0, name = "ray")
+	O.filters += filter(type = "rays", size = 2, offset = 5, name = "ray")
+	animate(O.filters["ray"], offset = 7, time = 10)
+	. = "[O.filters[1].offset]|[O.filters[2].offset]|[O.filters["ray"].offset]"
+
+// Renaming the animated filter does not lose the target.
+/proc/t50()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	var/dm_filter/F = O.filters[1]
+	animate(F, offset = 5, time = 10)
+	F.vars["name"] = "new"
+	animate(offset = 0, time = 10)
+	. = "[F.offset]"
+
+// Removing the animated filter detaches it from the chain.
+/proc/t51()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0)
+	var/dm_filter/F = O.filters[1]
+	animate(F, offset = 5, time = 10)
+	O.filters -= F
+	try
+		animate(offset = 0, time = 10)
+	catch (var/e)
+		return err(e)
+	. = "[F.offset]"
+
+// Chaining continues the specific filter last animated, not a sibling.
+/proc/t52()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0, name = "a")
+	O.filters += filter(type = "rays", size = 2, offset = 0, name = "b")
+	animate(O.filters["a"], offset = 5, time = 10)
+	animate(offset = 0, time = 10)
+	. = "[O.filters["a"].offset]|[O.filters["b"].offset]"
+
+// Duplicate-name +=: animating a positional proxy, slot 1.
+/proc/t53()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0, name = "ray")
+	O.filters += filter(type = "rays", size = 2, offset = 5, name = "ray")
+	animate(O.filters[1], offset = 7, time = 10)
+	. = "[O.filters[1].offset]|[O.filters[2].offset]"
+
+// Duplicate-name +=: animating a positional proxy, slot 2.
+/proc/t54()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0, name = "ray")
+	O.filters += filter(type = "rays", size = 2, offset = 5, name = "ray")
+	animate(O.filters[2], offset = 7, time = 10)
+	. = "[O.filters[1].offset]|[O.filters[2].offset]"
+
+// Duplicate-name +=: holding the named proxy in a local before animate().
+/proc/t55()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0, name = "ray")
+	O.filters += filter(type = "rays", size = 2, offset = 5, name = "ray")
+	var/dm_filter/F = O.filters["ray"]
+	try
+		animate(F, offset = 7, time = 10)
+	catch (var/e)
+		return err(e)
+	. = "[F.offset]|[O.filters[1].offset]"
+
+// A single named lookup is a valid animate target.
+/proc/t56()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0, name = "ray")
+	try
+		animate(O.filters["ray"], offset = 7, time = 10)
+	catch (var/e)
+		return err(e)
+	. = "[O.filters["ray"].offset]"
+
+// After removing the duplicate, the remaining named lookup is valid again.
+/proc/t57()
+	var/obj/O = mk()
+	O.filters += filter(type = "rays", size = 1, offset = 0, name = "ray")
+	O.filters += filter(type = "rays", size = 2, offset = 5, name = "ray")
+	O.filters -= "ray"
+	try
+		animate(O.filters["ray"], offset = 7, time = 10)
+	catch (var/e)
+		return err(e)
+	. = "[length(O.filters)]|[O.filters[1].offset]"
+
+// Animating a filter whose owner was deleted fails like an unknown filter var.
+/proc/t58()
+	var/obj/O = mk()
+	O.filters += filter(type = "blur", size = 1)
+	var/dm_filter/F = O.filters[1]
+	animate(F, size = 5, time = 10)
+	del O
+	var/obj/P = mk()
+	P.alpha = 100
+	try
+		animate(F, size = 2, time = 10)
+	catch (var/e)
+		return err(e)
+	. = "[P.alpha]|[F.size]"

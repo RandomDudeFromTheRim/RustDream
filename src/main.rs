@@ -368,7 +368,10 @@ fn wire_atom_val(
     }
     if kind == 7 {
         // `in world` verbs name a turf by its flat cell id, not coordinates.
-        return vm.turf_by_cell(ref_id).map(Val::object).unwrap_or(Val::null());
+        return vm
+            .turf_by_cell(ref_id)
+            .map(Val::object)
+            .unwrap_or(Val::null());
     }
     let Some(table) = net::ids::Table::for_input_kind(kind) else { return Val::null() };
     match refs.get(&(table, ref_id)) {
@@ -3250,6 +3253,7 @@ fn run() {
         tile_h,
         map_format,
         next_object_creation: Cell::new(next_created),
+        filter_epoch: Cell::new(next_filter_epoch()),
         ticker: runtime::TickerWorld {
             loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
             cpu_id: strings.iter().position(|s| s == "cpu").map_or(u32::MAX, |i| i as u32),

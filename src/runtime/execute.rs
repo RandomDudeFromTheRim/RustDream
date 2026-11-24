@@ -2469,8 +2469,12 @@ impl<'a> Vm<'a> {
                         0x86 => self.step_dir(f, from, target.as_f32() as i32),
                         0x87 => self.step_to(f, from, target, extra),
                         0x88 => self.step_away(f, from, target, extra),
-                        // dd.exe: step_towards does not step onto Trg's own turf.
-                        0x89 if self.dist_between(f, from, target) <= 1.0 => Val::null(),
+                        // A zero-length step_towards is a no-op; get_step_towards (0x93)
+                        // still reports the mover's own turf for the same target. A
+                        // turf target is itself a valid destination, which is TG's
+                        // projectile call shape. Density is handled by Move's normal
+                        // Enter/Cross checks, not by a step_towards-specific gate.
+                        0x89 if self.dist_between(f, from, target) <= 0.0 => Val::null(),
                         0x89 => self.step_towards(f, from, target),
                         _ => self.step_random(f, from),
                     };
@@ -3087,6 +3091,9 @@ impl<'a> Vm<'a> {
                     {
                         out = copy;
                     }
+                    if lst.tag == 0x28 && self.is_filter(out) && self.filter_list_owner(f, lst).is_some() {
+                        out = self.mark_inline_from_list(f, lst, out);
+                    }
                     stack.push(out);
                 }
                 0x7c => {
@@ -3112,10 +3119,34 @@ impl<'a> Vm<'a> {
                     }
                     self.overlay_index_write(lst)?;
                     list_index_in_bounds(f, lst, idx)?;
+                    // Only a filter value can introduce a previously unseen attached
+                    // list. Every other write asks the ownership cache, so ordinary
+                    // list writes never scan the whole object table.
+                    let owner = if value.tag == 0x29 && self.is_filter(value) {
+                        self.filter_list_owner(f, lst)
+                    } else {
+                        self.known_filter_list_owner(lst)
+                    };
+                    if let Some(owner) = owner
+                        && self.filter_list_index_set(f, owner, lst, idx, value)?
+                    {
+                        continue;
+                    }
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
+                                // `A.vars["filters"] = x` is the same var write as
+                                // `A.filters = x`, including scalar-filter and null
+                                // normalisation. It bypasses `assign`, so do it here.
+                                if let VarProxy::Obj(owner) = proxy
+                                    && idx.data == self.filters_id()
+                                    && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
+                                {
+                                    let list = self.filters_list_for(f, owner, value);
+                                    vars_set(f, proxy, idx.data, list);
+                                    continue;
+                                }
                                 let handled = match proxy {
                                     VarProxy::Obj(owner) => self
                                         .assign_player_field(f, owner, idx.data, value, depth)?,
@@ -5983,9 +6014,13 @@ impl<'a> Vm<'a> {
         {
             return self.global_index_write(f, f.cache_key.get(), value);
         }
-        if let Var::Field(id) = var && self.is_filter(f.cache.get()) {
-            return self.filter_write(f, f.cache.get(), id, value);
-        }
+        // Storing a duplicate-name list proxy in a local resolves the stale inline
+        // form; only the direct list read fails in animate() (animate T49/T55).
+        let value = if matches!(var, Var::Local(_)) {
+            self.normalise_inline_filter(f, value)
+        } else {
+            value
+        };
         // An image a client shows sends 0x0035 when a visual var changes.
         let image_write = self.image_write_watch(f, &var);
         self.assign_resolved(f, var, value, depth)?;
@@ -5996,6 +6031,37 @@ impl<'a> Vm<'a> {
     }
 
     fn assign_resolved(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        let filter_receiver = {
+            let cache = f.cache.get();
+            (cache.tag == 0x29 && self.is_filter(cache)).then_some(cache)
+        };
+        // A proxy to a filter that left its owner's list is stale. It still reads
+        // its old fields, but dd.exe rejects writes through it with `bad filter`.
+        if let Some(cache) = filter_receiver
+            && matches!(var, Var::Field(_))
+            && self.is_detached_filter(cache)
+        {
+            return Err("bad filter".into());
+        }
+        if self.is_filter_vars_access(f, &var) {
+            return Err("filter argument vars not found".into());
+        }
+        if let Var::Field(_) = var {
+            if let Some(cache) = filter_receiver {
+                let resolved = self.resolve_filter_ref(f, cache);
+                if resolved != cache {
+                    f.cache.set(resolved);
+                    let result = self.assign_resolved(f, var, value, depth);
+                    f.cache.set(cache);
+                    return result;
+                }
+            }
+        }
+        if let Var::Field(id) = var
+            && let Some(receiver) = filter_receiver
+        {
+            return self.filter_write(f, receiver, id, value);
+        }
         if f.cache.get() == WORLD {
             if matches!(var, Var::Field(id) if id == f.world.maxz_id) {
                 return self.resize_z(f, value, depth);
@@ -6232,6 +6298,20 @@ impl<'a> Vm<'a> {
         if matches!(var, Var::Caller | Var::Callee) {
             return Ok(self.active_proc_ref(f, matches!(var, Var::Caller)));
         }
+        // A duplicate-name filter proxy late-binds before parameter validation, so
+        // filter_read validates the newest live filter with that name.
+        if let Var::Field(_) = var {
+            let cache = f.cache.get();
+            if cache.tag == 0x29 && self.is_filter(cache) {
+                let resolved = self.resolve_filter_ref(f, cache);
+                if resolved != cache {
+                    f.cache.set(resolved);
+                    let out = self.read_var(f, var);
+                    f.cache.set(cache);
+                    return out;
+                }
+            }
+        }
         if let Var::Field(id) = *var && self.is_filter(f.cache.get()) {
             return self.filter_read(f, f.cache.get(), id);
         }
@@ -6259,6 +6339,11 @@ impl<'a> Vm<'a> {
         }
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x06 {
             return self.text_index(f.cache.get(), f.cache_key.get());
+        }
+        // Filters do not have the generic `vars` pseudo-list: dd.exe treats `vars`
+        // as an unknown filter argument and throws before any index is used.
+        if self.is_filter_vars_access(f, var) {
+            return Err("filter argument vars not found".into());
         }
         if let Var::SetCache(base, member) = var {
             let receiver = self.read_var(f, base)?;
@@ -6380,6 +6465,20 @@ impl<'a> Vm<'a> {
                 .then(|| field_target(f).map(|owner| Val::object(owner as u32)))
                 .flatten()
         };
+        // A duplicate-name filter proxy reads through to the newest live filter with
+        // its name, falling back to its own empty-named stub (filterprobe T43/T44).
+        if let Var::Field(_) = var {
+            let cache = f.cache.get();
+            if cache.tag == 0x29 && self.is_filter(cache) {
+                let resolved = self.resolve_filter_ref(f, cache);
+                if resolved != cache {
+                    f.cache.set(resolved);
+                    let out = get_var(f, var);
+                    f.cache.set(cache);
+                    return Ok(out);
+                }
+            }
+        }
         let mut out = get_var(f, var);
         if out.tag == 0 && let Var::Field(id) = *var {
             let receiver = f.cache.get();

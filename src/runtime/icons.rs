@@ -1283,6 +1283,12 @@ impl Vm<'_> {
         let result = match name {
             "Width" => return Some(self.icon_size(target, Val::num(1.0))),
             "Height" => return Some(self.icon_size(target, Val::num(2.0))),
+            "IconStates" => {
+                return Some(self.icon_states(target).map(|states| Val {
+                    tag: 0x28,
+                    data: f.push_list(states),
+                }));
+            }
             "Scale" => self.scale_icon(target, arg(1).as_f32() as i32, arg(2).as_f32() as i32),
             "Shift" => self.shift_icon(
                 target,
@@ -1343,19 +1349,13 @@ impl Vm<'_> {
         let mut result = self.icon_pixels(base)?;
         let base = Rc::make_mut(&mut result);
         let color = if source.tag == 0x06 {
+            // Blend accepts the same colour strings as the rest of DM: #rgb,
+            // #rgba, #rrggbb, #rrggbbaa and HTML colour names.
             let text = self.string_of(source.data);
-            let hex = text
-                .strip_prefix('#')
-                .ok_or("expected an icon or hex color")?;
-            if !matches!(hex.len(), 6 | 8) {
-                return Err("invalid icon blend color".into());
-            }
-            let parsed = u32::from_str_radix(hex, 16).map_err(|_| "invalid icon blend color")?;
-            Some(if hex.len() == 6 {
-                (parsed << 8 | 255).to_be_bytes()
-            } else {
-                parsed.to_be_bytes()
-            })
+            let (rgb, alpha) =
+                super::colors::parse(text.as_ref()).ok_or("invalid icon blend color")?;
+            let [_, r, g, b] = rgb.to_be_bytes();
+            Some([r, g, b, alpha.unwrap_or(255)])
         } else {
             None
         };
@@ -1447,10 +1447,8 @@ impl Vm<'_> {
 
     pub(crate) fn insert_icon(&self, args: &[Val]) -> Result<Val, String> {
         let arg = |i| args.get(i).copied().unwrap_or_else(Val::null);
-        if self.zero_sized_icon(arg(0)) {
-            return Ok(arg(0));
-        }
-        let source = self.read_icon(arg(1))?;
+        let base = arg(0);
+        let new_icon = arg(1);
         let name = if arg(2).tag == 0 {
             String::new()
         } else {
@@ -1459,12 +1457,54 @@ impl Vm<'_> {
         let dir = arg(3).as_f32() as i32;
         let frame = (arg(4).as_f32() as usize).max(1);
         let moving = self.truthy(&arg(5));
+        // A zero-sized source has no pixels to copy. A completely empty source
+        // is a no-op, which TG relies on after getFlatIcon()'s `no_anim` cleanup.
+        // A zero-sized source that still has state metadata records the requested
+        // name on the destination without changing its pixels.
+        if self.zero_sized_icon(new_icon) {
+            if self.read_icon(new_icon)?.states.is_empty() {
+                return Ok(base);
+            }
+            let mut pixels = self.icon_pixels(base)?;
+            let icon = Rc::make_mut(&mut pixels);
+            if !icon.states.iter().any(|state| state.name == name && state.moving == moving) {
+                let mut state = State::new(name);
+                state.moving = moving;
+                icon.states.push(state);
+            }
+            return Ok(self.store_icon(pixels));
+        }
+        // Inserting pixels into a zero-sized destination is also a no-op for
+        // the pixels, but dd.exe still records the requested state name. That
+        // is what `icon_states(cleaned)` sees in TG's flattened icons.
+        if self.zero_sized_icon(base) {
+            let mut zero = self.icon_pixels(base)?;
+            let icon = Rc::make_mut(&mut zero);
+            if !icon.states.iter().any(|state| state.name == name && state.moving == moving) {
+                // Invalid direction values are "unspecified", like 0.
+                let direction = if dir == 0 {
+                    0
+                } else {
+                    DIRECTIONS
+                        .iter()
+                        .position(|&value| value == dir)
+                        .unwrap_or(0)
+                };
+                let mut state = State::new(name);
+                state.moving = moving;
+                state.directions = if direction >= 4 { 8 } else if direction > 0 { 4 } else { 1 };
+                state.frames = frame;
+                icon.states.push(state);
+            }
+            return Ok(self.store_icon(zero));
+        }
+        let source = self.read_icon(new_icon)?;
         let tile = source
             .states
             .first()
             .and_then(|state| state.tiles.first())
             .ok_or("bad icon operation")?;
-        let mut result = self.icon_pixels(arg(0))?;
+        let mut result = self.icon_pixels(base)?;
         if (result.width, result.height) != (source.width, source.height) {
             result = Rc::new(Self::scale_pixels(&result, source.width, source.height)?);
         }
@@ -1483,13 +1523,14 @@ impl Vm<'_> {
             }
         };
         let state = &mut icon.states[index];
+        // Invalid direction values are "unspecified", like 0.
         let direction = if dir == 0 {
             0
         } else {
             DIRECTIONS
                 .iter()
                 .position(|&value| value == dir)
-                .ok_or("bad icon operation")?
+                .unwrap_or(0)
         };
         let directions = state.directions.max(if direction >= 4 {
             8

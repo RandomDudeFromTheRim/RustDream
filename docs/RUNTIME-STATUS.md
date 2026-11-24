@@ -24,15 +24,15 @@ DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). Th
 
 ## Verified results
 
-Measured on 2026-11-22 at the commit that last rewrote this file. Re-measure, and update
-this table, when a change moves any of them.
+The build and test rows were re-measured on 2026-11-24; the other rows keep the dates
+shown in them. Re-measure, and update this table, when a change moves any of them.
 
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 216 passed (fix/runtime-icons, 2026-11-22) |
-| Differential suite (`run_diff.ps1`) | `checks=2252 PASS=2200 FAIL=1 N-A=51` (fresh oracles, 2026-11-22, integrate/visuals). The FAIL is the pre-existing `worldstate sleep_order`. N/A is 49 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=441` of 509 tests run (25 differ, 42 that dm.exe rejects, 1 with no oracle); another 166 are skipped by their OpenDream flags |
+| `cargo test --release` | 242 passed; 0 failed (2026-11-24, after the more-parity merge) |
+| Differential suite (`run_diff.ps1`) | `checks=2456 PASS=2399 FAIL=0 N-A=57` (fresh oracles, 2026-11-24, after the more-parity merge). N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24) |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals) |
 
@@ -212,6 +212,13 @@ VM:
 - A Blend that grows a 1-frame state to the other icon's frame count takes one state flag
   bit from the other icon in the engine (FUN_10095880; not identified); rustyond copies
   frame delays cyclically and leaves the flags alone.
+- `icon.Blend()` colour operands accept `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, hex in
+  either case, and BYOND's 16 basic colour names (probe `iconblend` T18). Remaining
+  divergences: exact-lowercase `none` is transparent black in dd.exe but still raises
+  `invalid icon blend color` here; the hex parser is stricter than dd.exe's `strtoul`
+  front end (it rejects whitespace, sign, or `0x` after `#`); invalid colour errors have
+  different text; and an invalid blend function is a silent no-op in dd.exe but an error
+  here (pre-existing).
 - Generator values, like lists, objects and vectors, are never freed. An object nothing
   refers to is not collected either: dd.exe deletes a new mob with no loc and no
   reference (`tests/live/client_new.py` case d), rustyond keeps it.

@@ -2321,6 +2321,15 @@ pub enum AtomRole {
     OwnMob { dir: u8 },
 }
 
+/// The `text` initial for a non-mob atom appearance.
+///
+/// A captured dd.exe 516.1667 `0x0026` sends an empty `text` for an unnamed map
+/// obj even when its `icon_state` is `'blank'`; only a real name supplies an
+/// initial. DreamSeeker also drops empty-named atoms from its right-click stack.
+fn name_initial(name: &str) -> String {
+    name.chars().next().map(|c| c.to_string()).unwrap_or_default()
+}
+
 /// Build a map atom's current `0x0026` record for a live appearance change.
 ///
 /// Boot appearances come from the snapshot's `Builder`. A journaled change must
@@ -2352,14 +2361,11 @@ pub fn atom_record_body(
     let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
-    let mut name = text_any(vm, object_id, "name");
-    if name.is_empty() && !matches!(role, AtomRole::OwnMob { .. }) {
-        name = vm.class_paths.get(class_id as usize)
-            .and_then(|path| path.rsplit('/').next())
-            .unwrap_or("object")
-            .to_string();
-    }
-    let icon = icon_ordinal(vm, resources, field_any_live(vm, object_id, "icon"));
+    // dd.exe writes the compiled name verbatim. An empty name is a real value:
+    // DreamSeeker omits it from the right-click stack, so no class-path or
+    // icon-state fallback may be synthesized here.
+    let name = text_any(vm, object_id, "name");
+    let icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
     let icon_state = text_any(vm, object_id, "icon_state");
     let dir = match role {
         AtomRole::OwnMob { dir } => dir,
@@ -2373,11 +2379,11 @@ pub fn atom_record_body(
         // sends bit 0. `live_word` then applies the vars set on the instance. A
         // plain `/obj` has no density bit: the compiled word has none, whatever
         // the VM's movable default reads.
-        AtomRole::Map => (template(kind, dir), short_label(kind, &icon_state, &name), class_flags),
+        AtomRole::Map => (template(kind, dir), name_initial(&name), class_flags),
         AtomRole::Screen => {
             // HUD appearances use the first character of the object name, not
             // the icon state; the controlled screen probe pins this down.
-            let short = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+            let short = name_initial(&name);
             // `0x200` is set while the screen-list writer sends an obj or mob
             // entry; the class record does not include it. A compile-time
             // invisibility clears the visible bit in `class_flags`, but TG sets
@@ -4666,6 +4672,17 @@ mod tests {
         assert_eq!(appearance_word(0, AppearanceBits { dir_valid: false, ..runtime }), 0x4);
         // A default mutable-appearance overlay has no low bits.
         assert_eq!(appearance_word(0, AppearanceBits::default()), 0);
+    }
+
+    #[test]
+    fn unnamed_atom_keeps_empty_name_and_initial() {
+        // TG's /atom/movable/screen sets name = "". A captured dd.exe 516.1667
+        // record for an unnamed map obj with icon_state 'blank' carries both an
+        // empty name and an empty text: no class-path or icon-state fallback.
+        assert!(name_initial("").is_empty());
+        // Named atoms keep their own initial.
+        assert_eq!(name_initial("Box"), "B");
+        assert_eq!(name_initial("click_catcher"), "c");
     }
 
     /// A filter object for `filter_slots`: numbers and RGBA colour words by name.

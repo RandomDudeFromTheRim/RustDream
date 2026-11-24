@@ -550,7 +550,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
     $ora = ConvertFrom-OracleText $oracle.Text
     $oracleErrors = @{}
     if ($oracle.StdErr) {
-        foreach ($m in [regex]::Matches($oracle.StdErr, 'runtime error: ([^\r\n]*)\r?\nproc name: ([A-Za-z_][A-Za-z0-9_]*)')) {
+        foreach ($m in [regex]::Matches($oracle.StdErr, 'runtime error: ([^\r\n]*)\r?\n(?:\r?\n)*proc name: ([A-Za-z_][A-Za-z0-9_]*)')) {
             $oracleErrors[$m.Groups[2].Value.ToLowerInvariant()] = $m.Groups[1].Value.Trim()
         }
         if ($oracleErrors.Count -gt 0) {

@@ -1,0 +1,47 @@
+#include "layers.dmf"
+
+/world
+	name = "Unnamed Screen Context Menu"
+	maxx = 19
+	maxy = 19
+	view = 4
+	turf = /turf/floor
+	mob = /mob/player
+
+/turf/floor
+	name = "Floor"
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/atom/verb/Inspect()
+	set src in view()
+	usr << "INSPECT:[type]"
+
+// Mirror TG's /atom/movable/screen: the subtype below has no name of its own,
+// and the base's empty name must stay empty on the wire.
+/atom/movable/screen
+	name = ""
+	icon = 'live.dmi'
+
+/atom/movable/screen/click_catcher
+	icon_state = "floor"
+	plane = -100
+	mouse_opacity = 2
+	screen_loc = "1,1 to 19,19"
+
+/obj/box
+	name = "Box"
+	icon = 'live.dmi'
+	icon_state = "box"
+
+/mob/player
+	name = "Player"
+	icon = 'live.dmi'
+	icon_state = "player"
+
+/mob/player/Login()
+	..()
+	loc = locate(9,9,1)
+	new /obj/box(locate(8,9,1))
+	client.screen += new /atom/movable/screen/click_catcher
+	world.log << "UNNAMEDCONTEXT: ready"

@@ -430,6 +430,29 @@ impl Lists<'_> {
         self.assoc.borrow_mut().get_mut(id as usize).is_some_and(|a| a.remove(akey).is_some())
     }
 
+    /// Store an association without adding its key to the vector. Filter lists use
+    /// this for `filters["name"]`: the name addresses an entry but is not an item,
+    /// so `length()` and `for()` still see only filters.
+    pub(crate) fn set_assoc(&self, id: u32, key: Val, value: Val) {
+        self.ensure(id);
+        let akey = self.key(key);
+        self.assoc.borrow_mut()[id as usize].set(akey, key, value);
+    }
+
+    /// Drop every text-keyed association from a list's tree. Used when rebuilding
+    /// a filter list's name index.
+    pub(crate) fn remove_text_keys(&self, id: u32) {
+        let keys: Vec<Val> = self
+            .assoc
+            .borrow()
+            .get(id as usize)
+            .map(|a| a.iter().filter(|(k, _)| matches!(k.tag, 0x06 | 0x0d)).map(|(k, _)| k).collect())
+            .unwrap_or_default();
+        for key in keys {
+            self.remove_key(id, key);
+        }
+    }
+
     /// Replace a `/list`'s vector wholesale, dropping the values of items that are no
     /// longer present at all.
     pub(crate) fn replace_items(&self, id: u32, items: Vec<Val>) {

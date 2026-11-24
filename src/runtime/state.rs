@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::bytecode::*;
@@ -109,6 +110,14 @@ impl MutationKey {
     }
 }
 
+/// Unique id for a world instance. Filter caches keyed by object/list id must be
+/// dropped when a new world reuses those ids in the same process.
+static NEXT_FILTER_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_filter_epoch() -> u64 {
+    NEXT_FILTER_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) struct WorldState {
     pub(crate) grid: RefCell<MapGrid>,
     /// VM-owned journal drained by the net layer after each VM quiescence.
@@ -147,6 +156,8 @@ pub(crate) struct WorldState {
     /// `new /turf/...` allocates a new number even though it reuses the slot.
     /// The wire layer needs this order to match stock appearance ids.
     pub(crate) next_object_creation: Cell<u32>,
+    /// Distinguishes worlds that reuse object and list ids in one process.
+    pub(crate) filter_epoch: Cell<u64>,
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).

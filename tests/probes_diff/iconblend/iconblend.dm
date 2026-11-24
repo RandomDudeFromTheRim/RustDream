@@ -127,3 +127,13 @@
 	var/before = px(icon(O.overlays[1]:icon), "", SOUTH, 1)
 	I.Blend("#ff0000", ICON_ADD)
 	return "[before == px(icon(O.overlays[1]:icon), "", SOUTH, 1)]:[isfile(O.overlays[1]:icon)]"
+
+// Color strings Blend accepts: short hex, short hex with alpha, and HTML names.
+/proc/t18()
+	var/icon/S = icon('src.dmi', "")
+	S.Blend("#fff", ICON_ADD)
+	var/icon/T = icon('src.dmi', "")
+	T.Blend("#f00f", ICON_ADD)
+	var/icon/U = icon('src.dmi', "")
+	U.Blend("white", ICON_ADD)
+	return "[px(S, "", SOUTH, 1)]|[px(T, "", SOUTH, 1)]|[px(U, "", SOUTH, 1)]"
