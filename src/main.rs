@@ -497,6 +497,7 @@ fn serve_timing_enabled() -> bool {
 fn run_commands(
     vm: &Vm<'_>,
     server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
     ready: Vec<commands::Command>,
 ) {
     if ready.is_empty() {
@@ -507,7 +508,7 @@ fn run_commands(
     let execution = profiler::stage("command execution");
     for command in ready {
         match command {
-            commands::Command::Move(step) => dispatch_moves(vm, vec![step], server),
+            commands::Command::Move(step) => dispatch_moves(vm, vec![step], server, resources),
             commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
         }
     }
@@ -524,6 +525,7 @@ fn dispatch_moves(
     vm: &Vm<'_>,
     moves: Vec<net::server::MoveIntent>,
     server: &mut net::server::Server,
+    resources: &[net::server::ResourceFile],
 ) {
     for step in moves {
         let Some(client_id) = server.vm_client_for(step.connection) else {
@@ -535,6 +537,11 @@ fn dispatch_moves(
         };
         match vm.walk_client_mob(client, mob, step.dir) {
             Ok(Some((mob, turf))) => {
+                // TG recomputes glide_size inside /client/Move. Publish the live
+                // eye and own-mob appearance before the movement frame so the
+                // client interpolates this step with the new value, not the one
+                // cached by the previous tick's view resync.
+                server.prepare_moved_mob(vm, resources, step.connection, mob.data, step.dir);
                 server.apply_moved_mob(vm, step.connection, mob.data, turf, step.dir);
             }
             Ok(None) => {}
@@ -555,7 +562,7 @@ fn sync_player_identities(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
 ) {
-    let Some(appid) = server.world().map(|world| world.player.appid) else {
+    let Some(boot_appid) = server.world().map(|world| world.player.appid) else {
         return;
     };
     for (connection, client_id) in server.active_vm_clients() {
@@ -565,7 +572,15 @@ fn sync_player_identities(
         };
         let dir = vm.field_by_name(mob, "dir")
             .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
-        let Some(body) = server.own_mob_body(vm, resources, mob.data, appid, dir) else {
+        // A step already published this connection's own stepped appearance.
+        // Rebuilding at the boot id on every tick would send a second `0x0026`
+        // and rebind `0x0009` to the unstepped look, cancelling the turn. When
+        // the same mob is still bound, refresh its current identity in place.
+        let (appid, moved) = match server.client_identity_for(connection, mob.data) {
+            Some((appid, old_dir, flagged)) => (appid, old_dir != dir || flagged),
+            None => (boot_appid, false),
+        };
+        let Some(body) = server.own_mob_body(vm, resources, mob.data, appid, dir, moved) else {
             continue;
         };
         server.set_player_identity(connection, mob.data, appid, &body);
@@ -1075,7 +1090,11 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// the pass names one without an ordinal. Only a build that converts an icon
 /// itself can still miss; a map record built so is journaled again
 /// (`net::server::map_body`) and rebuilt here once, after a second declaration.
-fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
+fn flush_map_mutations(
+    server: &mut net::server::Server,
+    vm: &Vm<'_>,
+    resources: &[net::server::ResourceFile],
+) {
     let _stage = profiler::stage("map mutations");
     for _ in 0..2 {
         server.declare_vm_resources(vm);
@@ -1091,8 +1110,8 @@ fn flush_map_mutations(server: &mut net::server::Server, vm: &Vm<'_>) {
             }
             // The server reads positions from the live VM, so initial placement,
             // detachment and repeated moves all converge on the current state;
-            // an arrow-key move's own frames are skipped there, not here.
-            server.apply_map_mutation(vm, mutation);
+            // a step whose movement frames were already sent is skipped there.
+            server.apply_map_mutation(vm, resources, mutation);
         }
         if vm.icon_store.missed_ordinals() == missed {
             break;
@@ -3718,7 +3737,7 @@ fn run() {
                         let vm_started = serve_timing_enabled().then(std::time::Instant::now);
                         vm.drain();
                         let ready = commands.take_ready();
-                        run_commands(&vm, &mut server, ready);
+                        run_commands(&vm, &mut server, &wire_resources, ready);
                         let world_work = profiler::stage("world tick and client Stat");
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
@@ -3731,7 +3750,7 @@ fn run() {
                         }
                         vm.log_memory("serve-tick");
                         let map_started = std::time::Instant::now();
-                        flush_map_mutations(&mut server, &vm);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         map_busy += map_started.elapsed();
@@ -3750,7 +3769,7 @@ fn run() {
                             vm.client_gone(client);
                         }
                         vm.drain();
-                        flush_map_mutations(&mut server, &vm);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
                     // Each login gets its own `/client` and its own mob. Bind the
@@ -3811,7 +3830,7 @@ fn run() {
                             eprintln!("[net] no /client class for connection={}", login.connection);
                         }
                         vm.drain();
-                        flush_map_mutations(&mut server, &vm);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -3822,7 +3841,7 @@ fn run() {
                         for (req, value) in replies {
                             vm.resolve_winget(req, &value);
                         }
-                        flush_map_mutations(&mut server, &vm);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
@@ -3850,12 +3869,12 @@ fn run() {
                         }
                     }
                     let ready = commands.take_ready();
-                    run_commands(&vm, &mut server, ready);
+                    run_commands(&vm, &mut server, &wire_resources, ready);
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
                         vm.drain();
-                        flush_map_mutations(&mut server, &vm);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3864,7 +3883,7 @@ fn run() {
                     if !mouse_ext.is_empty() {
                         dispatch_mouse_ext(&vm, mouse_ext, &server);
                         vm.drain();
-                        flush_map_mutations(&mut server, &vm);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -3873,7 +3892,7 @@ fn run() {
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
-                        flush_map_mutations(&mut server, &vm);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);

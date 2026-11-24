@@ -8,7 +8,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::appearance::referenced_appids;
+use super::appearance::{referenced_appids, wide_verb_ids, AppearanceRecord};
 use super::bytes::{le32, Writer};
 use super::cipher::{decrypt_body, encrypt_body};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
@@ -1123,9 +1123,9 @@ pub struct Server {
     changed_objects: Vec<u32>,
     /// Movables destroyed since the last `flush_object_deltas`.
     deleted_objects: Vec<u32>,
-    /// Mobs whose arrow-key move was already serialized by `apply_moved_mob`.
-    /// The journal also records the VM loc change, but sending the teleport form
-    /// a second time would duplicate the movement frames.
+    /// Mobs whose step was already serialized by `apply_moved_mob`. The journal
+    /// also records the VM loc change; without this marker it would send the
+    /// teleport form a second time and cancel the movement frames.
     key_moved_mobs: HashSet<u32>,
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
@@ -1261,6 +1261,40 @@ pub(super) fn vm_turf_cell(vm: &Vm<'_>, world: &WireWorld, turf: u32) -> Option<
         return None;
     }
     Some((z as usize * world.height as usize + y as usize) * world.width as usize + x as usize)
+}
+
+/// BYOND direction between two adjacent wire cells, or `None` when the step
+/// spans more than one tile, changes z, or cannot be resolved. The journal can
+/// coalesce several moves before the net layer drains it, so a non-adjacent
+/// pair must stay on the teleport path.
+fn adjacent_step_dir(from: (u16, u16, u16), to: (u16, u16, u16)) -> Option<u8> {
+    let (fx, fy, fz) = from;
+    let (tx, ty, tz) = to;
+    if fz != tz {
+        return None;
+    }
+    match (i32::from(tx) - i32::from(fx), i32::from(ty) - i32::from(fy)) {
+        (0, 1) => Some(1),    // North
+        (0, -1) => Some(2),   // South
+        (1, 0) => Some(4),    // East
+        (-1, 0) => Some(8),   // West
+        (1, 1) => Some(5),    // Northeast
+        (-1, 1) => Some(9),   // Northwest
+        (1, -1) => Some(6),   // Southeast
+        (-1, -1) => Some(10), // Southwest
+        _ => None,
+    }
+}
+
+/// Whether a step makes `Atom_SetDir` create a new appearance (101f9510): only
+/// a nonzero direction that differs from the atom's current direction.
+fn step_changes_appearance(current_dir: u8, dir: u8) -> bool {
+    dir != 0 && current_dir != dir
+}
+
+/// Direction of a journaled one-tile turf-to-turf move.
+fn moved_step_dir(vm: &Vm<'_>, from: Option<u32>, to: Option<u32>) -> Option<u8> {
+    adjacent_step_dir(vm_turf_wire_coords(vm, from?)?, vm_turf_wire_coords(vm, to?)?)
 }
 
 /// Where a movable stands on the map, if it is directly on a turf.
@@ -1810,8 +1844,9 @@ impl Server {
         true
     }
 
-    /// A client's own mob's `0x0026` at the player appid (`live_mob_appearance`),
-    /// with its overlay and underlay members interned into the scene first.
+    /// A client's own mob's `0x0026` at `appid` (`live_mob_appearance`), with its
+    /// overlay and underlay members interned into the scene first. Build at id 0
+    /// for callers that will intern the result and pick the appid themselves.
     pub fn own_mob_body(
         &mut self,
         vm: &Vm<'_>,
@@ -1819,14 +1854,31 @@ impl Server {
         mob: u32,
         appid: u32,
         dir: u8,
+        moved: bool,
     ) -> Option<Vec<u8>> {
         let world = self.world.as_mut()?;
         let mut sink = LiveOverlays::new(world);
-        let body = super::wire::live_mob_appearance(vm, resources, mob, appid, dir, &mut sink);
+        let body = super::wire::live_mob_appearance(vm, resources, mob, appid, dir, moved, &mut sink);
         for id in sink.recycled {
             self.invalidate_appid(id);
         }
         body
+    }
+
+    /// The live identity this connection already holds for `mob`: its appid,
+    /// the dir recorded in that body, and whether it carries `Atom_SetDir`'s
+    /// `0x200` flag. The sync path must build on top of this instead of falling
+    /// back to the boot appid on every tick, which would undo a movement frame.
+    pub fn client_identity_for(&self, connection: u64, mob: u32) -> Option<(u32, u8, bool)> {
+        let c = self.clients.iter().find(|c| c.conn_id == connection)?;
+        if c.identity_mob != Some(mob) {
+            return None;
+        }
+        let appid = c.identity_appid?;
+        let (dir, moved) = c.identity_body.as_deref()
+            .and_then(|body| AppearanceRecord::decode(body, wide_verb_ids()))
+            .map_or((0, false), |record| (record.dir, record.word & 0x200 != 0));
+        Some((appid, dir, moved))
     }
 
     /// Refresh the desktop's self/player record after `client.mob` changes.
@@ -2326,9 +2378,10 @@ impl Server {
         c.sync_objects(world, None);
         c.send_view_origin(world, x, y, viewport);
         let delta = c.take_vision(&eye);
+        let self_appid = c.identity_appid.unwrap_or_else(|| world.player_appid(dir));
         c.send(
             S2C_WORLDSTATE,
-            &world.worldstate_for(x, y, z, dir, false, viewport, &eye, c.self_rec, &delta),
+            &world.worldstate_for(x, y, z, dir, false, viewport, &eye, c.self_rec, &delta, self_appid),
         );
         c.note_view_origin(world, x, y, viewport);
         c.view_sent = Some(sent);
@@ -2477,7 +2530,12 @@ impl Server {
     /// Positions are read from the live VM rather than from the entry, so a
     /// journal that keeps only one entry per atom (or repeats one) still ends
     /// in the right place.
-    pub fn apply_map_mutation(&mut self, vm: &Vm<'_>, mutation: MapMutation) {
+    pub fn apply_map_mutation(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        mutation: MapMutation,
+    ) {
         match &mutation {
             MapMutation::Visual(id) | MapMutation::Created(id) | MapMutation::Deleted(id)
                 | MapMutation::Moved { id, .. } => { self.vis_dirty.insert(*id); }
@@ -2487,7 +2545,9 @@ impl Server {
             MapMutation::Visual(object) => self.apply_visual_mutation(vm, object),
             MapMutation::Created(object) => self.place_movable(vm, object),
             MapMutation::Deleted(object) => self.apply_deleted_mutation(object),
-            MapMutation::Moved { id, .. } => self.apply_moved_mutation(vm, id),
+            MapMutation::Moved { id, from, to } => {
+                self.apply_moved_mutation(vm, resources, id, from, to)
+            }
             MapMutation::WorldResized => self.apply_world_resize(vm),
         }
     }
@@ -2727,12 +2787,41 @@ impl Server {
         self.deleted_objects.push(object);
     }
 
-    fn apply_moved_mutation(&mut self, vm: &Vm<'_>, id: u32) {
+    fn apply_moved_mutation(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        id: u32,
+        from: Option<u32>,
+        to: Option<u32>,
+    ) {
         self.place_movable(vm, id);
-        // Arrow-key movement already sent the mover's own frames.
-        if !self.key_moved_mobs.remove(&id) {
-            self.apply_teleport_mutation(vm, id);
+        // The input path already sent this connection the movement frames.
+        if self.key_moved_mobs.remove(&id) {
+            return;
         }
+        // A one-tile move of a client's own mob is player movement, even when it
+        // came from a VM verb (TG's keyDown/keyUp -> keyLoop -> `mob.Move()`)
+        // rather than the built-in arrow keys. It needs the animated movement
+        // frames; only jumps and coalesced multi-tile moves are teleports.
+        let (Some(to), Some(dir)) = (to, moved_step_dir(vm, from, to)) else {
+            self.apply_teleport_mutation(vm, id);
+            return;
+        };
+        let connections: Vec<u64> = self.clients.iter()
+            .filter(|c| c.sent_refresh && c.self_mob == Some(id))
+            .map(|c| c.conn_id)
+            .collect();
+        if connections.is_empty() {
+            return;
+        }
+        for connection in connections {
+            self.prepare_moved_mob(vm, resources, connection, id, dir);
+            self.apply_moved_mob(vm, connection, id, to, dir);
+        }
+        // `apply_moved_mob` marks the move for the duplicate-suppression set;
+        // this journal entry is that move, so the marker has served its purpose.
+        self.key_moved_mobs.remove(&id);
     }
 
     /// A connection's own mob moved without an arrow key: send the compact
@@ -3803,7 +3892,7 @@ impl Server {
         let delta = VisionDelta { bounds: true, ..c.take_vision(&eye) };
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_for(x, y, z, dir, true, viewport, &eye, me, &delta),
+            &snapshot.worldstate_for(x, y, z, dir, true, viewport, &eye, me, &delta, snapshot.base_appid),
         );
         // The boot `0x0008` header and this frame both carry the origin.
         c.view_origin_sent = (0, 0);
@@ -3860,6 +3949,107 @@ impl Server {
         self.apply_moved_to(connection, mob, (x, y, z), dir)
     }
 
+    /// Refresh the wire state a successful step is about to serialize.
+    ///
+    /// TG recomputes `glide_size` inside `/client/Move()`, after the VM's
+    /// movement call starts and before it returns. The view resync at the end
+    /// of the tick is too late for the movement frame, so publish the live eye
+    /// state and own-mob appearance here. `apply_moved_mob` then sends the step
+    /// with the value that actually drove it, as dd.exe does.
+    ///
+    /// `Atom_SetDir` (101f9510) only interns a new appearance for a nonzero dir
+    /// that differs from the atom's current dir. This client's last own-mob
+    /// body tells us the current dir: only a turn to a different nonzero dir
+    /// gets the raw dir byte and `0x200`. Repeated steps in the same direction,
+    /// including the first step in the boot direction, reuse the earlier look.
+    ///
+    /// Eye values come from `client.eye` when the client is looking through a
+    /// different atom (FUN_101e4d00); only the pixel offsets come from the
+    /// client itself (Client_WriteVar 10174a70).
+    pub fn prepare_moved_mob(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        connection: u64,
+        mob: u32,
+        dir: u8,
+    ) {
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+            return;
+        };
+        let client_id = self.clients[idx].vm_client;
+        let identity_appid = self.clients[idx].identity_appid;
+        let (view_mode, current_dir) = {
+            let Some(world) = self.world.as_ref() else { return };
+            // Start from this client's own last appearance, not the shared boot
+            // map: the latter would forget a turn back to the boot direction.
+            let appid = identity_appid.unwrap_or_else(|| world.player_appid(dir));
+            let current_dir = world.appearance_body(appid)
+                .and_then(|body| AppearanceRecord::decode(body, wide_verb_ids()))
+                .map_or(0, |record| record.dir);
+            (world.view_mode, current_dir)
+        };
+        let moved = step_changes_appearance(current_dir, dir);
+        let eye_atom = client_id
+            .and_then(|client| vm.field_by_name(Val::object(client), "eye"))
+            .filter(|value| value.tag == 0x29)
+            .map_or(mob, |value| value.data);
+        let eye = eye_state_for_vm(vm, eye_atom, view_mode).map(|mut eye| {
+            if let Some(client) = client_id {
+                eye.pixel = super::wire::pixel_offsets(vm, client);
+            }
+            eye
+        });
+        {
+            let c = &mut self.clients[idx];
+            if let Some(eye) = eye {
+                if let Some(view) = c.view.as_mut() {
+                    view.eye_state = eye;
+                    view.dir = dir;
+                }
+            }
+        }
+        let Some(probe) = self.own_mob_body(vm, resources, mob, 0, dir, moved) else {
+            return;
+        };
+        let previous = self.clients[idx].identity_appid;
+        let previous_body = self.clients[idx].identity_body.clone();
+        let Some(world) = self.world.as_mut() else { return };
+        // `Atom_SetDir` does not intern when the appearance is unchanged (the
+        // first step in the boot direction). Keep that appid rather than
+        // allocating a second, identical look under a new id.
+        let unchanged = previous.filter(|_| {
+            previous_body.as_deref().is_some_and(|body| body.len() >= 4 && body[4..] == probe[4..])
+        });
+        let (appid, body, recycled) = if let Some(old) = unchanged {
+            let mut body = probe;
+            body[..4].copy_from_slice(&old.to_le_bytes());
+            (old, body, false)
+        } else {
+            world.intern_appearance(probe)
+        };
+        // The stepped body replaces this connection's previous identity. Drop
+        // that user count so a sequence of turns does not pin every old look.
+        let released = previous.filter(|old| *old != appid);
+        if let Some(old) = released {
+            world.release_appearance(old);
+        }
+        if recycled {
+            // The id may still be cached under the body it had before. Every
+            // client must fetch the new body again before a record names it.
+            for c in &mut self.clients {
+                c.sent_appids.remove(&appid);
+            }
+        }
+        if let Some(old) = released {
+            self.invalidate_appid(old);
+        }
+        let c = &mut self.clients[idx];
+        c.identity_mob = Some(mob);
+        c.identity_appid = Some(appid);
+        c.identity_body = Some(body);
+    }
+
     /// As `apply_moved_mob`, with wire coordinates already resolved.
     pub fn apply_moved_to(&mut self, connection: u64, mob: u32, (x, y, z): (u16, u16, u16), dir: u8) -> bool {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
@@ -3894,22 +4084,29 @@ impl Server {
             return true;
         }
         let me = c.self_rec;
+        // The stepped appid belongs to this connection, not to the shared boot
+        // map. Fall back to the snapshot only before the client has a live
+        // identity body.
+        let appid = c.identity_appid.unwrap_or_else(|| snapshot.player_appid(dir));
         // The lobby fixture binds the client to the captured player. Rebind to
         // the real VM mob the first time the desktop player moves.
         if !c.vm_bound {
-            c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, snapshot.player.appid));
+            c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, appid));
             c.vm_bound = true;
         }
-        // Stock re-sends the mover's appearance with each step. The live
-        // identity body is this client's own look; the snapshot body is only
-        // the boot preview's.
-        let appid = snapshot.player_appid(dir);
-        if c.identity_appid == Some(appid) {
-            if let Some(body) = c.identity_body.clone() {
-                c.send_appearance(snapshot, &body);
+        // `ServerSendAppearanceMsg` (101e05e0) publishes a body only when this
+        // link has not already been sent that appid. The live identity body is
+        // this client's own look; the snapshot body is only the boot preview's.
+        if !c.sent_appids.contains(&appid) {
+            if c.identity_appid == Some(appid) {
+                if let Some(body) = c.identity_body.clone() {
+                    c.send_appearance(snapshot, &body);
+                    c.sent_appids.insert(appid);
+                }
+            } else if let Some(body) = snapshot.appearance_body(appid) {
+                c.send_appearance(snapshot, body);
+                c.sent_appids.insert(appid);
             }
-        } else if let Some(body) = snapshot.appearance_body(appid) {
-            c.send_appearance(snapshot, body);
         }
         let viewport = c.viewport_in(snapshot);
         let eye = c.view.as_ref().map(|view| view.eye_state)
@@ -3919,7 +4116,7 @@ impl Server {
         let delta = c.take_vision(&eye);
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me, &delta),
+            &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me, &delta, appid),
         );
         c.note_view_origin(snapshot, x, y, viewport);
         c.sync_objects(snapshot, None);
@@ -3932,7 +4129,7 @@ impl Server {
             c.log(format!("move mob={mob} dir={dir} to ({x},{y},{z})"));
         }
         // The VM journal also records the loc change. Keep a marker so the map
-        // delta flush does not send this connection the teleport form too.
+        // delta flush does not send this movement as a teleport too.
         self.key_moved_mobs.insert(mob);
         true
     }
@@ -4409,6 +4606,54 @@ mod tests {
                 Err(e) => panic!("handshake read failed: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn adjacent_step_dir_covers_every_byond_direction() {
+        let origin = (5, 5, 2);
+        for (to, dir) in [
+            ((5, 6, 2), 1),
+            ((5, 4, 2), 2),
+            ((6, 5, 2), 4),
+            ((4, 5, 2), 8),
+            ((6, 6, 2), 5),
+            ((4, 6, 2), 9),
+            ((6, 4, 2), 6),
+            ((4, 4, 2), 10),
+        ] {
+            assert_eq!(adjacent_step_dir(origin, to), Some(dir), "{to:?}");
+        }
+        assert_eq!(adjacent_step_dir(origin, (5, 7, 2)), None);
+        assert_eq!(adjacent_step_dir(origin, (5, 5, 3)), None);
+        assert_eq!(adjacent_step_dir(origin, origin), None);
+    }
+
+    #[test]
+    fn only_a_changed_nonzero_dir_creates_a_stepped_appearance() {
+        assert!(step_changes_appearance(2, 4));
+        assert!(step_changes_appearance(4, 2));
+        assert!(!step_changes_appearance(4, 4));
+        assert!(!step_changes_appearance(2, 0));
+    }
+
+    #[test]
+    fn live_identity_keeps_the_stepped_appid_and_flag() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let mut record = AppearanceRecord::template(world::APP_MOB).unwrap();
+        record.id = 123;
+        record.dir = 4;
+        record.word = 0x286;
+        let body = record.encode([32, 32]);
+        let c = &mut server.clients[0];
+        c.identity_mob = Some(77);
+        c.identity_appid = Some(123);
+        c.identity_body = Some(body);
+        assert_eq!(server.client_identity_for(conn, 77), Some((123, 4, true)));
+        assert_eq!(server.client_identity_for(conn, 78), None);
     }
 
     #[test]

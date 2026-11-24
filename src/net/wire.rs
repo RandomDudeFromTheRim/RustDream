@@ -22,6 +22,14 @@ pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
 pub const DIR_EAST: u8 = 4;
 pub const DIR_WEST: u8 = 8;
+pub const DIR_NORTHEAST: u8 = DIR_NORTH | DIR_EAST;
+pub const DIR_SOUTHEAST: u8 = DIR_SOUTH | DIR_EAST;
+pub const DIR_NORTHWEST: u8 = DIR_NORTH | DIR_WEST;
+pub const DIR_SOUTHWEST: u8 = DIR_SOUTH | DIR_WEST;
+pub const ALL_DIRS: [u8; 8] = [
+    DIR_NORTH, DIR_SOUTH, DIR_EAST, DIR_WEST,
+    DIR_NORTHEAST, DIR_SOUTHEAST, DIR_NORTHWEST, DIR_SOUTHWEST,
+];
 
 /// `world.map_format` constants as stored in the DMB tail.
 #[cfg(test)]
@@ -875,11 +883,32 @@ fn eye_values(vm: &Vm<'_>, id: u32, name: &str) -> Vec<f32> {
     out
 }
 
-fn eye_number(vm: &Vm<'_>, id: u32, name: &str, fallback: f32) -> f32 {
-    eye_values(vm, id, name)
-        .into_iter()
+/// A materialised live value wins; only an unmaterialised zero falls back to
+/// inherited defaults. Taking the largest of every candidate would pin TG's
+/// `glide_size` at its compiled `/atom/movable` value of 8 no matter what
+/// `/client/Move()` set for this step.
+fn effective_eye_number(own: Option<f32>, inherited: &[f32], fallback: f32) -> f32 {
+    if let Some(own) = own.filter(|v| v.is_finite() && *v != 0.0) {
+        return own;
+    }
+    inherited.iter().copied()
         .chain(std::iter::once(fallback))
         .fold(0.0, f32::max)
+}
+
+fn eye_number(vm: &Vm<'_>, id: u32, name: &str, fallback: f32) -> f32 {
+    let ids = field_ids(vm, name);
+    let own = {
+        let objects = vm.objects.borrow();
+        ids.iter().filter_map(|&field| {
+            objects.get(id as usize)
+                .and_then(|slot| slot.fields.get(&field).copied())
+                .filter(|v| v.tag == 0x2a)
+                .map(|v| v.as_f32())
+        })
+        .find(|v| v.is_finite() && *v != 0.0)
+    };
+    effective_eye_number(own, &eye_values(vm, id, name), fallback)
 }
 
 /// Bits DD reserves in the wire appearance word but does not expose as a DM
@@ -2247,7 +2276,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     // A live player mob goes out through the same builder as its later
     // identity refreshes (`live_mob_appearance`), overlays included.
     let player_body = if player.object_id != 0 {
-        let role = AtomRole::OwnMob { dir: player.dir };
+        let role = AtomRole::OwnMob { dir: player.dir, moved: false };
         atom_record_body(vm, resources, player.object_id, player_appid, role, &mut builder)
             .unwrap_or(player_body)
     } else {
@@ -2256,7 +2285,9 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     builder.appearances.push((player_appid, player_body));
     builder.sent_appids.insert(player_appid);
     let mut player_apps = HashMap::new();
-    for dir in [DIR_NORTH, DIR_SOUTH, DIR_EAST, DIR_WEST] {
+    // Boot starts with one nondirectional look for every facing. Live steps are
+    // per-connection and are kept on the connection, not in this shared map.
+    for dir in ALL_DIRS {
         player_apps.insert(dir, player_appid);
     }
     player.appid = player_appid;
@@ -2339,8 +2370,10 @@ pub enum AtomRole {
     AnimationStep,
     /// A `client.screen` entry (map_view objects in secondary map controls too).
     Screen,
-    /// The client's own mob, facing `dir`.
-    OwnMob { dir: u8 },
+    /// The client's own mob, facing `dir`. `moved` marks the appearance
+    /// `Atom_SetDir` creates on a changed nonzero step: raw `dir` plus the
+    /// `0x200` movement flag. An unchanged step keeps the earlier appearance.
+    OwnMob { dir: u8, moved: bool },
 }
 
 /// The `text` initial for a non-mob atom appearance.
@@ -2406,7 +2439,7 @@ pub fn atom_record_body(
     let icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
     let icon_state = text_any(vm, object_id, "icon_state");
     let dir = match role {
-        AtomRole::OwnMob { dir } => dir,
+        AtomRole::OwnMob { dir, .. } => dir,
         _ => number_any(vm, object_id, "dir").unwrap_or(2.0) as u8,
     };
     let layer = number_any(vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
@@ -2436,8 +2469,14 @@ pub fn atom_record_body(
             (template(kind, dir), short, word)
         }
         // Stock DD's player record uses the non-directional mob template, with
-        // the same word the `0x0007` eye block reports.
-        AtomRole::OwnMob { .. } => (world::APP_MOB, short_label(0x08, &icon_state, &name), eye_flags(vm, object_id)),
+        // the same word the `0x0007` eye block reports. A changed nonzero step
+        // runs `Atom_SetDir`, which ORs 0x200 into that appearance's flags; an
+        // unchanged step leaves the previously interned appearance alone.
+        AtomRole::OwnMob { moved, .. } => (
+            world::APP_MOB,
+            short_label(0x08, &icon_state, &name),
+            own_mob_word(eye_flags(vm, object_id), moved),
+        ),
     };
     let mut record = AppearanceRecord::template(record_template)?;
     record.id = appid;
@@ -2539,6 +2578,13 @@ fn overlay_word(appearance_flags: u32) -> u32 {
 
 fn appearance_word(appearance_flags: u32, bits: AppearanceBits) -> u32 {
     overlay_word(appearance_flags) | bits.word()
+}
+
+/// `Atom_SetDir` (101f9510) sets this bit on the mob's appearance flags when a
+/// nonzero direction actually changes. It is part of the interned appearance,
+/// so the `0x0026` and the `0x0007` appid both describe the same flagged look.
+fn own_mob_word(base: u32, moved: bool) -> u32 {
+    if moved { base | 0x200 } else { base }
 }
 
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
@@ -2864,20 +2910,23 @@ fn encode_rle(w: &mut Writer, ids: &[u32]) {
     }
 }
 
-/// Build the `0x0026` body for a live `/client/mob` at an existing player appid.
+/// Build the `0x0026` body for a live `/client/mob`.
 ///
-/// The boot snapshot's player atom and its inview record already use that id.
-/// Rebinding `0x0009` to a fresh high id would leave the drawn self atom on the
-/// old appearance, so identity changes refresh the body in place instead.
+/// `appid` is already the id this appearance will be published under. Movement
+/// callers build at 0 and let the server intern the result on that connection,
+/// so identical directional looks share one appid as DD's appearance tree does.
+/// The boot snapshot's player atom and its inview record use the base id, so
+/// identity refreshes can still build at that existing id.
 pub fn live_mob_appearance(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     mob: u32,
     appid: u32,
     dir: u8,
+    moved: bool,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
-    atom_record_body(vm, resources, mob, appid, AtomRole::OwnMob { dir }, sink)
+    atom_record_body(vm, resources, mob, appid, AtomRole::OwnMob { dir, moved }, sink)
 }
 
 impl WireWorld {
@@ -3547,6 +3596,12 @@ impl WireWorld {
         (hud, recycled)
     }
 
+    /// Boot appid used when a client has not interned a stepped look yet.
+    ///
+    /// Live per-direction appids belong to each connection, not to the shared
+    /// snapshot: two clients can turn their own mobs to the same dir with
+    /// different appearances. Callers pass the client's identity appid to
+    /// `worldstate_for` instead of writing it back here.
     pub fn player_appid(&self, dir: u8) -> u32 {
         self.player_apps.get(&dir).copied().unwrap_or(self.player.appid)
     }
@@ -3617,7 +3672,7 @@ impl WireWorld {
         view: Viewport,
         eye: &EyeState,
     ) -> Vec<u8> {
-        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self(), &Self::test_delta(eye, initial))
+        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self(), &Self::test_delta(eye, initial), self.player_appid(dir))
     }
 
     /// The vision delta a fresh link sends first (initial) or a frame with no
@@ -3632,7 +3687,9 @@ impl WireWorld {
     }
 
     /// `0x0007` for one live client: its own mob record is `me`, the ref and key
-    /// that client's `client.mob` holds in the mob table.
+    /// that client's `client.mob` holds in the mob table. `self_appid` is that
+    /// client's own-mob appearance, which may differ from another client's for
+    /// the same dir; the initial frame ignores it and uses the boot appid.
     pub fn worldstate_for(
         &self,
         x: u16,
@@ -3644,8 +3701,9 @@ impl WireWorld {
         eye: &EyeState,
         me: SelfRec,
         delta: &VisionDelta,
+        self_appid: u32,
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me, delta)
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me, delta, self_appid)
     }
 
     /// A `0x0007` that carries only a vision change (flags 0x01 plus 0x20/0x80,
@@ -3726,7 +3784,7 @@ impl WireWorld {
         eye: (u16, u16),
     ) -> Vec<u8> {
         let state = self.eye_state();
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &state, self.preview_self(), &Self::test_delta(&state, initial))
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &state, self.preview_self(), &Self::test_delta(&state, initial), self.player_appid(dir))
     }
 
     /// As `worldstate_body_at`, for a runtime-negotiated viewport and with the
@@ -3743,10 +3801,11 @@ impl WireWorld {
         state: &EyeState,
         me: SelfRec,
         delta: &VisionDelta,
+        self_appid: u32,
     ) -> Vec<u8> {
-        // The initial frame carries the player's base appearance (7), while a
-        // movement frame carries the directional one (6/8/9/10).
-        let appid = if initial { self.base_appid } else { self.player_appid(dir) };
+        // The initial frame carries the player's boot appearance; later frames
+        // carry the caller's own interned identity appid for this connection.
+        let appid = if initial { self.base_appid } else { self_appid };
         let mut w = Writer::with_capacity(if initial { 128 } else { 77 });
         // Flag bits: 0x02 X axis, 0x04 Y axis, 0x06 eye block, 0x20 sight,
         // 0x40 DM value, 0x80 vision sub-block. The initial frame also carries
@@ -4508,7 +4567,7 @@ mod tests {
         let view = world.viewport();
         let eye = world.eye_state();
         let me = SelfRec { reference: 5, key: 9 };
-        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me, &VisionDelta::default());
+        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me, &VisionDelta::default(), world.player_appid(DIR_SOUTH));
         // The movement frame ends with new=0, then pos/bind/dir/appearance,
         // each one record naming the self ref and key.
         let record = [5u8, 0, 0, 0, 9, 0];
@@ -4577,6 +4636,61 @@ mod tests {
     }
 
     #[test]
+    fn a_live_glide_size_wins_over_its_compiled_default() {
+        // TG compiles /atom/movable/glide_size = 8, then /client/Move() writes
+        // the per-step value (often 32, or less when the mob is slowed). The old
+        // max-of-candidates rule reported 8 for every slower step.
+        assert_eq!(effective_eye_number(Some(4.0), &[8.0], 0.0), 4.0);
+        assert_eq!(effective_eye_number(Some(32.0), &[8.0], 0.0), 32.0);
+        assert_eq!(effective_eye_number(Some(0.0), &[8.0, 4.0], 0.0), 8.0);
+        assert_eq!(effective_eye_number(None, &[8.0, 4.0], 0.0), 8.0);
+        assert_eq!(effective_eye_number(None, &[], 2.5), 2.5);
+    }
+
+    #[test]
+    fn own_mob_word_sets_the_setdir_movement_bit() {
+        // Atom_SetDir (101f9510) ORs 0x200 into the appearance flags only on a
+        // changed nonzero dir. It is part of the interned body, not a send flag.
+        assert_eq!(own_mob_word(0x86, false), 0x86);
+        assert_eq!(own_mob_word(0x86, true), 0x286);
+        assert_eq!(own_mob_word(0x60200000, true), 0x60200200);
+    }
+
+    #[test]
+    fn moved_player_appearances_intern_by_body_not_by_shared_direction() {
+        let mut world = capture_world();
+        // A per-client step calls the shared allocator but keeps the returned
+        // appid on that connection. Different looks get different ids; the same
+        // look reuses one, exactly as DD's appearance tree does.
+        let (east, east_body, _) = world.intern_appearance(vec![0, 0, 0, 0, 1, 2, 3]);
+        let (northeast, ne_body, _) = world.intern_appearance(vec![0, 0, 0, 0, 4, 5, 6]);
+        assert_ne!(east, northeast);
+        // The shared boot map is untouched: two clients may face the same dir
+        // with different appearances.
+        assert_eq!(world.player_appid(DIR_SOUTHWEST), world.player.appid);
+        assert_eq!(world.appearance_body(east), Some(east_body.as_slice()));
+        assert_eq!(world.appearance_body(northeast), Some(ne_body.as_slice()));
+        let (again, _, _) = world.intern_appearance(vec![0, 0, 0, 0, 1, 2, 3]);
+        assert_eq!(again, east);
+    }
+
+    #[test]
+    fn worldstate_uses_each_clients_own_identity_appid() {
+        let world = capture_world();
+        let view = world.viewport();
+        let eye = world.eye_state();
+        let me = SelfRec { reference: 5, key: 9 };
+        let a = world.worldstate_for(4, 5, 0, DIR_EAST, false, view, &eye, me,
+            &VisionDelta::default(), 100);
+        let b = world.worldstate_for(4, 5, 0, DIR_EAST, false, view, &eye, me,
+            &VisionDelta::default(), 200);
+        assert_ne!(a, b);
+        assert!(a.windows(4).any(|w| w == 100u32.to_le_bytes()));
+        assert!(b.windows(4).any(|w| w == 200u32.to_le_bytes()));
+        assert!(!b.windows(4).any(|w| w == 100u32.to_le_bytes()));
+    }
+
+    #[test]
     fn animate_movement_bits_follow_byond_packing() {
         // Appearance::SetAnimVar converts with FloatTou4c, then writes
         // (value - 1) & 3 into bits 14-15 and bit 10 for a zero value.
@@ -4617,7 +4731,7 @@ mod tests {
         let world = capture_world();
         let state = eye(0x400, 2, 0);
         let initial = VisionDelta { bounds: true, ..VisionSent::fresh().delta(&state) };
-        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, true, world.viewport(), &state, world.preview_self(), &initial);
+        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, true, world.viewport(), &state, world.preview_self(), &initial, world.base_appid);
         assert_eq!(body[0] & 0xa0, 0x80, "no sight byte when sight is wide");
         assert!(body.windows(5).any(|w| w == [0x77, 2, 0, 0x00, 0x04]));
     }
@@ -4627,9 +4741,9 @@ mod tests {
         let world = capture_world();
         let state = eye(0x3c, 2, 0);
         let d = VisionDelta { sight: Some(0x3c), ..VisionDelta::default() };
-        let body = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &d);
+        let body = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &d, world.player_appid(DIR_EAST));
         assert_eq!(body[0], 0x23);
-        let plain = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &VisionDelta::default());
+        let plain = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &VisionDelta::default(), world.player_appid(DIR_EAST));
         // The sight byte sits right after the eye block and nothing else moves.
         // [flags][x pair 4][eye block 22] then the sight byte.
         let mut expect = plain.clone();
