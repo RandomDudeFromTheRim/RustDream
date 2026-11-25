@@ -32,10 +32,12 @@ Server log archive: `logs/voidcrew-live-2026-11-25/` (ignored by git).
   path sent none). Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo
   tests 258.
 - **Area appearance changes (candidate fix, 2026-11-25).** Weather overlays are
-  mutable appearances on `area.overlays`. A live area visual mutation now
-  publishes a fresh area appearance and `0x0086 [area index][appid]` binding
-  instead of silently replacing the cached body the client never reloads. This
-  is aimed at storm/lightning/warning overlays; needs a live weather check.
+  mutable appearances on `area.overlays`. `overlays`/`underlays` list writes now
+  journal a visual mutation even though they are list mutations, and a live area
+  mutation publishes a fresh area appearance and `0x0086 [area index][appid]`
+  binding instead of silently replacing the cached body the client never
+  reloads. This is aimed at storm/lightning/warning overlays; needs a live
+  weather check.
 - **Default-turf appearance name (candidate fix, 2026-11-25).** Appearance id 0
   is `world.turf` and was still built from the inherited `name`, unlike the
   per-cell map records. Map floors that are the default turf therefore kept the
