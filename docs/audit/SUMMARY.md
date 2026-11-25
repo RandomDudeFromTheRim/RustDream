@@ -43,12 +43,14 @@ codebases).
 2. **animate()** sets the final values and keeps DD's step list (`runtime/animate.rs`).
    `0x00f0` reaches the map objs/mobs a client holds, its own mob, its screen atoms and its
    images, at animate time and again when one comes into view or an image is added; turfs,
-   areas, client.color and filters get no frame, and the layout is not yet compared with a
-   DD capture or checked live (6933 uses). flick is not covered by this work: it sends state names for screen
-   atoms and held records only, and diagnoses icon values. **M.**
+   areas, client.color and filters get no frame. Frames are now sent per `animate()` call
+   (fresh then appends) with DD's previous-tick delay; their shape/delays were compared
+   with a fresh dd.exe balloon capture and confirmed in a fresh rustyond TG capture (6933
+   uses). flick is not covered by this work: it sends state names for screen atoms and held
+   records only, and diagnoses icon values. **M.**
 3. **client.images and image override** are sent (`0x0033`-`0x0035`, `src/net/images.rs`) in
-   dd.exe's event order and `client.images` is a real special list; not yet checked on a live
-   client. **S.**
+   dd.exe's event order and `client.images` is a real special list; the image-target fix
+   worked for TG balloon alerts and runechat in a user live check. **S.**
 4. **Visibility.** `view()`/`viewers()`/`hearers()` now follow dd.exe's line of sight,
    lighting, invisibility and sight flags on every probe layout (`src/runtime/vision.rs`). The
    per-client footprint still sends everything in the view rectangle (whether dd.exe culls is

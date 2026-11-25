@@ -29,6 +29,14 @@ use crate::runtime::{MapMutation, Val, Vm};
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
 /// the wire but need tens of thousands of client pulls for TG's RSC.
 const RES_CHUNK: usize = 512 * 1024;
+/// One `0x00f0` to send: the steps recorded by one animate() call, or the whole
+/// list when a client starts holding an animated object. `continued` is DD's
+/// `is_chain`, so a continued call writes chain byte 0.
+struct AnimFrame {
+    call_id: u64,
+    continued: bool,
+    steps: Vec<WireAnimStep>,
+}
 /// Pre-map timing frame: `[tick ms][client frame ms]`. dd.exe's world settings
 /// send `[100][100]` for a 10 fps world; a live `client.fps` / `client.tick_lag`
 /// write sends the follow-up frame with the client's own rate. The `[tick][10]`
@@ -3230,7 +3238,10 @@ impl Server {
     /// `client.color` and filters are not covered.
     pub fn send_animations(&mut self, vm: &Vm<'_>, updates: Vec<crate::runtime::animate::AnimUpdate>) {
         use super::animate::{AnimInput, AnimStepInput, WireAnimStep};
-        let now = vm.world.time.get();
+        // DD builds a step's start from the active tick value, but sends the frame
+        // with the previous tick's time (byond-re `FUN_10228e90` and
+        // `ServerSendAnimateMsg`), so a step made this tick has a 0.5 delay here.
+        let send_time = vm.world.time.get() - f64::from(vm.world.tick_lag.get());
         let config = Arc::clone(&self.config);
         let mut inputs = Vec::with_capacity(updates.len());
         // Overlay ids interning recycled while step bodies were built.
@@ -3290,6 +3301,8 @@ impl Server {
             let steps = if animatable {
                 update.steps.iter().map(|step| AnimStepInput {
                     uid: step.uid,
+                    call_id: step.call_id,
+                    continued: step.continued,
                     from: build(step.from.as_ref(), step.from_filters.as_ref()),
                     to: build(step.to.as_ref(), step.to_filters.as_ref()),
                     step: WireAnimStep {
@@ -3314,27 +3327,32 @@ impl Server {
         for id in fresh {
             self.invalidate_appid(id);
         }
-        self.send_animation_frames(inputs, now);
+        self.send_animation_frames(inputs, send_time);
     }
 
     /// The VM-free half of `send_animations`: intern the new steps' bodies, keep the
-    /// ids per object, and send the frames. A step already sent keeps its ids (by
-    /// `uid`); ids of steps that left the list are released after the new ones are
-    /// interned. An interned id that was recycled from another body is invalidated
-    /// on every connection first, so `ensure_appid` sends its new body.
-    pub(crate) fn send_animation_frames(&mut self, inputs: Vec<super::animate::AnimInput>, now: f64) {
+    /// ids per object, and send one frame per animate() call that added steps. A
+    /// step already sent keeps its ids (by `uid`); ids of steps that left the list
+    /// are released after the new ones are interned. An interned id that was
+    /// recycled from another body is invalidated on every connection first, so
+    /// `ensure_appid` sends its new body. `send_time` is DD's previous tick value.
+    pub(crate) fn send_animation_frames(&mut self, inputs: Vec<super::animate::AnimInput>, send_time: f64) {
+        use super::animate::CachedAnimStep;
         let mut sent = HashSet::new();
         for input in inputs {
             let Some(world) = self.world.as_mut() else { return };
             let object = input.object;
-            let mut old: HashMap<u64, WireAnimStep> = self.animations.take(object).into_iter().collect();
-            let mut steps = Vec::with_capacity(input.steps.len());
+            let mut old: HashMap<u64, CachedAnimStep> = self.animations.take(object).into_iter()
+                .map(|s| (s.uid, s)).collect();
+            let mut steps: Vec<CachedAnimStep> = Vec::with_capacity(input.steps.len());
+            let mut added: Vec<CachedAnimStep> = Vec::new();
             let mut recycled = Vec::new();
             for s in input.steps {
                 let mut step = s.step;
-                if let Some(kept) = old.remove(&s.uid) {
-                    step.from = kept.from;
-                    step.to = kept.to;
+                let fresh = if let Some(kept) = old.remove(&s.uid) {
+                    step.from = kept.step.from;
+                    step.to = kept.step.to;
+                    false
                 } else {
                     let from = s.from.map(|body| world.intern_appearance(body));
                     let to = s.to.map(|body| world.intern_appearance(body));
@@ -3355,20 +3373,52 @@ impl Server {
                         }
                         (None, None) => continue,
                     }
+                    true
+                };
+                let cached = CachedAnimStep {
+                    uid: s.uid,
+                    call_id: s.call_id,
+                    continued: s.continued,
+                    step,
+                };
+                steps.push(cached.clone());
+                if fresh {
+                    added.push(cached);
                 }
-                steps.push((s.uid, step));
             }
             for gone in old.into_values() {
-                world.release_appearance(gone.from);
-                world.release_appearance(gone.to);
+                world.release_appearance(gone.step.from);
+                world.release_appearance(gone.step.to);
             }
             for id in recycled {
                 self.invalidate_appid(id);
             }
             if input.send {
                 sent.insert(object);
-                let wire: Vec<WireAnimStep> = steps.iter().map(|(_, s)| s.clone()).collect();
-                self.send_animation_to_clients(object, &wire, now, None);
+                let frames = if steps.is_empty() {
+                    vec![AnimFrame { call_id: 0, continued: false, steps: Vec::new() }]
+                } else if added.is_empty() {
+                    // A stop call can change the existing list without adding a step.
+                    vec![AnimFrame {
+                        call_id: steps[0].call_id,
+                        continued: false,
+                        steps: steps.iter().map(|s| s.step.clone()).collect(),
+                    }]
+                } else {
+                    let mut frames: Vec<AnimFrame> = Vec::new();
+                    for cached in added {
+                        match frames.last_mut() {
+                            Some(frame) if frame.call_id == cached.call_id => frame.steps.push(cached.step.clone()),
+                            _ => frames.push(AnimFrame {
+                                call_id: cached.call_id,
+                                continued: cached.continued,
+                                steps: vec![cached.step.clone()],
+                            }),
+                        }
+                    }
+                    frames
+                };
+                self.send_animation_to_clients(object, &frames, send_time, None);
             }
             self.animations.put(object, steps);
         }
@@ -3380,8 +3430,12 @@ impl Server {
                     continue;
                 }
                 let Some(steps) = self.animations.steps(object) else { continue };
-                let wire: Vec<WireAnimStep> = steps.iter().map(|(_, s)| s.clone()).collect();
-                self.send_animation_to_clients(object, &wire, now, Some(idx));
+                let frames = vec![AnimFrame {
+                    call_id: steps[0].call_id,
+                    continued: false,
+                    steps: steps.iter().map(|s| s.step.clone()).collect(),
+                }];
+                self.send_animation_to_clients(object, &frames, send_time, Some(idx));
             }
         }
     }
@@ -3390,7 +3444,7 @@ impl Server {
     /// its screen atom, its own mob, a map record it holds, or an image in its
     /// `client.images`. Images are named by kind `0x0d`, the image id from that
     /// client's `0x0033`, and a zero version (byond-re `ServerSendAnimateMsg`).
-    fn send_animation_to_clients(&mut self, object: u32, steps: &[WireAnimStep], now: f64, only: Option<usize>) {
+    fn send_animation_to_clients(&mut self, object: u32, frames: &[AnimFrame], send_time: f64, only: Option<usize>) {
         use super::animate::{animate_body, S2C_ANIMATE};
         let Some(world) = self.world.as_ref() else { return };
         let image_targets: HashMap<u64, u32> = self.images.held.iter()
@@ -3414,11 +3468,17 @@ impl Server {
                 })
                 .or_else(|| image_targets.get(&c.conn_id).map(|&id| (0x0d, id, 0)));
             let Some((kind, reference, ver)) = target else { continue };
-            for step in steps {
+            // Every appearance named by any frame must reach the client before the
+            // first frame, just as DD sends them as it builds the message.
+            for step in frames.iter().flat_map(|frame| frame.steps.iter()) {
                 c.ensure_appid(world, step.from);
                 c.ensure_appid(world, step.to);
             }
-            c.send(S2C_ANIMATE, &animate_body(kind, reference, ver, steps, now));
+            for frame in frames {
+                c.send(S2C_ANIMATE, &animate_body(
+                    kind, reference, ver, frame.continued, &frame.steps, send_time,
+                ));
+            }
         }
     }
 
@@ -5980,6 +6040,13 @@ mod tests {
     }
 
     fn anim_input(object: u32, steps: &[(u64, &[u8], &[u8])]) -> super::super::animate::AnimInput {
+        let calls: Vec<_> = steps.iter().map(|&(uid, from, to)| (uid, uid, false, from, to)).collect();
+        anim_input_calls(object, &calls)
+    }
+
+    fn anim_input_calls(object: u32, steps: &[(u64, u64, bool, &[u8], &[u8])])
+        -> super::super::animate::AnimInput
+    {
         use super::super::animate::{AnimInput, AnimStepInput};
         let body = |tail: &[u8]| {
             let mut b = vec![0u8; 4];
@@ -5988,8 +6055,10 @@ mod tests {
         };
         AnimInput {
             object,
-            steps: steps.iter().map(|&(uid, from, to)| AnimStepInput {
+            steps: steps.iter().map(|&(uid, call_id, continued, from, to)| AnimStepInput {
                 uid,
+                call_id,
+                continued,
                 from: Some(body(from)),
                 to: Some(body(to)),
                 step: WireAnimStep {
@@ -6147,7 +6216,9 @@ mod tests {
         world.objects.insert(WireObject { pixel: [0; 4],
             object_id: 951, appid: 3, x: 200, y: 5, z: 0, dir: 2, kind: 0x09, reference: far_ref, key: 1,
         });
-        server.send_animation_frames(vec![anim_input(951, &[(4, b"S", b"T")])], 10.0);
+        // The step was made by a continued call, but a replay after entering view
+        // sends the whole list as a fresh frame.
+        server.send_animation_frames(vec![anim_input_calls(951, &[(4, 4, true, b"S", b"T")])], 10.0);
         server.poll(Duration::ZERO).unwrap();
         assert!(a.nothing_pending(), "nobody holds the object yet");
         server.world.as_mut().unwrap().objects.update(951, |o| o.x = 7);
@@ -6159,7 +6230,60 @@ mod tests {
         assert_eq!(appearances(&late).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![b"S".to_vec(), b"T".to_vec()]);
         let body = &late.last().unwrap().1;
         assert_eq!(&body[1..5], &far_ref.to_le_bytes());
+        assert_eq!(body[11], 1, "a replay is fresh");
         assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), -2.0);
+    }
+
+    #[test]
+    fn animate_frames_follow_each_call_and_tick_delay() {
+        use super::super::animate::S2C_ANIMATE;
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let (reference, _) = {
+            let world = server.world.as_mut().unwrap();
+            let (reference, key) = world.refs.ensure(Table::Obj, 952);
+            world.objects.insert(WireObject { pixel: [0; 4], object_id: 952, appid: 3,
+                x: 6, y: 5, z: 0, dir: 2, kind: 0x09, reference, key });
+            (reference, key)
+        };
+        server.changed_objects.push(952);
+        server.flush_object_deltas();
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_INVIEW);
+
+        // Three animate() calls in one flush: one fresh frame, then two appends.
+        let calls = [(1, 10, false, b"A".as_slice(), b"B".as_slice()),
+                     (2, 11, true, b"B".as_slice(), b"C".as_slice()),
+                     (3, 12, true, b"C".as_slice(), b"D".as_slice())];
+        server.send_animation_frames(vec![anim_input_calls(952, &calls)], 9.5);
+        server.poll(Duration::ZERO).unwrap();
+        let mut anims = Vec::new();
+        for _ in 0..3 {
+            let frames = a.read_until(S2C_ANIMATE);
+            anims.extend(frames.into_iter()
+                .filter(|(typ, _)| *typ == S2C_ANIMATE)
+                .map(|(_, body)| body));
+        }
+        assert_eq!(anims.len(), 3);
+        for (i, body) in anims.iter().enumerate() {
+            assert_eq!(&body[1..5], &reference.to_le_bytes());
+            assert_eq!(body[11], if i == 0 { 1 } else { 0 }, "only the first call is fresh");
+            assert_eq!(u16::from_le_bytes([body[12], body[13]]), 1, "one step per call");
+            assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), 0.5);
+        }
+        assert!(a.nothing_pending());
     }
 
     #[test]

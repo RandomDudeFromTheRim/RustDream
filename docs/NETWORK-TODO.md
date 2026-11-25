@@ -128,14 +128,22 @@ unverified.
   516.1667 client (a unit test decodes it the way Fugue's decoder does; Fugue's u16
   `tag` is DD's sequence id and its u32 `TimeBase` the tag string). `Server::send_animations`
   sends it to clients holding the obj/mob record, to the client whose own mob it is
-  (`self_rec`) and for a screen atom (HUD placement ref and ver, bodies from the HUD
-  builder), and again when a record, self binding or placement is first sent, as DD
-  does from Obj_AddUniqueValueRef. Each step's bodies are built once from the VM fields
-  recorded at that step and their ids kept per step until it leaves the list; a
-  recycled id is invalidated first. Not yet compared with a capture or checked live.
-  Missing: turfs/areas (kind 1/4), images (kind 0x0d), `client.color` (kind 5),
-  filters, the slice node, and the append form (`fresh` 0).
-  The own mob's frame names map-builder bodies, not its identity body.
+  (`self_rec`), for a screen atom (HUD placement ref and ver, bodies from the HUD
+  builder) and for an `/image` (kind `0x0d`, that client's image id, version zero).
+  DD sends one frame per `animate()` call: the first is fresh (chain byte 1) and a
+  continuing call appends (chain byte 0), normally with one step each. The net loop
+  groups recorded steps by call id, so calls made in one flush no longer become one
+  packed frame. The header delay is the step's start minus DD's previous tick value
+  (`world.time - tick_lag`), so a step made this tick gets `0.500` as in dd.exe. A
+  record, self binding, placement or image that is first sent still gets one fresh
+  frame holding the whole current list. Shape and delays were compared with a fresh
+  dd.exe balloon/runechat capture (`tools/proxy/animate_summary.py`: 92 image
+  frames — 30 fresh, 61 append, 1 stop; delays `0.500` in 91 of them). Each step's
+  bodies are built once from the VM fields recorded at that step and their ids kept
+  per step until it leaves the list; a recycled id is invalidated first. Missing:
+  turfs/areas (kind 1/4), `client.color` (kind 5), filters, the slice node, and
+  DD's exact bookkeeping for stop/named-sequence changes. The own mob's frame names
+  map-builder bodies, not its identity body.
 
 ### Done — overlays on screen objects and the live mob
 
@@ -165,7 +173,7 @@ captures:
   records are a separate path);
 - the `0x00f1` dd.exe sends for a holder turf just before its `0x00d8`.
 
-### P2 — `client.images` (`0x0033`-`0x0035`) is untested live
+### P2 — `client.images` (`0x0033`-`0x0035`) still has known differences
 
 The VM records each `client.images` change as an event (`src/runtime/client_images.rs`):
 an add, a removal (`-=`, `Remove`, `Cut`, `client.images = L`, deleting the image),
@@ -176,13 +184,19 @@ an add publishes the `0x0026`, flushes the client's pending removals as one
 client holding the image; what is still queued goes out at the end of the tick.
 The loc and vis_contents use `NetRef_EncodeTypeId` / raw value types (area: kind 4
 with its area id). The image's `0x0026` has no name fallback, no verbs and the
-word `0x04` plus `override` (`0x40000`). Not yet seen by a stock DreamSeeker.
-Known differences from dd.exe: every frame carries the image as it is after the
+word `0x04` plus `override` (`0x40000`). Seen by a stock DreamSeeker on TG after
+the image-target fix: balloon alerts and runechat both worked. Known differences
+from dd.exe: every frame carries the image as it is after the
 tick's VM work, so two writes in one tick give two identical `0x0035`; image ids
 are handed out at first send, not at image creation; an image's `animate()` list
 is sent after its `0x0033` as `0x00f0` kind `0x0d` (image id, version zero), with
-endpoints built like its `0x0033` appearance, but no live check yet; a non-default
-image `mouse_opacity` is not encoded in the word; index writes, `len`, `Swap`,
+endpoints built like its `0x0033` appearance — this fixed TG balloon alerts and
+runechat in a user live check. The per-call frame shape was then aligned with a
+dd.exe capture and confirmed in a fresh rustyond TG wire capture: each call sends
+one frame (chain 1, 0, 0) with `0.500` delays. Whole-list frames still appear when
+TG re-adds images (its `client.images = list()` path); byond-re's sender uses the
+same un-clamped start-minus-tick subtraction for those. A non-default image
+`mouse_opacity` is not encoded in the word; index writes, `len`, `Swap`,
 `Splice`, `&=` and `^=` on `client.images`
 change the list without sending anything (a `[rustyond]` line says so once); an
 area with no map cells has no area id and goes out as a null loc (also reported).

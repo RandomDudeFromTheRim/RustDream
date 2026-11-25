@@ -251,8 +251,14 @@ VM:
   The step-list bookkeeping is approximate: finished sequences are dropped by end time plus
   DD's 3.5-tick grace, and superseded ones once their successor has started, rather than
   by DD's per-step finish test (which also merges appearances); `ANIMATION_END_NOW` clears
-  the earlier steps where DD skips them to their end; the list is always re-sent whole
-  (`fresh` 1). None of this is compared with a DD capture yet.
+  the earlier steps where DD skips them to their end. On the wire, each `animate()` call
+  now gets its own `0x00f0` (fresh for the first call, append for a continuing call),
+  with delays measured from DD's previous tick value; only a list replayed on view
+  entry is sent whole. Frame shape and delays were compared with a fresh dd.exe
+  balloon/runechat capture and confirmed in a fresh rustyond TG capture
+  (`tools/proxy/animate_summary.py`): per-call frames use chain `1/0/0` with
+  `0.500` delays. Replays on image re-add keep the original (negative) start
+  delay, as byond-re's sender does.
 - `flick()` is outside the animate work: with an icon value (not a state name) it diagnoses
   and sends nothing, and only screen atoms and held obj/mob records get the state frames.
 - Older items, not re-checked against current code: glide results assume a 32-pixel
@@ -295,8 +301,11 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   screen atoms and its `client.images` images, and again when one comes into view or
   the image is added; turfs, areas, `client.color` and filters get no frame
   (`[rustyond] animate(): no 0x00f0 frame ...`, once). Image frames use kind `0x0d`,
-  that client's image id and a zero version. The frame is not yet compared with a DD
-  capture as a whole. Pixel-only steps keep the movable's
+  that client's image id and a zero version. The image-target fix was checked live on
+  TG by the user (balloon alerts and runechat both work). Frames are now sent per
+  `animate()` call rather than packed as a whole list, with DD's `0.5` same-tick
+  delay; the shape and delays were compared with a fresh dd.exe balloon capture and
+  confirmed in a fresh rustyond TG capture. Pixel-only steps keep the movable's
   pixel offsets in the endpoint `0x0026` bodies, so `from`/`to` appids differ as they do
   on dd.exe; screen atoms keep their `0x200` word and `screen_loc`, and an endpoint that
   animates a pixel var to zero sends no pixel tail. Checked live against dd.exe by

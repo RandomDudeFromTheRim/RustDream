@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarize decrypted 0x00f0 animate frames from a wire_relay.py capture.
 
-Usage: python animate_summary.py <capture> [--kind 0d] [--limit N]
+Usage: python animate_summary.py <capture> [--kind 0d] [--limit N] [--stats]
 
 Prints the header and every step of each matching frame, following the 516.1667
 layout in src/net/animate.rs. With --kind 0d it also reads the 0x0033 image
@@ -120,9 +120,13 @@ def main():
     ap.add_argument("capture")
     ap.add_argument("--kind", type=lambda v: int(v, 16), help="only this ref kind (e.g. 0d or 0x0d)")
     ap.add_argument("--limit", type=int, default=0, help="print at most N frames (0 = all)")
+    ap.add_argument("--stats", action="store_true",
+                    help="aggregate chain/count and delays instead of printing frames")
     args = ap.parse_args()
 
     frames = list(load(args.capture))
+    stats = {"undecodable": 0, "frames": 0, "chain": {}, "count": {}, "delay": {},
+             "step_delay": {}, "refs": {}}
     shown = 0
     # Keep the appid from the most recent 0x0033 for each image, in wire order.
     images = {}
@@ -135,9 +139,21 @@ def main():
         try:
             anim = decode_animate(body)
         except (ValueError, IndexError, struct.error) as exc:
-            print(f"line {line}: undecodable 0x00f0: {exc}")
+            stats["undecodable"] += 1
+            if not args.stats:
+                print(f"line {line}: undecodable 0x00f0: {exc}")
             continue
         if args.kind is not None and anim["kind"] != args.kind:
+            continue
+        if args.stats:
+            stats["frames"] += 1
+            for name, key in (("chain", anim["chain"]), ("count", anim["count"]),
+                              ("delay", round(anim["delay"], 3))):
+                stats[name][key] = stats[name].get(key, 0) + 1
+            stats["refs"][anim["ref"]] = stats["refs"].get(anim["ref"], 0) + 1
+            for step in anim["steps"]:
+                key = round(step["delay"], 3) if step["delay"] is not None else None
+                stats["step_delay"][key] = stats["step_delay"].get(key, 0) + 1
             continue
         appid = images.get(anim["ref"]) if args.kind == 0x0d else None
         match = "" if appid is None else (
@@ -154,7 +170,16 @@ def main():
         shown += 1
         if args.limit and shown >= args.limit:
             break
-    print(f"shown {shown} frame(s)")
+    if args.stats:
+        print(f"frames={stats['frames']} undecodable={stats['undecodable']} refs={len(stats['refs'])}")
+        for name in ("chain", "count", "delay", "step_delay"):
+            values = ", ".join(f"{key}:{value}" for key, value in sorted(
+                stats[name].items(), key=lambda item: (item[0] is None, item[0])))
+            print(f"{name}: {values}")
+        top = sorted(stats["refs"].items(), key=lambda item: -item[1])[:10]
+        print("top refs: " + ", ".join(f"{key:#x}:{value}" for key, value in top))
+    else:
+        print(f"shown {shown} frame(s)")
 
 
 if __name__ == "__main__":

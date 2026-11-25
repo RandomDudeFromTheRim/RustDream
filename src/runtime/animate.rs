@@ -98,6 +98,12 @@ pub(crate) struct AnimStep {
     /// Interned tag string id + 1, or 0 for no tag.
     pub(crate) tag: u32,
     pub(crate) command: Option<String>,
+    /// The animate() call that recorded this step. The net loop sends all steps
+    /// from one call in a single 0x00f0, as DD does.
+    pub(crate) call_id: u64,
+    /// Whether the call continued the last animated sequence. On the wire this
+    /// is the inverse of the chain byte (a continued call writes 0).
+    pub(crate) continued: bool,
 }
 
 impl AnimStep {
@@ -495,6 +501,7 @@ impl Vm<'_> {
             r.next_uid += 1;
             let uid = r.next_uid;
             r.calls = r.calls.wrapping_add(1);
+            let call_id = r.calls;
             if r.calls % PRUNE_EVERY == 0 {
                 self.prune_animations(&mut r, now);
             }
@@ -519,6 +526,8 @@ impl Vm<'_> {
                 seq,
                 tag,
                 command,
+                call_id: u64::from(call_id),
+                continued: chain,
             };
             if step.command.is_some() {
                 step.flags |= STEP_HAS_COMMAND;
@@ -908,6 +917,8 @@ mod tests {
             seq: 1,
             tag,
             command: None,
+            call_id: 1,
+            continued: false,
         }
     }
 

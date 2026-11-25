@@ -22,6 +22,7 @@ move it here.
 | `tests/live/client_new.py` | Live check of `client/New`'s return value: serves the `tests/live/clientnew/case_*.dme` worlds on dd.exe and rustyond, connects one hidden DreamSeeker to each, and compares the `CN:` lines they log (connection kept or ended, the client's mob). Run under `machine_slot.py live`. |
 | `tests/live/devtools.py` | Reads a live client's browser controls (tgui pages) over WebView2's DevTools port: page list, JS eval, console and network errors. |
 | `tools/proxy/wire_relay.py` | Relay between client and server that logs every frame, one log per connection; `decode_capture.py` decrypts a log (`--hex N` for raw bytes), `compare_captures.py` diffs two. |
+| `tools/proxy/animate_summary.py` | Decodes `0x00f0` frames in a wire capture and prints per-call shape, chain/count, delays and step fields (`--kind 0d` for image frames, `--stats` to aggregate); used to compare the per-call alignment with a dd.exe balloon capture. |
 | `tools/scripts/at_rev.py` | Builds any revision once into `.worktrees/` and prints (or runs a command with) its binary, for before/after comparisons. |
 | `tools/scripts/dead_code.py` | Splits compiler warnings into dead code (delete) and code only tests use (`#[cfg(test)]`). |
 | `tools/scripts/checkout.py` | `sibling("tgstation")`: the repositories next to the main checkout, also from a git worktree. |
