@@ -326,6 +326,11 @@ pub(crate) struct IconStore<'a> {
     /// that distinction here without changing the cache entries themselves.
     pub(crate) resource_meta: RefCell<HashMap<u32, (usize, Vec<u8>)>>,
     pub(crate) icons: RefCell<Vec<Rc<Icon>>>,
+    /// Decoded base icons for immutable DMB resources, keyed by resource id.
+    /// `icon()` still returns an independent icon value: callers share this Rc
+    /// only until a mutation, which uses `Rc::make_mut`. A changed file becomes
+    /// a different resource id, so there is no stale-content path.
+    pub(crate) decoded: RefCell<HashMap<u32, Rc<Icon>>>,
     /// Run-time icons appearances use, and what the clients know of them.
     pub(crate) appearance: RefCell<AppearanceIcons>,
 }
@@ -1223,7 +1228,21 @@ impl Vm<'_> {
     }
 
     fn read_icon(&self, value: Val) -> Result<Rc<Icon>, String> {
-        if matches!(value.tag, 0x06 | 0x0c | 0x27) {
+        // Compiled/dynamic resource ids are immutable byte identities. Reuse the
+        // decoded base icon; the returned Rc is copy-on-write for every mutating
+        // icon proc, so sharing is not visible to DM.
+        if value.tag == 0x0c {
+            if let Some(icon) = self.icon_store.decoded.borrow().get(&value.data).cloned() {
+                return Ok(icon);
+            }
+            let bytes = self
+                .file_bytes(value)
+                .ok_or_else(|| format!("cannot read icon resource {}", self.render_val(&value)))?;
+            let icon = Rc::new(Icon::decode(&bytes)?);
+            self.icon_store.decoded.borrow_mut().insert(value.data, Rc::clone(&icon));
+            return Ok(icon);
+        }
+        if matches!(value.tag, 0x06 | 0x27) {
             let bytes = self
                 .file_bytes(value)
                 .ok_or_else(|| format!("cannot read icon resource {}", self.render_val(&value)))?;
@@ -2130,7 +2149,7 @@ mod client_ordinal_tests {
         IconStore {
             archive: PathBuf::new(), dmb: &[], large: false, resources: Default::default(),
             dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
-            appearance: Default::default(),
+            decoded: Default::default(), appearance: Default::default(),
         }
     }
 

@@ -1352,6 +1352,7 @@ impl<'a> Vm<'a> {
                     return Ok(Val::num(removed as f32));
                 }
                 let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
+                lists.dirty(id);
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
                     *list = kept;
                 }
@@ -1426,6 +1427,7 @@ impl<'a> Vm<'a> {
                 }
                 let mut n = if idx < 1 { items.len() } else { idx as usize - 1 };
                 let inserted = spread(argv.get(1..).unwrap_or(&[]));
+                f.lists().dirty(id);
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
                     n = n.min(list.len());
                     list.splice(n..n, inserted.iter().copied());
@@ -1439,6 +1441,7 @@ impl<'a> Vm<'a> {
                 }
                 let a = argv.first().map(|v| v.as_f32()).unwrap_or(0.0) as usize;
                 let b = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0) as usize;
+                f.lists().dirty(id);
                 let mut ls = f.dmlists.borrow_mut();
                 let list = &mut ls[id as usize];
                 if a < 1 || b < 1 || a > list.len() || b > list.len() {

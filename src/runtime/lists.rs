@@ -239,6 +239,8 @@ pub(crate) struct Lists<'a> {
     /// a held reference to one reads as null, its procs fail as on null, and
     /// `locate()` no longer finds it. A bitset keeps the read-time test to a bit.
     pub(crate) dead: &'a RefCell<Vec<u64>>,
+    /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
+    pub(crate) assoc_only: &'a RefCell<HashSet<u32>>,
     pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
     pub(crate) class_tags: &'a [u8],
 }
@@ -295,6 +297,7 @@ impl Lists<'_> {
 
     /// The owner of this list went away: empty it and mark it dead.
     pub(crate) fn kill(&self, id: u32) {
+        self.assoc_only.borrow_mut().remove(&id);
         if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
             items.clear();
         }
@@ -316,8 +319,16 @@ impl Lists<'_> {
         }
     }
 
+    /// The vector no longer holds exactly the assoc keys; fall back to the
+    /// membership scan on the next new assoc key. Also called by the few
+    /// callers that still mutate `dmlists` directly.
+    pub(crate) fn dirty(&self, id: u32) {
+        self.assoc_only.borrow_mut().remove(&id);
+    }
+
     /// A new, empty `/list` (or `/alist`) with these items.
     pub(crate) fn create(&self, items: Vec<Val>, alist: bool) -> u32 {
+        let assoc_only = !alist && items.is_empty();
         let id = {
             let mut lists = self.items.borrow_mut();
             lists.push(items);
@@ -326,6 +337,10 @@ impl Lists<'_> {
         self.ensure(id);
         if alist {
             self.alists.borrow_mut().insert(id);
+        } else if assoc_only {
+            // Empty, and every later join is either an assoc key or marks this
+            // list dirty, so the insert path can skip the membership scan.
+            self.assoc_only.borrow_mut().insert(id);
         }
         id
     }
@@ -358,12 +373,19 @@ impl Lists<'_> {
     pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
         self.ensure(id);
         let akey = self.key(key);
-        if !self.is_alist(id) && !self.assoc.borrow()[id as usize].contains(akey) {
+        let (assoc_has_key, assoc_len) = self.assoc.borrow().get(id as usize)
+            .map_or((false, 0), |a| (a.contains(akey), a.len()));
+        if !self.is_alist(id) && !assoc_has_key {
+            let pure = self.assoc_only.borrow().contains(&id);
             let mut lists = self.items.borrow_mut();
-            if let Some(items) = lists.get_mut(id as usize)
-                && !items.iter().any(|item| val_eq(item, &key))
-            {
-                items.push(key);
+            if let Some(items) = lists.get_mut(id as usize) {
+                if pure && items.len() == assoc_len {
+                    // Pure lists contain exactly their assoc keys, so absent
+                    // from the tree means absent from the vector.
+                    items.push(key);
+                } else if !items.iter().any(|item| val_eq(item, &key)) {
+                    items.push(key);
+                }
             }
         }
         self.assoc.borrow_mut()[id as usize].set(akey, key, value);
@@ -426,6 +448,7 @@ impl Lists<'_> {
 
     /// Remove an alist key with its value.
     pub(crate) fn remove_key(&self, id: u32, key: Val) -> bool {
+        self.dirty(id);
         let akey = self.key(key);
         self.assoc.borrow_mut().get_mut(id as usize).is_some_and(|a| a.remove(akey).is_some())
     }
@@ -435,6 +458,7 @@ impl Lists<'_> {
     /// so `length()` and `for()` still see only filters.
     pub(crate) fn set_assoc(&self, id: u32, key: Val, value: Val) {
         self.ensure(id);
+        self.dirty(id);
         let akey = self.key(key);
         self.assoc.borrow_mut()[id as usize].set(akey, key, value);
     }
@@ -442,6 +466,7 @@ impl Lists<'_> {
     /// Drop every text-keyed association from a list's tree. Used when rebuilding
     /// a filter list's name index.
     pub(crate) fn remove_text_keys(&self, id: u32) {
+        self.dirty(id);
         let keys: Vec<Val> = self
             .assoc
             .borrow()
@@ -456,6 +481,7 @@ impl Lists<'_> {
     /// Replace a `/list`'s vector wholesale, dropping the values of items that are no
     /// longer present at all.
     pub(crate) fn replace_items(&self, id: u32, items: Vec<Val>) {
+        self.dirty(id);
         let gone: Vec<Val> = {
             let lists = self.items.borrow();
             lists.get(id as usize).map(|old| {
@@ -470,6 +496,7 @@ impl Lists<'_> {
 
     /// `L[i] = value` with a positional `i` (zero-based, in range).
     pub(crate) fn set_at(&self, id: u32, index: usize, value: Val) {
+        self.dirty(id);
         let old = {
             let mut lists = self.items.borrow_mut();
             let Some(items) = lists.get_mut(id as usize) else { return };
@@ -485,6 +512,16 @@ impl Lists<'_> {
 
     /// Remove the vector items in `range` (zero-based) and their values.
     pub(crate) fn cut(&self, id: u32, range: std::ops::Range<usize>) {
+        self.dirty(id);
+        // With no associated values there is nothing to forget; drop the range
+        // in place instead of collecting every removed item into a temporary.
+        if self.assoc.borrow().get(id as usize).is_none_or(Assoc::is_empty) {
+            if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
+                let range = range.start.min(items.len())..range.end.min(items.len());
+                items.drain(range);
+            }
+            return;
+        }
         let removed: Vec<Val> = {
             let mut lists = self.items.borrow_mut();
             let Some(items) = lists.get_mut(id as usize) else { return };
@@ -496,6 +533,7 @@ impl Lists<'_> {
 
     /// Batch the ordinary-list last-occurrence removals without repeated shifts.
     pub(crate) fn subtract_items(&self, id: u32, rhs: &[Val]) {
+        self.dirty(id);
         let mut remaining = HashMap::<(u8, u32), usize>::with_capacity(rhs.len());
         for &value in rhs {
             if let Some(key) = equality_key(value) {
@@ -528,6 +566,7 @@ impl Lists<'_> {
 
     /// Empty a `/list` or `/alist`, items and values alike (`L.len = 0`).
     pub(crate) fn clear(&self, id: u32) {
+        self.dirty(id);
         if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
             items.clear();
         }
@@ -538,6 +577,7 @@ impl Lists<'_> {
 
     /// `L.len = n` on a `/list`.
     pub(crate) fn resize(&self, id: u32, len: usize) {
+        self.dirty(id);
         let current = self.items.borrow().get(id as usize).map_or(0, Vec::len);
         if len < current {
             self.cut(id, len..current);
@@ -553,6 +593,7 @@ impl Lists<'_> {
 
     /// Append items to a `/list`, giving each the value it had in `values`.
     pub(crate) fn append(&self, id: u32, items: &[Val], values: &[(Val, Val)]) {
+        self.dirty(id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             list.extend_from_slice(items);
         }
@@ -619,6 +660,7 @@ impl Frame {
             assoc: &self.assoc,
             alists: &self.alist_ids,
             dead: &self.world.dead_lists,
+            assoc_only: &self.world.assoc_only,
             objects: &self.objects,
             class_tags: &self.class_tags,
         }
@@ -632,6 +674,7 @@ impl Vm<'_> {
             assoc: &self.assoc,
             alists: &self.alist_ids,
             dead: &self.world.dead_lists,
+            assoc_only: &self.world.assoc_only,
             objects: &self.objects,
             class_tags: &self.class_tags_rc,
         }

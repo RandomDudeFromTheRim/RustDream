@@ -205,6 +205,7 @@ impl Vm<'_> {
                 })
                 .unwrap_or(Val::null());
             if existing.tag == 0x28 {
+                f.lists().dirty(existing.data);
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(existing.data as usize) {
                     *list = entries;
                 }

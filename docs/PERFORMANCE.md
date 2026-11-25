@@ -21,6 +21,41 @@ Microbenchmarks (median ms; stock release -> mimalloc -> PGO): mapscale
 428 -> 319 -> 216; fieldwalk 117 -> 95.2 -> 81.6; listcorners
 549 -> 544 -> 265; listsubtract 56.0 -> 55.2 -> 46.9.
 
+## Implemented in the real tree (2026-11-25)
+
+Four of the faithful routes below are now implemented and validated:
+
+1. **Decoded-icon cache.** `/icon/New` from an immutable resource id reuses one
+   decoded base `Rc<Icon>`; every mutating icon proc still copies on write, and
+   file/text paths are not cached. `/icon/New` self time fell from 4.88 s to
+   ~0.56 s on the 300-tick run; the first step took the run from 23.6 s to
+   15.8 s. Memory rose by about 200 MiB (1.36 GiB -> 1.57 GiB private).
+2. **`refcount()` / `HandleQueue`.** Snapshot counts are now an id-indexed
+   `Vec<u32>` instead of a hashed map, the heap walk counts and queues
+   references in one pass without a per-node `held` vector, and `Cut` has a
+   no-associations fast path. The exact-count/reuse policy is unchanged.
+   `HandleQueue` self time fell from 2.76 s to ~1.9 s.
+3. **Type-descendant index.** `typesof()` caches the class ids under a queried
+   root in `type_order`; each call still builds a fresh DM list. Combined with
+   the assoc-only insert path, `typecacheof` self time fell from ~0.53 s to
+   ~0.26 s.
+4. **Assoc-only `/list` insert.** Lists whose vector is exactly their assoc keys
+   skip the linear membership scan for a new key. Every direct `dmlists`
+   mutator marks the list dirty, and the fast path also checks vector and assoc
+   lengths. All list/alist/typecache probes pass.
+
+Final 300-tick Voidcrew run: **15.4 s wall, 1,567 MiB private, 300 ticks and
+the same three pre-existing runtime errors**. Differential suite: **2475
+checks, 2418 PASS, 0 FAIL, 57 N/A**. `cargo test --release`: 257 passed. The
+parallel suite occasionally flakes in `byondapi` (a threaded probe); isolated
+runs are 45/45.
+
+Remaining work: `master/Initialize` and `early_assets/Initialize` still account
+for most measured action time, and `refcount()` remains ~1.8 s of the 300-tick
+run. The next faithful gains need generic call/field/list work, not game-specific
+shortcuts. The icon cache is currently unbounded; if long-round RSS grows,
+add an LRU by decoded bytes (eviction is unobservable; it only re-decodes).
+
 Decisions:
 
 - **mimalloc: adopted.** Small, allocation-only change; no DM semantics.
@@ -32,7 +67,8 @@ Decisions:
 - **Thin LTO: not adopted.** Within noise.
 - **`target-cpu=native`: local experiments only.** Neutral except ~5% on
   methodlookup; not portable.
-- **Allocation/hot-path redesign: next priority.** See below.
+- **Allocation/hot-path redesign: in progress.** Four routes above are
+  implemented; the remaining candidates are below.
 
 ## Profiler
 

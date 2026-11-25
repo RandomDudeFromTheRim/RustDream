@@ -182,6 +182,7 @@ impl Vm<'_> {
         let list = self.vis_list(item, VisSide::Locs);
         let lists = self.lists();
         let key = lists.key(Val::object(holder));
+        lists.dirty(list);
         let mut ls = self.dmlists.borrow_mut();
         let Some(items) = ls.get_mut(list as usize) else { return };
         if items.iter().any(|v| v.tag == 0x29 && v.data == holder) {
@@ -193,6 +194,7 @@ impl Vm<'_> {
 
     fn vis_unlink_back(&self, item: u32, holder: u32) {
         let Some(list) = self.contents.borrow().vis.locs.get(&item).copied() else { return };
+        self.lists().dirty(list);
         if let Some(items) = self.dmlists.borrow_mut().get_mut(list as usize) {
             items.retain(|v| !(v.tag == 0x29 && v.data == holder));
         }
@@ -220,6 +222,7 @@ impl Vm<'_> {
             return false;
         }
         let list = self.vis_list(holder, VisSide::Contents);
+        self.lists().dirty(list);
         if let Some(items) = self.dmlists.borrow_mut().get_mut(list as usize) {
             let at = at.unwrap_or(items.len()).min(items.len());
             items.insert(at, item);
@@ -234,6 +237,7 @@ impl Vm<'_> {
             return false;
         }
         let Some(list) = self.contents.borrow().vis.contents_list(holder) else { return false };
+        self.lists().dirty(list);
         let removed = {
             let mut ls = self.dmlists.borrow_mut();
             let Some(items) = ls.get_mut(list as usize) else { return false };

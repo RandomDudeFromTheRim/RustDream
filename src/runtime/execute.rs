@@ -4,6 +4,7 @@ use super::icons::PIXELS;
 use super::state::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Split a `shell()` command into an executable and arguments. dd.exe starts
 /// the executable directly, so a missing program returns null instead of a
@@ -181,6 +182,7 @@ fn capture_game_proc(path: &str) -> bool {
         || matches!(name, "weird_route_build_factory" | "weird_route_build_lake")
         || (path.contains("/fnf_battle/") && matches!(name, "start" | "begin_countdown" | "begin_song"))
         || (path.contains("/fnf_hud/") && matches!(name, "Initialize" | "Destroy"))
+        || path == "/datum/controller/subsystem/garbage/proc/HandleQueue"
 }
 
 impl<'a> Vm<'a> {
@@ -803,6 +805,7 @@ impl<'a> Vm<'a> {
                     | "/datum/language_holder/proc/gain_partial_understanding_from_language"
                     | "/datum/language_holder/proc/calculate_best_mutual_language"
                     | "/datum/controller/subsystem/early_assets/Initialize"
+                    | "/datum/controller/subsystem/garbage/proc/HandleQueue"
                     | "/datum/map_generator/cave_generator/generate_terrain"
                     | "/datum/map_generator/cave_generator/populate_terrain"
                     | "/datum/map_generator/cave_generator/proc/generate_terrain_with_biomes"
@@ -3560,43 +3563,57 @@ impl<'a> Vm<'a> {
                         if !matches!(a.tag, 0x08..=0x0B | 0x20) || a.data as usize >= self.class_paths.len() {
                             continue;
                         }
-                        // Memoised per call: 1 inherits from the root, 2 doesn't.
-                        let mut memo = vec![0u8; self.class_paths.len()];
-                        memo[a.data as usize] = 1;
-                        let classes = memo.len();
-                        let parent_of = |class: usize| match self.class_parents.get(class) {
-                            Some(&parent) if parent != 0xFFFF && (parent as usize) < classes => Some(parent as usize),
-                            _ => None,
-                        };
-                        for &i in self.type_order {
-                            if i >= memo.len() {
-                                continue;
-                            }
-                            // Walk up to the first ancestor already decided, then mark the
-                            // classes on the way with its verdict.
-                            let mut class = i;
-                            let mut steps = 0;
-                            let verdict = loop {
-                                if memo[class] != 0 {
-                                    break memo[class];
-                                }
-                                steps += 1;
-                                match parent_of(class) {
-                                    Some(parent) if steps < 256 => class = parent,
-                                    _ => break 2,
-                                }
+                        // The class hierarchy is fixed for the loaded DMB. Cache
+                        // the descendant ids for this root, in type_order order,
+                        // and build a fresh DM list each call so callers can
+                        // mutate their result. The old scan walked every class
+                        // on every typesof()/typecacheof() call.
+                        let root = a.data;
+                        let ids = if let Some(ids) = self.type_descendants.borrow().get(&root).cloned() {
+                            ids
+                        } else {
+                            let mut memo = vec![0u8; self.class_paths.len()];
+                            memo[root as usize] = 1;
+                            let classes = memo.len();
+                            let parent_of = |class: usize| match self.class_parents.get(class) {
+                                Some(&parent) if parent != 0xFFFF && (parent as usize) < classes => Some(parent as usize),
+                                _ => None,
                             };
-                            let mut class = i;
-                            while memo[class] == 0 {
-                                memo[class] = verdict;
-                                match parent_of(class) {
-                                    Some(parent) => class = parent,
-                                    None => break,
+                            let mut ids = Vec::new();
+                            for &i in self.type_order {
+                                if i >= memo.len() {
+                                    continue;
+                                }
+                                let mut class = i;
+                                let mut steps = 0;
+                                let verdict = loop {
+                                    if memo[class] != 0 {
+                                        break memo[class];
+                                    }
+                                    steps += 1;
+                                    match parent_of(class) {
+                                        Some(parent) if steps < 256 => class = parent,
+                                        _ => break 2,
+                                    }
+                                };
+                                let mut class = i;
+                                while memo[class] == 0 {
+                                    memo[class] = verdict;
+                                    match parent_of(class) {
+                                        Some(parent) => class = parent,
+                                        None => break,
+                                    }
+                                }
+                                if verdict == 1 {
+                                    ids.push(i);
                                 }
                             }
-                            if verdict == 1 {
-                                items.push(Val { tag: self.class_tags_rc[i], data: i as u32 });
-                            }
+                            let ids = Rc::new(ids);
+                            self.type_descendants.borrow_mut().insert(root, Rc::clone(&ids));
+                            ids
+                        };
+                        for &i in ids.iter() {
+                            items.push(Val { tag: self.class_tags_rc[i], data: i as u32 });
                         }
                     }
                     let id = {

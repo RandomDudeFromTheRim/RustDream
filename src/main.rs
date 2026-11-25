@@ -3285,6 +3285,7 @@ fn run() {
         },
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
         dead_lists: Default::default(),
+        assoc_only: Default::default(),
         lent_ids: Default::default(),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
@@ -3371,9 +3372,10 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), decoded: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
+            type_descendants: Default::default(),
             name_id,
             boot_progress: progress.as_ref(),
             boot_audit: (headless_round.is_some() || !queue_trace.is_empty() || args.iter().any(|a| a == "--boot-audit")).then(Default::default),
@@ -4045,9 +4047,10 @@ fn run() {
             database_store: Default::default(),
             icon_store: IconStore {
                 archive: std::path::Path::new(path).with_extension("rsc"),
-                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), appearance: Default::default(),
+                dmb: &data, large: h.large, resources: Default::default(), dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(), decoded: Default::default(), appearance: Default::default(),
             },
             icon_field: id_of("icon"),
+            type_descendants: Default::default(),
             name_id,
             boot_progress: None,
             boot_audit: None,

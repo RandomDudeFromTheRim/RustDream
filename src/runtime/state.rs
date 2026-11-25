@@ -183,6 +183,9 @@ pub(crate) struct WorldState {
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
     pub(crate) dead_lists: RefCell<Vec<u64>>,
+    /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
+    /// new assoc key cannot already be an item and needs no linear membership scan.
+    pub(crate) assoc_only: RefCell<std::collections::HashSet<u32>>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
@@ -1600,6 +1603,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         }
         Var::Arg(n) => {
             if let Some(id) = f.args_list.get() {
+                f.lists().dirty(id);
                 let mut lists = f.dmlists.borrow_mut();
                 let args = &mut lists[id as usize];
                 if n >= args.len() {
@@ -2259,6 +2263,11 @@ pub(crate) struct Vm<'a> {
     pub(crate) method_index: std::cell::OnceCell<HashMap<&'a str, HashMap<&'a str, usize>>>,
     pub(crate) previous_proc: &'a [Option<usize>],
     pub(crate) type_order: &'a [usize],
+    /// Class ids under each queried type root, in `type_order`. DMB classes are
+    /// immutable after load, so this only removes the repeated hierarchy scan
+    /// that `typesof()`/`typecacheof()` perform; a fresh DM list is still
+    /// returned on every call.
+    pub(crate) type_descendants: RefCell<HashMap<u32, Rc<Vec<usize>>>>,
     pub(crate) proc_paths: &'a [String],
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
@@ -2608,6 +2617,7 @@ pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
 
 impl Frame {
     pub(crate) fn push_list(&self, items: Vec<Val>) -> u32 {
+        let assoc_only = items.is_empty();
         let id = {
             let mut ls = self.dmlists.borrow_mut();
             ls.push(items);
@@ -2616,6 +2626,10 @@ impl Frame {
         let mut a = self.assoc.borrow_mut();
         if a.len() <= id as usize {
             a.resize(id as usize + 1, Assoc::default());
+        }
+        drop(a);
+        if assoc_only {
+            self.world.assoc_only.borrow_mut().insert(id);
         }
         id
     }

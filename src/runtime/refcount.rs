@@ -30,7 +30,6 @@
 //! shifts when TG's GC decides an object is collected, which it rechecks anyway.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::state::*;
@@ -38,8 +37,11 @@ use super::state::*;
 thread_local! {
     /// Caller frames of the calls in progress, innermost last.
     static ACTIVE: RefCell<Vec<*const Frame>> = const { RefCell::new(Vec::new()) };
-    /// `(built at, walk cost, heap identity, counts)` for the large-world path.
-    static SNAPSHOT: RefCell<Option<(Instant, Duration, usize, HashMap<u64, u32>)>> = const { RefCell::new(None) };
+    /// `(built at, walk cost, heap identity, object count, counts)` for the
+    /// large-world path. Counts are indexed by object id, then by
+    /// `object_count + list id`; this avoids rebuilding a hashed map of every
+    /// heap reference on each snapshot.
+    static SNAPSHOT: RefCell<Option<(Instant, Duration, usize, usize, Vec<u32>)>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn with_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
@@ -122,7 +124,9 @@ impl Walk<'_, '_> {
     }
 
     /// Walks everything reachable and calls `count` once per reference held by a
-    /// reachable container.
+    /// reachable container. Counting and queuing happen in the same pass; an
+    /// intermediate per-node value vector made every snapshot allocate and copy
+    /// every field/list entry a second time.
     fn run(&mut self, mut count: impl FnMut(Val)) {
         let vm = self.vm;
         let objects = vm.objects.borrow();
@@ -131,9 +135,7 @@ impl Walk<'_, '_> {
         let contents = vm.contents.borrow();
         let tags = &vm.class_tags_rc;
         let loc_id = vm.loc_id_spatial;
-        let mut held = Vec::new();
         while let Some(v) = self.work.pop() {
-            held.clear();
             if v.tag == 0x29 {
                 let Some(slot) = objects.get(v.data as usize) else { continue };
                 if slot.class_id == DELETED_CLASS {
@@ -145,7 +147,8 @@ impl Walk<'_, '_> {
                     if id == loc_id && kind == 0x0A {
                         continue;
                     }
-                    held.push(value);
+                    count(value);
+                    self.reach(value);
                 }
                 if matches!(kind, 0x08 | 0x09)
                     && slot.fields.get(&loc_id).is_some_and(|loc| loc.tag == 0x29)
@@ -163,18 +166,19 @@ impl Walk<'_, '_> {
                 let id = v.data as usize;
                 // Being in a vis_locs is not a reference (DM reference, vis_locs).
                 if let Some(items) = lists.get(id).filter(|_| !contents.vis.is_locs_view(v.data)) {
-                    held.extend(items.iter().copied());
+                    for &value in items {
+                        count(value);
+                        self.reach(value);
+                    }
                 }
                 if let Some(tree) = assoc.get(id) {
                     for (k, value) in tree.iter() {
-                        held.push(k);
-                        held.push(value);
+                        count(k);
+                        count(value);
+                        self.reach(k);
+                        self.reach(value);
                     }
                 }
-            }
-            for &value in &held {
-                count(value);
-                self.reach(value);
             }
         }
     }
@@ -263,25 +267,44 @@ impl<'a> Vm<'a> {
         let heap_id = std::rc::Rc::as_ptr(&self.objects) as usize;
         if self.heap_size() >= SNAPSHOT_THRESHOLD {
             let cached = SNAPSHOT.with(|s| {
-                s.borrow().as_ref().and_then(|(built, cost, heap, counts)| {
+                s.borrow().as_ref().and_then(|(built, cost, heap, object_count, counts)| {
                     let fresh = built.elapsed() < (*cost * SNAPSHOT_REUSE_FACTOR).max(SNAPSHOT_MIN_AGE);
-                    (fresh && *heap == heap_id).then(|| counts.get(&wanted).copied().unwrap_or(0))
+                    (fresh && *heap == heap_id).then(|| {
+                        let index = match target.tag {
+                            0x29 => target.data as usize,
+                            0x28 => object_count.saturating_add(target.data as usize),
+                            _ => usize::MAX,
+                        };
+                        counts.get(index).copied().unwrap_or(0)
+                    })
                 })
             });
             let heap = cached.unwrap_or_else(|| {
                 let started = Instant::now();
+                let objects = self.objects.borrow().len();
+                let lists = self.dmlists.borrow().len();
                 let mut walk = self.walk();
                 for &v in roots.iter().chain(direct.iter()) {
                     walk.reach(v);
                 }
-                let mut counts: HashMap<u64, u32> = HashMap::new();
+                let mut counts = vec![0u32; objects.saturating_add(lists)];
                 walk.run(|v| {
-                    if matches!(v.tag, 0x28 | 0x29) {
-                        *counts.entry(key(v)).or_default() += 1;
+                    let index = match v.tag {
+                        0x29 => v.data as usize,
+                        0x28 => objects.saturating_add(v.data as usize),
+                        _ => return,
+                    };
+                    if let Some(count) = counts.get_mut(index) {
+                        *count += 1;
                     }
                 });
-                let n = counts.get(&wanted).copied().unwrap_or(0);
-                SNAPSHOT.with(|s| *s.borrow_mut() = Some((started, started.elapsed(), heap_id, counts)));
+                let index = match target.tag {
+                    0x29 => target.data as usize,
+                    0x28 => objects.saturating_add(target.data as usize),
+                    _ => usize::MAX,
+                };
+                let n = counts.get(index).copied().unwrap_or(0);
+                SNAPSHOT.with(|s| *s.borrow_mut() = Some((started, started.elapsed(), heap_id, objects, counts)));
                 n
             });
             return local + outer + heap;
