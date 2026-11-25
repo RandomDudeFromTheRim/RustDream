@@ -1378,7 +1378,7 @@ impl<'a> Vm<'a> {
                     return Ok(Val::num(0.0));
                 }
                 let (s0, e0) = (start.max(1) as usize - 1, end as usize - 1);
-                let found = items.get(s0..e0.max(s0)).unwrap_or(&[]).iter().position(|x| val_eq(x, &v));
+                let found = items.get(s0..e0.max(s0)).unwrap_or(&[]).iter().position(|x| find_eq(x, &v));
                 Ok(Val::num(found.map_or(0.0, |p| (s0 + p + 1) as f32)))
             }
             "Copy" | "Cut" => {
@@ -1386,8 +1386,9 @@ impl<'a> Vm<'a> {
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
                 let (s0, e0) = list_range(start, end, items.len())?;
                 if alist {
-                    // Only the whole alist may be copied or cut.
-                    if start as i64 != 1 || end as i64 != 0 {
+                    // Only the whole alist may be copied or cut; Start 0 means the same
+                    // as Start 1 for this form (both empty the association tree).
+                    if !((start as i64 == 0 || start as i64 == 1) && end as i64 == 0) {
                         return Err("list index out of bounds".into());
                     }
                     if name == "Copy" {
@@ -1409,6 +1410,10 @@ impl<'a> Vm<'a> {
                 }
             }
             "Insert" => {
+                // dd.exe checks the argument count before any list-type rule.
+                if argv.len() < 2 {
+                    return Err("not enough arguments".into());
+                }
                 // dd.exe: an index of 0 or below appends; past len+1 is out of bounds. List
                 // arguments insert their items, without values. Returns the index just after
                 // the inserted items.
@@ -1450,7 +1455,13 @@ impl<'a> Vm<'a> {
                 if alist {
                     return Err("special list may not be spliced".into());
                 }
-                let (s0, e0) = list_range(start, end, items.len())?;
+                // dd.exe only takes List_Splice's clamping path when item arguments are
+                // present; a two-argument Splice is List_Cut and keeps Cut's strict range.
+                let (s0, e0) = if argv.len() >= 3 {
+                    splice_range(start, end, items.len())
+                } else {
+                    list_range(start, end, items.len())?
+                };
                 let repl = spread(argv.get(2..).unwrap_or(&[]));
                 lists.cut(id, s0..e0);
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
@@ -1553,6 +1564,19 @@ impl<'a> Vm<'a> {
     }
 
 
+}
+
+/// `Splice` bounds (only when it has item arguments): positive indices are one-based,
+/// zero and negatives are offsets from the end clamped at 0, both ends clamp to len,
+/// and a reversed range is swapped. This differs from `Cut`'s strict `list_range`.
+pub(crate) fn splice_range(start: f32, end: f32, len: usize) -> (usize, usize) {
+    let bound = |v: f32| -> usize {
+        let n = v as i64;
+        let at = if n > 0 { n - 1 } else { n + len as i64 };
+        at.clamp(0, len as i64) as usize
+    };
+    let (s, e) = (bound(start), bound(end));
+    if s <= e { (s, e) } else { (e, s) }
 }
 
 /// `Copy`/`Cut`/`Splice` bounds as zero-based `start..end`. dd.exe accepts 0 (the

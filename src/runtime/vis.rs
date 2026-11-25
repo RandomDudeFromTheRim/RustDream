@@ -517,7 +517,11 @@ impl Vm<'_> {
                 let items = self.vis_items(id);
                 let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
-                let (s0, e0) = super::builtins::list_range(start, end, items.len())?;
+                let (s0, e0) = if name == "Splice" && argv.len() >= 3 {
+                    super::builtins::splice_range(start, end, items.len())
+                } else {
+                    super::builtins::list_range(start, end, items.len())?
+                };
                 for item in &items[s0..e0] {
                     self.vis_remove_side(owner, side, *item);
                 }
@@ -540,6 +544,9 @@ impl Vm<'_> {
                 }
             },
             "Insert" => {
+                if argv.len() < 2 {
+                    return Err("not enough arguments".into());
+                }
                 let len = self.vis_items(id).len();
                 let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0) as i64;
                 if idx > len as i64 + 1 {

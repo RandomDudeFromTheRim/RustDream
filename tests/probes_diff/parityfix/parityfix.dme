@@ -1,0 +1,3 @@
+#define PROBE "parityfix"
+#include "parityfix.dm"
+#include "../_shared/oracle.dm"

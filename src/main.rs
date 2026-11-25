@@ -1504,12 +1504,14 @@ fn build_verb_frames(
         for arg in args.chunks_exact(4).take(argc) {
             // Each DMB argument descriptor is four words; the first is the
             // client's type mask (`as text` = 4, `as num` = 8, atoms = 1/2/32).
-            // The second packs the `in` clause: high byte range, low byte kind.
-            // Stock sends those bytes verbatim; TG's VV arg is `in world`
+            // The fourth carries the high 16 bits (`as color` = 0x20000,
+            // `as command_text` = 0x10000), which the client needs for its
+            // prompt. The second packs the `in` clause: high byte range, low byte
+            // kind. Stock sends those bytes verbatim; TG's VV arg is `in world`
             // (0x7f10), not the default `in view()` (0x7d01). The clause tells
             // DreamSeeker how to encode a turf: coordinates for view(), a turf
             // ref id for world().
-            body.extend_from_slice(&(arg[0] as u32).to_le_bytes());
+            body.extend_from_slice(&((arg[0] as u32) | ((arg[3] as u32) << 16)).to_le_bytes());
             let clause = arg[1];
             body.extend_from_slice(&[(clause >> 8) as u8, clause as u8]);
         }

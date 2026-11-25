@@ -70,9 +70,49 @@ impl<'a> Vm<'a> {
             "Cross" => Ok(Val::num(f32::from(u8::from(self.cross_allows(src, arg(0), f))))),
             "Uncross" => Ok(Val::num(1.0)),
             "Entered" | "Exited" | "Crossed" | "Uncrossed" => Ok(Val::null()),
-            "Bump" if movable => Ok(Val::null()),
+            "Bump" if movable => self.builtin_bump(src, arg(0), f, depth),
             _ => return None,
         })
+    }
+
+    /// The built-in `Bump`: two group-mates swap positions when a move into the
+    /// obstacle was refused. Locs are written directly, so no movement hooks fire.
+    fn builtin_bump(&self, src: Val, obstacle: Val, f: &Frame, depth: usize) -> Result<Val, String> {
+        if obstacle.tag != 0x29 || object_tag(f, obstacle.data) != 0x08 {
+            return Ok(Val::null());
+        }
+        if object_tag(f, src.data) != 0x08 {
+            return Ok(Val::null());
+        }
+        let field = |id: u32, name: &str| -> Val {
+            let field_id = self.alloc_string(name.to_owned());
+            f.objects.borrow().get(id as usize)
+                .and_then(|slot| object_field(f, slot, field_id))
+                .unwrap_or_else(Val::null)
+        };
+        let pixel_mover = |id: u32| -> bool {
+            field(id, "step_x").as_f32() != 0.0 || field(id, "step_y").as_f32() != 0.0
+        };
+        // Both sides pixel movers: the default does not swap.
+        if pixel_mover(src.data) && pixel_mover(obstacle.data) {
+            return Ok(Val::null());
+        }
+        let group = field(obstacle.data, "group");
+        if group.tag != 0x28 || !f.list_items(group.data).iter().any(|v| v.tag == 0x29 && v.data == src.data) {
+            return Ok(Val::null());
+        }
+        let (Some(old_src), Some(old_obstacle)) = (object_loc(f, src.data), object_loc(f, obstacle.data)) else {
+            return Ok(Val::null());
+        };
+        if old_src == old_obstacle {
+            return Ok(Val::null());
+        }
+        set_loc(f, src.data, Val::null());
+        set_loc(f, obstacle.data, Val::null());
+        set_loc(f, src.data, Val::object(old_obstacle));
+        set_loc(f, obstacle.data, Val::object(old_src));
+        let _ = depth;
+        Ok(Val::null())
     }
 
     fn is_dense(&self, f: &Frame, v: Val) -> bool {
@@ -144,8 +184,41 @@ impl<'a> Vm<'a> {
         (object_tag(f, loc) == 0x0A).then(|| object_loc(f, loc)).flatten()
     }
 
+    /// dd.exe's derived `dir` for a Move with a zero/omitted Dir argument.
+    fn derived_move_dir(&self, f: &Frame, src: Val, new_loc: Val) -> f32 {
+        let old = object_loc(f, src.data);
+        let old_turf = old.filter(|&id| object_tag(f, id) == 0x0A);
+        let new_turf = (object_tag(f, new_loc.data) == 0x0A).then_some(new_loc.data);
+        let (Some(a), Some(b)) = (old_turf, new_turf) else {
+            // Either endpoint is not a turf: dd.exe uses SOUTH (2).
+            return 2.0;
+        };
+        let grid = f.world.grid.borrow();
+        let (Some(&(ax, ay, az)), Some(&(bx, by, bz))) = (grid.positions.get(&a), grid.positions.get(&b)) else {
+            return 2.0;
+        };
+        if az != bz {
+            return if bz > az { 16.0 } else { 32.0 };
+        }
+        let (dx, dy) = ((bx - ax) as f32, (by - ay) as f32);
+        let mut dir = 0.0;
+        if dx.abs() > 0.41421357 * dy.abs() {
+            dir += if dx > 0.0 { 4.0 } else { 8.0 };
+        }
+        if dy.abs() > 0.41421357 * dx.abs() {
+            dir += if dy > 0.0 { 1.0 } else { 2.0 };
+        }
+        dir
+    }
+
     fn builtin_move(&self, src: Val, new_loc: Val, dir: Val, f: &Frame, depth: usize) -> Result<Val, String> {
-        let dir = dir.as_f32();
+        let mut dir = dir.as_f32();
+        // A zero/omitted Dir is derived from the destination before any checks:
+        // a same-tile result leaves dir untouched, a non-turf endpoint is SOUTH,
+        // and a turf-to-turf move uses the per-axis 0.414 (tan 22.5) threshold.
+        if dir == 0.0 && new_loc.tag == 0x29 {
+            dir = self.derived_move_dir(f, src, new_loc);
+        }
         if dir != 0.0 {
             let dir_id = self.alloc_string("dir".to_owned());
             let old = f.objects.borrow().get(src.data as usize).and_then(|slot| object_field(f, slot, dir_id));

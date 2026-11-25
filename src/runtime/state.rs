@@ -2388,6 +2388,16 @@ pub(crate) fn val_eq(a: &Val, b: &Val) -> bool {
     a.tag == b.tag && a.data == b.data
 }
 
+/// `list.Find` on a modern (>512) DMB compares with dd.exe's ValuesEquiv: null is
+/// the number 0, then the type byte and the raw 32-bit data word must match. This
+/// differs from `val_eq`: null == 0, equal-bit NaN == NaN, and 0.0 != -0.0.
+pub(crate) fn find_eq(a: &Val, b: &Val) -> bool {
+    fn normalized(v: &Val) -> (u8, u32) {
+        if v.tag == 0x00 { (0x2A, 0) } else { (v.tag, v.data) }
+    }
+    normalized(a) == normalized(b)
+}
+
 /// Flush a run of literal pattern bytes as text. DMB patterns are UTF-8, so
 /// decoding byte-by-byte would turn `•` (e2 80 a2) into `â\u{80}¢`.
 fn flush_literal(literal: &mut Vec<u8>, out: &mut String) {

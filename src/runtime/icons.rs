@@ -620,12 +620,6 @@ impl Icon {
         })
     }
 
-    fn state(&self, name: &str, moving: bool) -> Option<&State> {
-        self.states
-            .iter()
-            .find(|state| state.name == name && state.moving == moving)
-    }
-
     /// `icon(file, state, dir, frame, moving)`: the first state named `name` of
     /// each movement flag, or of the flag `moving` gives (which is then cleared).
     /// The kept states lose their name, so a later Blend pairs "" with ""
@@ -1412,7 +1406,7 @@ impl Vm<'_> {
         if self.zero_sized_icon(value) {
             return Ok(value);
         }
-        if width <= 0 || height <= 0 {
+        if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
             return Err("bad icon operation".into());
         }
         let icon = self.icon_pixels(value)?;
@@ -1591,6 +1585,15 @@ impl Vm<'_> {
                         if values.len() == 5 {
                             matrix[row][3] = f32::from(alpha.unwrap_or(255)) / 255.0;
                         }
+                    } else {
+                        // A non-text colour operand is the transparent colour: clear
+                        // that row (the 5-argument alpha row included).
+                        let row = if values.len() == 4 && index == 3 {
+                            4
+                        } else {
+                            index
+                        };
+                        matrix[row] = [0.0; 4];
                     }
                 }
             }
@@ -1638,12 +1641,18 @@ impl Vm<'_> {
         let paint: Pixel = match color.tag {
             0x00 => [0; 4],
             0x06 => {
-                let (rgb, alpha) = super::colors::parse(self.string_of(color.data).as_ref())
-                    .ok_or("bad icon operation")?;
-                let [_, r, g, b] = rgb.to_be_bytes();
-                [r, g, b, alpha.unwrap_or(255)]
+                let text = self.string_of(color.data);
+                if text.is_empty() {
+                    [0; 4]
+                } else {
+                    let (rgb, alpha) = super::colors::parse(&text)
+                        .ok_or("bad icon operation")?;
+                    let [_, r, g, b] = rgb.to_be_bytes();
+                    [r, g, b, alpha.unwrap_or(255)]
+                }
             }
-            _ => return Err("bad icon operation".into()),
+            // A non-text colour is the transparent colour; the box is still drawn.
+            _ => [0; 4],
         };
         let [x1, y1, x2, y2] = corners;
         let (x1, y1) = (x1.as_f32() as i64, y1.as_f32() as i64);
@@ -1678,6 +1687,10 @@ impl Vm<'_> {
             return Ok(value);
         }
         let r = r.as_f32();
+        // A negative or NaN red factor makes the engine leave the icon unchanged.
+        if r.is_nan() || r < 0.0 {
+            return Ok(value);
+        }
         let factor = |v: Val| if v.tag == 0 || v.as_f32() < 0.0 { r } else { v.as_f32() };
         let factors = [r, factor(g), factor(b)];
         let mut result = self.icon_pixels(value)?;
@@ -1698,6 +1711,9 @@ impl Vm<'_> {
         let icon = self.icon_pixels(value)?;
         let width = x1.abs_diff(x2) as usize + 1;
         let height = y1.abs_diff(y2) as usize + 1;
+        if width > 4096 || height > 4096 {
+            return Err("bad icon operation".into());
+        }
         let (left, top) = (
             i64::from(x1.min(x2)) - 1,
             icon.height as i64 - i64::from(y1.max(y2)),
@@ -1926,8 +1942,32 @@ impl Vm<'_> {
         if x == 0 || x > icon.width || y == 0 || y > icon.height {
             return Ok(Val::null());
         }
-        let Some(tile) = icon
-            .state(&self.render_val(&arg(3)), self.truthy(&arg(6)))
+        let name = self.render_val(&arg(3));
+        // The movement selector is FloatTos1c-clamped; a missing/null or negative
+        // selector means "any movement state" (the engine skips the movement test).
+        let selector = {
+            let raw = arg(6);
+            if raw.tag == 0x00 {
+                -1
+            } else {
+                let f = raw.as_f32();
+                if f.is_nan() {
+                    -127
+                } else if f > 127.0 {
+                    127
+                } else if f < -127.0 {
+                    -127
+                } else {
+                    f as i32
+                }
+            }
+        };
+        let state = if selector < 0 {
+            icon.states.iter().find(|state| state.name == name)
+        } else {
+            icon.states.iter().find(|state| state.name == name && state.moving == (selector != 0))
+        };
+        let Some(tile) = state
             .and_then(|state| {
                 let dir = arg(4).as_f32() as i32;
                 if state.directions == 1 && !matches!(dir, 0 | 2) {

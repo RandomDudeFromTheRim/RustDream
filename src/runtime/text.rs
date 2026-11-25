@@ -35,13 +35,26 @@ pub(crate) fn ckey(input: &str) -> String {
         .collect()
 }
 
-/// `url_encode()`. In query mode (format 0) a space becomes `+` and everything
-/// outside the unreserved set is escaped. In full-URL mode (format 1) a space
-/// becomes `%20` and the characters that are legal in a URL stay literal, so an
-/// already-encoded URL is not double-escaped.
+/// `url_encode()`. In query mode (format 0) a space becomes `+`, LF becomes
+/// `%0d%0a`, and everything outside the unreserved set is escaped. Any non-zero
+/// format is DD's full-URL mode: a space becomes `%20`, URL punctuation stays
+/// literal, and an existing `%XX` triplet is copied through so a URL is not
+/// double-escaped.
 pub(crate) fn url_encode(input: &str, full_url: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if full_url && byte == b'%' && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(char::from(bytes[i + 1]));
+            out.push(char::from(bytes[i + 2]));
+            i += 3;
+            continue;
+        }
         let literal = byte.is_ascii_alphanumeric()
             || matches!(byte, b'-' | b'_' | b'.' | b'~')
             || (full_url
@@ -54,11 +67,14 @@ pub(crate) fn url_encode(input: &str, full_url: bool) -> String {
             out.push(char::from(byte));
         } else if byte == b' ' && !full_url {
             out.push('+');
+        } else if byte == b'\n' && !full_url {
+            out.push_str("%0d%0a");
         } else {
             out.push('%');
             out.push(char::from_digit(u32::from(byte) >> 4, 16).unwrap_or('0'));
             out.push(char::from_digit(u32::from(byte) & 0xf, 16).unwrap_or('0'));
         }
+        i += 1;
     }
     out
 }

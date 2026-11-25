@@ -24,14 +24,14 @@ DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). Th
 
 ## Verified results
 
-The build and test rows were re-measured on 2026-11-24; the other rows keep the dates
+The build and test rows were re-measured on 2026-11-25; the other rows keep the dates
 shown in them. Re-measure, and update this table, when a change moves any of them.
 
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 243 tests: 242 passed; 1 known flaky localhost TCP test failed and was ignored (2026-11-24, backlogged sleep zero-wake fix) |
-| Differential suite (`run_diff.ps1`) | `checks=2460 PASS=2402 FAIL=1 N-A=57` (fresh oracles, 2026-11-24, backlogged sleep zero-wake fix and NaN probe). The one `savefileedge` T19 read-only-file write divergence is unrelated to this patch and reproduced on isolated reruns. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | 257 passed; 0 failed (2026-11-25, parity batch) |
+| Differential suite (`run_diff.ps1`) | `checks=2469 PASS=2412 FAIL=0 N-A=57` (2026-11-25, parity batch; `tests/probes_diff/parityfix` adds 9 checks for list Splice/Insert/Find, alist Copy/Cut, rand/rand_seed, min/max, num2text, url_encode, icon caps/intensity/colours, input/alert). N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24) |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals) |

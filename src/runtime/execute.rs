@@ -1136,7 +1136,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0da => {
                     let seed = stack.pop().unwrap_or(Val::null());
-                    *self.rng.borrow_mut() = super::pure::MtRand::new(seed.as_f32() as i64 as u32);
+                    *self.rng.borrow_mut() = super::pure::MtRand::new(float_tos4c(seed.as_f32()) as u32);
                 }
                 0x0e => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -1470,15 +1470,19 @@ impl<'a> Vm<'a> {
                     let radix = radix as u64;
                     let mut x = f64::from(n.abs()).trunc().min(f64::from(u32::MAX)) as u64;
                     let mut d = Vec::new();
-                    loop {
-                        let r = (x % radix) as u8;
-                        d.push(if r < 10 { b'0' + r } else { b'a' + (r - 10) });
-                        x /= radix;
-                        if x == 0 { break; }
+                    // The generic (non-10, non-16) path writes no digit for a zero
+                    // magnitude when the requested width is 0.
+                    if !(radix != 10 && radix != 16 && x == 0 && digits == 0) {
+                        loop {
+                            let r = (x % radix) as u8;
+                            d.push(if r < 10 { b'0' + r } else { b'a' + (r - 10) });
+                            x /= radix;
+                            if x == 0 { break; }
+                        }
+                        d.reverse();
                     }
-                    d.reverse();
                     let mut body = String::from_utf8_lossy(&d).into_owned();
-                    let width = digits.unsigned_abs().min(4096) as usize;
+                    let width = digits.unsigned_abs().min(32) as usize;
                     if body.len() < width {
                         let pad = width - body.len();
                         if digits < 0 {
@@ -1555,11 +1559,14 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(if hit { 1.0 } else { 0.0 }));
                 }
                 0x23 => {
-                    // rand(L, H): L + int(r * (H + 1 - L)), so rand(5, 1) is 3..5.
-                    let hi = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
-                    let lo = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
-                    let r = self.next_f64();
-                    stack.push(Val::num((lo + (r * (hi + 1 - lo) as f64) as i64) as f32));
+                    // rand(L, H): convert low first, then convert the 24-bit draw
+                    // scaled by (high + 1 - low); both use FloatTos4c.
+                    let hi = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let lo = stack.pop().unwrap_or(Val::null()).as_f32();
+                    let r = (self.rng.borrow_mut().next_u32() >> 8) as f32 / 16_777_216.0;
+                    let low = float_tos4c(lo);
+                    let offset = float_tos4c(r * ((hi + 1.0) - lo));
+                    stack.push(Val::num((low + offset) as f32));
                 }
                 0x24 => {
                     let raw = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -1960,7 +1967,8 @@ impl<'a> Vm<'a> {
                     let roll = self.rng.borrow_mut().next_u32() & 0xFFFF;
                     let mut dest = default;
                     for (thr, lbl) in table {
-                        if roll < thr {
+                        // dd.exe takes the first row whose threshold is >= the draw.
+                        if roll <= thr {
                             dest = lbl as usize;
                             break;
                         }
@@ -2149,7 +2157,7 @@ impl<'a> Vm<'a> {
                     let format = stack.pop().unwrap_or_else(Val::null).as_f32() as i64;
                     let value = stack.pop().unwrap_or_else(Val::null);
                     let text = self.render_val(&value);
-                    let out = super::text::url_encode(&text, format == 1);
+                    let out = super::text::url_encode(&text, format != 0);
                     stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
                 }
                 0x108 => {
@@ -2491,6 +2499,11 @@ impl<'a> Vm<'a> {
                         _ => self.step_random(f, from),
                     };
                     if dest.tag == 0 {
+                        continue;
+                    }
+                    // A step that resolves to the mover's own tile is a no-op:
+                    // dd.exe returns 0 without calling Move.
+                    if dest.tag == 0x29 && atom_turf(f, from.data) == Some(dest.data) {
                         continue;
                     }
                     let dir = if kind == 0x86 { target.as_f32() } else { self.dir_between(f, from, dest) };
@@ -3467,10 +3480,11 @@ impl<'a> Vm<'a> {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let mut vals: Vec<Val> = (0..argc).map(|_| stack.pop().unwrap_or(Val::null())).collect();
-                    vals.reverse();
-                    // min(L)/max(L) take the list's items; an empty list gives null.
+                    // The engine folds from the stack top, i.e. the last written
+                    // argument, so keep pop order rather than reversing to source order.
+                    // min(L)/max(L) take the list's keys; an empty list gives null.
                     if let [list] = vals[..] && list.tag == 0x28 {
-                        vals = f.list_items(list.data);
+                        vals = f.list_keys(list.data);
                     }
                     stack.push(self.extremum(f, op == 0xa5, vals)?);
                 }
@@ -3769,7 +3783,7 @@ impl<'a> Vm<'a> {
                 }
                 0xd0 | 0xd1 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let vals = if v.tag == 0x28 { f.list_items(v.data) } else { vec![v] };
+                    let vals = if v.tag == 0x28 { f.list_keys(v.data) } else { vec![v] };
                     stack.push(self.extremum(f, op == 0xd0, vals)?);
                 }
                 0xd2 => {
@@ -4252,9 +4266,11 @@ impl<'a> Vm<'a> {
                         let bits = self.rng.borrow_mut().next_u32() >> 8;
                         stack.push(Val::num(bits as f32 / 16_777_216.0));
                     } else {
-                        let r = self.next_f64();
-                        let hi = n.as_f32() as i64;
-                        stack.push(Val::num((r * (hi + 1) as f64) as i64 as f32));
+                        // RandFloat is the same 24-bit draw; add 1 in float and convert
+                        // like dd.exe instead of truncating the bound first.
+                        let r = (self.rng.borrow_mut().next_u32() >> 8) as f32 / 16_777_216.0;
+                        let hi = n.as_f32();
+                        stack.push(Val::num(float_tos4c(r * (hi + 1.0)) as f32));
                     }
                 }
                 0x0cd => {
@@ -4290,9 +4306,46 @@ impl<'a> Vm<'a> {
                     // A null Start is the default: 1 forward, the end backward.
                     let start = if start_v.tag == 0x00 { i64::from(!last) } else { start_v.as_f32() as i64 };
                     let end = if end_v.tag == 0x00 { 0 } else { end_v.as_f32() as i64 };
+                    let is_char_form = matches!(op, 0x14f | 0x150 | 0x153 | 0x154);
+                    // The byte forms report byte offsets; when a UTF-8 operand forces
+                    // DD's codepoint matcher, search folded characters and translate
+                    // the matched character index back to a byte position.
+                    if fold && !is_char_form && start_v.tag == 0x00 && end_v.tag == 0x00
+                        && (!hay.is_ascii() || !needle.is_ascii())
+                    {
+                        let folded = |c: char| {
+                            let mut lower = c.to_lowercase();
+                            let first = lower.next().unwrap_or(c);
+                            if lower.next().is_none() { first } else { c }
+                        };
+                        let hay_units: Vec<u32> = hay.chars().map(|c| folded(c) as u32).collect();
+                        let needle_units: Vec<u32> = needle.chars().map(|c| folded(c) as u32).collect();
+                        let pos = super::text::find_units(&hay_units, &needle_units, start, end, last);
+                        let byte = if pos == 0 {
+                            0
+                        } else {
+                            hay.char_indices().nth(pos - 1).map_or(0, |(i, _)| i + 1)
+                        };
+                        stack.push(Val::num(byte as f32));
+                        continue;
+                    }
                     let units = |t: &str| -> Vec<u32> {
-                        if matches!(op, 0x14f | 0x150 | 0x153 | 0x154) {
-                            t.chars().map(|c| if fold { c.to_ascii_lowercase() } else { c } as u32).collect()
+                        if is_char_form {
+                            t.chars()
+                                .map(|c| {
+                                    let folded_char = if fold {
+                                        // ASCII-only strings keep the byte matcher's
+                                        // fast path; a non-ASCII operand folds like the
+                                        // engine's codepoint case table.
+                                        let mut lower = c.to_lowercase();
+                                        let first = lower.next().unwrap_or(c);
+                                        if lower.next().is_none() { first } else { c }
+                                    } else {
+                                        c
+                                    };
+                                    folded_char as u32
+                                })
+                                .collect()
                         } else {
                             t.bytes().map(|b| u32::from(if fold { b.to_ascii_lowercase() } else { b })).collect()
                         }
@@ -4903,10 +4956,18 @@ impl<'a> Vm<'a> {
                     let title = stack.pop().unwrap_or_else(Val::null);
                     let message = stack.pop().unwrap_or_else(Val::null);
                     let recipient = stack.pop().unwrap_or_else(Val::null);
-                    let buttons: Vec<String> = [b1, b2, b3]
-                        .iter().map(|v| self.wire_text(*v))
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                    // The first button slot is normalized before sending: a null, a
+                    // false number or empty text becomes the default "OK". Slots are
+                    // kept in fixed positions; empty later slots are not dropped.
+                    let b1_text = if b1.tag == 0x00
+                        || (b1.tag == 0x2A && b1.as_f32() == 0.0)
+                        || (b1.tag == 0x06 && self.string_of(b1.data).is_empty())
+                    {
+                        "OK".to_string()
+                    } else {
+                        self.wire_text(b1)
+                    };
+                    let buttons = vec![b1_text.clone(), self.wire_text(b2), self.wire_text(b3)];
                     match self.prompt_client(&recipient, f) {
                         Some(client) => {
                             let id = self.winget_next.get() + 1;
@@ -4931,9 +4992,8 @@ impl<'a> Vm<'a> {
                             return Ok(Outcome::Yielded);
                         }
                         None => {
-                            // No client to ask: answer with the first button.
-                            let answer = buttons.first().cloned().unwrap_or_default();
-                            stack.push(Val { tag: 0x06, data: self.alloc_string(answer) });
+                            // No client to ask: answer with the normalized first slot.
+                            stack.push(Val { tag: 0x06, data: self.alloc_string(b1_text) });
                         }
                     }
                 }
@@ -4950,6 +5010,22 @@ impl<'a> Vm<'a> {
                     if op == 0x0c6 { mask |= 0x020000; } // kInputColor
 
                     let default = stack.pop().unwrap_or_else(Val::null);
+                    // When the compiler left only the flag bits, dd.exe infers the
+                    // prompt type from the default value's DM type. The null fallback
+                    // (text) applies only when the whole word is zero, so explicit
+                    // `as null` (0x80) is preserved.
+                    if (mask & !0x1080) == 0 && filter_kind != 0x40 {
+                        mask |= match default.tag {
+                            0x0A => 0x20, // turf
+                            0x09 => 0x02, // obj
+                            0x08 => 0x01, // mob
+                            0x0B => 0x100, // area
+                            0x06 => 0x04, // text
+                            0x2A => 0x08, // number
+                            0x00 if mask == 0 => 0x04,
+                            _ => 0,
+                        };
+                    }
                     let title = stack.pop().unwrap_or_else(Val::null);
                     let message = stack.pop().unwrap_or_else(Val::null);
                     let recipient = stack.pop().unwrap_or_else(Val::null);
@@ -4995,7 +5071,16 @@ impl<'a> Vm<'a> {
                                 });
                                 return Ok(Outcome::Yielded);
                             }
-                            None => stack.push(default),
+                            None => {
+                                if default.tag == 0x00 {
+                                    if mask & 0x80 == 0 {
+                                        return Err("bad client".into());
+                                    }
+                                    stack.push(Val::null());
+                                } else {
+                                    stack.push(default);
+                                }
+                            }
                         }
                     }
                 }
@@ -5973,9 +6058,11 @@ impl<'a> Vm<'a> {
                 (0x00, 0x06) | (0x06, 0x00) => {
                     if min {
                         best = Some(Val::null());
-                        continue;
                     }
-                    true
+                    // For max, the accumulator is the later source argument and
+                    // dd.exe returns that one (max("", null) is null; max(null, "s")
+                    // is "s"), so the accumulator stays.
+                    false
                 }
                 _ if numeric(b) && numeric(v) => {
                     let ord = v.as_f32().partial_cmp(&b.as_f32()).unwrap_or(Ordering::Equal);
@@ -5984,7 +6071,7 @@ impl<'a> Vm<'a> {
                         o => o == if min { Ordering::Less } else { Ordering::Greater },
                     }
                 }
-                (0x06, _) | (_, 0x06) => return Err(self.compare_error(f, v, b)),
+                (0x06, _) | (_, 0x06) => return Err(self.compare_error(f, b, v)),
                 _ => {
                     let ord = v.as_f32().partial_cmp(&b.as_f32()).unwrap_or(Ordering::Equal);
                     ord == if min { Ordering::Less } else { Ordering::Greater }
@@ -6978,6 +7065,20 @@ fn text_index_write_error(index: Val) -> &'static str {
 /// tests/probes_diff/generator T26).
 const ROOT_PARENTED_DATUMS: &[&str] =
     &["/generator", "/particles", "/sound", "/regex", "/database", "/exception", "/image"];
+
+/// dd.exe's FloatTos4c: truncate toward zero, clamp to +/-INT_MAX; NaN and values
+/// below -2147483600 give -INT_MAX, values above 2147483600 give INT_MAX.
+fn float_tos4c(f: f32) -> i64 {
+    if 2.1474836e9_f32 < f {
+        i64::from(i32::MAX)
+    } else if -2.1474836e9_f32 <= f {
+        // C's (int) conversion of exactly 2^31 wraps to INT_MIN on x86; Rust's
+        // `as i32` would saturate to INT_MAX instead.
+        if f == 2_147_483_648.0 { i64::from(i32::MIN) } else { f as i32 as i64 }
+    } else {
+        -i64::from(i32::MAX)
+    }
+}
 
 fn push_vector(vm: &Vm<'_>, dim: u8, coords: [f32; 3]) -> Val {
     let mut vecs = vm.vectors.borrow_mut();
