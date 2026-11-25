@@ -21,6 +21,9 @@ use bytecode::*;
 use format::*;
 use runtime::*;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn parse_listen_addr(s: &str) -> Option<std::net::SocketAddr> {
     let normalized = if s.starts_with(':') {
         format!("127.0.0.1{s}")
@@ -3915,6 +3918,7 @@ fn run() {
                 if let Some(capture) = capture {
                     capture.shutdown();
                 }
+                vm.dump_proc_profile();
                 return;
             }
             if serve_ticks > 0 || mc_deadline.is_some() {
@@ -3949,6 +3953,7 @@ fn run() {
                     vm.headless_round(timeout, round_sim.unwrap_or(0))
                 });
                 vm.print_error_sites();
+                vm.dump_proc_profile();
                 if std::env::var("DM_DEBUG_SUB").is_ok() {
                     let dep_id = vm.strings.iter().position(|s| s == "dependencies").map(|i| i as u32);
                     let dependents_id = vm.strings.iter().position(|s| s == "dependents").map(|i| i as u32);

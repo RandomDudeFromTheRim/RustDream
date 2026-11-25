@@ -49,11 +49,14 @@ pub(crate) struct DebugFlags {
     pub(crate) sound: bool,
     pub(crate) mem_log: bool,
     pub(crate) profile: bool,
+    pub(crate) profile_ops: bool,
 }
 
 impl DebugFlags {
     pub(crate) fn from_env() -> Self {
         let flag = |name: &str| std::env::var_os(name).is_some();
+        let profile_procs = flag("RUSTYOND_PROFILE_PROCS");
+        let profile = flag("RUSTYOND_PROFILE") || profile_procs;
         Self {
             mi: flag("DM_DEBUG_MI"),
             new: flag("DM_DEBUG_NEW"),
@@ -66,7 +69,11 @@ impl DebugFlags {
             dynamic: flag("DM_DEBUG_DYN"),
             sound: flag("DM_DEBUG_SOUND"),
             mem_log: flag("RUSTYOND_MEM_LOG"),
-            profile: flag("RUSTYOND_PROFILE"),
+            profile,
+            // `RUSTYOND_PROFILE_PROCS` measures proc inclusive/self and actions only;
+            // the per-opcode timer is opt-in through RUSTYOND_PROFILE or explicitly.
+            profile_ops: flag("RUSTYOND_PROFILE_OPS")
+                || (flag("RUSTYOND_PROFILE") && !profile_procs),
         }
     }
 }

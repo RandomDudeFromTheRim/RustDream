@@ -129,6 +129,8 @@ std::thread_local! {
     static PROC_SELF: RefCell<HashMap<usize, (u64, f64)>> = RefCell::new(HashMap::new());
     /// Microseconds spent in child proc calls, one frame per currently-executing proc.
     static PROF_CHILD_TIME: RefCell<Vec<f64>> = RefCell::new(Vec::new());
+    /// Inclusive wall time for top-level "actions": root proc calls from the scheduler.
+    static ROOT_PROFILE: RefCell<HashMap<usize, (u64, f64)>> = RefCell::new(HashMap::new());
     static OPCODE_PROFILE: RefCell<HashMap<u32, (u64, f64)>> = RefCell::new(HashMap::new());
     static TARGET_OP_PROFILE: RefCell<HashMap<(usize, u32), (u64, f64)>> = RefCell::new(HashMap::new());
 }
@@ -162,6 +164,10 @@ impl Drop for OpTimer {
             }
         }
     }
+}
+
+fn percent(part: f64, total: f64) -> f64 {
+    if total > 0.0 { part / total * 100.0 } else { 0.0 }
 }
 
 fn capture_game_proc(path: &str) -> bool {
@@ -243,6 +249,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
         self.open_tries.set(self.open_tries.get() + f.tries.len());
         let profile_proc = self.cur_proc.get();
+        let profile_root = self.call_stack.borrow().len() == 1;
         let capture = crate::profiler::active();
         let capture_root = capture && self.call_stack.borrow().len() == 1;
         if capture_root {
@@ -301,6 +308,14 @@ impl<'a> Vm<'a> {
                             entry.0 += 1;
                             entry.1 += (us - child_us).max(0.0);
                         });
+                        if profile_root {
+                            ROOT_PROFILE.with(|profile| {
+                                let mut profile = profile.borrow_mut();
+                                let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                                entry.0 += 1;
+                                entry.1 += us;
+                            });
+                        }
                     }
                     if capture {
                         crate::profiler::checkpoint_return(&self.call_stack, capture_root);
@@ -356,7 +371,9 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// Print and clear the inclusive per-proc timings collected since the last call.
+    /// Print and clear the timings collected since the last call. Percentages are of
+    /// the measured total for that table; `[proaction]` is the root-proc view, i.e.
+    /// the scheduler-level action a child proc's exclusive time rolled up into.
     pub(crate) fn dump_proc_profile(&self) {
         if !self.debug.profile { return; }
         let mut rows: Vec<(usize, u64, f64)> = PROC_PROFILE.with(|profile| {
@@ -364,29 +381,51 @@ impl<'a> Vm<'a> {
                 .map(|(proc, (calls, us))| (proc, calls, us))
                 .collect()
         });
+        let inclusive_total: f64 = rows.iter().map(|row| row.2).sum();
         rows.sort_by(|a, b| b.2.total_cmp(&a.2));
-        for (proc, calls, us) in rows.into_iter().take(20) {
-            let path = self.proc_paths.get(proc).map_or("?", String::as_str);
-            eprintln!("[prof] {us:>10.0}us calls={calls:<7} {path}");
-        }
         let mut self_rows: Vec<(usize, u64, f64)> = PROC_SELF.with(|profile| {
             profile.borrow_mut().drain()
                 .map(|(proc, (calls, us))| (proc, calls, us))
                 .collect()
         });
+        let self_total: f64 = self_rows.iter().map(|row| row.2).sum();
         self_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
-        for (proc, calls, us) in self_rows.into_iter().take(20) {
-            let path = self.proc_paths.get(proc).map_or("?", String::as_str);
-            eprintln!("[proself] {us:>10.0}us calls={calls:<7} {path}");
-        }
         let mut op_rows: Vec<(u32, u64, f64)> = OPCODE_PROFILE.with(|profile| {
             profile.borrow_mut().drain()
                 .map(|(op, (calls, us))| (op, calls, us))
                 .collect()
         });
+        let op_total: f64 = op_rows.iter().map(|row| row.2).sum();
         op_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let mut root_rows: Vec<(usize, u64, f64)> = ROOT_PROFILE.with(|profile| {
+            profile.borrow_mut().drain()
+                .map(|(proc, (calls, us))| (proc, calls, us))
+                .collect()
+        });
+        let root_total: f64 = root_rows.iter().map(|row| row.2).sum();
+        root_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+        let label = |proc: usize| -> &str {
+            self.proc_paths.get(proc).map(String::as_str).filter(|path| !path.is_empty())
+                .unwrap_or("<spawned-or-unknown>")
+        };
+        eprintln!(
+            "[proftotal] inclusive={inclusive_total:.0}us self={self_total:.0}us opcode={op_total:.0}us root={root_total:.0}us"
+        );
+        for (proc, calls, us) in rows.into_iter().take(20) {
+            let path = label(proc);
+            eprintln!("[prof] {us:>10.0}us {:>6.2}% calls={calls:<7} {path}", percent(us, inclusive_total));
+        }
+        for (proc, calls, us) in self_rows.into_iter().take(20) {
+            let path = label(proc);
+            eprintln!("[proself] {us:>10.0}us {:>6.2}% calls={calls:<7} {path}", percent(us, self_total));
+        }
         for (op, calls, us) in op_rows.into_iter().take(12) {
-            eprintln!("[profop] {us:>10.0}us calls={calls:<7} op=0x{op:04x}");
+            eprintln!("[profop] {us:>10.0}us {:>6.2}% calls={calls:<7} op=0x{op:04x}", percent(us, op_total));
+        }
+        for (proc, calls, us) in root_rows.into_iter().take(20) {
+            let path = label(proc);
+            eprintln!("[proaction] {us:>10.0}us {:>6.2}% calls={calls:<7} {path}", percent(us, root_total));
         }
         let mut target_rows: Vec<(usize, u32, u64, f64)> = TARGET_OP_PROFILE.with(|profile| {
             profile.borrow_mut().drain()
@@ -395,7 +434,7 @@ impl<'a> Vm<'a> {
         });
         target_rows.sort_by(|a, b| b.3.total_cmp(&a.3));
         for (proc, op, calls, us) in target_rows.into_iter().take(20) {
-            let path = self.proc_paths.get(proc).map_or("?", String::as_str);
+            let path = label(proc);
             eprintln!("[proftarget] {us:>10.0}us calls={calls:<7} op=0x{op:04x} {path}");
         }
     }
@@ -773,7 +812,7 @@ impl<'a> Vm<'a> {
             } else {
                 None
             };
-            let _op_timer = self.debug.profile.then(|| OpTimer {
+            let _op_timer = self.debug.profile_ops.then(|| OpTimer {
                 op,
                 target: target_proc,
                 started: Some(std::time::Instant::now()),
