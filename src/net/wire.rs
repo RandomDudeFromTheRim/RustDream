@@ -3642,8 +3642,14 @@ impl WireWorld {
     ) -> Vec<u8> {
         let mut w = Writer::with_capacity(66);
         let dy = y != prev.1;
-        // Only the glide/step branch falls back to x when neither tile changed.
-        let axes = if dy { 0x04 } else { 0 } | if x != prev.0 { 0x02 } else { 0 };
+        let mut axes = if dy { 0x04 } else { 0 } | if x != prev.0 { 0x02 } else { 0 };
+        // The eye descriptor below is only legal when an axis bit is set
+        // (byond-re 101e4d00 lines 429-438). A teleport onto the same tile still
+        // carries a new eye, so declare the x axis as DD does when eye data
+        // changes without a coordinate change (lines 372-380).
+        if axes == 0 {
+            axes = 0x02;
+        }
         let origin = self.view_origin_clamped(x, y, view);
         let origin_bits = match (delta.view_origin_sent, origin) {
             (Some(sent), Some(now)) => {
@@ -5114,6 +5120,57 @@ mod tests {
         assert_eq!(glide[6], 0x02);
         assert_eq!(&glide[7..11], &1234u32.to_le_bytes());
         assert!(glide[32..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn same_tile_teleport_still_declares_its_eye_block() {
+        let world = capture_world();
+        let view = world.viewport();
+        let mut state = world.eye_state();
+        state.eye_ref = Some(EyeRef { tag: 2, reference: 1234 });
+        let me = SelfRec { reference: 5, key: 9 };
+        let delta = VisionDelta::default();
+
+        let body = world.teleport_worldstate_body_with_eye(
+            (4, 5, 0), (4, 5), view, me, &state, &delta,
+            SelfRecordMode::Full, 900, 1,
+        );
+        // Without the x fallback the client reads the eye descriptor as object
+        // arrays and eventually treats the tile-size float as a mob ref.
+        assert_eq!(body[0] & 0x06, 0x02);
+        assert_eq!(&body[1..3], &4u16.to_le_bytes());
+        assert_eq!(&body[3..5], &world.eye_position(4, 5, view).0.to_le_bytes());
+        assert_eq!(body[5], 0);
+        assert_eq!(body[6], 2);
+        assert_eq!(&body[7..11], &1234u32.to_le_bytes());
+        assert_eq!(body[32], 0, "the arrays begin after the declared eye block");
+    }
+
+    #[test]
+    fn same_tile_adminghost_teleport_cannot_feed_a_tile_float_as_a_mob_ref() {
+        // The F5 capture's last frame had no axis bits but still carried this
+        // eye block. DreamSeeker then read offset 14 as a step count and the
+        // 32.0f tile word as ref 0x42000000, overflowing AllocateCmob.
+        let world = capture_world();
+        let view = world.viewport();
+        let state = EyeState {
+            eye_flags: 0x6030_4b81,
+            view_mode: 3,
+            glide_size: 8.0,
+            ..world.eye_state()
+        };
+        let me = SelfRec { reference: 0x14, key: 0x372d };
+        let body = world.teleport_worldstate_body_with_eye(
+            (140, 135, 1), (140, 135), view, me, &state,
+            &VisionDelta::default(), SelfRecordMode::Full, 0x14, 0x14,
+        );
+        assert_eq!(body[0], 0x03);
+        assert_eq!(&body[7..11], &0x6030_4b81u32.to_le_bytes());
+        assert_eq!(&body[19..23], &32.0f32.to_le_bytes());
+        assert_eq!(body[27], 0, "new array begins after the eye descriptor");
+        assert_eq!(body[28], 1);
+        assert_eq!(&body[29..33], &0x14u32.to_le_bytes());
+        assert_eq!(&body[33..35], &0x372du16.to_le_bytes());
     }
 
     #[test]
