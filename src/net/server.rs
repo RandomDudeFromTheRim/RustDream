@@ -19,7 +19,7 @@ use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
     animation_appearance_body, eye_state_for_vm, live_object_kind, map_appearance_body,
-    screen_appearance_body, EyeState, LiveOverlays, SelfRec, Viewport,
+    screen_appearance_body, EyeRef, EyeState, LiveOverlays, SelfRec, SelfRecordMode, Viewport,
     VisionDelta, VisionSent, WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
 use super::animate::WireAnimStep;
@@ -382,6 +382,18 @@ struct Client {
     /// The view origin last sent in `0x0007` flags 0x08/0x10 and the
     /// `0x0008` header.
     view_origin_sent: (u16, u16),
+    /// Whether this link's live `0x003b` currently carries the
+    /// `EYE_PERSPECTIVE` FormatFlags bit.
+    perspective_sent: bool,
+    /// Whether this link has actually been sent a positioned self record in
+    /// `0x0007`. A fresh link starts without one, so a mob that is already
+    /// contained must not get a bare `new` retracting a record it never had.
+    self_record_sent: bool,
+    /// The next `0x0007` must replace the mob's positioned self record with a
+    /// bare `new`: `client.mob` just moved into a container, so its map
+    /// appearance disappeared. A mapped eye atom can still get a full record in
+    /// the frames that follow.
+    self_bare_pending: bool,
     /// Area indices this client has an appearance binding for (`0x0020`).
     areas_bound: HashSet<u32>,
     /// Appearance bodies already published to this connection. A VM snapshot
@@ -454,6 +466,23 @@ fn skin_dependent(typ: u16) -> bool {
     )
 }
 
+/// Typed wire ref DD writes in an explicit eye descriptor. The eye is an
+/// ordinary map atom, so its ref comes from the table its visual kind uses and
+/// its tag is that atom's DM value tag (2 obj, 3 mob); without a published
+/// record the caller falls back to a `0x29` VM value.
+fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
+    if eye == 0 || eye == mob {
+        return None;
+    }
+    let table = world.objects.get(eye).map(|o| Table::for_kind(o.kind))?;
+    let tag = match table {
+        Table::Obj => 2,
+        Table::Mob => 3,
+    };
+    world.refs.get(table, eye)
+        .map(|(reference, _)| EyeRef { tag, reference })
+}
+
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
         Self {
@@ -494,6 +523,9 @@ impl Client {
             cache_centre: None,
             vision_sent: VisionSent::fresh(),
             view_origin_sent: (0, 0),
+            perspective_sent: false,
+            self_record_sent: false,
+            self_bare_pending: false,
             areas_bound: HashSet::new(),
             sent_appids: HashSet::new(),
             identity_mob: None,
@@ -618,11 +650,107 @@ impl Client {
         }
     }
 
+    /// The appearance id DD writes into `0x0007` for this client.
+    ///
+    /// With `client.eye == client.mob` it is the live own-mob identity published
+    /// by `0x0026`/`0x0009`. With a different eye atom, the world-state builder
+    /// takes its appearance from that atom (byond-re 101e4d00), so name the eye's
+    /// published map appearance here while the object arrays keep the mob ref.
+    fn self_appearance_appid(
+        &mut self,
+        world: Option<&WireWorld>,
+        mob: u32,
+        dir: u8,
+    ) -> u32 {
+        let fallback = self.identity_appid
+            .unwrap_or_else(|| world.map_or(0xffff, |world| world.player_appid(dir)));
+        let eye = self.view.as_ref().map_or(mob, |view| view.eye);
+        if eye == mob {
+            return fallback;
+        }
+        let Some(appid) = world.and_then(|world| world.objects.get(eye)).map(|o| o.appid) else {
+            return fallback;
+        };
+        // A map appearance normally goes out with the viewport's object frames,
+        // but an eye atom outside the cache still needs its body before `0x0007`.
+        if let Some(world) = world {
+            self.ensure_appid(world, appid);
+        }
+        appid
+    }
+
+    /// Note a `client.mob`/`client.eye` change before the view is updated.
+    ///
+    /// A mob entering a container's `.contents` loses its own map appearance:
+    /// DD retracts its positioned `0x0007` record with one bare `new`, then
+    /// leaves it out. This is independent of `client.eye`: with an AI eye the
+    /// same frame can carry the bare record for the old mob while the eye atom
+    /// keeps (or regains) a full map record.
+    fn note_self_change(&mut self, mob: u32, _eye: u32, mob_mapped: bool) {
+        let previous = self.view.as_ref();
+        let mob_changed = previous.is_some_and(|view| view.mob != mob && view.mob != 0);
+        if !mob_mapped && (self.self_record_sent || mob_changed) {
+            self.self_bare_pending = true;
+        }
+        if mob_mapped {
+            self.self_bare_pending = false;
+        }
+    }
+
+    /// The record and shape for the next `0x0007` with an eye block.
+    ///
+    /// The mob's own record stays full while it is directly on a turf, even
+    /// when the eye is elsewhere. When the mob is contained, the eye atom's own
+    /// mob-table record is drawn instead of the mob's; an eye in the obj table
+    /// keeps its ordinary `0x0008` record and gets no `0x0007` self record.
+    fn take_self_record(
+        &mut self,
+        world: Option<&WireWorld>,
+        mob: u32,
+        eye: u32,
+    ) -> (SelfRec, SelfRecordMode) {
+        let mob_mapped = self.view.as_ref().map_or(true, |view| view.mob_mapped);
+        let eye_mob_record = world
+            .filter(|_| eye != 0 && eye != mob)
+            .and_then(|w| w.objects.get(eye))
+            .filter(|object| Table::for_kind(object.kind) == Table::Mob)
+            .map(|object| {
+                let (reference, key) = world.unwrap().refs.get(Table::Mob, eye)
+                    .unwrap_or((object.reference, object.key));
+                SelfRec { reference, key }
+            });
+        let (record, mode) = if self.self_bare_pending {
+            self.self_bare_pending = false;
+            (self.self_rec, SelfRecordMode::BareNew)
+        } else if let Some(record) = eye_mob_record {
+            (record, SelfRecordMode::Full)
+        } else if mob_mapped {
+            (self.self_rec, SelfRecordMode::Full)
+        } else {
+            (self.self_rec, SelfRecordMode::Empty)
+        };
+        // Only a full record leaves a positioned self on the client. The bare
+        // `new` replaces it; an empty tail sends nothing and leaves the state as
+        // it was (normally already retracted by that bare record).
+        match mode {
+            SelfRecordMode::Full => self.self_record_sent = true,
+            SelfRecordMode::BareNew => self.self_record_sent = false,
+            SelfRecordMode::Empty => {}
+        }
+        (record, mode)
+    }
+
     /// The vision fields the next `0x0007` must carry, marked as sent.
-    fn take_vision(&mut self, eye: &EyeState) -> VisionDelta {
+    /// `position` is the tile pair the previous world state named: DD sets its
+    /// x/y axis bits from that pair, not from the mob's `dir` (101e4d00).
+    fn take_vision(&mut self, eye: &EyeState, position: Option<(u16, u16)>) -> VisionDelta {
         let delta = self.vision_sent.delta(eye);
         self.vision_sent.commit(&delta);
-        VisionDelta { view_origin_sent: Some(self.view_origin_sent), ..delta }
+        VisionDelta {
+            view_origin_sent: Some(self.view_origin_sent),
+            position_sent: position,
+            ..delta
+        }
     }
 
     /// Before a movement `0x0007`: the `0x0008` origin header dd.exe sends
@@ -754,7 +882,11 @@ impl Client {
     /// every held record outside it; `Some(ids)` checks just those atoms. New
     /// or changed records go out as table frames (objs in `0x0008`, mobs in a
     /// header-less `0x0007`) after their appearance bodies; records that left
-    /// the cache get an OffView `pos`. Nothing is sent before the world burst.
+    /// the cache get an OffView `pos`. The own mob is drawn by `0x0007` only
+    /// while it still sits directly on a turf; when it enters a container its
+    /// record is retracted and the next `0x0007` replaces it with one bare
+    /// `new`. An eye atom keeps its ordinary map record. Nothing is sent before
+    /// the world burst.
     fn sync_objects(&mut self, world: &WireWorld, only: Option<&[u32]>) {
         if !self.sent_refresh {
             return;
@@ -788,7 +920,8 @@ impl Client {
                     consider(self, o, &mut updates);
                 }
                 let stale: Vec<u32> = self.held.iter()
-                    .filter(|(k, held)| !keep.contains(k) && !self.vis_required.contains(&held.object))
+                    .filter(|(k, held)| !keep.contains(k)
+                        && !self.vis_required.contains(&held.object))
                     .map(|(_, held)| held.object)
                     .collect();
                 for object in stale {
@@ -820,6 +953,15 @@ impl Client {
                     }
                 }
             }
+        }
+        // If the mob's positioned own record was retracted while it is
+        // contained, the next `0x0007` needs one bare `new` to replace it. A
+        // fresh link never had that record, and a mapped eye atom keeps its own.
+        let mob_mapped = self.view.as_ref().map_or(true, |view| view.mob_mapped);
+        if self.self_record_sent && !mob_mapped
+            && gone.iter().any(|(_, object, _)| Some(*object) == me)
+        {
+            self.self_bare_pending = true;
         }
         if !gone.is_empty() {
             for table in [Table::Obj, Table::Mob] {
@@ -2354,13 +2496,16 @@ impl Server {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
+        self.sync_perspective(idx, target.eye_perspective);
         self.bind_self_mob(idx, target.mob);
+        self.clients[idx].note_self_change(target.mob, target.eye, target.mob_mapped);
         // An eye in nullspace keeps the last view; there is no turf to centre on.
         let Some((x, y, z)) = target.pos else { return false };
         let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
         let Some(world) = self.world.as_ref() else { return false };
         let c = &mut self.clients[idx];
         let dir = target.dir;
+        let prev_position = (c.player_x, c.player_y);
         c.player_x = x;
         c.player_y = y;
         c.player_z = z;
@@ -2368,10 +2513,12 @@ impl Server {
         let view = c.view.get_or_insert_with(|| ClientView::from_viewport(target.mob, x, y, z, dir, viewport));
         view.mob = target.mob;
         view.eye = target.eye;
+        view.mob_mapped = target.mob_mapped;
         if let Some(mut eye) = eye_state_for_vm(vm, target.mob, world.view_mode) {
             if let Some(client) = c.vm_client {
                 eye.pixel = super::wire::pixel_offsets(vm, client);
             }
+            eye.eye_ref = wire_eye_ref(world, target.eye, target.mob);
             view.eye_state = eye;
         }
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
@@ -2392,15 +2539,21 @@ impl Server {
         });
         if only_vision {
             let eye = view.eye_state;
+            let eye_mob = view.mob;
+            let eye_atom = view.eye;
             let sent = view.clone();
             // Of the eye block's values only the glide size is compared with
             // what was sent; eye_flags and view_mode ride on the next frame
             // that carries the eye block (byond-re 101e4d00).
             let glided = c.view_sent.as_ref()
                 .is_some_and(|old| old.eye_state.glide_size.to_bits() != eye.glide_size.to_bits());
-            let delta = c.take_vision(&eye);
+            let delta = c.take_vision(&eye, Some(prev_position));
             if glided {
-                c.send(S2C_WORLDSTATE, &world.glide_body(x, y, viewport, &eye, &delta));
+                let (record, mode) = c.take_self_record(Some(world), eye_mob, eye_atom);
+                c.send(
+                    S2C_WORLDSTATE,
+                    &world.glide_body(x, y, viewport, &eye, &delta, record, mode, eye_mob, eye_atom),
+                );
             } else if !delta.is_empty() {
                 c.send(S2C_WORLDSTATE, &WireWorld::vision_body(&delta));
                 if wire_log_enabled() {
@@ -2438,11 +2591,15 @@ impl Server {
         c.cache_centre = Some((x, y, z));
         c.sync_objects(world, None);
         c.send_view_origin(world, x, y, viewport);
-        let delta = c.take_vision(&eye);
-        let self_appid = c.identity_appid.unwrap_or_else(|| world.player_appid(dir));
+        let delta = c.take_vision(&eye, Some(prev_position));
+        let self_appid = c.self_appearance_appid(self.world.as_ref(), target.mob, dir);
+        let (record, mode) = c.take_self_record(Some(world), target.mob, target.eye);
         c.send(
             S2C_WORLDSTATE,
-            &world.worldstate_for(x, y, z, dir, false, viewport, &eye, c.self_rec, &delta, self_appid),
+            &world.worldstate_for_live_eye_mode(
+                x, y, z, dir, false, viewport, &eye, record, &delta, self_appid,
+                mode, target.mob, target.eye,
+            ),
         );
         c.note_view_origin(world, x, y, viewport);
         c.view_sent = Some(sent);
@@ -2483,10 +2640,18 @@ impl Server {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
+        self.sync_perspective(idx, target.eye_perspective);
         self.bind_self_mob(idx, target.mob);
+        self.clients[idx].note_self_change(target.mob, target.eye, target.mob_mapped);
         let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
         let fallback = self.world.as_ref()
             .map(|world| (world.player.x, world.player.y, world.player.z));
+        let eye = eye.map(|mut eye| {
+            if let Some(world) = self.world.as_ref() {
+                eye.eye_ref = wire_eye_ref(world, target.eye, target.mob);
+            }
+            eye
+        });
         {
             let client = &mut self.clients[idx];
             let (x, y, z) = target.pos
@@ -2503,6 +2668,7 @@ impl Server {
             });
             view.mob = target.mob;
             view.eye = target.eye;
+            view.mob_mapped = target.mob_mapped;
             if let Some(eye) = eye {
                 view.eye_state = eye;
             }
@@ -2925,34 +3091,44 @@ impl Server {
     fn apply_teleport_mutation(&mut self, vm: &Vm<'_>, id: u32) {
         // Inside a container the view sync follows the outermost turf instead.
         let Some(pos) = vm_movable_wire_coords(vm, id) else { return };
-        self.teleport_own_mob(id, pos);
+        let mob_mapped = crate::net::wire::mob_has_map_appearance(vm, id);
+        self.teleport_own_mob(id, pos, mob_mapped);
     }
 
     /// The teleport frames for every connection whose own mob is `id`, now at
     /// `(x, y, z)`. The `0x0008` header and the `0x0007` carry the clamped
     /// view origin against what this connection was last sent, and the
     /// record is what they carried.
-    fn teleport_own_mob(&mut self, id: u32, (x, y, z): (u16, u16, u16)) {
+    fn teleport_own_mob(&mut self, id: u32, (x, y, z): (u16, u16, u16), mob_mapped: bool) {
         let Some(world) = self.world.as_ref() else { return };
         for c in &mut self.clients {
             if !c.sent_refresh || c.self_mob != Some(id) {
                 continue;
             }
-            let eye = c.view.as_ref().map(|view| view.eye_state)
+            let mut eye = c.view.as_ref().map(|view| view.eye_state)
                 .unwrap_or_else(|| world.eye_state());
+            let eye_atom = c.view.as_ref().map_or(id, |view| view.eye);
+            eye.eye_ref = wire_eye_ref(world, eye_atom, id);
+            // A teleport can be the first notification that the mob entered a
+            // container, so arm its one bare record here too.
+            c.note_self_change(id, eye_atom, mob_mapped);
             let view = c.viewport_in(world);
-            let delta = c.take_vision(&eye);
-            let worldstate = world.teleport_worldstate_body_with_eye(
-                (x, y, z), (c.player_x, c.player_y), view, c.self_rec, &eye, &delta,
-            );
+            let prev = (c.player_x, c.player_y);
             c.player_x = x;
             c.player_y = y;
             c.player_z = z;
             if let Some(view) = c.view.as_mut() {
                 view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
+                view.mob_mapped = mob_mapped;
             }
             c.follow_eye(world, x, y, z, view);
             c.send_view_origin(world, x, y, view);
+            c.sync_objects(world, None);
+            let delta = c.take_vision(&eye, Some(prev));
+            let (record, mode) = c.take_self_record(Some(world), id, eye_atom);
+            let worldstate = world.teleport_worldstate_body_with_eye(
+                (x, y, z), prev, view, record, &eye, &delta, mode, id, eye_atom,
+            );
             c.send(S2C_WORLDSTATE, &worldstate);
             c.note_view_origin(world, x, y, view);
             if let Some(view) = c.view.clone() {
@@ -2960,7 +3136,6 @@ impl Server {
                 // generic view sync send a second full viewport refresh.
                 c.view_sent = Some(view);
             }
-            c.sync_objects(world, None);
             if crate::net::trace("map") {
                 eprintln!("[map] teleport mob={id} to ({x},{y},{z})");
             }
@@ -3781,6 +3956,9 @@ impl Server {
             // machine. (Config-listed addresses are not modelled.)
             let mut config_body = self.config.config_body.clone();
             set_link_local(&mut config_body, c.addr.ip().is_loopback());
+            c.perspective_sent = config_body.get(12..16)
+                .and_then(le32)
+                .is_some_and(|flags| flags & 0x0800_0000 != 0);
             c.send(S2C_CONFIG, &config_body);
             let hub_flags = skin_hub_flags(&self.config.hub);
             c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, hub_flags));
@@ -3816,6 +3994,29 @@ impl Server {
         }
         if res_entries.is_empty() {
             self.send_world_burst(idx);
+        }
+    }
+
+    /// Keep the link's `0x003b` FormatFlags in step with `client.perspective`.
+    ///
+    /// BYOND writes the `EYE_PERSPECTIVE` bit on the link and resends the
+    /// client flags as soon as it changes (101cb540/101e1840), so a live VM
+    /// write must reach DreamSeeker without waiting for the next map refresh.
+    fn sync_perspective(&mut self, idx: usize, eye_perspective: bool) {
+        if self.clients[idx].perspective_sent == eye_perspective {
+            return;
+        }
+        let addr = self.clients[idx].addr;
+        let mut body = self.config.config_body.clone();
+        set_link_local(&mut body, addr.ip().is_loopback());
+        set_eye_perspective(&mut body, eye_perspective);
+        self.clients[idx].send(S2C_CONFIG, &body);
+        self.clients[idx].perspective_sent = eye_perspective;
+        if wire_log_enabled() {
+            self.clients[idx].log(format!(
+                "perspective {} -> 0x003b",
+                if eye_perspective { "eye" } else { "mob" }
+            ));
         }
     }
 
@@ -4018,15 +4219,21 @@ impl Server {
         let (mob_frames, obj_frames): (Vec<_>, Vec<_>) =
             frames.into_iter().partition(|(typ, _)| *typ == S2C_WORLDSTATE);
         c.send_frames(obj_frames);
-        let eye = c.view.as_ref().map(|view| view.eye_state)
+        let (mob, eye_atom) = c.view.as_ref().map_or((0, 0), |view| (view.mob, view.eye));
+        let mut eye = c.view.as_ref().map(|view| view.eye_state)
             .unwrap_or_else(|| snapshot.eye_state());
+        eye.eye_ref = wire_eye_ref(snapshot, eye_atom, mob);
         // A world burst is a fresh link's first frame: every vision field
         // goes out, with the pixel offset and the eye bounds.
         c.vision_sent = VisionSent::fresh();
-        let delta = VisionDelta { bounds: true, ..c.take_vision(&eye) };
+        let delta = VisionDelta { bounds: true, ..c.take_vision(&eye, None) };
+        let (record, mode) = c.take_self_record(Some(snapshot), mob, eye_atom);
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_for(x, y, z, dir, true, viewport, &eye, me, &delta, identity_appid),
+            &snapshot.worldstate_for_live_eye_mode(
+                x, y, z, dir, true, viewport, &eye, record, &delta, identity_appid,
+                mode, mob, eye_atom,
+            ),
         );
         // The boot `0x0008` header and this frame both carry the origin.
         c.view_origin_sent = (0, 0);
@@ -4124,6 +4331,7 @@ impl Server {
             (world.view_mode, current_dir)
         };
         let moved = step_changes_appearance(current_dir, dir);
+        let mob_mapped = crate::net::wire::mob_has_map_appearance(vm, mob);
         let eye_atom = client_id
             .and_then(|client| vm.field_by_name(Val::object(client), "eye"))
             .filter(|value| value.tag == 0x29)
@@ -4132,14 +4340,22 @@ impl Server {
             if let Some(client) = client_id {
                 eye.pixel = super::wire::pixel_offsets(vm, client);
             }
+            if let Some(world) = self.world.as_ref() {
+                eye.eye_ref = wire_eye_ref(world, eye_atom, mob);
+            }
             eye
         });
         {
             let c = &mut self.clients[idx];
-            if let Some(eye) = eye {
-                if let Some(view) = c.view.as_mut() {
+            // Containment is read from the VM independently of whether an eye
+            // state could be built, so a bare record must not wait on `eye`.
+            c.note_self_change(mob, eye_atom, mob_mapped);
+            if let Some(view) = c.view.as_mut() {
+                view.eye = eye_atom;
+                view.mob_mapped = mob_mapped;
+                view.dir = dir;
+                if let Some(eye) = eye {
                     view.eye_state = eye;
-                    view.dir = dir;
                 }
             }
         }
@@ -4164,6 +4380,11 @@ impl Server {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
+        // A move must not silently turn an eye on another atom back into the mob.
+        // Capture it before `focus_mob` and use both ids in the world state.
+        let eye_atom = self.clients[idx].view.as_ref().map_or(mob, |view| view.eye);
+        let self_appid = self.clients[idx].self_appearance_appid(self.world.as_ref(), mob, dir);
+        let prev_position = (self.clients[idx].player_x, self.clients[idx].player_y);
         let c = &mut self.clients[idx];
         c.player_x = x;
         c.player_y = y;
@@ -4172,7 +4393,7 @@ impl Server {
         let view = c.view.get_or_insert_with(|| {
             self.world.as_ref().map_or_else(
                 || ClientView {
-                    mob, eye: mob, x, y, z, dir,
+                    mob, eye: mob, mob_mapped: true, x, y, z, dir,
                     eye_state: EyeState::default(),
                     view_w: 0, view_h: 0, win_w: 0, win_h: 0,
                 },
@@ -4180,6 +4401,7 @@ impl Server {
             )
         });
         view.focus_mob(mob);
+        view.eye = eye_atom;
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
         view.dir = dir;
         let Some(snapshot) = self.world.as_ref() else {
@@ -4218,17 +4440,24 @@ impl Server {
             }
         }
         let viewport = c.viewport_in(snapshot);
-        let eye = c.view.as_ref().map(|view| view.eye_state)
+        let mut eye = c.view.as_ref().map(|view| view.eye_state)
             .unwrap_or_else(|| snapshot.eye_state());
+        eye.eye_ref = wire_eye_ref(snapshot, eye_atom, mob);
         c.follow_eye(snapshot, x, y, z, viewport);
         c.send_view_origin(snapshot, x, y, viewport);
-        let delta = c.take_vision(&eye);
+        // Send any refreshed eye map record before the `0x0007` that may have
+        // to replace the mob's self record because of it.
+        c.sync_objects(snapshot, None);
+        let delta = c.take_vision(&eye, Some(prev_position));
+        let (record, mode) = c.take_self_record(Some(snapshot), mob, eye_atom);
         c.send(
             S2C_WORLDSTATE,
-            &snapshot.worldstate_for(x, y, z, dir, false, viewport, &eye, me, &delta, appid),
+            &snapshot.worldstate_for_live_eye_mode(
+                x, y, z, dir, false, viewport, &eye, record, &delta, self_appid,
+                mode, mob, eye_atom,
+            ),
         );
         c.note_view_origin(snapshot, x, y, viewport);
-        c.sync_objects(snapshot, None);
         // The stat panel learns the new loc from the next stat cycle's frame
         // (section 8): DD sends `0x006a` only at the end of a cycle.
         if let Some(view) = c.view.clone() {
@@ -4790,7 +5019,7 @@ mod tests {
         assert_ne!(appid, boot_appid, "a live look must not overwrite the boot id");
         if need_burst {
             assert!(server.bind_target(conn,
-                ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0) },
+                ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true },
                 None));
         }
         server.poll(Duration::ZERO).unwrap();
@@ -4818,7 +5047,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut a = MockClient::login(&mut server, addr);
         let conn = server.clients[0].conn_id;
-        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0) };
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true };
         assert!(server.bind_target(conn, target, None));
         server.poll(Duration::ZERO).unwrap();
         a.read_until(S2C_STAT_PANEL);
@@ -4845,6 +5074,46 @@ mod tests {
         assert!(!server.clients[0].sent_appids.contains(&first));
         assert!(server.clients[0].sent_appids.contains(&second));
         assert!(server.world.as_ref().unwrap().appearance_body(first).is_none());
+    }
+
+    #[test]
+    fn worldstate_appid_follows_the_eye_when_it_leaves_the_mob() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let addr = server.local_addr().unwrap();
+        let _a = MockClient::login(&mut server, addr);
+        let viewport = server.world.as_ref().unwrap().viewport();
+        let view = ClientView::from_viewport(900, 5, 5, 0, 2, viewport);
+        {
+            let c = &mut server.clients[0];
+            c.view = Some(view);
+            c.identity_mob = Some(900);
+            c.identity_appid = Some(4242);
+        }
+        let own = server.clients[0].self_appearance_appid(server.world.as_ref(), 900, 2);
+        assert_eq!(own, 4242, "mob perspective keeps the live own-mob appid");
+
+        // The capture scene has obj 1 at appid 3: a transit pod the client eye
+        // can rent while the mob stays nested inside it.
+        server.clients[0].view.as_mut().unwrap().eye = 1;
+        let eye = server.clients[0].self_appearance_appid(server.world.as_ref(), 900, 2);
+        assert_eq!(eye, 3, "eye perspective names the eye atom's appearance");
+    }
+
+    #[test]
+    fn wire_eye_ref_tags_the_eye_atoms_table() {
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 7, 1);
+        world.objects.insert(WireObject {
+            pixel: [0; 4], object_id: 2, reference: 0, key: 2, appid: 3,
+            x: 5, y: 5, z: 0, dir: 2, kind: 0x08,
+        });
+        world.refs.assign(Table::Mob, 2, 8, 2);
+        assert_eq!(wire_eye_ref(&world, 1, 900), Some(EyeRef { tag: 2, reference: 7 }));
+        assert_eq!(wire_eye_ref(&world, 2, 900), Some(EyeRef { tag: 3, reference: 8 }));
+        assert_eq!(wire_eye_ref(&world, 900, 900), None, "the mob is not an explicit eye");
+        assert_eq!(wire_eye_ref(&world, 999, 900), None, "an unpublished eye has no ref");
     }
 
     #[test]
@@ -5005,6 +5274,152 @@ mod tests {
         c.vis_required.clear();
         c.sync_objects(&world, Some(&[42]));
         assert!(!c.held_by_object.contains_key(&42));
+    }
+
+    /// The obj-table `pos` records a client was told to place or take OffView.
+    fn inview_positions(client: &Client) -> (Vec<u32>, Vec<u32>) {
+        let key = client.key.unwrap();
+        let mut reader = FrameReader::new();
+        reader.feed(&client.out);
+        let mut placed = Vec::new();
+        let mut offview = Vec::new();
+        while let Some(frame) = reader.next().unwrap() {
+            if frame.typ != S2C_INVIEW {
+                continue;
+            }
+            let body = decrypt_body(&frame.payload, key).unwrap();
+            if body.len() < 3 || body[0] != 1 || body[1] != 0 {
+                continue;
+            }
+            for i in 0..body[2] as usize {
+                let at = 3 + i * 10;
+                let reference = u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+                let x = u16::from_le_bytes(body[at + 6..at + 8].try_into().unwrap());
+                if x == u16::MAX {
+                    offview.push(reference);
+                } else {
+                    placed.push(reference);
+                }
+            }
+        }
+        (placed, offview)
+    }
+
+    #[test]
+    fn fresh_contained_link_has_no_positioned_self_to_retract() {
+        let (mut c, _peer) = loopback_client();
+        c.view = Some(ClientView::from_viewport(
+            900, 5, 5, 0, 2, Viewport::from_view(15, 15),
+        ));
+        c.view.as_mut().unwrap().mob_mapped = false;
+
+        // A fresh link that is already inside a container must not get the bare
+        // `new` used to retract a record it was never sent.
+        c.note_self_change(900, 900, false);
+        assert!(!c.self_bare_pending);
+        assert_eq!(c.take_self_record(None, 900, 900).1, SelfRecordMode::Empty);
+        assert!(!c.self_record_sent);
+
+        // A mob that was mapped, then enters the container, still gets exactly
+        // one bare record before the empty tails.
+        c.note_self_change(900, 900, true);
+        c.view.as_mut().unwrap().mob_mapped = true;
+        assert_eq!(c.take_self_record(None, 900, 900).1, SelfRecordMode::Full);
+        assert!(c.self_record_sent);
+        c.note_self_change(900, 900, false);
+        c.view.as_mut().unwrap().mob_mapped = false;
+        assert!(c.self_bare_pending);
+        assert_eq!(c.take_self_record(None, 900, 900).1, SelfRecordMode::BareNew);
+        assert!(!c.self_record_sent);
+        assert_eq!(c.take_self_record(None, 900, 900).1, SelfRecordMode::Empty);
+    }
+
+    #[test]
+    fn contained_mob_replaces_self_once_and_keeps_the_eye_record() {
+        let (mut c, _peer) = loopback_client();
+        c.key = Some(123);
+        c.sent_refresh = true;
+        let world = crate::net::wire::capture_world_for_tests();
+        c.player_x = world.player.x;
+        c.player_y = world.player.y;
+        c.player_z = world.player.z;
+        c.view = Some(ClientView::from_viewport(
+            900, c.player_x, c.player_y, c.player_z, 2, world.viewport(),
+        ));
+        c.self_mob = Some(900);
+
+        c.sync_objects(&world, None);
+        assert!(c.held_by_object.contains_key(&1));
+        let (placed, offview) = inview_positions(&c);
+        assert!(placed.contains(&0), "the pod starts as an ordinary map record");
+        assert!(offview.is_empty());
+        c.out.clear();
+        // The burst already gave this link a positioned mob record.
+        assert_eq!(c.take_self_record(Some(&world), 900, 900).1, SelfRecordMode::Full);
+
+        // TG moves the mob into the pod's `.contents` and points the eye at the
+        // pod. BYOND keeps the pod's map record; only the mob's positioned self
+        // record is replaced once by a bare `new`.
+        c.note_self_change(900, 1, false);
+        c.view.as_mut().unwrap().eye = 1;
+        c.view.as_mut().unwrap().mob_mapped = false;
+        c.sync_objects(&world, None);
+        assert!(c.held_by_object.contains_key(&1), "the eye is still a map record");
+        let (placed, offview) = inview_positions(&c);
+        assert!(placed.is_empty(), "an unchanged pod is not resent: {placed:?}");
+        assert!(offview.is_empty(), "the pod is not taken OffView: {offview:?}");
+        let (record, mode) = c.take_self_record(Some(&world), 900, 1);
+        assert_eq!(record, c.self_rec);
+        assert_eq!(mode, SelfRecordMode::BareNew);
+        assert_eq!(c.take_self_record(Some(&world), 900, 1).1, SelfRecordMode::Empty);
+        c.out.clear();
+
+        // A refreshed obj eye does not re-arm the mob's bare record: the obj's
+        // own update carries its appearance in `0x0008`.
+        assert!(c.unhold(1).is_some());
+        c.sync_objects(&world, Some(&[1]));
+        let (placed, offview) = inview_positions(&c);
+        assert!(placed.contains(&0), "the refreshed eye record is sent: {placed:?}");
+        assert!(offview.is_empty());
+        assert_eq!(c.take_self_record(Some(&world), 900, 1).1, SelfRecordMode::Empty);
+    }
+
+    #[test]
+    fn mapped_eye_mob_is_drawn_after_the_contained_mobs_bare_record() {
+        let (mut c, _peer) = loopback_client();
+        c.key = Some(123);
+        c.sent_refresh = true;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.objects.insert(WireObject {
+            pixel: [0; 4], object_id: 6, reference: 6, key: 0x55, appid: 9,
+            x: world.player.x, y: world.player.y, z: 0, dir: 2, kind: 0x08,
+        });
+        world.refs.assign(Table::Mob, 6, 6, 0x55);
+        c.view = Some(ClientView::from_viewport(
+            900, world.player.x, world.player.y, world.player.z, 2, world.viewport(),
+        ));
+        c.self_mob = Some(900);
+        assert_eq!(c.take_self_record(Some(&world), 900, 900).1, SelfRecordMode::Full);
+
+        // Entering the locker sets the eye to the AI's eye mob. DD first retracts
+        // the old mob with a bare record; the eye mob then keeps a full record.
+        c.note_self_change(900, 6, false);
+        c.view.as_mut().unwrap().eye = 6;
+        c.view.as_mut().unwrap().mob_mapped = false;
+        let (record, mode) = c.take_self_record(Some(&world), 900, 6);
+        assert_eq!(record, c.self_rec);
+        assert_eq!(mode, SelfRecordMode::BareNew);
+        let (record, mode) = c.take_self_record(Some(&world), 900, 6);
+        assert_eq!(record, SelfRec { reference: 6, key: 0x55 });
+        assert_eq!(mode, SelfRecordMode::Full);
+        assert_eq!(c.take_self_record(Some(&world), 900, 6).1, SelfRecordMode::Full);
+
+        // A mob still on a turf keeps its own record even with an obj eye.
+        c.note_self_change(900, 1, true);
+        c.view.as_mut().unwrap().mob_mapped = true;
+        let (record, mode) = c.take_self_record(Some(&world), 900, 1);
+        assert_eq!(record, c.self_rec);
+        assert_eq!(mode, SelfRecordMode::Full);
     }
 
     fn vis_obj(object_id: u32, reference: u32, key: u16) -> WireObject {
@@ -5287,7 +5702,7 @@ mod tests {
         // burst waits until the VM has placed each client's mob.
         assert!(server.clients.iter().all(|c| c.pending_world && !c.sent_refresh));
         let (conn_a, conn_b) = (server.clients[0].conn_id, server.clients[1].conn_id);
-        let target = |mob: u32, x: u16| ViewTarget { mob, eye: mob, pos: Some((x, 5, 0)), dir: 2, view: (0, 0) };
+        let target = |mob: u32, x: u16| ViewTarget { mob, eye: mob, pos: Some((x, 5, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true };
         assert!(server.bind_target(conn_a, target(900, 4), None));
         assert!(server.bind_target(conn_b, target(901, 6), None));
         server.poll(Duration::ZERO).unwrap();
@@ -5357,7 +5772,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut a = MockClient::login(&mut server, addr);
         let conn = server.clients[0].conn_id;
-        let target = ViewTarget { mob: 900, eye: 900, pos: Some((20, 20, 0)), dir: 2, view: (0, 0) };
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((20, 20, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true };
         assert!(server.bind_target(conn, target, None));
         server.poll(Duration::ZERO).unwrap();
         a.read_until(S2C_STAT_PANEL);
@@ -5428,7 +5843,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut a = MockClient::login(&mut server, addr);
         let conn = server.clients[0].conn_id;
-        let target = ViewTarget { mob: 900, eye: 900, pos: Some((20, 20, 0)), dir: 2, view: (0, 0) };
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((20, 20, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true };
         assert!(server.bind_target(conn, target, None));
         server.poll(Duration::ZERO).unwrap();
         a.read_until(S2C_STAT_PANEL);
@@ -5443,7 +5858,7 @@ mod tests {
         };
 
         // A y-only teleport: the y axis and the y origin, in both frames.
-        server.teleport_own_mob(900, (20, 40, 0));
+        server.teleport_own_mob(900, (20, 40, 0), true);
         server.poll(Duration::ZERO).unwrap();
         let ((typ, header), state) = last_two(&a.read_until(S2C_WORLDSTATE));
         let (_, oy) = clamped(&server, 20, 40);
@@ -5463,7 +5878,7 @@ mod tests {
         assert_eq!(worldstate_origin(&state), (Some(ox), None));
 
         // Near the right edge the origin both frames carry is the clamped one.
-        server.teleport_own_mob(900, (58, 40, 0));
+        server.teleport_own_mob(900, (58, 40, 0), true);
         server.poll(Duration::ZERO).unwrap();
         let ((typ, header), state) = last_two(&a.read_until(S2C_WORLDSTATE));
         let (ox, _) = clamped(&server, 58, 40);
@@ -5479,6 +5894,62 @@ mod tests {
         let frames = a.read_until(S2C_WORLDSTATE);
         assert!(!frames.iter().any(|(t, _)| *t == S2C_INVIEW));
         assert_eq!(frames.last().unwrap().1[0] & 0x18, 0);
+    }
+
+    #[test]
+    fn perspective_config_tracks_vm_changes() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let login = a.read_until(S2C_CLIENT_READY);
+        let cfg = login.iter().find(|(t, _)| *t == S2C_CONFIG).unwrap().1.clone();
+        let flags = |b: &[u8]| u32::from_le_bytes(b[12..16].try_into().unwrap());
+        assert_eq!(flags(&cfg) & 0x0800_0000, 0);
+        assert!(!server.clients[0].perspective_sent);
+
+        server.sync_perspective(0, true);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_CONFIG);
+        let eye_cfg = &frames.last().unwrap().1;
+        assert_eq!(flags(eye_cfg), flags(&cfg) | 0x0800_0000);
+        assert_eq!(eye_cfg[20], cfg[20], "the link-local byte survives the patch");
+        assert!(server.clients[0].perspective_sent);
+
+        server.sync_perspective(0, false);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_CONFIG);
+        let mob_cfg = &frames.last().unwrap().1;
+        assert_eq!(flags(mob_cfg), flags(&cfg));
+        assert!(!server.clients[0].perspective_sent);
+
+        server.sync_perspective(0, false);
+        server.poll(Duration::ZERO).unwrap();
+        assert!(a.nothing_pending());
+    }
+
+    #[test]
+    fn south_facing_east_step_sends_the_x_axis() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget {
+            mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true,
+        };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+
+        assert!(server.apply_moved_to(conn, 900, (6, 5, 0), 2));
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_WORLDSTATE);
+        let state = &frames.last().unwrap().1;
+        assert_eq!(state[0] & 0x06, 0x02, "x movement uses x even while facing south");
+        assert_eq!(state[0] & 0x01, 0x01);
     }
 
     fn anim_input(object: u32, steps: &[(u64, &[u8], &[u8])]) -> super::super::animate::AnimInput {
@@ -5531,7 +6002,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut a = MockClient::login(&mut server, addr);
         let conn = server.clients[0].conn_id;
-        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0) };
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true };
         assert!(server.bind_target(conn, target, None));
         server.poll(Duration::ZERO).unwrap();
         a.read_until(S2C_STAT_PANEL);
@@ -5579,7 +6050,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut a = MockClient::login(&mut server, addr);
         let conn = server.clients[0].conn_id;
-        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0) };
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true };
         assert!(server.bind_target(conn, target, None));
         server.poll(Duration::ZERO).unwrap();
         a.read_until(S2C_STAT_PANEL);

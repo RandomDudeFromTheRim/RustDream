@@ -99,10 +99,20 @@ VM:
 - Client vision: the `0x0007` vision fields (sight, see_in_dark, see_invisible,
   client.pixel_*) follow `client.mob` live, and the map cache follows the eye
   (`0x0014`), both matched byte for byte with dd.exe by `tests/live/check_vision.py`.
-  Not done: client.eye on another atom (eye kind 0), perspective, lazy_eye, and DD's
-  smaller movable window. TG lighting on a joined human is not yet compared with
-  dd.exe (the 0x0007 vision fields don't gate it: see_invisible 25 still shows
-  INVISIBILITY_LIGHTING 20 objects).
+  `client.eye` on another atom sends the kind-0 eye descriptor with the eye atom's
+  wire ref (DM tag 2 obj, 3 mob, falling back to a `0x29` VM value without a record) and its
+  appearance (`0x0007`). Whether the record is full follows the atom's own map
+  appearance: a mob directly on a turf keeps its full record even when the eye
+  is elsewhere, and a mapped eye mob keeps a full record; moving `client.mob`
+  into a container's `.contents` replaces its positioned record once with a bare
+  `new`, then leaves it out. The dd.exe transit-tube and AI-eye captures exercise
+  these cases; they also show cache-driven multi-record `0x0007` frames, which
+  are not packed yet. `client.perspective` is sent as a live `0x003b` FormatFlags
+  bit. Not done: the full `EyeState` split (sight fields from `client.mob` while
+  appearance/glide follow `client.eye`), EDGE_PERSPECTIVE, lazy_eye, DD's smaller
+  movable window, and multi-record packing. TG lighting on a joined human is not
+  yet compared with dd.exe (the 0x0007 vision fields don't gate it:
+  see_invisible 25 still shows INVISIBILITY_LIGHTING 20 objects).
 - A probe that includes a `.dmm` must not set `world.maxx`/`maxy`/`maxz`: dd.exe then
   starts with a blank map of default turfs and areas (rustyond too).
 - A colour matrix assigned at run time (`A.color = list(...)`) is kept as given; dd.exe

@@ -18,6 +18,11 @@ pub struct ClientView {
     pub mob: u32,
     /// VM object id of `client.eye`; usually the same as `mob`.
     pub eye: u32,
+    /// Whether `client.mob` still has its own map appearance. A mob moved into
+    /// a container's `.contents` loses it: DD replaces its positioned `0x0007`
+    /// record with one bare `new`, then leaves it out, even when the eye is on
+    /// another atom.
+    pub mob_mapped: bool,
     /// Wire (zero-based) coordinates of the view centre.
     pub x: u16,
     pub y: u16,
@@ -53,6 +58,7 @@ impl ClientView {
         Self {
             mob,
             eye: mob,
+            mob_mapped: true,
             x,
             y,
             z,
@@ -113,6 +119,13 @@ pub struct ViewTarget {
     pub mob: u32,
     /// The atom the view follows: `client.eye`, else the mob.
     pub eye: u32,
+    /// Whether `client.mob` is directly on a turf rather than inside another
+    /// atom's `.contents`; controls its `0x0007` self record independently of
+    /// where the eye is.
+    pub mob_mapped: bool,
+    /// Bit 0 of `client.perspective` (`EYE_PERSPECTIVE`). DD sends this to the
+    /// link as a live `0x003b` FormatFlags bit when the var changes.
+    pub eye_perspective: bool,
     /// Zero-based coordinates of the outermost turf holding the eye, or `None`
     /// when the eye is in nullspace.
     pub pos: Option<(u16, u16, u16)>,

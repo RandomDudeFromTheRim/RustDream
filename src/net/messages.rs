@@ -239,6 +239,21 @@ pub fn world_config(
     w.into_vec()
 }
 
+/// Patch a `world_config` body's FormatFlags for `client.perspective`.
+///
+/// DD sets `0x0800_0000` when the link is in `EYE_PERSPECTIVE` and clears it
+/// for `MOB_PERSPECTIVE` (`SetLinkEyePerspective`/`ServerSendClientFlags`,
+/// 101cb540/101e1840). The other bytes of the 0x003b body do not depend on
+/// this bit, so a live change only needs this word rewritten before the frame
+/// goes out again.
+pub fn set_eye_perspective(body: &mut [u8], eye: bool) {
+    let Some(flags) = body.get(12..16).and_then(le32) else { return };
+    let flags = if eye { flags | 0x0800_0000 } else { flags & !0x0800_0000 };
+    if let Some(word) = body.get_mut(12..16) {
+        word.copy_from_slice(&flags.to_le_bytes());
+    }
+}
+
 /// Patch a `world_config` body for one link. DD's local byte is 1 for a
 /// local host link (or an address listed in its config) and 0 otherwise; the
 /// byte after it repeats it when FormatFlags `0x20000` is set.
@@ -1225,6 +1240,25 @@ mod tests {
         assert_eq!(&tg[20..23], &[0, 0, 0]);
         set_link_local(&mut tg, true);
         assert_eq!(&tg[20..23], &[1, 1, 0]);
+    }
+
+    #[test]
+    fn world_config_eye_perspective_bit_toggles() {
+        let original = world_config(0x61e6_050d, 0, BYOND_BUILD, Some("Commands"));
+        let flags = |b: &[u8]| u32::from_le_bytes(b[12..16].try_into().unwrap());
+        assert_eq!(flags(&original) & 0x0800_0000, 0);
+
+        let mut b = original.clone();
+        set_eye_perspective(&mut b, true);
+        assert_eq!(flags(&b), flags(&original) | 0x0800_0000);
+        set_link_local(&mut b, false);
+        set_eye_perspective(&mut b, false);
+        assert_eq!(flags(&b), flags(&original));
+        assert_eq!(b[20], 0, "the link-local patch survives the perspective patch");
+        assert_eq!(b[21], 0, "the repeated local byte follows it when bit 17 is set");
+        assert_eq!(&b[..12], &original[..12]);
+        assert_eq!(&b[16..20], &original[16..20]);
+        assert_eq!(&b[22..], &original[22..]);
     }
 
     #[test]

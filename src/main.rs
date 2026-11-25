@@ -642,12 +642,16 @@ fn client_view_target(vm: &Vm<'_>, client_id: u32) -> Option<net::view::ViewTarg
     let eye = vm.field_by_name(client, "eye").filter(|v| v.tag == 0x29).unwrap_or(mob);
     let pos = outermost_turf(vm, eye.data);
     let dir = vm.field_by_name(mob, "dir").map_or(2, |v| v.as_f32() as u8);
+    let perspective = vm.field_by_name(client, "perspective")
+        .map_or(0, |v| v.as_f32() as u32);
     Some(net::view::ViewTarget {
         mob: mob.data,
         eye: eye.data,
+        mob_mapped: net::wire::mob_has_map_appearance(vm, mob.data),
         pos,
         dir,
         view: client_view_diameter(vm, client),
+        eye_perspective: perspective & 1 != 0,
     })
 }
 

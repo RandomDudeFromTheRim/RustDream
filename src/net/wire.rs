@@ -202,8 +202,17 @@ pub struct WireWorld {
     pub layered_missed: HashMap<u32, u32>,
 }
 
+/// The typed value DD writes for an explicit `client.eye` map record.
+/// The tag is the eye atom's DM value tag: 2 for an obj, 3 for a mob
+/// (byond-re 101e4d00, 101d8480).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EyeRef {
+    pub tag: u8,
+    pub reference: u32,
+}
+
 /// The eye/vision values a `0x0007` frame carries.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct EyeState {
     pub eye_flags: u32,
     pub see_in_dark: u8,
@@ -216,6 +225,38 @@ pub struct EyeState {
     /// `client.pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`: the vision block's
     /// view offset (sub 0x10 carries x/y, sub 0x20 all four).
     pub pixel: [i16; 4],
+    /// Typed wire ref of `client.eye` when it differs from `client.mob`. DD
+    /// writes `tag`/`reference` as the kind-0 descriptor's typed value; the VM
+    /// object id is only a fallback for an eye with no map record. Vision
+    /// diffs ignore it.
+    pub eye_ref: Option<EyeRef>,
+}
+
+impl PartialEq for EyeState {
+    fn eq(&self, other: &Self) -> bool {
+        self.eye_flags == other.eye_flags
+            && self.see_in_dark == other.see_in_dark
+            && self.see_invisible == other.see_invisible
+            && self.sight == other.sight
+            && self.view_mode == other.view_mode
+            && self.glide_size.to_bits() == other.glide_size.to_bits()
+            && self.pixel == other.pixel
+    }
+}
+
+/// How the self record is written in a `0x0007` object-array tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfRecordMode {
+    /// The full positioned record: the named atom still has a map appearance
+    /// (the mob on a turf, or a different mob used as `client.eye`).
+    Full,
+    /// A bare `new` record, which replaces the positioned one without drawing
+    /// an atom that just left the map. Sent once when `client.mob` moves into a
+    /// container's `.contents` (dd.exe transit-tube capture).
+    BareNew,
+    /// No self record at all: a contained mob with no mapped eye mob, or an
+    /// eye atom whose appearance is carried by `0x0008`.
+    Empty,
 }
 
 /// What the engine last sent one client in the vision part of `0x0007`
@@ -259,6 +300,7 @@ impl VisionSent {
             pixel: (self.pixel != Some(eye.pixel)).then_some(eye.pixel),
             bounds: false,
             view_origin_sent: None,
+            position_sent: None,
         }
     }
 
@@ -299,6 +341,9 @@ pub struct VisionDelta {
     /// 0x08/0x10 for an axis whose origin differs (dd.exe, the
     /// `check_vision.py` walk: 0x0b frames once the origin leaves 0).
     pub view_origin_sent: Option<(u16, u16)>,
+    /// The tile pair the previous `0x0007` named. DD compares x and y against
+    /// it for the 0x02/0x04 axis bits, independently of `dir` (101e4d00).
+    pub position_sent: Option<(u16, u16)>,
 }
 
 impl VisionDelta {
@@ -948,8 +993,11 @@ fn eye_flags(vm: &Vm<'_>, id: u32) -> u32 {
     flags | reserved
 }
 
-/// Effective eye/vision values for the mob a client is actually bound to. The
-/// boot snapshot is built before `/client/New` runs, so TG's initial preview mob
+/// Effective eye/vision values read from one live VM atom. DD takes
+/// `sight`/`see_in_dark`/`see_invisible` from `client.mob` but the appearance and
+/// glide size from `client.eye`; with the single combined `EyeState` the caller
+/// supplies the atom it wants sampled and fills the explicit-eye ref. The boot
+/// snapshot is built before `/client/New` runs, so TG's initial preview mob
 /// would otherwise supply the first `0x0007` even after the client has switched
 /// to its real (/observer) mob.
 pub fn eye_state_for_vm(vm: &Vm<'_>, id: u32, view_mode: u8) -> Option<EyeState> {
@@ -970,8 +1018,9 @@ pub fn eye_state_for_vm(vm: &Vm<'_>, id: u32, view_mode: u8) -> Option<EyeState>
         sight: vision.sight,
         view_mode,
         glide_size: eye_number(vm, id, "glide_size", 0.0),
-        // The caller fills the bound client's offset.
+        // The caller fills the bound client's offset and explicit-eye wire ref.
         pixel: [0; 4],
+        eye_ref: None,
     })
 }
 
@@ -1903,6 +1952,24 @@ fn object_visual_kind(vm: &Vm<'_>, id: u32) -> Option<u8> {
 /// mapping the snapshot builder uses.
 pub fn live_object_kind(vm: &Vm<'_>, id: u32) -> Option<u8> {
     object_visual_kind(vm, id)
+}
+
+/// Whether `mob` has a map appearance of its own.
+///
+/// BYOND draws an atom directly on a turf; moving it into a locker, a transit
+/// pod or any other atom's `.contents` removes that appearance even though its
+/// outermost turf is unchanged (TG `reset_perspective`, byond-re 101e4d00's
+/// `GetLocsAppearance` on `client.mob`). This is what decides whether the
+/// `0x0007` self record stays full or becomes a bare `new` and then empty.
+pub fn mob_has_map_appearance(vm: &Vm<'_>, mob: u32) -> bool {
+    let loc = vm.field_by_name(Val::object(mob), "loc")
+        .filter(|value| value.tag == 0x29 && value.data != u32::MAX);
+    let Some(loc) = loc else { return false };
+    if live_object_kind(vm, loc.data) != Some(0x0a) {
+        return false;
+    }
+    vm.world.grid.borrow().positions.get(&loc.data)
+        .is_some_and(|&(x, y, z)| x >= 1 && y >= 1 && z >= 1)
 }
 
 fn object_area_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
@@ -3560,6 +3627,7 @@ impl WireWorld {
     /// against the last tile it sent and each origin bit against the last
     /// origin it sent, as for a step. No direction or appearance change is
     /// sent; the client keeps the sprite it already has.
+    #[allow(clippy::too_many_arguments)]
     pub fn teleport_worldstate_body_with_eye(
         &self,
         (x, y, z): (u16, u16, u16),
@@ -3568,10 +3636,14 @@ impl WireWorld {
         me: SelfRec,
         state: &EyeState,
         delta: &VisionDelta,
+        mode: SelfRecordMode,
+        mob: u32,
+        eye_atom: u32,
     ) -> Vec<u8> {
         let mut w = Writer::with_capacity(66);
         let dy = y != prev.1;
-        let axes = if dy { 0x04 } else { 0 } | if x != prev.0 || !dy { 0x02 } else { 0 };
+        // Only the glide/step branch falls back to x when neither tile changed.
+        let axes = if dy { 0x04 } else { 0 } | if x != prev.0 { 0x02 } else { 0 };
         let origin = self.view_origin_clamped(x, y, view);
         let origin_bits = match (delta.view_origin_sent, origin) {
             (Some(sent), Some(now)) => {
@@ -3588,12 +3660,13 @@ impl WireWorld {
         if flags & 0x04 != 0 {
             w.u16le(y).u16le(eye.1);
         }
-        w.u8(1).u8(state.view_mode);
-        // The teleport eye block keeps sight enabled even when the live
-        // mob's `appearance_flags` word omits that bit.
-        w.u32le(state.eye_flags | 0x80).u32le(0);
-        w.f32le(state.glide_size).f32le(self.tile_w as f32);
-        w.u16le(x).u16le(y);
+        // A compact teleport still carries the eye block, so eye perspective
+        // must not fall back to kind 1 (byond-re 101e4d00). The teleport eye
+        // block keeps sight enabled even when the live mob's appearance flags
+        // omit that bit.
+        let mut teleport_state = *state;
+        teleport_state.eye_flags |= 0x80;
+        self.write_eye_descriptor(&mut w, &teleport_state, mob, eye_atom, x, y);
         if let Some((ox, oy)) = origin {
             if flags & 0x08 != 0 {
                 w.u16le(ox);
@@ -3605,13 +3678,19 @@ impl WireWorld {
         delta.write_sight(&mut w);
         let bounds = (self.width.saturating_sub(1), self.height.saturating_sub(1));
         delta.write_sub(&mut w, bounds);
-        w.u8(0); // new
-        w.u8(1);
-        w.u32le(me.reference).u16le(me.key).u16le(x).u16le(y).u16le(z);
-        w.u8(1);
-        w.u32le(me.reference).u16le(me.key).u32le(0xffff);
-        for _ in 0..8 {
-            w.u8(0);
+        match mode {
+            SelfRecordMode::Full => {
+                w.u8(0); // new
+                w.u8(1);
+                w.u32le(me.reference).u16le(me.key).u16le(x).u16le(y).u16le(z);
+                w.u8(1);
+                w.u32le(me.reference).u16le(me.key).u32le(0xffff);
+                for _ in 0..8 {
+                    w.u8(0);
+                }
+            }
+            SelfRecordMode::BareNew => Self::append_bare_self(&mut w, me),
+            SelfRecordMode::Empty => Self::append_empty_self(&mut w),
         }
         w.into_vec()
     }
@@ -3720,17 +3799,19 @@ impl WireWorld {
         view: Viewport,
         eye: &EyeState,
     ) -> Vec<u8> {
-        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self(), &Self::test_delta(eye, initial), self.player_appid(dir))
+        self.worldstate_for(x, y, z, dir, initial, view, eye, self.preview_self(), &Self::test_delta(eye, initial, x, y), self.player_appid(dir))
     }
 
     /// The vision delta a fresh link sends first (initial) or a frame with no
     /// vision change carries (movement).
     #[cfg(test)]
-    pub fn test_delta(eye: &EyeState, initial: bool) -> VisionDelta {
+    pub fn test_delta(eye: &EyeState, initial: bool, x: u16, y: u16) -> VisionDelta {
         if initial {
             VisionDelta { bounds: true, ..VisionSent::fresh().delta(eye) }
         } else {
-            VisionDelta::default()
+            // The test builders describe a step from one tile west, so their
+            // movement frames still carry an eye block.
+            VisionDelta { position_sent: Some((x.saturating_sub(1), y)), ..VisionDelta::default() }
         }
     }
 
@@ -3739,6 +3820,7 @@ impl WireWorld {
     /// client's own-mob appearance, which may differ from another client's for
     /// the same dir. The initial frame names it too: a live identity has its own
     /// interned appid, while the boot appid is only the caller's fallback.
+    #[cfg(test)]
     pub fn worldstate_for(
         &self,
         x: u16,
@@ -3752,7 +3834,65 @@ impl WireWorld {
         delta: &VisionDelta,
         self_appid: u32,
     ) -> Vec<u8> {
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me, delta, self_appid)
+        self.worldstate_for_live_eye(
+            x, y, z, dir, initial, view, eye, me, delta, self_appid, 0, 0,
+        )
+    }
+
+    /// As `worldstate_for`, with the VM ids of `client.mob` and `client.eye`
+    /// and a full self record.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn worldstate_for_live_eye(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        dir: u8,
+        initial: bool,
+        view: Viewport,
+        eye: &EyeState,
+        me: SelfRec,
+        delta: &VisionDelta,
+        self_appid: u32,
+        mob: u32,
+        eye_atom: u32,
+    ) -> Vec<u8> {
+        self.worldstate_for_live_eye_mode(
+            x, y, z, dir, initial, view, eye, me, delta, self_appid,
+            SelfRecordMode::Full, mob, eye_atom,
+        )
+    }
+
+    /// As `worldstate_for_live_eye`, with control over the self record.
+    ///
+    /// DD's world-state builder takes the appearance from `client.eye` when it
+    /// differs from the mob (byond-re 101e4d00). `me` is the ref/key written
+    /// into the object arrays: the mob's own while it is on a turf, or the eye
+    /// mob's when the eye is a mob. A mob moved into a container's `.contents`
+    /// gets one bare `new` and then no record; an obj eye keeps its ordinary
+    /// `0x0008` map record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn worldstate_for_live_eye_mode(
+        &self,
+        x: u16,
+        y: u16,
+        z: u16,
+        dir: u8,
+        initial: bool,
+        view: Viewport,
+        eye: &EyeState,
+        me: SelfRec,
+        delta: &VisionDelta,
+        self_appid: u32,
+        mode: SelfRecordMode,
+        mob: u32,
+        eye_atom: u32,
+    ) -> Vec<u8> {
+        self.worldstate_body_at_with_eye(
+            x, y, z, dir, initial, self.eye_position(x, y, view), view, eye, me, delta,
+            self_appid, mode, mob, eye_atom,
+        )
     }
 
     /// A `0x0007` that carries only a vision change (flags 0x01 plus 0x20/0x80,
@@ -3777,19 +3917,43 @@ impl WireWorld {
     /// `eye_flags` and `view_mode` are not compared there; a change in them
     /// waits for the next frame that carries the eye block. The object arrays
     /// are empty.
-    pub fn glide_body(&self, x: u16, y: u16, view: Viewport, state: &EyeState, delta: &VisionDelta) -> Vec<u8> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn glide_body(
+        &self,
+        x: u16,
+        y: u16,
+        view: Viewport,
+        state: &EyeState,
+        delta: &VisionDelta,
+        me: SelfRec,
+        mode: SelfRecordMode,
+        mob: u32,
+        eye_atom: u32,
+    ) -> Vec<u8> {
         let delta = VisionDelta { bounds: false, ..*delta };
+        let mut axes = 0;
+        if let Some((px, py)) = delta.position_sent {
+            if x != px { axes |= 0x02; }
+            if y != py { axes |= 0x04; }
+        }
+        if axes == 0 { axes = 0x02; }
         let mut w = Writer::with_capacity(48);
-        w.u8(0x03 | delta.flags());
-        w.u16le(x).u16le(self.eye_position(x, y, view).0);
-        w.u8(1).u8(state.view_mode);
-        w.u32le(state.eye_flags).u32le(0);
-        w.f32le(state.glide_size).f32le(self.tile_w as f32);
-        w.u16le(x).u16le(y);
+        w.u8(0x01 | axes | delta.flags());
+        if axes & 0x02 != 0 {
+            w.u16le(x).u16le(self.eye_position(x, y, view).0);
+        }
+        if axes & 0x04 != 0 {
+            w.u16le(y).u16le(self.eye_position(x, y, view).1);
+        }
+        // This frame has the eye block, so the typed eye value (and, when
+        // pending, a bare self record) keeps the camera off the mob.
+        self.write_eye_descriptor(&mut w, state, mob, eye_atom, x, y);
         delta.write_sight(&mut w);
         delta.write_sub(&mut w, (0, 0));
-        for _ in 0..11 {
-            w.u8(0);
+        match mode {
+            SelfRecordMode::Full => Self::append_empty_self(&mut w),
+            SelfRecordMode::BareNew => Self::append_bare_self(&mut w, me),
+            SelfRecordMode::Empty => Self::append_empty_self(&mut w),
         }
         w.into_vec()
     }
@@ -3803,6 +3967,53 @@ impl WireWorld {
         (eye_x, eye_y)
     }
 
+    /// The eye descriptor every `0x0007` with an eye block carries.
+    ///
+    /// Kind 0 names `client.eye`; DD writes its wire ref with the eye atom's
+    /// DM tag (2 obj, 3 mob) when it has a map record, falling back to a raw
+    /// `0x29` VM value only when no ref is available. `0x0071` still binds the
+    /// mob, so the descriptor is the only place the eye atom is named.
+    fn write_eye_descriptor(
+        &self,
+        w: &mut Writer,
+        state: &EyeState,
+        mob: u32,
+        eye_atom: u32,
+        x: u16,
+        y: u16,
+    ) {
+        let explicit_eye = eye_atom != 0 && eye_atom != mob;
+        w.u8(u8::from(!explicit_eye));
+        if explicit_eye {
+            if let Some(EyeRef { tag, reference }) = state.eye_ref {
+                w.u8(tag).u32le(reference);
+            } else {
+                w.u8(0x29).u32le(eye_atom);
+            }
+        }
+        w.u8(state.view_mode);
+        w.u32le(state.eye_flags).u32le(0);
+        w.f32le(state.glide_size).f32le(self.tile_w as f32);
+        w.u16le(x).u16le(y);
+    }
+
+    /// A self record that has no position or appearance, followed by the nine
+    /// remaining empty arrays and the tail byte.
+    fn append_bare_self(w: &mut Writer, me: SelfRec) {
+        w.u8(1);
+        w.u32le(me.reference).u16le(me.key);
+        for _ in 0..10 {
+            w.u8(0);
+        }
+    }
+
+    /// Eleven zeroes: ten empty arrays and the tail byte.
+    fn append_empty_self(w: &mut Writer) {
+        for _ in 0..11 {
+            w.u8(0);
+        }
+    }
+
     /// Snapshot of the eye/vision values `0x0007` carries. The two stock
     /// captures disagree on several of these, so they are world data.
     pub fn eye_state(&self) -> EyeState {
@@ -3814,6 +4025,7 @@ impl WireWorld {
             view_mode: self.view_mode,
             glide_size: self.glide_size,
             pixel: [0; 4],
+            eye_ref: None,
         }
     }
 
@@ -3833,11 +4045,12 @@ impl WireWorld {
         eye: (u16, u16),
     ) -> Vec<u8> {
         let state = self.eye_state();
-        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &state, self.preview_self(), &Self::test_delta(&state, initial), self.player_appid(dir))
+        self.worldstate_body_at_with_eye(x, y, z, dir, initial, eye, self.viewport(), &state, self.preview_self(), &Self::test_delta(&state, initial, x, y), self.player_appid(dir), SelfRecordMode::Full, 0, 0)
     }
 
     /// As `worldstate_body_at`, for a runtime-negotiated viewport and with the
     /// bound mob's eye/vision state.
+    #[allow(clippy::too_many_arguments)]
     fn worldstate_body_at_with_eye(
         &self,
         x: u16,
@@ -3851,6 +4064,9 @@ impl WireWorld {
         me: SelfRec,
         delta: &VisionDelta,
         self_appid: u32,
+        mode: SelfRecordMode,
+        mob: u32,
+        eye_atom: u32,
     ) -> Vec<u8> {
         // Every frame names the caller's own identity appid. The boot snapshot's
         // id is only a fallback chosen before a live identity is available.
@@ -3866,12 +4082,25 @@ impl WireWorld {
             }
             _ => 0,
         };
+        // Axis bits follow the coordinates the client was last given, not the
+        // sprite's facing: a pod can travel east while the mob still faces
+        // south (byond-re 101e4d00 lines 292-317). A frame with no coordinate
+        // change carries no axis (and no eye block); only the glide frame has
+        // the x fallback (101e4d00 lines 372-381).
+        let axes = if initial {
+            0
+        } else {
+            let mut bits = 0;
+            if let Some((px, py)) = delta.position_sent {
+                if x != px { bits |= 0x02; }
+                if y != py { bits |= 0x04; }
+            }
+            bits
+        };
         let flags: u8 = if initial {
             self.initial_worldstate_flags(x, y, view) & !0xa0
-        } else if dir & (DIR_NORTH | DIR_SOUTH) != 0 {
-            0x05 | moved_origin
         } else {
-            0x03 | moved_origin
+            0x01 | axes | moved_origin
         } | delta.flags();
         w.u8(flags);
         if flags & 0x02 != 0 {
@@ -3881,14 +4110,11 @@ impl WireWorld {
             w.u16le(y).u16le(eye.1);
         }
         if flags & 0x06 != 0 {
-            // Eye descriptor: kind 1 = the player's own mob; no type/value pair.
-            w.u8(1);
-            w.u8(state.view_mode);
-            w.u32le(state.eye_flags).u32le(0);
-            // The eye descriptor's step size is the world's tile width.
-            w.f32le(state.glide_size).f32le(self.tile_w as f32);
-            // The eye descriptor's trailing pair is the player's current tile.
-            w.u16le(x).u16le(y);
+            // Kind 0 names `client.eye` with its wire ref; kind 1 is the mob.
+            // The object arrays below still name the mob record: `0x0071`
+            // binds the avatar, while this descriptor and `self_appid`
+            // retarget the camera (byond-re 101e4d00).
+            self.write_eye_descriptor(&mut w, state, mob, eye_atom, x, y);
         }
         if flags & 0x08 != 0 {
             // Stock centres the displayed view on the eye and clamps the origin
@@ -3916,29 +4142,39 @@ impl WireWorld {
             (0xffff, 0xffff)
         };
         delta.write_sub(&mut w, bounds);
-        // Object arrays: only the player's record. The initial frame adds a
-        // zeroed pixel record; movement frames carry only the four arrays.
-        // Generation key of the player's mob record. Stock allocates the key
-        // after any visible movable records already placed in the inview table;
-        // a map with an /obj gets key 2, a bare map gets key 1.
-        let key = me.key;
-        w.u8(0); // new
-        for array in 0..4 {
-            w.u8(1);
-            w.u32le(me.reference).u16le(key);
-            match array {
-                0 => { w.u16le(x).u16le(y).u16le(z); }
-                1 => { w.u32le(0xffff); }
-                2 => { w.u8(dir); }
-                _ => { w.u32le(self_appid); }
+        // Object arrays: the record named by `me` stays full while that atom
+        // has a map appearance (including an eye mob). A mob entering a
+        // container gets one bare `new`, then no self record at all. An obj
+        // eye stays in its ordinary `0x0008` map record.
+        match mode {
+            SelfRecordMode::Full => {
+                // Stock allocates the key after any visible movable records
+                // already placed in the inview table.
+                w.u8(0); // new
+                for array in 0..4 {
+                    w.u8(1);
+                    w.u32le(me.reference).u16le(me.key);
+                    match array {
+                        0 => { w.u16le(x).u16le(y).u16le(z); }
+                        1 => { w.u32le(0xffff); }
+                        2 => { w.u8(dir); }
+                        _ => { w.u32le(self_appid); }
+                    }
+                }
+                if initial {
+                    w.u8(1);
+                    w.u32le(me.reference).u16le(me.key).u16le(0).u16le(0).u16le(0).u16le(0);
+                    for _ in 0..5 {
+                        w.u8(0);
+                    }
+                } else {
+                    for _ in 0..6 {
+                        w.u8(0);
+                    }
+                }
             }
-        }
-        if initial {
-            w.u8(1);
-            w.u32le(me.reference).u16le(key).u16le(0).u16le(0).u16le(0).u16le(0);
-            w.u8(0).u8(0).u8(0).u8(0).u8(0);
-        } else {
-            w.u8(0).u8(0).u8(0).u8(0).u8(0).u8(0);
+            SelfRecordMode::BareNew => Self::append_bare_self(&mut w, me),
+            SelfRecordMode::Empty => Self::append_empty_self(&mut w),
         }
         w.into_vec()
     }
@@ -4147,6 +4383,12 @@ pub(crate) fn capture_world_for_tests() -> WireWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A movement from one tile west, for the test-only builders that do not
+    /// track `position_sent` themselves.
+    fn moved_delta() -> VisionDelta {
+        VisionDelta { position_sent: Some((3, 5)), ..VisionDelta::default() }
+    }
 
     #[test]
     fn hud_records_match_stock_wire_layout() {
@@ -4615,7 +4857,7 @@ mod tests {
         let view = world.viewport();
         let eye = world.eye_state();
         let me = SelfRec { reference: 5, key: 9 };
-        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me, &VisionDelta::default(), world.player_appid(DIR_SOUTH));
+        let body = world.worldstate_for(4, 5, 0, DIR_SOUTH, false, view, &eye, me, &moved_delta(), world.player_appid(DIR_SOUTH));
         // The movement frame ends with new=0, then pos/bind/dir/appearance,
         // each one record naming the self ref and key.
         let record = [5u8, 0, 0, 0, 9, 0];
@@ -4729,9 +4971,9 @@ mod tests {
         let eye = world.eye_state();
         let me = SelfRec { reference: 5, key: 9 };
         let a = world.worldstate_for(4, 5, 0, DIR_EAST, false, view, &eye, me,
-            &VisionDelta::default(), 100);
+            &moved_delta(), 100);
         let b = world.worldstate_for(4, 5, 0, DIR_EAST, false, view, &eye, me,
-            &VisionDelta::default(), 200);
+            &moved_delta(), 200);
         assert_ne!(a, b);
         assert!(a.windows(4).any(|w| w == 100u32.to_le_bytes()));
         assert!(b.windows(4).any(|w| w == 200u32.to_le_bytes()));
@@ -4739,9 +4981,139 @@ mod tests {
         // A fresh link's 0x0007 must bind the same live id as its 0x0009 and
         // 0x0026; falling back to the boot id here showed the cached overlays.
         let initial = world.worldstate_for(4, 5, 0, DIR_EAST, true, view, &eye, me,
-            &WireWorld::test_delta(&eye, true), 300);
+            &WireWorld::test_delta(&eye, true, 4, 5), 300);
         assert!(initial.windows(4).any(|w| w == 300u32.to_le_bytes()));
         assert!(!initial.windows(4).any(|w| w == world.base_appid.to_le_bytes()));
+    }
+
+    #[test]
+    fn worldstate_axis_bits_follow_coordinates_not_direction() {
+        let world = capture_world();
+        let view = world.viewport();
+        let state = world.eye_state();
+        let me = SelfRec { reference: 5, key: 9 };
+        let body = |from: (u16, u16), to: (u16, u16), dir: u8| {
+            let delta = VisionDelta { position_sent: Some(from), ..VisionDelta::default() };
+            world.worldstate_for_live_eye(
+                to.0, to.1, 0, dir, false, view, &state, me, &delta, 77, 900, 900,
+            )
+        };
+        assert_eq!(body((3, 5), (4, 5), DIR_SOUTH)[0] & 0x06, 0x02);
+        assert_eq!(body((4, 4), (4, 5), DIR_EAST)[0] & 0x06, 0x04);
+        assert_eq!(body((3, 4), (4, 5), DIR_NORTH)[0] & 0x06, 0x06);
+    }
+
+    #[test]
+    fn worldstate_switches_the_eye_descriptor_and_appearance_when_eye_leaves_the_mob() {
+        let world = capture_world();
+        let view = world.viewport();
+        let mut eye = world.eye_state();
+        eye.eye_ref = Some(EyeRef { tag: 2, reference: 1234 });
+        let me = SelfRec { reference: 5, key: 9 };
+        let mob = 900;
+        let eye_atom = 1;
+        let body = world.worldstate_for_live_eye(
+            4, 5, 0, DIR_EAST, false, view, &eye, me, &moved_delta(), 77,
+            mob, eye_atom,
+        );
+        // Flags 0x03: movement plus the x pair. The eye descriptor starts at 5;
+        // movement frames carry only one axis, never both.
+        assert_eq!(body[0], 0x03);
+        assert_eq!(body[5], 0, "a different eye is not the own-mob descriptor");
+        assert_eq!(body[6], 0x02, "the descriptor carries the eye's wire ref");
+        assert_eq!(&body[7..11], &1234u32.to_le_bytes());
+        assert_eq!(body[11], eye.view_mode);
+        assert!(body.windows(4).any(|w| w == 77u32.to_le_bytes()));
+        // The object arrays keep the mob's wire record, not its VM id: the eye
+        // descriptor is the only place the target atom is named directly.
+        assert!(body.windows(4).any(|w| w == me.reference.to_le_bytes()));
+        assert!(!body.windows(4).any(|w| w == mob.to_le_bytes()));
+
+        let own = world.worldstate_for_live_eye(
+            4, 5, 0, DIR_EAST, false, view, &eye, me, &moved_delta(), 77,
+            mob, mob,
+        );
+        assert_eq!(own[5], 1);
+        assert_eq!(own[6], eye.view_mode);
+        assert_eq!(body.len(), own.len() + 5, "kind 0 adds a typed value");
+    }
+
+    #[test]
+    fn worldstate_writes_the_mob_eye_tag_for_a_mob_eye() {
+        let world = capture_world();
+        let view = world.viewport();
+        let mut eye = world.eye_state();
+        eye.eye_ref = Some(EyeRef { tag: 3, reference: 4321 });
+        let body = world.worldstate_for_live_eye(
+            4, 5, 0, DIR_EAST, false, view, &eye, SelfRec { reference: 5, key: 9 },
+            &moved_delta(), 77, 900, 2,
+        );
+        assert_eq!(body[5], 0);
+        assert_eq!(body[6], 3, "a mob eye carries DM tag 3");
+        assert_eq!(&body[7..11], &4321u32.to_le_bytes());
+    }
+
+    #[test]
+    fn worldstate_self_record_modes_are_written_explicitly() {
+        let world = capture_world();
+        let view = world.viewport();
+        let mut state = world.eye_state();
+        state.eye_ref = Some(EyeRef { tag: 2, reference: 1234 });
+        let me = SelfRec { reference: 5, key: 9 };
+        let delta = moved_delta();
+        let frame = |mode| {
+            world.worldstate_for_live_eye_mode(
+                4, 5, 0, DIR_EAST, false, view, &state, me, &delta, 77,
+                mode, 900, 1,
+            )
+        };
+        // [flags][x pair][kind 0 + tag 2 + ref + eye block] puts the object
+        // arrays at 32. The full record starts with a zero new count; the bare
+        // record is a counted ref/key and no other arrays; empty has all zero.
+        let full = frame(SelfRecordMode::Full);
+        assert_eq!(full[32], 0);
+        assert_eq!(full[33], 1);
+        assert_eq!(&full[34..38], &me.reference.to_le_bytes());
+
+        let bare = frame(SelfRecordMode::BareNew);
+        assert_eq!(bare[32], 1);
+        assert_eq!(&bare[33..37], &me.reference.to_le_bytes());
+        assert_eq!(&bare[37..39], &me.key.to_le_bytes());
+        assert!(bare[39..].iter().all(|&b| b == 0));
+
+        let empty = frame(SelfRecordMode::Empty);
+        assert!(empty[32..].iter().all(|&b| b == 0));
+        assert_eq!(bare.len(), empty.len() + 6, "a bare record adds its 6-byte ref/key");
+    }
+
+    #[test]
+    fn compact_worldstate_frames_keep_the_explicit_eye_descriptor() {
+        let world = capture_world();
+        let view = world.viewport();
+        let mut state = world.eye_state();
+        state.eye_ref = Some(EyeRef { tag: 2, reference: 1234 });
+        let me = SelfRec { reference: 5, key: 9 };
+        let (mob, eye_atom) = (900, 1);
+        let delta = moved_delta();
+
+        let teleport = world.teleport_worldstate_body_with_eye(
+            (4, 5, 0), (3, 5), view, me, &state, &delta,
+            SelfRecordMode::BareNew, mob, eye_atom,
+        );
+        assert_eq!(teleport[0], 0x03);
+        assert_eq!(teleport[5], 0);
+        assert_eq!(teleport[6], 0x02);
+        assert_eq!(&teleport[7..11], &1234u32.to_le_bytes());
+        assert_eq!(teleport[32], 1, "a teleport also replaces the self record once");
+
+        let glide = world.glide_body(
+            4, 5, view, &state, &delta, me, SelfRecordMode::Empty, mob, eye_atom,
+        );
+        assert_eq!(glide[0], 0x03);
+        assert_eq!(glide[5], 0);
+        assert_eq!(glide[6], 0x02);
+        assert_eq!(&glide[7..11], &1234u32.to_le_bytes());
+        assert!(glide[32..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -4762,7 +5134,10 @@ mod tests {
         let world = capture_world();
         let mut state = world.eye_state();
         state.glide_size = 2.5;
-        let body = world.glide_body(4, 5, world.viewport(), &state, &VisionDelta::default());
+        let body = world.glide_body(
+            4, 5, world.viewport(), &state, &VisionDelta::default(),
+            world.preview_self(), SelfRecordMode::Empty, 0, 0,
+        );
         // flags 0x03, x and eye x, then the eye block with the new glide size
         // at offset 15 (kind, view_mode, flags, 0, glide).
         assert_eq!(body[0], 0x03);
@@ -4794,10 +5169,10 @@ mod tests {
     fn movement_frames_carry_changed_vision() {
         let world = capture_world();
         let state = eye(0x3c, 2, 0);
-        let d = VisionDelta { sight: Some(0x3c), ..VisionDelta::default() };
+        let d = VisionDelta { sight: Some(0x3c), ..moved_delta() };
         let body = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &d, world.player_appid(DIR_EAST));
         assert_eq!(body[0], 0x23);
-        let plain = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &VisionDelta::default(), world.player_appid(DIR_EAST));
+        let plain = world.worldstate_for(4, 5, 0, DIR_EAST, false, world.viewport(), &state, world.preview_self(), &moved_delta(), world.player_appid(DIR_EAST));
         // The sight byte sits right after the eye block and nothing else moves.
         // [flags][x pair 4][eye block 22] then the sight byte.
         let mut expect = plain.clone();
