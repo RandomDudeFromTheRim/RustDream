@@ -291,10 +291,12 @@ VM:
 Network (details and priorities in `docs/NETWORK-TODO.md`):
 
 - `new` on a verb typepath is unsupported, so TG's Preferences menu verbs never register.
-- `0x00f0` (animate) is sent for map objs and mobs a client holds, its own mob and its
-  screen atoms, and again when one comes into view; turfs, areas, images, `client.color`
-  and filters get no frame (`[rustyond] animate(): no 0x00f0 frame ...`, once). The frame
-  is not yet compared with a DD capture as a whole. Pixel-only steps keep the movable's
+- `0x00f0` (animate) is sent for map objs and mobs a client holds, its own mob, its
+  screen atoms and its `client.images` images, and again when one comes into view or
+  the image is added; turfs, areas, `client.color` and filters get no frame
+  (`[rustyond] animate(): no 0x00f0 frame ...`, once). Image frames use kind `0x0d`,
+  that client's image id and a zero version. The frame is not yet compared with a DD
+  capture as a whole. Pixel-only steps keep the movable's
   pixel offsets in the endpoint `0x0026` bodies, so `from`/`to` appids differ as they do
   on dd.exe; screen atoms keep their `0x200` word and `screen_loc`, and an endpoint that
   animates a pixel var to zero sends no pixel tail. Checked live against dd.exe by

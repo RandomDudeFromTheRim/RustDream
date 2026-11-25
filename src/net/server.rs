@@ -18,9 +18,9 @@ use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bun
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
-    animation_appearance_body, eye_state_for_vm, live_object_kind, map_appearance_body,
-    screen_appearance_body, EyeRef, EyeState, LiveOverlays, SelfRec, SelfRecordMode, Viewport,
-    VisionDelta, VisionSent, WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
+    animation_appearance_body, eye_state_for_vm, image_appearance_body, live_object_kind,
+    map_appearance_body, screen_appearance_body, EyeRef, EyeState, LiveOverlays, SelfRec,
+    SelfRecordMode, Viewport, VisionDelta, VisionSent, WireHud, WireHudDiff, WireObject, WireRefMap, WireWorld,
 };
 use super::animate::WireAnimStep;
 use super::world;
@@ -1612,6 +1612,17 @@ fn animation_body_snapshot(
     body
 }
 
+/// One animation-step endpoint's `0x0026` for an `/image`. It uses the same
+/// builder as a `client.images` record, so the from/to appids DD interns for an
+/// image animation name the same look the client was given at `0x0033`.
+fn image_animation_body_snapshot(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    object: u32,
+) -> Option<Vec<u8>> {
+    image_appearance_body(vm, resources, object, 0)
+}
+
 /// A screen atom's `0x0026` (id 0), with its overlay members interned into
 /// `world` first, as `map_body` does for map atoms.
 fn screen_body(
@@ -2303,6 +2314,9 @@ impl Server {
                         client.send(S2C_IMAGE_DELETE, &delete_body(&flush));
                     }
                     client.send(S2C_IMAGE_CREATE, &image.body());
+                    // DD sends an image's current animate() list right after the
+                    // 0x0033 that introduces it (101ce100 / 101daaa0).
+                    client.anim_pending.push(image.object);
                 }
                 Out::Modify(image) => {
                     client.ensure_appid(world, image.appid);
@@ -3210,9 +3224,10 @@ impl Server {
     /// current list to every client that started holding an animated object since
     /// the last call. Each new step's before and after appearances are built from the
     /// VM fields recorded at that step: with the HUD builder for a client's screen
-    /// atom, the animation-step builder otherwise. Unlike a normal map record, that
-    /// builder keeps a movable's pixel offsets in the appearance, as DD's effective
-    /// appearance does. Turfs, areas, images, `client.color` and filters are not covered.
+    /// atom, the image builder for an `/image`, and the animation-step builder
+    /// otherwise. Unlike a normal map record, the latter keeps a movable's pixel
+    /// offsets in the appearance, as DD's effective appearance does. Turfs, areas,
+    /// `client.color` and filters are not covered.
     pub fn send_animations(&mut self, vm: &Vm<'_>, updates: Vec<crate::runtime::animate::AnimUpdate>) {
         use super::animate::{AnimInput, AnimStepInput, WireAnimStep};
         let now = vm.world.time.get();
@@ -3226,8 +3241,10 @@ impl Server {
             let on_hud = self.clients.iter().any(|c| c.hud.as_ref()
                 .is_some_and(|hud| hud.placements.iter().any(|p| p.object_id == object)));
             let movable = matches!(live_object_kind(vm, object), Some(0x08 | 0x09));
-            if !movable && !update.steps.is_empty() {
-                super::animate::note_unsent("turf, area, image, client and filter targets");
+            let image = vm.is_image_object(object);
+            let animatable = movable || image;
+            if !animatable && !update.steps.is_empty() {
+                super::animate::note_unsent("turf, area, client and filter targets");
             }
             // The step's recorded fields stand in for the live ones while its body is built.
             // A filter-target step also has to swap the filter objects' fields, because
@@ -3252,6 +3269,8 @@ impl Server {
                 }
                 let body = if on_hud {
                     screen_body(vm, &config.resources, world, object, &mut fresh)
+                } else if image {
+                    image_animation_body_snapshot(vm, &config.resources, object)
                 } else {
                     animation_body_snapshot(vm, &config.resources, world, object, &mut fresh)
                 };
@@ -3268,7 +3287,7 @@ impl Server {
                 }
                 body
             };
-            let steps = if movable {
+            let steps = if animatable {
                 update.steps.iter().map(|step| AnimStepInput {
                     uid: step.uid,
                     from: build(step.from.as_ref(), step.from_filters.as_ref()),
@@ -3290,7 +3309,7 @@ impl Server {
             } else {
                 Vec::new()
             };
-            inputs.push(AnimInput { object, steps, send: update.by_call && movable });
+            inputs.push(AnimInput { object, steps, send: update.by_call && animatable });
         }
         for id in fresh {
             self.invalidate_appid(id);
@@ -3368,10 +3387,17 @@ impl Server {
     }
 
     /// Send one object's list to every connection that shows it (or only `only`):
-    /// its screen atom, its own mob, or a map record it holds.
+    /// its screen atom, its own mob, a map record it holds, or an image in its
+    /// `client.images`. Images are named by kind `0x0d`, the image id from that
+    /// client's `0x0033`, and a zero version (byond-re `ServerSendAnimateMsg`).
     fn send_animation_to_clients(&mut self, object: u32, steps: &[WireAnimStep], now: f64, only: Option<usize>) {
         use super::animate::{animate_body, S2C_ANIMATE};
         let Some(world) = self.world.as_ref() else { return };
+        let image_targets: HashMap<u64, u32> = self.images.held.iter()
+            .filter_map(|(&conn, held)| held.images.iter()
+                .find(|image| image.object == object)
+                .map(|image| (conn, image.image_id)))
+            .collect();
         for (idx, c) in self.clients.iter_mut().enumerate() {
             if !c.sent_refresh || only.is_some_and(|o| o != idx) {
                 continue;
@@ -3385,7 +3411,8 @@ impl Server {
                     let &(table, reference) = c.held_by_object.get(&object)?;
                     let key = c.held.get(&(table, reference))?.key;
                     Some((if table == Table::Mob { 3 } else { 2 }, reference, key))
-                });
+                })
+                .or_else(|| image_targets.get(&c.conn_id).map(|&id| (0x0d, id, 0)));
             let Some((kind, reference, ver)) = target else { continue };
             for step in steps {
                 c.ensure_appid(world, step.from);
@@ -6133,6 +6160,40 @@ mod tests {
         let body = &late.last().unwrap().1;
         assert_eq!(&body[1..5], &far_ref.to_le_bytes());
         assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), -2.0);
+    }
+
+    #[test]
+    fn image_animation_uses_the_client_image_id() {
+        use super::super::animate::S2C_ANIMATE;
+        use super::super::images::{Held, WireImage};
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+
+        // The client was sent this image in a 0x0033; animate() must use that
+        // per-client id, not the VM object id, and DD writes a zero version.
+        let mut held = Held::default();
+        held.images.push(WireImage {
+            object: 700, image_id: 23, appid: 3,
+            loc_kind: 0, loc_id: 0xffff, vis: Vec::new(),
+        });
+        server.images.held.insert(conn, held);
+        server.send_animation_frames(vec![anim_input(700, &[(1, b"X", b"Y")])], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_ANIMATE);
+        assert_eq!(appearances(&frames).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+            vec![b"X".to_vec(), b"Y".to_vec()]);
+        let body = &frames.last().unwrap().1;
+        assert_eq!(body[0], 0x0d, "an image is named by ref type 0x0d");
+        assert_eq!(&body[1..5], &23u32.to_le_bytes());
+        assert_eq!(&body[5..7], &0u16.to_le_bytes());
     }
 
     #[test]

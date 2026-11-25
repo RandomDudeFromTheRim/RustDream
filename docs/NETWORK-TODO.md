@@ -179,9 +179,11 @@ with its area id). The image's `0x0026` has no name fallback, no verbs and the
 word `0x04` plus `override` (`0x40000`). Not yet seen by a stock DreamSeeker.
 Known differences from dd.exe: every frame carries the image as it is after the
 tick's VM work, so two writes in one tick give two identical `0x0035`; image ids
-are handed out at first send, not at image creation; `animate()` on an image is
-not replayed on `0x0033`; a non-default image `mouse_opacity` is not encoded in the
-word; index writes, `len`, `Swap`, `Splice`, `&=` and `^=` on `client.images`
+are handed out at first send, not at image creation; an image's `animate()` list
+is sent after its `0x0033` as `0x00f0` kind `0x0d` (image id, version zero), with
+endpoints built like its `0x0033` appearance, but no live check yet; a non-default
+image `mouse_opacity` is not encoded in the word; index writes, `len`, `Swap`,
+`Splice`, `&=` and `^=` on `client.images`
 change the list without sending anything (a `[rustyond]` line says so once); an
 area with no map cells has no area id and goes out as a null loc (also reported).
 

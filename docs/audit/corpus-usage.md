@@ -75,7 +75,7 @@ Total = uses summed over all 11 codebases. "cb" = how many of the 11 use it.
 
 | item | DD behaviour | rustyond now | status | impact | size |
 |---|---|---|---|---|---|
-| `animate()` (6933 uses, 11 cb; ANIMATION_PARALLEL 839, ANIMATION_RELATIVE 526) | Queues an appearance animation that is sent to clients | `runtime/animate.rs`: end state, chaining, flags, tags; frames for held map objs/mobs, the own mob and screen atoms, not turfs, areas, images, client.color or filters | partial | TG, client | M |
+| `animate()` (6933 uses, 11 cb; ANIMATION_PARALLEL 839, ANIMATION_RELATIVE 526) | Queues an appearance animation that is sent to clients | `runtime/animate.rs`: end state, chaining, flags, tags; frames for held map objs/mobs, the own mob, screen atoms and images, not turfs, areas, client.color or filters | partial | TG, client | M |
 | `generator()` and `/generator` (711 calls + 650 type refs, 11 cb) | Makes a generator datum for particles and `Rand()` | Implemented (`runtime/generator.rs`, probe `generator`); generator arithmetic remains | partial | TG | S |
 | `particles` var and `/particles` (1609 + 1046 uses, 11 cb) | Particle sets drawn by the client | NETWORK-PROTOCOL.md says rustyond sends zero particle counts | missing | TG, client | L |
 | `vis_contents` (1665 uses, 1313 `+=`; vis_flags 573) | Sent to clients as visual children | Special lists in `src/runtime/vis.rs`; `0x00d8` for entries the client holds; nullspace entries not sent yet (`docs/NETWORK-TODO.md`) | partial | TG, client | M |
