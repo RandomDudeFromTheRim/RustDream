@@ -2442,10 +2442,26 @@ pub fn atom_record_body(
     let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
-    // dd.exe writes the compiled name verbatim. An empty name is a real value:
-    // DreamSeeker omits it from the right-click stack, so no class-path or
-    // icon-state fallback may be synthesized here.
-    let name = text_any(vm, object_id, "name");
+    // dd.exe writes the instance's own name, or the DMB class record's initial
+    // name when it has none. Inheriting `/turf`'s "turf" or `/obj`'s name here
+    // made map-loaded floors/walls report the wrong name to the client hover and
+    // right-click stack. An explicitly empty name remains a real value.
+    let name_ids = field_ids(vm, "name");
+    let own_name = {
+        let objects = vm.objects.borrow();
+        objects.get(object_id as usize)
+            .and_then(|slot| name_ids.iter().find_map(|&field| slot.fields.get(&field).copied()))
+    };
+    let mut name = match own_name {
+        Some(value) => text_of(vm, Some(value)),
+        None => vm.class_obj_names.get(class_id as usize).cloned().unwrap_or_default(),
+    };
+    if name.is_empty() && own_name.is_none() && kind == 0x0A {
+        name = vm.class_paths.get(class_id as usize)
+            .and_then(|path| path.rsplit('/').next())
+            .unwrap_or("turf")
+            .to_string();
+    }
     let icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
     let icon_state = text_any(vm, object_id, "icon_state");
     let dir = match role {

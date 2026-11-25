@@ -2253,6 +2253,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) string_raw: &'a [Vec<u8>],
     pub(crate) class_paths: &'a [String],
+    /// DMB class-record initial object names, by class id.
+    pub(crate) class_obj_names: &'a [String],
     /// Built lazily by `text2path`. The old linear scan cost ~40 ms per tick
     /// while TG built map-model caches, because the DM calls it thousands of times.
     pub(crate) class_index: RefCell<HashMap<String, usize>>,

@@ -1987,6 +1987,18 @@ fn run() {
                 .collect()
         })
         .unwrap_or_default();
+    // The DMB class record's initial object name. DD uses it when an instance has
+    // no `name` var of its own; without it a map-loaded floor inherits `/turf`'s
+    // "turf" rather than its own "floor"/"wall" initial.
+    let class_obj_names: Vec<String> = layout
+        .as_ref()
+        .map(|l| {
+            l.class_list
+                .iter()
+                .map(|c| strings.get(c.obj_name as usize).cloned().unwrap_or_default())
+                .collect()
+        })
+        .unwrap_or_default();
     let class_parents: Vec<u32> = layout
         .as_ref()
         .map(|l| l.class_list.iter().map(|c| c.parent).collect())
@@ -3427,6 +3439,7 @@ fn run() {
             ckey_ids: ckey_ids.clone(),
             string_raw: &string_raw,
             class_paths: &class_paths,
+            class_obj_names: &class_obj_names,
             class_parents: &class_parents,
             proc_class: &proc_class,
             proc_suffix: &proc_suffix,
@@ -4102,6 +4115,7 @@ fn run() {
             ckey_ids: ckey_ids.clone(),
             string_raw: &string_raw,
             class_paths: &class_paths,
+            class_obj_names: &class_obj_names,
             class_parents: &class_parents,
             proc_class: &proc_class,
             proc_suffix: &proc_suffix,
