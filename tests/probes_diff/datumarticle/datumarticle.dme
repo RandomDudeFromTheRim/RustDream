@@ -1,0 +1,3 @@
+#define PROBE "datumarticle"
+#include "datumarticle.dm"
+#include "../_shared/oracle.dm"

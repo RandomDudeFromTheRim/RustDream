@@ -244,7 +244,11 @@ impl<'a> Vm<'a> {
         if !atom && !articled {
             return self.render_val(&name);
         }
-        let plural = self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
+        // dd.exe's GetLocGendId reads gender for atoms (value types 1..=4) and
+        // clients (type 5); every other datum gets gender 0. A /datum with
+        // gender = PLURAL therefore still takes "a"/"A", not "some"/"Some".
+        let has_gender = atom || self.class_is_client(object.class_id);
+        let plural = has_gender && self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
         drop(objects);
         self.article_text(name, code, article, plural)
     }
