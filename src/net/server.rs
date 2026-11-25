@@ -2694,17 +2694,6 @@ impl Server {
         self.clients.iter().find(|c| c.conn_id == connection)?.vm_client
     }
 
-    /// Zero-based z of the last map view actually sent to a connection. A
-    /// kind-3 turf ref from the client names only x/y; BYOND derives z from
-    /// the link avatar (`client.eye`), which this view tracks. `None` means no
-    /// view has been sent yet, so input resolution keeps its old fallback.
-    pub fn view_z_for(&self, connection: u64) -> Option<u16> {
-        self.clients.iter()
-            .find(|c| c.conn_id == connection)?
-            .view_sent.as_ref()
-            .map(|view| view.z)
-    }
-
     /// The TopicData a connection logged in with (the connect URL's query, one
     /// leading `#`/`?` dropped). DD passes it to `client/New(TopicData)`,
     /// whose default calls `client/Topic` with it when it is set.
@@ -4983,22 +4972,6 @@ mod tests {
         assert!(step_changes_appearance(4, 2));
         assert!(!step_changes_appearance(4, 4));
         assert!(!step_changes_appearance(2, 0));
-    }
-
-    #[test]
-    fn view_z_for_uses_the_last_sent_view() {
-        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
-        let mut server = Server::bind(config).unwrap();
-        let addr = server.local_addr().unwrap();
-        let _a = MockClient::login(&mut server, addr);
-        let conn = server.clients[0].conn_id;
-        assert_eq!(server.view_z_for(conn), None);
-
-        let mut world = crate::net::wire::capture_world_for_tests();
-        world.player.z = 1;
-        server.clients[0].view_sent = Some(ClientView::new(&world));
-        assert_eq!(server.view_z_for(conn), Some(1));
-        assert_eq!(server.view_z_for(conn + 1), None);
     }
 
     #[test]
