@@ -1707,13 +1707,25 @@ impl<'a, 'b> Builder<'a, 'b> {
         // gets a "floor" body for id 0).
         let (name, icon, icon_state, layer) = match self.default_turf_instance {
             Some(id) => {
-                let class_name = object_class_id(self.vm, id)
+                let class = object_class_id(self.vm, id);
+                let class_name = class
                     .and_then(|class| self.vm.class_paths.get(class as usize))
                     .and_then(|p| p.rsplit('/').next())
                     .unwrap_or("turf")
                     .to_string();
-                let mut name = text_bytes_of(self.vm, field_any(self.vm, id, "name"));
-                if name.is_empty() {
+                // Appearance 0 is `world.turf`. Use its own name, else the DMB
+                // class record's initial object name, else the type leaf. Reading
+                // inherited `name` here made a default `/turf/open/floor/iron`
+                // report the base "/turf" name instead of "floor".
+                let own_name = own_field(self.vm, id, "name");
+                let mut name = match own_name {
+                    Some(value) => text_bytes_of(self.vm, Some(value)),
+                    None => class
+                        .and_then(|class| self.vm.class_obj_names.get(class as usize))
+                        .map(|name| name.clone().into_bytes())
+                        .unwrap_or_default(),
+                };
+                if name.is_empty() && own_name.is_none() {
                     name = class_name.into_bytes();
                 }
                 (

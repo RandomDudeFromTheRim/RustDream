@@ -21,6 +21,11 @@ Server log archive: `logs/voidcrew-live-2026-11-25/` (ignored by git).
 
 ## Progress
 
+- **Default-turf appearance name (candidate fix, 2026-11-25).** Appearance id 0
+  is `world.turf` and was still built from the inherited `name`, unlike the
+  per-cell map records. Map floors that are the default turf therefore kept the
+  base `/turf` name. It now uses the same own-name / DMB class `obj_name` rule.
+  Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 257.
 - **Mouse pointer appearance slots (candidate fix, 2026-11-25).** The appearance
   wire used only the captured stock template's default pointers. TG sets
   `mouse_over_pointer` / `mouse_drag_pointer` / `mouse_drop_pointer` on items,
