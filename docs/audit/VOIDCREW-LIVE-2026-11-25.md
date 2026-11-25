@@ -21,6 +21,12 @@ Server log archive: `logs/voidcrew-live-2026-11-25/` (ignored by git).
 
 ## Progress
 
+- **Filter alpha writes (2026-11-25).** `animate(filter, alpha=...)` is legal
+  for every filter kind; the filter writer only accepted alpha for bloom, so TG's
+  irradiated outline filter raised `filter argument alpha not found` repeatedly.
+  Alpha is now an accepted, stored and readable common filter parameter. This
+  stops the runtime error; filter-alpha *animation frames* are still missing from
+  `0x00f0`. Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 257.
 - **Default-turf appearance name (candidate fix, 2026-11-25).** Appearance id 0
   is `world.turf` and was still built from the inherited `name`, unlike the
   per-cell map records. Map floors that are the default turf therefore kept the

@@ -36,6 +36,11 @@ const TYPES: &[&str] = &[
 ];
 
 fn has_parameter(kind: &str, name: &str) -> bool {
+    // `animate(filter, alpha = ...)` is legal for every filter kind. It is the
+    // filter's post-processing alpha, not only bloom's constructor argument.
+    if name == "alpha" {
+        return true;
+    }
     if defaults(kind).iter().any(|(field, _)| *field == name) {
         return true;
     }
