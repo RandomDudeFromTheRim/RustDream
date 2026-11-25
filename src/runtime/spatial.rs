@@ -492,6 +492,87 @@ impl Vm<'_> {
         Val::null()
     }
 
+    pub(crate) fn steps_to(&self, f: &Frame, from: Val, target: Val, min: Val) -> Val {
+        let (Some((x, y, z)), Some((tx, ty, tz))) =
+            (self.val_coords(f, from), self.val_coords(f, target))
+        else {
+            return Val::null();
+        };
+        let tag = object_tag(f, from.data);
+        if !matches!(tag, 0x08 | 0x09) || z != tz {
+            return Val::null();
+        }
+        let min = min.as_f32().max(0.0) as i32;
+        let goal = |cx: i32, cy: i32| (tx - cx).abs().max((ty - cy).abs()) <= min;
+        if goal(x, y) {
+            return Val::null();
+        }
+        let target_turf = self.turf_at(tx, ty, z);
+        let estimate = |cx: i32, cy: i32| -> i32 {
+            let (dx, dy) = ((tx - cx).abs(), (ty - cy).abs());
+            let (major, minor) = (dx.max(dy), dx.min(dy));
+            10 * major + 4 * minor
+        };
+        let mut visited = HashMap::from([((x, y), 0)]);
+        let mut parent: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+        let mut frontier = BinaryHeap::from([Reverse((estimate(x, y), 0, 0, x, y))]);
+        let mut order = 0;
+        let mut reached = None;
+        while let Some(Reverse((_, cost, _, cx, cy))) = frontier.pop() {
+            if cost != *visited.get(&(cx, cy)).unwrap_or(&i32::MAX) {
+                continue;
+            }
+            if goal(cx, cy) {
+                reached = Some((cx, cy));
+                break;
+            }
+            let (dx, dy) = (tx - cx, ty - cy);
+            let mut directions = [
+                (0, -1), (-1, 0), (1, 0), (0, 1),
+                (-1, -1), (1, -1), (-1, 1), (1, 1),
+            ];
+            let preferred = match (dx.abs(), dy.abs()) {
+                (ax, ay) if ax > ay && ay > 1 => (dx.signum(), 0),
+                (ax, ay) if ay > ax && ax > 1 => (0, dy.signum()),
+                _ => (dx.signum(), dy.signum()),
+            };
+            directions.sort_by_key(|&(sx, sy)| (sx, sy) != preferred);
+            for (sx, sy) in directions {
+                let (nx, ny) = (cx + sx, cy + sy);
+                let Some(turf) = self.turf_at(nx, ny, z) else { continue };
+                if tag == 0x08
+                    && Some(turf) != target_turf
+                    && self.atom_flag(f, turf, self.density_id)
+                {
+                    continue;
+                }
+                let next = cost + if sx != 0 && sy != 0 { 14 } else { 10 };
+                let best = visited.entry((nx, ny)).or_insert(i32::MAX);
+                if next < *best {
+                    *best = next;
+                    parent.insert((nx, ny), (cx, cy));
+                    order += 1;
+                    frontier.push(Reverse((next + estimate(nx, ny), next, order, nx, ny)));
+                }
+            }
+        }
+        let Some(mut cur) = reached else { return Val::null() };
+        let mut coords = Vec::new();
+        while cur != (x, y) {
+            coords.push(cur);
+            let Some(&prev) = parent.get(&cur) else { return Val::null() };
+            cur = prev;
+        }
+        coords.reverse();
+        let mut dirs = Vec::with_capacity(coords.len());
+        let mut prev = (x, y);
+        for &(cx, cy) in &coords {
+            dirs.push(Val::num(delta_dir(cx - prev.0, cy - prev.1)));
+            prev = (cx, cy);
+        }
+        Val { tag: 0x28, data: f.push_list(dirs) }
+    }
+
     pub(crate) fn step_away(&self, f: &Frame, from: Val, target: Val, max: Val) -> Val {
         if let (Some((x, y, z)), Some((tx, ty, _))) =
             (self.val_coords(f, from), self.val_coords(f, target))

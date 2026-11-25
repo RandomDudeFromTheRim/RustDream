@@ -2546,6 +2546,13 @@ impl<'a> Vm<'a> {
                     let a = stack.pop().unwrap_or(Val::null());
                     stack.push(Val::num(self.dir_between(f, a, b)));
                 }
+                // get_steps_to(Ref, Trg, Min=0): route of direction numbers.
+                0x175 => {
+                    let min = stack.pop().unwrap_or(Val::null());
+                    let target = stack.pop().unwrap_or(Val::null());
+                    let from = stack.pop().unwrap_or(Val::null());
+                    stack.push(self.steps_to(f, from, target, min));
+                }
                 0x50 => {
                     let v = *words.get(pc).unwrap_or(&0) as i32;
                     pc += 1;

@@ -1524,26 +1524,45 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
 /// text vars keep only text.
 fn coerce_atom_var(f: &Frame, owner: usize, id: u32, val: Val) -> Val {
     let Some(name) = f.strings.get(id as usize).map(String::as_str) else { return val };
-    let is_flag = match name {
-        "density" | "opacity" | "override" | "mouse_drop_zone" => true,
-        "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext" => false,
-        _ => return val,
-    };
-    if !is_flag && val.tag == 0x06 {
-        return val;
-    }
     let is_atom = f.objects.borrow().get(owner)
         .is_some_and(|slot| matches!(f.class_tags.get(slot.class_id as usize), Some(0x08..=0x0B)));
     if !is_atom {
         return val;
     }
-    if is_flag {
-        Val::num(if val.truthy() { 1.0 } else { 0.0 })
-    } else if val.tag == 0x06 {
-        val
-    } else {
-        Val::null()
+    // Numeric appearance vars are converted to their stored width before they are
+    // read back. Non-numbers store 0; NaN stores 0 for the integer fields. `dir` is
+    // handled by set_var because obj/mob zero/unchanged writes are skipped.
+    let number = || -> f32 {
+        if val.tag == 0x2A {
+            let x = val.as_f32();
+            if x.is_nan() { 0.0 } else { x.trunc() }
+        } else {
+            0.0
+        }
+    };
+    match name {
+        "alpha" => return Val::num(number().clamp(0.0, 255.0)),
+        "pixel_x" | "pixel_y" | "pixel_z" | "pixel_w"
+        | "maptext_x" | "maptext_y" => return Val::num(number().clamp(-32767.0, 32767.0)),
+        "maptext_width" | "maptext_height" => {
+            let n = number();
+            return Val::num(if n <= 0.0 { 32.0 } else { n.min(65535.0) });
+        }
+        "invisibility" | "infra_luminosity" | "luminosity" => {
+            return Val::num(number().clamp(-127.0, 127.0));
+        }
+        "dir" => return val,
+        _ => {}
     }
+    let is_flag = matches!(name, "density" | "opacity" | "override" | "mouse_drop_zone");
+    let is_text = matches!(name, "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext");
+    if !is_flag && !is_text {
+        return val;
+    }
+    if is_text {
+        return if val.tag == 0x06 { val } else { Val::null() };
+    }
+    Val::num(if val.truthy() { 1.0 } else { 0.0 })
 }
 
 /// Var ids that can change an atom's `0x0026` appearance or its map placement.
@@ -1673,8 +1692,40 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     );
                     return;
                 }
-                let val = coerce_atom_var(f, o, id, val);
                 let old = f.objects.borrow().get(o).and_then(|slot| object_field(f, slot, id));
+                let mut val = val;
+                // `dir` on an obj/mob ignores a zero/unchanged byte for ordinary
+                // writes; animate()'s appearance-setter path (two or more vars, or
+                // RELATIVE) uses the signed byte and clears the dir-valid bit on zero.
+                let is_dir_atom = f.world.dir_set.is_dir(id)
+                    && matches!(object_tag(f, o as u32), 0x08 | 0x09);
+                if is_dir_atom {
+                    let raw = if val.tag == 0x2A {
+                        let x = val.as_f32();
+                        if x.is_nan() { 0.0 } else { x.trunc() }
+                    } else {
+                        0.0
+                    };
+                    if super::animate::in_appearance_write() {
+                        let byte = raw.clamp(-127.0, 127.0);
+                        if byte == 0.0 {
+                            f.world.dir_set.set_dir_valid(o as u32, false);
+                            if f.world.journal_enabled.get() {
+                                f.world.note_mutation(MapMutation::Visual(o as u32));
+                            }
+                            return;
+                        }
+                        f.world.dir_set.set_dir_valid(o as u32, true);
+                        val = Val::num(byte);
+                    } else {
+                        let byte = raw.clamp(0.0, 255.0);
+                        if byte == 0.0 || old == Some(Val::num(byte)) {
+                            return;
+                        }
+                        val = Val::num(byte);
+                    }
+                }
+                let val = coerce_atom_var(f, o, id, val);
                 let mut objs = f.objects.borrow_mut();
                 if let Some(slot) = objs.get_mut(o) {
                     slot.fields.insert(id, val);

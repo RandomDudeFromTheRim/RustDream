@@ -1,0 +1,16 @@
+"a" = (/turf/open/moveprobe,/area/moveprobe)
+"w" = (/turf/blocked/moveprobe,/area/moveprobe)
+(1,1,1) = {"
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+aaawaaaaaaaa
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+aaaaaaaaaaaa
+"}

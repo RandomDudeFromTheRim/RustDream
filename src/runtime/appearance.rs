@@ -236,6 +236,15 @@ impl DirSet {
         }
     }
 
+    /// Set or clear the `0x200` dir-valid bit for one object.
+    pub(crate) fn set_dir_valid(&self, object: u32, valid: bool) {
+        if valid {
+            self.dir_valid.borrow_mut().insert(object);
+        } else {
+            self.dir_valid.borrow_mut().remove(&object);
+        }
+    }
+
     pub(crate) fn set_bits(&self, object: u32, bits: AppearanceBits) {
         let set = |field: &RefCell<HashSet<u32>>, value: bool| {
             if value { field.borrow_mut().insert(object); }

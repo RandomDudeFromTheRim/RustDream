@@ -136,6 +136,14 @@ impl Registry {
 thread_local! {
     /// The VM and the net loop share one thread, like the filter owner table.
     static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
+    /// True while animate() writes its end state through the appearance-setter
+    /// path (two or more vars, or ANIMATION_RELATIVE). Only dir differs.
+    static APPEARANCE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the current var write is animate()'s appearance-setter path.
+pub(crate) fn in_appearance_write() -> bool {
+    APPEARANCE_WRITE.with(|c| c.get())
 }
 
 fn debug_enabled() -> bool {
@@ -154,8 +162,27 @@ struct Args {
     easing: u8,
     flags: u32,
     delay: f32,
+    time_set: bool,
+    loop_set: bool,
+    easing_set: bool,
+    flags_set: bool,
+    delay_set: bool,
     tag: Option<Val>,
     command: Option<Val>,
+}
+
+/// Add one animated var, keeping DM's last-writer-wins for a repeated name and the
+/// engine's 21-entry cap.
+fn push_animate_var(vars: &mut Vec<(String, Val)>, name: &str, value: Val) -> Result<(), String> {
+    if let Some(slot) = vars.iter_mut().find(|(n, _)| n == name) {
+        slot.1 = value;
+        return Ok(());
+    }
+    if vars.len() >= 21 {
+        return Err("too many args".into());
+    }
+    vars.push((name.to_owned(), value));
+    Ok(())
 }
 
 /// Where an animate() call writes and whose sequence it extends.
@@ -253,28 +280,48 @@ impl Vm<'_> {
         }
         let lists = f.lists();
         let items = lists.items(args.data);
-        let mut positional = Vec::new();
         for item in &items {
             let named = (item.tag == 0x06).then(|| lists.get(args.data, *item)).flatten();
             match named {
                 Some(value) => {
                     let name = self.string_of(item.data);
                     match name.as_str() {
-                        "time" => out.time = value.as_f32(),
-                        "loop" => out.loops = value.as_f32() as i32,
-                        "easing" => out.easing = value.as_f32() as i32 as u8,
-                        "flags" => out.flags = value.as_f32() as i32 as u32,
-                        "delay" => out.delay = value.as_f32(),
+                        "time" => { out.time = value.as_f32(); out.time_set = true; }
+                        "loop" => { out.loops = value.as_f32() as i32; out.loop_set = true; }
+                        "easing" => { out.easing = value.as_f32() as i32 as u8; out.easing_set = true; }
+                        "flags" => { out.flags = value.as_f32() as i32 as u32; out.flags_set = true; }
+                        "delay" => { out.delay = value.as_f32(); out.delay_set = true; }
                         "tag" => out.tag = Some(value),
                         "command" => out.command = Some(value),
                         "appearance" => out.source = Some(value),
                         "Object" => out.object = Some(value),
                         // The color space for a color step; it changes no var.
                         "space" => {}
-                        _ => out.vars.push((name, value)),
+                        _ => push_animate_var(&mut out.vars, &name, value)?,
                     }
                 }
-                None => positional.push(*item),
+                None => {
+                    // Entries are read left to right. The first positional is the
+                    // object, the next var-source-shaped one is its appearance/list,
+                    // and each unnamed number fills the first still-unset trailing
+                    // parameter slot. A named parameter later in the list overwrites
+                    // a slot a positional filled earlier (last writer wins).
+                    if out.object.is_none() {
+                        out.object = Some(*item);
+                    } else if out.source.is_none() && self.is_var_source(f, *item) {
+                        out.source = Some(*item);
+                    } else if item.tag == 0x2A {
+                        let v = item.as_f32();
+                        if !out.time_set { out.time = v; out.time_set = true; }
+                        else if !out.loop_set { out.loops = v as i32; out.loop_set = true; }
+                        else if !out.easing_set { out.easing = v as i32 as u8; out.easing_set = true; }
+                        else if !out.flags_set { out.flags = v as i32 as u32; out.flags_set = true; }
+                        else if !out.delay_set { out.delay = v; out.delay_set = true; }
+                        else { return Err("too many args".into()); }
+                    } else {
+                        return Err("too many args".into());
+                    }
+                }
             }
         }
         if debug_enabled() {
@@ -287,27 +334,6 @@ impl Vm<'_> {
             }).collect();
             eprintln!("[animate] args [{}]", shown.join(", "));
         }
-        let mut rest = positional.into_iter();
-        if out.object.is_none() {
-            out.object = rest.next();
-        }
-        let mut rest = rest.peekable();
-        if out.source.is_none()
-            && let Some(next) = rest.peek()
-            && self.is_var_source(f, *next)
-        {
-            out.source = rest.next();
-        }
-        for (i, v) in rest.enumerate() {
-            match i {
-                0 => out.time = v.as_f32(),
-                1 => out.loops = v.as_f32() as i32,
-                2 => out.easing = v.as_f32() as i32 as u8,
-                3 => out.flags = v.as_f32() as i32 as u32,
-                4 => out.delay = v.as_f32(),
-                _ => {}
-            }
-        }
         // A var list's names are checked like named arguments.
         if let Some(source) = out.source
             && source.tag == 0x28
@@ -315,7 +341,7 @@ impl Vm<'_> {
             for key in lists.items(source.data) {
                 if key.tag == 0x06 && self.string_of(key.data) != "space" {
                     let value = lists.get(source.data, key).unwrap_or_else(Val::null);
-                    out.vars.push((self.string_of(key.data), value));
+                    push_animate_var(&mut out.vars, &self.string_of(key.data), value)?;
                 }
             }
             out.source = None;
@@ -418,8 +444,6 @@ impl Vm<'_> {
         if tag != 0 {
             flags |= ANIMATION_PARALLEL;
         }
-        let creation = self.creation_of(target.owner);
-        REGISTRY.with(|r| r.borrow_mut().last = Some((target, creation)));
         if flags & ANIMATION_SLICE != 0 {
             // DD's slice branch writes no vars: it adds or updates a slice node at the
             // head of the step list (time, loop, start, and `delay` as the slice point).
@@ -429,10 +453,18 @@ impl Vm<'_> {
         }
         let has_step = !args.vars.is_empty() || args.source.is_some() || args.time > 0.0;
         if !has_step {
+            // dd.exe raises here for a loop/other non-parallel call with no vars,
+            // no appearance, no positive time and no tag. The stop path must not
+            // update the remembered animate target either.
+            if args.loops != 0 && flags & ANIMATION_PARALLEL == 0 && tag == 0 {
+                return Err("no named args".into());
+            }
             self.animate_stop(target.owner, tag, flags);
             return Ok(());
         }
 
+        let creation = self.creation_of(target.owner);
+        REGISTRY.with(|r| r.borrow_mut().last = Some((target, creation)));
         let from = self.fields_of(target.owner);
         self.animate_write(f, target, &args, flags, depth)?;
         let to = self.fields_of(target.owner);
@@ -550,28 +582,35 @@ impl Vm<'_> {
     /// Give the target its final values.
     fn animate_write(&self, f: &mut Frame, target: Target, args: &Args, flags: u32, depth: usize) -> Result<(), String> {
         let object = Val::object(target.write);
-        if let Some(source) = args.source
-            && target.write == target.owner
-        {
-            self.write_appearance(f, target.write, source);
-        }
         let relative = flags & ANIMATION_RELATIVE != 0;
-        for (name, value) in &args.vars {
-            let id = self.alloc_string(name.clone());
-            f.cache.set(object);
-            let value = if relative {
-                let current = self.read_var(f, &Var::Field(id))?;
-                self.relative_value(f, name, current, *value)
-            } else if name == "transform" && value.tag == 0x00 && target.write == target.owner {
-                // `transform = null` animates to the identity matrix (dd.exe, animate probe T7).
-                self.new_matrix(f, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap_or(*value)
-            } else {
-                *value
-            };
-            f.cache.set(object);
-            self.assign_var(f, Var::Field(id), value, depth)?;
-        }
-        Ok(())
+        // dd.exe's multi-var/RELATIVE path writes through the appearance setter,
+        // which treats dir as a signed byte and clears dir-valid on zero.
+        APPEARANCE_WRITE.with(|c| c.set(relative || args.vars.len() >= 2));
+        let result = (|| -> Result<(), String> {
+            if let Some(source) = args.source
+                && target.write == target.owner
+            {
+                self.write_appearance(f, target.write, source);
+            }
+            for (name, value) in &args.vars {
+                let id = self.alloc_string(name.clone());
+                f.cache.set(object);
+                let value = if relative {
+                    let current = self.read_var(f, &Var::Field(id))?;
+                    self.relative_value(f, name, current, *value)
+                } else if name == "transform" && value.tag == 0x00 && target.write == target.owner {
+                    // `transform = null` animates to the identity matrix (dd.exe, animate probe T7).
+                    self.new_matrix(f, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap_or(*value)
+                } else {
+                    *value
+                };
+                f.cache.set(object);
+                self.assign_var(f, Var::Field(id), value, depth)?;
+            }
+            Ok(())
+        })();
+        APPEARANCE_WRITE.with(|c| c.set(false));
+        result
     }
 
     /// The value an `ANIMATION_RELATIVE` step leaves.
