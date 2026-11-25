@@ -345,26 +345,44 @@ fn start_client(
     }
     Some(client_id)
 }
+/// Kind-3 turf refs from DreamSeeker carry only zero-based x/y. BYOND takes z
+/// from the link avatar (`client.eye`); rustyond uses the view last sent to the
+/// connection, which is derived from that eye. Before a view has been sent the
+/// old mob-field fallback still applies.
+fn input_turf_z(view_z: Option<u16>, player_z: Option<i32>) -> i32 {
+    view_z.map_or_else(
+        || player_z.filter(|&z| z >= 1).unwrap_or(1),
+        |z| z as i32 + 1,
+    )
+}
+
+/// A kind-3 verb src packs the same zero-based x/y as a mouse click. The mouse
+/// parser already split those words; only the verb src arrives whole.
+fn unpack_turf_ref(ref_id: u32) -> (u16, u16) {
+    ((ref_id & 0xffff) as u16, (ref_id >> 16) as u16)
+}
+
 /// Resolve an atom a client named in input. Obj (kind 1) and mob (kind 2) refs
 /// go through the table refs this connection holds; a ref it was never sent
 /// resolves to null instead of being read as a raw VM object id, so a client
-/// cannot name arbitrary datums. Turf refs (kind 3) carry wire coordinates on
-/// the clicking mob's z.
+/// cannot name arbitrary datums. Turf refs (kind 3) carry wire coordinates;
+/// their z comes from the view last sent to the client, not the mob's field.
 fn wire_atom_val(
     vm: &Vm<'_>,
     kind: u8,
     ref_id: u32,
     x: u16,
     y: u16,
+    view_z: Option<u16>,
     player: Val,
     refs: &net::wire::WireRefMap,
 ) -> Val {
     if kind == 3 {
-        let z = vm.field_by_name(player, "z")
+        let player_z = vm.field_by_name(player, "z")
             .filter(|v| v.tag == 0x2a)
             .map(|v| v.as_f32().round() as i32)
-            .filter(|&z| z >= 1)
-            .unwrap_or(1);
+            .filter(|&z| z >= 1);
+        let z = input_turf_z(view_z, player_z);
         return vm.turf_at(x as i32 + 1, y as i32 + 1, z)
             .map(Val::object)
             .unwrap_or(Val::null());
@@ -384,13 +402,15 @@ fn wire_atom_val(
 }
 
 /// A verb's `src`: kinds `0x08`/`0x00` name the client, and a mob src that is
-/// the connection's own self ref is a client verb shown on the mob. Anything
-/// else must be an atom this connection holds.
+/// the connection's own self ref is a client verb shown on the mob. A turf src
+/// carries packed x/y rather than a table ref. Anything else must be an atom
+/// this connection holds.
 fn verb_ref_val(
     vm: &Vm<'_>,
     kind: u8,
     ref_id: u32,
     self_ref: u32,
+    view_z: Option<u16>,
     client: Val,
     player: Val,
     refs: &net::wire::WireRefMap,
@@ -398,7 +418,11 @@ fn verb_ref_val(
     if kind == 0x08 || kind == 0x00 || (kind == 0x02 && ref_id == self_ref) {
         return client;
     }
-    wire_atom_val(vm, kind, ref_id, 0, 0, player, refs)
+    if kind == 3 {
+        let (x, y) = unpack_turf_ref(ref_id);
+        return wire_atom_val(vm, kind, 0, x, y, view_z, player, refs);
+    }
+    wire_atom_val(vm, kind, ref_id, 0, 0, view_z, player, refs)
 }
 
 /// Read a string value from a `params2list` result by its key.
@@ -696,6 +720,7 @@ fn dispatch_verbs(
             eprintln!("[verb] connection={} has no VM client", verb.connection);
             continue;
         };
+        let view_z = server.view_z_for(verb.connection);
         let client = Val::object(client_id);
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
@@ -714,6 +739,7 @@ fn dispatch_verbs(
             verb.src_kind,
             verb.src_ref,
             verb.self_ref,
+            view_z,
             client,
             player,
             &verb.refs,
@@ -746,7 +772,7 @@ fn dispatch_verbs(
                 ),
                 net::messages::VerbArg::Number(number) => runtime::ticker::SentArg::Number(*number),
                 net::messages::VerbArg::Atom { kind, ref_id, x, y } => runtime::ticker::SentArg::Atom(
-                    wire_atom_val(vm, *kind, *ref_id, *x, *y, player, &verb.refs),
+                    wire_atom_val(vm, *kind, *ref_id, *x, *y, view_z, player, &verb.refs),
                 ),
             };
             let Some(desc) = descs.get(i) else {
@@ -796,6 +822,7 @@ fn mouse_value_val(
     vm: &Vm<'_>,
     value: net::messages::MouseValue,
     self_ref: u32,
+    view_z: Option<u16>,
     client: Val,
     player: Val,
     refs: &net::wire::WireRefMap,
@@ -805,7 +832,7 @@ fn mouse_value_val(
         net::messages::MouseValue::Number(number) => Val::num(number),
         net::messages::MouseValue::Atom { kind, ref_id, x, y } => {
             let _ = (self_ref, client);
-            wire_atom_val(vm, kind, ref_id, x, y, player, refs)
+            wire_atom_val(vm, kind, ref_id, x, y, view_z, player, refs)
         }
     }
 }
@@ -916,6 +943,7 @@ fn dispatch_mouse(
             eprintln!("[mouse] connection={} has no VM client", invocation.connection);
             continue;
         };
+        let view_z = server.view_z_for(invocation.connection);
         let client = Val::object(client_id);
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
@@ -924,6 +952,7 @@ fn dispatch_mouse(
             vm,
             command.over.clone(),
             invocation.self_ref,
+            view_z,
             client,
             player,
             &invocation.refs,
@@ -932,6 +961,7 @@ fn dispatch_mouse(
             vm,
             command.location,
             invocation.self_ref,
+            view_z,
             client,
             player,
             &invocation.refs,
@@ -1023,6 +1053,7 @@ fn dispatch_mouse_ext(
         let Some(client_id) = server.vm_client_for(invocation.connection) else {
             continue;
         };
+        let view_z = server.view_z_for(invocation.connection);
         let Some(name) = invocation.command.proc_name() else {
             eprintln!(
                 "[rustyond] mouse subtype 7 names proc {:#x}, which rustyond does not map; dropped",
@@ -1034,7 +1065,7 @@ fn dispatch_mouse_ext(
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
         let args: Vec<Val> = invocation.command.args.iter().cloned()
-            .map(|value| mouse_value_val(vm, value, invocation.self_ref, client, player, &invocation.refs))
+            .map(|value| mouse_value_val(vm, value, invocation.self_ref, view_z, client, player, &invocation.refs))
             .collect();
         let object = args.first().copied().unwrap_or(Val::null());
         if let Some(net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. }) = invocation.command.args.first() {
@@ -4267,3 +4298,32 @@ fn run() {
 
 
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sent_view_z_decides_kind_three_turf_level() {
+        // Wire z is zero-based; turf_at() is one-based. A sent view wins even
+        // when the mob's stored field says another level.
+        assert_eq!(input_turf_z(Some(0), Some(9)), 1);
+        assert_eq!(input_turf_z(Some(1), Some(1)), 2);
+        assert_eq!(input_turf_z(Some(2), Some(1)), 3);
+    }
+
+    #[test]
+    fn kind_three_mob_fallback_only_applies_before_a_view_is_sent() {
+        assert_eq!(input_turf_z(None, Some(3)), 3);
+        assert_eq!(input_turf_z(None, Some(0)), 1);
+        assert_eq!(input_turf_z(None, None), 1);
+    }
+
+    #[test]
+    fn kind_three_verb_src_unpacks_packed_turf_coordinates() {
+        // MouseParams::TurfCid packs zero-based x in the low word and y in the
+        // high word; the old resolver passed (0, 0) for every turf src.
+        assert_eq!(unpack_turf_ref(0x000e_0011), (17, 14));
+        assert_eq!(unpack_turf_ref(0), (0, 0));
+        assert_eq!(unpack_turf_ref(0xffff_ffff), (0xffff, 0xffff));
+    }
+}
