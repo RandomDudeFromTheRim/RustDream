@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::appearance::{
     appearance, color_matrix, short_label, sort_layered, AppearanceParams, AppearanceRecord, ColorValue,
-    FilterRecord, MatrixEntry, IDENTITY_COLOR_MATRIX, IDENTITY_TRANSFORM,
+    FilterRecord, MatrixEntry, Pointer, IDENTITY_COLOR_MATRIX, IDENTITY_TRANSFORM,
 };
 use super::bytes::Writer;
 use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
@@ -2514,6 +2514,16 @@ pub fn atom_record_body(
     record.dir = dir;
     record.layer = layer;
     record.word = word;
+    // TG sets `mouse_over_pointer` / `mouse_drag_pointer` / `mouse_drop_pointer`
+    // on objects and mobs. They are wire appearance slots, not ordinary vars:
+    // without the drag slot the stock client does not start a MouseDrag at all.
+    // Icon-valued pointers need a pointer appearance id and are left at the
+    // template default for now; numeric engine pointers are sent as-is.
+    for (index, name) in ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"].iter().enumerate() {
+        if let Some(pointer) = number_any(vm, object_id, name) {
+            record.pointers[index] = Pointer::Number(pointer.clamp(0.0, 255.0) as u8);
+        }
+    }
     if role == AtomRole::Screen {
         // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
         record.screen_loc = text_any_live(vm, object_id, "screen_loc");

@@ -12,6 +12,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 public static class DesktopDriver
 {
@@ -145,6 +146,20 @@ public static class DesktopDriver
         IntPtr position = (IntPtr)((y << 16) | (x & 0xffff));
         PostMessage(hwnd, 0x0204, (IntPtr)(2 | (shift ? 4 : 0)), position);
         PostMessage(hwnd, 0x0205, (IntPtr)(shift ? 4 : 0), position);
+    }
+
+    /// Posts a left-button press, a move, and a release (a drag) to a window.
+    public static void LeftDrag(IntPtr hwnd, int x1, int y1, int x2, int y2)
+    {
+        IntPtr a = (IntPtr)((y1 << 16) | (x1 & 0xffff));
+        IntPtr b = (IntPtr)((y2 << 16) | (x2 & 0xffff));
+        PostMessage(hwnd, 0x0201, (IntPtr)1, a);       // WM_LBUTTONDOWN
+        Thread.Sleep(50);
+        PostMessage(hwnd, 0x0200, (IntPtr)1, a);       // WM_MOUSEMOVE
+        Thread.Sleep(50);
+        PostMessage(hwnd, 0x0200, (IntPtr)1, b);       // WM_MOUSEMOVE with button
+        Thread.Sleep(50);
+        PostMessage(hwnd, 0x0202, IntPtr.Zero, b);     // WM_LBUTTONUP
     }
 
     public static void Close(IntPtr hwnd) { PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }

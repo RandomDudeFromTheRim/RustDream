@@ -21,6 +21,16 @@ Server log archive: `logs/voidcrew-live-2026-11-25/` (ignored by git).
 
 ## Progress
 
+- **Mouse pointer appearance slots (candidate fix, 2026-11-25).** The appearance
+  wire used only the captured stock template's default pointers. TG sets
+  `mouse_over_pointer` / `mouse_drag_pointer` / `mouse_drop_pointer` on items,
+  mobs and machinery; the drag slot is the one the client needs to begin a
+  drag. `atom_record_body` now sends numeric values from those VM vars. The
+  hidden-client drag harness (`tests/live/drag_test.ps1`, `tests/live/drag.dme`)
+  still does not cause DreamSeeker to emit `MouseDrag`/`MouseDrop` under
+  synthetic posted messages; a real-client check is still needed. Suite: 2475
+  checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 257.
+
 - **Map appearance names (candidate fix, 2026-11-25).** The wire builder used
   the instance's inherited `name` value. Map-loaded instances often have no own
   `name` field, so they inherited `/turf` -> `turf` instead of the DMB class
@@ -29,6 +39,45 @@ Server log archive: `logs/voidcrew-live-2026-11-25/` (ignored by git).
   record's `obj_name`. This is the name the client shows in its hover/status
   line. Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 257.
   Needs a live hover check on a shuttle floor and a wall.
+
+## Client crash — Windows evidence
+
+Windows Application log: two `dreamseeker.exe` crashes at **16:32:51** and
+**16:33:22** on 2026-11-25, both:
+
+- `dreamseeker.exe` 5.0.516.1667, faulting module `VCRUNTIME140.dll`
+  14.50.35719.0, offset `0xf093`
+- exception `0xc0000005` (access violation), report IDs
+  `555683b7-ee5a-4c1e-8509-f826ee79521a` and
+  `628c2d4c-d23b-479b-b2e1-e96f6ca85705`
+- minidumps:
+  `%LOCALAPPDATA%/CrashDumps/dreamseeker.exe.20364.dmp` (16:32:52) and
+  `dreamseeker.exe.23048.dmp` (16:33:23)
+
+Both dumps have the same fault: `VCRUNTIME140+0xf093`, with the exception
+context's `ESI=0`, return address `dreamseeker.exe+0x49605` (preferred
+`0x449605`) in `FUN_004495c0`. That function starts with
+`strchr(param_2, '\n')`; its `param_2` is loaded from `[ebp+0xc]`, which is
+**zero** in both dumps. The fault is therefore `strchr(NULL, 10)`, not a
+rendering/DirectX fault.
+
+Call chain in the dump:
+
+`byondcore FUN_1007bca0` (client tick callback, vtable slot +0x178) ->
+`dreamseeker CWclientDlg` vtable method `FUN_004529d0` ->
+`FUN_004495c0` (splits a multi-line output string, parses `[[` markup, calls
+`FUN_00448880`/DungClient output) -> VCRUNTIME `strchr(NULL, '\n')`.
+
+So DreamSeeker received a **null text pointer in its client output/chat text
+buffer**. The byondcore tick callback builds a per-link 12-byte queue entry whose
+`+8` field is a `DMString`; it passes that string's data pointer to the client
+vtable method. In both dumps the data pointer is null, so the client's
+`strchr(NULL, '\n')` faults. This is a server-produced text/stat/output edge
+case, not the projectile code or the renderer. A test world that sent empty
+`<<`, empty `output()`, empty stat rows and a null stat value did not reproduce
+it. The next diagnostic is a live run with `RUSTYOND_WIRE_LOG=ui` (the `[out]`
+lines) to identify the last output frame before the crash, and to check whether
+it is an empty/nulled `0x0027` or `0x00a7` body.
 
 ## Evidence so far
 

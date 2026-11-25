@@ -1,0 +1,20 @@
+#include "live.dme"
+
+/obj/box
+	mouse_drag_pointer = 1
+
+/client/MouseDown(datum/object, location, control, params)
+	world.log << "LIVE: mousedown [object] loc=[location] ctl=[control] params=[params]"
+	return ..()
+
+/client/MouseUp(datum/object, location, control, params)
+	world.log << "LIVE: mouseup [object] loc=[location] ctl=[control] params=[params]"
+	return ..()
+
+/client/MouseDrag(src_object, over_object, src_location, over_location, src_control, over_control, params)
+	world.log << "LIVE: mousedrag [src_object] -> [over_object] loc=[src_location]/[over_location] ctl=[src_control]/[over_control] params=[params]"
+	return ..()
+
+/client/MouseDrop(src_object, over_object, src_location, over_location, src_control, over_control, params)
+	world.log << "LIVE: mousedrop [src_object] -> [over_object] loc=[src_location]/[over_location] ctl=[src_control]/[over_control] params=[params]"
+	return ..()
