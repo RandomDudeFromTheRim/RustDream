@@ -57,6 +57,12 @@ const RELATIVE_NUMBERS: &[&str] = &[
 /// The recorded fields of a step, nameable outside the runtime.
 pub(crate) type StepFields = Fields;
 
+/// The filter objects attached to an animated owner and their fields at one end
+/// of a step. A filter write changes the filter object, not the owner's own
+/// field map, so the net loop needs this snapshot to build a before/after
+/// appearance that actually differs in the filter.
+pub(crate) type FilterSnapshot = Vec<(u32, Fields)>;
+
 /// Pruning runs at least once per this many animate() calls, so a run with no net loop
 /// (probes, run-to-completion) keeps only live sequences.
 const PRUNE_EVERY: u32 = 256;
@@ -72,6 +78,10 @@ pub(crate) struct AnimStep {
     pub(crate) uid: u64,
     pub(crate) from: Option<Rc<Fields>>,
     pub(crate) to: Option<Rc<Fields>>,
+    /// Filter object fields at the same two points. `None` for an ordinary
+    /// atom step; `Some` when animate() targeted a filter.
+    pub(crate) from_filters: Option<Rc<FilterSnapshot>>,
+    pub(crate) to_filters: Option<Rc<FilterSnapshot>>,
     /// This step's time, in deciseconds.
     pub(crate) time: f32,
     /// On a sequence's first step: the sequence's total time.
@@ -238,6 +248,8 @@ impl Vm<'_> {
                         for step in &mut anim.steps {
                             step.from = None;
                             step.to = None;
+                            step.from_filters = None;
+                            step.to_filters = None;
                         }
                         steps
                     }
@@ -465,19 +477,12 @@ impl Vm<'_> {
 
         let creation = self.creation_of(target.owner);
         REGISTRY.with(|r| r.borrow_mut().last = Some((target, creation)));
+        let filter_step = target.write != target.owner;
         let from = self.fields_of(target.owner);
+        let from_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
         self.animate_write(f, target, &args, flags, depth)?;
         let to = self.fields_of(target.owner);
-        if target.write != target.owner {
-            // A filter step changes the filter, which the owner's recorded fields don't
-            // hold; a frame built from them would animate nothing and supersede the
-            // owner's own sequence on the client. The writes above journal the
-            // owner's appearance (filters::after_var_write), so the client gets the
-            // end state at once. The engine instead sends an ordinary animate frame
-            // for the owner between two appearances that differ in the filter
-            // (SetSrc_Animate); interpolating filters is not modelled yet.
-            return Ok(());
-        }
+        let to_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
         let now = self.world.time.get();
         let command = args.command.filter(|v| v.tag != 0x00).map(|v| self.render_val(&v));
         REGISTRY.with(|r| {
@@ -502,6 +507,8 @@ impl Vm<'_> {
                 uid,
                 from: Some(Rc::new(from)),
                 to: Some(Rc::new(to)),
+                from_filters,
+                to_filters,
                 time: step_time,
                 duration: step_time,
                 loops: 1,
@@ -577,6 +584,23 @@ impl Vm<'_> {
 
     fn fields_of(&self, object: u32) -> Fields {
         self.objects.borrow().get(object as usize).map(|slot| slot.fields.clone()).unwrap_or_default()
+    }
+
+    /// The fields of every filter attached to `owner`. Filter writes change the
+    /// filter object, so these are the only record of a filter animation step's
+    /// before/after look.
+    fn filter_snapshot(&self, owner: u32) -> FilterSnapshot {
+        let list = self.objects.borrow().get(owner as usize)
+            .and_then(|slot| slot.fields.get(&self.filters_id()).copied());
+        let Some(list) = list.filter(|value| value.tag == 0x28) else { return Vec::new() };
+        let ids: Vec<u32> = self.lists().items(list.data).into_iter()
+            .filter(|value| self.is_filter(*value))
+            .map(|value| value.data)
+            .collect();
+        let objects = self.objects.borrow();
+        ids.into_iter()
+            .filter_map(|id| objects.get(id as usize).map(|slot| (id, slot.fields.clone())))
+            .collect()
     }
 
     /// Give the target its final values.
@@ -872,6 +896,8 @@ mod tests {
             uid: 0,
             from: None,
             to: None,
+            from_filters: None,
+            to_filters: None,
             time: 1.0,
             duration: 1.0,
             loops: 1,

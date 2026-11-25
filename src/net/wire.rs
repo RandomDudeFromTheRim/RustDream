@@ -1242,12 +1242,12 @@ fn filter_slots(kind: u8, tag: u8, name: u32, p: &dyn FilterParams) -> Option<Fi
         }
         2 => { // outline
             rec.num_1 = num("size", 1.0);
-            rec.color_2 = colour("color", None, [0, 0, 0, 255]);
+            rec.color_2 = colour("color", p.num("alpha"), [0, 0, 0, 255]);
             rec.flags_20 = flags("flags", 0);
         }
         3 => { // drop_shadow
             rec.num_1 = num("size", 0.0);
-            rec.color_2 = colour("color", None, [0, 0, 0, 128]);
+            rec.color_2 = colour("color", p.num("alpha"), [0, 0, 0, 128]);
             rec.num_4 = num("x", 1.0);
             rec.num_8 = num("y", -1.0);
             rec.num_10 = num("offset", 0.0);
@@ -4942,6 +4942,17 @@ mod tests {
     fn slots(kind: u8, nums: &[(&'static str, f32)]) -> FilterRecord {
         let p = MockFilter { nums: nums.iter().copied().collect(), icon_width: 32.0, ..Default::default() };
         filter_slots(kind, 1, 0, &p).unwrap()
+    }
+
+    #[test]
+    fn filter_alpha_overrides_the_colour_alpha_slot() {
+        let p = MockFilter {
+            nums: [("alpha", 110.0)].into_iter().collect(),
+            colours: [("color", 0xff00_00ff)].into_iter().collect(),
+            icon_width: 32.0,
+        };
+        let r = filter_slots(2, 1, 0, &p).unwrap();
+        assert_eq!(r.color_2, Some(u32::from_le_bytes([0xff, 0, 0, 110])));
     }
 
     #[test]

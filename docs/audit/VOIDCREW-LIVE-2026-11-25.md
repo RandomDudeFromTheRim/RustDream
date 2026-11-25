@@ -21,17 +21,26 @@ Server log archive: `logs/voidcrew-live-2026-11-25/` (ignored by git).
 
 ## Progress
 
-- **Filter alpha writes (2026-11-25).** `animate(filter, alpha=...)` is legal
-  for every filter kind; the filter writer only accepted alpha for bloom, so TG's
-  irradiated outline filter raised `filter argument alpha not found` repeatedly.
-  Alpha is now an accepted, stored and readable common filter parameter. This
-  stops the runtime error; filter-alpha *animation frames* are still missing from
-  `0x00f0`. Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 257.
+- **Filter animation (2026-11-25).** `animate(filter, alpha=...)` is legal for
+  every filter kind; DD resolves the filter target to its owner and schedules an
+  ordinary owner animation between appearances that differ in the filter. Alpha
+  is now accepted, stored and encoded as the filter colour's alpha, and a filter
+  step records the attached filter objects' before/after fields. The net
+  `0x00f0` builder swaps those filter fields while building each endpoint
+  appearance, so the owner gets a real interpolated filter frame. A live
+  `tests/live/filteranim.dme` run produced three `0x00f0` frames (where the old
+  path sent none). Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo
+  tests 258.
+- **Area appearance changes (candidate fix, 2026-11-25).** Weather overlays are
+  mutable appearances on `area.overlays`. A live area visual mutation now
+  publishes a fresh area appearance and `0x0086 [area index][appid]` binding
+  instead of silently replacing the cached body the client never reloads. This
+  is aimed at storm/lightning/warning overlays; needs a live weather check.
 - **Default-turf appearance name (candidate fix, 2026-11-25).** Appearance id 0
   is `world.turf` and was still built from the inherited `name`, unlike the
   per-cell map records. Map floors that are the default turf therefore kept the
   base `/turf` name. It now uses the same own-name / DMB class `obj_name` rule.
-  Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 257.
+  Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 258.
 - **Mouse pointer appearance slots (candidate fix, 2026-11-25).** The appearance
   wire used only the captured stock template's default pointers. TG sets
   `mouse_over_pointer` / `mouse_drag_pointer` / `mouse_drop_pointer` on items,
@@ -40,7 +49,7 @@ Server log archive: `logs/voidcrew-live-2026-11-25/` (ignored by git).
   hidden-client drag harness (`tests/live/drag_test.ps1`, `tests/live/drag.dme`)
   still does not cause DreamSeeker to emit `MouseDrag`/`MouseDrop` under
   synthetic posted messages; a real-client check is still needed. Suite: 2475
-  checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 257.
+  checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 258.
 
 - **Map appearance names (candidate fix, 2026-11-25).** The wire builder used
   the instance's inherited `name` value. Map-loaded instances often have no own
@@ -48,7 +57,7 @@ Server log archive: `logs/voidcrew-live-2026-11-25/` (ignored by git).
   record's initial object name. `atom_record_body` now uses the instance's own
   name when present (including an explicit empty name), otherwise the class
   record's `obj_name`. This is the name the client shows in its hover/status
-  line. Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 257.
+  line. Suite: 2475 checks / 2418 PASS / 0 FAIL / 57 N/A; cargo tests 258.
   Needs a live hover check on a shuttle floor and a wall.
 
 ## Client crash — Windows evidence

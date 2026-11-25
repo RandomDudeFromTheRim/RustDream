@@ -2696,12 +2696,39 @@ impl Server {
         // visible area cells; there is no post-login frame for the minimal area
         // probe, so keep its id stable and only refresh the cached body.
         if kind == 0x0b {
+            // Weather and other plane overlays live on the area appearance
+            // (`area.overlays`). Keeping the old id and silently replacing its
+            // cached body leaves every connected client with the old area, so
+            // publish a fresh area body and its 0x0086 binding.
+            let Some(index) = world.area_index.get(&object).copied() else {
+                return;
+            };
+            let Some(&(_, old_area_appid)) = world.area_appids.iter().find(|&&(area, _)| area == index) else {
+                return;
+            };
             let mut fresh = Vec::new();
-            if let Some(body) = map_body(vm, &config.resources, world, object, old_appid, &mut fresh) {
-                world.set_appearance_body(old_appid, body);
+            let Some(body) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
+            let (appid, _, recycled) = world.intern_appearance(body);
+            world.release_appearance(old_area_appid);
+            for binding in &mut world.area_appids {
+                if binding.0 == index {
+                    binding.1 = appid;
+                }
             }
+            world.set_visual_appid(object, appid);
             for id in fresh {
                 self.invalidate_appid(id);
+            }
+            if recycled {
+                self.invalidate_appid(appid);
+            }
+            let mut reply = index.to_le_bytes().to_vec();
+            reply.extend_from_slice(&appid.to_le_bytes());
+            let Some(world) = self.world.as_ref() else { return };
+            for c in &mut self.clients {
+                if !c.sent_refresh { continue; }
+                c.ensure_appid(world, appid);
+                c.send(S2C_AREA_APPEARANCE, &reply);
             }
             return;
         }
@@ -3028,13 +3055,26 @@ impl Server {
                 super::animate::note_unsent("turf, area, image, client and filter targets");
             }
             // The step's recorded fields stand in for the live ones while its body is built.
-            let mut build = |fields: Option<&std::rc::Rc<crate::runtime::animate::StepFields>>| -> Option<Vec<u8>> {
+            // A filter-target step also has to swap the filter objects' fields, because
+            // the filter write changed those objects rather than the owner's own fields.
+            let mut build = |fields: Option<&std::rc::Rc<crate::runtime::animate::StepFields>>,
+                             filters: Option<&std::rc::Rc<crate::runtime::animate::FilterSnapshot>>|
+             -> Option<Vec<u8>> {
                 let fields = fields?;
                 let saved = {
                     let mut objects = vm.objects.borrow_mut();
                     let slot = objects.get_mut(object as usize)?;
                     std::mem::replace(&mut slot.fields, (**fields).clone())
                 };
+                let mut saved_filters = Vec::new();
+                if let Some(filters) = filters {
+                    let mut objects = vm.objects.borrow_mut();
+                    for (filter, filter_fields) in filters.iter() {
+                        if let Some(slot) = objects.get_mut(*filter as usize) {
+                            saved_filters.push((*filter, std::mem::replace(&mut slot.fields, filter_fields.clone())));
+                        }
+                    }
+                }
                 let body = if on_hud {
                     screen_body(vm, &config.resources, world, object, &mut fresh)
                 } else {
@@ -3043,13 +3083,21 @@ impl Server {
                 if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
                     slot.fields = saved;
                 }
+                if !saved_filters.is_empty() {
+                    let mut objects = vm.objects.borrow_mut();
+                    for (filter, filter_fields) in saved_filters {
+                        if let Some(slot) = objects.get_mut(filter as usize) {
+                            slot.fields = filter_fields;
+                        }
+                    }
+                }
                 body
             };
             let steps = if movable {
                 update.steps.iter().map(|step| AnimStepInput {
                     uid: step.uid,
-                    from: build(step.from.as_ref()),
-                    to: build(step.to.as_ref()),
+                    from: build(step.from.as_ref(), step.from_filters.as_ref()),
+                    to: build(step.to.as_ref(), step.to_filters.as_ref()),
                     step: WireAnimStep {
                         from: 0xffff,
                         to: 0xffff,

@@ -1,0 +1,8 @@
+#include "live.dme"
+
+/obj/box/New()
+	..()
+	filters += filter(type = "outline", size = 2, color = "#00ff00")
+	spawn(1)
+		animate(filters[1], alpha = 0, time = 10)
+		animate(alpha = 255, time = 10)
