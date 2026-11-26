@@ -1019,7 +1019,9 @@ pub struct MouseCommand {
 /// A decoded c2s `0x0002` subtype 7 command: one call of the `/client`
 /// mouse proc `proc_id` with the client's own argument list. Stock
 /// DreamSeeker 516 (Fugue `encodeDragCmd` / `encodeWheelCmd`) writes
-/// `[07 00][proc u16][00 ff ff 00 00][argc u8][tagged values...]`:
+/// `[07 00][proc u16/u32][00 ff ff 00 00][argc u8][tagged values...]`.
+/// The proc id uses the world's verb-id width: 4 bytes when large ids are in
+/// use and the DMB has at least 0xffff procs, otherwise 2.
 /// MouseDrop (0x92) and MouseDrag (0x93) carry 7 values, MouseWheel (0x10a) 6.
 #[derive(Clone, Debug)]
 pub struct MouseExtCommand {
@@ -1053,12 +1055,23 @@ pub enum InputCommand {
     Other,
 }
 
-fn parse_mouse_ext(body: &[u8]) -> Option<MouseExtCommand> {
+fn parse_mouse_ext(body: &[u8], wide: bool) -> Option<MouseExtCommand> {
     let mut r = Reader::new(body);
     if r.u8()? != 7 || r.u8()? != 0 {
         return None;
     }
-    let proc_id = r.u16le()?;
+    // DD's subtype-7 reader takes the proc id with the same 2-or-4-byte width
+    // as verb ids. TG's wide-id world writes `92 00 00 00` for MouseDrop;
+    // reading only the low half misaligns the prefix and drops every drag.
+    let proc_id = if wide {
+        let id = r.u32le()?;
+        if id > u16::MAX as u32 {
+            return None;
+        }
+        id as u16
+    } else {
+        r.u16le()?
+    };
     if r.take(5)? != [0x00, 0xff, 0xff, 0x00, 0x00] {
         return None;
     }
@@ -1168,7 +1181,7 @@ pub fn parse_input(body: &[u8], wide: bool) -> Option<InputCommand> {
             Some(InputCommand::Verb { id, src_kind, src_ref, args })
         }
         3..=6 | 8 => parse_mouse(body, sub).map(InputCommand::Mouse),
-        7 => parse_mouse_ext(body).map(InputCommand::MouseExt),
+        7 => parse_mouse_ext(body, wide).map(InputCommand::MouseExt),
         _ => Some(InputCommand::Other),
     }
 }
@@ -1853,6 +1866,7 @@ mod tests {
     #[test]
     fn mouse_ext_layouts_from_stock() {
         // MouseWheel per Fugue encodeWheelCmd: over obj 0x12, dx 0, dy -1.
+        // Fugue's captures are from a narrow-id world, so the proc id is u16.
         let mut b = vec![0x07, 0x00, 0x0a, 0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 6];
         b.extend_from_slice(&[0x00, 0x01, 0x12, 0, 0, 0]);
         for f in [0.0f32, -1.0] {
@@ -1864,7 +1878,7 @@ mod tests {
             b.extend_from_slice(t.as_bytes());
             b.push(0);
         }
-        let Some(InputCommand::MouseExt(c)) = parse_input(&b, true) else { panic!("not parsed") };
+        let Some(InputCommand::MouseExt(c)) = parse_input(&b, false) else { panic!("not parsed") };
         assert_eq!(c.proc_name(), Some("MouseWheel"));
         assert_eq!(c.args.len(), 6);
         assert!(matches!(c.args[0], MouseValue::Atom { kind: 1, ref_id: 0x12, .. }));
@@ -1880,13 +1894,47 @@ mod tests {
             d.extend_from_slice(t.as_bytes());
             d.push(0);
         }
-        let Some(InputCommand::MouseExt(c)) = parse_input(&d, true) else { panic!("not parsed") };
+        let Some(InputCommand::MouseExt(c)) = parse_input(&d, false) else { panic!("not parsed") };
         assert_eq!(c.proc_name(), Some("MouseDrop"));
         assert_eq!(c.args.len(), 7);
         assert!(matches!(c.args[1], MouseValue::Atom { kind: 3, x: 2, y: 3, .. }));
         assert!(matches!(&c.args[3], MouseValue::Text(t) if t.is_empty()));
         // Trailing bytes are not a valid command.
         d.push(0);
-        assert!(parse_input(&d, true).is_none());
+        assert!(parse_input(&d, false).is_none());
+    }
+
+    #[test]
+    fn mouse_ext_wide_proc_id_from_tg() {
+        // Stock 516.1667 TG MouseDrop: src obj 0xa81a dropped on obj 0x122 at
+        // turf (165,96) -> (165,97). The proc id is four bytes because TG has
+        // large ids and at least 0xffff procs.
+        let mut b = vec![
+            0x07, 0x00, 0x92, 0x00, 0x00, 0x00, // wide proc id
+            0x00, 0xff, 0xff, 0x00, 0x00, 0x07, // prefix and argc
+            0x00, 0x01, 0x1a, 0xa8, 0x00, 0x00,
+            0x00, 0x02, 0x22, 0x01, 0x00, 0x00,
+            0x00, 0x03, 0xa5, 0x00, 0x60, 0x00,
+            0x00, 0x03, 0xa5, 0x00, 0x61, 0x00,
+        ];
+        b.extend_from_slice(b"\x02mapwindow.map\0");
+        b.extend_from_slice(b"\x02mapwindow.map\0");
+        b.extend_from_slice(
+            b"\x02icon-x=16;icon-y=21;left=1;button=left;screen-loc=10:16,8:21\0",
+        );
+        let Some(InputCommand::MouseExt(c)) = parse_input(&b, true) else { panic!("not parsed") };
+        assert_eq!(c.proc_name(), Some("MouseDrop"));
+        assert_eq!(c.args.len(), 7);
+        assert!(matches!(c.args[0], MouseValue::Atom { kind: 1, ref_id: 0xa81a, .. }));
+        assert!(matches!(c.args[1], MouseValue::Atom { kind: 2, ref_id: 0x122, .. }));
+        assert!(matches!(c.args[2], MouseValue::Atom { kind: 3, x: 165, y: 96, .. }));
+        assert!(matches!(c.args[3], MouseValue::Atom { kind: 3, x: 165, y: 97, .. }));
+        // The same bytes in a narrow-id world are not a valid command.
+        assert!(parse_input(&b, false).is_none());
+        // MouseDrag differs only in the wide proc id.
+        let mut drag = b.clone();
+        drag[2] = 0x93;
+        let Some(InputCommand::MouseExt(c)) = parse_input(&drag, true) else { panic!("not parsed") };
+        assert_eq!(c.proc_name(), Some("MouseDrag"));
     }
 }
