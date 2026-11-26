@@ -21,7 +21,9 @@
 //! - An image leaving a list (`DelImageFromClient`) or deleted
 //!   (`ServerSendDelImageMsg`) is pushed on the client's pending-delete stack;
 //!   the stack is flushed newest first, before the next `0x0033` or at the end
-//!   of the tick.
+//!   of the tick. The image rescan then retracts the movable records that were
+//!   visible only through the removed image's `vis_contents`, with bare `new`
+//!   entries in the obj/mob tables.
 //! - Every change of an image's appearance or loc (`Image_WriteVar`,
 //!   `MoveImage`, its loc being deleted) sends `0x0035` to each client holding
 //!   it at that moment.
@@ -118,26 +120,29 @@ pub enum Record<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
     /// Publish the appearance, send `0x0034` for `flush` when it is not empty,
-    /// then `0x0033`.
-    Create { image: WireImage, flush: Vec<u32> },
+    /// then `0x0033`. The removed images are kept, not just their ids, because a
+    /// removal also retracts the atom records named by their `vis_contents`.
+    Create { image: WireImage, flush: Vec<WireImage> },
     Modify(WireImage),
-    Delete(Vec<u32>),
+    /// A `0x0034` whose removed records still name their children.
+    Delete(Vec<WireImage>),
 }
 
 /// What one connection holds, in the order it was told.
 #[derive(Debug, Default)]
 pub struct Held {
     pub images: Vec<WireImage>,
-    /// Image ids removed since the last flush, oldest first.
-    pending: Vec<u32>,
+    /// Images removed since the last flush, oldest first. Their ids go in the
+    /// `0x0034`; their `vis` entries say which child records DD retracts.
+    pending: Vec<WireImage>,
 }
 
 impl Held {
-    fn take_pending(&mut self) -> Vec<u32> {
+    fn take_pending(&mut self) -> Vec<WireImage> {
         // dd.exe's queue is a stack: the newest removal goes out first.
-        let mut ids = std::mem::take(&mut self.pending);
-        ids.reverse();
-        ids
+        let mut images = std::mem::take(&mut self.pending);
+        images.reverse();
+        images
     }
 }
 
@@ -170,7 +175,7 @@ pub fn replay(
                 let Some(h) = held.get_mut(conn) else { continue };
                 if let Some(at) = h.images.iter().position(|i| i.object == *object) {
                     let gone = h.images.remove(at);
-                    h.pending.push(gone.image_id);
+                    h.pending.push(gone);
                 }
             }
             Event::Update { object, fields, .. } => {
@@ -577,7 +582,10 @@ mod tests {
             Event::Remove { conn: 1, object: 5, order: 1 },
             add(1, 5),
         ], rec);
-        assert_eq!(out, vec![(1, 1, Out::Create { image: img(5, 15, 100, 0), flush: vec![15] })]);
+        assert_eq!(out, vec![(1, 1, Out::Create {
+            image: img(5, 15, 100, 0),
+            flush: vec![img(5, 15, 100, 0)],
+        })]);
     }
 
     #[test]
@@ -633,9 +641,22 @@ mod tests {
         ], |o, _| (o == 2).then(|| img(2, 2, 101, 0)));
         assert_eq!(out, vec![
             (2, 1, Out::Modify(img(2, 2, 101, 0))),
-            (3, 1, Out::Delete(vec![3, 1])),
+            (3, 1, Out::Delete(vec![img(3, 3, 100, 0), img(1, 1, 100, 0)])),
         ]);
         assert_eq!(h[&1].images, vec![img(2, 2, 101, 0)]);
+    }
+
+    #[test]
+    fn removed_image_keeps_its_vis_for_retraction() {
+        let mut h = held(&[1]);
+        let mut image = img(5, 15, 100, 0);
+        image.vis = vec![(2, 42), (3, 43)];
+        let rec = |_: u32, _: Record<'_>| Some(image.clone());
+        replay(&mut h, &[1], &[add(1, 5)], rec);
+        let out = replay(&mut h, &[1], &[
+            Event::Remove { conn: 1, object: 5, order: 1 },
+        ], rec);
+        assert_eq!(out, vec![(2, 1, Out::Delete(vec![image]))]);
     }
 
     #[test]

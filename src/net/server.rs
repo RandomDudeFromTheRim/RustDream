@@ -13,6 +13,7 @@ use super::bytes::{le32, Writer};
 use super::cipher::{decrypt_body, encrypt_body};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
+use super::images::WireImage;
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bundle, BundleFile};
 use super::ids::Table;
@@ -53,6 +54,19 @@ struct PendingImageFrame {
     /// Atom records named by this frame's `vis_contents`, sent after it. Stock
     /// DD emits `0x0033`/`0x0035` before the child appearance and table frames.
     children: Vec<WireObject>,
+    /// Image-only children this frame's deletes take out of view. Computed from
+    /// the live image list after replay, so a child still named by another
+    /// image is kept; sent with the `0x0034`, as DD's later rescan does.
+    retracted: Vec<ImageRetraction>,
+}
+
+/// One image child record taken out of a connection's view.
+#[derive(Clone, Copy, Debug)]
+struct ImageRetraction {
+    object: u32,
+    table: Table,
+    reference: u32,
+    key: u16,
 }
 /// Pre-map timing frame: `[tick ms][client frame ms]`. dd.exe's world settings
 /// send `[100][100]` for a 10 fps world; a live `client.fps` / `client.tick_lag`
@@ -394,6 +408,10 @@ struct Client {
     /// atoms the client may name in input.
     held: HashMap<(Table, u32), Held>,
     held_by_object: HashMap<u32, (Table, u32)>,
+    /// Atom records published because an image named them. DD's image rescan
+    /// retracts these when no image names them any more, including after an
+    /// image's `vis_contents` is modified rather than the image removed.
+    image_children: HashMap<u32, (Table, u32)>,
     vis_required: HashSet<u32>,
     /// Footprint the last `0x0061` armed: `(origin x, origin y, z, w, h)`.
     /// Turf refreshes outside it are left to the next full map refresh.
@@ -543,6 +561,7 @@ impl Client {
             view: None,
             held: HashMap::new(),
             held_by_object: HashMap::new(),
+            image_children: HashMap::new(),
             vis_required: HashSet::new(),
             cache: None,
             cache_centre: None,
@@ -887,6 +906,7 @@ impl Client {
     fn reset_records(&mut self) {
         self.held.clear();
         self.held_by_object.clear();
+        self.image_children.clear();
         self.vis_required.clear();
         self.vis_sent.clear();
         self.vis_touched.clear();
@@ -895,6 +915,7 @@ impl Client {
 
     fn unhold(&mut self, object: u32) -> Option<(Table, u32, u16)> {
         let (table, reference) = self.held_by_object.remove(&object)?;
+        self.image_children.remove(&object);
         self.vis_touched.insert(object);
         self.vis_sent.remove(&object);
         let held = self.held.remove(&(table, reference))?;
@@ -946,7 +967,8 @@ impl Client {
                 }
                 let stale: Vec<u32> = self.held.iter()
                     .filter(|(k, held)| !keep.contains(k)
-                        && !self.vis_required.contains(&held.object))
+                        && !self.vis_required.contains(&held.object)
+                        && !self.image_children.contains_key(&held.object))
                     .map(|(_, held)| held.object)
                     .collect();
                 for object in stale {
@@ -969,7 +991,13 @@ impl Client {
                             }
                             consider(self, o, &mut updates);
                         }
-                        _ if self.vis_required.contains(&id) => {}
+                        // An image-only child lives outside the map and the
+                        // screen list, so a visual change on it must not be
+                        // mistaken for a map object leaving the cache: that
+                        // would drop the record and the provenance DD's image
+                        // rescan needs when the image is removed.
+                        _ if self.vis_required.contains(&id)
+                            || self.image_children.contains_key(&id) => {}
                         _ => {
                             if let Some(g) = self.unhold(id) {
                                 gone.push(g);
@@ -1382,30 +1410,83 @@ impl VisState {
     }
 }
 
-/// Records for the movable children an image names in its `0x0033`/`0x0035`
-/// frame. The holder itself is not an atom record, so these children are not
-/// reachable through the ordinary vis pass. They are sent just after the image
-/// frame that names them, as dd.exe does: byond-re's image rescan
-/// (`FUN_101d6d30` -> `FUN_101cd8e0`) marks the link's shared obj/mob caches,
-/// whose `0x0008`/`0x0007` flush follows the image create/modify.
+fn image_vis_table(kind: u8) -> Option<Table> {
+    match kind {
+        2 => Some(Table::Obj),
+        3 => Some(Table::Mob),
+        _ => None,
+    }
+}
+
+/// Every movable atom DD's image rescan reaches from `images`, in the order the
+/// image frames name them. It follows `vis_contents` through each child too
+/// (`FUN_101cd8e0`), not just the refs named in the image frame.
+fn image_child_entries(
+    vm: &Vm<'_>,
+    world: &WireWorld,
+    images: &[WireImage],
+) -> Vec<(u32, Table, u32)> {
+    let mut pending = std::collections::VecDeque::new();
+    for image in images {
+        for &(kind, reference) in &image.vis {
+            if let Some(table) = image_vis_table(kind) {
+                pending.push_back((table, reference));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some((table, reference)) = pending.pop_front() {
+        let Some(object) = world.refs.owner(table, reference) else { continue };
+        if !seen.insert((table, object)) {
+            continue;
+        }
+        let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, object) else { continue };
+        if Table::for_kind(kind) != table {
+            continue;
+        }
+        let Some((current, _)) = world.refs.get(table, object) else { continue };
+        if current != reference {
+            continue;
+        }
+        out.push((object, table, reference));
+        for child in vm.vis_contents_of(object) {
+            let Some(child_kind @ (0x08 | 0x09)) = live_object_kind(vm, child) else { continue };
+            let child_table = Table::for_kind(child_kind);
+            if let Some((child_ref, _)) = world.refs.get(child_table, child) {
+                pending.push_back((child_table, child_ref));
+            }
+        }
+    }
+    out
+}
+
+/// The same children keyed by VM object, for comparing an image list before
+/// and after a batch of image events.
+fn image_child_records(
+    vm: &Vm<'_>,
+    world: &WireWorld,
+    images: &[WireImage],
+) -> HashMap<u32, (Table, u32)> {
+    image_child_entries(vm, world, images).into_iter()
+        .map(|(object, table, reference)| (object, (table, reference)))
+        .collect()
+}
+
+/// The atom records for those children, sent just after the image frame that
+/// names them. The holder itself is not an atom record, so these are not
+/// reachable through the ordinary vis pass.
 fn image_vis_records(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     world: &mut WireWorld,
-    vis: &[(u8, u32)],
+    children: &HashMap<u32, (Table, u32)>,
     recycled: &mut Vec<u32>,
 ) -> Vec<WireObject> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for &(kind, reference) in vis {
-        let table = match kind {
-            2 => Table::Obj,
-            3 => Table::Mob,
-            _ => continue,
-        };
-        let Some(object) = world.refs.owner(table, reference) else { continue };
+    for (&object, &(table, _reference)) in children {
         let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, object) else { continue };
-        if Table::for_kind(kind) != table || !seen.insert(object) {
+        if Table::for_kind(kind) != table {
             continue;
         }
         let Some(body) = map_body(vm, resources, world, object, 0, recycled) else { continue };
@@ -1419,6 +1500,67 @@ fn image_vis_records(
             object_id: object, appid, reference, key, kind, x, y, z,
             dir: vm_dir(vm, object).unwrap_or(2), pixel: super::wire::pixel_offsets(vm, object),
         });
+    }
+    out
+}
+
+/// The children each connection's images name after this pass. DD recomputes
+/// this from the live image list whenever an image create, modify or delete
+/// marks the link dirty; rustyond does the same before retracting, so a child
+/// dropped by a `0x0035` or by a rapid hide/show is not left behind.
+fn desired_image_children(
+    vm: &Vm<'_>,
+    world: &WireWorld,
+    held: &HashMap<u64, super::images::Held>,
+) -> HashMap<u64, HashMap<u32, (Table, u32)>> {
+    held.iter().map(|(&conn, h)| (conn, image_child_records(vm, world, &h.images))).collect()
+}
+
+/// Image children that no image in the final state names, emitted when a
+/// `0x0034` announces a removal instead of waiting for the state-based pass.
+/// DD's rescan retracts them in the same pump, and a radial menu must stop
+/// being clickable on that frame, not a later tick. The connection's published
+/// provenance is the source of truth here, not the removed image's current DM
+/// values: those children can have moved or changed since they were sent.
+fn image_retractions_for_removed(
+    world: &WireWorld,
+    client: &Client,
+    removed: &[WireImage],
+    desired: Option<&HashMap<u32, (Table, u32)>>,
+    seen: &mut HashSet<u32>,
+) -> Vec<ImageRetraction> {
+    // DD's rescan after a `0x0034` works from the client's published records,
+    // not by re-resolving the deleted image's DM values in the current VM. A
+    // radial menu's slice objects can have changed since the image was sent, so
+    // reading their refs back out of the VM here misses the very children the
+    // client still has on screen. Use the provenance recorded when they were
+    // published instead, and retract every image child the final state no
+    // longer names, exactly as the later state-based pass would.
+    if removed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (&object, &(table, reference)) in &client.image_children {
+        if desired.is_some_and(|w| w.get(&object) == Some(&(table, reference))) {
+            continue;
+        }
+        if !seen.insert(object) {
+            continue;
+        }
+        // An ordinary vis holder or a live map record can still make the atom
+        // visible; this only ends its image provenance.
+        if client.vis_required.contains(&object)
+            || client.vis_root(world, object)
+            || world.objects.get(object)
+                .is_some_and(|o| client.caches_cell(o.x, o.y, o.z))
+        {
+            continue;
+        }
+        if client.held_by_object.get(&object) != Some(&(table, reference)) {
+            continue;
+        }
+        let Some(record) = client.held.get(&(table, reference)) else { continue };
+        out.push(ImageRetraction { object, table, reference, key: record.key });
     }
     out
 }
@@ -2361,6 +2503,8 @@ impl Server {
             .filter_map(|(i, c)| c.vm_client.map(|id| (i, c.conn_id, id)))
             .collect();
         let live: HashSet<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
+        let client_index: HashMap<u64, usize> = ready.iter()
+            .map(|&(idx, conn, _)| (conn, idx)).collect();
         let before = self.images.held.len();
         self.images.held.retain(|conn, _| live.contains(conn));
         let purged = self.images.held.len() != before;
@@ -2407,6 +2551,7 @@ impl Server {
             }
         }
         let order: Vec<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
+        let clients = &self.clients;
         let Some(world) = self.world.as_mut() else { return };
         let mut recycled = Vec::new();
         let mut held = std::mem::take(&mut self.images.held);
@@ -2429,15 +2574,34 @@ impl Server {
         // Stock DD publishes an image's `vis_contents` children after the image
         // frame, not before it: the `0x0033`/`0x0035` names the refs, then the
         // image rescan marks the shared obj/mob caches whose records arrive
-        // next. Build those records here, while the wire world is borrowed, and
-        // send them with the frame below.
+        // next. Retractions from removed images ride with their `0x0034`; the
+        // state-based pass after the flush still catches a `0x0035` dropping a
+        // child without deleting its image.
+        let desired = desired_image_children(vm, world, &held);
+        let mut retracted_seen: HashMap<u64, HashSet<u32>> = HashMap::new();
         let pending_frames: Vec<_> = frames.into_iter().map(|(order, conn, frame)| {
             let children = match &frame {
-                Out::Create { image, .. } | Out::Modify(image) =>
-                    image_vis_records(vm, resources, world, &image.vis, &mut recycled),
+                Out::Create { image, .. } | Out::Modify(image) => {
+                    let records = image_child_records(vm, world, std::slice::from_ref(image));
+                    image_vis_records(vm, resources, world, &records, &mut recycled)
+                }
                 Out::Delete(_) => Vec::new(),
             };
-            PendingImageFrame { order, conn, frame, children }
+            let removed: &[WireImage] = match &frame {
+                Out::Create { flush, .. } | Out::Delete(flush) => flush,
+                Out::Modify(_) => &[],
+            };
+            let retracted = if removed.is_empty() {
+                Vec::new()
+            } else if let Some(&idx) = client_index.get(&conn) {
+                let seen = retracted_seen.entry(conn).or_default();
+                image_retractions_for_removed(
+                    world, &clients[idx], removed, desired.get(&conn), seen,
+                )
+            } else {
+                Vec::new()
+            };
+            PendingImageFrame { order, conn, frame, children, retracted }
         }).collect();
         self.images.held = held;
         self.images.release_unheld(world, |object| vm.is_image_object(object));
@@ -2481,6 +2645,70 @@ impl Server {
         }
     }
 
+    /// Retract the atom records an image removal took out of view. DD's map
+    /// rescan names them in the bare `new` array, obj table before mob table.
+    fn send_image_retractions(client: &mut Client, retracted: &[ImageRetraction]) {
+        for table in [Table::Obj, Table::Mob] {
+            let records: Vec<(u32, u16)> = retracted.iter()
+                .filter(|r| r.table == table)
+                .map(|r| (r.reference, r.key))
+                .collect();
+            if !records.is_empty() {
+                client.send_frames(WireWorld::delete_frames(table, &records));
+            }
+        }
+        // Keep rustyond's view in step with the retraction so a later re-add
+        // publishes the child record again instead of treating it as unchanged.
+        for r in retracted {
+            if client.held.get(&(r.table, r.reference)).is_some_and(|h| h.key == r.key) {
+                client.unhold(r.object);
+            }
+        }
+    }
+
+    /// Retract image-only child records no image names after this pass, then
+    /// forget their provenance. DD does this in its map-table writer after the
+    /// image frames; doing it here also catches a `0x0035` that drops a child
+    /// without deleting the image, and a hide/show in the same batch.
+    fn reconcile_image_children(
+        &mut self,
+        desired: &HashMap<u64, HashMap<u32, (Table, u32)>>,
+    ) {
+        let Some(world) = self.world.as_ref() else { return };
+        for idx in 0..self.clients.len() {
+            let conn = self.clients[idx].conn_id;
+            let wanted = desired.get(&conn);
+            let mut stale: Vec<(u32, Table, u32)> = self.clients[idx].image_children.iter()
+                .filter(|(object, record)| wanted.map_or(true, |w| w.get(object) != Some(record)))
+                .map(|(&object, &(table, reference))| (object, table, reference))
+                .collect();
+            if stale.is_empty() {
+                continue;
+            }
+            stale.sort_by_key(|&(object, _, _)| object);
+            let mut retracted = Vec::new();
+            let client = &mut self.clients[idx];
+            for (object, table, reference) in stale {
+                client.image_children.remove(&object);
+                // Another image, an ordinary vis holder or a live map record can
+                // still make this atom visible; only its image provenance ends.
+                if client.vis_required.contains(&object)
+                    || client.vis_root(world, object)
+                    || world.objects.get(object)
+                        .is_some_and(|o| client.caches_cell(o.x, o.y, o.z))
+                {
+                    continue;
+                }
+                if client.held_by_object.get(&object) != Some(&(table, reference)) {
+                    continue;
+                }
+                let Some(record) = client.held.get(&(table, reference)) else { continue };
+                retracted.push(ImageRetraction { object, table, reference, key: record.key });
+            }
+            Self::send_image_retractions(client, &retracted);
+        }
+    }
+
     fn send_image_frame(&mut self, pending: PendingImageFrame) {
         use super::images::{delete_body, Out, S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY};
         let Some(world) = self.world.as_ref() else { return };
@@ -2490,7 +2718,8 @@ impl Server {
             Out::Create { image, flush } => {
                 client.ensure_appid(world, image.appid);
                 if !flush.is_empty() {
-                    client.send(S2C_IMAGE_DELETE, &delete_body(&flush));
+                    let ids: Vec<u32> = flush.iter().map(|gone| gone.image_id).collect();
+                    client.send(S2C_IMAGE_DELETE, &delete_body(&ids));
                 }
                 client.send(S2C_IMAGE_CREATE, &image.body());
                 // DD sends an image's current animate() list right after the
@@ -2501,19 +2730,34 @@ impl Server {
                 client.ensure_appid(world, image.appid);
                 client.send(S2C_IMAGE_MODIFY, &image.body());
             }
-            Out::Delete(ids) => client.send(S2C_IMAGE_DELETE, &delete_body(&ids)),
+            Out::Delete(images) => {
+                let ids: Vec<u32> = images.iter().map(|gone| gone.image_id).collect();
+                client.send(S2C_IMAGE_DELETE, &delete_body(&ids));
+            }
         }
+        // The removed image's children go out with the `0x0034`, as in DD's
+        // immediate rescan. Waiting for the end-of-tick state pass leaves the
+        // old radial slices clickable for another network pass.
+        Self::send_image_retractions(client, &pending.retracted);
         // The image frame named child refs; only now do those children get their
         // appearance and atom records. Sending them earlier makes stock
         // DreamSeeker ignore the blank holder's slices instead of drawing them.
         for record in &pending.children {
             let table = Table::for_kind(record.kind);
-            if client.held.get(&(table, record.reference)) == Some(&Held::of(record)) {
-                continue;
+            if client.held.get(&(table, record.reference)) != Some(&Held::of(record)) {
+                client.ensure_appid(world, record.appid);
+                client.send_frames(WireWorld::object_frames(std::slice::from_ref(&record)));
+                client.hold(table, record);
             }
-            client.ensure_appid(world, record.appid);
-            client.send_frames(WireWorld::object_frames(std::slice::from_ref(&record)));
-            client.hold(table, record);
+            // Several images can name the same child. Remember provenance on
+            // every publish, not just when this frame created the record, so
+            // removing the last image that names it still retracts it.
+            client.image_children.insert(record.object_id, (table, record.reference));
+            // TG animates the slice in SetElement() before show_to() publishes
+            // it as the holder image's vis_contents child. DD's image sender
+            // sends the child's cached list once the record lands, so queue the
+            // newly named child for the animation replay at the end of the pass.
+            client.anim_pending.push(record.object_id);
         }
     }
 
@@ -2530,6 +2774,10 @@ impl Server {
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
         self.send_animations(vm, vm.take_animations(), &update_frames);
         self.flush_image_frames();
+        let desired = self.world.as_ref()
+            .map(|world| desired_image_children(vm, world, &self.images.held))
+            .unwrap_or_default();
+        self.reconcile_image_children(&desired);
         self.send_map_table_refresh(dirty);
     }
 
@@ -3663,7 +3911,12 @@ impl Server {
         image_updates: &HashMap<u64, Vec<(u64, super::images::WireImage)>>,
     ) {
         use super::animate::CachedAnimStep;
-        let mut sent = HashSet::new();
+        // A frame may be built before a client can name its target: TG calls
+        // animate() in SetElement() before show_to() publishes the holder's
+        // vis_contents children. Track delivery per client, so the later replay
+        // still reaches that client without duplicating a frame for clients that
+        // did receive the original.
+        let mut delivered = HashSet::new();
         let mut updated_calls = HashSet::new();
         // Frames from different objects are built in object order, but DD sent
         // them in the order their animate() calls ran.
@@ -3724,7 +3977,6 @@ impl Server {
                 self.invalidate_appid(id);
             }
             if input.send {
-                sent.insert(object);
                 let frames = if steps.is_empty() {
                     vec![AnimFrame { call_id: 0, continued: false, steps: Vec::new() }]
                 } else if added.is_empty() {
@@ -3765,9 +4017,11 @@ impl Server {
             self.send_image_modifies_for_calls(
                 std::slice::from_ref(&frame), image_updates, &mut updated_calls,
             );
-            self.send_animation_to_clients(
+            for idx in self.send_animation_to_clients(
                 object, std::slice::from_ref(&frame), send_time, None,
-            );
+            ) {
+                delivered.insert((idx, object));
+            }
         }
         // New holders need their image creates before the cached list replay;
         // sends the remaining image frames at the end of this VM pass.
@@ -3776,7 +4030,7 @@ impl Server {
         for idx in 0..self.clients.len() {
             let pending = std::mem::take(&mut self.clients[idx].anim_pending);
             for object in pending {
-                if sent.contains(&object) {
+                if delivered.contains(&(idx, object)) {
                     continue;
                 }
                 let Some(steps) = self.animations.steps(object) else { continue };
@@ -3790,7 +4044,11 @@ impl Server {
                     continued: false,
                     steps: steps.iter().map(|cached| cached.step.clone()).collect(),
                 };
-                self.send_animation_to_clients(object, &[frame], send_time, Some(idx));
+                for delivered_idx in self.send_animation_to_clients(
+                    object, &[frame], send_time, Some(idx),
+                ) {
+                    delivered.insert((delivered_idx, object));
+                }
             }
         }
     }
@@ -3823,9 +4081,16 @@ impl Server {
     /// its screen atom, its own mob, a map record it holds, or an image in its
     /// `client.images`. Images are named by kind `0x0d`, the image id from that
     /// client's `0x0033`, and a zero version (byond-re `ServerSendAnimateMsg`).
-    fn send_animation_to_clients(&mut self, object: u32, frames: &[AnimFrame], send_time: f64, only: Option<usize>) {
+    fn send_animation_to_clients(
+        &mut self,
+        object: u32,
+        frames: &[AnimFrame],
+        send_time: f64,
+        only: Option<usize>,
+    ) -> Vec<usize> {
         use super::animate::{animate_body, S2C_ANIMATE};
-        let Some(world) = self.world.as_ref() else { return };
+        let Some(world) = self.world.as_ref() else { return Vec::new() };
+        let mut delivered = Vec::new();
         let image_targets: HashMap<u64, u32> = self.images.held.iter()
             .filter_map(|(&conn, held)| held.images.iter()
                 .find(|image| image.object == object)
@@ -3858,7 +4123,9 @@ impl Server {
                     kind, reference, ver, frame.continued, &frame.steps, send_time,
                 ));
             }
+            delivered.push(idx);
         }
+        delivered
     }
 
     /// s2c 0x006d to each target. A sound that follows an atom names it by
@@ -6880,6 +7147,7 @@ mod tests {
                 object: 955, image_id: 13, appid, loc_kind: 7, loc_id: 0, vis: Vec::new(),
             }, flush: Vec::new() },
             children: Vec::new(),
+            retracted: Vec::new(),
         });
         let calls = [(1, 10, false, b"F".as_slice(), b"G".as_slice())];
         server.send_animation_frames_with(
@@ -6922,6 +7190,7 @@ mod tests {
             }, flush: Vec::new() },
             children: vec![WireObject { pixel: [0; 4], object_id: 954, appid: child_appid,
                 x: 0xffff, y: 0xffff, z: 0xffff, dir: 2, kind: 0x09, reference, key }],
+            retracted: Vec::new(),
         });
         server.flush_image_frames();
         server.poll(Duration::ZERO).unwrap();
@@ -6935,6 +7204,146 @@ mod tests {
         let record = types.iter().position(|&t| t == S2C_INVIEW).unwrap();
         assert!(image < appearance && appearance < record,
             "the image must name its child before the child's record: {types:?}");
+    }
+
+    #[test]
+    fn animation_before_image_child_publication_replays_to_the_new_holder() {
+        use super::super::animate::S2C_ANIMATE;
+        use super::super::images::{Out, WireImage, S2C_IMAGE_CREATE};
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let (appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x77]);
+        let (child_appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x88]);
+        let (reference, key) = server.world.as_mut().unwrap().refs.ensure(Table::Obj, 954);
+        // TG calls animate() in SetElement(), before show_to() publishes the
+        // holder image and its vis_contents children. The child cannot be named
+        // by the first frame, so it needs the cached list when its record lands.
+        server.pending_image_frames.push(super::PendingImageFrame {
+            order: 20,
+            conn,
+            frame: Out::Create { image: WireImage {
+                object: 955, image_id: 13, appid, loc_kind: 7, loc_id: 0, vis: vec![(2, reference)],
+            }, flush: Vec::new() },
+            children: vec![WireObject { pixel: [0; 4], object_id: 954, appid: child_appid,
+                x: 0xffff, y: 0xffff, z: 0xffff, dir: 2, kind: 0x09, reference, key }],
+            retracted: Vec::new(),
+        });
+        server.send_animation_frames_with(
+            vec![anim_input(954, &[(1, b"F", b"G")])], 9.5, 10.0, &HashMap::new(),
+        );
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_ANIMATE);
+        let types: Vec<u16> = frames.iter().map(|(typ, _)| *typ).collect();
+        let image = types.iter().position(|&t| t == S2C_IMAGE_CREATE).unwrap();
+        let record = types.iter().position(|&t| t == S2C_INVIEW).unwrap();
+        assert!(image < record,
+            "the image must name its child before the child's record: {types:?}");
+        let animate = types.iter().rposition(|&t| t == S2C_ANIMATE)
+            .expect("the new holder must get the cached animation list");
+        assert!(record < animate,
+            "the child record must be published before its animation: {types:?}");
+    }
+
+    #[test]
+    fn image_delete_retracts_orphaned_vis_children() {
+        use super::super::images::{Out, WireImage, S2C_IMAGE_DELETE};
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let (child_appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x88]);
+        let (reference, key) = server.world.as_mut().unwrap().refs.ensure(Table::Obj, 954);
+        let child = WireObject { pixel: [0; 4], object_id: 954, appid: child_appid,
+            x: 0xffff, y: 0xffff, z: 0xffff, dir: 2, kind: 0x09, reference, key };
+        server.clients[0].hold(Table::Obj, &child);
+        server.clients[0].image_children.insert(954, (Table::Obj, reference));
+        server.pending_image_frames.push(super::PendingImageFrame {
+            order: 20,
+            conn,
+            frame: Out::Delete(vec![WireImage {
+                object: 955, image_id: 13, appid: 7, loc_kind: 7, loc_id: 0,
+                vis: vec![(2, reference)],
+            }]),
+            children: Vec::new(),
+            retracted: vec![super::ImageRetraction {
+                object: 954, table: Table::Obj, reference, key,
+            }],
+        });
+        server.flush_image_frames();
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_INVIEW);
+        let delete = frames.iter().position(|(typ, _)| *typ == S2C_IMAGE_DELETE).unwrap();
+        let record = frames.iter().position(|(typ, _)| *typ == S2C_INVIEW).unwrap();
+        assert!(delete < record, "the retraction must follow the 0x0034: {frames:?}");
+        assert_eq!(frames[delete].1, [13, 0, 0, 0]);
+        assert_eq!(frames[record].1,
+            WireWorld::delete_frames(Table::Obj, &[(reference, key)]).remove(0).1);
+        assert!(!server.clients[0].held_by_object.contains_key(&954));
+    }
+
+    #[test]
+    fn image_child_stays_when_a_later_image_still_names_it() {
+        use super::super::images::{Out, WireImage, S2C_IMAGE_DELETE};
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let (child_appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x88]);
+        let (reference, key) = server.world.as_mut().unwrap().refs.ensure(Table::Obj, 954);
+        let child = WireObject { pixel: [0; 4], object_id: 954, appid: child_appid,
+            x: 0xffff, y: 0xffff, z: 0xffff, dir: 2, kind: 0x09, reference, key };
+        server.clients[0].hold(Table::Obj, &child);
+        server.clients[0].image_children.insert(954, (Table::Obj, reference));
+        server.pending_image_frames.push(super::PendingImageFrame {
+            order: 20,
+            conn,
+            frame: Out::Delete(vec![WireImage {
+                object: 955, image_id: 13, appid: 7, loc_kind: 7, loc_id: 0,
+                vis: vec![(2, reference)],
+            }]),
+            children: Vec::new(),
+            retracted: Vec::new(),
+        });
+        server.flush_image_frames();
+        let desired = HashMap::from([(conn, HashMap::from([(954, (Table::Obj, reference))]))]);
+        server.reconcile_image_children(&desired);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_IMAGE_DELETE);
+        assert_eq!(frames.len(), 1);
+        assert!(a.nothing_pending(), "a child still named by an image must not be retracted");
+        assert!(server.clients[0].held_by_object.contains_key(&954));
     }
 
     #[test]
