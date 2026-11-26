@@ -490,6 +490,17 @@ impl<'a> Vm<'a> {
     /// are keyed and stored by their items, and a matrix by its components.
     fn intern_appearance(&self, f: &Frame, mut fields: Vec<(u32, Val)>, bits: AppearanceBits) -> Val {
         let ids = self.appearance_var_ids();
+        // DD materializes a run-time /icon as a cache resource when it becomes
+        // an appearance icon (GetLocsAppearance 102005e0 ->
+        // IconMath::AddToCache 10125230), not when icon() evaluates or when the
+        // wire serializes it. Converting here makes a mutable appearance copied
+        // from an /icon queue its resource before `declare_vm_resources` runs,
+        // so the first appearance that names it carries a valid ordinal.
+        for (id, v) in &mut fields {
+            if *id == ids.icon {
+                *v = self.appearance_icon(*v);
+            }
+        }
         fields.sort_by_key(|(id, _)| *id);
         fields.dedup_by_key(|(id, _)| *id);
         let mut key: Vec<(u32, u8, u32)> = Vec::with_capacity(fields.len() + 1);
