@@ -125,6 +125,17 @@ pub(crate) fn next_filter_epoch() -> u64 {
     NEXT_FILTER_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
+/// One monotonic order for VM effects that the network layer sends as separate
+/// message types. `animate()` calls and `client.images` changes both take an id
+/// here, so the net loop can put an old image's `0x00f0` before a new image's
+/// `0x0033` even though they travel through different queues.
+static NEXT_VM_ORDER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_vm_order() -> u64 {
+    let order = NEXT_VM_ORDER.fetch_add(1, Ordering::Relaxed);
+    if order == 0 { NEXT_VM_ORDER.fetch_add(1, Ordering::Relaxed) } else { order }
+}
+
 /// BYOND treats ordinary timers more than half a second late as backlogged.
 /// This is independent of `world.tick_usage`, which is instantaneous elapsed
 /// time in the current tick and may legitimately exceed 100.
@@ -2147,8 +2158,8 @@ pub(crate) struct TaskState {
     /// Set while the task is parked on a `winget` reply (0x10d): the request id
     /// whose answer resumes it. `wake` is u64::MAX so the tick drain skips it.
     pub(crate) winget: Option<u32>,
-    /// Set while the task is parked on an `input()`/`alert()` reply: `wake` is
-    /// u64::MAX so the tick drain skips it.
+    /// Set while the task is parked on an `input()`/`alert()`/`MeasureText()`
+    /// reply: `wake` is u64::MAX so the tick drain skips it.
     pub(crate) prompt: Option<PromptWait>,
 }
 
@@ -2173,6 +2184,9 @@ pub(crate) enum Outbound {
     /// only. The client's reply resumes the parked proc through `Vm::resolve_winget`.
     /// `flag` is 0 for winget, 1 for winexists.
     WinGet { client: u32, control: String, prop: String, req: u32, flag: u8 },
+    /// `client.MeasureText(text, style, width)` (0x00fc): the client measures
+    /// maptext and its answer resumes the parked proc through `Vm::resolve_prompt`.
+    MeasureText { client: u32, text: String, style: String, width: u16, req: u32 },
     /// A DM `/client` object was destroyed (setting the attached mob's key
     /// empty); the net loop closes the matching connection.
     Disconnect { client: u32 },

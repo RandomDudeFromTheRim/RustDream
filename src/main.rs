@@ -1151,14 +1151,13 @@ fn flush_map_mutations(
 }
 
 /// Deliver the VM's queued client messages (browse, winset, output, ...) to the
-/// wire, then feed any winget answers back into parked procs. Runs between VM
-/// quiescence and the next poll, on the single VM thread.
+/// wire, then feed any winget/prompt answers back into parked procs. Image adds
+/// and animation frames go out last, after those resumed procs have queued their
+/// own effects. Runs between VM quiescence and the next poll, on the VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
     let _stage = profiler::stage("outbound messages");
     // Opens a network pass when no map flush ran first (`flush_map_mutations`).
     server.declare_vm_resources(vm);
-    // After the map flush, so the clients hold the records the frames name.
-    server.send_animations(vm, vm.take_animations());
     let trace = net::trace("ui");
     for action in vm.take_outbound() {
         if trace {
@@ -1187,6 +1186,10 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 }
                 Outbound::WinGet { client, control, prop, req, flag } => {
                     eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
+                }
+                Outbound::MeasureText { client, text, style, width, req } => {
+                    eprintln!("[out] measure req={req} width={width} style={} text={} target={client}",
+                        preview(style), preview(text));
                 }
                 Outbound::Disconnect { client } => {
                     eprintln!("[out] disconnect target={client}");
@@ -1254,6 +1257,10 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
             deliver_outbound(server, vm, action);
         }
     }
+    // Reconcile image and animation frames in VM order. A MeasureText answer
+    // resumes TG's runechat callback here, so its old-message fades and new
+    // image create must be flushed after the prompt drain, not before it.
+    server.flush_images_then_animations(vm);
 }
 
 /// Translate a decoded wire answer into the VM's prompt result type.
@@ -1300,6 +1307,9 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         }
         Outbound::WinGet { client, control, prop, req, flag } => {
             server.send_winget_query(client, &control, &prop, req, flag);
+        }
+        Outbound::MeasureText { client, text, style, width, req } => {
+            server.send_measure_text_query(client, &text, &style, width, req);
         }
         Outbound::InputPrompt { client, id, title, default, message, mask, filter, filter_kind, choices } => {
             let wire = choices.into_iter().map(|(text, kind, value, _)| (text, kind, value)).collect::<Vec<_>>();

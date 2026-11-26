@@ -16,7 +16,8 @@
 //!
 //! Fugue names the u16 `tag` and the u32 `TimeBase`; the bytes are the same. DD's step
 //! node holds the sequence id it takes from its global counter at offset 0x34 (the u16)
-//! and the tag string id at 0x40 (the u32), which is where these names come from.
+//! and the tag string id at 0x40 (the u32), which is where these names come from. Only
+//! a step that starts a sequence takes a fresh id; appended steps keep stale bytes.
 //!
 //! `delay` values are the step's start minus the send time. The byte after the
 //! delay is `!is_chain`: 1 for a fresh message, 0 for one that appends to the last
@@ -115,6 +116,10 @@ pub struct AnimStepInput {
     pub to: Option<Vec<u8>>,
     /// `from`/`to` are filled in from the interned ids.
     pub step: WireAnimStep,
+    /// World time this sequence ends. A retired step keeps its appearance ids
+    /// until then: an old image can still be fading on a client after its VM
+    /// object has been reused by a new message.
+    pub retain_until: f64,
 }
 
 /// One object's new step list.
@@ -135,12 +140,16 @@ pub struct CachedAnimStep {
     pub call_id: u64,
     pub continued: bool,
     pub step: WireAnimStep,
+    pub retain_until: f64,
 }
 
-/// The step lists the clients were last sent.
+/// The step lists the clients were last sent, plus steps retired by a new
+/// sequence on a reused object. Retired steps keep their appearance ids alive
+/// until their animation would have finished on the client.
 #[derive(Default)]
 pub struct AnimCache {
     objects: HashMap<u32, Vec<CachedAnimStep>>,
+    retired: Vec<CachedAnimStep>,
 }
 
 impl AnimCache {
@@ -158,6 +167,27 @@ impl AnimCache {
         } else {
             self.objects.insert(object, steps);
         }
+    }
+
+    /// Keep steps dropped from an object's list alive for as long as their
+    /// animation can still run on a client.
+    pub fn retire(&mut self, steps: impl IntoIterator<Item = CachedAnimStep>) {
+        self.retired.extend(steps);
+    }
+
+    /// Release looks whose animations have finished. `world` is passed by the
+    /// caller so the allocator can recycle their ids only now.
+    pub fn prune(&mut self, world: &mut super::wire::WireWorld, now: f64) {
+        let mut live = Vec::new();
+        for step in std::mem::take(&mut self.retired) {
+            if step.retain_until >= 0.0 && step.retain_until + 3.5 < now {
+                world.release_appearance(step.step.from);
+                world.release_appearance(step.step.to);
+            } else {
+                live.push(step);
+            }
+        }
+        self.retired = live;
     }
 }
 
@@ -181,6 +211,30 @@ mod tests {
             from: 10, to: 11, time: 5.0, loops: 1, easing: 0, flags,
             start: 100.0, seq: 3, tag: 0, command: None, slice: 0.0,
         }
+    }
+
+    #[test]
+    fn retired_steps_keep_their_looks_until_the_animation_ends() {
+        let mut world = super::super::wire::capture_world_for_tests();
+        let (from, _, _) = world.intern_appearance(vec![0, 0, 0, 0, 0x33]);
+        let (to, _, _) = world.intern_appearance(vec![0, 0, 0, 0, 0x44]);
+        let mut wire_step = step(0);
+        wire_step.from = from;
+        wire_step.to = to;
+        let mut cache = AnimCache::default();
+        cache.retire([CachedAnimStep {
+            uid: 1,
+            call_id: 1,
+            continued: false,
+            step: wire_step,
+            retain_until: 50.0,
+        }]);
+        cache.prune(&mut world, 50.0);
+        assert!(world.appearances.contains_key(&from), "a live fade still names its old look");
+        assert!(world.appearances.contains_key(&to));
+        cache.prune(&mut world, 60.0);
+        assert!(!world.appearances.contains_key(&from));
+        assert!(!world.appearances.contains_key(&to));
     }
 
     /// A reader that follows Fugue's `dec_s2c_00f0_animate.cpp` field by field, so the

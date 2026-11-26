@@ -120,6 +120,7 @@ def main():
     ap.add_argument("capture")
     ap.add_argument("--kind", type=lambda v: int(v, 16), help="only this ref kind (e.g. 0d or 0x0d)")
     ap.add_argument("--limit", type=int, default=0, help="print at most N frames (0 = all)")
+    ap.add_argument("--line", type=int, default=0, help="only the capture line with this number")
     ap.add_argument("--stats", action="store_true",
                     help="aggregate chain/count and delays instead of printing frames")
     args = ap.parse_args()

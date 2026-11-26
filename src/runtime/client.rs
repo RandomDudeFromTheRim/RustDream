@@ -269,44 +269,36 @@ impl<'a> Vm<'a> {
                 // The built-in `client/Stat()` calls `statobj.Stat()`.
                 "Stat" => return Some(self.client_builtin_stat(src, f, depth)),
                 "MeasureText" => {
-                    // Maptext measurement is client-side in BYOND. The server
-                    // only needs a plausible size so TG can lay out chat and
-                    // balloon alerts; use a fixed default-font metric rather
-                    // than returning null and aborting the caller.
-                    let text = self.render_val(argv.first().unwrap_or(&Val::null()));
-                    let style = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
-                    let scale = style
-                        .split(';')
-                        .find_map(|part| part.trim().strip_prefix("font-size:"))
-                        .and_then(|size| size.trim_end_matches("px").trim().parse::<f32>().ok())
-                        .unwrap_or(16.0) / 16.0;
-                    let advance = |ch: char| -> f32 {
-                        (if ch.is_whitespace() { 4.0 } else { 8.0 }) * scale
+                    // dd.exe measures maptext on the client and parks the calling
+                    // proc until it answers 0x00fc. TG relies on that sleep: its
+                    // runechat queue drains one message per resumed proc. A local
+                    // estimator returned instantly, so several messages landed in
+                    // one tick and their animations were sent as a burst.
+                    let Some(text_val) = argv.first().filter(|v| v.tag != 0x00) else {
+                        return Some(Ok(Val { tag: 0x06, data: self.alloc_string(String::new()) }));
                     };
-                    let limit = argv.get(2).map_or(0.0, Val::as_f32);
-                    let mut lines = 1.0f32;
-                    let mut widest = 0.0f32;
-                    let mut line = 0.0f32;
-                    for ch in text.chars() {
-                        if ch == '\n' {
-                            widest = widest.max(line);
-                            lines += 1.0;
-                            line = 0.0;
-                        } else {
-                            line += advance(ch);
-                            if limit > 0.0 && line > limit {
-                                widest = widest.max(limit);
-                                lines += 1.0;
-                                line = advance(ch);
-                            }
-                        }
+                    if !self.vm_clients.borrow().contains(&src.data) {
+                        return Some(Ok(Val { tag: 0x06, data: self.alloc_string(String::new()) }));
                     }
-                    widest = widest.max(line);
-                    if limit > 0.0 {
-                        widest = widest.min(limit);
-                    }
-                    let result = format!("{}x{}", widest.round() as i32, (lines * 16.0 * scale).round() as i32);
-                    return Some(Ok(Val { tag: 0x06, data: self.alloc_string(result) }));
+                    let text = self.render_val(text_val);
+                    let style = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
+                    let width = argv.get(2).map_or(0.0, Val::as_f32)
+                        .clamp(0.0, f32::from(u16::MAX)) as u16;
+                    let req = self.winget_next.get().wrapping_add(1);
+                    self.winget_next.set(req);
+                    self.outbound.borrow_mut().push(Outbound::MeasureText {
+                        client: src.data, text, style, width, req,
+                    });
+                    // The caller's frame is appended by the opcode's suspended
+                    // check; the client's `WxH` answer is pushed there on resume.
+                    self.pending.borrow_mut().push(TaskState {
+                        frames: Vec::new(),
+                        wake: u64::MAX,
+                        winget: None,
+                        prompt: Some(PromptWait { id: req, choices: Vec::new() }),
+                    });
+                    self.suspended.set(true);
+                    return Some(Ok(Val::null()));
                 }
                 _ => return None,
             }

@@ -54,6 +54,8 @@ pub const S2C_RESOURCE: u16 = 0x009f;
 pub const S2C_OUTPUT: u16 = 0x00a7;
 pub const S2C_WINSET: u16 = 0x00a8;
 pub const S2C_WINGET: u16 = 0x00a9;
+/// `client.MeasureText()` query: `[text\0][style\0][width u16][id u32]`.
+pub const S2C_MEASURE_TEXT: u16 = 0x00fc;
 pub const S2C_SKIN_TEXT: u16 = 0x00af;
 pub const S2C_SKIN_RES: u16 = 0x00ef;
 pub const S2C_CLIENT_READY: u16 = 0x00cd;
@@ -95,6 +97,8 @@ pub const C2S_APPEARANCE_DROPPED: u16 = 0x0073;
 pub const C2S_CLIENT_RATE: u16 = 0x0017;
 pub const C2S_GROUP_REQUEST: u16 = 0x0019;
 pub const C2S_AREA_QUERY: u16 = 0x0085;
+/// Client's MeasureText answer: `[w u16][h u16][id u32]`.
+pub const C2S_MEASURE_TEXT: u16 = 0x00fc;
 /// Prompt sync marker, echoed back as s2c 0x0090.
 pub const C2S_SYNC_MARKER: u16 = 0x008f;
 pub const C2S_CONNECTION_TEST: u16 = 0x00bf;
@@ -394,6 +398,14 @@ pub fn input_resolved(kind: u8, value: u32) -> Vec<u8> {
 pub fn winget_query(control: &str, prop: &str, reqid: u32, flag: u8) -> Vec<u8> {
     let mut w = Writer::new();
     w.cstr(control).cstr(prop).u32le(reqid).u8(flag);
+    w.finish()
+}
+
+/// 0x00fc: [text\0][style\0][width u16][id u32]. DD measures maptext on the
+/// client and parks the calling proc until the client answers.
+pub fn measure_text_query(text: &str, style: &str, width: u16, id: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.cstr(text).cstr(style).u16le(width).u32le(id);
     w.finish()
 }
 
@@ -846,6 +858,21 @@ pub fn parse_alert_reply(body: &[u8]) -> Option<PromptReply> {
     let id = r.u32le()?;
     let answer = r.cstr_lossy()?;
     Some(PromptReply { id, answer: PromptAnswer::Text(answer) })
+}
+
+/// c2s 0x00fc: [w u16][h u16][id u32]. Both dimensions `0xffff` means null;
+/// otherwise DD resumes with the string `"<w>x<h>"`.
+pub fn parse_measure_reply(body: &[u8]) -> Option<PromptReply> {
+    let mut r = Reader::new(body);
+    let w = r.u16le()?;
+    let h = r.u16le()?;
+    let id = r.u32le()?;
+    let answer = if w == 0xffff && h == 0xffff {
+        PromptAnswer::Null
+    } else {
+        PromptAnswer::Text(format!("{w}x{h}"))
+    };
+    Some(PromptReply { id, answer })
 }
 
 /// c2s 0x0062: [kind u8][value][id u32]. Text (kind 2) is DM-escaped, num
@@ -1624,6 +1651,31 @@ mod tests {
         let reply = parse_alert_reply(&alert).unwrap();
         assert_eq!(reply.id, 4);
         assert_eq!(reply.answer, PromptAnswer::Text("Yes".into()));
+    }
+
+    #[test]
+    fn measure_text_query_layout() {
+        let body = measure_text_query("<b>hi</b>", "font-size:24px", 321, 77);
+        let mut expected = b"<b>hi</b>\0font-size:24px\0".to_vec();
+        expected.extend_from_slice(&321u16.to_le_bytes());
+        expected.extend_from_slice(&77u32.to_le_bytes());
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn measure_text_reply_parsing() {
+        let mut body = 91u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&22u16.to_le_bytes());
+        body.extend_from_slice(&12u32.to_le_bytes());
+        let reply = parse_measure_reply(&body).unwrap();
+        assert_eq!(reply.id, 12);
+        assert_eq!(reply.answer, PromptAnswer::Text("91x22".into()));
+
+        let mut null = vec![0xff, 0xff, 0xff, 0xff];
+        null.extend_from_slice(&3u32.to_le_bytes());
+        let reply = parse_measure_reply(&null).unwrap();
+        assert_eq!(reply.id, 3);
+        assert_eq!(reply.answer, PromptAnswer::Null);
     }
 
     #[test]

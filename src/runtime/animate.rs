@@ -155,11 +155,24 @@ thread_local! {
     /// True while animate() writes its end state through the appearance-setter
     /// path (two or more vars, or ANIMATION_RELATIVE). Only dir differs.
     static APPEARANCE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True for every var write made by an animate() call, not just the
+    /// appearance-setter path. Image writes use it to defer their `0x0035`
+    /// until the whole call has landed.
+    static ANIMATE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The animate() call whose vars are currently being written. Zero outside
+    /// animate(); image events carry it so the net layer can interleave their
+    /// modify frame with the call's 0x00f0.
+    static ANIMATE_CALL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the current var write is animate()'s appearance-setter path.
 pub(crate) fn in_appearance_write() -> bool {
     APPEARANCE_WRITE.with(|c| c.get())
+}
+
+/// Whether the current var write came from animate().
+pub(crate) fn in_animate_write() -> bool {
+    ANIMATE_WRITE.with(|c| c.get())
 }
 
 fn debug_enabled() -> bool {
@@ -483,29 +496,44 @@ impl Vm<'_> {
 
         let creation = self.creation_of(target.owner);
         REGISTRY.with(|r| r.borrow_mut().last = Some((target, creation)));
+        // The call id is the shared VM order, not a local animation counter:
+        // image writes and frames need one timeline to interleave correctly.
+        let call_id = next_vm_order();
+        REGISTRY.with(|r| {
+            let mut r = r.borrow_mut();
+            r.calls = r.calls.wrapping_add(1);
+        });
         let filter_step = target.write != target.owner;
         let from = self.fields_of(target.owner);
         let from_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
-        self.animate_write(f, target, &args, flags, depth)?;
+        ANIMATE_CALL.set(call_id);
+        ANIMATE_WRITE.set(true);
+        let written = self.animate_write(f, target, &args, flags, depth);
+        ANIMATE_WRITE.set(false);
+        ANIMATE_CALL.set(0);
+        written?;
         let to = self.fields_of(target.owner);
         let to_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
+        // dd.exe publishes one appearance change per animate() call, after all
+        // of its vars have taken their final values. Deferred per-var writes in
+        // image_write_done are skipped while ANIMATE_WRITE is set.
+        if target.write == target.owner
+            && self.is_image_object(target.owner)
+            && !from.entries().eq(to.entries())
+        {
+            self.record_image_update(target.owner, to.clone(), call_id);
+        }
         let now = self.world.time.get();
         let command = args.command.filter(|v| v.tag != 0x00).map(|v| self.render_val(&v));
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
-            r.seq = r.seq.wrapping_add(1);
-            if r.seq == 0 {
-                r.seq = 1;
-            }
-            let seq = r.seq;
-            r.next_uid += 1;
-            let uid = r.next_uid;
-            r.calls = r.calls.wrapping_add(1);
-            let call_id = r.calls;
             if r.calls % PRUNE_EVERY == 0 {
                 self.prune_animations(&mut r, now);
             }
-            let anim = r.objects.entry(target.owner).or_default();
+            let Registry { objects, seq, next_uid, dirty, .. } = &mut *r;
+            *next_uid += 1;
+            let uid = *next_uid;
+            let anim = objects.entry(target.owner).or_default();
             if anim.created != creation {
                 *anim = ObjAnim { created: creation, steps: Vec::new() };
             }
@@ -523,7 +551,10 @@ impl Vm<'_> {
                 flags: flags & !(ANIMATION_RELATIVE | ANIMATION_END_NOW),
                 start: now,
                 end: -1.0,
-                seq,
+                // DD only assigns a sequence id when the call starts a new
+                // sequence. Appended steps keep the stale id of the recycled
+                // animation node, so leave ours unset in that branch.
+                seq: 0,
                 tag,
                 command,
                 call_id: u64::from(call_id),
@@ -540,14 +571,24 @@ impl Vm<'_> {
                 if head.loops > 0 {
                     head.end = head.start + f64::from(head.loops) * f64::from(head.duration);
                 }
+                // Every step in the sequence keeps the head's expiry and tag, so
+                // the net layer can retain all of their looks until it has
+                // finished. The sequence id is deliberately not copied: DD's
+                // appended nodes keep their own stale id.
+                step.end = head.end;
                 if step.command.is_some() {
                     head.flags |= SEQ_HAS_COMMAND;
                 }
-                step.seq = head.seq;
                 step.tag = head.tag;
                 step.flags &= !(ANIMATION_PARALLEL | ANIMATION_END_LOOP);
                 anim.steps.push(step);
             } else {
+                // Only a new sequence takes the next global sequence id.
+                *seq = seq.wrapping_add(1);
+                if *seq == 0 {
+                    *seq = 1;
+                }
+                step.seq = *seq;
                 let mut delay = f64::from(args.delay);
                 start_sequence(&mut anim.steps, &mut step, flags, tag, now, &mut delay);
                 step.start = now + delay;
@@ -562,7 +603,7 @@ impl Vm<'_> {
                 }
                 anim.steps.push(step);
             }
-            r.mark(target.owner, true);
+            *dirty.entry(target.owner).or_insert(false) |= true;
         });
         if debug_enabled() {
             eprintln!("[animate] object={} chain={chain} flags={flags:#x} time={}", target.owner, args.time);
@@ -591,7 +632,7 @@ impl Vm<'_> {
         });
     }
 
-    fn fields_of(&self, object: u32) -> Fields {
+    pub(crate) fn fields_of(&self, object: u32) -> Fields {
         self.objects.borrow().get(object as usize).map(|slot| slot.fields.clone()).unwrap_or_default()
     }
 

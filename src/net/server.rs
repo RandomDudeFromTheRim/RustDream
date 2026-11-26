@@ -29,6 +29,11 @@ use crate::runtime::{MapMutation, Val, Vm};
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
 /// the wire but need tens of thousands of client pulls for TG's RSC.
 const RES_CHUNK: usize = 512 * 1024;
+/// DD's empty obj/mob table refresh after an image or animation changes a
+/// client's view: flags 1 and all ten record counts zero (byond-re 101e6040,
+/// 101e4d00, 101d5b40). The client re-evaluates the cached appearances without
+/// a movement or a full viewport resend.
+const EMPTY_TABLE_BODY: [u8; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 /// One `0x00f0` to send: the steps recorded by one animate() call, or the whole
 /// list when a client starts holding an animated object. `continued` is DD's
 /// `is_chain`, so a continued call writes chain byte 0.
@@ -36,6 +41,15 @@ struct AnimFrame {
     call_id: u64,
     continued: bool,
     steps: Vec<WireAnimStep>,
+}
+/// A `client.images` frame held until the net pass reaches its VM order. Adds,
+/// modifies and deletes travel through a different queue than `0x00f0`, so
+/// buffering them is what keeps an old message's fade ahead of a new message's
+/// image create.
+struct PendingImageFrame {
+    order: u64,
+    conn: u64,
+    frame: super::images::Out,
 }
 /// Pre-map timing frame: `[tick ms][client frame ms]`. dd.exe's world settings
 /// send `[100][100]` for a 10 fps world; a live `client.fps` / `client.tick_lag`
@@ -1286,6 +1300,8 @@ pub struct Server {
     animations: super::animate::AnimCache,
     /// `client.images` ids, appearances and what each connection holds.
     images: super::images::ImageCache,
+    /// Image frames recorded before the animation pass and sent at their VM order.
+    pending_image_frames: Vec<PendingImageFrame>,
     /// Every vis_contents holder the VM has, as the wire sees it (`flush_vis_contents`).
     vis: VisState,
     vis_scanned: bool,
@@ -1741,6 +1757,7 @@ impl Server {
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
             images: Default::default(),
+            pending_image_frames: Vec::new(),
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
@@ -2242,9 +2259,16 @@ impl Server {
     /// (`src/net/images.rs`). A connection that just became ready gets every
     /// image already in its list.
     pub fn refresh_client_images(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
-        use super::images::{client_image_objects, delete_body, replay, Event, Held, Out,
-            S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY};
-        let vm_events = vm.take_image_events();
+        self.refresh_client_images_events(vm, resources, vm.take_plain_image_events());
+    }
+
+    fn refresh_client_images_events(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        vm_events: Vec<crate::runtime::ImageEvent>,
+    ) {
+        use super::images::{client_image_objects, replay, Event, Held, Record};
         let ready: Vec<(usize, u64, u32)> = self.clients.iter().enumerate()
             .filter(|(_, c)| c.phase == Phase::Active && c.sent_refresh)
             .filter_map(|(i, c)| c.vm_client.map(|id| (i, c.conn_id, id)))
@@ -2253,6 +2277,9 @@ impl Server {
         let before = self.images.held.len();
         self.images.held.retain(|conn, _| live.contains(conn));
         let purged = self.images.held.len() != before;
+        if let Some(world) = self.world.as_mut() {
+            self.images.release_stale_add_appearances(world);
+        }
         let fresh: Vec<(u64, u32)> = ready.iter()
             .filter(|(_, conn, _)| !self.images.held.contains_key(conn))
             .map(|&(_, conn, client)| (conn, client))
@@ -2265,24 +2292,27 @@ impl Server {
         let mut events: Vec<Event> = Vec::new();
         for &(conn, client) in &fresh {
             self.images.held.insert(conn, Held::default());
-            events.extend(client_image_objects(vm, client).into_iter().map(|object| Event::Add { conn, object }));
+            events.extend(client_image_objects(vm, client).into_iter()
+                .map(|object| Event::add(vm, conn, object, 0)));
         }
         let mut touched: HashSet<u64> = HashSet::new();
         for event in vm_events {
             use crate::runtime::ImageEvent;
             let mapped = match event {
-                ImageEvent::Add { client, image } => conn_of.get(&client)
-                    .map(|&conn| Event::Add { conn, object: image }),
-                ImageEvent::Remove { client, image } => conn_of.get(&client)
-                    .map(|&conn| Event::Remove { conn, object: image }),
-                ImageEvent::Update { image } => Some(Event::Update { object: image }),
+                ImageEvent::Add { client, image, fields, order } => conn_of.get(&client)
+                    .map(|&conn| Event::Add { conn, object: image, fields, order }),
+                ImageEvent::Remove { client, image, order } => conn_of.get(&client)
+                    .map(|&conn| Event::Remove { conn, object: image, order }),
+                ImageEvent::Update { image, fields, order, .. } => {
+                    Some(Event::Update { object: image, fields, order })
+                }
             };
             match mapped {
                 // A fresh connection's list already includes its own changes.
                 Some(Event::Add { conn, .. } | Event::Remove { conn, .. }) if fresh_conns.contains(&conn) => {}
                 Some(event) => {
-                    if let Event::Add { conn, .. } | Event::Remove { conn, .. } = event {
-                        touched.insert(conn);
+                    if let Event::Add { conn, .. } | Event::Remove { conn, .. } = &event {
+                        touched.insert(*conn);
                     }
                     events.push(event);
                 }
@@ -2293,15 +2323,24 @@ impl Server {
         let Some(world) = self.world.as_mut() else { return };
         let mut recycled = Vec::new();
         let mut held = std::mem::take(&mut self.images.held);
-        let mut records: HashMap<u32, Option<super::images::WireImage>> = HashMap::new();
+        let mut records: HashMap<(u32, usize), Option<super::images::WireImage>> = HashMap::new();
         let cache = &mut self.images;
-        let frames = replay(&mut held, &order, &events, |object| {
-            records.entry(object)
-                .or_insert_with(|| cache.record(vm, resources, world, object, &mut recycled))
+        let frames = replay(&mut held, &order, &events, |object, look| {
+            let key = match look {
+                Record::Add(fields) | Record::Update(fields) =>
+                    (object, std::rc::Rc::as_ptr(fields) as usize),
+            };
+            records.entry(key)
+                .or_insert_with(|| match look {
+                    Record::Add(fields) =>
+                        cache.record_add(vm, resources, world, object, fields, &mut recycled),
+                    Record::Update(fields) =>
+                        cache.record_update(vm, resources, world, object, fields, &mut recycled),
+                })
                 .clone()
         });
         self.images.held = held;
-        self.images.release_unheld(world);
+        self.images.release_unheld(world, |object| vm.is_image_object(object));
         for &(_, conn, client) in &ready {
             if touched.contains(&conn) {
                 self.images.check_in_step(conn, &client_image_objects(vm, client));
@@ -2310,29 +2349,156 @@ impl Server {
         for appid in recycled {
             self.invalidate_appid(appid);
         }
+        // Hold the frames until the animation flush reaches their VM order. The
+        // held state above is already updated, so a later animate() call can name
+        // the right image id and appid even though the client has not seen it yet.
+        for (order, conn, frame) in frames {
+            self.pending_image_frames.push(PendingImageFrame { order, conn, frame });
+        }
+    }
+
+    /// Send buffered image frames up through `order`. A frame with the same
+    /// order as an animate() call goes first: DM changed the look before it
+    /// recorded that call's step.
+    fn flush_image_frames_through(&mut self, order: u64) {
+        let mut pending = std::mem::take(&mut self.pending_image_frames);
+        let mut due = Vec::new();
+        let mut later = Vec::new();
+        for frame in pending.drain(..) {
+            if frame.order <= order { due.push(frame) } else { later.push(frame) }
+        }
+        self.pending_image_frames = later;
+        due.sort_by_key(|frame| frame.order);
+        for frame in due {
+            self.send_image_frame(frame);
+        }
+    }
+
+    /// Send every image frame still buffered, after the ordered animation frames.
+    fn flush_image_frames(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending_image_frames);
+        pending.sort_by_key(|frame| frame.order);
+        for frame in pending {
+            self.send_image_frame(frame);
+        }
+    }
+
+    fn send_image_frame(&mut self, pending: PendingImageFrame) {
+        use super::images::{delete_body, Out, S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY};
         let Some(world) = self.world.as_ref() else { return };
-        let index_of: HashMap<u64, usize> = ready.iter().map(|&(idx, conn, _)| (conn, idx)).collect();
-        for (conn, frame) in frames {
-            let Some(&idx) = index_of.get(&conn) else { continue };
-            let client = &mut self.clients[idx];
-            match frame {
-                Out::Create { image, flush } => {
-                    client.ensure_appid(world, image.appid);
-                    if !flush.is_empty() {
-                        client.send(S2C_IMAGE_DELETE, &delete_body(&flush));
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == pending.conn) else { return };
+        let client = &mut self.clients[idx];
+        match pending.frame {
+            Out::Create { image, flush } => {
+                client.ensure_appid(world, image.appid);
+                if !flush.is_empty() {
+                    client.send(S2C_IMAGE_DELETE, &delete_body(&flush));
+                }
+                client.send(S2C_IMAGE_CREATE, &image.body());
+                // DD sends an image's current animate() list right after the
+                // 0x0033 that introduces it (101ce100 / 101daaa0).
+                client.anim_pending.push(image.object);
+            }
+            Out::Modify(image) => {
+                client.ensure_appid(world, image.appid);
+                client.send(S2C_IMAGE_MODIFY, &image.body());
+            }
+            Out::Delete(ids) => client.send(S2C_IMAGE_DELETE, &delete_body(&ids)),
+        }
+    }
+
+    /// Record pending `client.images` changes and animation steps, then send
+    /// their frames in the VM's order. A prompt answer can resume TG's runechat
+    /// callback here: its old-message fades must go out before its new image
+    /// create, even though those frames come from different queues.
+    pub fn flush_images_then_animations(&mut self, vm: &Vm<'_>) {
+        let config = Arc::clone(&self.config);
+        let plain = vm.take_plain_image_events();
+        let animate_images = vm.take_animate_image_events();
+        let dirty = self.image_dirty_connections(&plain, &animate_images);
+        self.refresh_client_images_events(vm, &config.resources, plain);
+        let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
+        self.send_animations(vm, vm.take_animations(), &update_frames);
+        self.flush_image_frames();
+        self.send_map_table_refresh(dirty);
+    }
+
+    /// The links whose `client.images` appearances changed in this pass. DD's
+    /// image and animation writers mark the link's map tables dirty, so its next
+    /// map pass emits the empty obj/mob pair even when no record moved
+    /// (byond-re 10218870, 101d6d30, 101e3f60).
+    fn image_dirty_connections(
+        &self,
+        plain: &[crate::runtime::ImageEvent],
+        animate: &[crate::runtime::ImageEvent],
+    ) -> HashSet<u64> {
+        use crate::runtime::ImageEvent;
+        let conn_of: HashMap<u32, u64> = self.clients.iter()
+            .filter_map(|c| c.vm_client.map(|client| (client, c.conn_id)))
+            .collect();
+        let mut dirty = HashSet::new();
+        for event in plain.iter().chain(animate.iter()) {
+            match event {
+                ImageEvent::Add { client, .. } | ImageEvent::Remove { client, .. } => {
+                    if let Some(conn) = conn_of.get(client) {
+                        dirty.insert(*conn);
                     }
-                    client.send(S2C_IMAGE_CREATE, &image.body());
-                    // DD sends an image's current animate() list right after the
-                    // 0x0033 that introduces it (101ce100 / 101daaa0).
-                    client.anim_pending.push(image.object);
                 }
-                Out::Modify(image) => {
-                    client.ensure_appid(world, image.appid);
-                    client.send(S2C_IMAGE_MODIFY, &image.body());
+                ImageEvent::Update { image, .. } => {
+                    for (conn, held) in &self.images.held {
+                        if held.images.iter().any(|wire| wire.object == *image) {
+                            dirty.insert(*conn);
+                        }
+                    }
                 }
-                Out::Delete(ids) => client.send(S2C_IMAGE_DELETE, &delete_body(&ids)),
             }
         }
+        dirty
+    }
+
+    /// Send DD's empty obj/mob table refresh to the links named by an image or
+    /// animation change. It follows the `0x0033`/`0x0035` and `0x00f0` frames,
+    /// exactly as DD's end-of-tick map pass follows its immediate animate send.
+    fn send_map_table_refresh(&mut self, conns: HashSet<u64>) {
+        for conn in conns {
+            let Some(idx) = self.clients.iter().position(|c| c.conn_id == conn) else { continue };
+            let client = &mut self.clients[idx];
+            if client.phase != Phase::Active || !client.sent_refresh {
+                continue;
+            }
+            client.send(S2C_INVIEW, &EMPTY_TABLE_BODY);
+            client.send(S2C_WORLDSTATE, &EMPTY_TABLE_BODY);
+        }
+    }
+
+    /// Intern the looks published by animate()'s image writes and group them by
+    /// the call id that made them. Each client holding the image is told its new
+    /// appid here; the frame itself is sent by the animation flush at that call.
+    fn record_animate_image_updates(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        events: Vec<crate::runtime::ImageEvent>,
+    ) -> HashMap<u64, Vec<(u64, super::images::WireImage)>> {
+        use crate::runtime::ImageEvent;
+        let mut frames = HashMap::new();
+        let Some(world) = self.world.as_mut() else { return frames };
+        let mut recycled = Vec::new();
+        for event in events {
+            let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
+            let Some(record) = self.images.record_update(
+                vm, resources, world, image, &fields, &mut recycled,
+            ) else { continue };
+            for (conn, held) in self.images.held.iter_mut() {
+                let Some(slot) = held.images.iter_mut().find(|i| i.object == image) else { continue };
+                *slot = record.clone();
+                frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
+            }
+        }
+        for appid in recycled {
+            self.invalidate_appid(appid);
+        }
+        frames
     }
 
     /// Install a fresh generated `client.screen` snapshot for one connection.
@@ -3236,12 +3402,18 @@ impl Server {
     /// otherwise. Unlike a normal map record, the latter keeps a movable's pixel
     /// offsets in the appearance, as DD's effective appearance does. Turfs, areas,
     /// `client.color` and filters are not covered.
-    pub fn send_animations(&mut self, vm: &Vm<'_>, updates: Vec<crate::runtime::animate::AnimUpdate>) {
+    pub fn send_animations(
+        &mut self,
+        vm: &Vm<'_>,
+        updates: Vec<crate::runtime::animate::AnimUpdate>,
+        image_updates: &HashMap<u64, Vec<(u64, super::images::WireImage)>>,
+    ) {
         use super::animate::{AnimInput, AnimStepInput, WireAnimStep};
         // DD builds a step's start from the active tick value, but sends the frame
         // with the previous tick's time (byond-re `FUN_10228e90` and
         // `ServerSendAnimateMsg`), so a step made this tick has a 0.5 delay here.
-        let send_time = vm.world.time.get() - f64::from(vm.world.tick_lag.get());
+        let now = vm.world.time.get();
+        let send_time = now - f64::from(vm.world.tick_lag.get());
         let config = Arc::clone(&self.config);
         let mut inputs = Vec::with_capacity(updates.len());
         // Overlay ids interning recycled while step bodies were built.
@@ -3318,6 +3490,7 @@ impl Server {
                         command: step.command.clone(),
                         slice: 0.0,
                     },
+                    retain_until: step.end,
                 }).collect()
             } else {
                 Vec::new()
@@ -3327,18 +3500,37 @@ impl Server {
         for id in fresh {
             self.invalidate_appid(id);
         }
-        self.send_animation_frames(inputs, send_time);
+        self.send_animation_frames_with(inputs, send_time, now, image_updates);
     }
 
-    /// The VM-free half of `send_animations`: intern the new steps' bodies, keep the
-    /// ids per object, and send one frame per animate() call that added steps. A
-    /// step already sent keeps its ids (by `uid`); ids of steps that left the list
-    /// are released after the new ones are interned. An interned id that was
-    /// recycled from another body is invalidated on every connection first, so
-    /// `ensure_appid` sends its new body. `send_time` is DD's previous tick value.
+    /// The VM-free half of `send_animations`, without image writes to interleave.
+    #[cfg(test)]
     pub(crate) fn send_animation_frames(&mut self, inputs: Vec<super::animate::AnimInput>, send_time: f64) {
+        self.send_animation_frames_with(inputs, send_time, send_time, &HashMap::new());
+    }
+
+    /// Intern the new steps' bodies, keep the ids per object, and send one frame
+    /// per animate() call that added steps. A step already sent keeps its ids (by
+    /// `uid`); a step retired by a new sequence keeps its ids until its animation
+    /// would have finished, so an old look is not rebound while a client is still
+    /// fading it. Image modifies queued for a call are sent just before that
+    /// call's frame, not before the whole object's batch.
+    pub(crate) fn send_animation_frames_with(
+        &mut self,
+        inputs: Vec<super::animate::AnimInput>,
+        send_time: f64,
+        now: f64,
+        image_updates: &HashMap<u64, Vec<(u64, super::images::WireImage)>>,
+    ) {
         use super::animate::CachedAnimStep;
         let mut sent = HashSet::new();
+        let mut updated_calls = HashSet::new();
+        // Frames from different objects are built in object order, but DD sent
+        // them in the order their animate() calls ran.
+        let mut outgoing: Vec<(u64, u32, AnimFrame)> = Vec::new();
+        if let Some(world) = self.world.as_mut() {
+            self.animations.prune(world, now);
+        }
         for input in inputs {
             let Some(world) = self.world.as_mut() else { return };
             let object = input.object;
@@ -3380,16 +3572,14 @@ impl Server {
                     call_id: s.call_id,
                     continued: s.continued,
                     step,
+                    retain_until: s.retain_until,
                 };
                 steps.push(cached.clone());
                 if fresh {
                     added.push(cached);
                 }
             }
-            for gone in old.into_values() {
-                world.release_appearance(gone.step.from);
-                world.release_appearance(gone.step.to);
-            }
+            self.animations.retire(old.into_values());
             for id in recycled {
                 self.invalidate_appid(id);
             }
@@ -3418,10 +3608,30 @@ impl Server {
                     }
                     frames
                 };
-                self.send_animation_to_clients(object, &frames, send_time, None);
+                for frame in frames {
+                    outgoing.push((frame.call_id, object, frame));
+                }
             }
             self.animations.put(object, steps);
         }
+        outgoing.sort_by_key(|&(order, _, _)| order);
+        for (order, object, frame) in outgoing {
+            // DD interleaves each call's look change with that call's frame:
+            // the alpha 0 reset for a fade-out follows the stay step, not
+            // every modify ahead of every frame. Sending whole batches by type
+            // makes the client apply alpha 0 before the fade-in step it was
+            // meant to start from.
+            self.flush_image_frames_through(order);
+            self.send_image_modifies_for_calls(
+                std::slice::from_ref(&frame), image_updates, &mut updated_calls,
+            );
+            self.send_animation_to_clients(
+                object, std::slice::from_ref(&frame), send_time, None,
+            );
+        }
+        // New holders need their image creates before the cached list replay;
+        // sends the remaining image frames at the end of this VM pass.
+        self.flush_image_frames();
         // Objects a client started holding since the last call get their current list.
         for idx in 0..self.clients.len() {
             let pending = std::mem::take(&mut self.clients[idx].anim_pending);
@@ -3430,12 +3640,41 @@ impl Server {
                     continue;
                 }
                 let Some(steps) = self.animations.steps(object) else { continue };
-                let frames = vec![AnimFrame {
+                // DD's animation sender walks the whole cached chain into one
+                // 0x00f0 (101dffe0). A client entering view must receive a
+                // looping step and its continuation together: splitting them
+                // into fresh frames would make the continuation a new sequence
+                // and break TG's status-display marquee.
+                let frame = AnimFrame {
                     call_id: steps[0].call_id,
                     continued: false,
-                    steps: steps.iter().map(|s| s.step.clone()).collect(),
-                }];
-                self.send_animation_to_clients(object, &frames, send_time, Some(idx));
+                    steps: steps.iter().map(|cached| cached.step.clone()).collect(),
+                };
+                self.send_animation_to_clients(object, &[frame], send_time, Some(idx));
+            }
+        }
+    }
+
+    /// Send the image modify frames recorded for these animation calls, just
+    /// before each call's `0x00f0`. Each call is sent once even when it produced
+    /// frames for more than one object.
+    fn send_image_modifies_for_calls(
+        &mut self,
+        frames: &[AnimFrame],
+        updates: &HashMap<u64, Vec<(u64, super::images::WireImage)>>,
+        sent: &mut HashSet<u64>,
+    ) {
+        use super::images::S2C_IMAGE_MODIFY;
+        let Some(world) = self.world.as_ref() else { return };
+        for call_id in frames.iter().map(|frame| frame.call_id) {
+            if !sent.insert(call_id) {
+                continue;
+            }
+            let Some(frames) = updates.get(&call_id) else { continue };
+            for &(conn, ref image) in frames {
+                let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == conn) else { continue };
+                client.ensure_appid(world, image.appid);
+                client.send(S2C_IMAGE_MODIFY, &image.body());
             }
         }
     }
@@ -3668,6 +3907,33 @@ impl Server {
         if delivered {
             self.winget_sent.retain(|&(id, _)| id != req);
             self.winget_sent.push((req, Instant::now()));
+        }
+    }
+
+    /// s2c 0x00fc `client.MeasureText()` query. Only the connection that owns
+    /// the parked `/client` sees the question. Its answer resumes the VM task
+    /// through the ordinary prompt queue. A client that is gone before the
+    /// query goes out gets DD's old-client result, the empty string, so the
+    /// parked proc cannot wait forever.
+    pub fn send_measure_text_query(&mut self, client: u32, text: &str, style: &str, width: u16, req: u32) {
+        self.prompts.insert(req, PromptRegistration {
+            client,
+            choices: Vec::new(),
+        });
+        let body = measure_text_query(text, style, width, req);
+        let mut delivered = false;
+        for c in &mut self.clients {
+            if c.phase == Phase::Active && c.vm_client == Some(client) {
+                c.send(S2C_MEASURE_TEXT, &body);
+                delivered = true;
+            }
+        }
+        if !delivered {
+            self.prompts.remove(&req);
+            self.prompt_replies.push(PromptReply {
+                id: req,
+                answer: PromptAnswer::Text(String::new()),
+            });
         }
     }
 
@@ -4826,13 +5092,22 @@ impl Server {
                     }
                 }
             }
-            0x00fc => {
-                // The client's MeasureText answer, `[w u16][h u16][id u32]`. DD
-                // resolves the pending request with that id and ends the link
-                // for an id it never asked about. rustyond still estimates
-                // MeasureText server-side and sends no queries, so every id is
-                // unknown.
-                return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
+            C2S_MEASURE_TEXT => {
+                // [w u16][h u16][id u32]. DD resumes the parked proc with
+                // "<w>x<h>", or null for ffff/ffff, and ends the link for an id
+                // it never asked about.
+                if let Some(reply) = parse_measure_reply(body) {
+                    let owner = self.clients[idx].vm_client;
+                    if self.prompts.get(&reply.id)
+                        .is_some_and(|p| owner.is_some_and(|client| client == p.client))
+                    {
+                        self.clients[idx].log(format!("measure answer id={} {:?}", reply.id, reply.answer));
+                        self.prompts.remove(&reply.id);
+                        self.prompt_replies.push(reply);
+                    } else {
+                        return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
+                    }
+                }
             }
             C2S_POLL_MOBS => self.answer_poll(idx, Table::Mob, body),
             C2S_POLL_OBJS => self.answer_poll(idx, Table::Obj, body),
@@ -6065,6 +6340,9 @@ mod tests {
                     from: 0xffff, to: 0xffff, time: 5.0, loops: 1, easing: 0, flags: 0,
                     start: 10.0, seq: uid as u16, tag: 0, command: None, slice: 0.0,
                 },
+                // These synthetic steps are already over, so their looks may
+                // be recycled as the animation tests expect.
+                retain_until: 0.0,
             }).collect(),
             send: true,
         }
@@ -6235,6 +6513,177 @@ mod tests {
     }
 
     #[test]
+    fn animate_image_modify_is_sent_before_its_calls_frame() {
+        use super::super::animate::S2C_ANIMATE;
+        use super::super::images::{WireImage, S2C_IMAGE_MODIFY};
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let world = server.world.as_mut().unwrap();
+        let (reference, key) = world.refs.ensure(Table::Obj, 954);
+        world.objects.insert(WireObject { pixel: [0; 4], object_id: 954, appid: 3,
+            x: 6, y: 5, z: 0, dir: 2, kind: 0x09, reference, key });
+        server.changed_objects.push(954);
+        server.flush_object_deltas();
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_INVIEW);
+        let (appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x55]);
+        let mut updates = HashMap::new();
+        updates.insert(77u64, vec![(conn, WireImage {
+            object: 954, image_id: 12, appid, loc_kind: 7, loc_id: 0, vis: Vec::new(),
+        })]);
+        let calls = [(1, 77, false, b"F".as_slice(), b"G".as_slice())];
+        server.send_animation_frames_with(
+            vec![anim_input_calls(954, &calls)], 9.5, 10.0, &updates,
+        );
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_ANIMATE);
+        let types: Vec<u16> = frames.iter().map(|(typ, _)| *typ).collect();
+        let modify = types.iter().position(|&typ| typ == S2C_IMAGE_MODIFY).unwrap();
+        let animate = types.iter().position(|&typ| typ == S2C_ANIMATE).unwrap();
+        assert!(modify < animate, "the look must change before the fade starts: {types:?}");
+    }
+
+    #[test]
+    fn animate_image_modifies_are_interleaved_per_call() {
+        use super::super::animate::S2C_ANIMATE;
+        use super::super::images::{WireImage, S2C_IMAGE_MODIFY};
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let world = server.world.as_mut().unwrap();
+        let (reference, key) = world.refs.ensure(Table::Obj, 954);
+        world.objects.insert(WireObject { pixel: [0; 4], object_id: 954, appid: 3,
+            x: 6, y: 5, z: 0, dir: 2, kind: 0x09, reference, key });
+        server.changed_objects.push(954);
+        server.flush_object_deltas();
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_INVIEW);
+        let (app1, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x55]);
+        let (app2, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x66]);
+        let mut updates = HashMap::new();
+        updates.insert(77u64, vec![(conn, WireImage {
+            object: 954, image_id: 12, appid: app1, loc_kind: 7, loc_id: 0, vis: Vec::new(),
+        })]);
+        updates.insert(78u64, vec![(conn, WireImage {
+            object: 954, image_id: 12, appid: app2, loc_kind: 7, loc_id: 0, vis: Vec::new(),
+        })]);
+        let calls = [
+            (1, 77, false, b"F".as_slice(), b"G".as_slice()),
+            (2, 78, false, b"G".as_slice(), b"H".as_slice()),
+        ];
+        server.send_animation_frames_with(
+            vec![anim_input_calls(954, &calls)], 9.5, 10.0, &updates,
+        );
+        server.poll(Duration::ZERO).unwrap();
+        let first = a.read_until(S2C_ANIMATE);
+        let second = a.read_until(S2C_ANIMATE);
+        let types: Vec<u16> = first.into_iter().chain(second).map(|(typ, _)| typ)
+            .filter(|typ| *typ == S2C_IMAGE_MODIFY || *typ == S2C_ANIMATE)
+            .collect();
+        assert_eq!(types, vec![
+            S2C_IMAGE_MODIFY, S2C_ANIMATE, S2C_IMAGE_MODIFY, S2C_ANIMATE,
+        ], "each look change must precede its own call's frame: {types:?}");
+    }
+
+    #[test]
+    fn image_change_refreshes_empty_obj_and_mob_tables() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+
+        server.send_map_table_refresh(HashSet::from([conn]));
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_WORLDSTATE);
+        let n = frames.len();
+        assert!(n >= 2, "expected the refresh pair: {frames:?}");
+        assert_eq!(frames[n - 2].0, S2C_INVIEW);
+        assert_eq!(frames[n - 2].1.as_slice(), &super::EMPTY_TABLE_BODY);
+        assert_eq!(frames[n - 1].0, S2C_WORLDSTATE);
+        assert_eq!(frames[n - 1].1.as_slice(), &super::EMPTY_TABLE_BODY);
+    }
+
+    #[test]
+    fn newer_image_create_waits_for_older_animation_frame() {
+        use super::super::animate::S2C_ANIMATE;
+        use super::super::images::{Out, WireImage, S2C_IMAGE_CREATE};
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let world = server.world.as_mut().unwrap();
+        let (reference, key) = world.refs.ensure(Table::Obj, 954);
+        world.objects.insert(WireObject { pixel: [0; 4], object_id: 954, appid: 3,
+            x: 6, y: 5, z: 0, dir: 2, kind: 0x09, reference, key });
+        server.changed_objects.push(954);
+        server.flush_object_deltas();
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_INVIEW);
+        let (appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x77]);
+        server.pending_image_frames.push(super::PendingImageFrame {
+            order: 20,
+            conn,
+            frame: Out::Create { image: WireImage {
+                object: 955, image_id: 13, appid, loc_kind: 7, loc_id: 0, vis: Vec::new(),
+            }, flush: Vec::new() },
+        });
+        let calls = [(1, 10, false, b"F".as_slice(), b"G".as_slice())];
+        server.send_animation_frames_with(
+            vec![anim_input_calls(954, &calls)], 9.5, 10.0, &HashMap::new(),
+        );
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_IMAGE_CREATE);
+        let types: Vec<u16> = frames.iter().map(|(typ, _)| *typ)
+            .filter(|typ| *typ == S2C_ANIMATE || *typ == S2C_IMAGE_CREATE)
+            .collect();
+        assert_eq!(types, vec![S2C_ANIMATE, S2C_IMAGE_CREATE],
+            "an older fade must reach the client before a newer image: {types:?}");
+    }
+
+    #[test]
     fn animate_frames_follow_each_call_and_tick_delay() {
         use super::super::animate::S2C_ANIMATE;
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
@@ -6283,6 +6732,35 @@ mod tests {
             assert_eq!(u16::from_le_bytes([body[12], body[13]]), 1, "one step per call");
             assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), 0.5);
         }
+        assert!(a.nothing_pending());
+
+        // A client that starts holding an already-animated object gets the whole
+        // cached list in one fresh frame, as DD's animation sender does. TG's
+        // status-display marquee needs its looping step and zero-time
+        // continuation to arrive in the same frame.
+        let world = server.world.as_mut().unwrap();
+        let (late_ref, _) = world.refs.ensure(Table::Obj, 953);
+        world.objects.insert(WireObject { pixel: [0; 4], object_id: 953, appid: 3,
+            x: 200, y: 5, z: 0, dir: 2, kind: 0x09, reference: late_ref, key: 1 });
+        let late_calls = [(20, 30, false, b"U".as_slice(), b"V".as_slice()),
+                          (21, 31, true, b"V".as_slice(), b"W".as_slice())];
+        server.send_animation_frames(vec![anim_input_calls(953, &late_calls)], 9.5);
+        server.poll(Duration::ZERO).unwrap();
+        assert!(a.nothing_pending(), "nobody holds the replayed object yet");
+        server.world.as_mut().unwrap().objects.update(953, |o| o.x = 7);
+        server.changed_objects.push(953);
+        server.flush_object_deltas();
+        server.send_animation_frames(Vec::new(), 12.0);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_ANIMATE);
+        let body = &frames.iter().rev()
+            .find(|(typ, _)| *typ == S2C_ANIMATE)
+            .expect("a replay frame")
+            .1;
+        assert_eq!(&body[1..5], &late_ref.to_le_bytes());
+        assert_eq!(body[11], 1, "the cached list is replayed fresh");
+        assert_eq!(u16::from_le_bytes([body[12], body[13]]), 2,
+            "all cached steps are in one frame");
         assert!(a.nothing_pending());
     }
 

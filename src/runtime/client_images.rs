@@ -19,18 +19,27 @@
 //! layer replays them in order after VM work (`src/net/images.rs`).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::state::*;
 
 /// One change dd.exe sends to a client, in the order the VM made them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum ImageEvent {
-    /// `image` entered `client`'s list (dd.exe sends `0x0033`).
-    Add { client: u32, image: u32 },
+    /// `image` entered `client`'s list (dd.exe sends `0x0033`). The field
+    /// snapshot is its look at that moment: animate() can change the live
+    /// object before the network pass sends the create frame.
+    Add { client: u32, image: u32, fields: Rc<Fields>, order: u64 },
     /// `image` left `client`'s list (dd.exe queues it for `0x0034`).
-    Remove { client: u32, image: u32 },
+    Remove { client: u32, image: u32, order: u64 },
     /// `image`'s appearance or loc changed (`0x0035` to every client holding it).
-    Update { image: u32 },
+    /// The field snapshot is the look at the moment of the write, not the live
+    /// object at the network pass: a later `animate()` call has already changed
+    /// those fields. `call_id` is nonzero when animate() made the write, so the
+    /// net layer can send the modify immediately before that call's `0x00f0`.
+    /// `order` comes from the same VM counter as the animate() call id, so adds
+    /// and animation frames can be sent in the order the VM made them.
+    Update { image: u32, fields: Rc<Fields>, call_id: u64, order: u64 },
 }
 
 /// The clients' `images` lists and the changes waiting for the net layer.
@@ -89,13 +98,51 @@ impl<'a> Vm<'a> {
         self.client_images.borrow().by_client.get(&client).copied()
     }
 
-    /// Hand the recorded changes to the net layer, oldest first.
-    pub(crate) fn take_image_events(&self) -> Vec<ImageEvent> {
-        std::mem::take(&mut self.client_images.borrow_mut().events)
+    /// Take only ordinary writes. An image write made by animate() is held back
+    /// for the animation flush, which sends its `0x0035` before that call's
+    /// `0x00f0` instead of before every animation frame.
+    pub(crate) fn take_plain_image_events(&self) -> Vec<ImageEvent> {
+        self.take_image_events_where(|event| !matches!(event,
+            ImageEvent::Update { call_id, .. } if *call_id != 0))
     }
 
-    fn push_image_event(&self, event: ImageEvent) {
+    /// Take only the image writes made by animate(), in call order.
+    pub(crate) fn take_animate_image_events(&self) -> Vec<ImageEvent> {
+        self.take_image_events_where(|event| matches!(event,
+            ImageEvent::Update { call_id, .. } if *call_id != 0))
+    }
+
+    fn take_image_events_where(&self, keep: impl Fn(&ImageEvent) -> bool) -> Vec<ImageEvent> {
+        let events = std::mem::take(&mut self.client_images.borrow_mut().events);
+        let mut kept = Vec::new();
+        let mut deferred = Vec::new();
+        for event in events {
+            if keep(&event) {
+                kept.push(event);
+            } else {
+                deferred.push(event);
+            }
+        }
+        self.client_images.borrow_mut().events.extend(deferred);
+        kept
+    }
+
+    pub(crate) fn push_image_event(&self, event: ImageEvent) {
         self.client_images.borrow_mut().events.push(event);
+    }
+
+    /// Record the look an image write left behind. animate() uses this once per
+    /// call instead of letting each var write push its own mid-call snapshot.
+    pub(crate) fn record_image_update(&self, image: u32, fields: Fields, call_id: u64) {
+        // An animate() write belongs to the call's order; an ordinary write gets
+        // the next order when the VM performs it.
+        let order = if call_id == 0 { next_vm_order() } else { call_id };
+        self.push_image_event(ImageEvent::Update {
+            image,
+            fields: Rc::new(fields),
+            call_id,
+            order,
+        });
     }
 
     /// A value `client.images` accepts: an object of `/image` or a subtype. A
@@ -151,7 +198,12 @@ impl<'a> Vm<'a> {
             let lists = f.lists();
             if !lists.contains(list, item) {
                 lists.append(list, &[item], &[]);
-                self.push_image_event(ImageEvent::Add { client, image: item.data });
+                self.push_image_event(ImageEvent::Add {
+                    client,
+                    image: item.data,
+                    fields: Rc::new(self.fields_of(item.data)),
+                    order: next_vm_order(),
+                });
             }
         }
         Ok(())
@@ -174,7 +226,11 @@ impl<'a> Vm<'a> {
         let items = lists.items(list);
         let Some(at) = items.iter().position(|v| *v == item) else { return false };
         lists.cut(list, at..at + 1);
-        self.push_image_event(ImageEvent::Remove { client, image: item.data });
+        self.push_image_event(ImageEvent::Remove {
+            client,
+            image: item.data,
+            order: next_vm_order(),
+        });
         true
     }
 
@@ -293,7 +349,7 @@ impl<'a> Vm<'a> {
                     if let Some(slot) = f.objects.borrow_mut().get_mut(item.data as usize) {
                         slot.fields.insert(loc_id, Val::null());
                     }
-                    self.push_image_event(ImageEvent::Update { image: item.data });
+                    self.record_image_update(item.data, self.fields_of(item.data), 0);
                 }
             }
         }
@@ -323,7 +379,13 @@ impl<'a> Vm<'a> {
         let after = f.objects.borrow().get(write.image as usize).and_then(|slot| slot.fields.get(&write.field).copied());
         let changed = after != write.before || write.before.is_some_and(|v| v.tag == 0x28);
         if changed {
-            self.push_image_event(ImageEvent::Update { image: write.image });
+            // animate() records one snapshot for the whole call after its writes.
+            // Skipping the per-var events here keeps a multi-var call from sending
+            // several 0x0035 frames with intermediate looks.
+            if crate::runtime::animate::in_animate_write() {
+                return;
+            }
+            self.record_image_update(write.image, self.fields_of(write.image), 0);
         }
     }
 

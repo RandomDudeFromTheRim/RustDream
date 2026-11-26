@@ -4276,14 +4276,19 @@ impl<'a> Vm<'a> {
                     } else {
                         None
                     };
-                    let r = if let Some(list) = image_list {
+                    if let Some(list) = image_list {
+                        // dd.exe's special list mutates in place. The generic
+                        // assign below would call `assign_client_images`, cutting
+                        // the whole list and re-adding it: `images |= message`
+                        // becomes Add, Remove, Add and re-creates an old message.
                         if op == 0x46 {
                             self.client_images_remove(f, list, b);
                         } else {
                             self.client_images_add(f, list, b)?;
                         }
-                        a
-                    } else if op == 0x45 {
+                        continue;
+                    }
+                    let r = if op == 0x45 {
                         self.dm_add_inplace(f, a, b)
                     } else if op == 0x46 {
                         self.dm_sub_inplace(f, a, b)
