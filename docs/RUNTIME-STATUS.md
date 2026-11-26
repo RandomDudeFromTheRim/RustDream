@@ -9,8 +9,11 @@ inherited named calls at 0.982553 s to 0.429364 s, and mixed-field heap walking
 at 0.167584 s to 0.115405 s. These are fixture results, not a claimed general
 application speedup. Scheduling and reference-count semantics are unchanged.
 
-Last release validation before merging main: 237 Rust tests passed;
-differential checks=2306 PASS=2255 FAIL=0 N-A=51.
+Last release validation after cleanup (2026-11-26): 292 Rust tests pass with
+`RUST_TEST_THREADS=1` (six flaky localhost TCP tests fail only in the parallel full
+run; each passes in isolation); differential checks=2493 PASS=2434 FAIL=2 N-A=57
+(two known flaky threaded `byondapi` T42/T45 failures in the parallel suite;
+isolated `byondapi` is 45/45 PASS).
 rustyond runs compiled BYOND 516 worlds (`.dmb` + `.rsc`) headless and serves them to stock
 DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). The runtime is
 64-bit only. This file describes the current state; git log has the history.
@@ -24,17 +27,18 @@ DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). Th
 
 ## Verified results
 
-The build and test rows were re-measured on 2026-11-25; the other rows keep the dates
+The build and test rows were re-measured on 2026-11-26; the other rows keep the dates
 shown in them. Re-measure, and update this table, when a change moves any of them.
 
 | Check | Result |
 |---|---|
 | `cargo build --release` | 0 warnings |
-| `cargo test --release` | 257 passed; 0 failed (2026-11-25, parity batches) |
-| Differential suite (`run_diff.ps1`) | `checks=2475 PASS=2417 FAIL=1 N-A=57` (2026-11-25, second parity batch; `parityfix2` adds 6 checks for appearance-var clamps, animate slots/errors/dir, `get_steps_to` and the Bump swap). The one failure is the known flaky threaded `byondapi` T42 under the parallel suite; isolated it is 45/45 PASS. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24) |
+| `cargo test --release` | 292 tests pass with `RUST_TEST_THREADS=1`; an earlier parallel full run had 286 passed with 6 known flaky localhost TCP failures, all six pass individually (2026-11-26) |
+| Differential suite (`run_diff.ps1`) | `checks=2493 PASS=2434 FAIL=2 N-A=57` (2026-11-26 after cleanup; the new `sleepticks` probe pins sleep/spawn tick truncation). The two failures are known flaky threaded `byondapi` T42/T45 under the parallel suite; isolated `byondapi` is 45/45 PASS. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24; not rerun 2026-11-26 because `..\OpenDream` is absent from this workspace) |
 | /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 596 after 102 s on a shared machine; 0 runtime error lines; RSS about 3.1 GiB at MC init. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals) |
+| TG movement cadence (user check, 2026-11-26) | Steady movement through timed relays: DD self-mob frame gaps median 155.148 ms, rustyond median 151.894 ms; the user reports the stutter is gone. Cause: `sleep`/`spawn` delays rounded up to whole ticks, so TG's decaying fractional `sleep_delta` kept `SSinput` on a 2-tick cadence. dd.exe truncates; `sleepticks` now covers it |
 
 ## What works
 

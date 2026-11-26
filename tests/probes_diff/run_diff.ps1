@@ -122,6 +122,10 @@ $seqSpecs = @{
         'sleep_time' = @('measure', 'read_measurement', 'read_measurement', 'read_measurement')
         'sleep_order' = @('so_go', 'so_get', 'so_get', 'so_get', 'so_get')
     }
+    'sleepticks' = @{
+        't1' = @('st_go', 't1', 't1', 't1', 't1')
+        't2' = @('sp_go', 't2', 't2', 't2', 't2')
+    }
 }
 
 $results = [System.Collections.Generic.List[object]]::new()

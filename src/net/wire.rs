@@ -5093,6 +5093,28 @@ mod tests {
     }
 
     #[test]
+    fn direction_only_worldstate_is_a_compact_self_record() {
+        let world = capture_world();
+        let me = world.preview_self();
+        let body = world.worldstate_for_live_eye_mode(
+            4, 5, 0, DIR_EAST, false, world.viewport(), &world.eye_state(), me,
+            &VisionDelta::default(), 77, SelfRecordMode::Full, 0, 0,
+        );
+        // A turn in place carries no axes, eye block, origin or vision change:
+        // flags 0x01, then the object arrays with the new dir byte.
+        assert_eq!(body[0], 0x01);
+        assert_eq!(body[1], 0, "new array");
+        assert_eq!(body[2], 1, "positioned self record");
+        assert_eq!(&body[3..7], &me.reference.to_le_bytes());
+        assert_eq!(&body[7..9], &me.key.to_le_bytes());
+        assert_eq!(&body[9..11], &4u16.to_le_bytes());
+        assert_eq!(&body[11..13], &5u16.to_le_bytes());
+        assert_eq!(&body[13..15], &0u16.to_le_bytes());
+        assert_eq!(body[26], 1, "dir array");
+        assert_eq!(body[33], DIR_EAST);
+    }
+
+    #[test]
     fn compact_worldstate_frames_keep_the_explicit_eye_descriptor() {
         let world = capture_world();
         let view = world.viewport();

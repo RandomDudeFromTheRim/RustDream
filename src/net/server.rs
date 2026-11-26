@@ -1479,6 +1479,31 @@ fn vm_dir(vm: &Vm<'_>, object: u32) -> Option<u8> {
         .map(|v| v.as_f32() as u8)
 }
 
+/// The facing a movement frame publishes.
+///
+/// TG's `atom/movable/Move()` reduces a diagonal request to cardinal `step()`
+/// calls, and a failed second half calls `setDir()` with the cardinal first
+/// step. The VM result is what DD serializes; the input or coordinate-derived
+/// direction would make DreamSeeker turn diagonally, then the tick's view sync
+/// would turn it back with a second, same-tile `0x0007`.
+pub(crate) fn published_move_dir(vm: &Vm<'_>, object: u32, fallback: u8) -> u8 {
+    choose_published_dir(vm_dir(vm, object), fallback)
+}
+
+fn choose_published_dir(vm_dir: Option<u8>, fallback: u8) -> u8 {
+    vm_dir.filter(|dir| *dir != 0).unwrap_or(fallback)
+}
+
+/// Whether the only visible difference from the last sent view is `dir`.
+///
+/// TG's diagonal move can split into two cardinal steps, then call `setDir()`
+/// when the second step fails. That turn changes the mob's facing without a new
+/// turf, so `resync_view` must send a compact `0x0007` self record instead of
+/// treating it as a reason to rebuild the viewport and map cache.
+fn only_dir_changed(sent: &ClientView, view: &ClientView) -> bool {
+    sent.dir != view.dir && ClientView { dir: sent.dir, ..view.clone() } == *sent
+}
+
 /// One stat-panel value in DD's `0x006a` value grammar: `[06][text\0]`,
 /// `[2a][f32]`, `[01][turf][appid]`, `[02|03][ref][key u16][appid]`,
 /// `[0f][u16 n][values]`, else `[00]`. An atom's appearance is sent first.
@@ -2720,6 +2745,32 @@ impl Server {
         if !c.sent_refresh {
             return true;
         }
+        // A turn in place is not a viewport change. Matching DD, the new
+        // facing goes out as a small `0x0007` self record; the map cache and
+        // grids a real recentre needs would only add a visible refresh pause.
+        let dir_only = c.view_sent.as_ref().is_some_and(|sent| only_dir_changed(sent, view));
+        if dir_only {
+            let eye = view.eye_state;
+            let eye_mob = view.mob;
+            let eye_atom = view.eye;
+            let sent = view.clone();
+            let delta = c.take_vision(&eye, Some(prev_position));
+            let self_appid = c.self_appearance_appid(Some(world), eye_mob, dir);
+            c.ensure_appid(world, self_appid);
+            let (record, mode) = c.take_self_record(Some(world), eye_mob, eye_atom);
+            c.send(
+                S2C_WORLDSTATE,
+                &world.worldstate_for_live_eye_mode(
+                    x, y, z, dir, false, viewport, &eye, record, &delta, self_appid,
+                    mode, eye_mob, eye_atom,
+                ),
+            );
+            c.view_sent = Some(sent);
+            if wire_log_enabled() {
+                c.log(format!("direction-only update mob={eye_mob} dir={dir} at ({x},{y},{z})"));
+            }
+            return true;
+        }
         // DD diffs the vision fields every map tick: a change with the eye
         // still in place goes out alone, in a `0x0007` without an eye block.
         let only_vision = c.view_sent.as_ref().is_some_and(|sent| {
@@ -3253,10 +3304,14 @@ impl Server {
         // came from a VM verb (TG's keyDown/keyUp -> keyLoop -> `mob.Move()`)
         // rather than the built-in arrow keys. It needs the animated movement
         // frames; only jumps and coalesced multi-tile moves are teleports.
-        let (Some(to), Some(dir)) = (to, moved_step_dir(vm, from, to)) else {
+        let (Some(to), Some(step_dir)) = (to, moved_step_dir(vm, from, to)) else {
             self.apply_teleport_mutation(vm, id);
             return;
         };
+        // TG's verb-driven Move() can end on a cardinal facing after a diagonal
+        // journal entry. Publish the VM result so the tick's resync has no
+        // direction left to correct with a second same-tile worldstate.
+        let dir = published_move_dir(vm, id, step_dir);
         let connections: Vec<u64> = self.clients.iter()
             .filter(|c| c.sent_refresh && c.self_mob == Some(id))
             .map(|c| c.conn_id)
@@ -5306,6 +5361,44 @@ mod tests {
                 Err(e) => panic!("handshake read failed: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn published_dir_prefers_the_vm_result_over_a_step_fallback() {
+        // TG's diagonal Move() splits into cardinal steps; the journal's
+        // diagonal delta must not become the sprite facing in a worldstate.
+        assert_eq!(choose_published_dir(Some(8), 10), 8);
+        assert_eq!(choose_published_dir(Some(4), 6), 4);
+        // Worlds that leave `dir` unset still get the coordinate-derived step.
+        assert_eq!(choose_published_dir(None, 10), 10);
+        assert_eq!(choose_published_dir(Some(0), 10), 10);
+    }
+
+    #[test]
+    fn only_dir_changed_requires_everything_else_to_match() {
+        let viewport = Viewport::from_view(15, 15);
+        let sent = ClientView::from_viewport(900, 5, 6, 0, 1, viewport);
+        assert!(!only_dir_changed(&sent, &sent), "an unchanged view is not a turn");
+
+        let mut turned = sent.clone();
+        turned.dir = 4;
+        assert!(only_dir_changed(&sent, &turned));
+
+        let mut moved = turned.clone();
+        moved.x = 6;
+        assert!(!only_dir_changed(&sent, &moved));
+
+        let mut rebind = turned.clone();
+        rebind.mob = 901;
+        assert!(!only_dir_changed(&sent, &rebind));
+
+        let mut vision = turned.clone();
+        vision.eye_state.glide_size = 2.0;
+        assert!(!only_dir_changed(&sent, &vision));
+
+        let mut zoomed = turned;
+        zoomed.set_viewport(Viewport::from_view(11, 11));
+        assert!(!only_dir_changed(&sent, &zoomed));
     }
 
     #[test]

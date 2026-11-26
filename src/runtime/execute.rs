@@ -1178,7 +1178,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0da => {
                     let seed = stack.pop().unwrap_or(Val::null());
-                    *self.rng.borrow_mut() = super::pure::MtRand::new(float_tos4c(seed.as_f32()) as u32);
+                    *self.rng.borrow_mut() = super::pure::MtRand::new(trunc_to_i32(seed.as_f32()) as u32);
                 }
                 0x0e => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -1602,37 +1602,34 @@ impl<'a> Vm<'a> {
                 }
                 0x23 => {
                     // rand(L, H): convert low first, then convert the 24-bit draw
-                    // scaled by (high + 1 - low); both use FloatTos4c.
+                    // scaled by (high + 1 - low); both truncate toward zero.
                     let hi = stack.pop().unwrap_or(Val::null()).as_f32();
                     let lo = stack.pop().unwrap_or(Val::null()).as_f32();
                     let r = (self.rng.borrow_mut().next_u32() >> 8) as f32 / 16_777_216.0;
-                    let low = float_tos4c(lo);
-                    let offset = float_tos4c(r * ((hi + 1.0) - lo));
+                    let low = trunc_to_i32(lo);
+                    let offset = trunc_to_i32(r * ((hi + 1.0) - lo));
                     stack.push(Val::num((low + offset) as f32));
                 }
                 0x24 => {
                     let raw = stack.pop().unwrap_or(Val::null()).as_f32();
-                    // FloatTos4c(NaN) clamps to zero in dd.exe, so this zero-wakes too.
+                    // A NaN delay truncates to zero, so this zero-wakes too.
                     let nan = raw.is_nan();
                     // A negative sleep is a backlog check: -5 < n < 0 yields only
-                    // when dd.exe's timer-lateness probe says pending timers are
-                    // more than 500 ms overdue; n <= -5 never yields. This is a
-                    // separate signal from `world.tick_usage`: a tick can run past
-                    // 100% without any timer being that late. (OPCODES 0x024;
-                    // byond-re TimeLib::Backlogged 0x1028c0d0.)
+                    // when pending timers are more than 500 ms overdue; n <= -5
+                    // never yields. This is a separate signal from
+                    // `world.tick_usage`: a tick can run past 100% without any
+                    // timer being that late.
                     let backlogged = !nan && raw < 0.0 && raw > -5.0 && self.world.backlogged();
                     if raw < 0.0 && !backlogged && !nan {
                         continue;
                     }
-                    // dd.exe passes the negative delay to the sleep helper, which
-                    // clamps it to zero and leaves the wake count at zero for
-                    // modern DMBs: a backlogged sleep(-1) is a zero wake, like
-                    // sleep(0), not a full tick. (byond-re 0x101771f0.)
+                    // A negative or backlogged delay leaves the wake count at
+                    // zero, like sleep(0), instead of consuming a full tick.
                     let (d, ticks) = if nan || raw == 0.0 || backlogged {
                         (0.0, 0)
                     } else {
                         let d = raw;
-                        (d, ((d / self.world.tick_lag.get()).ceil() as u64).max(1))
+                        (d, wake_ticks_for_delay(d, self.world.tick_lag.get()))
                     };
                     let wake = self.now.get() + ticks;
                     self.audit_master_sleep(here, d, wake);
@@ -1674,7 +1671,7 @@ impl<'a> Vm<'a> {
                             self.report_frame_error(self.cur_proc.get(), &spawned, &error);
                         }
                     } else {
-                        let ticks = (delay / self.world.tick_lag.get()).ceil() as u64;
+                        let ticks = wake_ticks_for_delay(delay, self.world.tick_lag.get());
                         self.pending.borrow_mut().push(TaskState {
                             frames: vec![Cont {
                                 words: words.to_vec(),
@@ -4338,7 +4335,7 @@ impl<'a> Vm<'a> {
                         // like dd.exe instead of truncating the bound first.
                         let r = (self.rng.borrow_mut().next_u32() >> 8) as f32 / 16_777_216.0;
                         let hi = n.as_f32();
-                        stack.push(Val::num(float_tos4c(r * (hi + 1.0)) as f32));
+                        stack.push(Val::num(trunc_to_i32(r * (hi + 1.0)) as f32));
                     }
                 }
                 0x0cd => {
@@ -7134,9 +7131,21 @@ fn text_index_write_error(index: Val) -> &'static str {
 const ROOT_PARENTED_DATUMS: &[&str] =
     &["/generator", "/particles", "/sound", "/regex", "/database", "/exception", "/image"];
 
-/// dd.exe's FloatTos4c: truncate toward zero, clamp to +/-INT_MAX; NaN and values
-/// below -2147483600 give -INT_MAX, values above 2147483600 give INT_MAX.
-fn float_tos4c(f: f32) -> i64 {
+/// Number of ticks a positive `sleep`/`spawn` delay occupies. The delay is
+/// converted to tick units and truncated toward zero, with a one-tick floor:
+/// a delay just over one tick still wakes on the next tick. Rounding up here
+/// keeps TG's decaying fractional `Master.sleep_delta` on a two-tick cadence.
+fn wake_ticks_for_delay(delay: f32, tick_lag: f32) -> u64 {
+    if delay <= 0.0 {
+        return 0;
+    }
+    trunc_to_i32(delay / tick_lag).max(1) as u64
+}
+
+/// Convert a float to an `i32`-sized integer by truncating toward zero. Values
+/// outside the range clamp to its ends; NaN and very negative values give the
+/// negative end. Exactly 2^31 wraps to the negative end, as an x86 C cast does.
+fn trunc_to_i32(f: f32) -> i64 {
     if 2.1474836e9_f32 < f {
         i64::from(i32::MAX)
     } else if -2.1474836e9_f32 <= f {

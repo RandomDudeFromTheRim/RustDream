@@ -567,9 +567,12 @@ fn dispatch_moves(
                 // TG recomputes glide_size inside /client/Move. Publish the live
                 // eye and own-mob appearance before the movement frame so the
                 // client interpolates this step with the new value, not the one
-                // cached by the previous tick's view resync.
-                server.prepare_moved_mob(vm, resources, step.connection, mob.data, step.dir);
-                server.apply_moved_mob(vm, step.connection, mob.data, turf, step.dir);
+                // cached by the previous tick's view resync. The facing comes
+                // from the VM after the verb chain: TG's diagonal Move() splits
+                // into cardinal steps and leaves a cardinal `mob.dir`.
+                let dir = net::server::published_move_dir(vm, mob.data, step.dir);
+                server.prepare_moved_mob(vm, resources, step.connection, mob.data, dir);
+                server.apply_moved_mob(vm, step.connection, mob.data, turf, dir);
             }
             Ok(None) => {}
             Err(error) => eprintln!("[move] client={client_id} dir={} error: {error}", step.dir),
