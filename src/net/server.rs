@@ -492,11 +492,15 @@ struct Held {
     z: u16,
     dir: u8,
     appid: u32,
+    pixel: [i16; 4],
 }
 
 impl Held {
     fn of(o: &WireObject) -> Self {
-        Self { object: o.object_id, key: o.key, x: o.x, y: o.y, z: o.z, dir: o.dir, appid: o.appid }
+        Self {
+            object: o.object_id, key: o.key, x: o.x, y: o.y, z: o.z, dir: o.dir,
+            appid: o.appid, pixel: o.pixel,
+        }
     }
 }
 
@@ -1040,6 +1044,57 @@ impl Client {
         self.send_frames(WireWorld::object_frames(&refs));
     }
 
+    /// Publish a visual change on an atom that is visible only because a
+    /// `client.images` image named it as a `vis_contents` child. Such an atom has
+    /// no `world.objects` record, so `sync_objects` never reaches it; TG's radial
+    /// slices live here, and `MouseEntered` changes their `icon_state`.
+    fn sync_image_children(&mut self, world: &WireWorld, objects: &[u32]) {
+        if !self.sent_refresh {
+            return;
+        }
+        let mut updates = Vec::new();
+        for &object in objects {
+            let Some(&(table, reference)) = self.image_children.get(&object) else { continue };
+            if self.held_by_object.get(&object) != Some(&(table, reference)) {
+                continue;
+            }
+            let Some(old) = self.held.get(&(table, reference)).copied() else { continue };
+            if old.object != object {
+                continue;
+            }
+            let Some(&appid) = world.visual_appids.get(&object) else { continue };
+            if old.appid == appid {
+                continue;
+            }
+            let kind = if table == Table::Mob { 0x08 } else { 0x09 };
+            updates.push(WireObject {
+                pixel: old.pixel,
+                object_id: object,
+                appid,
+                x: old.x,
+                y: old.y,
+                z: old.z,
+                dir: old.dir,
+                kind,
+                reference,
+                key: old.key,
+            });
+        }
+        if updates.is_empty() {
+            return;
+        }
+        // Appearance bodies precede the records that name them, as for an
+        // ordinary map movable.
+        for o in &updates {
+            self.ensure_appid(world, o.appid);
+        }
+        for o in &updates {
+            self.hold(Table::for_kind(o.kind), o);
+        }
+        let refs: Vec<&WireObject> = updates.iter().collect();
+        self.send_frames(WireWorld::object_frames(&refs));
+    }
+
     /// Send the vis_contents records this connection should now have and doesn't.
     /// Returns how many entries could not be named for it.
     fn sync_vis(&mut self, world: &WireWorld, state: &VisState) -> usize {
@@ -1316,6 +1371,9 @@ pub struct Server {
     resource_ordinals: HashMap<u32, u32>,
     /// Movables whose wire state changed since the last `flush_object_deltas`.
     changed_objects: Vec<u32>,
+    /// Image-only children whose appearance changed. They have no map record of
+    /// their own, so `sync_objects` cannot publish their refresh.
+    changed_image_children: Vec<u32>,
     /// Movables destroyed since the last `flush_object_deltas`.
     deleted_objects: Vec<u32>,
     /// Mobs whose step was already serialized by `apply_moved_mob`. The journal
@@ -1493,6 +1551,13 @@ fn image_vis_records(
         let (appid, _, reused) = world.intern_appearance(body);
         if reused {
             recycled.push(appid);
+        }
+        // Keep one global user for the child's current look, and let a later
+        // visual mutation find the id it replaces. Interning acquires a user on
+        // every publish, including when the body is unchanged, so release the
+        // previous one here.
+        if let Some(old) = world.visual_appids.insert(object, appid) {
+            world.release_appearance(old);
         }
         let (reference, key) = world.refs.ensure(table, object);
         let (x, y, z) = vm_movable_wire_coords(vm, object).unwrap_or((0xffff, 0xffff, 0xffff));
@@ -1968,6 +2033,7 @@ impl Server {
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
+            changed_image_children: Vec::new(),
             images: Default::default(),
             pending_image_frames: Vec::new(),
             deleted_objects: Vec::new(),
@@ -3363,12 +3429,15 @@ impl Server {
     /// their world burst get nothing: the burst reads the scene as it is then.
     pub fn flush_object_deltas(&mut self) {
         let mut changed = std::mem::take(&mut self.changed_objects);
+        let mut changed_children = std::mem::take(&mut self.changed_image_children);
         let mut deleted = std::mem::take(&mut self.deleted_objects);
-        if changed.is_empty() && deleted.is_empty() {
+        if changed.is_empty() && changed_children.is_empty() && deleted.is_empty() {
             return;
         }
         changed.sort_unstable();
         changed.dedup();
+        changed_children.sort_unstable();
+        changed_children.dedup();
         deleted.sort_unstable();
         deleted.dedup();
         let Some(world) = self.world.as_ref() else { return };
@@ -3381,6 +3450,9 @@ impl Server {
             }
             if !changed.is_empty() {
                 c.sync_objects(world, Some(&changed));
+            }
+            if !changed_children.is_empty() {
+                c.sync_image_children(world, &changed_children);
             }
         }
     }
@@ -3522,7 +3594,9 @@ impl Server {
     fn refresh_movable(&mut self, vm: &Vm<'_>, object: u32) {
         let config = Arc::clone(&self.config);
         let Some(world) = self.world.as_mut() else { return };
-        let Some(current) = world.objects.get(object).cloned() else { return };
+        let Some(current) = world.objects.get(object).cloned() else {
+            return self.refresh_image_child(vm, object);
+        };
         let mut fresh = Vec::new();
         let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
         let dir = vm_dir(vm, object).unwrap_or(current.dir);
@@ -3549,6 +3623,47 @@ impl Server {
             self.invalidate_appid(appid);
         }
         self.changed_objects.push(object);
+    }
+
+    /// A visual var changed on an atom that has no map record because it is
+    /// published only as a `client.images` child. Rebuild its look under a new
+    /// appid and queue the per-client record update; `sync_image_children` sends
+    /// it to the links that still hold the child. This is the TG radial hover
+    /// path: `MouseEntered` sets `radial_slice_focus` on such a child.
+    fn refresh_image_child(&mut self, vm: &Vm<'_>, object: u32) {
+        let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, object) else { return };
+        let is_image_child = self.clients.iter()
+            .any(|c| c.image_children.contains_key(&object));
+        let was_image_child = self.world.as_ref()
+            .is_some_and(|world| world.visual_appids.contains_key(&object));
+        if !is_image_child && !was_image_child {
+            return;
+        }
+        let config = Arc::clone(&self.config);
+        let Some(world) = self.world.as_mut() else { return };
+        let mut fresh = Vec::new();
+        let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
+        let (appid, _, recycled) = world.intern_appearance(probe);
+        for id in fresh {
+            self.invalidate_appid(id);
+        }
+        let Some(world) = self.world.as_mut() else { return };
+        let previous = world.visual_appids.insert(object, appid);
+        if let Some(old) = previous {
+            // Balance the user interning just acquired, then stop if the body
+            // resolved to the id the child already had.
+            world.release_appearance(old);
+            if old == appid {
+                return;
+            }
+        }
+        if recycled {
+            self.invalidate_appid(appid);
+        }
+        self.changed_image_children.push(object);
+        if crate::net::trace("map") {
+            eprintln!("[map] image child visual={object} kind={kind:#x} appid={appid}");
+        }
     }
 
     /// Put a movable where the VM says it is: on a turf it is (or becomes) a
