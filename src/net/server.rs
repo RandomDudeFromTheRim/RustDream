@@ -1936,6 +1936,23 @@ impl Server {
         self.world = Some(world);
     }
 
+    /// Republish `world.name` after boot. DD's `BroadcastWorldName` sends a fresh
+    /// 0x72 whenever DM assigns the var; our login scene is captured before TG's
+    /// MC initialization, so the station name arrives later. Return whether the
+    /// name changed; new logins also take it from the updated snapshot.
+    pub fn update_world_name(&mut self, name: &str) -> bool {
+        let Some(world) = self.world.as_mut() else {
+            return false;
+        };
+        if world.world_name == name {
+            return false;
+        }
+        world.world_name = name.to_owned();
+        let body = world_info(name);
+        self.send_to_clients(&[], 0x0072, &body);
+        true
+    }
+
     /// A client appearance (`0x0026` for a `/client` with this verb list) and
     /// its id. Identical lists share one id; new ones come from the world's
     /// single allocator, so they can never collide with HUD or map ids.

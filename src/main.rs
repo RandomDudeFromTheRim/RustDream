@@ -3817,6 +3817,14 @@ fn run() {
                         }
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
+                        // TG assigns world.name during MC initialization, well
+                        // after the boot snapshot above. DD broadcasts 0x72 on
+                        // every assignment, so keep the scene and existing DS
+                        // titles in step as well as logins that arrive later.
+                        let live_name = net::wire::live_world_name(&vm);
+                        if server.update_world_name(&live_name) {
+                            eprintln!("[net] world.name changed: {live_name}");
+                        }
                     }
                     // A dropped connection runs the DMB's `/client/Del` and the
                     // built-in detach, which calls `mob.Logout()` and leaves the

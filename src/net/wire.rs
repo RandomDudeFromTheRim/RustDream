@@ -699,6 +699,16 @@ fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
     ids
 }
 
+/// The current `world.name` as DM sees it. Listen snapshots are taken before
+/// TG's MC initialization completes, so the boot scene's name is still the DMB
+/// value; the serve loop polls this and republishes 0x72 on every later change.
+pub(crate) fn live_world_name(vm: &Vm<'_>) -> String {
+    field_ids(vm, "name").into_iter()
+        .map(|id| text_of(vm, Some(vm.world.get(id))))
+        .find(|name| !name.is_empty())
+        .unwrap_or_else(|| "Rustyond Test".to_string())
+}
+
 fn non_null(value: Val) -> Option<Val> {
     (value.tag != 0).then_some(value)
 }
@@ -2022,10 +2032,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     let view_h = viewport.view_h;
     let win_w = viewport.win_w;
     let win_h = viewport.win_h;
-    let world_name = field_id(vm, "name")
-        .map(|id| text_of(vm, Some(vm.world.get(id))))
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "Rustyond Test".to_string());
+    let world_name = live_world_name(vm);
     let tile_w = vm.world.tile_w;
     let tile_h = vm.world.tile_h;
     let map_format = vm.world.map_format;

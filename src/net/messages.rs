@@ -1363,6 +1363,15 @@ mod tests {
     }
 
     #[test]
+    fn world_info_keeps_raw_text_markers() {
+        // DS strips them in HandleWorldNameMsg; DD writes them raw. TG station
+        // names use `\Roman99`, which must survive as FF 2C on the wire.
+        let b = world_info("Bay\u{fffd}\u{16}Alpha");
+        assert_eq!(&b[..11], b"Bay\xff\x16Alpha\0");
+        assert!(!b.windows(3).any(|w| w == [0xef, 0xbf, 0xbd]));
+    }
+
+    #[test]
     fn world_config_matches_stock_tg_capture() {
         // The 41-byte 0x003b body a stock 516.1667 DreamDaemon sent for TG:
         // 5303 resources, FormatFlags 0x61e7252d, build 1667.
