@@ -1514,7 +1514,8 @@ fn put_stat_value(c: &mut Client, world: Option<&WireWorld>, w: &mut Writer, v: 
             w.u8(0);
         }
         StatValue::Text(text) => {
-            w.u8(0x06).raw(text.as_bytes()).u8(0);
+            // DD's stat writer sends this with sGetProtoStr + NetMsg::PutStr.
+            w.u8(0x06).cstr_wire(text);
         }
         StatValue::Num(n) => {
             w.u8(0x2a).f32le(*n);
@@ -1581,7 +1582,7 @@ fn stat_frame_body(c: &mut Client, world: Option<&WireWorld>, frame: &crate::run
     if let Some(tabs) = &frame.tabs {
         w.u16le(tabs.len() as u16);
         for tab in tabs {
-            w.raw(tab.as_bytes()).u8(0);
+            w.cstr_wire(tab);
         }
     }
     if let Some(selected) = frame.selected {
@@ -1592,7 +1593,7 @@ fn stat_frame_body(c: &mut Client, world: Option<&WireWorld>, frame: &crate::run
     }
     w.u16le(frame.rows.len() as u16);
     for (name, value, ordinal) in &frame.rows {
-        w.raw(name.as_bytes()).u8(0);
+        w.cstr_wire(name);
         put_stat_value(c, world, &mut w, value);
         w.u16le(*ordinal);
     }
@@ -6038,6 +6039,38 @@ mod tests {
         assert_eq!(parse_stat_tab(&[1, 0, 7, b'v', b'e', b'r', b'b', b's', 0]), Some((1, 7, Some("verbs".into()))));
         assert_eq!(parse_stat_tab(&[2, 0]), Some((2, 0, None)));
         assert_eq!(parse_stat_tab(&[2]), None);
+    }
+
+    #[test]
+    fn stat_frame_keeps_text_macro_bytes() {
+        use crate::runtime::statpanel::{StatFrame, StatValue};
+        let (mut c, _peer) = loopback_client();
+        let frame = StatFrame {
+            flags: 0,
+            token: 1,
+            statobj: Some(StatValue::Text("\u{fffd}\u{16}Status".into())),
+            tabs: Some(vec!["\u{fffd}\u{15}Tab".into()]),
+            selected: None,
+            loc: None,
+            rows: vec![(
+                "\u{fffd}\u{16}Area".into(),
+                StatValue::Text("\u{fffd}\u{15}Value".into()),
+                0,
+            )],
+            clears: Vec::new(),
+            clears_uncounted: true,
+        };
+        let body = stat_frame_body(&mut c, None, &frame);
+        const NEEDLES: [&[u8]; 4] = [
+            b"\xff\x16Status\0",
+            b"\xff\x15Tab\0",
+            b"\xff\x16Area\0",
+            b"\xff\x15Value\0",
+        ];
+        for needle in NEEDLES {
+            assert!(body.windows(needle.len()).any(|w| w == needle),
+                "missing raw marker bytes {needle:?}");
+        }
     }
 
     #[test]

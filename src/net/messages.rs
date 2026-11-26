@@ -177,7 +177,7 @@ pub fn flick_target(kind: u8, ref_id: u32, aux: u16, appid: u32) -> Vec<u8> {
 /// ordinal already bound to that appearance.
 pub fn flick_state(state: &str, kind: u8, ref_id: u32, icon: u32, aux: u16) -> Vec<u8> {
     let mut w = Writer::with_capacity(state.len() + 12);
-    w.u8(0).cstr(state).u8(kind).u32le(ref_id).u32le(icon).u16le(aux);
+    w.u8(0).cstr_wire(state).u8(kind).u32le(ref_id).u32le(icon).u16le(aux);
     w.finish()
 }
 
@@ -231,9 +231,9 @@ pub fn world_config(
         .u16le(MIN_CLIENT_VERSION as u16)
         .u8(1)
         .u8(bit(17))
-        .cstr("");
+        .cstr_wire("");
     let category = default_verb_category.unwrap_or("");
-    w.cstr(category);
+    w.cstr_wire(category);
     if category.is_empty() {
         w.u8(if default_verb_category.is_none() { 1 } else { 0 });
     }
@@ -289,13 +289,13 @@ const WORLD_INFO_DIGEST: &[u8; 32] =
 /// ignores them, so a fixed value is sufficient.
 pub fn world_info(name: &str) -> Vec<u8> {
     let mut w = Writer::with_capacity(name.len() + 77);
-    w.cstr(name);
-    w.cstr("SR");
+    w.cstr_wire(name);
+    w.cstr_wire("SR");
     w.raw(&[0; 9]);
     // Process-specific word from a stock capture; replayed as is.
     w.u32le(0x13d4_f712);
     w.raw(&[0x01, 0x00, 0x00]);
-    w.cstr("default");
+    w.cstr_wire("default");
     w.raw(&[0x04, 0x02, 0x00, 0x00]);
     w.u32le(2);
     w.u32le(1);
@@ -315,14 +315,14 @@ pub fn skin_hub_flags(hub: &str) -> u16 {
 /// Layout: [resid u32][hub cstring][flags u16].
 pub fn skin_resource(res_id: u32, hub: &str, flags: u16) -> Vec<u8> {
     let mut w = Writer::with_capacity(8 + hub.len());
-    w.u32le(res_id).cstr(hub).u16le(flags);
+    w.u32le(res_id).cstr_wire(hub).u16le(flags);
     w.finish()
 }
 
 /// 0x00af: [skin cstring][hub cstring]? [flags u16]?.
 pub fn skin_text(dmf: &str, hub: &str, flags: Option<u16>) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(dmf).cstr(hub);
+    w.cstr_wire(dmf).cstr_wire(hub);
     if let Some(f) = flags {
         w.u16le(f);
     }
@@ -330,9 +330,10 @@ pub fn skin_text(dmf: &str, hub: &str, flags: Option<u16>) -> Vec<u8> {
 }
 
 /// 0x0027: [value\n\0]. Direct `target << text` has no control string at all.
+/// dd.exe copies the string bytes unchanged, so text macros stay raw `FF xx`.
 pub fn output_text(value: &str) -> Vec<u8> {
     let mut w = Writer::with_capacity(value.len() + 2);
-    w.raw(value.as_bytes()).u8(b'\n').u8(0);
+    w.raw_wire(value).u8(b'\n').u8(0);
     w.finish()
 }
 
@@ -340,22 +341,21 @@ pub fn output_text(value: &str) -> Vec<u8> {
 /// wire. This is the `output(msg, control)` / `target << output(...)` form.
 pub fn output(value: &str, control: &str) -> Vec<u8> {
     let mut w = Writer::with_capacity(value.len() + control.len() + 3);
-    w.raw(value.as_bytes()).u8(b'\n').u8(0);
-    w.cstr(control);
+    w.raw_wire(value).u8(b'\n').u8(0).cstr_wire(control);
     w.finish()
 }
 
 /// 0x00a8: [control\0][props\0].
 pub fn winset(control: &str, props: &str) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(control).cstr(props);
+    w.cstr_wire(control).cstr_wire(props);
     w.finish()
 }
 
 /// 0x0084: [html\0][params\0][flag u8] (flag 1 closes the window).
 pub fn browse(html: &str, params: &str, close: bool) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(html).cstr(params).u8(if close { 1 } else { 0 });
+    w.cstr_wire(html).cstr_wire(params).u8(if close { 1 } else { 0 });
     w.finish()
 }
 
@@ -363,7 +363,7 @@ pub fn browse(html: &str, params: &str, close: bool) -> Vec<u8> {
 pub fn browse_rsc(records: &[(u32, &str)]) -> Vec<u8> {
     let mut w = Writer::new();
     for &(id, name) in records {
-        w.u32le(id).cstr(name);
+        w.u32le(id).cstr_wire(name);
     }
     w.finish()
 }
@@ -371,7 +371,7 @@ pub fn browse_rsc(records: &[(u32, &str)]) -> Vec<u8> {
 /// 0x0062: [title\0][default\0][message\0][mask u32][filter u8][filterKind u8][id u32].
 pub fn input_prompt(title: &str, default: &str, message: &str, mask: u32, filter: u8, kind: u8, id: u32) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(title).cstr(default).cstr(message);
+    w.cstr_wire(title).cstr_wire(default).cstr_wire(message);
     w.u32le(mask).u8(filter).u8(kind).u32le(id);
     w.finish()
 }
@@ -381,7 +381,7 @@ pub fn input_choices(choices: &[String]) -> Vec<u8> {
     let mut w = Writer::new();
     w.u16le(choices.len().min(u16::MAX as usize) as u16);
     for choice in choices.iter().take(u16::MAX as usize) {
-        w.cstr(choice);
+        w.cstr_wire(choice);
     }
     w.finish()
 }
@@ -397,7 +397,7 @@ pub fn input_resolved(kind: u8, value: u32) -> Vec<u8> {
 /// 0x00a9: [control\0][prop\0][reqid u32][flag u8].
 pub fn winget_query(control: &str, prop: &str, reqid: u32, flag: u8) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(control).cstr(prop).u32le(reqid).u8(flag);
+    w.cstr_wire(control).cstr_wire(prop).u32le(reqid).u8(flag);
     w.finish()
 }
 
@@ -405,7 +405,7 @@ pub fn winget_query(control: &str, prop: &str, reqid: u32, flag: u8) -> Vec<u8> 
 /// client and parks the calling proc until the client answers.
 pub fn measure_text_query(text: &str, style: &str, width: u16, id: u32) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(text).cstr(style).u16le(width).u32le(id);
+    w.cstr_wire(text).cstr_wire(style).u16le(width).u32le(id);
     w.finish()
 }
 
@@ -413,12 +413,13 @@ pub fn measure_text_query(text: &str, style: &str, width: u16, id: u32) -> Vec<u
 #[cfg(test)]
 pub fn winget_reply(value: &str, reqid: u32) -> Vec<u8> {
     let mut w = Writer::new();
-    for c in value.chars() {
-        if c == '\\' {
+    // DD writes the string id with PutStr; backslashes are doubled by the
+    // winget reply grammar, and text macros stay raw `FF xx`.
+    for &byte in &crate::runtime::text_macro_bytes(value) {
+        if byte == b'\\' {
             w.u8(b'\\');
         }
-        let mut buf = [0u8; 4];
-        w.raw(c.encode_utf8(&mut buf).as_bytes());
+        w.u8(byte);
     }
     w.u8(0).u32le(reqid);
     w.finish()
@@ -428,7 +429,7 @@ pub fn winget_reply(value: &str, reqid: u32) -> Vec<u8> {
 /// DreamDaemon always writes three slots, padding unused buttons with empty strings.
 pub fn alert_request(id: u32, message: &str, title: &str, buttons: &[String]) -> Vec<u8> {
     let mut w = Writer::new();
-    w.u32le(id).cstr(message).cstr(title);
+    w.u32le(id).cstr_wire(message).cstr_wire(title);
     let mut slots: Vec<&str> = buttons.iter().map(String::as_str).collect();
     slots.truncate(3);
     while slots.len() < 3 {
@@ -436,7 +437,7 @@ pub fn alert_request(id: u32, message: &str, title: &str, buttons: &[String]) ->
     }
     w.u16le(3);
     for button in slots {
-        w.cstr(button);
+        w.cstr_wire(button);
     }
     w.finish()
 }
@@ -662,7 +663,7 @@ pub fn sound_play(s: &SoundFields, atom: Option<SoundAtomRef>) -> Vec<u8> {
         w.f32le(pitch);
     }
     if let Some(params) = &s.params {
-        w.cstr(params);
+        w.cstr_wire(params);
     }
     if let Some(a) = atom {
         w.u8(a.kind).u32le(a.ref_id).u16le(a.key);
@@ -679,7 +680,7 @@ pub fn sound_play(s: &SoundFields, atom: Option<SoundAtomRef>) -> Vec<u8> {
 pub const S2C_LINK: u16 = 0x0079;
 pub fn link(url: &str) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(url);
+    w.cstr_wire(url);
     w.finish()
 }
 
@@ -688,7 +689,7 @@ pub fn link(url: &str) -> Vec<u8> {
 pub const S2C_WINCLONE: u16 = 0x00b1;
 pub fn winclone(template: &str, clone: &str) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(template).cstr(clone);
+    w.cstr_wire(template).cstr_wire(clone);
     w.finish()
 }
 
@@ -697,7 +698,7 @@ pub fn winclone(template: &str, clone: &str) -> Vec<u8> {
 pub const S2C_WINSHOW: u16 = 0x00b2;
 pub fn winshow(window: &str, show: bool) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr(window).u8(show as u8);
+    w.cstr_wire(window).u8(show as u8);
     w.finish()
 }
 
@@ -722,7 +723,7 @@ pub fn file_offer(res_id: u32, len: usize, file_type: u8, name: &str, params: &s
         .u8(1)
         .u32le(len as u32)
         .u8(file_type);
-    w.cstr(name).cstr(params);
+    w.cstr_wire(name).cstr_wire(params);
     w.u8(0);
     w.finish()
 }
@@ -1189,6 +1190,29 @@ mod tests {
     }
 
     #[test]
+    fn client_output_keeps_text_macro_bytes() {
+        assert_eq!(output_text("light switch (\u{fffd}\u{16}Corporate Showroom)"),
+            b"light switch (\xff\x16Corporate Showroom)\n\0");
+        assert_eq!(output("x\u{fffd}\u{15}y", "\u{fffd}\u{16}ctl"), b"x\xff\x15y\n\0\xff\x16ctl\0");
+        // A real replacement character is not a marker and stays UTF-8.
+        assert_eq!(output_text("x\u{fffd}A"), "x\u{fffd}A\n\0".as_bytes());
+    }
+
+    #[test]
+    fn dm_text_messages_keep_text_macro_bytes() {
+        // Direct winset/browse text and screentips measured by MeasureText
+        // keep the raw marker. Tgui titles do not: TG url_encodes a
+        // json_encode'd payload, and both encoders consume the pair.
+        assert_eq!(winset("air_alarm.window", "title.text=\u{fffd}\u{16}Air Alarm"),
+            b"air_alarm.window\0title.text=\xff\x16Air Alarm\0");
+        let html = browse("<b>\u{fffd}\u{16}Air Alarm</b>", "", false);
+        assert!(html.windows(b"<b>\xff\x16Air Alarm</b>".len())
+            .any(|w| w == b"<b>\xff\x16Air Alarm</b>"));
+        assert_eq!(measure_text_query("\u{fffd}\u{16}Air Alarm", "", 32, 7),
+            b"\xff\x16Air Alarm\0\0\x20\0\x07\0\0\0");
+    }
+
+    #[test]
     fn skin_frames_carry_hub_flags() {
         // keymove: skin but no hub, stock ends both skin frames with flags 0.
         assert_eq!(skin_hub_flags(""), 0);
@@ -1368,6 +1392,8 @@ mod tests {
         assert_eq!(p.flag, 1);
         let r = winget_reply(r"a\b", 7);
         assert_eq!(r, b"a\\\\b\0\x07\0\0\0");
+        let r = winget_reply("\u{fffd}\u{16}Air Alarm", 8);
+        assert_eq!(r, b"\xff\x16Air Alarm\0\x08\0\0\0");
     }
 
     #[test]

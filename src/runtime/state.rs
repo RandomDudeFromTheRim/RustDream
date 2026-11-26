@@ -1,5 +1,6 @@
 //! Runtime value, frame, object, and VM state types.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -2610,6 +2611,49 @@ fn roman(n: i32) -> String {
     out
 }
 
+/// Drop BYOND text-macro markers where dd.exe consumes them: file/debug-style
+/// text rendering, `json_encode`, and `url_encode`. The compiler stores
+/// `\improper`, `\proper`, `\red`, ... as 0xFF plus a code byte (0x01..=0x2D);
+/// rustyond holds that 0xFF as U+FFFD. Leaving the pair in file/console text
+/// would print the replacement symbol followed by an invisible control byte,
+/// and leaving it in tgui's `url_encode(json_encode(payload))` puts U+FFFD in
+/// the window title. Client wire messages are different: dd.exe sends the raw
+/// pair, so they must use `text_macro_bytes` instead.
+pub(crate) fn strip_text_markers(text: &str) -> Cow<'_, str> {
+    let mut chars = text.chars().peekable();
+    let mut out = String::with_capacity(text.len());
+    let mut stripped = false;
+    while let Some(c) = chars.next() {
+        if c == '\u{fffd}' && chars.peek().is_some_and(|&n| ('\u{1}'..='\u{2d}').contains(&n)) {
+            chars.next(); // the marker code byte
+            stripped = true;
+            continue;
+        }
+        out.push(c);
+    }
+    if stripped { Cow::Owned(out) } else { Cow::Borrowed(text) }
+}
+
+/// Turn rustyond's internal U+FFFD marker form back into the raw bytes dd.exe
+/// puts on the client wire. This is the inverse of `String::from_utf8_lossy`
+/// for BYOND's 0xFF + code text macros; it is used by appearance names and
+/// client text messages, which dd.exe sends verbatim (`FText` preserves
+/// `FF 15`/`FF 16`, `NetMsg::PutStr` copies bytes unchanged). A real U+FFFD
+/// character, or a lone 0xFF with no code byte, is left as UTF-8.
+pub(crate) fn text_macro_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{fffd}' && chars.peek().is_some_and(|&n| ('\u{1}'..='\u{2d}').contains(&n)) {
+            out.push(0xFF);
+            continue; // the code byte is encoded on the next pass
+        }
+        let mut buf = [0; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+    out
+}
+
 pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
     match v.tag {
         _ if is_typepath_list_default(*v) => String::new(),
@@ -2654,6 +2698,22 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_macro_markers_are_stripped_but_real_replacement_chars_are_not() {
+        assert_eq!(strip_text_markers("\u{fffd}\u{16}AI Upload Area").as_ref(), "AI Upload Area");
+        assert_eq!(strip_text_markers("x\u{fffd}\u{15}y\u{fffd}\u{2d}z").as_ref(), "xyz");
+        assert_eq!(strip_text_markers("x\u{fffd}A").as_ref(), "x\u{fffd}A");
+        assert_eq!(strip_text_markers("plain").as_ref(), "plain");
+    }
+
+    #[test]
+    fn text_macro_bytes_reconstruct_only_marker_pairs() {
+        assert_eq!(text_macro_bytes("\u{fffd}\u{16}AI Upload Area"), b"\xff\x16AI Upload Area");
+        assert_eq!(text_macro_bytes("x\u{fffd}\u{15}y\u{fffd}\u{2d}z"), b"x\xff\x15y\xff\x2dz");
+        assert_eq!(text_macro_bytes("x\u{fffd}A"), "x\u{fffd}A".as_bytes());
+        assert_eq!(text_macro_bytes("plain"), b"plain");
+    }
 
     #[test]
     fn field_entries_preserve_sorted_order_and_exhaustion() {

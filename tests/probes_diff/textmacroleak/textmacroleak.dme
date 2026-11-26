@@ -1,0 +1,3 @@
+#define PROBE "textmacroleak"
+#include "textmacroleak.dm"
+#include "../_shared/oracle.dm"

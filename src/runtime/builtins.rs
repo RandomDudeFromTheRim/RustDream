@@ -7,6 +7,7 @@ use super::state::*;
 /// `\r\n`, other bytes (a lone `\r` too) are kept, and one `\r\n` ends the write.
 /// tests/probes_diff/textfilenl.
 pub(crate) fn disk_text(text: &str) -> Vec<u8> {
+    let text = strip_text_markers(text);
     let mut out = Vec::with_capacity(text.len() + 2);
     for &byte in text.as_bytes() {
         if byte == b'\n' {
@@ -310,11 +311,14 @@ impl<'a> Vm<'a> {
                 .map_err(|err| format!("output to {}: {err}", path.display()))?;
             file.write_all(&disk_text(text)).map_err(|err| format!("output to {}: {err}", path.display()))?;
         } else if let Some(clients) = self.wire_targets(&target) {
-            // A client/mob/world target on the wire server: stock DD sends this
-            // to the connection instead of a console.
+            // A client/mob/world target on the wire server: stock DD sends the
+            // string bytes verbatim, including text-macro pairs. The net loop
+            // reconstructs 0xFF + code from rustyond's U+FFFD marker form.
             self.outbound.borrow_mut().push(Outbound::Output { clients, text: text.to_string(), control: None });
         } else {
-            println!("{text}");
+            // Headless console output is the debug/file-style boundary where
+            // dd.exe consumes the marker pair.
+            println!("{}", strip_text_markers(text));
         }
         Ok(())
     }
@@ -1499,7 +1503,12 @@ impl<'a> Vm<'a> {
     /// a list inside itself as null. Other values are written as their text
     /// (`"/obj/item"`, `"the chair"`). `open` holds the lists being written.
     fn json_node(&self, f: &Frame, v: &Val, open: &mut Vec<u32>) -> JsonNode {
-        let text = |s: String| JsonNode::Raw(serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".into()));
+        // BYOND's JSON string writer consumes text-macro pairs. tgui titles
+        // contain an \improper area name, and DD sends no marker in the JSON.
+        let text = |s: String| {
+            let s = strip_text_markers(&s);
+            JsonNode::Raw(serde_json::to_string(s.as_ref()).unwrap_or_else(|_| "\"\"".into()))
+        };
         match v.tag {
             0x00 => JsonNode::Raw("null".into()),
             0x2A => {
@@ -1526,8 +1535,20 @@ impl<'a> Vm<'a> {
                     JsonNode::Object(items.iter().map(|key| {
                         let name = match key.tag {
                             0x2A => self.json_node(f, key, open).compact(),
-                            0x06 => serde_json::to_string(&self.string_of(key.data)).unwrap_or_default(),
-                            _ => serde_json::to_string(&self.render_interpolation(*key, 1, 0)).unwrap_or_default(),
+                            0x06 => {
+                                let key_text = self.string_of(key.data);
+                                let key = strip_text_markers(&key_text);
+                                serde_json::to_string(key.as_ref()).unwrap_or_default()
+                            }
+                            _ => {
+                                // Non-string keys are converted to text before BYOND's
+                                // JSON string writer, so consume markers here too.
+                                // DD stringifies an object key as its bare name,
+                                // unlike its value path (which adds an article).
+                                let rendered = self.render_interpolation(*key, 0, 0);
+                                let key_text = strip_text_markers(&rendered);
+                                serde_json::to_string(key_text.as_ref()).unwrap_or_default()
+                            }
                         };
                         let value = lists.get(v.data, *key).unwrap_or_else(Val::null);
                         (name, self.json_node(f, &value, open))

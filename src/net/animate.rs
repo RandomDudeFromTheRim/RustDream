@@ -93,7 +93,9 @@ pub fn animate_body(
             want_tag = false;
         }
         if flags & HAS_COMMAND != 0 {
-            w.cstr(step.command.as_deref().unwrap_or(""));
+            // DD's animate writer copies the command string id verbatim with
+            // NetMsg::PutStr, so text macros stay raw `FF xx` here too.
+            w.cstr_wire(step.command.as_deref().unwrap_or(""));
         }
         after_slice = flags & SLICE != 0;
         if after_slice {
@@ -355,6 +357,15 @@ mod tests {
         assert_eq!((t.fugue_tag, t.time_base, t.delay), (9, Some(0x1234), Some(2.5)));
         assert_eq!(t.text, ".x");
         assert_eq!(t.ext, None);
+    }
+
+    #[test]
+    fn animate_command_keeps_text_macro_bytes() {
+        let mut tagged = step(0x4 | HAS_COMMAND);
+        tagged.command = Some("go \u{fffd}\u{16}now".into());
+        let body = animate_body(3, 77, 5, false, &[tagged], 100.0);
+        assert!(body.windows(b"go \xff\x16now\0".len())
+            .any(|w| w == b"go \xff\x16now\0"));
     }
 
     #[test]

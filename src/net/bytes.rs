@@ -45,6 +45,17 @@ impl Writer {
         self.raw(s.as_bytes());
         self.u8(0)
     }
+    /// A cstring carrying DM text. dd.exe writes BYOND text macros as the raw
+    /// `0xFF` + code pair on the client wire, so rebuild that pair from
+    /// rustyond's U+FFFD marker form instead of writing UTF-8.
+    pub fn cstr_wire(&mut self, s: &str) -> &mut Self {
+        self.raw(&crate::runtime::text_macro_bytes(s));
+        self.u8(0)
+    }
+    /// Like `cstr_wire`, without the terminating NUL.
+    pub fn raw_wire(&mut self, s: &str) -> &mut Self {
+        self.raw(&crate::runtime::text_macro_bytes(s))
+    }
     pub fn len(&self) -> usize {
         self.buf.len()
     }

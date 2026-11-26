@@ -16,7 +16,7 @@ use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
 use super::server::ResourceFile;
 use super::world;
 use crate::format::MobVision;
-use crate::runtime::{class_default_value, AppearanceBits, Val, Vm, APPEARANCE};
+use crate::runtime::{class_default_value, text_macro_bytes, AppearanceBits, Val, Vm, APPEARANCE};
 
 pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
@@ -833,8 +833,11 @@ fn text_of(vm: &Vm<'_>, value: Option<Val>) -> String {
 
 fn text_bytes_of(vm: &Vm<'_>, value: Option<Val>) -> Vec<u8> {
     match value {
+        // Static DMB strings already have their exact bytes, including any
+        // `FF xx` text macro. Dynamic strings only exist as rustyond's U+FFFD
+        // marker form, so rebuild the raw pair on its way to the client.
         Some(Val { tag: 0x06 | 0x0d, data }) => vm.string_raw.get(data as usize)
-            .cloned().unwrap_or_else(|| vm.string_of(data).into_bytes()),
+            .cloned().unwrap_or_else(|| text_macro_bytes(&vm.string_of(data))),
         _ => Vec::new(),
     }
 }
@@ -2586,7 +2589,7 @@ pub fn atom_record_body(
     let mut record = AppearanceRecord::template(record_template)?;
     record.id = appid;
     let raw_name = text_bytes_of(vm, field_any(vm, object_id, "name"));
-    record.name = if raw_name.is_empty() { name.into_bytes() } else { raw_name };
+    record.name = if raw_name.is_empty() { text_macro_bytes(&name) } else { raw_name };
     record.icon = icon;
     record.icon_state = icon_state;
     record.text = short;

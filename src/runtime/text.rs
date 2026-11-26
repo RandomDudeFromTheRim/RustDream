@@ -1,3 +1,5 @@
+use super::state::strip_text_markers;
+
 /// The findtext family's search over bytes or characters (`hay`, `needle`), returning
 /// the 1-based match position or 0. Positions are 1-based; a negative one counts back
 /// from the end (`len + 1 + p`). dd.exe (tests/probes_diff/textpos):
@@ -41,6 +43,9 @@ pub(crate) fn ckey(input: &str) -> String {
 /// literal, and an existing `%XX` triplet is copied through so a URL is not
 /// double-escaped.
 pub(crate) fn url_encode(input: &str, full_url: bool) -> String {
+    // dd.exe's URL encoder consumes BYOND text-macro pairs instead of escaping
+    // them. This matters for tgui messages, which url_encode(json_encode(...)).
+    let input = strip_text_markers(input);
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
@@ -271,7 +276,7 @@ pub(crate) fn ansi_character(byte: u8) -> char {
 
 #[cfg(test)]
 mod tests {
-    use super::ckey;
+    use super::{ckey, url_encode};
 
     #[test]
     fn guest_ckey_is_lowercase() {
@@ -281,5 +286,13 @@ mod tests {
     #[test]
     fn ckey_filters_nonalphanumeric() {
         assert_eq!(ckey("A_B-1"), "ab1");
+    }
+
+    #[test]
+    fn url_encode_consumes_text_macro_pairs() {
+        assert_eq!(url_encode("\u{fffd}\u{16}AI Upload Area", false), "AI+Upload+Area");
+        assert_eq!(url_encode("x\u{fffd}\u{15}y", true), "xy");
+        // A real replacement character without a code byte is not a marker.
+        assert_eq!(url_encode("x\u{fffd}A", true), "x%ef%bf%bdA");
     }
 }

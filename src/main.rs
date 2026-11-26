@@ -4084,7 +4084,7 @@ fn run() {
                         }
                     }
                     if v.tag == 0x06 {
-                        println!("EXEC ok result=\"{}\" (string)", vm.render_val(&v));
+                        println!("EXEC ok result=\"{}\" (string)", strip_text_markers(&vm.render_val(&v)));
                     } else {
                         println!("EXEC ok result={} (tag 0x{:02x})", v.as_f32(), v.tag);
                     }

@@ -119,7 +119,7 @@ impl FilterRecord {
         if let Some(f) = self.flags_20 { w.u16le(f); }
         num(w, self.num_40);
         if let Some(icon) = self.icon_100 { w.u32le(icon); }
-        if let Some(name) = &self.name_200 { w.cstr(name); }
+        if let Some(name) = &self.name_200 { w.cstr_wire(name); }
         if let Some(matrix) = self.matrix_400 {
             for v in matrix.unwrap_or(IDENTITY_COLOR_MATRIX) { w.f32le(v); }
         }
@@ -272,7 +272,7 @@ impl AppearanceVars {
             }
         }
         if mask & 0x1000 != 0 {
-            w.cstr(&self.render_source).cstr(&self.render_target);
+            w.cstr_wire(&self.render_source).cstr_wire(&self.render_target);
         }
         if mask & 0x2000 != 0 { w.u16le(self.vis_flags); }
         if mask & 0x4000 != 0 { w.u32le(self.flags2); }
@@ -427,8 +427,8 @@ impl AppearanceRecord {
             64 + self.name.len() + self.icon_state.len() + self.verbs.len() * 4
                 + (self.overlays.len() + self.underlays.len()) * 4,
         );
-        w.u32le(self.id).raw(&self.name).u8(0).cstr(&self.suffix).u32le(self.icon)
-            .cstr(&self.icon_state).cstr(&self.text).cstr(&self.maptext);
+        w.u32le(self.id).raw(&self.name).u8(0).cstr_wire(&self.suffix).u32le(self.icon)
+            .cstr_wire(&self.icon_state).cstr_wire(&self.text).cstr_wire(&self.maptext);
         for (size, default) in self.maptext_size.into_iter().zip(default_maptext_size) {
             w.u16le(if size == 0 { default } else { size });
         }
@@ -452,7 +452,7 @@ impl AppearanceRecord {
         }
         // Any negative layer (FLOAT_LAYER and friends) goes out as -1.
         w.f32le(if self.layer < 0.0 { -1.0 } else { self.layer });
-        w.cstr(&self.screen_loc);
+        w.cstr_wire(&self.screen_loc);
         self.vars.write(&mut w);
         w.into_vec()
     }
@@ -527,7 +527,8 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(p.template)?;
     let template_maptext = record.maptext_size;
     record.id = p.id;
-    record.name = p.raw_name.unwrap_or(p.name.as_bytes()).to_vec();
+    record.name = p.raw_name.map(<[u8]>::to_vec)
+        .unwrap_or_else(|| crate::runtime::text_macro_bytes(p.name));
     record.suffix = p.suffix.to_owned();
     record.icon = p.icon;
     record.icon_state = p.icon_state.to_owned();
@@ -903,6 +904,22 @@ mod tests {
         assert_eq!(back.overlays, vec![10, 11]);
         assert_eq!(back.underlays, vec![12]);
         assert_eq!(back.layer, -1.0);
+    }
+
+    #[test]
+    fn appearance_text_fields_keep_text_macro_bytes() {
+        let mut record = AppearanceRecord::template(world::APP_MOB).unwrap();
+        record.maptext = "<span>\u{fffd}\u{16}Corporate Showroom</span>".into();
+        record.suffix = "\u{fffd}\u{15}Widget".into();
+        let body = record.encode([32, 32]);
+        assert!(body.windows(b"\xff\x16Corporate Showroom".len())
+            .any(|w| w == b"\xff\x16Corporate Showroom"));
+        assert!(body.windows(b"\xff\x15Widget".len())
+            .any(|w| w == b"\xff\x15Widget"));
+        // Decoding is lossy for raw 0xFF, so the internal marker form survives.
+        let back = AppearanceRecord::decode(&body, false).unwrap();
+        assert_eq!(back.maptext, "<span>\u{fffd}\u{16}Corporate Showroom</span>");
+        assert_eq!(back.suffix, "\u{fffd}\u{15}Widget");
     }
 
     #[test]
