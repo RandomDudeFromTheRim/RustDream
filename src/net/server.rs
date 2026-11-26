@@ -50,6 +50,9 @@ struct PendingImageFrame {
     order: u64,
     conn: u64,
     frame: super::images::Out,
+    /// Atom records named by this frame's `vis_contents`, sent after it. Stock
+    /// DD emits `0x0033`/`0x0035` before the child appearance and table frames.
+    children: Vec<WireObject>,
 }
 /// Pre-map timing frame: `[tick ms][client frame ms]`. dd.exe's world settings
 /// send `[100][100]` for a 10 fps world; a live `client.fps` / `client.tick_lag`
@@ -1379,6 +1382,47 @@ impl VisState {
     }
 }
 
+/// Records for the movable children an image names in its `0x0033`/`0x0035`
+/// frame. The holder itself is not an atom record, so these children are not
+/// reachable through the ordinary vis pass. They are sent just after the image
+/// frame that names them, as dd.exe does: byond-re's image rescan
+/// (`FUN_101d6d30` -> `FUN_101cd8e0`) marks the link's shared obj/mob caches,
+/// whose `0x0008`/`0x0007` flush follows the image create/modify.
+fn image_vis_records(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    world: &mut WireWorld,
+    vis: &[(u8, u32)],
+    recycled: &mut Vec<u32>,
+) -> Vec<WireObject> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for &(kind, reference) in vis {
+        let table = match kind {
+            2 => Table::Obj,
+            3 => Table::Mob,
+            _ => continue,
+        };
+        let Some(object) = world.refs.owner(table, reference) else { continue };
+        let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, object) else { continue };
+        if Table::for_kind(kind) != table || !seen.insert(object) {
+            continue;
+        }
+        let Some(body) = map_body(vm, resources, world, object, 0, recycled) else { continue };
+        let (appid, _, reused) = world.intern_appearance(body);
+        if reused {
+            recycled.push(appid);
+        }
+        let (reference, key) = world.refs.ensure(table, object);
+        let (x, y, z) = vm_movable_wire_coords(vm, object).unwrap_or((0xffff, 0xffff, 0xffff));
+        out.push(WireObject {
+            object_id: object, appid, reference, key, kind, x, y, z,
+            dir: vm_dir(vm, object).unwrap_or(2), pixel: super::wire::pixel_offsets(vm, object),
+        });
+    }
+    out
+}
+
 fn vis_holder(vm: &Vm<'_>, world: &WireWorld, holder: u32) -> VisHolder {
     let place = match live_object_kind(vm, holder) {
         Some(0x0a) => vm_turf_wire_coords(vm, holder)
@@ -2311,7 +2355,7 @@ impl Server {
         resources: &[ResourceFile],
         vm_events: Vec<crate::runtime::ImageEvent>,
     ) {
-        use super::images::{client_image_objects, replay, Event, Held, Record};
+        use super::images::{client_image_objects, replay, Event, Held, Out, Record};
         let ready: Vec<(usize, u64, u32)> = self.clients.iter().enumerate()
             .filter(|(_, c)| c.phase == Phase::Active && c.sent_refresh)
             .filter_map(|(i, c)| c.vm_client.map(|id| (i, c.conn_id, id)))
@@ -2382,6 +2426,19 @@ impl Server {
                 })
                 .clone()
         });
+        // Stock DD publishes an image's `vis_contents` children after the image
+        // frame, not before it: the `0x0033`/`0x0035` names the refs, then the
+        // image rescan marks the shared obj/mob caches whose records arrive
+        // next. Build those records here, while the wire world is borrowed, and
+        // send them with the frame below.
+        let pending_frames: Vec<_> = frames.into_iter().map(|(order, conn, frame)| {
+            let children = match &frame {
+                Out::Create { image, .. } | Out::Modify(image) =>
+                    image_vis_records(vm, resources, world, &image.vis, &mut recycled),
+                Out::Delete(_) => Vec::new(),
+            };
+            PendingImageFrame { order, conn, frame, children }
+        }).collect();
         self.images.held = held;
         self.images.release_unheld(world, |object| vm.is_image_object(object));
         for &(_, conn, client) in &ready {
@@ -2395,9 +2452,7 @@ impl Server {
         // Hold the frames until the animation flush reaches their VM order. The
         // held state above is already updated, so a later animate() call can name
         // the right image id and appid even though the client has not seen it yet.
-        for (order, conn, frame) in frames {
-            self.pending_image_frames.push(PendingImageFrame { order, conn, frame });
-        }
+        self.pending_image_frames.extend(pending_frames);
     }
 
     /// Send buffered image frames up through `order`. A frame with the same
@@ -2447,6 +2502,18 @@ impl Server {
                 client.send(S2C_IMAGE_MODIFY, &image.body());
             }
             Out::Delete(ids) => client.send(S2C_IMAGE_DELETE, &delete_body(&ids)),
+        }
+        // The image frame named child refs; only now do those children get their
+        // appearance and atom records. Sending them earlier makes stock
+        // DreamSeeker ignore the blank holder's slices instead of drawing them.
+        for record in &pending.children {
+            let table = Table::for_kind(record.kind);
+            if client.held.get(&(table, record.reference)) == Some(&Held::of(record)) {
+                continue;
+            }
+            client.ensure_appid(world, record.appid);
+            client.send_frames(WireWorld::object_frames(std::slice::from_ref(&record)));
+            client.hold(table, record);
         }
     }
 
@@ -6812,6 +6879,7 @@ mod tests {
             frame: Out::Create { image: WireImage {
                 object: 955, image_id: 13, appid, loc_kind: 7, loc_id: 0, vis: Vec::new(),
             }, flush: Vec::new() },
+            children: Vec::new(),
         });
         let calls = [(1, 10, false, b"F".as_slice(), b"G".as_slice())];
         server.send_animation_frames_with(
@@ -6824,6 +6892,49 @@ mod tests {
             .collect();
         assert_eq!(types, vec![S2C_ANIMATE, S2C_IMAGE_CREATE],
             "an older fade must reach the client before a newer image: {types:?}");
+    }
+
+    #[test]
+    fn image_vis_children_follow_their_image_frame() {
+        use super::super::images::{Out, WireImage, S2C_IMAGE_CREATE};
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        let (appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x77]);
+        let (child_appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x88]);
+        let (reference, key) = server.world.as_mut().unwrap().refs.ensure(Table::Obj, 954);
+        server.pending_image_frames.push(super::PendingImageFrame {
+            order: 20,
+            conn,
+            frame: Out::Create { image: WireImage {
+                object: 955, image_id: 13, appid, loc_kind: 7, loc_id: 0, vis: vec![(2, reference)],
+            }, flush: Vec::new() },
+            children: vec![WireObject { pixel: [0; 4], object_id: 954, appid: child_appid,
+                x: 0xffff, y: 0xffff, z: 0xffff, dir: 2, kind: 0x09, reference, key }],
+        });
+        server.flush_image_frames();
+        server.poll(Duration::ZERO).unwrap();
+        let frames = a.read_until(S2C_INVIEW);
+        let types: Vec<u16> = frames.iter().map(|(typ, _)| *typ).collect();
+        let image = types.iter().position(|&t| t == S2C_IMAGE_CREATE).unwrap();
+        // The first appearance is the image's own; the child's follows the frame.
+        let appearance = types.iter().enumerate()
+            .find(|&(i, t)| i > image && *t == S2C_APPEARANCE)
+            .map(|(i, _)| i).expect("child appearance after image frame");
+        let record = types.iter().position(|&t| t == S2C_INVIEW).unwrap();
+        assert!(image < appearance && appearance < record,
+            "the image must name its child before the child's record: {types:?}");
     }
 
     #[test]

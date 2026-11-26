@@ -1,0 +1,67 @@
+// A blank image in client.images whose children are the only visible buttons.
+// This is the shape TG uses for every radial menu. The two interactive children
+// are present when the image frame is sent; a third is added later, which must
+// refresh the image with 0x0035. All need atom records in the right frame order
+// or the menu is invisible and unclickable.
+#include "layers.dmf"
+
+/world
+	name = "Radial Image Vis Test"
+	maxx = 19
+	maxy = 19
+	view = 4
+	turf = /turf/floor
+	mob = /mob/player
+
+/turf/floor
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/atom/movable/screen/button
+	name = "box"
+	icon = 'live.dmi'
+	icon_state = "box"
+	mouse_opacity = 2
+	plane = 20
+	layer = 20
+
+	Click()
+		world.log << "RADIAL: click [name]"
+
+	MouseEntered()
+		world.log << "RADIAL: enter [name]"
+
+/atom/movable/screen/button/other
+	name = "npc"
+	icon_state = "npc"
+	pixel_x = 40
+	pixel_y = 16
+
+/atom/movable/screen/button/decor
+	name = "decor"
+	icon_state = "wall"
+	mouse_opacity = 0
+	pixel_x = -40
+	pixel_y = 16
+
+/mob/player
+	icon = 'live.dmi'
+	icon_state = "player"
+
+/mob/player/Login()
+	..()
+	loc = locate(9, 9, 1)
+	world.log << "RADIAL: login"
+	var/image/holder = image('live.dmi', src, icon_state = "blank", layer = 21)
+	holder.plane = 20
+	holder.appearance_flags |= KEEP_APART|RESET_ALPHA|RESET_COLOR|RESET_TRANSFORM
+	var/atom/movable/screen/button/a = new
+	var/atom/movable/screen/button/other/b = new
+	holder.vis_contents += a
+	holder.vis_contents += b
+	client.images += holder
+	world.log << "RADIAL: attached"
+	spawn(5)
+		var/atom/movable/screen/button/decor/c = new
+		holder.vis_contents += c
+		world.log << "RADIAL: ready"

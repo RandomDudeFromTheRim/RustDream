@@ -169,8 +169,8 @@ captures:
   dd.exe sends that turf first (`0x00f1`, its own `0x00d8` record) and the movables on it;
 - the per-record array 9 of `0x0008`/`0x0007` stays empty; dd.exe repeats the list there
   when it first sends a holder's record;
-- image holders and image entries (wire type unknown), and screen-object holders (HUD
-  records are a separate path);
+- screen-object holders (HUD records are a separate path); image holders are now
+  handled below;
 - the `0x00f1` dd.exe sends for a holder turf just before its `0x00d8`.
 
 ### P2 — `client.images` (`0x0033`-`0x0035`) still has known differences
@@ -200,6 +200,19 @@ same un-clamped start-minus-tick subtraction for those. A non-default image
 `Splice`, `&=` and `^=` on `client.images`
 change the list without sending anything (a `[rustyond]` line says so once); an
 area with no map cells has no area id and goes out as a null loc (also reported).
+
+The movable children named by an image's `vis_contents` are now published too.
+They are not reachable through the ordinary vis pass: a blank image holder has no
+`0x00d8` record, so its children are named only by the `0x0033`/`0x0035` frame.
+`src/net/server.rs` builds their `0x0026` appearance and `0x0008`/`0x0007` records
+and sends them **after** that frame, matching dd.exe's image rescan
+(`FUN_101d6d30` -> `FUN_101cd8e0`); sending them first made stock DreamSeeker skip
+the slices, so TG's radial menus were invisible and unclickable. A later
+`holder.vis_contents += slice` is already covered by `image_write_done`, which
+sends one `0x0035`. The hidden-client fixture `tests/live/radial.dme` checks pixel
+parity plus click/hover on the slices; stock DreamSeeker only sends
+`MouseEntered` for the first image-vis slice it reaches, so that is what the check
+asserts.
 
 ### P1 — stat panels
 

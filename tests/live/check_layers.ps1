@@ -5,12 +5,13 @@ param(
     [string]$Build = 'fast',
     [string]$BaselineExe,
     [string]$RuntimeExe,
-    [ValidateSet('layers', 'runtimeicon', 'visualgraph')]
+    [ValidateSet('layers', 'runtimeicon', 'visualgraph', 'radial')]
     [string]$Fixture = 'layers',
     [switch]$CaptureWire
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $serve = Join-Path $repo 'tools/scripts/serve.py'
 $seeker = Join-Path $PSScriptRoot 'seeker.ps1'
@@ -18,8 +19,33 @@ $fixtures = @{
     layers = @{ Title = 'Layer Test'; Ready = 'LAYERS: login'; Prefix = 'layers' }
     runtimeicon = @{ Title = 'Runtime Icon Test'; Ready = 'RUNTIMEICON: login'; Prefix = 'runtimeicon' }
     visualgraph = @{ Title = 'Visual Graph Test'; Ready = 'VISUALGRAPH: ready'; Prefix = 'visualgraph' }
+    radial = @{ Title = 'Radial Image Vis Test'; Ready = 'RADIAL: ready'; Prefix = 'radial' }
 }
 $fx = $fixtures[$Fixture]
+# Centre of a solid-colour state in a capture, in window coordinates. The
+# fixture's slices have distinct colours, so this finds them without hardcoding
+# where the client places an image's vis_contents children.
+function Slice-Centre([string]$Image, [int[]]$Rgb) {
+    $bmp = [System.Drawing.Bitmap]::FromFile((Resolve-Path $Image).Path)
+    try {
+        $xs = New-Object 'System.Collections.Generic.List[int]'
+        $ys = New-Object 'System.Collections.Generic.List[int]'
+        for ($y = 0; $y -lt $bmp.Height; $y++) {
+            for ($x = 0; $x -lt $bmp.Width; $x++) {
+                $p = $bmp.GetPixel($x, $y)
+                if ($p.R -eq $Rgb[0] -and $p.G -eq $Rgb[1] -and $p.B -eq $Rgb[2]) {
+                    $xs.Add($x); $ys.Add($y)
+                }
+            }
+        }
+        if (-not $xs.Count) { throw "no slice with colour $($Rgb -join ',') in $Image" }
+        $minx = [int](($xs | Measure-Object -Minimum).Minimum)
+        $maxx = [int](($xs | Measure-Object -Maximum).Maximum)
+        $miny = [int](($ys | Measure-Object -Minimum).Minimum)
+        $maxy = [int](($ys | Measure-Object -Maximum).Maximum)
+        return @([int](($minx + $maxx) / 2), [int](($miny + $maxy) / 2))
+    } finally { $bmp.Dispose() }
+}
 $dmb = Join-Path $PSScriptRoot "$Fixture.dmb"
 $state = Join-Path $env:TEMP 'rustyond-serve'
 $output = Join-Path $repo 'logs'
@@ -67,10 +93,12 @@ foreach ($run in $runs) {
         }
         & $seeker -Action start -Port $clientPort -Title $fx.Title -Desktop $desktop -WaitSec 25
         $log = Join-Path $state "$($run.Port).err"
-        if ($Fixture -eq 'visualgraph' -and $run.Engine -eq 'ours') {
+        if ($Fixture -in @('visualgraph', 'radial') -and $run.Engine -eq 'ours') {
             $log = Join-Path $state "$($run.Port).out"
         }
-        $ready = if ($Fixture -eq 'visualgraph') { $fx.Ready } else { $run.Ready }
+        # visualgraph/radial log their ready line from DM (stdout in ours); the
+        # others use the server's world-burst marker (stderr in ours).
+        $ready = if ($Fixture -in @('visualgraph', 'radial')) { $fx.Ready } else { $run.Ready }
         & $seeker -Action waitlog -Log $log -Pattern $ready -WaitSec 15 -Desktop $desktop
         # Let the client paint the received map before PrintWindow.
         Start-Sleep -Milliseconds 1100
@@ -87,7 +115,33 @@ foreach ($run in $runs) {
             & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'left,left,left,left,left,left'
         }
         Start-Sleep -Milliseconds 1100
-        & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out (Join-Path $output "$($fx.Prefix)-$($run.Label)-returned.png")
+        $returned = Join-Path $output "$($fx.Prefix)-$($run.Label)-returned.png"
+        & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out $returned
+        if ($Fixture -eq 'radial') {
+            # Both slices must be hittable. MouseEntered and Click are dispatched
+            # from the image's vis_contents refs, not from client.screen.
+            $box = Slice-Centre $returned @(40, 90, 220)
+            $npc = Slice-Centre $returned @(40, 200, 60)
+            & $seeker -Action move -Title $fx.Title -Desktop $desktop -X 20 -Y 40
+            Start-Sleep -Milliseconds 250
+            & $seeker -Action move -Title $fx.Title -Desktop $desktop -X $npc[0] -Y $npc[1]
+            Start-Sleep -Milliseconds 600
+            & $seeker -Action click -Title $fx.Title -Desktop $desktop -X $npc[0] -Y $npc[1]
+            & $seeker -Action move -Title $fx.Title -Desktop $desktop -X 20 -Y 40
+            Start-Sleep -Milliseconds 250
+            & $seeker -Action move -Title $fx.Title -Desktop $desktop -X $box[0] -Y $box[1]
+            Start-Sleep -Milliseconds 600
+            & $seeker -Action click -Title $fx.Title -Desktop $desktop -X $box[0] -Y $box[1]
+            Start-Sleep -Milliseconds 800
+            $text = Get-Content -LiteralPath $log -Raw
+            # Stock DreamSeeker sends MouseEntered only for the first image-vis
+            # slice the pointer reaches (it never sends MouseExited for these
+            # children), so hover is asserted on npc, the first in the sequence.
+            foreach ($want in @('RADIAL: enter npc', 'RADIAL: click npc', 'RADIAL: click box')) {
+                if ($text -notlike "*$want*") { throw "$($run.Label): missing '$want' in $log" }
+            }
+            Write-Host "$Fixture $($run.Label) click/enter PASS"
+        }
     } finally {
         if ($started) {
             try { & $seeker -Action cleanup -Desktop $desktop }

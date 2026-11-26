@@ -1,8 +1,11 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('start', 'waitlog', 'shot', 'keys', 'text', 'list', 'close', 'cleanup')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('start', 'waitlog', 'shot', 'keys', 'text', 'click', 'move', 'list', 'close', 'cleanup')][string]$Action,
     [int]$Port,
     [string]$Out,
     [string[]]$Keys = @(),
+    # click / move: window coordinates of the map point (as in a shot PNG).
+    [int]$X = 0,
+    [int]$Y = 0,
     [string]$Title = 'Live Test',
     [string]$Text = '',
     # start / waitlog: how long to wait (server port, game window, log line).
@@ -53,6 +56,23 @@ function Require-Window {
     $w = Game-Window
     if (-not $w) { throw "no '$Title' window on desktop $Desktop" }
     return $w
+}
+
+# Mouse coordinates in the harness are window coordinates, as in a shot PNG.
+# Map input goes to the Static pane, so subtract the pane's offset in the
+# window before posting client coordinates to it.
+function Map-Pane([object]$Window) {
+    $pane = [DesktopDriver]::Children($Window.Handle) | Where-Object {
+        $_.Visible -and $_.Class -eq 'Static' -and
+        ($_.Rect.Right - $_.Rect.Left) -gt 100 -and ($_.Rect.Bottom - $_.Rect.Top) -gt 100
+    } | Sort-Object { -(($_.Rect.Right - $_.Rect.Left) * ($_.Rect.Bottom - $_.Rect.Top)) } |
+        Select-Object -First 1
+    if (-not $pane) { throw "no map pane in '$($Window.Title)'" }
+    return @{
+        Handle = $pane.Handle
+        X = $X - ($pane.Rect.Left - $Window.Rect.Left)
+        Y = $Y - ($pane.Rect.Top - $Window.Rect.Top)
+    }
 }
 
 $vk = @{ up = 0x26; down = 0x28; left = 0x25; right = 0x27; enter = 0x0D; escape = 0x1B; tab = 0x09
@@ -126,6 +146,18 @@ switch ($Action) {
             Start-Sleep -Milliseconds 350
         }
         "sent $($Keys -join ',')"
+    }
+    'move' {
+        $win = Require-Window
+        $pane = Map-Pane $win
+        [DesktopDriver]::MouseMove($pane.Handle, $pane.X, $pane.Y)
+        "moved mouse to $X,$Y"
+    }
+    'click' {
+        $win = Require-Window
+        $pane = Map-Pane $win
+        [DesktopDriver]::LeftClick($pane.Handle, $pane.X, $pane.Y)
+        "clicked $X,$Y"
     }
     'text' {
         # Type into the command bar and press Enter, as a player would.

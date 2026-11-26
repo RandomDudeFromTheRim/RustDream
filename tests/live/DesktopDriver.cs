@@ -140,6 +140,24 @@ public static class DesktopDriver
         foreach (char ch in text) PostMessage(hwnd, WM_CHAR, (IntPtr)ch, (IntPtr)1);
     }
 
+    /// Posts a mouse move in client coordinates on a hidden-desktop window.
+    public static void MouseMove(IntPtr hwnd, int x, int y)
+    {
+        IntPtr position = (IntPtr)((y << 16) | (x & 0xffff));
+        PostMessage(hwnd, 0x0200, IntPtr.Zero, position);  // WM_MOUSEMOVE
+    }
+
+    /// Posts a left click in client coordinates on a hidden-desktop window.
+    public static void LeftClick(IntPtr hwnd, int x, int y)
+    {
+        IntPtr position = (IntPtr)((y << 16) | (x & 0xffff));
+        PostMessage(hwnd, 0x0200, IntPtr.Zero, position);  // WM_MOUSEMOVE
+        Thread.Sleep(50);
+        PostMessage(hwnd, 0x0201, (IntPtr)1, position);    // WM_LBUTTONDOWN
+        Thread.Sleep(50);
+        PostMessage(hwnd, 0x0202, IntPtr.Zero, position);  // WM_LBUTTONUP
+    }
+
     /// Posts a right click in client coordinates on a hidden-desktop window.
     public static void RightClick(IntPtr hwnd, int x, int y, bool shift)
     {
