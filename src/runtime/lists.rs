@@ -31,12 +31,21 @@ pub(crate) struct AKey {
 /// single entry, which dominated the VM's boot-time RSS. Dedicated one- and
 /// two-entry variants keep the common cases compact and spill only when a list
 /// genuinely needs a tree.
+#[derive(Clone, Debug)]
+struct PairData {
+    first: (AKey, (Val, Val)),
+    second: (AKey, (Val, Val)),
+}
+
 #[derive(Clone, Default, Debug)]
 enum AssocStorage {
     #[default]
     Empty,
     Single { key: AKey, pair: (Val, Val) },
-    Pair { first: (AKey, (Val, Val)), second: (AKey, (Val, Val)) },
+    // Two entries are common enough to special-case, but keeping the pair
+    // inline made the enum as large as the third-entry map for every list in
+    // the world. Box only the uncommon pair case.
+    Pair(Box<PairData>),
     Large(BTreeMap<AKey, (Val, Val)>),
 }
 
@@ -51,11 +60,11 @@ impl Assoc {
         match &self.storage {
             AssocStorage::Empty => None,
             AssocStorage::Single { key: k, pair } => (*k == key).then_some(pair.1),
-            AssocStorage::Pair { first, second } => {
-                if first.0 == key {
-                    Some(first.1.1)
-                } else if second.0 == key {
-                    Some(second.1.1)
+            AssocStorage::Pair(pair) => {
+                if pair.first.0 == key {
+                    Some(pair.first.1.1)
+                } else if pair.second.0 == key {
+                    Some(pair.second.1.1)
                 } else {
                     None
                 }
@@ -77,26 +86,26 @@ impl Assoc {
                 if *k == akey {
                     *pair = (key, value);
                 } else if akey < *k {
-                    self.storage = AssocStorage::Pair {
+                    self.storage = AssocStorage::Pair(Box::new(PairData {
                         first: (akey, (key, value)),
                         second: (*k, *pair),
-                    };
+                    }));
                 } else {
-                    self.storage = AssocStorage::Pair {
+                    self.storage = AssocStorage::Pair(Box::new(PairData {
                         first: (*k, *pair),
                         second: (akey, (key, value)),
-                    };
+                    }));
                 }
             }
-            AssocStorage::Pair { first, second } => {
-                if first.0 == akey {
-                    first.1 = (key, value);
-                } else if second.0 == akey {
-                    second.1 = (key, value);
+            AssocStorage::Pair(pair) => {
+                if pair.first.0 == akey {
+                    pair.first.1 = (key, value);
+                } else if pair.second.0 == akey {
+                    pair.second.1 = (key, value);
                 } else {
                     let mut map = BTreeMap::new();
-                    map.insert(first.0, first.1);
-                    map.insert(second.0, second.1);
+                    map.insert(pair.first.0, pair.first.1);
+                    map.insert(pair.second.0, pair.second.1);
                     map.insert(akey, (key, value));
                     self.storage = AssocStorage::Large(map);
                 }
@@ -119,15 +128,15 @@ impl Assoc {
                 self.storage = AssocStorage::Empty;
                 return Some(removed);
             }
-            AssocStorage::Pair { first, second } => {
-                let removed = if first.0 == key {
-                    first.1.1
-                } else if second.0 == key {
-                    second.1.1
+            AssocStorage::Pair(pair) => {
+                let removed = if pair.first.0 == key {
+                    pair.first.1.1
+                } else if pair.second.0 == key {
+                    pair.second.1.1
                 } else {
                     return None;
                 };
-                let remaining = if first.0 == key { *second } else { *first };
+                let remaining = if pair.first.0 == key { pair.second } else { pair.first };
                 self.storage = AssocStorage::Single { key: remaining.0, pair: remaining.1 };
                 return Some(removed);
             }
@@ -142,10 +151,10 @@ impl Assoc {
                 } else if map.len() == 2
                     && let Some(((&k1, &v1), (&k2, &v2))) = map.iter().next().zip(map.iter().nth(1))
                 {
-                    shrink = Some(AssocStorage::Pair {
+                    shrink = Some(AssocStorage::Pair(Box::new(PairData {
                         first: (k1, v1),
                         second: (k2, v2),
-                    });
+                    })));
                 }
                 removed
             }
@@ -160,7 +169,7 @@ impl Assoc {
         match &self.storage {
             AssocStorage::Empty => 0,
             AssocStorage::Single { .. } => 1,
-            AssocStorage::Pair { .. } => 2,
+            AssocStorage::Pair(_) => 2,
             AssocStorage::Large(map) => map.len(),
         }
     }
@@ -176,8 +185,8 @@ impl Assoc {
             AssocStorage::Single { pair, .. } => {
                 AssocIter::Small { pairs: std::slice::from_ref(pair), at: 0 }
             }
-            AssocStorage::Pair { first, second } => {
-                AssocIter::Pair { pairs: [first.1, second.1], at: 0 }
+            AssocStorage::Pair(pair) => {
+                AssocIter::Pair { pairs: [pair.first.1, pair.second.1], at: 0 }
             }
             AssocStorage::Large(map) => AssocIter::Large(map.values()),
         }
