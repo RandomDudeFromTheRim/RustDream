@@ -99,6 +99,9 @@ impl<'a> Vm<'a> {
             let id = {
                 let mut lists = self.dmlists.borrow_mut();
                 let id = lists.len() as u32;
+                for &item in &items {
+                    super::refcount::track_add(item);
+                }
                 lists.push(items);
                 self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
@@ -694,6 +697,7 @@ impl<'a> Vm<'a> {
         self.forget_client_images(client.data);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
             slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
             slot.fields = Default::default();
         }
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
@@ -744,6 +748,7 @@ impl<'a> Vm<'a> {
         self.forget_client_images(client);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
             slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
             slot.fields = Default::default();
         }
         self.vm_clients.borrow_mut().retain(|&id| id != client);
@@ -934,6 +939,7 @@ impl<'a> Vm<'a> {
                 fields: fields.into(),
                 created: alloc_creation_seq(&self.world),
             });
+            objects[id as usize].fields.set_owner(id);
             id
         };
         let object = Val::object(id);

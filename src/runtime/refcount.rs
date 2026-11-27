@@ -34,6 +34,159 @@ use std::time::{Duration, Instant};
 
 use super::state::*;
 
+/// Maintained DM reference counts. These count every stored object/list value:
+/// object fields, list vectors and assoc keys/values, contents membership,
+/// globals and frame slots. `refcount()` reads this table; it never walks the
+/// heap.
+#[derive(Default)]
+pub(crate) struct RefCounts {
+    objects: Vec<u32>,
+    lists: Vec<u32>,
+    /// Containers whose count reached zero. They are reclaimed at a safe point,
+    /// after the current expression/stack can no longer revive them.
+    zero: Vec<(u8, u32)>,
+}
+
+impl RefCounts {
+    fn grow_objects(&mut self, id: u32) {
+        if self.objects.len() <= id as usize {
+            self.objects.resize(id as usize + 1, 0);
+        }
+    }
+
+    fn grow_lists(&mut self, id: u32) {
+        if self.lists.len() <= id as usize {
+            self.lists.resize(id as usize + 1, 0);
+        }
+    }
+
+    pub(crate) fn add(&mut self, value: Val) {
+        match value.tag {
+            0x29 => {
+                self.grow_objects(value.data);
+                self.objects[value.data as usize] =
+                    self.objects[value.data as usize].saturating_add(1);
+            }
+            0x28 if value.data != u32::MAX => {
+                self.grow_lists(value.data);
+                self.lists[value.data as usize] = self.lists[value.data as usize].saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn remove(&mut self, value: Val) {
+        match value.tag {
+            0x29 => {
+                if let Some(count) = self.objects.get_mut(value.data as usize) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.zero.push((0x29, value.data));
+                    }
+                }
+            }
+            0x28 if value.data != u32::MAX => {
+                if let Some(count) = self.lists.get_mut(value.data as usize) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.zero.push((0x28, value.data));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn object(&self, id: u32) -> u32 {
+        self.objects.get(id as usize).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn list(&self, id: u32) -> u32 {
+        self.lists.get(id as usize).copied().unwrap_or(0)
+    }
+
+    fn pop_zero(&mut self) -> Option<(u8, u32)> {
+        self.zero.pop()
+    }
+}
+
+thread_local! {
+    /// The VM currently executing on this thread. Every world is single-threaded.
+    static ACTIVE_COUNTS: RefCell<Option<*const RefCell<RefCounts>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn activate(counts: &RefCell<RefCounts>) {
+    ACTIVE_COUNTS.with(|active| *active.borrow_mut() = Some(counts as *const _));
+}
+
+pub(crate) fn track_replace(old: Option<Val>, new: Option<Val>) {
+    ACTIVE_COUNTS.with(|active| {
+        let Some(counts) = *active.borrow() else { return };
+        // SAFETY: the world outlives every VM operation and only the VM thread
+        // mutates the counter table.
+        let counts = unsafe { &*counts };
+        if let Ok(mut counts) = counts.try_borrow_mut() {
+            if let Some(old) = old {
+                counts.remove(old);
+            }
+            if let Some(new) = new {
+                counts.add(new);
+            }
+        }
+    });
+}
+
+pub(crate) fn track_add(value: Val) {
+    track_replace(None, Some(value));
+}
+
+pub(crate) fn track_remove(value: Val) {
+    track_replace(Some(value), None);
+}
+
+/// A root slot is about to lose `value`. The table does not own root counts, so
+/// queue the value for a zero-state check instead of decrementing it.
+pub(crate) fn candidate(value: Val) {
+    if !matches!(value.tag, 0x29 | 0x28) || (value.tag == 0x28 && value.data == u32::MAX) {
+        return;
+    }
+    ACTIVE_COUNTS.with(|active| {
+        let Some(counts) = *active.borrow() else { return };
+        // SAFETY: the world outlives every VM operation and only the VM thread
+        // mutates the counter table.
+        let counts = unsafe { &*counts };
+        if let Ok(mut counts) = counts.try_borrow_mut() {
+            counts.zero.push((value.tag, value.data));
+        }
+    });
+}
+
+impl Vm<'_> {
+    /// Establish maintained counts once the world and boot heap exist.
+    pub(crate) fn rebuild_ref_counts(&self) {
+        activate(&self.world.ref_counts);
+        for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
+            slot.fields.set_owner(id as u32);
+        }
+        // A turf's loc is its map area, not a stored DM reference. The map owns
+        // one area reference instead.
+        for (id, slot) in self.objects.borrow().iter().enumerate() {
+            let kind = self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
+            if kind == 0x0A
+                && let Some(loc) = slot.fields.get(&self.loc_id_spatial)
+            {
+                track_remove(*loc);
+            }
+            if kind == 0x0B && slot.class_id != DELETED_CLASS {
+                self.world.ref_counts.borrow_mut().add(Val::object(id as u32));
+            }
+        }
+        self.lists().track_all();
+        self.contents.borrow().track_all();
+    }
+}
+
+
 thread_local! {
     /// Caller frames of the calls in progress, innermost last.
     static ACTIVE: RefCell<Vec<*const Frame>> = const { RefCell::new(Vec::new()) };
@@ -252,6 +405,80 @@ impl<'a> Vm<'a> {
         walk
     }
 
+    /// A root slot (global, frame or sleeping stack) still owns this value.
+    fn root_holds(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> bool {
+        let mut held = false;
+        self.for_each_root_value(|value| {
+            if !held && value.tag == target.tag && value.data == target.data {
+                held = true;
+            }
+        });
+        if held {
+            return true;
+        }
+        for_each_direct_value(f, stack, aug, |value| {
+            if value.tag == target.tag && value.data == target.data {
+                held = true;
+            }
+        });
+        held
+    }
+
+    /// Reclaim a zero-count container the way DD's value release does: its
+    /// outgoing references are removed, so dependent containers can become zero
+    /// too. Work stays in the queue until the map/contents borrows are free.
+    fn settle_refcounts(&self, f: &Frame, stack: &[Val], aug: Val) {
+        let mut budget = 0usize;
+        loop {
+            let next = self.world.ref_counts.borrow_mut().pop_zero();
+            let Some((tag, id)) = next else { break };
+            budget += 1;
+            if budget > 1_000_000 {
+                break;
+            }
+            let count = {
+                let counts = self.world.ref_counts.borrow();
+                if tag == 0x29 { counts.object(id) } else { counts.list(id) }
+            };
+            if count != 0 {
+                continue;
+            }
+            let target = if tag == 0x29 {
+                Val::object(id)
+            } else {
+                Val { tag: 0x28, data: id }
+            };
+            if self.root_holds(f, stack, aug, target) {
+                continue;
+            }
+            if tag == 0x28 {
+                if id == u32::MAX || self.lists().is_dead(id) {
+                    continue;
+                }
+                self.lists().kill(id);
+            } else {
+                let Some((class, kind, deleted)) = self.objects.borrow().get(id as usize).map(|slot| {
+                    (
+                        slot.class_id,
+                        self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0),
+                        slot.class_id == DELETED_CLASS,
+                    )
+                }) else {
+                    continue;
+                };
+                if deleted || kind == 0x0A || kind == 0x0B || self.class_is_client(class) {
+                    continue;
+                }
+                self.forget_object(id);
+                if let Some(slot) = self.objects.borrow_mut().get_mut(id as usize) {
+                    slot.class_id = DELETED_CLASS;
+                    slot.fields.clear();
+                    slot.fields = Default::default();
+                }
+            }
+        }
+    }
+
     /// `refcount(target)` evaluated in frame `f` with operand stack `stack` (the
     /// argument already popped) and `aug` the frame's last augmented operand.
     pub(crate) fn refcount(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
@@ -272,6 +499,7 @@ impl<'a> Vm<'a> {
         if !counted {
             return 0;
         }
+        self.settle_refcounts(f, stack, aug);
         let wanted = key(target);
         let mut local = 0u32;
         for_each_direct_value(f, stack, aug, |value| {
@@ -287,66 +515,20 @@ impl<'a> Vm<'a> {
             }
         });
 
-        let heap_id = std::rc::Rc::as_ptr(&self.objects) as usize;
-        let list_heap_id = std::rc::Rc::as_ptr(&self.dmlists) as usize;
-        if self.heap_size() >= SNAPSHOT_THRESHOLD {
-            let cached = SNAPSHOT.with(|s| {
-                s.borrow().as_ref().and_then(|(built, cost, heap, list_heap, object_count, counts)| {
-                    let fresh = built.elapsed() < (*cost * SNAPSHOT_REUSE_FACTOR).max(SNAPSHOT_MIN_AGE);
-                    (fresh && *heap == heap_id && *list_heap == list_heap_id).then(|| {
-                        let list_count = counts.len().saturating_sub(*object_count);
-                        let index = match target.tag {
-                            // A target created after the snapshot has no valid
-                            // slot; an id just past object_count would otherwise
-                            // alias a list slot (or read zero).
-                            0x29 if (target.data as usize) < *object_count => target.data as usize,
-                            0x28 if (target.data as usize) < list_count => {
-                                object_count.saturating_add(target.data as usize)
-                            }
-                            _ => return None,
-                        };
-                        Some(counts.get(index).copied().unwrap_or(0))
-                    }).flatten()
-                })
-            });
-            let heap = cached.unwrap_or_else(|| {
-                let started = Instant::now();
-                let objects = self.objects.borrow().len();
-                let lists = self.dmlists.borrow().len();
-                let mut walk = self.walk();
-                for_each_direct_value(f, stack, aug, |value| walk.reach(value));
-                self.for_each_root_value(|value| walk.reach(value));
-                let mut counts = vec![0u32; objects.saturating_add(lists)];
-                walk.run(|v| {
-                    let index = match v.tag {
-                        0x29 => v.data as usize,
-                        0x28 => objects.saturating_add(v.data as usize),
-                        _ => return,
-                    };
-                    if let Some(count) = counts.get_mut(index) {
-                        *count += 1;
-                    }
-                });
-                let index = match target.tag {
-                    0x29 => target.data as usize,
-                    0x28 => objects.saturating_add(target.data as usize),
-                    _ => usize::MAX,
-                };
-                let n = counts.get(index).copied().unwrap_or(0);
-                SNAPSHOT.with(|s| *s.borrow_mut() = Some((started, started.elapsed(), heap_id, list_heap_id, objects, counts)));
-                n
-            });
-            return local + outer + heap;
-        }
-        let mut walk = self.walk();
-        for_each_direct_value(f, stack, aug, |value| walk.reach(value));
-        self.for_each_root_value(|value| walk.reach(value));
-        let mut heap = 0u32;
-        walk.run(|v| {
-            if key(v) == wanted {
-                heap += 1;
+        let heap = {
+            let counts = self.world.ref_counts.borrow();
+            match target.tag {
+                0x29 => counts.object(target.data),
+                0x28 => counts.list(target.data),
+                _ => 0,
             }
-        });
+        };
+        if std::env::var_os("RUSTYOND_REFCOUNT_DEBUG").is_some() {
+            eprintln!(
+                "[refcount] tag=0x{:02x} id={} local={local} outer={outer} heap={heap}",
+                target.tag, target.data
+            );
+        }
         local + outer + heap
     }
 }

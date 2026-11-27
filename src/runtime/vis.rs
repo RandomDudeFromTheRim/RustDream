@@ -226,6 +226,7 @@ impl Vm<'_> {
         if let Some(items) = self.dmlists.borrow_mut().get_mut(list as usize) {
             let at = at.unwrap_or(items.len()).min(items.len());
             items.insert(at, item);
+            super::refcount::track_add(item);
         }
         self.vis_link_back(item.data, holder);
         self.vis_mark(holder);
@@ -242,7 +243,17 @@ impl Vm<'_> {
             let mut ls = self.dmlists.borrow_mut();
             let Some(items) = ls.get_mut(list as usize) else { return false };
             let before = items.len();
-            items.retain(|v| !(v.tag == 0x29 && v.data == item.data));
+            let mut removed_values = Vec::new();
+            items.retain(|v| {
+                let keep = !(v.tag == 0x29 && v.data == item.data);
+                if !keep {
+                    removed_values.push(*v);
+                }
+                keep
+            });
+            for value in removed_values {
+                super::refcount::track_remove(value);
+            }
             items.len() != before
         };
         if removed {
@@ -361,7 +372,7 @@ impl Vm<'_> {
                     self.vis_remove(holder.data, Val::object(id));
                 }
             }
-            self.lists().kill(list);
+            self.lists().kill_without_counts(list);
         }
         // Both lists die with their owner (lists.rs): a reference still held to
         // one acts as null (dd.exe, probe vislists visafterdelete).

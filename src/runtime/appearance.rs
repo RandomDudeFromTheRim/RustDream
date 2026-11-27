@@ -1169,6 +1169,7 @@ impl<'a> Vm<'a> {
             fields,
             created: alloc_creation_seq(&f.world),
         });
+        objects[id as usize].fields.set_owner(id);
         drop(objects);
         // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
         self.register_builtin(id, path);

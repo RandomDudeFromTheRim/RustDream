@@ -111,6 +111,7 @@ impl Vm<'_> {
                     fields,
                     created: alloc_creation_seq(&f.world),
                 });
+                objects[id as usize].fields.set_owner(id);
                 Val::object(id)
             }
         };
@@ -206,6 +207,13 @@ impl Vm<'_> {
                 .unwrap_or(Val::null());
             if existing.tag == 0x28 {
                 f.lists().dirty(existing.data);
+                let old = f.dmlists.borrow().get(existing.data as usize).cloned().unwrap_or_default();
+                for &value in &old {
+                    crate::runtime::refcount::track_remove(value);
+                }
+                for &value in &entries {
+                    crate::runtime::refcount::track_add(value);
+                }
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(existing.data as usize) {
                     *list = entries;
                 }

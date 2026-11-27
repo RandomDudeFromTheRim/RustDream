@@ -476,7 +476,9 @@ impl<'a> Vm<'a> {
             fields: fields.into(),
             created: alloc_creation_seq(&f.world),
         });
-        Val { tag: 0x29, data: objs.len() as u32 - 1 }
+        let id = objs.len() as u32 - 1;
+        objs[id as usize].fields.set_owner(id);
+        Val { tag: 0x29, data: id }
     }
 
     /// Leave every open `try` whose body does not contain `dest` (`Catch`, `TryJmp`).
@@ -1090,11 +1092,13 @@ impl<'a> Vm<'a> {
                             if let Some(area) = slot.fields.get(&f.loc_id_spatial) {
                                 fields.insert(f.loc_id_spatial, *area);
                             }
+                            slot.fields.clear();
                             *slot = ObjSlot {
                                 class_id,
                                 fields: fields.into(),
                                 created: alloc_creation_seq(&f.world),
                             };
+                            objs[location.data as usize].fields.set_owner(location.data);
                             location.data
                         } else {
                             objs.push(ObjSlot {
@@ -1102,7 +1106,9 @@ impl<'a> Vm<'a> {
                                 fields: fields.into(),
                                 created: alloc_creation_seq(&f.world),
                             });
-                            (objs.len() - 1) as u32
+                            let id = (objs.len() - 1) as u32;
+                            objs[id as usize].fields.set_owner(id);
+                            id
                         }
                     };
                     let obj = Val { tag: 0x29, data: id };
@@ -3615,6 +3621,9 @@ impl<'a> Vm<'a> {
                     }
                     let id = {
                         let mut ls = f.dmlists.borrow_mut();
+                        for &item in &items {
+                            crate::runtime::refcount::track_add(item);
+                        }
                         ls.push(items);
                         (ls.len() - 1) as u32
                     };

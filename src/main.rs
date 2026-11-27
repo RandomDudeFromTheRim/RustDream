@@ -3341,6 +3341,7 @@ fn run() {
         dead_lists: Default::default(),
         assoc_only: Default::default(),
         lent_ids: Default::default(),
+        ref_counts: RefCell::new(Default::default()),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -3566,6 +3567,7 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
+        vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
@@ -4257,6 +4259,7 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
+        vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
