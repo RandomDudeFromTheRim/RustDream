@@ -735,6 +735,16 @@ impl<'a> Vm<'a> {
     /// outgoing references are removed, so dependent containers can become zero
     /// too. Work stays in the queue until the map/contents borrows are free.
     fn settle_refcounts(&self, f: &Frame, stack: &[Val], aug: Val) {
+        // Auto-reclamation is still under native-root audit. On a large world a
+        // missed owner must not delete live state; keep counts maintained but do
+        // not collapse until the audit covers every owner. Small test worlds
+        // keep exercising the full path.
+        if std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE")
+            .is_none_or(|value| value == "0")
+            && self.objects.borrow().len() + self.dmlists.borrow().len() >= 200_000
+        {
+            return;
+        }
         // First discard stale entries and entries still held by a frame/task
         // root. Checking roots is cheap and avoids a heap walk for the common
         // "zero table count but a local/global still owns it" case.
