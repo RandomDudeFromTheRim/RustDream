@@ -3,6 +3,7 @@
 mod binary;
 mod bytecode;
 mod commands;
+mod latency;
 mod profiler;
 mod lifecycle;
 mod format;
@@ -535,9 +536,23 @@ fn run_commands(
     let count = ready.len();
     let execution = profiler::stage("command execution");
     for command in ready {
+        let received = command.received_at();
+        let connection = command.connection();
+        let kind = match &command {
+            commands::Command::Move(_) => "input -> move flush",
+            commands::Command::Verb(_) => "input -> verb flush",
+        };
+        if let Some(received) = received {
+            latency::record("input -> dispatch", received.elapsed());
+        }
+        let dispatch_started = std::time::Instant::now();
         match command {
             commands::Command::Move(step) => dispatch_moves(vm, vec![step], server, resources),
             commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
+        }
+        latency::record("command dispatch", dispatch_started.elapsed());
+        if let Some(received) = received {
+            server.note_command_dispatched(connection, received, kind);
         }
     }
     drop(execution);
