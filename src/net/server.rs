@@ -212,6 +212,8 @@ pub struct VerbInvocation {
     /// Stable connection id, so a VM client can be found even if the connection
     /// vector has shifted since the click was decoded.
     pub connection: u64,
+    /// When the frame carrying this command was read from the socket.
+    pub received_at: Option<Instant>,
     pub id: u16,
     pub src_kind: u8,
     pub src_ref: u32,
@@ -263,6 +265,8 @@ pub enum ClientCommand {
 pub struct MoveIntent {
     pub connection: u64,
     pub dir: u8,
+    /// When the frame carrying this step was read from the socket.
+    pub received_at: Option<Instant>,
 }
 
 /// A prompt the VM parked on, as seen by the wire layer. Choices are kept in
@@ -394,6 +398,8 @@ struct Client {
     hud_fingerprint: Option<u64>,
     keepalive: u16,
     last_keepalive: Instant,
+    /// Wall time of the most recent socket read for this connection.
+    last_input_at: Instant,
     connected: Instant,
     player_x: u16,
     player_y: u16,
@@ -556,6 +562,7 @@ impl Client {
             hud_fingerprint: None,
             keepalive: 0,
             last_keepalive: Instant::now(),
+            last_input_at: Instant::now(),
             connected: Instant::now(),
             player_x: world::START_X,
             player_y: world::START_Y,
@@ -1396,6 +1403,8 @@ pub struct Server {
     vis_scanned: bool,
     vis_objects: HashMap<u32, WireObject>,
     vis_dirty: HashSet<u32>,
+    /// Dispatched commands whose response flush has not happened yet.
+    pending_latency: HashMap<u64, Vec<(Instant, &'static str)>>,
 }
 
 /// Where a vis_contents holder is, for the wire.
@@ -2045,6 +2054,7 @@ impl Server {
             vis_objects: HashMap::new(),
             vis_dirty: HashSet::new(),
             animations: Default::default(),
+            pending_latency: HashMap::new(),
         })
     }
 
@@ -2225,6 +2235,17 @@ impl Server {
     #[cfg(test)]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    /// Remember a dispatched command until the next response flush, so the
+    /// end-to-end input latency can be recorded there.
+    pub fn note_command_dispatched(
+        &mut self,
+        connection: u64,
+        received: Instant,
+        kind: &'static str,
+    ) {
+        self.pending_latency.entry(connection).or_default().push((received, kind));
     }
 
     /// Verbs and arrow-key steps decoded since the previous poll, in the
@@ -4539,6 +4560,7 @@ impl Server {
                         break;
                     }
                     Ok(n) => {
+                        client.last_input_at = Instant::now();
                         if wire_log_enabled() {
                             eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
                         }
@@ -4678,6 +4700,15 @@ impl Server {
             self.lifecycle.held.remove(&c.conn_id);
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
         }
+
+        if !self.pending_latency.is_empty() {
+            for (_, entries) in self.pending_latency.drain() {
+                for (received, kind) in entries {
+                    crate::latency::record(kind, received.elapsed());
+                }
+            }
+        }
+        crate::latency::maybe_report();
 
         if !had_work {
             std::thread::sleep(timeout.min(Duration::from_millis(20)));
@@ -5148,7 +5179,11 @@ impl Server {
     /// `apply_moved_mob` serializes whatever the DM world actually did.
     fn move_player(&mut self, idx: usize, dir: u8) {
         let connection = self.clients[idx].conn_id;
-        self.moves.push(MoveIntent { connection, dir });
+        self.moves.push(MoveIntent {
+            connection,
+            dir,
+            received_at: Some(self.clients[idx].last_input_at),
+        });
         self.command_order.push(false);
     }
 
@@ -5690,6 +5725,7 @@ impl Server {
                             self.verbs.push(VerbInvocation {
                                 client: idx,
                                 connection: self.clients[idx].conn_id,
+                                received_at: Some(self.clients[idx].last_input_at),
                                 id,
                                 src_kind,
                                 src_ref,

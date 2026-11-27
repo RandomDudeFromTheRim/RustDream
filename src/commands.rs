@@ -27,6 +27,13 @@ impl Command {
             Command::Verb(v) => v.connection,
         }
     }
+
+    pub(crate) fn received_at(&self) -> Option<std::time::Instant> {
+        match self {
+            Command::Move(m) => m.received_at,
+            Command::Verb(v) => v.received_at,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -46,7 +53,9 @@ impl CommandQueue {
     /// commands waiting.
     pub(crate) fn push(&mut self, command: Command, instant: bool) -> bool {
         let conn = command.connection();
-        let received = (self.timing || crate::profiler::active()).then(std::time::Instant::now);
+        let received = command
+            .received_at()
+            .or_else(|| (self.timing || crate::profiler::active()).then(std::time::Instant::now));
         match self.queues.iter_mut().find(|(c, _)| *c == conn) {
             Some((_, q)) if q.len() >= MAX_BACKLOG => return false,
             Some((_, q)) => q.push_back((command, instant, received)),
@@ -70,6 +79,7 @@ impl CommandQueue {
             for (command, instant, received) in queue.drain(..) {
                 if (instant || !regular_taken) && let Some(received) = received {
                     let wait = received.elapsed();
+                    crate::latency::record("command queue wait", wait);
                     if crate::profiler::active() {
                         crate::profiler::record("command queue wait", wait);
                     }
@@ -105,7 +115,7 @@ mod tests {
     use crate::net::server::MoveIntent;
 
     fn step(connection: u64, dir: u8) -> Command {
-        Command::Move(MoveIntent { connection, dir })
+        Command::Move(MoveIntent { connection, dir, received_at: None })
     }
 
     fn dirs(cmds: &[Command]) -> Vec<(u64, u8)> {
