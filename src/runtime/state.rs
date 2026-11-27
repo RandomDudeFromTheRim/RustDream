@@ -1857,7 +1857,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         Var::Global(n) => {
             let mut g = f.globals.borrow_mut();
             if n < g.len() {
-                super::refcount::candidate(g[n]);
+                super::refcount::track_replace(Some(g[n]), Some(val));
                 g[n] = val;
             }
         }

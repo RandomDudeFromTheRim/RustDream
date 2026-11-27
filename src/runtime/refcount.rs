@@ -1,13 +1,13 @@
 //! `refcount(x)`: how many references BYOND holds to a value, not counting the one
 //! `refcount()` itself pushed.
 //!
-//! The VM does not reference-count, so the count is rebuilt by walking what dd.exe
-//! would still hold: globals, the running frame (locals, args, src, usr, `.`, the
-//! cache register, the operand stack and the last augmented-assignment operand), the
-//! frames suspended in calls further up the chain (through `ActiveFrame`), sleeping
-//! tasks, and every list and object reachable from those or from the map. Lists and
-//! datums nothing reaches any more are garbage in dd.exe, so their contents don't
-//! count, even though this VM never frees their slots.
+//! The VM maintains a counter per object and list, updated whenever a stored
+//! object/list value is created, overwritten or destroyed. Object fields, list
+//! vectors and assoc trees, contents membership, globals and frame slots update
+//! the counter directly. Values held only in the current operand stack or
+//! augmented-assignment register are added at the query, as dd.exe's own stack
+//! holds them. Zero-count containers are reclaimed at the next safe point, which
+//! is what makes an unreachable list stop contributing its items (probe T17).
 //!
 //! Rules measured against dd.exe (tests/probes_diff/refcount):
 //! - a list item counts once per occurrence; an associated key counts twice (vector
@@ -17,20 +17,10 @@
 //! - an area has one built-in reference; turfs, the world, numbers, text and type
 //!   paths are always 0.
 //!
-//! Not modelled: operand stacks of outer frames, and frames whose caller entered them
-//! from Rust rather than through `call_frame`/`invoke`.
-//!
-//! A full walk is linear in the heap. Small worlds walk on every call. A large world
-//! (/tg/station: ~1M objects, ~4.5M lists) costs about 100 ms per walk, while dd.exe's
-//! own count is O(1); TG's SSgarbage calls `refcount()` every tick, so walking per
-//! tick spent each tick's whole budget and starved `CHECK_TICK` work (MC init took
-//! minutes). A large world therefore reuses one heap count until it is 20 times as
-//! old as the walk took (at least 50 ms), keeping walks near 5% of wall time; the
-//! running frame and the roots are always counted fresh. A stale heap count only
-//! shifts when TG's GC decides an object is collected, which it rechecks anyway.
+//! The old reachability scanner remains behind `RUSTYOND_REFCOUNT_AUDIT` as a
+//! debug oracle; it is not used for normal queries.
 
 use std::cell::RefCell;
-use std::time::{Duration, Instant};
 
 use super::state::*;
 
@@ -168,6 +158,9 @@ impl Vm<'_> {
         for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
             slot.fields.set_owner(id as u32);
         }
+        for &value in self.globals.borrow().iter() {
+            track_add(value);
+        }
         // A turf's loc is its map area, not a stored DM reference. The map owns
         // one area reference instead.
         for (id, slot) in self.objects.borrow().iter().enumerate() {
@@ -190,11 +183,6 @@ impl Vm<'_> {
 thread_local! {
     /// Caller frames of the calls in progress, innermost last.
     static ACTIVE: RefCell<Vec<*const Frame>> = const { RefCell::new(Vec::new()) };
-    /// `(built at, walk cost, heap identity, object count, counts)` for the
-    /// large-world path. Counts are indexed by object id, then by
-    /// `object_count + list id`; this avoids rebuilding a hashed map of every
-    /// heap reference on each snapshot.
-    static SNAPSHOT: RefCell<Option<(Instant, Duration, usize, usize, usize, Vec<u32>)>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn with_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
@@ -206,15 +194,6 @@ pub(crate) fn with_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
         visit(&frames)
     })
 }
-
-/// Heaps at or above this many objects plus lists use the reused snapshot.
-const SNAPSHOT_THRESHOLD: usize = 200_000;
-
-/// A snapshot is reused until it is this many times as old as its walk took.
-const SNAPSHOT_REUSE_FACTOR: u32 = 20;
-
-/// ...and at least this old, so a fast walk is still not repeated every call.
-const SNAPSHOT_MIN_AGE: Duration = Duration::from_millis(50);
 
 /// Registers a caller frame for the duration of a call made from it. The frame is
 /// borrowed shared for the guard's whole lifetime, so reading it from a nested
@@ -353,15 +332,8 @@ impl Walk<'_, '_> {
 }
 
 impl<'a> Vm<'a> {
-    fn heap_size(&self) -> usize {
-        self.objects.borrow().len() + self.dmlists.borrow().len()
-    }
-
-    /// Values held outside the heap: globals, frames up the chain and sleeping tasks.
+    /// Values held outside the table: active frames and sleeping tasks.
     fn for_each_root_value(&self, mut visit: impl FnMut(Val)) {
-        for &value in self.globals.borrow().iter() {
-            visit(value);
-        }
         ACTIVE.with(|a| {
             let mut frames: Vec<*const Frame> = a.borrow().clone();
             frames.sort();
@@ -403,6 +375,22 @@ impl<'a> Vm<'a> {
             walk.reach(Val { tag: 0x29, data: client });
         }
         walk
+    }
+
+    /// Debug oracle: the old reachability walk. Only used when
+    /// `RUSTYOND_REFCOUNT_AUDIT` is set.
+    fn refcount_walk(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
+        let mut walk = self.walk();
+        for_each_direct_value(f, stack, aug, |value| walk.reach(value));
+        self.for_each_root_value(|value| walk.reach(value));
+        let wanted = key(target);
+        let mut count = 0u32;
+        walk.run(|value| {
+            if key(value) == wanted {
+                count += 1;
+            }
+        });
+        count
     }
 
     /// A root slot (global, frame or sleeping stack) still owns this value.
@@ -529,6 +517,16 @@ impl<'a> Vm<'a> {
                 target.tag, target.data
             );
         }
-        local + outer + heap
+        let total = local + outer + heap;
+        if std::env::var_os("RUSTYOND_REFCOUNT_AUDIT").is_some() {
+            let walked = local + outer + self.refcount_walk(f, stack, aug, target);
+            if walked != total {
+                eprintln!(
+                    "[refcount-audit] tag=0x{:02x} id={} table={} walk={}",
+                    target.tag, target.data, total, walked
+                );
+            }
+        }
+        total
     }
 }
