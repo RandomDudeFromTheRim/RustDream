@@ -19,6 +19,7 @@ use std::rc::Rc;
 use binary::*;
 use bytecode::*;
 use format::*;
+use runtime::animate::clear_last_target;
 use runtime::*;
 
 #[global_allocator]
@@ -3794,8 +3795,12 @@ fn run() {
                         commands.new_tick();
                         let vm_started = serve_timing_enabled().then(std::time::Instant::now);
                         vm.drain();
+                        // DD clears its remembered animate target after due
+                        // sleepers have resumed, then again after link commands.
+                        clear_last_target();
                         let ready = commands.take_ready();
                         run_commands(&vm, &mut server, &wire_resources, ready);
+                        clear_last_target();
                         let world_work = profiler::stage("world tick and client Stat");
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
@@ -3808,9 +3813,12 @@ fn run() {
                         }
                         vm.log_memory("serve-tick");
                         let map_started = std::time::Instant::now();
+                        // DD sends the early client.screen/HUD 0x76 refresh before
+                        // map sync. The late vis 0xd8 stays after object frames,
+                        // inside flush_map_mutations.
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
-                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         map_busy += map_started.elapsed();
                         if serve_timing_enabled() && map_started.elapsed().as_millis() >= 100 {
                             eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_started.elapsed().as_micros());
@@ -3907,9 +3915,9 @@ fn run() {
                         for (req, value) in replies {
                             vm.resolve_winget(req, &value);
                         }
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
-                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
                     // Movement keys and verbs are commands: one regular command
@@ -3948,8 +3956,8 @@ fn run() {
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
                         vm.drain();
-                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -3957,8 +3965,8 @@ fn run() {
                     if !mouse_ext.is_empty() {
                         dispatch_mouse_ext(&vm, mouse_ext, &server);
                         vm.drain();
-                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -3966,9 +3974,9 @@ fn run() {
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
                         vm.drain();
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
-                        refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -4278,6 +4286,8 @@ fn run() {
             ));
             vm.advance_tick();
             vm.drain();
+            // Same cleanup point as the serve loop: due sleepers have resumed.
+            clear_last_target();
             vm.world_tick();
             next = sequence.next();
             if next.is_none() && !complete {

@@ -175,6 +175,16 @@ pub(crate) fn in_animate_write() -> bool {
     ANIMATE_WRITE.with(|c| c.get())
 }
 
+/// Drop DD's global remembered `animate()` target.
+///
+/// byond-re clears this value after due sleepers have resumed and again after
+/// queued client commands have been dispatched (`1017a1b0`, `101c40a0`), so a
+/// target does not survive into the next map-send phase. Sleep/spawn do not
+/// save or restore it.
+pub(crate) fn clear_last_target() {
+    REGISTRY.with(|r| r.borrow_mut().last = None);
+}
+
 fn debug_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("DM_DEBUG_ANIMATE").is_some())
