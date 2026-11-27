@@ -95,9 +95,10 @@ VM:
 - `walk()`, `walk_to()`, `walk_towards()`, `walk_away()` and `walk_rand()` are accepted
   and do nothing.
 - `del()` of a list does nothing.
-- `refcount()` doesn't count references held on outer frames' operand stacks. On worlds
-  with 200k+ objects and lists it reuses a reachability snapshot until the snapshot is 20
-  walk-times old, so it can be stale.
+- `refcount()` uses maintained per-object/list counters for stored heap values
+  (object fields, lists, assoc trees, contents, globals) and reclaims zero-count
+  containers like dd.exe. Frame slots and operand stacks are added from the
+  query-time roots.
 - `/world/Reboot()` has no built-in behind `..()` (it prints a `[rustyond]` line), so a
   passed TG restart vote leaves the world in its ending state instead of rebooting.
 - A `world/Del` run by `del world`/`shutdown()` that sleeps is not waited for (dd.exe
