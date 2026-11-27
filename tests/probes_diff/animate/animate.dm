@@ -547,3 +547,13 @@
 	catch (var/e)
 		return err(e)
 	. = "[P.alpha]|[F.size]"
+
+// An omitted positional (TG's `time = 5, , easing = ...`) is coerced to 0 and
+// fills the loop slot; it is not an error.
+/proc/t59()
+	var/obj/O = mk()
+	try
+		animate(O, alpha = 3, time = 4, , easing = LINEAR_EASING)
+	catch (var/e)
+		return err(e)
+	. = "[O.alpha]"

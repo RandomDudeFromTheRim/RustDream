@@ -351,7 +351,13 @@ impl Vm<'_> {
                         out.object = Some(*item);
                     } else if out.source.is_none() && self.is_var_source(f, *item) {
                         out.source = Some(*item);
-                    } else if item.tag == 0x2A {
+                    } else {
+                        // byond-re coerces every non-string positional after the
+                        // object/appearance into the first unset scalar slot with
+                        // Value2Num (null becomes 0), not just numeric values. An
+                        // omitted DM argument such as `time = 5, , easing = ...`
+                        // therefore fills `loop` with 0. Only a sixth scalar
+                        // positional is "too many args".
                         let v = item.as_f32();
                         if !out.time_set { out.time = v; out.time_set = true; }
                         else if !out.loop_set { out.loops = v as i32; out.loop_set = true; }
@@ -359,8 +365,6 @@ impl Vm<'_> {
                         else if !out.flags_set { out.flags = v as i32 as u32; out.flags_set = true; }
                         else if !out.delay_set { out.delay = v; out.delay_set = true; }
                         else { return Err("too many args".into()); }
-                    } else {
-                        return Err("too many args".into());
                     }
                 }
             }
