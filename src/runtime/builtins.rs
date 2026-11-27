@@ -659,6 +659,16 @@ impl<'a> Vm<'a> {
 
     /// `list -= value` removes the last copy of each item in place, with its value.
     pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
+        let is_area_contents = a.tag == 0x28 && f.contents.borrow().area_of_view(a.data).is_some();
+        if is_area_contents {
+            let rm = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
+            for turf in rm {
+                if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0A {
+                    set_loc(f, turf.data, Val::null());
+                }
+            }
+            return a;
+        }
         if self.vis_sub_value(a, b) {
             return a;
         }
@@ -1291,6 +1301,19 @@ impl<'a> Vm<'a> {
                             if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0a {
                                 set_loc(f, turf.data, Val::object(area));
                             }
+                        }
+                    }
+                    return Ok(Val::null());
+                }
+                "Remove" | "RemoveAll" => {
+                    let members: Vec<Val> = if name == "RemoveAll" || argv.is_empty() {
+                        f.contents.borrow().area_items(area).map(Val::object).collect()
+                    } else {
+                        argv.iter().copied().collect()
+                    };
+                    for turf in members {
+                        if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0A {
+                            set_loc(f, turf.data, Val::null());
                         }
                     }
                     return Ok(Val::null());

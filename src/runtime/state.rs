@@ -718,6 +718,14 @@ pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val>
     object_field_from(slot, field, f.class_defaults.as_slice(), f.class_tags.as_slice())
 }
 
+fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
+    let (w, h, _) = dimensions;
+    if w <= 0 || h <= 0 { return usize::MAX; }
+    let (x, y, z) = (coords.0 - 1, coords.1 - 1, coords.2 - 1);
+    if x < 0 || y < 0 || z < 0 { return usize::MAX; }
+    (z as usize * h as usize + y as usize) * w as usize + x as usize
+}
+
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     let loc = if loc.tag == 0x29 && matches!(object_tag(f, loc.data), 0x08..=0x0b) {
         loc
@@ -739,6 +747,10 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     let previous = object_loc(f, id);
     let previous_data = previous;
     let next_data = (loc.tag == 0x29).then_some(loc.data);
+    let is_turf = matches!(object_tag(f, id), 0x0A);
+    let previous_area = previous.filter(|&id| matches!(object_tag(f, id), 0x0B));
+    let next_area = (loc.tag == 0x29 && matches!(object_tag(f, loc.data), 0x0B))
+        .then_some(loc.data);
     {
         let mut objects = f.objects.borrow_mut();
         if let Some(slot) = objects.get_mut(id as usize) {
@@ -749,6 +761,28 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
             }
             if let Some(next) = next_data {
                 contents.insert(next, id);
+            }
+        }
+    }
+    if is_turf && previous_data != next_data {
+        let coords = f.world.grid.borrow().positions.get(&id).copied();
+        if let Some(coords) = coords {
+            let mut grid = f.world.grid.borrow_mut();
+            // A turf leaving an area invalidates that area's cached first turf;
+            // the next x/y/z read recomputes it from the grid. A turf joining
+            // an area becomes its first turf if it is earlier in cell order.
+            if let Some(area) = previous_area {
+                if grid.positions.get(&area) == Some(&coords) {
+                    grid.positions.remove(&area);
+                }
+            }
+            if let Some(area) = next_area {
+                let replace = grid.positions.get(&area).copied().is_none_or(|old| {
+                    cell_rank(grid.dimensions, coords) < cell_rank(grid.dimensions, old)
+                });
+                if replace {
+                    grid.positions.insert(area, coords);
+                }
             }
         }
     }
@@ -998,8 +1032,37 @@ pub(crate) fn atom_turf(f: &Frame, id: u32) -> Option<u32> {
 
 /// Coordinates exposed by atom.x/y/z. Nested movables read zero in these fields.
 pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
-    let position_id = match object_tag(f, id) {
-        0x0A | 0x0B => id,
+    let tag = object_tag(f, id);
+    if tag == 0x0B {
+        let mut grid = f.world.grid.borrow_mut();
+        if let Some(coords) = grid.positions.get(&id).copied() {
+            return Some(coords);
+        }
+        // byond-re reads area x/y/z from the first turf bound to the area
+        // (`Area_ComputeLoc`, 101f5760). A dynamically created area has no
+        // cached position until its first turf is assigned, which TG does
+        // during map loading after the compiled map has already been read.
+        let (w, h) = (grid.dimensions.0 as usize, grid.dimensions.1 as usize);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let objects = f.objects.borrow();
+        let cell = grid.turfs.iter().position(|&turf| {
+            turf != u32::MAX
+                && objects.get(turf as usize)
+                    .and_then(|slot| slot.fields.get(&f.loc_id_spatial))
+                    .is_some_and(|loc| loc.tag == 0x29 && loc.data == id)
+        })?;
+        let coords = (
+            (cell % w) as i32 + 1,
+            ((cell / w) % h) as i32 + 1,
+            (cell / (w * h)) as i32 + 1,
+        );
+        grid.positions.insert(id, coords);
+        return Some(coords);
+    }
+    let position_id = match tag {
+        0x0A => id,
         0x08 | 0x09 => {
             let loc = object_loc(f, id)?;
             if object_tag(f, loc) != 0x0A {
