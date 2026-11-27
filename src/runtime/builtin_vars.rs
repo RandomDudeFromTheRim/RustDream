@@ -37,11 +37,14 @@ fn is_rule_var(name: &str) -> bool {
 /// and negative values store `0`, which `FUN_101e1f60` replaces with the world
 /// tick at send time.
 fn client_frame_ms(name: &str, value: f32) -> u32 {
-    if name == "fps" {
-        if value == 0.0 { 0 } else { (1000.0 / value).round() as u32 }
+    // Client_WriteVar (10174a70): FloatTou4c/FloatTos4c truncate toward zero.
+    // Rounding here made `client.fps = 60` send 17 ms instead of DD's 16 ms.
+    let ms = if name == "fps" {
+        if value == 0.0 { 0.0 } else { 1000.0 / value }
     } else {
-        (value * 100.0).round() as u32
-    }
+        value * 100.0
+    };
+    if !ms.is_finite() || ms <= 0.0 { 0 } else { ms.clamp(0.0, u32::MAX as f32) as u32 }
 }
 
 /// Body of the live `0x0037`: `[world tick ms][client frame ms]`.
@@ -256,10 +259,13 @@ mod tests {
     fn client_timing_matches_byond_conversion() {
         assert_eq!(client_frame_ms("fps", 100.0), 10);
         assert_eq!(client_frame_ms("fps", 20.0), 50);
+        assert_eq!(client_frame_ms("fps", 60.0), 16);
+        assert_eq!(client_frame_ms("fps", 59.94), 16);
         assert_eq!(client_frame_ms("fps", 0.0), 0);
         assert_eq!(client_frame_ms("fps", -1.0), 0);
         assert_eq!(client_frame_ms("tick_lag", 0.5), 50);
         assert_eq!(client_frame_ms("tick_lag", 1.0), 100);
+        assert_eq!(client_frame_ms("tick_lag", 0.333), 33);
         assert_eq!(client_frame_ms("tick_lag", 0.0), 0);
     }
 

@@ -1940,7 +1940,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 /// `FUN_101e1f60` puts the current world tick first in the same `0x0037`.
 pub(crate) fn tick_ms(vm: &Vm<'_>) -> u32 {
     let lag = vm.world.tick_lag.get();
-    if lag.is_finite() && lag > 0.0 { (lag * 100.0).round().clamp(1.0, 60_000.0) as u32 } else { 50 }
+    if lag.is_finite() && lag > 0.0 { (lag * 100.0).clamp(1.0, 60_000.0) as u32 } else { 50 }
 }
 
 fn grid_index(x: usize, y: usize, z: usize, width: usize, height: usize) -> usize {
