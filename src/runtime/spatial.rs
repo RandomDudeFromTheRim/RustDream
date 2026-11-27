@@ -330,7 +330,9 @@ impl Vm<'_> {
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[v.data as usize];
             slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
+            // Drop a deleted atom's field vector capacity too; `clear()` would
+            // leave a large Dense allocation attached to a dead slot forever.
+            slot.fields = Default::default();
         }
         Ok(())
     }
@@ -356,7 +358,7 @@ impl Vm<'_> {
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[id as usize];
             slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
+            slot.fields = Default::default();
         }
     }
 

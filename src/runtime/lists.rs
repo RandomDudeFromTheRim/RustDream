@@ -299,7 +299,9 @@ impl Lists<'_> {
     pub(crate) fn kill(&self, id: u32) {
         self.assoc_only.borrow_mut().remove(&id);
         if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
-            items.clear();
+            // A killed list is not reused; release its item capacity instead of
+            // keeping every dead vis/list slot's allocation alive.
+            *items = Vec::new();
         }
         if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
             *assoc = Assoc::default();

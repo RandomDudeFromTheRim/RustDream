@@ -694,7 +694,7 @@ impl<'a> Vm<'a> {
         self.forget_client_images(client.data);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
             slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
+            slot.fields = Default::default();
         }
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
     }
@@ -744,7 +744,7 @@ impl<'a> Vm<'a> {
         self.forget_client_images(client);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
             slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
+            slot.fields = Default::default();
         }
         self.vm_clients.borrow_mut().retain(|&id| id != client);
     }
