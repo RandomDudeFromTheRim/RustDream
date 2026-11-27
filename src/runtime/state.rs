@@ -1009,7 +1009,11 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
         VarProxy::Global => {
             if let Ok(i) = f.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name) {
                 let (_, slot, flags) = f.global_vars.entries[i];
-                if flags & 2 == 0 { f.globals.borrow_mut()[slot] = val; }
+                if flags & 2 == 0 {
+                    let mut globals = f.globals.borrow_mut();
+                    super::refcount::track_replace(Some(globals[slot]), Some(val));
+                    globals[slot] = val;
+                }
             }
         }
         VarProxy::World => f.world.set(name, val),
