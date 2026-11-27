@@ -41,7 +41,7 @@ thread_local! {
     /// large-world path. Counts are indexed by object id, then by
     /// `object_count + list id`; this avoids rebuilding a hashed map of every
     /// heap reference on each snapshot.
-    static SNAPSHOT: RefCell<Option<(Instant, Duration, usize, usize, Vec<u32>)>> = const { RefCell::new(None) };
+    static SNAPSHOT: RefCell<Option<(Instant, Duration, usize, usize, usize, Vec<u32>)>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn with_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
@@ -90,10 +90,25 @@ fn key(v: Val) -> u64 {
 }
 
 /// Values a frame holds directly.
-fn frame_values(f: &Frame, out: &mut Vec<Val>) {
-    out.extend(f.locals.iter().copied());
-    out.extend(f.args.iter().copied());
-    out.extend([f.src, f.usr, f.dot, f.cache.get()]);
+fn for_each_frame_value(f: &Frame, mut visit: impl FnMut(Val)) {
+    for &value in &f.locals {
+        visit(value);
+    }
+    for &value in &f.args {
+        visit(value);
+    }
+    for value in [f.src, f.usr, f.dot, f.cache.get()] {
+        visit(value);
+    }
+}
+
+/// Values the current call holds outside the heap.
+fn for_each_direct_value(f: &Frame, stack: &[Val], aug: Val, mut visit: impl FnMut(Val)) {
+    for_each_frame_value(f, &mut visit);
+    for &value in stack {
+        visit(value);
+    }
+    visit(aug);
 }
 
 /// Something that reaches heap containers from outside the heap.
@@ -190,8 +205,10 @@ impl<'a> Vm<'a> {
     }
 
     /// Values held outside the heap: globals, frames up the chain and sleeping tasks.
-    fn root_values(&self, out: &mut Vec<Val>) {
-        out.extend(self.globals.borrow().iter().copied());
+    fn for_each_root_value(&self, mut visit: impl FnMut(Val)) {
+        for &value in self.globals.borrow().iter() {
+            visit(value);
+        }
         ACTIVE.with(|a| {
             let mut frames: Vec<*const Frame> = a.borrow().clone();
             frames.sort();
@@ -199,13 +216,15 @@ impl<'a> Vm<'a> {
             for frame in frames {
                 // SAFETY: every pointer belongs to a live `ActiveFrame` guard, which
                 // holds a shared borrow of the frame until it is popped.
-                frame_values(unsafe { &*frame }, out);
+                for_each_frame_value(unsafe { &*frame }, &mut visit);
             }
         });
         for task in self.pending.borrow().iter() {
             for cont in &task.frames {
-                frame_values(&cont.f, out);
-                out.extend(cont.stack.iter().copied());
+                for_each_frame_value(&cont.f, &mut visit);
+                for &value in &cont.stack {
+                    visit(value);
+                }
             }
         }
     }
@@ -253,23 +272,28 @@ impl<'a> Vm<'a> {
         if !counted {
             return 0;
         }
-        let mut direct = Vec::new();
-        frame_values(f, &mut direct);
-        direct.extend(stack.iter().copied());
-        direct.push(aug);
         let wanted = key(target);
-        let local = direct.iter().filter(|v| key(**v) == wanted).count() as u32;
+        let mut local = 0u32;
+        for_each_direct_value(f, stack, aug, |value| {
+            if key(value) == wanted {
+                local += 1;
+            }
+        });
 
-        let mut roots = Vec::new();
-        self.root_values(&mut roots);
-        let outer = roots.iter().filter(|v| key(**v) == wanted).count() as u32;
+        let mut outer = 0u32;
+        self.for_each_root_value(|value| {
+            if key(value) == wanted {
+                outer += 1;
+            }
+        });
 
         let heap_id = std::rc::Rc::as_ptr(&self.objects) as usize;
+        let list_heap_id = std::rc::Rc::as_ptr(&self.dmlists) as usize;
         if self.heap_size() >= SNAPSHOT_THRESHOLD {
             let cached = SNAPSHOT.with(|s| {
-                s.borrow().as_ref().and_then(|(built, cost, heap, object_count, counts)| {
+                s.borrow().as_ref().and_then(|(built, cost, heap, list_heap, object_count, counts)| {
                     let fresh = built.elapsed() < (*cost * SNAPSHOT_REUSE_FACTOR).max(SNAPSHOT_MIN_AGE);
-                    (fresh && *heap == heap_id).then(|| {
+                    (fresh && *heap == heap_id && *list_heap == list_heap_id).then(|| {
                         let list_count = counts.len().saturating_sub(*object_count);
                         let index = match target.tag {
                             // A target created after the snapshot has no valid
@@ -290,9 +314,8 @@ impl<'a> Vm<'a> {
                 let objects = self.objects.borrow().len();
                 let lists = self.dmlists.borrow().len();
                 let mut walk = self.walk();
-                for &v in roots.iter().chain(direct.iter()) {
-                    walk.reach(v);
-                }
+                for_each_direct_value(f, stack, aug, |value| walk.reach(value));
+                self.for_each_root_value(|value| walk.reach(value));
                 let mut counts = vec![0u32; objects.saturating_add(lists)];
                 walk.run(|v| {
                     let index = match v.tag {
@@ -310,15 +333,14 @@ impl<'a> Vm<'a> {
                     _ => usize::MAX,
                 };
                 let n = counts.get(index).copied().unwrap_or(0);
-                SNAPSHOT.with(|s| *s.borrow_mut() = Some((started, started.elapsed(), heap_id, objects, counts)));
+                SNAPSHOT.with(|s| *s.borrow_mut() = Some((started, started.elapsed(), heap_id, list_heap_id, objects, counts)));
                 n
             });
             return local + outer + heap;
         }
         let mut walk = self.walk();
-        for &v in roots.iter().chain(direct.iter()) {
-            walk.reach(v);
-        }
+        for_each_direct_value(f, stack, aug, |value| walk.reach(value));
+        self.for_each_root_value(|value| walk.reach(value));
         let mut heap = 0u32;
         walk.run(|v| {
             if key(v) == wanted {
