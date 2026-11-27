@@ -756,9 +756,10 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     {
         let mut objects = f.objects.borrow_mut();
         if let Some(slot) = objects.get_mut(id as usize) {
-            slot.fields.insert(f.loc_id_spatial, loc);
-            if is_turf && loc.tag == 0x29 {
-                super::refcount::track_remove(loc);
+            if is_turf {
+                slot.fields.insert_untracked(f.loc_id_spatial, loc);
+            } else {
+                slot.fields.insert(f.loc_id_spatial, loc);
             }
             let mut contents = f.contents.borrow_mut();
             if let Some(previous) = previous {
@@ -2006,6 +2007,12 @@ impl Fields {
         old
     }
 
+    /// Set a field without changing the maintained counter. Turf `loc` is the
+    /// special case: it is the map's area link, not a DM reference to the area.
+    pub(crate) fn insert_untracked(&mut self, id: u32, value: Val) -> Option<Val> {
+        self.insert_inner(id, value)
+    }
+
     fn insert_inner(&mut self, id: u32, value: Val) -> Option<Val> {
         match self {
             Fields::Inline { ids, values, len, .. } => {
@@ -2155,6 +2162,10 @@ impl ContentsIndex {
 
     pub(crate) fn entry_count(&self) -> usize {
         self.members.values().map(Vec::len).sum()
+    }
+
+    pub(crate) fn members_iter(&self) -> impl Iterator<Item = (&u32, &Vec<u32>)> {
+        self.members.iter()
     }
 
     /// One contents entry is one stored reference to the member.
