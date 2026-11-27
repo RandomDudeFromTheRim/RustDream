@@ -157,6 +157,10 @@ impl RefCounts {
     pub(crate) fn is_pinned(&self, id: u32) -> bool {
         self.pinned.contains(&id)
     }
+
+    fn pinned_lists(&self) -> Vec<u32> {
+        self.pinned.iter().copied().collect()
+    }
 }
 
 thread_local! {
@@ -235,6 +239,7 @@ impl Vm<'_> {
         for &value in self.globals.borrow().iter() {
             track_add(value);
         }
+        self.appearances.borrow().for_each_value(track_add);
         // Turf loc is the map's area link, not a DM reference. Areas instead
         // own one fixed map reference each.
         for (id, slot) in self.objects.borrow().iter().enumerate() {
@@ -250,6 +255,13 @@ impl Vm<'_> {
         }
         self.lists().track_all();
         self.contents.borrow().track_all();
+        // Lists that predate tracker activation never got a creation zero-check.
+        // Queue them once; referenced lists will be skipped by their count.
+        let list_count = self.dmlists.borrow().len();
+        let mut counts = self.world.ref_counts.borrow_mut();
+        for id in 0..list_count as u32 {
+            counts.zero.push((0x28, id));
+        }
     }
 }
 
@@ -544,6 +556,11 @@ impl<'a> Vm<'a> {
         for &client in self.vm_clients.borrow().iter() {
             walk.reach(Val { tag: 0x29, data: client });
         }
+        // Interned appearances and vis indexes own lists outside any DM slot.
+        for id in self.world.ref_counts.borrow().pinned_lists() {
+            walk.reach(Val { tag: 0x28, data: id });
+        }
+        self.appearances.borrow().for_each_value(|value| walk.reach(value));
         walk
     }
 
@@ -563,6 +580,91 @@ impl<'a> Vm<'a> {
         count
     }
 
+    /// Where a root-held value lives. Diagnostic only.
+    fn root_source(&self, target: Val) -> Option<String> {
+        if target.tag == 0x28 && self.world.ref_counts.borrow().is_pinned(target.data) {
+            return Some("pinned native appearance/vis list".into());
+        }
+        let mut appearance = false;
+        self.appearances.borrow().for_each_value(|value| {
+            if value.tag == target.tag && value.data == target.data {
+                appearance = true;
+            }
+        });
+        if appearance {
+            return Some("interned appearance store".into());
+        }
+        for (slot, &value) in self.globals.borrow().iter().enumerate() {
+            if value.tag == target.tag && value.data == target.data {
+                let name = self.global_vars.entries.iter()
+                    .find(|entry| entry.1 == slot)
+                    .and_then(|entry| self.strings.get(entry.0 as usize))
+                    .map_or("?", String::as_str);
+                return Some(format!("global name={name}"));
+            }
+        }
+        for (&id, &value) in self.world.fields.iter() {
+            if value.tag == target.tag && value.data == target.data {
+                return Some(format!("world.{}", self.string_of(id)));
+            }
+        }
+        for (&id, &value) in self.world.dynamic_fields.borrow().iter() {
+            if value.tag == target.tag && value.data == target.data {
+                return Some(format!("world.dynamic.{}", self.string_of(id)));
+            }
+        }
+        for (name, set) in self.config_sets.borrow().iter() {
+            for (id, &value) in set.iter() {
+                if value.tag == target.tag && value.data == target.data {
+                    return Some(format!("config {name}.{id}"));
+                }
+            }
+        }
+        for (idx, outbound) in self.outbound.borrow().iter().enumerate() {
+            if let Outbound::InputPrompt { choices, .. } = outbound {
+                for (_, _, _, value) in choices {
+                    if value.tag == target.tag && value.data == target.data {
+                        return Some(format!("outbound input #{idx}"));
+                    }
+                }
+            }
+        }
+        if self.stat.borrow().contains_value(target) {
+            return Some("stat panel".into());
+        }
+        let mut found = None;
+        with_frames(|frames| {
+            for frame in frames {
+                for_each_frame_value(frame, |value| {
+                    if found.is_none() && value.tag == target.tag && value.data == target.data {
+                        let proc = self.proc_paths.get(frame.proc_index).map_or("?", String::as_str);
+                        found = Some(format!("frame {proc}"));
+                    }
+                });
+            }
+        });
+        if found.is_some() {
+            return found;
+        }
+        for task in self.pending.borrow().iter() {
+            for cont in &task.frames {
+                for &value in cont.stack.iter().chain(std::iter::once(&cont.f.src))
+                    .chain(cont.f.args.iter()).chain(cont.f.locals.iter())
+                {
+                    if value.tag == target.tag && value.data == target.data {
+                        let proc = self.proc_paths.get(cont.proc).map_or("?", String::as_str);
+                        return Some(format!("sleeping task {proc}"));
+                    }
+                }
+                let c = cont.f.cache.get();
+                if c.tag == target.tag && c.data == target.data {
+                    return Some("sleeping task cache".into());
+                }
+            }
+        }
+        None
+    }
+
     /// Print every stored reference to `target`, with the holder's own table
     /// count. Diagnostic only (`RUSTYOND_REFCOUNT_HOLDERS=<id>`).
     fn debug_holders(&self, target: Val) {
@@ -577,8 +679,9 @@ impl<'a> Vm<'a> {
             for (field, value) in slot.fields.entries() {
                 if value.tag == target.tag && value.data == target.data {
                     let class = self.class_paths.get(slot.class_id as usize).map_or("?", String::as_str);
+                    let root = self.root_source(Val::object(id as u32)).unwrap_or_else(|| "-".into());
                     eprintln!(
-                        "[refcount-holder] object id={id} class={class} count={} field={}",
+                        "[refcount-holder] object id={id} class={class} count={} field={} root={root}",
                         counts.object(id as u32),
                         self.string_of(field)
                     );
@@ -589,9 +692,10 @@ impl<'a> Vm<'a> {
             for (index, value) in items.iter().enumerate() {
                 if value.tag == target.tag && value.data == target.data {
                     eprintln!(
-                        "[refcount-holder] list id={id} count={} item[{index}] len={}",
+                        "[refcount-holder] list id={id} count={} item[{index}] len={} root={}",
                         counts.list(id as u32),
-                        items.len()
+                        items.len(),
+                        self.root_source(Val { tag: 0x28, data: id as u32 }).unwrap_or_else(|| "-".into())
                     );
                 }
             }

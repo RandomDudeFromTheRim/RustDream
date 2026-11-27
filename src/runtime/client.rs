@@ -106,6 +106,7 @@ impl<'a> Vm<'a> {
                 self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
+            super::refcount::candidate(Val { tag: 0x28, data: id });
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
         }
         for name in ["verbs", "screen", "images"] {
@@ -119,6 +120,7 @@ impl<'a> Vm<'a> {
                 self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
+            super::refcount::candidate(Val { tag: 0x28, data: id });
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
         }
         // `client.view` starts as `world.view` (DM reference, client.view).

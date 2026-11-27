@@ -424,6 +424,16 @@ impl StatLinks {
             }
         }
     }
+
+    pub(crate) fn contains_value(&self, target: Val) -> bool {
+        let mut found = false;
+        self.for_each_value(|value| {
+            if value.tag == target.tag && value.data == target.data {
+                found = true;
+            }
+        });
+        found
+    }
 }
 
 impl<'a> Vm<'a> {

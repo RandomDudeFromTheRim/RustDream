@@ -3627,7 +3627,10 @@ impl<'a> Vm<'a> {
                             crate::runtime::refcount::track_add(item);
                         }
                         ls.push(items);
-                        (ls.len() - 1) as u32
+                        let id = (ls.len() - 1) as u32;
+                        drop(ls);
+                        crate::runtime::refcount::candidate(Val { tag: 0x28, data: id });
+                        id
                     };
                     stack.push(Val { tag: 0x28, data: id });
                 }

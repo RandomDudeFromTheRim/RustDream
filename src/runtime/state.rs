@@ -920,6 +920,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         lists.push(keys);
         id
     };
+    super::refcount::candidate(Val { tag: 0x28, data: id });
     {
         let mut assoc = f.assoc.borrow_mut();
         while assoc.len() <= id as usize {
@@ -2844,6 +2845,7 @@ impl Frame {
             ls.push(items);
             (ls.len() - 1) as u32
         };
+        super::refcount::candidate(Val { tag: 0x28, data: id });
         let mut a = self.assoc.borrow_mut();
         if a.len() <= id as usize {
             a.resize(id as usize + 1, Assoc::default());

@@ -293,6 +293,21 @@ pub(crate) struct AppearanceStore {
     converting: Vec<u32>,
 }
 
+impl AppearanceStore {
+    /// Values owned by interned appearances. DD appearance records hold counted
+    /// `Value`s; these are native roots/counters for the refcount table.
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        for fields in &self.entries {
+            for (_, value) in fields.entries() {
+                visit(value);
+            }
+        }
+        for &list in self.special.keys() {
+            visit(Val { tag: 0x28, data: list });
+        }
+    }
+}
+
 /// The list operations that convert their operand on an overlays list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlayOp {
