@@ -548,3 +548,51 @@
 	i.dir = 8
 	o.overlays += i
 	return d(o.overlays[1])
+
+// A resource-backed icon source makes a mutable appearance visible, so it
+// matches the image built from that icon (the suit-storage radial path).
+/proc/t65()
+	var/icon/I = icon('probe.dmi', "nothing")
+	var/image/i = image(I, null, "nothing", 5)
+	var/mutable_appearance/m = new(I)
+	m.icon_state = "nothing"
+	m.layer = 5
+	m.plane = FLOAT_PLANE
+	var/obj/o = new
+	o.overlays += i
+	o.overlays += m
+	return "[o.overlays.len] [d(o.overlays[1])] [d(o.overlays[2])] [o.overlays[1] == o.overlays[2]] [e(o.overlays[1])] [e(o.overlays[2])]"
+
+// An explicit dir on an image built straight from a DMI file survives overlays.
+/proc/t66()
+	var/image/i = image('probe.dmi', null, "nothing", 5, 4)
+	var/obj/o = new
+	o.overlays += i
+	return "[d(o.overlays[1])] [e(o.overlays[1])]"
+
+// A mutable appearance copied from a visible image keeps that image's visibility.
+/proc/t67()
+	var/image/i = image('probe.dmi', null, "nothing", 5, 4)
+	var/mutable_appearance/m = new(i)
+	var/obj/o = new
+	o.overlays += i
+	o.overlays += m
+	return "[o.overlays.len] [o.overlays[1] == o.overlays[2]] [d(o.overlays[2])]"
+
+// A mutable appearance constructed from an icon differs from a source-less one
+// with the same fields: the constructed resource-backed appearance is visible.
+/proc/t68()
+	var/icon/I = icon('probe.dmi', "nothing")
+	var/mutable_appearance/m = new(I)
+	m.icon_state = "nothing"
+	m.layer = 5
+	m.plane = FLOAT_PLANE
+	var/mutable_appearance/n = new
+	n.icon = I
+	n.icon_state = "nothing"
+	n.layer = 5
+	n.plane = FLOAT_PLANE
+	var/obj/o = new
+	o.overlays += m
+	o.overlays += n
+	return "[d(o.overlays[1])] [d(o.overlays[2])] [o.overlays[1] == o.overlays[2]] [e(o.overlays[1])] [e(o.overlays[2])]"

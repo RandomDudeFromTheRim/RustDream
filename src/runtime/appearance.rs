@@ -255,6 +255,13 @@ impl DirSet {
         set(&self.preserve_dir, bits.preserve_dir);
     }
 
+    /// A supplied icon makes an image-family appearance visible. A source-less
+    /// `/mutable_appearance` keeps the default hidden bit (maybe_Appearance__InternFromId
+    /// sets `Appearance+0x48 = 4` for resource-backed appearances).
+    pub(crate) fn set_visible(&self, object: u32) {
+        self.visible.borrow_mut().insert(object);
+    }
+
     pub(crate) fn bits(&self, object: u32) -> AppearanceBits {
         AppearanceBits {
             visible: self.visible.borrow().contains(&object),
@@ -474,6 +481,15 @@ impl<'a> Vm<'a> {
             && matches!(source.tag, 0x29 | APPEARANCE)
         {
             self.copy_appearance_vars(f, src.data, source, true);
+            // Source-less mutable appearances start hidden, but a cache-backed
+            // icon source is a visible appearance already: InternFromId sets
+            // Appearance+0x48 to 4. TG's radial choices rely on that bit
+            // reaching the client, and a class-flag copy can lose it.
+            if matches!(source.tag, 0x0c | 0x27 | super::icons::PIXELS)
+                || (source.tag == 0x29 && self.is_icon(source))
+            {
+                self.world.dir_set.set_visible(src.data);
+            }
         }
         Some(Ok(Val::null()))
     }
@@ -662,12 +678,15 @@ impl<'a> Vm<'a> {
         ];
         // A value with no source appearance has no VM-side low bits. dd.exe's
         // wire layer gives such appearances a default visible bit, but they are
-        // equal to source-less mutable appearances here (overlays T22).
+        // equal to source-less mutable appearances here (overlays T22). An icon
+        // or pixels source is itself a visible appearance: InternFromId sets
+        // Appearance+0x48 to 4 before it is copied into the overlay.
+        let icon_bits = AppearanceBits { visible: true, ..AppearanceBits::default() };
         let raw = match v.tag {
             APPEARANCE => v,
             0x06 => self.intern_appearance(f, floating(ids.icon_state, v), AppearanceBits::default()),
-            0x0c | 0x27 | super::icons::PIXELS => self.intern_appearance(f, floating(ids.icon, self.appearance_icon(v)), AppearanceBits::default()),
-            0x29 if self.is_icon(v) => self.intern_appearance(f, floating(ids.icon, self.appearance_icon(v)), AppearanceBits::default()),
+            0x0c | 0x27 | super::icons::PIXELS => self.intern_appearance(f, floating(ids.icon, self.appearance_icon(v)), icon_bits),
+            0x29 if self.is_icon(v) => self.intern_appearance(f, floating(ids.icon, self.appearance_icon(v)), icon_bits),
             0x29 if self.has_appearance_var(f, v) => self.read_appearance(f, v),
             0x08..=0x0B | 0x20 => self.prototype_appearance(f, v.data),
             _ => return (Val::null(), Val::null()),

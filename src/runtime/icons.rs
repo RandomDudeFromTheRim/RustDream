@@ -1096,6 +1096,14 @@ impl Vm<'_> {
                 }
             }
         }
+        // A resource-backed icon source is itself a visible appearance: dd.exe's
+        // maybe_Appearance__InternFromId sets Appearance+0x48 to 4 when it turns
+        // a cache item into an appearance. A mutable appearance built from an
+        // icon keeps that bit; one built with no source still has none, so
+        // source-less overlays stay equal to source-less mutable appearances.
+        if values[0].is_some_and(|source| matches!(source.tag, 0x0c | 0x27 | PIXELS)) {
+            self.world.dir_set.set_visible(image);
+        }
         // An explicit dir sets both bits, even when there was no appearance
         // source. A dir of 0 clears them (maybe_GetObjItile).
         if let Some(dir) = values[IMAGE_DIR_ARG] {
