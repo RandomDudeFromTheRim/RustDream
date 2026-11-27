@@ -562,6 +562,33 @@ fn run_commands(
     }
 }
 
+/// Move the commands decoded by the last poll into the per-client queue.
+/// `instant` verbs bypass the one-regular-command-per-tick slot.
+fn queue_server_commands(
+    vm: &Vm<'_>,
+    server: &mut net::server::Server,
+    commands: &mut commands::CommandQueue,
+) {
+    for command in server.take_commands() {
+        let instant = match &command {
+            commands::Command::Verb(verb) => {
+                vm.procs.get(verb.id as usize).is_some_and(ProcInfo::is_instant)
+            }
+            commands::Command::Move(_) => false,
+        };
+        let connection = command.connection();
+        if !commands.push(command, instant) {
+            if profiler::active() {
+                profiler::command_dropped();
+            }
+            eprintln!(
+                "[rustyond] connection={connection}: more than {} commands waiting; command dropped",
+                commands::MAX_BACKLOG
+            );
+        }
+    }
+}
+
 /// Run decoded arrow-key steps through the VM's real movement chain, then tell
 /// each client where its mob actually ended up.
 fn dispatch_moves(
@@ -3815,6 +3842,10 @@ fn run() {
                         // DD clears its remembered animate target after due
                         // sleepers have resumed, then again after link commands.
                         clear_last_target();
+                        // Commands read by the poll that started this tick run
+                        // at DD's post-sleeper point, before world/Tick and map
+                        // sync, not after the tick's VM work.
+                        queue_server_commands(&vm, &mut server, &mut commands);
                         let ready = commands.take_ready();
                         run_commands(&vm, &mut server, &wire_resources, ready);
                         clear_last_target();
@@ -3939,26 +3970,11 @@ fn run() {
                     }
                     // Movement keys and verbs are commands: one regular command
                     // per client per tick, `set instant` verbs any time, each
-                    // client's in the order it sent them. What they change goes
-                    // out with the next tick's map information, as in dd.exe.
-                    for command in server.take_commands() {
-                        let instant = match &command {
-                            commands::Command::Verb(verb) => {
-                                vm.procs.get(verb.id as usize).is_some_and(ProcInfo::is_instant)
-                            }
-                            commands::Command::Move(_) => false,
-                        };
-                        let connection = command.connection();
-                        if !commands.push(command, instant) {
-                            if profiler::active() {
-                                profiler::command_dropped();
-                            }
-                            eprintln!(
-                                "[rustyond] connection={connection}: more than {} commands waiting; command dropped",
-                                commands::MAX_BACKLOG
-                            );
-                        }
-                    }
+                    // client's in the order it sent them. Commands that arrived
+                    // during a tick's VM work are read by this poll and run at
+                    // once; command effects go out with the next tick's map
+                    // information, as in dd.exe.
+                    queue_server_commands(&vm, &mut server, &mut commands);
                     let ready = commands.take_ready();
                     let ran_commands = !ready.is_empty();
                     run_commands(&vm, &mut server, &wire_resources, ready);
