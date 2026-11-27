@@ -377,6 +377,13 @@ impl Lists<'_> {
         id
     }
 
+    /// A list owned by an engine store rather than a DM slot.
+    pub(crate) fn create_pinned(&self, items: Vec<Val>, alist: bool) -> u32 {
+        let id = self.create(items, alist);
+        super::refcount::pin_list(id);
+        id
+    }
+
     /// The items `for (x in L)` visits: the vector, or an alist's keys in tree order.
     pub(crate) fn items(&self, id: u32) -> Vec<Val> {
         if self.is_alist(id) {

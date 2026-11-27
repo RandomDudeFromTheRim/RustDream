@@ -562,6 +562,9 @@ impl<'a> Vm<'a> {
         }
         let mut store = self.appearances.borrow_mut();
         let id = store.entries.len() as u32;
+        for &(_, value) in &stored {
+            super::refcount::track_add(value);
+        }
         store.entries.push(stored.into());
         store.index.insert(key, id);
         Val { tag: APPEARANCE, data: id }
@@ -697,10 +700,10 @@ impl<'a> Vm<'a> {
 
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
     fn new_overlay_list(&self, f: &Frame, owner: u32, under: bool, items: Vec<Val>) -> u32 {
-        let id = self.lists().create(Vec::new(), false);
+        let id = self.lists().create_pinned(Vec::new(), false);
         self.appearances.borrow_mut().special.insert(id, (owner, under));
         if !items.is_empty() {
-            let list = Val { tag: 0x28, data: self.lists().create(items, false) };
+            let list = Val { tag: 0x28, data: self.lists().create_pinned(items, false) };
             self.overlay_list_edit(f, id, OverlayOp::Add, list);
         }
         id

@@ -32,6 +32,10 @@ use super::state::*;
 pub(crate) struct RefCounts {
     objects: Vec<u32>,
     lists: Vec<u32>,
+    /// Lists owned by native stores (interned appearances, vis indexes, wire
+    /// snapshots) rather than a DM slot. They have no zero-transition to observe,
+    /// so they are never collapsed.
+    pinned: std::collections::HashSet<u32>,
     /// Containers whose count reached zero. They are reclaimed at a safe point,
     /// after the current expression/stack can no longer revive them.
     zero: Vec<(u8, u32)>,
@@ -98,6 +102,14 @@ impl RefCounts {
     fn pop_zero(&mut self) -> Option<(u8, u32)> {
         self.zero.pop()
     }
+
+    pub(crate) fn pin_list(&mut self, id: u32) {
+        self.pinned.insert(id);
+    }
+
+    pub(crate) fn is_pinned(&self, id: u32) -> bool {
+        self.pinned.contains(&id)
+    }
 }
 
 thread_local! {
@@ -132,6 +144,19 @@ pub(crate) fn track_add(value: Val) {
 
 pub(crate) fn track_remove(value: Val) {
     track_replace(Some(value), None);
+}
+
+/// Native stores own this list without a DM slot; never collapse it.
+pub(crate) fn pin_list(id: u32) {
+    ACTIVE_COUNTS.with(|active| {
+        let Some(counts) = *active.borrow() else { return };
+        // SAFETY: the world outlives every VM operation and only the VM thread
+        // mutates the counter table.
+        let counts = unsafe { &*counts };
+        if let Ok(mut counts) = counts.try_borrow_mut() {
+            counts.pin_list(id);
+        }
+    });
 }
 
 /// A root slot is about to lose `value`. The table does not own root counts, so
@@ -440,7 +465,7 @@ impl<'a> Vm<'a> {
                 continue;
             }
             if tag == 0x28 {
-                if id == u32::MAX || self.lists().is_dead(id) {
+                if id == u32::MAX || self.lists().is_dead(id) || self.world.ref_counts.borrow().is_pinned(id) {
                     continue;
                 }
                 self.lists().kill(id);

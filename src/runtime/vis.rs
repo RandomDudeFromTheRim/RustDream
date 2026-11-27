@@ -139,6 +139,10 @@ impl Vm<'_> {
             return list;
         }
         let list = self.lists().create(Vec::new(), false);
+        // The special list itself is held by the atom's vis_contents/vis_locs
+        // slot in DD, even before the field is first read. Count that owner
+        // reference so zero-collapse cannot destroy a native-only vis list.
+        super::refcount::track_add(Val { tag: 0x28, data: list });
         let mut contents = self.contents.borrow_mut();
         match side {
             VisSide::Contents => contents.vis.contents.insert(owner, list),
@@ -364,6 +368,7 @@ impl Vm<'_> {
                     self.vis_unlink_back(item.data, id);
                 }
             }
+            super::refcount::track_remove(Val { tag: 0x28, data: list });
             self.lists().kill(list);
         }
         if let Some(list) = locs {
@@ -372,6 +377,7 @@ impl Vm<'_> {
                     self.vis_remove(holder.data, Val::object(id));
                 }
             }
+            super::refcount::track_remove(Val { tag: 0x28, data: list });
             self.lists().kill_without_counts(list);
         }
         // Both lists die with their owner (lists.rs): a reference still held to
