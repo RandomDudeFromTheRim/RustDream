@@ -193,11 +193,12 @@ pub struct WireWorld {
     /// The player's `appearance_flags` for the initial frame: the same word its
     /// `0x0026` record carries (minimal world 0x86, stock TG 0x60200000).
     pub eye_flags: u32,
-    /// VM appearance value -> appid of its overlay body and the value's layer
-    /// (see `LiveOverlays`). Both are fixed for a value.
+    /// VM appearance value -> appid of its current overlay body and the value's
+    /// layer (see `LiveOverlays`). A body that named an undeclared icon is not
+    /// kept here, so the value is rebuilt once the ordinal arrives.
     pub layered_appids: HashMap<u32, (u32, f32)>,
     /// The appid an overlay value's last body went out under while it missed
-    /// a run-time icon ordinal; that user is released when the value is
+    /// a run-time icon ordinal; it is released and forgotten when the value is
     /// interned again.
     pub layered_missed: HashMap<u32, u32>,
 }
@@ -600,19 +601,36 @@ struct Builder<'a, 'b> {
     /// Overlay appearance bodies (without their id) already given an appid.
     layered_bodies: HashMap<Vec<u8>, u32>,
     /// VM appearance value -> the appid its overlay body went out under, and
-    /// its layer.
+    /// its layer. Only bodies that named every icon are current here.
     layered_values: HashMap<u32, (u32, f32)>,
+    /// Bodies built before a run-time icon had an ordinal. They are sent in the
+    /// snapshot, but the value must be rebuilt once the ordinal arrives.
+    layered_missed: HashMap<u32, (u32, f32)>,
+    /// Miss-built bodies reused within this one snapshot build, so the same
+    /// value does not intern twice before the resource list catches up.
+    layered_passing: HashMap<u32, (u32, f32)>,
 }
 
 impl OverlaySink for Builder<'_, '_> {
     fn known(&self, value: u32) -> Option<(u32, f32)> {
+        if let Some(known) = self.layered_passing.get(&value) {
+            return Some(*known);
+        }
+        if self.layered_missed.contains_key(&value) {
+            return None;
+        }
         self.layered_values.get(&value).copied()
     }
 
     fn intern(&mut self, value: u32, body: Vec<u8>, layer: f32, keep: bool) -> u32 {
         let appid = self.intern_layered(body);
         if keep {
+            self.layered_missed.remove(&value);
             self.layered_values.insert(value, (appid, layer));
+        } else {
+            self.layered_passing.insert(value, (appid, layer));
+            self.layered_missed.insert(value, (appid, layer));
+            self.layered_values.remove(&value);
         }
         appid
     }
@@ -651,8 +669,17 @@ impl<'w> LiveOverlays<'w> {
 
 impl OverlaySink for LiveOverlays<'_> {
     fn known(&self, value: u32) -> Option<(u32, f32)> {
+        // A body built earlier this pass is current even when its icon still has
+        // no ordinal. A body cached before that, however, must be rebuilt as soon
+        // as `declare_vm_resources` gives its icon one; `layered_missed` records
+        // exactly those values.
+        if let Some(known) = self.passing.get(&value) {
+            return Some(*known);
+        }
+        if self.world.layered_missed.contains_key(&value) {
+            return None;
+        }
         self.world.layered_appids.get(&value).copied()
-            .or_else(|| self.passing.get(&value).copied())
     }
 
     fn intern(&mut self, value: u32, body: Vec<u8>, layer: f32, keep: bool) -> u32 {
@@ -660,15 +687,27 @@ impl OverlaySink for LiveOverlays<'_> {
         if recycled {
             self.recycled.push(appid);
         }
-        let stale = if keep {
+        let mut stale = Vec::new();
+        if keep {
+            if let Some(old) = self.world.layered_missed.remove(&value) {
+                stale.push(old);
+            }
             self.world.layered_appids.insert(value, (appid, layer));
-            self.world.layered_missed.remove(&value)
         } else {
             self.passing.insert(value, (appid, layer));
-            self.world.layered_missed.insert(value, appid)
-        };
-        if let Some(stale) = stale {
-            self.world.release_appearance(stale);
+            if let Some(old) = self.world.layered_missed.insert(value, appid) {
+                stale.push(old);
+            }
+            // Do not publish a body that names an undeclared icon as the value's
+            // permanent look. Only this pass's `passing` map may reuse it.
+            if let Some((old, _)) = self.world.layered_appids.remove(&value)
+                && !stale.contains(&old)
+            {
+                stale.push(old);
+            }
+        }
+        for old in stale {
+            self.world.release_appearance(old);
         }
         appid
     }
@@ -2223,6 +2262,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         default_turf_instance: None,
         layered_bodies: HashMap::new(),
         layered_values: HashMap::new(),
+        layered_missed: HashMap::new(),
+        layered_passing: HashMap::new(),
     };
     builder.default_turf_instance = turfs.iter().enumerate()
         .find(|&(index, &id)| turf_default[index] && id != 0 && id != u32::MAX
@@ -2448,7 +2489,9 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         see_invisible: if player.object_id != 0 { live_vision(vm, player.object_id).see_invisible } else { 0 },
         eye_flags: player_flags,
         layered_appids: builder.layered_values,
-        layered_missed: HashMap::new(),
+        layered_missed: builder.layered_missed.into_iter()
+            .map(|(value, (appid, _))| (value, appid))
+            .collect(),
     }
 }
 
@@ -2882,6 +2925,8 @@ pub fn hud_from_vm_with(
         default_turf_instance: None,
         layered_bodies: HashMap::new(),
         layered_values: HashMap::new(),
+        layered_missed: HashMap::new(),
+        layered_passing: HashMap::new(),
     };
     let Some(objects) = screen_objects(vm, client_id) else {
         return WireHud::default();
@@ -4404,6 +4449,33 @@ mod tests {
     /// track `position_sent` themselves.
     fn moved_delta() -> VisionDelta {
         VisionDelta { position_sent: Some((3, 5)), ..VisionDelta::default() }
+    }
+
+    /// An overlay body built before its icon had an ordinal must be rebuilt once
+    /// the resource is declared; the cached body cannot answer `known` forever
+    /// just because it was interned under the appearance value.
+    #[test]
+    fn live_overlay_rebuilt_after_icon_ordinal_arrives() {
+        let body = |icon: u32| {
+            let mut body = vec![0; 8];
+            body[4..].copy_from_slice(&icon.to_le_bytes());
+            body
+        };
+        let mut world = capture_world();
+        let mut sink = LiveOverlays::new(&mut world);
+        let stale = sink.intern(42, body(0xffff), 3.0, false);
+        assert_eq!(sink.known(42), Some((stale, 3.0)));
+        drop(sink);
+        assert_eq!(world.layered_missed.get(&42), Some(&stale));
+        assert!(!world.layered_appids.contains_key(&42));
+
+        let mut sink = LiveOverlays::new(&mut world);
+        assert_eq!(sink.known(42), None);
+        let fresh = sink.intern(42, body(5550), 3.0, true);
+        assert_eq!(sink.known(42), Some((fresh, 3.0)));
+        assert!(world.layered_missed.is_empty());
+        assert_eq!(world.layered_appids.get(&42), Some(&(fresh, 3.0)));
+        assert_eq!(&world.appearances[&fresh][4..], &body(5550)[4..]);
     }
 
     #[test]

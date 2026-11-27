@@ -371,8 +371,10 @@ fn read_pointer(r: &mut Reader<'_>) -> Option<Pointer> {
 }
 
 impl AppearanceRecord {
-    /// Decode a record. Verb ids are read at the given width.
-    pub fn decode(body: &[u8], wide_verbs: bool) -> Option<Self> {
+    /// Decode the fixed part of a record, stopping just before the variable tail.
+    /// The tail can contain fields this build cannot read; callers that only need
+    /// the icon or the overlay lists must still be able to parse the record.
+    fn decode_prefix(body: &[u8], wide_verbs: bool) -> Option<(Self, usize)> {
         let mut r = Reader::new(body);
         let id = r.u32le()?;
         let name = r.cstr()?.to_vec();
@@ -400,15 +402,29 @@ impl AppearanceRecord {
         let underlays = ids(&mut r)?;
         let layer = f32::from_bits(r.u32le()?);
         let screen_loc = r.cstr_lossy()?;
-        let vars = AppearanceVars::read(&mut r)?;
+        Some((AppearanceRecord {
+            id, name, suffix, icon, icon_state, text, maptext, maptext_size, maptext_offset, dir,
+            word, pointers, icon_ref, verbs, wide_verbs: Some(wide_verbs), overlays, underlays,
+            layer, screen_loc, vars: AppearanceVars::default(),
+        }, r.p))
+    }
+
+    /// Decode a record. Verb ids are read at the given width.
+    pub fn decode(body: &[u8], wide_verbs: bool) -> Option<Self> {
+        let (mut record, tail) = Self::decode_prefix(body, wide_verbs)?;
+        let mut r = Reader::new(body);
+        r.p = tail;
+        record.vars = AppearanceVars::read(&mut r)?;
         if !r.is_empty() {
             return None;
         }
-        Some(AppearanceRecord {
-            id, name, suffix, icon, icon_state, text, maptext, maptext_size, maptext_offset, dir,
-            word, pointers, icon_ref, verbs, wide_verbs: Some(wide_verbs), overlays, underlays,
-            layer, screen_loc, vars,
-        })
+        Some(record)
+    }
+
+    /// Decode only the fixed fields. Unlike [`Self::decode`] this accepts a tail
+    /// containing fields we cannot read, so overlay references stay discoverable.
+    pub fn decode_head(body: &[u8], wide_verbs: bool) -> Option<Self> {
+        Self::decode_prefix(body, wide_verbs).map(|(record, _)| record)
     }
 
     /// A captured template as the defaults for a new record. Its verb width
@@ -517,7 +533,7 @@ pub fn sort_layered(items: &[(u32, f32)], reversed: bool) -> Vec<u32> {
 /// The appearance ids a built `0x0026` body names in its overlay and underlay
 /// lists. A client must have every one before the record itself.
 pub fn referenced_appids(body: &[u8]) -> Vec<u32> {
-    AppearanceRecord::decode(body, wide_verb_ids())
+    AppearanceRecord::decode_head(body, wide_verb_ids())
         .map(|r| r.overlays.into_iter().chain(r.underlays).collect())
         .unwrap_or_default()
 }

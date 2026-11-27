@@ -2865,6 +2865,9 @@ impl Server {
             .map(|world| desired_image_children(vm, world, &self.images.held))
             .unwrap_or_default();
         self.reconcile_image_children(&desired);
+        // Image frames have now named their children, so a stale overlay that
+        // was republished earlier in this pass can finally carry its new look.
+        self.flush_image_child_deltas();
         self.send_map_table_refresh(dirty);
     }
 
@@ -3450,15 +3453,12 @@ impl Server {
     /// their world burst get nothing: the burst reads the scene as it is then.
     pub fn flush_object_deltas(&mut self) {
         let mut changed = std::mem::take(&mut self.changed_objects);
-        let mut changed_children = std::mem::take(&mut self.changed_image_children);
         let mut deleted = std::mem::take(&mut self.deleted_objects);
-        if changed.is_empty() && changed_children.is_empty() && deleted.is_empty() {
+        if changed.is_empty() && deleted.is_empty() {
             return;
         }
         changed.sort_unstable();
         changed.dedup();
-        changed_children.sort_unstable();
-        changed_children.dedup();
         deleted.sort_unstable();
         deleted.dedup();
         let Some(world) = self.world.as_ref() else { return };
@@ -3472,9 +3472,31 @@ impl Server {
             if !changed.is_empty() {
                 c.sync_objects(world, Some(&changed));
             }
-            if !changed_children.is_empty() {
-                c.sync_image_children(world, &changed_children);
+        }
+    }
+
+    /// Send the image-only child records whose look changed. This runs after
+    /// image frames have been flushed: a fresh image names its children in
+    /// `0x0033` before their obj/mob records go out, and a republished overlay
+    /// has no client provenance until that frame arrives.
+    pub fn flush_image_child_deltas(&mut self) {
+        if self.changed_image_children.is_empty() {
+            return;
+        }
+        self.changed_image_children.sort_unstable();
+        self.changed_image_children.dedup();
+        let Some(world) = self.world.as_ref() else {
+            self.changed_image_children.clear();
+            return;
+        };
+        // Take the list so the client loop can borrow `self` mutably. A visual
+        // mutation arriving during this send is queued for the next pass.
+        let objects = std::mem::take(&mut self.changed_image_children);
+        for c in &mut self.clients {
+            if !c.sent_refresh {
+                continue;
             }
+            c.sync_image_children(world, &objects);
         }
     }
 
@@ -4420,6 +4442,28 @@ impl Server {
     /// DMI (kind 3); the engine sends a short DDMI operation string instead when
     /// it can (IconMath::SaveIcon), which rustyond does not build yet.
     pub fn declare_vm_resources(&mut self, vm: &Vm<'_>) {
+        // A body built before one of these icons had an ordinal names no icon,
+        // so its value was left in `layered_missed` for a later rebuild. Find
+        // every published atom whose current body still names one of those
+        // stale overlay ids while the old list is available: the ordinals set
+        // below make the rebuild succeed, and the journal entries queued here
+        // republish the affected records in this pass. TG's radial children are
+        // exactly such atoms: they exist only as `client.images` children, so
+        // no VM visual mutation names them on their own.
+        let stale: HashSet<u32> = self.world.as_ref()
+            .map(|world| world.layered_missed.values().copied().collect())
+            .unwrap_or_default();
+        let mut republish = Vec::new();
+        if !stale.is_empty() {
+            if let Some(world) = self.world.as_ref() {
+                for (&object, &appid) in &world.visual_appids {
+                    let Some(body) = world.appearance_body(appid) else { continue };
+                    if referenced_appids(body).iter().any(|id| stale.contains(id)) {
+                        republish.push(object);
+                    }
+                }
+            }
+        }
         let pending = vm.icon_store.take_client_pending();
         if pending.is_empty() {
             return;
@@ -4431,6 +4475,9 @@ impl Server {
             let ordinal = self.resource_ordinal(file.id)
                 .unwrap_or_else(|| self.add_dynamic_resource(&file));
             vm.icon_store.set_client_ordinal(id, ordinal);
+        }
+        for object in republish {
+            vm.world.note_mutation(MapMutation::Visual(object));
         }
         self.catch_up_resource_lists(&[]);
     }
