@@ -110,6 +110,15 @@ impl Vm<'_> {
             0x26 => (id as usize) < self.procs.len(),
             0x2a => true,
             0x0f | 0x55 => self.lists().is_live(id) && self.lists().is_alist(id) == (type_id == 0x55),
+            0x0c => {
+                // Resource values: `locate("[0xcXXXXXX]")` is how
+                // /datum/asset/json/icon_ref_map discovers every compiled DMI.
+                // Without this case the map is empty and TGUI DmIcon falls back.
+                if self.icon_store.resource(id).is_some() {
+                    return Val { tag: 0x0c, data: id };
+                }
+                return Val::null();
+            }
             super::appearance::APPEARANCE => self.appearances.borrow().entries.get(id as usize).is_some(),
             0x01..=0x05 | 0x0d | 0x21 | 0x53 => {
                 if type_id == 0x21 && let Some(&icon) = self.world.lent_ids.by_slot.borrow().get(&id) {

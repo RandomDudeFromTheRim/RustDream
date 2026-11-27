@@ -88,3 +88,11 @@
 /proc/t14()
 	var/proc_ref = /proc/t1
 	return "[tid(proc_ref)]|[locate(ref(proc_ref)) == proc_ref]"
+
+// Compiled resource values: TG's icon_ref_map locates "[0xcXXXXXX]" refs and
+// expects the resource back, then checks isicon()/isfile() and its dmi path.
+/proc/t15()
+	var/f = 'test.dmi'
+	var/r = ref(f)
+	var/v = locate(r)
+	return "[r]|[isicon(v)]|[isfile(v)]|[v]"
