@@ -374,6 +374,10 @@ impl Lists<'_> {
             // list dirty, so the insert path can skip the membership scan.
             self.assoc_only.borrow_mut().insert(id);
         }
+        // A freshly created list has zero references until a slot stores it.
+        // Queue it so an unreferenced temporary is reclaimed at the next safe
+        // point instead of retaining its items forever.
+        super::refcount::candidate(Val { tag: 0x28, data: id });
         id
     }
 

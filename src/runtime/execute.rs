@@ -478,6 +478,7 @@ impl<'a> Vm<'a> {
         });
         let id = objs.len() as u32 - 1;
         objs[id as usize].fields.set_owner(id);
+        super::refcount::candidate(Val::object(id));
         Val { tag: 0x29, data: id }
     }
 
@@ -1108,6 +1109,7 @@ impl<'a> Vm<'a> {
                             });
                             let id = (objs.len() - 1) as u32;
                             objs[id as usize].fields.set_owner(id);
+                            super::refcount::candidate(Val::object(id));
                             id
                         }
                     };
@@ -5021,7 +5023,7 @@ impl<'a> Vm<'a> {
                     }
                 }
                 // alert(recipient, message, title, button1, button2, button3).
-                // Stack bottom→top: recipient, message, title, button1..3. Parks
+                // Stack bottomв†’top: recipient, message, title, button1..3. Parks
                 // until the client answers 0x0092 with the chosen button.
                 0x018 => {
                     let b3 = stack.pop().unwrap_or_else(Val::null);
@@ -5072,7 +5074,7 @@ impl<'a> Vm<'a> {
                     }
                 }
                 // input() / inputColor(). Operands: mask, filter, filter_kind.
-                // Stack bottom→top: [in_list,] recipient, message, title, default.
+                // Stack bottomв†’top: [in_list,] recipient, message, title, default.
                 // The `in` value is present when filter_kind is 0x40. Parks until
                 // the client answers 0x0062; the net loop handles 0x0064/0x0063
                 // for in-list choice expansion and resolution.
@@ -5174,7 +5176,7 @@ impl<'a> Vm<'a> {
                 }
                 // flick(icon, object). The compiler pushes the icon/state first
                 // and the target second (confirmed by `button/Click`), so the
-                // operand stack is bottom→top [icon, object]. Flick returns no
+                // operand stack is bottomв†’top [icon, object]. Flick returns no
                 // value; its wire frames are queued for the net loop.
                 0x5c => {
                     let object = stack.pop().unwrap_or_else(Val::null);

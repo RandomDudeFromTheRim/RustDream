@@ -563,6 +563,51 @@ impl<'a> Vm<'a> {
         count
     }
 
+    /// Print every stored reference to `target`, with the holder's own table
+    /// count. Diagnostic only (`RUSTYOND_REFCOUNT_HOLDERS=<id>`).
+    fn debug_holders(&self, target: Val) {
+        let objects = self.objects.borrow();
+        let lists = self.dmlists.borrow();
+        let assoc = self.assoc.borrow();
+        let counts = self.world.ref_counts.borrow();
+        for (id, slot) in objects.iter().enumerate() {
+            if slot.class_id == DELETED_CLASS {
+                continue;
+            }
+            for (field, value) in slot.fields.entries() {
+                if value.tag == target.tag && value.data == target.data {
+                    let class = self.class_paths.get(slot.class_id as usize).map_or("?", String::as_str);
+                    eprintln!(
+                        "[refcount-holder] object id={id} class={class} count={} field={}",
+                        counts.object(id as u32),
+                        self.string_of(field)
+                    );
+                }
+            }
+        }
+        for (id, items) in lists.iter().enumerate() {
+            for (index, value) in items.iter().enumerate() {
+                if value.tag == target.tag && value.data == target.data {
+                    eprintln!(
+                        "[refcount-holder] list id={id} count={} item[{index}] len={}",
+                        counts.list(id as u32),
+                        items.len()
+                    );
+                }
+            }
+            if let Some(tree) = assoc.get(id) {
+                for (key, value) in tree.iter() {
+                    if key.tag == target.tag && key.data == target.data {
+                        eprintln!("[refcount-holder] list id={id} count={} assoc-key", counts.list(id as u32));
+                    }
+                    if value.tag == target.tag && value.data == target.data {
+                        eprintln!("[refcount-holder] list id={id} count={} assoc-value", counts.list(id as u32));
+                    }
+                }
+            }
+        }
+    }
+
     /// A root slot (global, frame or sleeping stack) still owns this value.
     fn root_holds(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> bool {
         let mut held = false;
@@ -590,6 +635,7 @@ impl<'a> Vm<'a> {
         // root. Checking roots is cheap and avoids a heap walk for the common
         // "zero table count but a local/global still owns it" case.
         let mut candidates = Vec::new();
+        let mut deferred = Vec::new();
         let mut budget = 0usize;
         loop {
             let next = self.world.ref_counts.borrow_mut().pop_zero();
@@ -611,6 +657,9 @@ impl<'a> Vm<'a> {
                 Val { tag: 0x28, data: id }
             };
             if self.root_holds(f, stack, aug, target) {
+                // Do not lose the candidate: a frame local can hold it only
+                // until the proc returns, and then it is garbage.
+                deferred.push((tag, id));
                 continue;
             }
             if tag == 0x28 {
@@ -634,6 +683,9 @@ impl<'a> Vm<'a> {
             candidates.push((tag, id));
         }
         if candidates.is_empty() {
+            if !deferred.is_empty() {
+                self.world.ref_counts.borrow_mut().zero.extend(deferred);
+            }
             return;
         }
 
@@ -734,6 +786,9 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        if !deferred.is_empty() {
+            self.world.ref_counts.borrow_mut().zero.extend(deferred);
+        }
     }
 
     /// `refcount(target)` evaluated in frame `f` with operand stack `stack` (the
@@ -809,6 +864,12 @@ impl<'a> Vm<'a> {
                         "[refcount-audit] tag=0x{:02x} id={} {kind}={detail} table={} walk={} delta={}",
                         target.tag, target.data, total, walked, i64::from(total) - i64::from(walked)
                     );
+                    if target.tag == 0x29
+                        && std::env::var("RUSTYOND_REFCOUNT_HOLDERS").ok()
+                            .and_then(|v| v.parse::<u32>().ok()) == Some(target.data)
+                    {
+                        self.debug_holders(target);
+                    }
                 }
             }
         }

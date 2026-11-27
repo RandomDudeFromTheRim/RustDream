@@ -1173,6 +1173,7 @@ impl<'a> Vm<'a> {
             created: alloc_creation_seq(&f.world),
         });
         objects[id as usize].fields.set_owner(id);
+        super::refcount::candidate(Val::object(id));
         drop(objects);
         // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
         self.register_builtin(id, path);

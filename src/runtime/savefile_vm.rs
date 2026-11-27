@@ -1083,6 +1083,7 @@ impl Vm<'_> {
             objs.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
             let id = (objs.len() - 1) as u32;
             objs[id as usize].fields.set_owner(id);
+            super::refcount::candidate(Val::object(id));
             id
         };
         let obj = Val::object(id);

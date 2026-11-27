@@ -112,6 +112,7 @@ impl Vm<'_> {
                     created: alloc_creation_seq(&f.world),
                 });
                 objects[id as usize].fields.set_owner(id);
+                super::refcount::candidate(Val::object(id));
                 Val::object(id)
             }
         };

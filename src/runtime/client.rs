@@ -940,6 +940,7 @@ impl<'a> Vm<'a> {
                 created: alloc_creation_seq(&self.world),
             });
             objects[id as usize].fields.set_owner(id);
+            super::refcount::candidate(Val::object(id));
             id
         };
         let object = Val::object(id);

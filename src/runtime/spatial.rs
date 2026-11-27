@@ -86,6 +86,7 @@ impl Vm<'_> {
             let id = objects.len() as u32;
             objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
             objects[id as usize].fields.set_owner(id);
+            super::refcount::candidate(Val::object(id));
             id
         };
         let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
@@ -177,6 +178,7 @@ impl Vm<'_> {
             let id = objects.len() as u32;
             objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
             objects[id as usize].fields.set_owner(id);
+            super::refcount::candidate(Val::object(id));
             id
         };
         let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
