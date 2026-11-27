@@ -270,13 +270,19 @@ impl<'a> Vm<'a> {
                 s.borrow().as_ref().and_then(|(built, cost, heap, object_count, counts)| {
                     let fresh = built.elapsed() < (*cost * SNAPSHOT_REUSE_FACTOR).max(SNAPSHOT_MIN_AGE);
                     (fresh && *heap == heap_id).then(|| {
+                        let list_count = counts.len().saturating_sub(*object_count);
                         let index = match target.tag {
-                            0x29 => target.data as usize,
-                            0x28 => object_count.saturating_add(target.data as usize),
-                            _ => usize::MAX,
+                            // A target created after the snapshot has no valid
+                            // slot; an id just past object_count would otherwise
+                            // alias a list slot (or read zero).
+                            0x29 if (target.data as usize) < *object_count => target.data as usize,
+                            0x28 if (target.data as usize) < list_count => {
+                                object_count.saturating_add(target.data as usize)
+                            }
+                            _ => return None,
                         };
-                        counts.get(index).copied().unwrap_or(0)
-                    })
+                        Some(counts.get(index).copied().unwrap_or(0))
+                    }).flatten()
                 })
             });
             let heap = cached.unwrap_or_else(|| {
