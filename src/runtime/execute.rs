@@ -19,6 +19,22 @@ fn int_mod(x: f32, y: f32) -> Val {
     Val::num((a % b) as f32)
 }
 
+/// Whether one item passes the atom filter word carried by `IterLoad`.
+/// Only live atoms have a runtime class tag; other values match no atom type.
+fn atom_filter_accepts(f: &Frame, filter: u32, item: Val) -> bool {
+    if item.tag != 0x29 {
+        return false;
+    }
+    let bit = match object_tag(f, item.data) {
+        0x08 => 0x1,
+        0x09 => 0x2,
+        0x0A => 0x20,
+        0x0B => 0x100,
+        _ => 0,
+    };
+    filter & bit != 0
+}
+
 /// The process `shell(text)` starts. On Windows the command line goes to the
 /// program unchanged, as CreateProcess gives it, so backslashes in paths and the
 /// program's own quoting rules survive (`cmd /c if exist .\x exit /b 5` works);
@@ -2644,8 +2660,16 @@ impl<'a> Vm<'a> {
                     let mut items: Vec<Val> = Vec::new();
                     let atom_contents = kind == 5 && top.tag == 0x29;
                     let plain_list = kind == 5 && top.tag == 0x28;
+                    let plain_list_kv = kind == 20 && top.tag == 0x28;
                     // `for(x in world)`: every atom (dd.exe order: mobs, objs, areas, turfs).
                     let world_atoms = kind == 5 && top == WORLD;
+                    // dd.exe applies the compiled atom filter to list iterators too;
+                    // TG relies on it for `for (var/turf/T in contents)`, where
+                    // `contents` reads as a plain /list rather than an atom source.
+                    let filter_applies = typed.is_none()
+                        && (plain_list || plain_list_kv || atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19))
+                        && filter != 0
+                        && filter & 0x1000 == 0;
                     match kind {
                         6 => {
                             let a = stack.pop().unwrap_or(Val::null());
@@ -2691,8 +2715,12 @@ impl<'a> Vm<'a> {
                             if coll.tag == 0x28 {
                                 if kind == 20 {
                                     // `for (k, v in L)`: each item with its value (dd.exe).
+                                    // A typed key filters the key/value pair as a unit.
                                     let lists = f.lists();
                                     for key in f.list_keys(coll.data) {
+                                        if filter_applies && !atom_filter_accepts(f, filter, key) {
+                                            continue;
+                                        }
                                         items.push(key);
                                         items.push(lists.get(coll.data, key).unwrap_or_else(Val::null));
                                     }
@@ -2702,28 +2730,8 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    // dd.exe applies the compiled atom filter to list iterators too;
-                    // TG relies on it for `for (var/turf/T in contents)`, where
-                    // `contents` reads as a plain /list rather than an atom source.
-                    if typed.is_none()
-                        && (plain_list || atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19))
-                        && filter != 0
-                        && filter & 0x1000 == 0
-                    {
-                        items.retain(|item| {
-                            let bit = if item.tag == 0x29 {
-                                match object_tag(f, item.data) {
-                                    0x08 => 0x1,
-                                    0x09 => 0x2,
-                                    0x0A => 0x20,
-                                    0x0B => 0x100,
-                                    _ => 0,
-                                }
-                            } else {
-                                0
-                            };
-                            filter & bit != 0
-                        });
+                    if filter_applies && kind != 20 {
+                        items.retain(|&item| atom_filter_accepts(f, filter, item));
                     }
                     f.iters.push(IterState { items, index: 0, kind });
                 }
