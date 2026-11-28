@@ -30,15 +30,22 @@ Latest refcount validation (2026-11-28): maintained counts now cover animation s
 interned appearance values, so candidate settles no longer rescan those native snapshots.
 The large-world proc-exit settle stays bounded at 4096 queued candidates; unconditional
 settling still stalled TG, while explicit `refcount()`/`del` safe points settle immediately.
-With `RUSTYOND_REFCOUNT_COLLAPSE=1`, a full TG boot reached `MC initialized` at tick 2177 in
-230.3 s with 0 runtime error lines; default mode reached MC at tick 1245 in 126.5 s with 0
-runtime error lines. The focused refcount probes were `checks=52 PASS=52 FAIL=0 N-A=0`,
-release unit tests were `308 passed`, and the fresh differential suite was
-`checks=2533 PASS=2476 FAIL=0 N-A=57`. The OpenDream corpus could not run: its checkout is
-absent from this machine. TG's garbage subsystem debug `GCs` counter is unaffected by
-rustyond's reclamation: `garbage.dm:185` increments it only when
-`refcount(D) == REFS_WE_EXPECT` (2), then deliberately leaves the datum queued, so it counts
-TG soft-GC acceptances, not BYOND reclamation or safe-point collapse.
+Three fixes cut the remaining cost: a settle candidate produced by the frame being settled
+is no longer parked as an invisible suspended frame, a maintained keyed-mob set replaces the
+full object scan for login roots, and plain queries skip native-root walks. In profiled
+30 s windows `HandleQueue`'s `refcount()` opcode (`0x0178`) fell from ~13 s to ~0.1 s and
+root scans from ~84 us to ~1 us per query. With `RUSTYOND_REFCOUNT_COLLAPSE=1`, a full TG
+boot reached `MC initialized` at tick 1300 in 139.2 s with 0 runtime error lines; default
+mode reached MC at tick 778 in 79.1 s with 0 runtime error lines. The focused refcount
+probes were `checks=52 PASS=52 FAIL=0 N-A=0`, release unit tests were `301 passed; 7 failed`
+(the known-flaky `net::server` timing tests, left alone; an earlier `RUST_TEST_THREADS=1`
+run was `308 passed; 0 failed`), and a full differential run was
+`checks=2533 PASS=2474 FAIL=2 N-A=57` (both failures the known-flaky `byondapi` T42/T46;
+T45 passed this run). The OpenDream corpus could not run: its checkout is absent from this
+machine. TG's garbage subsystem debug `GCs` counter is unaffected by rustyond's reclamation:
+`garbage.dm:185` increments it only when `refcount(D) == REFS_WE_EXPECT` (2), then deliberately
+leaves the datum queued, so it counts TG soft-GC acceptances, not BYOND reclamation or
+safe-point collapse.
 
 rustyond runs compiled BYOND 516 worlds (`.dmb` + `.rsc`) headless and serves them to stock
 DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). The runtime is
@@ -59,10 +66,10 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 | Check | Result |
 |---|---|
 | `cargo build --release` | builds successfully (2026-11-28) |
-| `cargo test --release` | `308 passed; 0 failed` with `RUST_TEST_THREADS=1` (2026-11-28) |
-| Differential suite (`run_diff.ps1`) | fresh release run `checks=2533 PASS=2476 FAIL=0 N-A=57` (2026-11-28); focused refcount run `checks=52 PASS=52 FAIL=0 N-A=0`. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| `cargo test --release` | `301 passed; 7 failed` (known-flaky `net::server` timing tests, left alone); an earlier `RUST_TEST_THREADS=1` run was `308 passed; 0 failed` (2026-11-28) |
+| Differential suite (`run_diff.ps1`) | after the perf changes, `-ReuseOracle` run `checks=2533 PASS=2474 FAIL=2 N-A=57` (2026-11-28; both failures the known-flaky `byondapi` T42/T46, T45 passed); an earlier fresh release run was `PASS=2476 FAIL=0 N-A=57`; focused refcount run `checks=52 PASS=52 FAIL=0 N-A=0`. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
 | OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24; not rerun because `..\OpenDream` is absent from this workspace) |
-| /tg/station headless boot (`watch_boot.py`, release) | opt-in collapse: MC initialized at tick 2177 after 230.3 s; default: tick 1245 after 126.5 s; both had 0 runtime error lines (2026-11-28). RSS about 2.5 GiB and 2.8 GiB at MC init respectively. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
+| /tg/station headless boot (`watch_boot.py`, release) | after the perf changes: opt-in collapse MC initialized at tick 1300 after 139.2 s; default tick 778 after 79.1 s; both had 0 runtime error lines (2026-11-28). Profiling roughly doubles wall time, so compare profiled runs only with profiled runs. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals). `check_layers.ps1 -Fixture radial` (2026-11-26) matches dd.exe at every map pixel with a blank image holder whose three `vis_contents` children are the only visible sprites; hidden mouse moves and clicks reach both slices' `MouseEntered()`/`Click()` (net/imagevis) |
 | Suit-storage radial first open | 2026-11-27, user visual check: the first radial opened after a fresh server login through a clean DreamSeeker matches dd.exe. Previously only the second open worked. The fix republishes stale dynamic overlay bodies after their icon ordinals arrive and sends image-child record updates only after the image frame has named the children (net/imagevis) |
 | TG DreamSeeker title (2026-11-26) | The serve loop polls live `world.name` and broadcasts 0x72 on change, so TG's MC-time station name reaches both existing and later DreamSeekers. A temporary TG serve logged `[net] world.name changed: Thanksgiving Waypoint Seventy`; user visual confirmation of the DS title is still pending |

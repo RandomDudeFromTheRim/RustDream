@@ -38,6 +38,10 @@ static SETTLE_CANDIDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static SETTLE_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SETTLE_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SETTLE_KILLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SETTLE_DRAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUERY_DIRECT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUERY_ROOTS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUERY_NATIVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn track_debug() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -49,7 +53,10 @@ fn track_debug() -> bool {
 
 fn collapse_debug() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_some())
+    *ENABLED.get_or_init(|| {
+        std::env::var("RUSTYOND_REFCOUNT_COLLAPSE")
+            .is_ok_and(|value| value != "0")
+    })
 }
 
 fn settle_stats() -> bool {
@@ -114,6 +121,9 @@ pub(crate) struct RefCounts {
     /// Objects whose `Del()` is already running. A re-entrant query must not
     /// reclaim the same object a second time before its `Del()` has returned.
     collapsing: std::collections::HashSet<u32>,
+    /// Mobs with a truthy `key`/`ckey`. BYOND roots these in its login table, so
+    /// they must be visible to `refcount()` without scanning every object.
+    keyed_mobs: std::collections::HashSet<u32>,
 }
 
 impl RefCounts {
@@ -238,6 +248,18 @@ impl RefCounts {
         self.pinned.contains(&id)
     }
 
+    fn set_keyed_mob(&mut self, id: u32, keyed: bool) {
+        if keyed {
+            self.keyed_mobs.insert(id);
+        } else {
+            self.keyed_mobs.remove(&id);
+        }
+    }
+
+    fn keyed_mobs(&self) -> Vec<u32> {
+        self.keyed_mobs.iter().copied().collect()
+    }
+
     fn pinned_lists(&self) -> Vec<u32> {
         self.pinned.iter().copied().collect()
     }
@@ -316,6 +338,20 @@ pub(crate) fn track_remove(value: Val) {
     track_replace(Some(value), None);
 }
 
+/// A mob's key/ckey is a root held by BYOND's login table. Keep the small set
+/// current at the write site instead of scanning every object during a query.
+pub(crate) fn set_keyed_mob(id: u32, keyed: bool) {
+    ACTIVE_COUNTS.with(|active| {
+        let Some(counts) = *active.borrow() else { return };
+        // SAFETY: the world outlives every VM operation and only the VM thread
+        // mutates the counter table.
+        let counts = unsafe { &*counts };
+        if let Ok(mut counts) = counts.try_borrow_mut() {
+            counts.set_keyed_mob(id, keyed);
+        }
+    });
+}
+
 /// Native stores own this list without a DM slot; never collapse it.
 pub(crate) fn pin_list(id: u32) {
     ACTIVE_COUNTS.with(|active| {
@@ -380,6 +416,14 @@ impl Vm<'_> {
             }
             if kind == 0x0B && slot.class_id != DELETED_CLASS {
                 self.world.ref_counts.borrow_mut().add(Val::object(id as u32));
+            }
+            if kind == 0x08 && slot.class_id != DELETED_CLASS {
+                let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
+                    slot.fields.get(field).is_some_and(|value| value.truthy())
+                });
+                if keyed {
+                    self.world.ref_counts.borrow_mut().set_keyed_mob(id as u32, true);
+                }
             }
         }
         self.lists().track_all();
@@ -705,8 +749,8 @@ impl<'a> Vm<'a> {
     /// proc-exit path; scanning every object there made large boots much slower.
     fn for_each_root_value_filtered(
         &self,
-        wanted: u64,
-        candidates: Option<&std::collections::HashSet<u64>>,
+        _wanted: u64,
+        _candidates: Option<&std::collections::HashSet<u64>>,
         mut visit: impl FnMut(Val),
     ) {
         for &value in self.world.fields.values() {
@@ -729,47 +773,22 @@ impl<'a> Vm<'a> {
         }
         self.stat.borrow().for_each_value(&mut visit);
         // A mob with a key/ckey is rooted by BYOND's login table even when no DM
-        // variable points at it. It is not counted in `refcount()`'s heap total
-        // through `track_add`, so it must be visible to the root scan or collapse
-        // would delete a player's mob (probe T10).
+        // variable points at it. The set is maintained at the key/ckey write site,
+        // so a query never has to scan every object in a large world.
+        let keyed_mobs = self.world.ref_counts.borrow().keyed_mobs();
         if let Ok(objects) = self.objects.try_borrow() {
-            if let Some(set) = candidates {
-                let mut ids: Vec<u32> = set.iter()
-                    .filter(|&&entry| entry >> 32 == 0x29)
-                    .map(|&entry| entry as u32)
-                    .collect();
-                if wanted >> 32 == 0x29 {
-                    ids.push(wanted as u32);
+            for id in keyed_mobs {
+                let Some(slot) = objects.get(id as usize) else { continue };
+                if slot.class_id == DELETED_CLASS
+                    || self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08)
+                {
+                    continue;
                 }
-                ids.sort_unstable();
-                ids.dedup();
-                for id in ids {
-                    let Some(slot) = objects.get(id as usize) else { continue };
-                    if slot.class_id == DELETED_CLASS
-                        || self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08)
-                    {
-                        continue;
-                    }
-                    let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
-                        slot.fields.get(field).is_some_and(|value| value.truthy())
-                    });
-                    if keyed {
-                        visit(Val::object(id));
-                    }
-                }
-            } else {
-                for (id, slot) in objects.iter().enumerate() {
-                    if slot.class_id == DELETED_CLASS
-                        || self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08)
-                    {
-                        continue;
-                    }
-                    let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
-                        slot.fields.get(field).is_some_and(|value| value.truthy())
-                    });
-                    if keyed {
-                        visit(Val::object(id as u32));
-                    }
+                let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
+                    slot.fields.get(field).is_some_and(|value| value.truthy())
+                });
+                if keyed {
+                    visit(Val::object(id));
                 }
             }
         }
@@ -1070,9 +1089,11 @@ impl<'a> Vm<'a> {
         count_target: bool,
     ) -> (u32, u32, std::collections::HashSet<u64>) {
         let wanted = key(target);
+        let stats = settle_stats();
         let mut direct = 0;
         let mut outer = 0;
         let mut root_hits = std::collections::HashSet::new();
+        let direct_start = stats.then(std::time::Instant::now);
         if frame_roots {
             for_each_direct_value(f, stack, aug, |value| {
                 if count_target && key(value) == wanted {
@@ -1113,6 +1134,10 @@ impl<'a> Vm<'a> {
                 }
             });
         }
+        if let Some(start) = direct_start {
+            QUERY_DIRECT_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let roots_start = stats.then(std::time::Instant::now);
         self.for_each_root_value_filtered(wanted, candidates, |value| {
             if count_target && key(value) == wanted {
                 outer += 1;
@@ -1121,11 +1146,24 @@ impl<'a> Vm<'a> {
                 root_hits.insert(key(value));
             }
         });
-        self.for_each_native_root_value(f, frame_roots, |value| {
-            if candidates.is_some_and(|set| set.contains(&key(value))) {
-                root_hits.insert(key(value));
+        if let Some(start) = roots_start {
+            QUERY_ROOTS_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Native owners are excluded from `refcount()`'s answer. They only matter
+        // when deciding whether a zero-count candidate can be collapsed, so a
+        // plain query with no candidates must not walk client images, byondapi
+        // held values or suspended frames.
+        if candidates.is_some() {
+            let native_start = stats.then(std::time::Instant::now);
+            self.for_each_native_root_value(f, frame_roots, |value| {
+                if candidates.is_some_and(|set| set.contains(&key(value))) {
+                    root_hits.insert(key(value));
+                }
+            });
+            if let Some(start) = native_start {
+                QUERY_NATIVE_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
-        });
+        }
         (direct, outer, root_hits)
     }
 
@@ -1158,7 +1196,7 @@ impl<'a> Vm<'a> {
                     counter.load(std::sync::atomic::Ordering::Relaxed)
                 };
                 eprintln!(
-                    "[refcount-settle] stage={stage} queries={} popped={} stale={} deferred={} candidates={} killed={} budget={}",
+                    "[refcount-settle] stage={stage} queries={} popped={} stale={} deferred={} candidates={} killed={} budget={} us/q drain={} direct={} roots={} native={}",
                     query,
                     load(&SETTLE_POPPED),
                     load(&SETTLE_STALE),
@@ -1166,6 +1204,10 @@ impl<'a> Vm<'a> {
                     load(&SETTLE_CANDIDATES),
                     load(&SETTLE_KILLED),
                     load(&SETTLE_BUDGET),
+                    load(&SETTLE_DRAIN_NS) / (query * 1000),
+                    load(&QUERY_DIRECT_NS) / (query * 1000),
+                    load(&QUERY_ROOTS_NS) / (query * 1000),
+                    load(&QUERY_NATIVE_NS) / (query * 1000),
                 );
             }
         };
@@ -1179,6 +1221,7 @@ impl<'a> Vm<'a> {
         {
             // Counts stay maintained, but nothing is reclaimed. Still drain the
             // queue so long-lived worlds do not accumulate stale candidates.
+            let drain_start = stats.then(std::time::Instant::now);
             loop {
                 let next = self.world.ref_counts.borrow_mut().pop_zero();
                 if next.is_none() {
@@ -1187,6 +1230,9 @@ impl<'a> Vm<'a> {
                 if stats {
                     SETTLE_POPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+            }
+            if let Some(start) = drain_start {
+                SETTLE_DRAIN_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             if count_target {
                 let (d, o, _) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
@@ -1205,6 +1251,7 @@ impl<'a> Vm<'a> {
         let mut candidates = Vec::new();
         let mut deferred = Vec::new();
         let mut budget = 0usize;
+        let drain_start = stats.then(std::time::Instant::now);
         loop {
             let next = self.world.ref_counts.borrow_mut().pop_zero();
             let Some((tag, id, origin)) = next else { break };
@@ -1230,10 +1277,15 @@ impl<'a> Vm<'a> {
                 }
                 continue;
             }
-            if frame_is_active(origin) {
-                // The frame that dropped this value is still on the stack. Its
-                // operand stack is not visible here and may own the value, so
-                // park the check until that frame exits.
+            // The frame being settled is either passing its operand stack to
+            // `scan_query_roots` (`refcount()`/`del`) or has just released its
+            // roots (proc exit). It is in the active set only because its caller
+            // holds a guard; treating it as an invisible suspended frame made
+            // every candidate it produced get parked and re-popped thousands of
+            // times during a TG boot.
+            if frame_is_active(origin) && origin != f as *const Frame as usize {
+                // A caller's operand stack is not visible here and may own the
+                // value, so park the check until that frame exits.
                 if stats {
                     SETTLE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -1267,6 +1319,9 @@ impl<'a> Vm<'a> {
                 SETTLE_CANDIDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             candidates.push((tag, id, origin));
+        }
+        if let Some(start) = drain_start {
+            SETTLE_DRAIN_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if !deferred.is_empty() {
             self.world.ref_counts.borrow_mut().deferred.extend(deferred);

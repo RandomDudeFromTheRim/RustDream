@@ -1575,6 +1575,7 @@ pub(crate) fn set_mob_identity(
                 slot.fields.insert(*id, Val::null());
             }
         }
+        super::refcount::set_keyed_mob(duplicate, false);
     }
     if let Some(slot) = objs.get_mut(mob_id as usize) {
         for id in key_ids {
@@ -1584,6 +1585,7 @@ pub(crate) fn set_mob_identity(
             slot.fields.insert(*id, ckey);
         }
     }
+    super::refcount::set_keyed_mob(mob_id, key.truthy());
 }
 
 /// The runtime error for a DM write to a read-only built-in var, if `name` is
