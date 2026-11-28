@@ -204,8 +204,52 @@ var/core_prototype = /datum/core_value{scalar = 11}
     var/datum/core_value/parent/inherited/C = new
     return "[C.values.len]|[C.values[1]]|[C.values[2]]"
 
+var/core_constructor_caller
+/datum/core_ctor/New()
+    core_constructor_caller = caller.name
+/datum/core_ctor/inherited
+
+/proc/t20()
+    var/datum/core_ctor/C = new /datum/core_ctor/inherited
+    return "[core_constructor_caller]|[!isnull(C)]"
+
+/datum/core_chain/proc/change(value = 32)
+    var/callee/C = callee
+    var/count = 0
+    while(C && C.name == "change")
+        C.args[1] = 50
+        count++
+        C = C.caller
+    return "[value]|[count]|[C.name]"
+/datum/core_chain/parent/change(value = 32)
+    var/result = ..()
+    return "[value]|[result]"
+/datum/core_chain/parent/child/change(value = 32)
+    var/result = ..()
+    return "[value]|[result]"
+/proc/t21(value = 32)
+    var/datum/core_chain/C = new /datum/core_chain/parent/child
+    return "[C.change()]|[value]"
+
+var/core_resumed_caller = "pending"
+/proc/core_caller_child()
+    sleep(0)
+    core_resumed_caller = "[caller.name]|[callee.name]|[caller.args[1]]"
+/proc/core_caller_parent(value = 41)
+    core_caller_child()
+/proc/core_caller_start()
+    set waitfor = 0
+    core_resumed_caller = "pending"
+    core_caller_parent()
+/proc/core_caller_tick()
+    return 0
+/proc/t22()
+    return core_resumed_caller
+
 /world/New()
     var/out = ""
-    for(var/i in 1 to 19)
+    core_caller_start()
+    sleep(1)
+    for(var/i in 1 to 22)
         out += "T[i]=[call("/proc/t[i]")()]\n"
     text2file(out, "oracle_corevalues.txt")

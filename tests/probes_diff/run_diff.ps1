@@ -77,6 +77,9 @@ $driverLimited = @{
     'controlflow' = @('tr1', 'tr3')
 }
 $seqSpecs = @{
+    'corevalues' = @{
+        't22' = @('core_caller_start', 'core_caller_tick', 't22')
+    }
     'animtarget' = @{
         # The go proc sleeps twice; each tick step resumes it once. Read T1 after
         # the first resume and T2 after the second, matching dd.exe's scheduler.

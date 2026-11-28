@@ -459,6 +459,20 @@ pub(crate) fn with_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
     })
 }
 
+/// Logical call order, independent of the address-sorted GC root enumeration.
+pub(crate) fn with_call_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
+    ACTIVE.with(|active| {
+        let active = active.borrow();
+        let mut seen = std::collections::HashSet::new();
+        let frames: Vec<&Frame> = active.iter().copied()
+            .filter(|frame| seen.insert(*frame))
+            // SAFETY: ActiveFrame guards keep these shared frame borrows live.
+            .map(|frame| unsafe { &*frame })
+            .collect();
+        visit(&frames)
+    })
+}
+
 /// Registers a caller frame for the duration of a call made from it. The frame is
 /// borrowed shared for the guard's whole lifetime, so reading it from a nested
 /// `refcount()` is sound.

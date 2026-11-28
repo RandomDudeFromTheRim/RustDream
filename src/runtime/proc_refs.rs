@@ -38,7 +38,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn active_proc_ref(&self, f: &Frame, caller_only: bool) -> Val {
-        let reference = super::refcount::with_frames(|frames| {
+        let reference = super::refcount::with_call_frames(|frames| {
             let mut parent = None;
             let mut last = std::ptr::null();
             for frame in frames.iter().copied().chain(std::iter::once(f)) {
