@@ -128,6 +128,10 @@ $seqSpecs = @{
         'sleep_time' = @('measure', 'read_measurement', 'read_measurement', 'read_measurement')
         'sleep_order' = @('so_go', 'so_get', 'so_get', 'so_get', 'so_get')
     }
+    'taskqueue' = @{
+        't1' = @('q_start', 'q_tick', 'q_tick', 'q_tick', 'q_tick', 't1')
+        't2' = @('q_start', 'q_tick', 'q_tick', 'q_tick', 'q_tick', 't2')
+    }
     'sleepticks' = @{
         't1' = @('st_go', 't1', 't1', 't1', 't1')
         't2' = @('sp_go', 't2', 't2', 't2', 't2')

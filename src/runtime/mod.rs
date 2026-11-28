@@ -38,10 +38,12 @@ pub(crate) mod statpanel;
 mod text;
 mod textref;
 mod vision;
+mod task_queue;
 pub(crate) mod ticker;
 mod vis;
 mod walk;
 
+pub(crate) use task_queue::TaskQueue;
 pub(crate) use state::*;
 pub(crate) use lists::{Assoc, Lists};
 pub(crate) use lifecycle::BanVerdict;

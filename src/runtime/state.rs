@@ -2463,7 +2463,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
     pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
-    pub(crate) pending: RefCell<Vec<TaskState>>,
+    pub(crate) pending: RefCell<super::task_queue::TaskQueue>,
     /// Cached name → interned-id sets for the wire's structural field reads. The
     /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
     /// every screen atom, so rescanning the table per read dominates refreshes.

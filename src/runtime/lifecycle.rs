@@ -118,7 +118,7 @@ impl Vm<'_> {
         let id = self.lifecycle.next_hook.get().wrapping_add(1);
         self.lifecycle.next_hook.set(id);
         let mut pending = self.pending.borrow_mut();
-        let frame = pending.last_mut().and_then(|task| task.frames.last_mut())?;
+        let frame = pending.last_frames_mut().and_then(|frames| frames.last_mut())?;
         frame.hook = Some(id);
         Some(id)
     }
@@ -127,7 +127,7 @@ impl Vm<'_> {
     /// newest task's last frame.
     pub(crate) fn rehook_newest_task(&self, id: u32) {
         let mut pending = self.pending.borrow_mut();
-        if let Some(frame) = pending.last_mut().and_then(|task| task.frames.last_mut()) {
+        if let Some(frame) = pending.last_frames_mut().and_then(|frames| frames.last_mut()) {
             frame.hook = Some(id);
         }
     }

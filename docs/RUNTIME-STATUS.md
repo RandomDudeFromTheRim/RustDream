@@ -1,5 +1,32 @@
 # Runtime status (START HERE)
 
+## Indexed pending tasks, 2026-11-28
+
+The scheduler now indexes large pending queues by wake time and insertion sequence.
+It still dispatches the first queued eligible task, rather than changing overdue
+tasks to wake-time order. Ready continuations stay in the pending root collection
+until selected; cancellation, native-await replies, lifecycle hooks and Stat hooks
+retain their previous visibility and ordering. The 50,000-resume drain cap is unchanged.
+Queues of up to 512 tasks retain the vector path. Crossover measurements rejected
+a 64-task cutoff because it made the 128-task case slower.
+
+The ignored release benchmarks in `runtime::task_queue::tests::benchmark_` compare
+the old vector selector and the new queue with identical task types and checksums.
+Three alternating runs of the 16,000-task mixed-sleeper storage workload measured
+median 355.58 ms versus 6.94 ms (about 51x). This includes insertion and both drain
+phases, but no DM execution: it is not a measured round-wide speedup. At 2,048
+all-ready tasks the microbenchmark measured about 6.7x; at 128 and 512 tasks the
+vector path was about 2.5% and 1.2% slower than the direct-vector toy loop. The
+8-task toy loop added roughly 0.5 ms over 80,000 task lifetimes. These small-path
+costs and the extra index memory must be considered in live-round profiling.
+
+Release unit checks: 310 passed, 0 failed, 2 ignored benchmarks (both pass when
+run explicitly). The differential suite with the new generic `taskqueue`
+fixture was checks=2535 PASS=2478 FAIL=0 N-A=57. A focused collapse-enabled run
+was 44/44 PASS, covering refcounts, lifecycle and the indexed queue. The new DD
+fixture exercises more than 512 parked tasks, mixed deadlines, nested spawns and
+sleeping datums deleted before they resume. No oracle expectations were relaxed.
+
 ## Measured runtime optimizations, 2026-11-23
 
 `c75be39` replaces boxed field iterators with a concrete borrowed iterator.

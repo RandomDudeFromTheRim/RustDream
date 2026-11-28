@@ -386,8 +386,8 @@ impl<'a> Vm<'a> {
             stat_cycle: None,
         };
         let mut p = self.pending.borrow_mut();
-        if let Some(t) = p.last_mut() {
-            t.frames.push(cont);
+        if let Some(frames) = p.last_frames_mut() {
+            frames.push(cont);
         }
     }
 
@@ -397,8 +397,8 @@ impl<'a> Vm<'a> {
             return;
         }
         let mut p = self.pending.borrow_mut();
-        if let Some(t) = p.last_mut() {
-            t.frames.extend(rest);
+        if let Some(frames) = p.last_frames_mut() {
+            frames.extend(rest);
         }
     }
 
@@ -556,11 +556,7 @@ impl<'a> Vm<'a> {
         let now = self.now.get();
         for _ in 0..50_000 {
             let next = {
-                let mut p = self.pending.borrow_mut();
-                match p.iter().position(|t| t.wake <= now) {
-                    Some(i) => Some(p.remove(i)),
-                    None => None,
-                }
+                self.pending.borrow_mut().pop_due(now)
             };
             let Some(task) = next else { break };
             self.resume_chain(task.frames);

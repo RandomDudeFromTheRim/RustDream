@@ -448,7 +448,7 @@ impl<'a> Vm<'a> {
                 // This frame is the outermost one of the queued task; take it off
                 // and keep the value it would have produced.
                 let mut pending = self.pending.borrow_mut();
-                let cont = pending.last_mut().and_then(|t| t.frames.pop());
+                let cont = pending.last_frames_mut().and_then(|frames| frames.pop());
                 Ok(match cont.map(|c| c.action) {
                     Some(ResumeAction::PushConst(v)) => v,
                     _ => Val::null(),

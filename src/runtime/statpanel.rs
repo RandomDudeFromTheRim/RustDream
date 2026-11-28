@@ -658,7 +658,7 @@ impl<'a> Vm<'a> {
     /// Mark the newest suspended chain (a Stat that just slept, or slept again)
     /// as `client`'s stat cycle.
     pub(crate) fn tag_stat_chain(&self, client: u32) {
-        if let Some(outer) = self.pending.borrow_mut().last_mut().and_then(|t| t.frames.last_mut()) {
+        if let Some(outer) = self.pending.borrow_mut().last_frames_mut().and_then(|frames| frames.last_mut()) {
             outer.stat_cycle = Some(client);
         }
     }
