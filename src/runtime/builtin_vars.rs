@@ -97,7 +97,7 @@ impl Vm<'_> {
         if let VarProxy::Obj(object) = proxy {
             let cache = f.cache.replace(Val::object(object));
             let result = self.vis_assign(f, &Var::Field(id), value);
-            f.cache.set(cache);
+            f.set_cache(cache);
             if matches!(result?, super::vis::VisWrite::Done) {
                 return Ok(true);
             }

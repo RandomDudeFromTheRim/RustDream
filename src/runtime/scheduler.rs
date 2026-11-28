@@ -445,7 +445,17 @@ impl<'a> Vm<'a> {
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
             let saved_tries = self.open_tries.replace(outer_tries);
             let parents = crate::profiler::resume_parents(frames[k + 1..].iter().rev().map(|frame| frame.proc));
-            let out = self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true);
+            let out = {
+                // Suspended callers leave `pending` while the chain resumes.
+                // Root them only for this slice: the running frame is visible
+                // through `f`/`stack`, and a caught error may replace an outer
+                // frame once these guards have dropped.
+                let _outer_frames: Vec<_> = frames[k + 1..]
+                    .iter()
+                    .map(|outer| super::refcount::ActiveFrame::enter(&outer.f))
+                    .collect();
+                self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true)
+            };
             drop(parents);
             self.open_tries.set(saved_tries);
             self.call_stack.borrow_mut().pop();

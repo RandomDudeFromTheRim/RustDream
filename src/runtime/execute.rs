@@ -1112,7 +1112,6 @@ impl<'a> Vm<'a> {
                             });
                             let id = (objs.len() - 1) as u32;
                             objs[id as usize].fields.set_owner(id);
-                            super::refcount::candidate(Val::object(id));
                             id
                         }
                     };
@@ -1128,7 +1127,7 @@ impl<'a> Vm<'a> {
                     if matches!(tag, 0x08 | 0x09) {
                         set_loc(f, id, location);
                     }
-                    self.run_initializers(class_id, obj, depth)?;
+                    self.run_initializers(class_id, obj, depth, Some(f))?;
                     if let Some(init) = prototype_init.filter(|&init| init != 0xFFFF && init != u32::MAX) {
                         self.call_frame(init as usize, Vec::new(), depth + 1, obj, f)?;
                     }
@@ -1148,6 +1147,10 @@ impl<'a> Vm<'a> {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
                         return Ok(Outcome::Yielded);
                     }
+                    // Only now is `obj` about to be owned by the caller's stack
+                    // or a local. Queueing it earlier let a constructor's exit
+                    // safe point reclaim an object that had no owner yet.
+                    super::refcount::candidate(obj);
                     stack.push(obj);
                 }
                 0x09b => {
@@ -1417,7 +1420,7 @@ impl<'a> Vm<'a> {
                         }
                         pc = label;
                     } else {
-                        f.cache.set(v);
+                        f.set_cache(v);
                     }
                 }
                 0x13f => {
@@ -1450,7 +1453,7 @@ impl<'a> Vm<'a> {
                 0x143 => {
                     if !stack.is_empty() {
                         let v = stack.remove(0);
-                        f.cache.set(v);
+                        f.set_cache(v);
                     }
                     pending_cache_receiver = true;
                 }
@@ -2489,6 +2492,10 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 0x5a => {
+                    // A built-in call is a GC safe point. `locate()` here lets
+                    // values dropped earlier in the proc run `Del()` before the
+                    // return string is built (probe T4).
+                    self.settle_zero_queue_in_frame(f, stack, Val::null());
                     let z = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
                     let y = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
                     let x = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
@@ -3148,7 +3155,7 @@ impl<'a> Vm<'a> {
                                 if let VarProxy::Obj(owner) = proxy {
                                     let cache = f.cache.replace(Val::object(owner));
                                     self.ensure_vis_field(f, idx.data);
-                                    f.cache.set(cache);
+                                    f.set_cache(cache);
                                 }
                                 out = match proxy {
                                     VarProxy::Obj(owner) if idx.data == f.parent_type_id => self
@@ -4682,6 +4689,9 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     if v.tag == 0x29 {
                         self.delete_object(f, v, depth)?;
+                        // Clearing the object's fields can make dependents zero;
+                        // run their `Del()` before this proc returns.
+                        self.settle_zero_queue_in_frame(f, stack, Val::null());
                     } else if v == WORLD {
                         // `del world` is ShutdownWorld: deferred, the proc carries on.
                         self.request_shutdown();
@@ -6186,7 +6196,7 @@ impl<'a> Vm<'a> {
     fn assignment_target(&self, f: &Frame, mut var: Var) -> Result<Var, String> {
         while let Var::SetCache(receiver, field) = var {
             let owner = self.read_var(f, &receiver)?;
-            f.cache.set(owner);
+            f.set_cache(owner);
             var = *field;
             if let Var::Field(id) = var
                 && matches!(owner.tag, 0x00 | 0x06 | 0x2A)
@@ -6245,9 +6255,9 @@ impl<'a> Vm<'a> {
             if let Some(cache) = filter_receiver {
                 let resolved = self.resolve_filter_ref(f, cache);
                 if resolved != cache {
-                    f.cache.set(resolved);
+                    f.set_cache(resolved);
                     let result = self.assign_resolved(f, var, value, depth);
-                    f.cache.set(cache);
+                    f.set_cache(cache);
                     return result;
                 }
             }
@@ -6446,14 +6456,14 @@ impl<'a> Vm<'a> {
     fn is_saved_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         let field = match var {
             Var::SetCache(base, member) => {
-                f.cache.set(self.read_var(f, base)?);
+                f.set_cache(self.read_var(f, base)?);
                 return self.is_saved_var(f, member);
             }
             Var::Field(id) => Some(*id),
             Var::CacheIndex if f.cache_key.get().tag == 0x06 => {
                 let proxy = f.vars_proxies.borrow().get(&f.cache.get().data).copied();
                 if let Some(VarProxy::Obj(owner)) = proxy {
-                    f.cache.set(Val::object(owner));
+                    f.set_cache(Val::object(owner));
                     Some(f.cache_key.get().data)
                 } else { None }
             }
@@ -6500,9 +6510,9 @@ impl<'a> Vm<'a> {
             if cache.tag == 0x29 && self.is_filter(cache) {
                 let resolved = self.resolve_filter_ref(f, cache);
                 if resolved != cache {
-                    f.cache.set(resolved);
+                    f.set_cache(resolved);
                     let out = self.read_var(f, var);
-                    f.cache.set(cache);
+                    f.set_cache(cache);
                     return out;
                 }
             }
@@ -6542,7 +6552,7 @@ impl<'a> Vm<'a> {
         }
         if let Var::SetCache(base, member) = var {
             let receiver = self.read_var(f, base)?;
-            f.cache.set(receiver);
+            f.set_cache(receiver);
             if receiver.tag == 0 && let Var::Field(id) = **member {
                 // dd.exe: every member read on null is a runtime error, `.len` too
                 // (tests/probes_diff/typepathbuiltin T9).
@@ -6560,7 +6570,7 @@ impl<'a> Vm<'a> {
                 Var::Field(_) => {}
                 Var::SetCache(base, member) => {
                     let receiver = self.read_var(f, base)?;
-                    f.cache.set(receiver);
+                    f.set_cache(receiver);
                     return self.read_var(f, &Var::Initial(member.clone()));
                 }
                 Var::CacheIndex => {
@@ -6568,9 +6578,9 @@ impl<'a> Vm<'a> {
                     let key = f.cache_key.get();
                     let proxy = (list.tag == 0x28).then(|| f.vars_proxies.borrow().get(&list.data).copied()).flatten();
                     if key.tag == 0x06 && let Some(VarProxy::Obj(owner)) = proxy {
-                        f.cache.set(Val::object(owner));
+                        f.set_cache(Val::object(owner));
                         let value = self.read_var(f, &Var::Initial(Box::new(Var::Field(key.data))));
-                        f.cache.set(list);
+                        f.set_cache(list);
                         return value;
                     }
                     return self.read_var(f, inner);
@@ -6667,9 +6677,9 @@ impl<'a> Vm<'a> {
             if cache.tag == 0x29 && self.is_filter(cache) {
                 let resolved = self.resolve_filter_ref(f, cache);
                 if resolved != cache {
-                    f.cache.set(resolved);
+                    f.set_cache(resolved);
                     let out = get_var(f, var);
-                    f.cache.set(cache);
+                    f.set_cache(cache);
                     return Ok(out);
                 }
             }

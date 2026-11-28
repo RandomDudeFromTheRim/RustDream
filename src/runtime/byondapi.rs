@@ -534,7 +534,7 @@ impl<'a> Vm<'a> {
         if !self.has_var(&f, loc, id) {
             return Err(ApiError::Runtime(self.undefined_var(loc, name, false)));
         }
-        f.cache.set(loc);
+        f.set_cache(loc);
         let v = self.read_var(&f, &Var::Field(id)).map_err(ApiError::Runtime)?;
         self.note_ref(cx, v);
         Ok(v)
@@ -560,7 +560,7 @@ impl<'a> Vm<'a> {
         if !self.has_var(&f, loc, id) {
             return Err(ApiError::Runtime(self.undefined_var(loc, name, true)));
         }
-        f.cache.set(loc);
+        f.set_cache(loc);
         self.assign(&mut f, Var::Field(id), val, cx.depth + 1).map_err(ApiError::Runtime)
     }
 
@@ -647,7 +647,7 @@ impl<'a> Vm<'a> {
     fn api_list_index(&self, cx: &Ctx, list: Val, idx: Val, write: Option<Val>) -> Result<Val, ApiError> {
         self.list_id(list)?;
         let mut f = self.standalone(cx);
-        f.cache.set(list);
+        f.set_cache(list);
         f.cache_key.set(idx);
         match write {
             None => {

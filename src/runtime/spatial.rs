@@ -117,7 +117,7 @@ impl Vm<'_> {
         f.world.note_mutation(MapMutation::WorldResized);
         let initialize = |class, id| -> Result<(), String> {
             let obj = Val::object(id);
-            self.run_initializers(class, obj, depth)?;
+            self.run_initializers(class, obj, depth, Some(f))?;
             if let Some(proc) = self.find_new_proc(class) {
                 self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
                 self.suspended.set(false);
@@ -238,7 +238,7 @@ impl Vm<'_> {
         f.world.note_mutation(MapMutation::WorldResized);
         let initialize = |class, id| -> Result<(), String> {
             let obj = Val::object(id);
-            self.run_initializers(class, obj, depth)?;
+            self.run_initializers(class, obj, depth, Some(f))?;
             if let Some(proc) = self.find_new_proc(class) {
                 self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
                 self.suspended.set(false);

@@ -1093,7 +1093,7 @@ impl Vm<'_> {
         if matches!(tag, 0x08 | 0x09) {
             set_loc(f, id, Val::null());
         }
-        self.run_initializers(class_id, obj, depth)?;
+        self.run_initializers(class_id, obj, depth, Some(f))?;
         if let Some(proc) = self.find_new_proc(class_id) {
             self.call_frame(proc, vec![Val::null()], depth + 1, obj, f)?;
             self.suspended.set(false);

@@ -990,9 +990,9 @@ pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
             };
             if name == f.vars_id {
                 let old = f.cache.get();
-                f.cache.set(Val::object(oid));
+                f.set_cache(Val::object(oid));
                 let v = make_vars_list(f);
-                f.cache.set(old);
+                f.set_cache(old);
                 return v;
             }
             // A built-in datum (/sound, /matrix, ...) keeps its own vars on the slot.
@@ -1001,9 +1001,9 @@ pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
                 return Val::null();
             }
             let old = f.cache.get();
-            f.cache.set(Val::object(oid));
+            f.set_cache(Val::object(oid));
             let v = get_var(f, &Var::Field(name));
-            f.cache.set(old);
+            f.set_cache(old);
             v
         }
     }
@@ -1032,9 +1032,9 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 return;
             }
             let old = f.cache.get();
-            f.cache.set(Val::object(oid));
+            f.set_cache(Val::object(oid));
             set_var(f, Var::Field(name), val);
-            f.cache.set(old);
+            f.set_cache(old);
         }
     }
 }
@@ -1478,7 +1478,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
         }
         Var::SetCache(lhs, rhs) => {
             let target = get_var(f, lhs);
-            f.cache.set(target);
+            f.set_cache(target);
             get_var(f, rhs)
         }
         Var::Caller | Var::Callee | Var::IsSaved(_) | Var::Other => Val::null(),
@@ -1699,7 +1699,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         Var::SetCache(lhs, rhs) => {
             let target = get_var(f, &lhs);
             super::refcount::candidate(f.cache.get());
-            f.cache.set(target);
+            f.set_cache(target);
             set_var(f, *rhs, val);
         }
         Var::Arg(n) => {
@@ -1742,7 +1742,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         }
         Var::Cache => {
             super::refcount::candidate(f.cache.get());
-            f.cache.set(val);
+            f.set_cache(val);
         }
         Var::CacheKey => {
             super::refcount::candidate(f.cache_key.get());
@@ -2848,6 +2848,14 @@ pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
 }
 
 impl Frame {
+    /// The compiler cache is a live temporary until it is overwritten. Queue
+    /// the value it held so a zero-count candidate can be checked at the next
+    /// safe point once the cache stops pointing at it.
+    pub(crate) fn set_cache(&self, value: Val) {
+        super::refcount::candidate(self.cache.get());
+        self.cache.set(value);
+    }
+
     pub(crate) fn push_list(&self, items: Vec<Val>) -> u32 {
         let assoc_only = items.is_empty();
         let id = {

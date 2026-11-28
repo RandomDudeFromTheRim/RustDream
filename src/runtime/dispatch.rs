@@ -70,6 +70,9 @@ const NOOP_BUILTINS: &[(&str, &[&str])] = &[
     ("/atom", &[
         "Click", "DblClick", "MouseDown", "MouseDrag", "MouseDrop", "MouseEntered", "MouseExited",
         "MouseMove", "MouseUp", "MouseWheel", "Entered", "Exited", "Crossed", "Uncrossed", "Stat",
+        // The default removes the atom from the world; rustyond's deletion path
+        // already clears those side tables, so `..()` from an override is a no-op.
+        "Del",
     ]),
     ("/atom/movable", &["Bump"]),
     // The default `/world/New` does nothing a DM program can observe.
@@ -274,7 +277,7 @@ impl<'a> Vm<'a> {
         let mut explicit = receiver.is_some();
         while let Var::SetCache(lhs, rhs) = var {
             let t = self.read_var(f, &lhs)?;
-            f.cache.set(t);
+            f.set_cache(t);
             target = t;
             var = *rhs;
             explicit = true;
@@ -602,14 +605,38 @@ impl<'a> Vm<'a> {
         }
         self.report_boot_ship(idx, &f, None);
         self.audit_reagent_lookup(idx, &f);
+        // Zero transitions produced by this frame are tagged with it, so a
+        // nested safe point cannot reclaim a value still on this frame's
+        // operand stack. Nested calls install their own frame and restore ours.
+        let _current_frame = super::refcount::CurrentFrame::enter(&f);
+        let zero_seq_at_entry = self.world.ref_counts.borrow().candidate_seq();
         let mut stack: Vec<Val> = Vec::new();
         let out = self.exec(code, &mut f, depth, &mut stack, 0);
+        let returned = match &out {
+            Ok(Outcome::Done(value)) => Some(*value),
+            _ => None,
+        };
         self.call_stack.borrow_mut().pop();
         self.trace.borrow_mut().pop();
         self.cur_proc.set(prev_proc);
         // The frame is about to go away. A suspended copy, if any, is still a
         // native root, so these candidates are deferred until that copy ends.
         super::refcount::release_frame_roots(&f);
+        if let Some(value) = returned {
+            // Dropping a frame's locals can make containers zero. Settle them
+            // here with the returned value protected as the caller's new root.
+            // Frames that produced no zero transition skip the root scan; a
+            // nested call's transition is settled when that call exits.
+            // Parked candidates belong to this frame and must be promoted even
+            // when it produced no new zero transition itself.
+            self.world
+                .ref_counts
+                .borrow_mut()
+                .promote_deferred(&f as *const Frame as usize);
+            if self.world.ref_counts.borrow().candidate_seq() > zero_seq_at_entry {
+                self.settle_zero_queue_on_exit(&f, value);
+            }
+        }
         let result = match out {
             Ok(Outcome::Done(v)) => {
                 self.report_boot_ship(idx, &f, Some(v));

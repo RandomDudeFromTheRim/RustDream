@@ -60,8 +60,18 @@ impl Vm<'_> {
         Ok(program)
     }
 
-    pub(crate) fn run_initializers(&self, class: u32, object: Val, depth: usize) -> Result<(), String> {
+    pub(crate) fn run_initializers(
+        &self,
+        class: u32,
+        object: Val,
+        depth: usize,
+        caller: Option<&Frame>,
+    ) -> Result<(), String> {
         if let Some(program) = self.initializer(class, 0)? {
+            // Initializers run as their own frames. Register the allocating
+            // frame as a caller so a proc-exit GC safe point still sees its
+            // locals as roots.
+            let _active = caller.map(super::refcount::ActiveFrame::enter);
             self.call_as_program(program.proc, Vec::new(), depth + 1, object, Val::null(), None, Some(&program.code))?;
         }
         Ok(())

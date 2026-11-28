@@ -173,7 +173,7 @@ fn parse_u32_arg(s: &str) -> Option<u32> {
 fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32)], areas: &[(u32, u32)]) {
     vm.boot_progress("mapped_atom_initializers", true, None);
     for &(id, class_id) in instances {
-        if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
+        if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0, None) {
             eprintln!("BOOT mapped atom initializer error: {error}");
         }
     }
@@ -247,7 +247,7 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     };
     claim_new_object(vm, id);
     let object = Val::object(id);
-    if let Err(error) = vm.run_initializers(class_id, object, 0) {
+    if let Err(error) = vm.run_initializers(class_id, object, 0, None) {
         eprintln!("[net] player initializer error: {error}");
     }
     if let Some(new) = vm.find_new_proc(class_id) {
@@ -283,7 +283,7 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
         id
     };
     claim_new_object(vm, id);
-    if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
+    if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0, None) {
         let path = vm.class_paths.get(class_id as usize).map_or("?", String::as_str);
         eprintln!("[net] initializer error for {path}: {error}");
     }

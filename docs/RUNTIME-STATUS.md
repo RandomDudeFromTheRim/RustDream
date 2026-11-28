@@ -26,15 +26,19 @@ instead of 16 ms. The
 `json_encode`/`url_encode` (so tgui titles are clean), but are kept as raw
 `FF 15`/`FF 16` on client wire fields: appearance names and `maptext`,
 `MeasureText`, `animate()` commands, stat panels, and composed dynamic names.
-Latest refcount validation (2026-11-28): with `RUSTYOND_REFCOUNT_COLLAPSE=1`, a full TG
-boot reached `Initializations complete` in 122.2 s with no new runtime errors. Consolidating
-the collapse path to one root scan per query cut profiled `HandleQueue` time from ~47 ms to
-~7-8 ms per 15-tick window, close to the ~3-7 ms no-collapse baseline. A live client retest
-reported the garbage subsystem much improved with the round still playable. The 308/308 unit
-and `checks=2520 PASS=2463 FAIL=0 N-A=57` differential results predate that consolidation;
-they have not been rerun since. The `refcountgc` probe is included with six known FAILs
-(T2, T4, T5, T9, T10, T11) to track remaining reclamation behaviour gaps. The OpenDream
-corpus could not run: its checkout is absent from this machine.
+Latest refcount validation (2026-11-28): maintained counts now cover animation steps and
+interned appearance values, so candidate settles no longer rescan those native snapshots.
+The large-world proc-exit settle stays bounded at 4096 queued candidates; unconditional
+settling still stalled TG, while explicit `refcount()`/`del` safe points settle immediately.
+With `RUSTYOND_REFCOUNT_COLLAPSE=1`, a full TG boot reached `MC initialized` at tick 2177 in
+230.3 s with 0 runtime error lines; default mode reached MC at tick 1245 in 126.5 s with 0
+runtime error lines. The focused refcount probes were `checks=52 PASS=52 FAIL=0 N-A=0`,
+release unit tests were `308 passed`, and the fresh differential suite was
+`checks=2533 PASS=2476 FAIL=0 N-A=57`. The OpenDream corpus could not run: its checkout is
+absent from this machine. TG's garbage subsystem debug `GCs` counter is unaffected by
+rustyond's reclamation: `garbage.dm:185` increments it only when
+`refcount(D) == REFS_WE_EXPECT` (2), then deliberately leaves the datum queued, so it counts
+TG soft-GC acceptances, not BYOND reclamation or safe-point collapse.
 
 rustyond runs compiled BYOND 516 worlds (`.dmb` + `.rsc`) headless and serves them to stock
 DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). The runtime is
@@ -54,11 +58,11 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 
 | Check | Result |
 |---|---|
-| `cargo build --release` | builds successfully; 1 pre-existing dead-code warning (`Fields::clear`) |
-| `cargo test --release` | 308 tests pass with `RUST_TEST_THREADS=1`; an earlier parallel full run had 286 passed with 6 known flaky localhost TCP failures, all six pass individually (2026-11-27) |
-| Differential suite (`run_diff.ps1`) | `checks=2520 PASS=2461 FAIL=2 N-A=57` on a cached `-ReuseOracle` run (2026-11-27); the two FAILs are the known-flaky `byondapi` T42/T46 (T42/T45/T46 are intermittent on the threaded probe, and `byondapi` is 43/45 PASS here). An earlier run the same day had `PASS=2451 FAIL=1` from the known flaky threaded `byondapi` T45; `byondapi` is 45/45 PASS in isolation. The `textmacroleak` probe covers markers in literals, vars, datums, area names, `initial()`, a composed name, `json_encode` (string and non-string keys, values), and `url_encode`; unit tests cover raw wire bytes in appearances, `maptext`, `MeasureText`, output, `winset`, `browse`, `animate()` commands, stat-panel text/tabs/rows, `winget_reply`, and `world_info`. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24; not rerun 2026-11-26 because `..\OpenDream` is absent from this workspace) |
-| /tg/station headless boot (`watch_boot.py`, release) | MC initialized at tick 1117 after 137 s on a shared machine (2026-11-26, after the image-vis publication change); 0 runtime error lines; RSS about 2.8 GiB at MC init. An earlier run reached MC at tick 665 after 80 s. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
+| `cargo build --release` | builds successfully (2026-11-28) |
+| `cargo test --release` | `308 passed; 0 failed` with `RUST_TEST_THREADS=1` (2026-11-28) |
+| Differential suite (`run_diff.ps1`) | fresh release run `checks=2533 PASS=2476 FAIL=0 N-A=57` (2026-11-28); focused refcount run `checks=52 PASS=52 FAIL=0 N-A=0`. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
+| OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24; not rerun because `..\OpenDream` is absent from this workspace) |
+| /tg/station headless boot (`watch_boot.py`, release) | opt-in collapse: MC initialized at tick 2177 after 230.3 s; default: tick 1245 after 126.5 s; both had 0 runtime error lines (2026-11-28). RSS about 2.5 GiB and 2.8 GiB at MC init respectively. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals). `check_layers.ps1 -Fixture radial` (2026-11-26) matches dd.exe at every map pixel with a blank image holder whose three `vis_contents` children are the only visible sprites; hidden mouse moves and clicks reach both slices' `MouseEntered()`/`Click()` (net/imagevis) |
 | Suit-storage radial first open | 2026-11-27, user visual check: the first radial opened after a fresh server login through a clean DreamSeeker matches dd.exe. Previously only the second open worked. The fix republishes stale dynamic overlay bodies after their icon ordinals arrive and sends image-child record updates only after the image frame has named the children (net/imagevis) |
 | TG DreamSeeker title (2026-11-26) | The serve loop polls live `world.name` and broadcasts 0x72 on change, so TG's MC-time station name reaches both existing and later DreamSeekers. A temporary TG serve logged `[net] world.name changed: Thanksgiving Waypoint Seventy`; user visual confirmation of the DS title is still pending |
@@ -107,10 +111,11 @@ VM:
   and do nothing.
 - `del()` of a list does nothing.
 - `refcount()` uses maintained per-object/list counters for stored heap values
-  (object fields, lists, assoc trees, contents, globals) and reclaims zero-count
-  containers. Frame slots, operand stacks and native-only owners are added from
-  query-time roots. Outer frames' operand stacks are still not counted. Automatic
-  reclamation is disabled on worlds with 200k+ objects and lists unless
+  (object fields, lists, assoc trees, contents, globals), animation steps and
+  interned appearance values, and reclaims zero-count containers. Other frame
+  slots, operand stacks and native-only owners are added from query-time roots;
+  outer frames' operand stacks are still not counted. Automatic reclamation is
+  disabled on worlds with 200k+ objects and lists unless
   `RUSTYOND_REFCOUNT_COLLAPSE` is set to a non-`0` value.
 - `/world/Reboot()` has no built-in behind `..()` (it prints a `[rustyond]` line), so a
   passed TG restart vote leaves the world in its ending state instead of rebooting.

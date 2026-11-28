@@ -946,7 +946,7 @@ impl<'a> Vm<'a> {
             id
         };
         let object = Val::object(id);
-        if let Err(error) = self.run_initializers(class, object, depth) {
+        if let Err(error) = self.run_initializers(class, object, depth, None) {
             return Some(Err(error));
         }
         if let Some(proc) = self.find_new_proc(class) {

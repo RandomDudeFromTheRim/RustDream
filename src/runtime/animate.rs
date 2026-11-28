@@ -148,7 +148,14 @@ pub(crate) fn for_each_value(mut visit: impl FnMut(Val)) {
 }
 
 fn release_step(step: &AnimStep) {
-    for_each_step_value(step, crate::runtime::refcount::candidate);
+    for_each_step_value(step, crate::runtime::refcount::track_remove);
+}
+
+fn clear_steps(steps: &mut Vec<AnimStep>) {
+    for step in steps.iter() {
+        release_step(step);
+    }
+    steps.clear();
 }
 
 #[derive(Default)]
@@ -277,7 +284,7 @@ impl Vm<'_> {
         let parsed = self.animate_args(f, args)?;
         let saved_cache = f.cache.get();
         let result = self.animate_apply(f, parsed, depth);
-        f.cache.set(saved_cache);
+        f.set_cache(saved_cache);
         result
     }
 
@@ -638,6 +645,7 @@ impl Vm<'_> {
                 }
                 step.tag = head.tag;
                 step.flags &= !(ANIMATION_PARALLEL | ANIMATION_END_LOOP);
+                for_each_step_value(&step, super::refcount::track_add);
                 anim.steps.push(step);
             } else {
                 // Only a new sequence takes the next global sequence id.
@@ -658,6 +666,7 @@ impl Vm<'_> {
                 if step.command.is_some() {
                     step.flags |= SEQ_HAS_COMMAND;
                 }
+                for_each_step_value(&step, super::refcount::track_add);
                 anim.steps.push(step);
             }
             *dirty.entry(target.owner).or_insert(false) |= true;
@@ -681,7 +690,7 @@ impl Vm<'_> {
                     }
                 }
             } else if tag == 0 {
-                anim.steps.clear();
+                clear_steps(&mut anim.steps);
             } else {
                 remove_sequences(&mut anim.steps, |head| head.tag == tag);
             }
@@ -725,7 +734,7 @@ impl Vm<'_> {
             }
             for (name, value) in &args.vars {
                 let id = self.alloc_string(name.clone());
-                f.cache.set(object);
+                f.set_cache(object);
                 let value = if relative {
                     let current = self.read_var(f, &Var::Field(id))?;
                     self.relative_value(f, name, current, *value)
@@ -735,7 +744,7 @@ impl Vm<'_> {
                 } else {
                     *value
                 };
-                f.cache.set(object);
+                f.set_cache(object);
                 self.assign_var(f, Var::Field(id), value, depth)?;
             }
             Ok(())
@@ -898,7 +907,7 @@ fn start_sequence(steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, ta
     remove_sequences(steps, |head| head.end >= 0.0 && head.end < now - 3.5);
     if flags & ANIMATION_END_NOW != 0 {
         if tag == 0 {
-            steps.clear();
+            clear_steps(steps);
         } else {
             remove_sequences(steps, |head| head.tag == tag);
         }
@@ -924,7 +933,7 @@ fn start_sequence(steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, ta
     // A plain sequence supersedes the earlier ones, unless they have not started yet,
     // in which case they are dropped.
     if steps[0].start > now + *delay {
-        steps.clear();
+        clear_steps(steps);
         return;
     }
     step.flags |= SEQ_HEAD;
