@@ -2643,6 +2643,7 @@ impl<'a> Vm<'a> {
                     let kind = if kind == 20 && top.tag != 0x28 { 5 } else { kind };
                     let mut items: Vec<Val> = Vec::new();
                     let atom_contents = kind == 5 && top.tag == 0x29;
+                    let plain_list = kind == 5 && top.tag == 0x28;
                     // `for(x in world)`: every atom (dd.exe order: mobs, objs, areas, turfs).
                     let world_atoms = kind == 5 && top == WORLD;
                     match kind {
@@ -2701,14 +2702,25 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    if typed.is_none() && (atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19)) && filter != 0 && filter & 0x1000 == 0 {
+                    // dd.exe applies the compiled atom filter to list iterators too;
+                    // TG relies on it for `for (var/turf/T in contents)`, where
+                    // `contents` reads as a plain /list rather than an atom source.
+                    if typed.is_none()
+                        && (plain_list || atom_contents || world_atoms || matches!(kind, 6..=8 | 13..=19))
+                        && filter != 0
+                        && filter & 0x1000 == 0
+                    {
                         items.retain(|item| {
-                            let bit = match object_tag(f, item.data) {
-                                0x08 => 0x1,
-                                0x09 => 0x2,
-                                0x0A => 0x20,
-                                0x0B => 0x100,
-                                _ => 0,
+                            let bit = if item.tag == 0x29 {
+                                match object_tag(f, item.data) {
+                                    0x08 => 0x1,
+                                    0x09 => 0x2,
+                                    0x0A => 0x20,
+                                    0x0B => 0x100,
+                                    _ => 0,
+                                }
+                            } else {
+                                0
                             };
                             filter & bit != 0
                         });
