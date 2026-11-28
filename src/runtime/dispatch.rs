@@ -607,6 +607,9 @@ impl<'a> Vm<'a> {
         self.call_stack.borrow_mut().pop();
         self.trace.borrow_mut().pop();
         self.cur_proc.set(prev_proc);
+        // The frame is about to go away. A suspended copy, if any, is still a
+        // native root, so these candidates are deferred until that copy ends.
+        super::refcount::release_frame_roots(&f);
         let result = match out {
             Ok(Outcome::Done(v)) => {
                 self.report_boot_ship(idx, &f, Some(v));

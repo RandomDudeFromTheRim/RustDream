@@ -200,6 +200,8 @@ pub(crate) struct WorldState {
     pub(crate) assoc_only: RefCell<std::collections::HashSet<u32>>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
+    /// Maintained DM reference counts for objects and lists.
+    pub(crate) ref_counts: RefCell<super::refcount::RefCounts>,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
     pub(crate) ticker: TickerWorld,
 }
@@ -754,13 +756,25 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     {
         let mut objects = f.objects.borrow_mut();
         if let Some(slot) = objects.get_mut(id as usize) {
-            slot.fields.insert(f.loc_id_spatial, loc);
+            if is_turf {
+                slot.fields.insert_untracked(f.loc_id_spatial, loc);
+            } else {
+                slot.fields.insert(f.loc_id_spatial, loc);
+            }
             let mut contents = f.contents.borrow_mut();
             if let Some(previous) = previous {
                 contents.remove(previous, id);
             }
             if let Some(next) = next_data {
                 contents.insert(next, id);
+            }
+            if previous_data != next_data {
+                if previous_data.is_some() {
+                    super::refcount::track_remove(Val::object(id));
+                }
+                if next_data.is_some() {
+                    super::refcount::track_add(Val::object(id));
+                }
             }
         }
     }
@@ -820,6 +834,9 @@ pub(crate) fn make_global_vars(f: &Frame) -> Val {
         let id = f.push_list(keys);
         f.vars_proxies.borrow_mut().insert(id, VarProxy::Global);
         f.global_vars.list.set(Some(id));
+        // `global.vars` is an engine-owned view with no DM slot to take its
+        // last reference away.
+        super::refcount::pin_list(id);
         id
     });
     Val { tag: 0x28, data: id }
@@ -906,6 +923,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         lists.push(keys);
         id
     };
+    super::refcount::candidate(Val { tag: 0x28, data: id });
     {
         let mut assoc = f.assoc.borrow_mut();
         while assoc.len() <= id as usize {
@@ -996,7 +1014,11 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
         VarProxy::Global => {
             if let Ok(i) = f.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name) {
                 let (_, slot, flags) = f.global_vars.entries[i];
-                if flags & 2 == 0 { f.globals.borrow_mut()[slot] = val; }
+                if flags & 2 == 0 {
+                    let mut globals = f.globals.borrow_mut();
+                    super::refcount::track_replace(Some(globals[slot]), Some(val));
+                    globals[slot] = val;
+                }
             }
         }
         VarProxy::World => f.world.set(name, val),
@@ -1321,6 +1343,9 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     let mut contents = f.contents.borrow_mut();
                     contents.area_views.insert(area, id);
                     contents.view_areas.insert(id, area);
+                    // The view lives in the contents index, not in a DM slot;
+                    // without a pin its creation candidate would collapse it.
+                    super::refcount::pin_list(id);
                     id
                 });
                 return Val { tag: 0x28, data: id };
@@ -1673,12 +1698,15 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
     match v {
         Var::SetCache(lhs, rhs) => {
             let target = get_var(f, &lhs);
+            super::refcount::candidate(f.cache.get());
             f.cache.set(target);
             set_var(f, *rhs, val);
         }
         Var::Arg(n) => {
             if let Some(id) = f.args_list.get() {
                 f.lists().dirty(id);
+                let old = f.dmlists.borrow().get(id as usize).and_then(|args| args.get(n)).copied();
+                super::refcount::track_replace(old, Some(val));
                 let mut lists = f.dmlists.borrow_mut();
                 let args = &mut lists[id as usize];
                 if n >= args.len() {
@@ -1686,25 +1714,40 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 }
                 args[n] = val;
             } else if n < f.args.len() {
+                let old = f.args[n];
+                super::refcount::candidate(old);
                 f.args[n] = val;
             }
         }
         Var::Local(n) => {
             if n < f.locals.len() {
+                let old = f.locals[n];
+                super::refcount::candidate(old);
                 f.locals[n] = val;
             }
         }
-        Var::Dot => f.dot = val,
+        Var::Dot => {
+            super::refcount::candidate(f.dot);
+            f.dot = val;
+        }
         Var::Src => {
+            super::refcount::candidate(f.src);
             f.src = val;
             if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.src.set(val); }
         }
         Var::Usr => {
+            super::refcount::candidate(f.usr);
             f.usr = val;
             if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.usr.set(val); }
         }
-        Var::Cache => f.cache.set(val),
-        Var::CacheKey => f.cache_key.set(val),
+        Var::Cache => {
+            super::refcount::candidate(f.cache.get());
+            f.cache.set(val);
+        }
+        Var::CacheKey => {
+            super::refcount::candidate(f.cache_key.get());
+            f.cache_key.set(val);
+        }
         Var::CacheIndex => {
             let lst = f.cache.get();
             let key = f.cache_key.get();
@@ -1833,6 +1876,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         Var::Global(n) => {
             let mut g = f.globals.borrow_mut();
             if n < g.len() {
+                super::refcount::track_replace(Some(g[n]), Some(val));
                 g[n] = val;
             }
         }
@@ -1875,11 +1919,16 @@ const INLINE_FIELDS: usize = 4;
 #[derive(Clone, Debug)]
 pub(crate) enum Fields {
     Inline {
+        /// Owning object id, or `u32::MAX` for a detached snapshot/template.
+        owner: u32,
         ids: [u32; INLINE_FIELDS],
         values: [Val; INLINE_FIELDS],
         len: u8,
     },
-    Dense(Vec<(u32, Val)>),
+    Dense {
+        owner: u32,
+        entries: Vec<(u32, Val)>,
+    },
 }
 
 pub(crate) struct FieldEntries<'a> {
@@ -1892,10 +1941,10 @@ impl Iterator for FieldEntries<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let item = match self.fields {
-            Fields::Inline { ids, values, len } if self.index < *len as usize =>
+            Fields::Inline { ids, values, len, .. } if self.index < *len as usize =>
                 Some((ids[self.index], values[self.index])),
             Fields::Inline { .. } => None,
-            Fields::Dense(entries) => entries.get(self.index).copied(),
+            Fields::Dense { entries, .. } => entries.get(self.index).copied(),
         };
         self.index += usize::from(item.is_some());
         item
@@ -1912,7 +1961,12 @@ impl std::iter::FusedIterator for FieldEntries<'_> {}
 
 impl Default for Fields {
     fn default() -> Self {
-        Fields::Inline { ids: [0; INLINE_FIELDS], values: [Val::null(); INLINE_FIELDS], len: 0 }
+        Fields::Inline {
+            owner: u32::MAX,
+            ids: [0; INLINE_FIELDS],
+            values: [Val::null(); INLINE_FIELDS],
+            len: 0,
+        }
     }
 }
 
@@ -1928,18 +1982,54 @@ impl Fields {
 
     pub(crate) fn get(&self, id: &u32) -> Option<&Val> {
         match self {
-            Fields::Inline { ids, values, len } => {
+            Fields::Inline { ids, values, len, .. } => {
                 Self::inline_pos(ids, *len as usize, *id).ok().map(|i| &values[i])
             }
-            Fields::Dense(entries) => {
+            Fields::Dense { entries, .. } => {
                 entries.binary_search_by_key(id, |(key, _)| *key).ok().map(|i| &entries[i].1)
             }
         }
     }
 
-    pub(crate) fn insert(&mut self, id: u32, value: Val) -> Option<Val> {
+    pub(crate) fn owner(&self) -> u32 {
         match self {
-            Fields::Inline { ids, values, len } => {
+            Fields::Inline { owner, .. } | Fields::Dense { owner, .. } => *owner,
+        }
+    }
+
+    pub(crate) fn set_owner(&mut self, owner: u32) {
+        let previous = self.owner();
+        let values: Vec<Val> = self.entries().map(|(_, value)| value).collect();
+        match self {
+            Fields::Inline { owner: current, .. } | Fields::Dense { owner: current, .. } => {
+                *current = owner;
+            }
+        }
+        if previous == u32::MAX && owner != u32::MAX {
+            for value in values {
+                super::refcount::track_add(value);
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: u32, value: Val) -> Option<Val> {
+        let owner = self.owner();
+        let old = self.insert_inner(id, value);
+        if owner != u32::MAX {
+            super::refcount::track_replace(old, Some(value));
+        }
+        old
+    }
+
+    /// Set a field without changing the maintained counter. Turf `loc` is the
+    /// special case: it is the map's area link, not a DM reference to the area.
+    pub(crate) fn insert_untracked(&mut self, id: u32, value: Val) -> Option<Val> {
+        self.insert_inner(id, value)
+    }
+
+    fn insert_inner(&mut self, id: u32, value: Val) -> Option<Val> {
+        match self {
+            Fields::Inline { ids, values, len, .. } => {
                 if let Ok(i) = Self::inline_pos(ids, *len as usize, id) {
                     return Some(std::mem::replace(&mut values[i], value));
                 }
@@ -1956,7 +2046,7 @@ impl Fields {
                     return None;
                 }
             }
-            Fields::Dense(entries) => {
+            Fields::Dense { entries, .. } => {
                 return match entries.binary_search_by_key(&id, |(key, _)| *key) {
                     Ok(i) => Some(std::mem::replace(&mut entries[i].1, value)),
                     Err(i) => {
@@ -1966,26 +2056,32 @@ impl Fields {
                 };
             }
         }
-        // The common case overflowed: keep every field in one sorted vector.
-        let Fields::Inline { ids, values, len } = self else { unreachable!() };
+        let Fields::Inline { owner, ids, values, len } = self else { unreachable!() };
         let mut entries: Vec<(u32, Val)> = (0..*len as usize).map(|i| (ids[i], values[i])).collect();
         let at = entries.binary_search_by_key(&id, |(key, _)| *key).unwrap_err();
         entries.insert(at, (id, value));
-        *self = Fields::Dense(entries);
+        *self = Fields::Dense { owner: *owner, entries };
         None
     }
 
     pub(crate) fn clear(&mut self) {
+        let owner = self.owner();
+        if owner != u32::MAX {
+            let values: Vec<Val> = self.entries().map(|(_, value)| value).collect();
+            for value in values {
+                super::refcount::track_remove(value);
+            }
+        }
         match self {
             Fields::Inline { len, .. } => *len = 0,
-            Fields::Dense(entries) => entries.clear(),
+            Fields::Dense { entries, .. } => entries.clear(),
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         match self {
             Fields::Inline { len, .. } => *len as usize,
-            Fields::Dense(entries) => entries.len(),
+            Fields::Dense { entries, .. } => entries.len(),
         }
     }
 }
@@ -1994,7 +2090,7 @@ impl Fields {
     fn from_entries(mut entries: Vec<(u32, Val)>) -> Self {
         entries.sort_unstable_by_key(|(id, _)| *id);
         if entries.len() > INLINE_FIELDS {
-            return Fields::Dense(entries);
+            return Fields::Dense { owner: u32::MAX, entries };
         }
         let len = entries.len();
         let mut ids = [0u32; INLINE_FIELDS];
@@ -2003,7 +2099,7 @@ impl Fields {
             ids[i] = id;
             values[i] = value;
         }
-        Fields::Inline { ids, values, len: len as u8 }
+        Fields::Inline { owner: u32::MAX, ids, values, len: len as u8 }
     }
 }
 
@@ -2080,6 +2176,19 @@ impl ContentsIndex {
 
     pub(crate) fn entry_count(&self) -> usize {
         self.members.values().map(Vec::len).sum()
+    }
+
+    pub(crate) fn members_iter(&self) -> impl Iterator<Item = (&u32, &Vec<u32>)> {
+        self.members.iter()
+    }
+
+    /// One contents entry is one stored reference to the member.
+    pub(crate) fn track_all(&self) {
+        for ids in self.members.values() {
+            for &id in ids {
+                super::refcount::track_add(Val::object(id));
+            }
+        }
     }
 
     pub(crate) fn get(&self, loc: u32) -> &[u32] {
@@ -2743,9 +2852,13 @@ impl Frame {
         let assoc_only = items.is_empty();
         let id = {
             let mut ls = self.dmlists.borrow_mut();
+            for &item in &items {
+                super::refcount::track_add(item);
+            }
             ls.push(items);
             (ls.len() - 1) as u32
         };
+        super::refcount::candidate(Val { tag: 0x28, data: id });
         let mut a = self.assoc.borrow_mut();
         if a.len() <= id as usize {
             a.resize(id as usize + 1, Assoc::default());

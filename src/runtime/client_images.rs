@@ -42,12 +42,37 @@ pub(crate) enum ImageEvent {
     Update { image: u32, fields: Rc<Fields>, call_id: u64, order: u64 },
 }
 
+impl ImageEvent {
+    /// Field values in a queued look. They are native-owned snapshots, not DM
+    /// slots, so they keep a value alive until the net layer sends the frame.
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        match self {
+            ImageEvent::Add { fields, .. } | ImageEvent::Update { fields, .. } => {
+                for (_, value) in fields.entries() {
+                    visit(value);
+                }
+            }
+            ImageEvent::Remove { .. } => {}
+        }
+    }
+}
+
 /// The clients' `images` lists and the changes waiting for the net layer.
 #[derive(Debug, Default)]
 pub(crate) struct ClientImages {
     by_list: HashMap<u32, u32>,
     by_client: HashMap<u32, u32>,
     events: Vec<ImageEvent>,
+}
+
+impl ClientImages {
+    /// Every value held by queued looks. Called through `try_borrow` so a nested
+    /// `refcount()` during an image write cannot panic on this RefCell.
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        for event in &self.events {
+            event.for_each_value(&mut visit);
+        }
+    }
 }
 
 /// The image vars whose writes change what a client draws (DM reference
@@ -84,8 +109,14 @@ impl<'a> Vm<'a> {
         if let Some(list) = images.by_client.remove(&client) {
             images.by_list.remove(&list);
         }
-        images.events.retain(|event| !matches!(event,
-            ImageEvent::Add { client: c, .. } | ImageEvent::Remove { client: c, .. } if *c == client));
+        images.events.retain(|event| {
+            let gone = matches!(event,
+                ImageEvent::Add { client: c, .. } | ImageEvent::Remove { client: c, .. } if *c == client);
+            if gone {
+                event.for_each_value(super::refcount::candidate);
+            }
+            !gone
+        });
     }
 
     /// The client owning `list` when it is a client's `images` list.

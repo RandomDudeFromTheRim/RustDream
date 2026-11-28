@@ -529,6 +529,8 @@ impl Vm<'_> {
         let mut objects = f.objects.borrow_mut();
         let id = objects.len() as u32;
         objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
+        objects[id as usize].fields.set_owner(id);
+        super::refcount::candidate(Val::object(id));
         drop(objects);
         self.register_builtin(id, FILTER_PATH);
         Val::object(id)

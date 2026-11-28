@@ -99,10 +99,14 @@ impl<'a> Vm<'a> {
             let id = {
                 let mut lists = self.dmlists.borrow_mut();
                 let id = lists.len() as u32;
+                for &item in &items {
+                    super::refcount::track_add(item);
+                }
                 lists.push(items);
                 self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
+            super::refcount::candidate(Val { tag: 0x28, data: id });
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
         }
         for name in ["verbs", "screen", "images"] {
@@ -116,6 +120,7 @@ impl<'a> Vm<'a> {
                 self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
+            super::refcount::candidate(Val { tag: 0x28, data: id });
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
         }
         // `client.view` starts as `world.view` (DM reference, client.view).
@@ -694,6 +699,7 @@ impl<'a> Vm<'a> {
         self.forget_client_images(client.data);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
             slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
             slot.fields = Default::default();
         }
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
@@ -744,6 +750,7 @@ impl<'a> Vm<'a> {
         self.forget_client_images(client);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
             slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
             slot.fields = Default::default();
         }
         self.vm_clients.borrow_mut().retain(|&id| id != client);
@@ -934,6 +941,8 @@ impl<'a> Vm<'a> {
                 fields: fields.into(),
                 created: alloc_creation_seq(&self.world),
             });
+            objects[id as usize].fields.set_owner(id);
+            super::refcount::candidate(Val::object(id));
             id
         };
         let object = Val::object(id);

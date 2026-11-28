@@ -448,10 +448,13 @@ impl<'a> Vm<'a> {
         let t = f.tries.pop().expect("enter_catch needs an open try");
         stack.truncate(t.depth);
         let origin = self.take_error_origin(f, error);
-        let value = match self.pending_throw.take() {
-            Some(v) => v,
-            None => self.new_exception(f, &origin),
-        };
+        let thrown = self.pending_throw.take();
+        if let Some(value) = thrown {
+            // The catch stack takes over this root; the candidate is deferred by
+            // `root_holds` while the value is on the stack.
+            super::refcount::candidate(value);
+        }
+        let value = thrown.unwrap_or_else(|| self.new_exception(f, &origin));
         stack.push(value);
         t.catch_pc
     }
@@ -476,7 +479,10 @@ impl<'a> Vm<'a> {
             fields: fields.into(),
             created: alloc_creation_seq(&f.world),
         });
-        Val { tag: 0x29, data: objs.len() as u32 - 1 }
+        let id = objs.len() as u32 - 1;
+        objs[id as usize].fields.set_owner(id);
+        super::refcount::candidate(Val::object(id));
+        Val { tag: 0x29, data: id }
     }
 
     /// Leave every open `try` whose body does not contain `dest` (`Catch`, `TryJmp`).
@@ -1090,11 +1096,13 @@ impl<'a> Vm<'a> {
                             if let Some(area) = slot.fields.get(&f.loc_id_spatial) {
                                 fields.insert(f.loc_id_spatial, *area);
                             }
+                            slot.fields.clear();
                             *slot = ObjSlot {
                                 class_id,
                                 fields: fields.into(),
                                 created: alloc_creation_seq(&f.world),
                             };
+                            objs[location.data as usize].fields.set_owner(location.data);
                             location.data
                         } else {
                             objs.push(ObjSlot {
@@ -1102,7 +1110,10 @@ impl<'a> Vm<'a> {
                                 fields: fields.into(),
                                 created: alloc_creation_seq(&f.world),
                             });
-                            (objs.len() - 1) as u32
+                            let id = (objs.len() - 1) as u32;
+                            objs[id as usize].fields.set_owner(id);
+                            super::refcount::candidate(Val::object(id));
+                            id
                         }
                     };
                     let obj = Val { tag: 0x29, data: id };
@@ -1288,7 +1299,9 @@ impl<'a> Vm<'a> {
                 0x12d => {
                     let v = stack.pop().unwrap_or_else(Val::null);
                     let text = self.render_val(&v);
-                    self.pending_throw.set(Some(v));
+                    if let Some(old) = self.pending_throw.replace(Some(v)) {
+                        super::refcount::candidate(old);
+                    }
                     return Err(text);
                 }
                 0x12e | 0x12f => {
@@ -2717,8 +2730,12 @@ impl<'a> Vm<'a> {
                             more = true;
                         }
                     }
-                    if !more {
-                        f.iters.pop();
+                    if !more
+                        && let Some(it) = f.iters.pop()
+                    {
+                        for &value in &it.items {
+                            super::refcount::candidate(value);
+                        }
                     }
                     f.flag = more;
                     if kind20 {
@@ -2739,11 +2756,19 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x55 => {
-                    f.iters.pop();
+                    if let Some(it) = f.iters.pop() {
+                        for &value in &it.items {
+                            super::refcount::candidate(value);
+                        }
+                    }
                     match f.saved_iters.pop() {
                         Some(it) => f.iters.push(it),
                         None => {
-                            f.iters.clear();
+                            for it in f.iters.drain(..) {
+                                for &value in &it.items {
+                                    super::refcount::candidate(value);
+                                }
+                            }
                             return Err("bad loop operation".into());
                         }
                     }
@@ -3615,8 +3640,14 @@ impl<'a> Vm<'a> {
                     }
                     let id = {
                         let mut ls = f.dmlists.borrow_mut();
+                        for &item in &items {
+                            crate::runtime::refcount::track_add(item);
+                        }
                         ls.push(items);
-                        (ls.len() - 1) as u32
+                        let id = (ls.len() - 1) as u32;
+                        drop(ls);
+                        crate::runtime::refcount::candidate(Val { tag: 0x28, data: id });
+                        id
                     };
                     stack.push(Val { tag: 0x28, data: id });
                 }

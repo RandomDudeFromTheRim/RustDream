@@ -300,6 +300,21 @@ pub(crate) struct AppearanceStore {
     converting: Vec<u32>,
 }
 
+impl AppearanceStore {
+    /// Values owned by interned appearances. DD appearance records hold counted
+    /// `Value`s; these are native roots/counters for the refcount table.
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        for fields in &self.entries {
+            for (_, value) in fields.entries() {
+                visit(value);
+            }
+        }
+        for &list in self.special.keys() {
+            visit(Val { tag: 0x28, data: list });
+        }
+    }
+}
+
 /// The list operations that convert their operand on an overlays list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlayOp {
@@ -578,6 +593,9 @@ impl<'a> Vm<'a> {
         }
         let mut store = self.appearances.borrow_mut();
         let id = store.entries.len() as u32;
+        for &(_, value) in &stored {
+            super::refcount::track_add(value);
+        }
         store.entries.push(stored.into());
         store.index.insert(key, id);
         Val { tag: APPEARANCE, data: id }
@@ -716,10 +734,10 @@ impl<'a> Vm<'a> {
 
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
     fn new_overlay_list(&self, f: &Frame, owner: u32, under: bool, items: Vec<Val>) -> u32 {
-        let id = self.lists().create(Vec::new(), false);
+        let id = self.lists().create_pinned(Vec::new(), false);
         self.appearances.borrow_mut().special.insert(id, (owner, under));
         if !items.is_empty() {
-            let list = Val { tag: 0x28, data: self.lists().create(items, false) };
+            let list = Val { tag: 0x28, data: self.lists().create_pinned(items, false) };
             self.overlay_list_edit(f, id, OverlayOp::Add, list);
         }
         id
@@ -1188,6 +1206,8 @@ impl<'a> Vm<'a> {
             fields,
             created: alloc_creation_seq(&f.world),
         });
+        objects[id as usize].fields.set_owner(id);
+        super::refcount::candidate(Val::object(id));
         drop(objects);
         // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
         self.register_builtin(id, path);

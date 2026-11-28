@@ -1081,7 +1081,10 @@ impl Vm<'_> {
         let id = {
             let mut objs = f.objects.borrow_mut();
             objs.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-            (objs.len() - 1) as u32
+            let id = (objs.len() - 1) as u32;
+            objs[id as usize].fields.set_owner(id);
+            super::refcount::candidate(Val::object(id));
+            id
         };
         let obj = Val::object(id);
         if matches!(tag, 0x08 | 0x09 | 0x0B) {
@@ -1166,6 +1169,8 @@ impl Vm<'_> {
                 let existing = self.savefiles.borrow().handles.get(&sf).and_then(|h| h.dir_list);
                 let id = existing.unwrap_or_else(|| {
                     let id = f.push_list(Vec::new());
+                    // `F.dir` is held by the savefile handle, not by a DM slot.
+                    super::refcount::pin_list(id);
                     let mut store = self.savefiles.borrow_mut();
                     if let Some(h) = store.handles.get_mut(&sf) {
                         h.dir_list = Some(id);

@@ -143,7 +143,9 @@ impl Vm<'_> {
             .map_err(|_| format!("Global var {name} does not exist."))?;
         let (_, slot, flags) = f.global_vars.entries[i];
         if flags & 2 != 0 { return Err(format!("Cannot modify {name}.")); }
-        f.globals.borrow_mut()[slot] = value;
+        let mut globals = f.globals.borrow_mut();
+        super::refcount::track_replace(Some(globals[slot]), Some(value));
+        globals[slot] = value;
         Ok(true)
     }
 

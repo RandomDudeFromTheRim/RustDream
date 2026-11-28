@@ -36,8 +36,24 @@ impl RegexStore {
         value.tag == 0x29 && self.states.borrow().contains_key(&value.data)
     }
 
+    /// Cursor values kept outside the object heap. `try_borrow` keeps a nested
+    /// `refcount()` from panicking when a caller is already updating this store.
+    pub(crate) fn try_for_each_value(&self, mut visit: impl FnMut(Val)) {
+        if let Ok(states) = self.states.try_borrow() {
+            for state in states.values() {
+                if let Some((value, _)) = state.cursor {
+                    visit(value);
+                }
+            }
+        }
+    }
+
     pub(crate) fn remove(&self, id: u32) {
-        self.states.borrow_mut().remove(&id);
+        if let Some(state) = self.states.borrow_mut().remove(&id)
+            && let Some((value, _)) = state.cursor
+        {
+            crate::runtime::refcount::candidate(value);
+        }
     }
 
     fn set(&self, f: &Frame, subject: Val, field: usize, value: Val) {
@@ -111,6 +127,8 @@ impl Vm<'_> {
                     fields,
                     created: alloc_creation_seq(&f.world),
                 });
+                objects[id as usize].fields.set_owner(id);
+                super::refcount::candidate(Val::object(id));
                 Val::object(id)
             }
         };
@@ -171,7 +189,9 @@ impl Vm<'_> {
             None
         };
         let Some(captures) = captures else {
-            state.cursor = None;
+            if let Some((value, _)) = state.cursor.take() {
+                crate::runtime::refcount::candidate(value);
+            }
             self.regex_store.set(f, subject, NEXT, Val::null());
             return Ok(Val::num(0.0));
         };
@@ -206,6 +226,13 @@ impl Vm<'_> {
                 .unwrap_or(Val::null());
             if existing.tag == 0x28 {
                 f.lists().dirty(existing.data);
+                let old = f.dmlists.borrow().get(existing.data as usize).cloned().unwrap_or_default();
+                for &value in &old {
+                    crate::runtime::refcount::track_remove(value);
+                }
+                for &value in &entries {
+                    crate::runtime::refcount::track_add(value);
+                }
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(existing.data as usize) {
                     *list = entries;
                 }
@@ -216,7 +243,10 @@ impl Vm<'_> {
         } else {
             Val::null()
         };
-        state.cursor = state.global.then_some((hay, next));
+        let cursor = state.global.then_some((hay, next));
+        if let Some((old, _)) = std::mem::replace(&mut state.cursor, cursor) {
+            crate::runtime::refcount::candidate(old);
+        }
         // A global Find keeps the text it searched in `text`.
         if state.global {
             let searched = if hay.tag == 0x06 { hay } else { self.regex_text(text) };

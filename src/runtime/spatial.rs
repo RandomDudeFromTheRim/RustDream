@@ -85,6 +85,8 @@ impl Vm<'_> {
             let mut objects = f.objects.borrow_mut();
             let id = objects.len() as u32;
             objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
+            objects[id as usize].fields.set_owner(id);
+            super::refcount::candidate(Val::object(id));
             id
         };
         let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
@@ -175,6 +177,8 @@ impl Vm<'_> {
             let mut objects = f.objects.borrow_mut();
             let id = objects.len() as u32;
             objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
+            objects[id as usize].fields.set_owner(id);
+            super::refcount::candidate(Val::object(id));
             id
         };
         let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
@@ -330,8 +334,9 @@ impl Vm<'_> {
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[v.data as usize];
             slot.class_id = DELETED_CLASS;
-            // Drop a deleted atom's field vector capacity too; `clear()` would
-            // leave a large Dense allocation attached to a dead slot forever.
+            // Decrement the counts of every stored field before dropping the
+            // allocation, then release the vector capacity as well.
+            slot.fields.clear();
             slot.fields = Default::default();
         }
         Ok(())
@@ -358,6 +363,7 @@ impl Vm<'_> {
             let mut objects = f.objects.borrow_mut();
             let slot = &mut objects[id as usize];
             slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
             slot.fields = Default::default();
         }
     }

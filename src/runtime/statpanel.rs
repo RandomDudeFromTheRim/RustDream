@@ -412,6 +412,28 @@ impl StatLinks {
     fn free_index(&self) -> u32 {
         (0..).find(|i| !self.links.values().any(|l| l.index == *i)).unwrap_or(0)
     }
+
+    /// Stored values held by stat panels between ticks. DD keeps these as
+    /// counted Values; they must be roots for refcount/collapse.
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        for link in self.links.values() {
+            visit(link.statobj);
+            visit(link.loc);
+            for line in &link.lines {
+                visit(line.value);
+            }
+        }
+    }
+
+    pub(crate) fn contains_value(&self, target: Val) -> bool {
+        let mut found = false;
+        self.for_each_value(|value| {
+            if value.tag == target.tag && value.data == target.data {
+                found = true;
+            }
+        });
+        found
+    }
 }
 
 impl<'a> Vm<'a> {

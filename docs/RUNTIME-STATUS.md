@@ -26,6 +26,15 @@ instead of 16 ms. The
 `json_encode`/`url_encode` (so tgui titles are clean), but are kept as raw
 `FF 15`/`FF 16` on client wire fields: appearance names and `maptext`,
 `MeasureText`, `animate()` commands, stat panels, and composed dynamic names.
+Latest refcount validation (2026-11-28): with `RUSTYOND_REFCOUNT_COLLAPSE=1`, a full TG
+boot reached `Initializations complete` in 122.2 s with no new runtime errors. Consolidating
+the collapse path to one root scan per query cut profiled `HandleQueue` time from ~47 ms to
+~7-8 ms per 15-tick window, close to the ~3-7 ms no-collapse baseline. A live client retest
+reported the garbage subsystem much improved with the round still playable. The 308/308 unit
+and `checks=2520 PASS=2463 FAIL=0 N-A=57` differential results predate that consolidation;
+they have not been rerun since. The OpenDream corpus could not run: its checkout is absent
+from this machine.
+
 rustyond runs compiled BYOND 516 worlds (`.dmb` + `.rsc`) headless and serves them to stock
 DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). The runtime is
 64-bit only. This file describes the current state; git log has the history.
@@ -96,9 +105,12 @@ VM:
 - `walk()`, `walk_to()`, `walk_towards()`, `walk_away()` and `walk_rand()` are accepted
   and do nothing.
 - `del()` of a list does nothing.
-- `refcount()` doesn't count references held on outer frames' operand stacks. On worlds
-  with 200k+ objects and lists it reuses a reachability snapshot until the snapshot is 20
-  walk-times old, so it can be stale.
+- `refcount()` uses maintained per-object/list counters for stored heap values
+  (object fields, lists, assoc trees, contents, globals) and reclaims zero-count
+  containers. Frame slots, operand stacks and native-only owners are added from
+  query-time roots. Outer frames' operand stacks are still not counted. Automatic
+  reclamation is disabled on worlds with 200k+ objects and lists unless
+  `RUSTYOND_REFCOUNT_COLLAPSE` is set to a non-`0` value.
 - `/world/Reboot()` has no built-in behind `..()` (it prints a `[rustyond]` line), so a
   passed TG restart vote leaves the world in its ending state instead of rebooting.
 - A `world/Del` run by `del world`/`shutdown()` that sleeps is not waited for (dd.exe
@@ -178,7 +190,7 @@ VM:
   but its own side effects still happen), its result is dropped and the error is raised
   at the `call_ext()` site. `Byond_CRASH()` works the same deferred way. DM pointers
   don't exist, so `Byond_ReadPointer`/`WritePointer` always fail. Byondapi references
-  only feed `Byond_Refcount` (rustyond has no refcount garbage collection). The `/list`
+  only feed `Byond_Refcount`; the VM's own counters do not know about them. The `/list`
   type path shares rustyond's list tag, so a library sees it as a list (0x0F, dd.exe
   0x28). `Byond_WriteList` on an atom's `verbs` list takes any value (dd.exe: "wrong type
   of value for list"), and `Byond_XYZ` fails on a forged obj reference (dd.exe reads an

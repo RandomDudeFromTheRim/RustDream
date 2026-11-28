@@ -195,6 +195,17 @@ fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32)], areas: &[(u32, 
     }
 }
 
+/// Give an object allocated in Rust the same refcount ownership as one created
+/// by the VM's `new` opcode: count the fields it already has and queue its first
+/// zero check. Later writes are counted by `Fields::insert`.
+fn claim_new_object(vm: &Vm<'_>, id: u32) {
+    {
+        let mut objects = vm.objects.borrow_mut();
+        objects[id as usize].fields.set_owner(id);
+    }
+    runtime::refcount::candidate(Val::object(id));
+}
+
 fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     let mob_id = vm.strings.iter().position(|s| s == "mob").map(|i| i as u32);
     let from_world = mob_id
@@ -234,6 +245,7 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
         objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
         id
     };
+    claim_new_object(vm, id);
     let object = Val::object(id);
     if let Err(error) = vm.run_initializers(class_id, object, 0) {
         eprintln!("[net] player initializer error: {error}");
@@ -270,6 +282,7 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
         objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
         id
     };
+    claim_new_object(vm, id);
     if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0) {
         let path = vm.class_paths.get(class_id as usize).map_or("?", String::as_str);
         eprintln!("[net] initializer error for {path}: {error}");
@@ -293,9 +306,13 @@ fn start_client(
         let mut fields: HashMap<u32, Val> = HashMap::new();
         // Tag 0x3B with data 0 is the built-in `/client` type path.
         fields.insert(vm.type_field, Val { tag: 0x3b, data: 0 });
-        let mut objects = vm.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id: client_class, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
+        let id = {
+            let mut objects = vm.objects.borrow_mut();
+            let id = objects.len() as u32;
+            objects.push(ObjSlot { class_id: client_class, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
+            id
+        };
+        claim_new_object(vm, id);
         id
     } else {
         make_object(vm, client_class)?
@@ -3383,6 +3400,7 @@ fn run() {
         dead_lists: Default::default(),
         assoc_only: Default::default(),
         lent_ids: Default::default(),
+        ref_counts: RefCell::new(Default::default()),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
@@ -3608,6 +3626,7 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
+        vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
@@ -4288,6 +4307,7 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
+        vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);

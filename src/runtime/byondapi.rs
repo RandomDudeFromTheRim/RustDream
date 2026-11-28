@@ -170,9 +170,55 @@ fn queue(job: Job) {
     }
 }
 
+/// Every value a native Byondapi caller still holds. These are reported by
+/// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
+/// `native_root_holds` uses them to keep a candidate from being collapsed.
+pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) {
+    let _ = CTX.try_with(|contexts| {
+        if let Ok(contexts) = contexts.try_borrow() {
+            for cx in contexts.iter() {
+                for &value in &cx.args {
+                    visit(value);
+                }
+            }
+        }
+    });
+    let _ = AWAITS.try_with(|awaits| {
+        if let Ok(awaits) = awaits.try_borrow() {
+            for slot in awaits.values() {
+                if let Some(value) = slot.result {
+                    visit(value);
+                }
+            }
+        }
+    });
+    let mut visit_table = |table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>| {
+        let _ = table.try_with(|held| {
+            if let Ok(held) = held.try_borrow() {
+                for (&(tag, data), &count) in held.iter() {
+                    let value = Val { tag, data };
+                    for _ in 0..count {
+                        visit(value);
+                    }
+                }
+            }
+        });
+    };
+    visit_table(&PERSISTENT);
+    visit_table(&TEMPORARY);
+}
+
 /// Once per tick: the references handed out during it on the VM thread end.
 pub(crate) fn end_tick() {
-    TEMPORARY.with(|t| t.borrow_mut().clear());
+    TEMPORARY.with(|t| {
+        let mut held = t.borrow_mut();
+        for (&(tag, data), &count) in held.iter() {
+            for _ in 0..count {
+                crate::runtime::refcount::candidate(Val { tag, data });
+            }
+        }
+        held.clear();
+    });
 }
 
 /// Before any native library loads (either call_ext interface): a library may import
@@ -753,10 +799,16 @@ impl<'a> Vm<'a> {
             ApiCall::Value(from_c(out))
         };
         let cx = CTX.with(|c| c.borrow_mut().pop()).expect("context pushed above");
+        for &value in &cx.args {
+            crate::runtime::refcount::candidate(value);
+        }
         self.suspended.set(false);
         if let Some(msg) = cx.abort {
-            if let ApiCall::Await(id) = result {
-                AWAITS.with(|a| a.borrow_mut().remove(&id));
+            if let ApiCall::Await(id) = result
+                && let Some(slot) = AWAITS.with(|a| a.borrow_mut().remove(&id))
+                && let Some(value) = slot.result
+            {
+                crate::runtime::refcount::candidate(value);
             }
             return Err(msg);
         }
@@ -816,7 +868,11 @@ impl<'a> Vm<'a> {
                     })
                 });
                 job(self);
-                CTX.with(|c| c.borrow_mut().pop());
+                if let Some(cx) = CTX.with(|c| c.borrow_mut().pop()) {
+                    for &value in &cx.args {
+                        crate::runtime::refcount::candidate(value);
+                    }
+                }
                 self.suspended.set(false);
             }
         }
@@ -824,7 +880,11 @@ impl<'a> Vm<'a> {
             a.borrow().iter().filter(|(_, s)| s.parked).filter_map(|(id, s)| s.result.map(|v| (*id, v))).collect()
         });
         for (id, value) in ready {
-            AWAITS.with(|a| a.borrow_mut().remove(&id));
+            if let Some(slot) = AWAITS.with(|a| a.borrow_mut().remove(&id))
+                && let Some(held) = slot.result
+            {
+                crate::runtime::refcount::candidate(held);
+            }
             let mark = Val { tag: AWAIT_MARK, data: id };
             let pos = self.pending.borrow().iter().position(|t| {
                 t.wake == u64::MAX && t.frames.first().and_then(|c| c.stack.last()) == Some(&mark)
@@ -1411,6 +1471,7 @@ fn dec(table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>, 
             *n -= 1;
             if *n == 0 {
                 t.remove(&key(v));
+                crate::runtime::refcount::candidate(v);
             }
         }
     });

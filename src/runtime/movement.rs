@@ -133,6 +133,20 @@ impl<'a> Vm<'a> {
             .collect()
     }
 
+    fn set_move_obstacle(&self, value: Option<Val>) {
+        if let Some(old) = self.move_obstacle.replace(value) {
+            super::refcount::candidate(old);
+        }
+    }
+
+    fn take_move_obstacle(&self) -> Option<Val> {
+        let value = self.move_obstacle.take();
+        if let Some(value) = value {
+            super::refcount::candidate(value);
+        }
+        value
+    }
+
     fn builtin_enter(&self, src: Val, mover: Val, f: &Frame, depth: usize) -> Result<Val, String> {
         let allowed = match object_tag(f, src.data) {
             0x0A => {
@@ -140,20 +154,20 @@ impl<'a> Vm<'a> {
                 if ok {
                     for thing in self.contents_except(f, src.data, mover.data) {
                         if !self.truthy(&self.call_hook(thing, "Cross", vec![mover], f, depth)?) {
-                            self.move_obstacle.set(Some(thing));
+                            self.set_move_obstacle(Some(thing));
                             ok = false;
                             break;
                         }
                     }
                 } else {
-                    self.move_obstacle.set(Some(src));
+                    self.set_move_obstacle(Some(src));
                 }
                 ok
             }
             0x0B => {
                 let ok = self.truthy(&self.call_hook(src, "Cross", vec![mover], f, depth)?);
                 if !ok {
-                    self.move_obstacle.set(Some(src));
+                    self.set_move_obstacle(Some(src));
                 }
                 ok
             }
@@ -249,15 +263,15 @@ impl<'a> Vm<'a> {
                 return Ok(Val::num(0.0));
             }
         }
-        self.move_obstacle.set(None);
+        self.set_move_obstacle(None);
         let mut entered = self.truthy(&self.call_hook(new_loc, "Enter", vec![src, old_val], f, depth)?);
-        let mut obstacle = (!entered).then(|| self.move_obstacle.take().unwrap_or(new_loc));
+        let mut obstacle = (!entered).then(|| self.take_move_obstacle().unwrap_or(new_loc));
         if area_changes && let Some(a) = new_area {
-            self.move_obstacle.set(None);
+            self.set_move_obstacle(None);
             let area = Val::object(a);
             if !self.truthy(&self.call_hook(area, "Enter", vec![src, old_val], f, depth)?) {
                 entered = false;
-                obstacle.get_or_insert_with(|| self.move_obstacle.take().unwrap_or(area));
+                obstacle.get_or_insert_with(|| self.take_move_obstacle().unwrap_or(area));
             }
         }
         if !entered {

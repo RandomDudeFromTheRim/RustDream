@@ -25,7 +25,7 @@ mod native;
 mod proc_refs;
 mod pure;
 pub(crate) mod progress;
-mod refcount;
+pub(crate) mod refcount;
 pub(crate) mod security;
 mod regex;
 mod round;

@@ -64,6 +64,9 @@ impl Vm<'_> {
 
     pub(crate) fn report_frame_error(&self, proc: usize, frame: &Frame, error: &str) {
         let thrown = self.pending_throw.take();
+        if let Some(value) = thrown {
+            super::refcount::candidate(value);
+        }
         self.audit_initializer_outcome(proc, "failed");
         if !frame.detached_spawn {
             self.audit_subsystem_init(proc, frame.src, &frame.args, Some(false));
@@ -494,6 +497,9 @@ impl<'a> Vm<'a> {
                 Ok(Outcome::Yielded) => {
                     // Slept again: the sleep op pushed a fresh task containing the current
                     // frame; attach the still-suspended outer frames behind it.
+                    for cont in &frames[..=k] {
+                        super::refcount::release_cont_roots(cont);
+                    }
                     let rest: Vec<Cont> = frames[k + 1..].to_vec();
                     let stat_cycle = frames.last().and_then(|outer| outer.stat_cycle);
                     self.append_chain(rest);
@@ -520,6 +526,9 @@ impl<'a> Vm<'a> {
                     k += 1;
                 }
             }
+        }
+        for cont in &frames {
+            super::refcount::release_cont_roots(cont);
         }
         if let Some(id) = hook {
             self.deliver_hook(id, value.unwrap_or(Val::null()));
@@ -641,6 +650,9 @@ impl<'a> Vm<'a> {
         let task = self.pending.borrow_mut().remove(pos);
         let mut frames = task.frames;
         let choices = task.prompt.map(|p| p.choices).unwrap_or_default();
+        for &value in &choices {
+            super::refcount::candidate(value);
+        }
         let val = match answer {
             PromptValue::Text(s) => Val { tag: 0x06, data: self.alloc_string(s) },
             PromptValue::Num(n) => Val::num(n),

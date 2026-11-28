@@ -1387,6 +1387,9 @@ impl<'a> Vm<'a> {
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
                     *list = kept;
                 }
+                for &value in &removed {
+                    super::refcount::track_remove(value);
+                }
                 lists.forget(id, &removed);
                 Ok(Val::num(removed.len() as f32))
             }
@@ -1463,6 +1466,9 @@ impl<'a> Vm<'a> {
                     n = n.min(list.len());
                     list.splice(n..n, inserted.iter().copied());
                 }
+                for &value in &inserted {
+                    super::refcount::track_add(value);
+                }
                 n += inserted.len();
                 Ok(Val::num((n + 1) as f32))
             }
@@ -1500,7 +1506,10 @@ impl<'a> Vm<'a> {
                 lists.cut(id, s0..e0);
                 if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
                     let s0 = s0.min(list.len());
-                    list.splice(s0..s0, repl);
+                    list.splice(s0..s0, repl.iter().copied());
+                }
+                for &value in &repl {
+                    super::refcount::track_add(value);
                 }
                 Ok(Val::null())
             }

@@ -113,6 +113,44 @@ impl AnimStep {
     }
 }
 
+fn for_each_fields_value(fields: &Fields, mut visit: impl FnMut(Val)) {
+    for (_, value) in fields.entries() {
+        visit(value);
+    }
+}
+
+fn for_each_step_value(step: &AnimStep, mut visit: impl FnMut(Val)) {
+    if let Some(snapshot) = &step.from {
+        for_each_fields_value(snapshot, &mut visit);
+    }
+    if let Some(snapshot) = &step.to {
+        for_each_fields_value(snapshot, &mut visit);
+    }
+    for snapshot in step.from_filters.iter().chain(step.to_filters.iter()) {
+        for (_, fields) in snapshot.iter() {
+            for_each_fields_value(fields, &mut visit);
+        }
+    }
+}
+
+/// The steps still held by the animation registry. They are native snapshots,
+/// so they keep their values alive until the net loop takes them.
+pub(crate) fn for_each_value(mut visit: impl FnMut(Val)) {
+    REGISTRY.try_with(|registry| {
+        if let Ok(registry) = registry.try_borrow() {
+            for anim in registry.objects.values() {
+                for step in &anim.steps {
+                    for_each_step_value(step, &mut visit);
+                }
+            }
+        }
+    }).ok();
+}
+
+fn release_step(step: &AnimStep) {
+    for_each_step_value(step, crate::runtime::refcount::candidate);
+}
+
 #[derive(Default)]
 struct ObjAnim {
     created: u32,
@@ -275,6 +313,7 @@ impl Vm<'_> {
                     Some(anim) => {
                         let steps = anim.steps.clone();
                         for step in &mut anim.steps {
+                            release_step(step);
                             step.from = None;
                             step.to = None;
                             step.from_filters = None;
@@ -305,7 +344,11 @@ impl Vm<'_> {
             }
         }
         for id in gone {
-            r.objects.remove(&id);
+            if let Some(anim) = r.objects.remove(&id) {
+                for step in &anim.steps {
+                    release_step(step);
+                }
+            }
             r.mark(id, false);
         }
     }
@@ -822,6 +865,10 @@ fn remove_sequences(steps: &mut Vec<AnimStep>, mut doomed: impl FnMut(&AnimStep)
     for (start, end) in sequences(steps) {
         if !doomed(&steps[start]) {
             keep.extend_from_slice(&steps[start..end]);
+        } else {
+            for step in &steps[start..end] {
+                release_step(step);
+            }
         }
     }
     *steps = keep;
