@@ -1,5 +1,29 @@
 # Runtime status (START HERE)
 
+## Caller/text parity and command timing, 2026-11-28
+
+All three recorded corpus mismatches are fixed without changing oracle expectations.
+Caller inspection now follows invocation order rather than GC's address-sorted root
+enumeration, including inherited constructors and resumed chains. Formatted strings
+retain proper/improper controls, and those internal controls intern to the same value
+as their compiled bytes. Unrelated invalid UTF-8 stays distinct. File/JSON presentation
+continues to consume controls at its existing boundaries.
+
+Release checks: 312 unit tests PASS, 4 benchmarks ignored; full differential
+checks=2542 PASS=2485 FAIL=0 N-A=57; OpenDream PASS=476 with no mismatches,
+NA_ORACLE=1 SKIP_COMPILE=47 SKIP_FLAG=169. New native cases cover constructor caller
+identity, argument aliases through inherited caller chains, post-sleep caller identity,
+proper/improper marker equality, conversion operators and datum versus atom gender.
+The focused caller/text/SQLite run was 77/77 PASS.
+
+`RUSTYOND_INPUT_LOG` adds bounded asynchronous per-command text timelines. The hidden
+release input smoke recorded four complete receive-to-flush-boundary command lifecycles
+with zero lost events. This validates instrumentation, not gameplay latency.
+[Profiler instructions](PROFILER.md#per-command-text-timings) explain timestamps,
+queue delays, first execution slices and the limits of the flush-boundary measurement.
+Live round delay attribution awaits a user reproduction; no live speedup is claimed.
+
+
 ## Allocation reductions and parity inventory, 2026-11-28
 
 Image visual fields now memoize their classification by existing string id, keeping
@@ -131,9 +155,9 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 | Check | Result |
 |---|---|
 | `cargo build --release` | builds successfully (2026-11-28) |
-| `cargo test --release -- --test-threads=1` | 310 passed, 0 failed, 4 ignored benchmarks; both new allocation microbenchmarks pass explicitly (2026-11-28) |
-| Differential suite (`run_diff.ps1`) | Release cached full suite: checks=2535 PASS=2478 FAIL=0 N-A=57 (55 matching runtime-error rows plus two DRIVER rows); collapse+audit focused run: 125 PASS, 0 FAIL, 5 N/A (2026-11-28) |
-| OpenDream corpus (`run_od.py`) | PASS=473 FAIL_ERR=1 FAIL_MSG=2 NA_ORACLE=1 SKIP_COMPILE=47 SKIP_FLAG=169 (2026-11-28). All three failures reproduce on the pre-allocation-change release; see [Parity gaps](PARITY-GAPS.md) |
+| `cargo test --release -- --test-threads=1` | 312 passed, 0 failed, 4 ignored benchmarks (2026-11-28) |
+| Differential suite (`run_diff.ps1`) | Release cached full suite: checks=2542 PASS=2485 FAIL=0 N-A=57 (55 matching runtime-error rows plus two DRIVER rows); caller/text/SQLite focused run 77/77 PASS (2026-11-28) |
+| OpenDream corpus (`run_od.py`) | PASS=476, no mismatches; NA_ORACLE=1 SKIP_COMPILE=47 SKIP_FLAG=169 (2026-11-28). The former caller and two interpolation mismatches are fixed; see [Parity gaps](PARITY-GAPS.md) |
 | /tg/station headless boot (`watch_boot.py`, release) | Final allocation-change smoke: MC tick 943, 117.413 s, 0 runtime error lines (2026-11-28), default collapse setting, explicit 4096 MiB guard. Not a controlled performance comparison. TG's wall-time tick budget changes ticks-to-init with machine load |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals). `check_layers.ps1 -Fixture radial` (2026-11-26) matches dd.exe at every map pixel with a blank image holder whose three `vis_contents` children are the only visible sprites; hidden mouse moves and clicks reach both slices' `MouseEntered()`/`Click()` (net/imagevis) |
 | Suit-storage radial first open | 2026-11-27, user visual check: the first radial opened after a fresh server login through a clean DreamSeeker matches dd.exe. Previously only the second open worked. The fix republishes stale dynamic overlay bodies after their icon ordinals arrive and sends image-child record updates only after the image frame has named the children (net/imagevis) |

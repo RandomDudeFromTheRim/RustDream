@@ -12,6 +12,7 @@ This index is generic to rustyond; game-specific investigations belong outside g
 | World reboot | The built-in diagnoses the missing reload/reconnect action and leaves the world running. | `src/runtime/lifecycle.rs`, `world_builtin`, `Reboot` |
 | Configured bans | Built-in `world/IsBanned` returns null, with a diagnostic when the ban config is populated. A DM override is a separate path. | `src/runtime/lifecycle.rs`, `world_builtin`, `IsBanned` |
 | JSON decoder | Optional flags are discarded and the input goes through a strict JSON parser. The special `__number__` object is already implemented; older status text claiming otherwise was stale. | `src/runtime/execute.rs`, `0x139 / 0x168`; `src/runtime/json.rs`, `json_raw_to_val` |
+| Dynamic text-control byte operations | Non-interned control-bearing strings still use the internal UTF-8 representation in some byte operations. SQLite T35 deliberately checks round trips rather than byte length/text2ascii; passing it does not establish byte-string completeness. | `src/runtime/execute.rs`, text length branch; `tests/probes_diff/dbsqlite/dbsqlite.dm`, T35 |
 
 Other entries in [Runtime status](RUNTIME-STATUS.md#known-gaps) and
 [Network TODO](NETWORK-TODO.md) remain leads until their owning code is rechecked.
@@ -38,22 +39,31 @@ Use full-suite outputs: a focused differential run overwrites `results.tsv` with
 only that subset. `--diff-results` and `--od-results` accept preserved snapshots.
 Generated reports and native output must stay out of commits.
 
-## Current mismatches (release, 2026-11-28)
+## Corpus mismatches resolved (release, 2026-11-28)
 
-The full differential suite passes 2,478 checks with 57 exclusions and no failures.
-The OpenDream corpus gives 473 PASS, 1 FAIL_ERR, 2 FAIL_MSG, 1 NA_ORACLE,
-47 SKIP_COMPILE and 169 SKIP_FLAG. All three failures also reproduce on the saved
-`8981e2a` release from before the allocation changes:
+The full differential suite now passes 2,485 checks with 57 exclusions and no failures.
+The OpenDream corpus gives 476 PASS, no mismatches, 1 NA_ORACLE,
+47 SKIP_COMPILE and 169 SKIP_FLAG. The three former failures reproduced on the saved
+`8981e2a` baseline and are now resolved with source-derived fixes and native regression cases:
 
 | Check | Observed difference | State |
 |---|---|---|
-| `Builtins/caller.dm` | Native completes; rustyond asserts `expected RunTest got New`. | Existing mismatch; source diagnosis pending. |
-| `Text/StringInterpolation7.dm` | Both error, at different article/proper-name assertions. | Existing mismatch; review intended compatibility policy before fixing. |
-| `Text/StringInterpolation8.dm` | Both error, at different object/datum stringify assertions. | Existing mismatch; review intended compatibility policy before fixing. |
-| `tests/live/check_animation_sequences.py` | Native passes continuation/parallel checks; both baseline and candidate fail those two checks. All three pixel checks pass. | Existing live mismatch; wire/source diagnosis pending. |
+| `Builtins/caller.dm` | GC root enumeration sorted frame addresses, losing invocation order. | Fixed with separate ordered traversal and resumed-parent registration; `corevalues` T20-T22. |
+| `Text/StringInterpolation7.dm` | Article rendering stripped proper/improper controls from the DM value. | Fixed; `textmacroleak` T17-T20 compare values before output strips controls. |
+| `Text/StringInterpolation8.dm` | Atom name formatting dropped controls and interning distinguished the decoded controls from their compiled bytes. | Fixed; unrelated invalid UTF-8 is still distinct. |
 
-These failures remain failures in the harnesses. No expectation was weakened or
-case suppressed. The live runner and corpus runner accept `--exe PATH` to repeat
+Matching the corpus means matching DD's first assertion failure too; the two interpolation
+assertions still fail under DD. Their error outcomes now agree, and the new direct
+value checks confirm the behavior beyond those stopped assertions.
+
+## Remaining live mismatch
+
+The last `tests/live/check_animation_sequences.py` comparison (before the caller/text
+fixes) passed on DD and failed continuation/parallel checks on both the saved baseline
+and the allocation-change candidate. All three pixel checks passed. This remains an
+open wire/source investigation, not a resolved visual feature.
+
+No expectation was weakened or case suppressed. The live runner and corpus runner accept `--exe PATH` to repeat
 checks against a saved baseline without swapping the active release executable.
 
 ## What the tests still cannot establish
