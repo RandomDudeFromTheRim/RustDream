@@ -4,6 +4,7 @@ mod binary;
 mod bytecode;
 mod commands;
 mod latency;
+mod input_trace;
 mod profiler;
 mod lifecycle;
 mod format;
@@ -555,6 +556,12 @@ fn run_commands(
     for command in ready {
         let received = command.received_at();
         let connection = command.connection();
+        let trace = command.trace();
+        let label = match &command {
+            commands::Command::Move(_) => Some("move"),
+            commands::Command::Verb(verb) => vm.proc_paths.get(verb.id as usize).map(String::as_str),
+        };
+        if let Some(trace) = trace { trace.record("dispatch_start", None, 0, Some(vm.now.get()), label); }
         let kind = match &command {
             commands::Command::Move(_) => "input -> move flush",
             commands::Command::Verb(_) => "input -> verb flush",
@@ -568,8 +575,9 @@ fn run_commands(
             commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
         }
         latency::record("command dispatch", dispatch_started.elapsed());
+        if let Some(trace) = trace { trace.record("dispatch_end", Some(dispatch_started.elapsed()), 0, Some(vm.now.get()), label); }
         if let Some(received) = received {
-            server.note_command_dispatched(connection, received, kind);
+            server.note_command_dispatched(connection, received, kind, trace);
         }
     }
     drop(execution);
@@ -4040,6 +4048,7 @@ fn run() {
                 if let Some(capture) = capture {
                     capture.shutdown();
                 }
+                input_trace::shutdown();
                 vm.dump_proc_profile();
                 return;
             }

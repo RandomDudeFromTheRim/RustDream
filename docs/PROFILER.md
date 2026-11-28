@@ -1,5 +1,41 @@
 # Live round profiler
 
+## Per-command text timings
+
+Set `RUSTYOND_INPUT_LOG` to an absolute, **new** `.txt` path in an existing
+directory before starting a release server. It writes one TSV event per receive,
+enqueue, dequeue, dispatch start/end and following server flush boundary. Command
+IDs connect those events; columns include connection, move direction or verb ID,
+inter-input gap, age since the socket read, queue depth, dispatch slice duration,
+world tick and proc path. Command arguments and chat text are not recorded.
+
+```powershell
+$env:RUSTYOND_INPUT_LOG = Join-Path $PWD 'logs/input-session.txt'
+# Start the release server normally. The file appears at its first command.
+# Read a running or completed trace:
+python tools/scripts/input_latency_report.py logs/input-session.txt --out logs/input-summary.txt
+```
+
+The summary groups p50/p95/p99/max delays by proc and lists the worst individual
+commands. Inspect queue wait separately from dispatch slice time and the gap to
+the next flush. An input gap is between socket-read observations, not between
+physical keypresses. Packets can wait in the kernel while the VM is busy; use the
+sampled profiler's poll gaps and serve stages to diagnose that missing interval.
+A flush boundary is a server flush attempt, not proof that an effect was sent,
+acknowledged or rendered. A sleeping proc's later work is outside its first
+dispatch slice; the sampled call tree and VM-drain timings cover that work.
+
+The VM uses a nonblocking channel with at most 8,192 queued events. A worker
+buffers disk writes, flushes every 250 ms, reports dropped events and stops at
+256 MiB. The report warns about loss/capping. File creation and writer failures
+are also logged to stderr. Existing files are never overwritten. Graceful server
+shutdown drains the worker; forced termination can lose queued/buffered events.
+The command log is independent of capture flags and can run alongside sampled
+captures without enabling the expensive per-opcode timers.
+
+`python tests/live/check_input_latency.py` checks complete command timelines using
+the hidden client kit and a small generic world. It always uses the release build.
+
 The release server can record sampled DM stacks, slow serve stages and selected
 FNF or Weird Route callbacks in a self-contained HTML report. The page opens
 locally and makes no network requests. The sampler and the older

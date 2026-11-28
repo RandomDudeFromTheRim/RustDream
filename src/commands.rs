@@ -21,6 +21,13 @@ pub(crate) use crate::net::server::ClientCommand as Command;
 pub(crate) const MAX_BACKLOG: usize = 64;
 
 impl Command {
+    pub(crate) fn trace(&self) -> Option<crate::input_trace::CommandTrace> {
+        match self {
+            Command::Move(m) => m.trace,
+            Command::Verb(v) => v.trace,
+        }
+    }
+
     pub(crate) fn connection(&self) -> u64 {
         match self {
             Command::Move(m) => m.connection,
@@ -60,6 +67,10 @@ impl CommandQueue {
         if let Some(received) = received {
             crate::latency::record("input -> enqueue", received.elapsed());
         }
+        if let Some(trace) = command.trace() {
+            let backlog = self.queues.iter().find(|(c, _)| *c == conn).map_or(0, |(_, q)| q.len());
+            trace.record(if backlog >= MAX_BACKLOG { "dropped" } else { "enqueued" }, None, backlog, None, None);
+        }
         match self.queues.iter_mut().find(|(c, _)| *c == conn) {
             Some((_, q)) if q.len() >= MAX_BACKLOG => return false,
             Some((_, q)) => q.push_back((command, instant, received, Some(enqueued))),
@@ -84,6 +95,7 @@ impl CommandQueue {
                 if (instant || !regular_taken) && let Some(enqueued) = enqueued {
                     let wait = enqueued.elapsed();
                     crate::latency::record("command queue wait", wait);
+                    if let Some(trace) = command.trace() { trace.record("dequeued", Some(wait), 0, None, None); }
                     if crate::profiler::active() {
                         crate::profiler::record("command queue wait", wait);
                     }
@@ -119,7 +131,7 @@ mod tests {
     use crate::net::server::MoveIntent;
 
     fn step(connection: u64, dir: u8) -> Command {
-        Command::Move(MoveIntent { connection, dir, received_at: None })
+        Command::Move(MoveIntent { connection, dir, received_at: None, trace: None })
     }
 
     fn dirs(cmds: &[Command]) -> Vec<(u64, u8)> {

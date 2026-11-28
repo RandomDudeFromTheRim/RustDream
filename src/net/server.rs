@@ -214,6 +214,7 @@ pub struct VerbInvocation {
     pub connection: u64,
     /// When the frame carrying this command was read from the socket.
     pub received_at: Option<Instant>,
+    pub(crate) trace: Option<crate::input_trace::CommandTrace>,
     pub id: u16,
     pub src_kind: u8,
     pub src_ref: u32,
@@ -267,6 +268,7 @@ pub struct MoveIntent {
     pub dir: u8,
     /// When the frame carrying this step was read from the socket.
     pub received_at: Option<Instant>,
+    pub(crate) trace: Option<crate::input_trace::CommandTrace>,
 }
 
 /// A prompt the VM parked on, as seen by the wire layer. Choices are kept in
@@ -1404,7 +1406,7 @@ pub struct Server {
     vis_objects: HashMap<u32, WireObject>,
     vis_dirty: HashSet<u32>,
     /// Dispatched commands whose response flush has not happened yet.
-    pending_latency: HashMap<u64, Vec<(Instant, &'static str)>>,
+    pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
 }
 
 /// Where a vis_contents holder is, for the wire.
@@ -2244,8 +2246,9 @@ impl Server {
         connection: u64,
         received: Instant,
         kind: &'static str,
+        trace: Option<crate::input_trace::CommandTrace>,
     ) {
-        self.pending_latency.entry(connection).or_default().push((received, kind));
+        self.pending_latency.entry(connection).or_default().push((received, kind, trace));
     }
 
     /// Verbs and arrow-key steps decoded since the previous poll, in the
@@ -4750,8 +4753,9 @@ impl Server {
 
         if !self.pending_latency.is_empty() {
             for (_, entries) in self.pending_latency.drain() {
-                for (received, kind) in entries {
+                for (received, kind, trace) in entries {
                     crate::latency::record(kind, received.elapsed());
+                    if let Some(trace) = trace { trace.record("flush_boundary", None, 0, None, None); }
                 }
             }
         }
@@ -5230,6 +5234,7 @@ impl Server {
             connection,
             dir,
             received_at: Some(self.clients[idx].last_input_at),
+            trace: crate::input_trace::received(connection, "move", u16::from(dir), self.clients[idx].last_input_at),
         });
         self.command_order.push(false);
     }
@@ -5773,6 +5778,7 @@ impl Server {
                                 client: idx,
                                 connection: self.clients[idx].conn_id,
                                 received_at: Some(self.clients[idx].last_input_at),
+                                trace: crate::input_trace::received(self.clients[idx].conn_id, "verb", id, self.clients[idx].last_input_at),
                                 id,
                                 src_kind,
                                 src_ref,
