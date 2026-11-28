@@ -102,3 +102,38 @@
 /proc/t16()
 	var/area/marker_probe/A = mp_area()
 	return json_encode(A)
+
+// Compare string values before a file/output boundary consumes control markers.
+/datum/macro_names
+    var/name = "\proper thing"
+    var/gender = PLURAL
+/obj/macro_names
+    name = "\proper thing"
+/datum/macro_names/operator/proc/operator""()
+    return "\improper apple"
+
+/proc/t17()
+    var/datum/macro_names/D = new
+    var/obj/macro_names/O = new
+    return "["[D]" == D.name]|["\a [D]" == D.name]|["\the [D]" == D.name]|["[O]" == O.name]|["\a [O]" == O.name]|["\The [O]" == O.name]"
+
+/proc/t18()
+    var/datum/macro_names/D = new
+    var/obj/macro_names/O = new
+    D.name = "\improper apple"
+    O.name = D.name
+    return "["\a [D]" == "an [D.name]"]|["\A [O]" == "An [O.name]"]|["\the [O]" == "the [O.name]"]"
+
+/proc/t19()
+    var/datum/macro_names/D = new
+    D.name = "things"
+    var/obj/macro_names/O = new
+    O.name = "things"
+    O.gender = PLURAL
+    return "\a [D]|\A [D]|\a [O]|\A [O]"
+
+/proc/t20()
+    var/datum/macro_names/operator/D = new
+    var/result = "\a [D]"
+    var/name = "\improper apple"
+    return "[result == "an " + name]|[result == "an apple"]"

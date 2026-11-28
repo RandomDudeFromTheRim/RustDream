@@ -2808,6 +2808,12 @@ pub(crate) fn strip_text_markers(text: &str) -> Cow<'_, str> {
     if stripped { Cow::Owned(out) } else { Cow::Borrowed(text) }
 }
 
+/// Compiled control bytes and their internal text representation denote one string.
+pub(crate) fn text_bytes_match(raw: &[u8], text: &str) -> bool {
+    raw == text.as_bytes()
+        || text.contains('\u{fffd}') && raw == text_macro_bytes(text)
+}
+
 /// Turn rustyond's internal U+FFFD marker form back into the raw bytes dd.exe
 /// puts on the client wire. This is the inverse of `String::from_utf8_lossy`
 /// for BYOND's 0xFF + code text macros; it is used by appearance names and
@@ -2891,6 +2897,15 @@ mod tests {
         assert_eq!(strip_text_markers("x\u{fffd}\u{15}y\u{fffd}\u{2d}z").as_ref(), "xyz");
         assert_eq!(strip_text_markers("x\u{fffd}A").as_ref(), "x\u{fffd}A");
         assert_eq!(strip_text_markers("plain").as_ref(), "plain");
+    }
+
+    #[test]
+    fn control_text_identity_does_not_fold_unrelated_invalid_utf8() {
+        assert!(text_bytes_match(b"\xff\x15thing", "\u{fffd}\u{15}thing"));
+        assert!(text_bytes_match(b"\xff\x16thing", "\u{fffd}\u{16}thing"));
+        assert!(!text_bytes_match(b"\xffname", "\u{fffd}name"));
+        assert!(!text_bytes_match(b"\xfe", "\u{fffd}"));
+        assert!(text_bytes_match("real \u{fffd}".as_bytes(), "real \u{fffd}"));
     }
 
     #[test]

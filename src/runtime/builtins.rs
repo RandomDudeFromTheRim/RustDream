@@ -257,10 +257,11 @@ impl<'a> Vm<'a> {
     /// A name with the article `article` asks for: none for a proper noun (a `\proper`
     /// marker, or a capital first letter without `\improper`).
     fn article_text(&self, name: Val, code: u8, article: u8, plural: bool) -> String {
-        let text = self.render_val(&name);
-        if text.is_empty() {
-            return text;
+        let original = self.render_val(&name);
+        if original.is_empty() {
+            return original;
         }
+        let text = &original;
         let marker = (name.tag == 0x06)
             .then(|| self.string_raw.get(name.data as usize)).flatten()
             .and_then(|raw| raw.strip_prefix(&[0xFF])).and_then(|raw| raw.first());
@@ -270,7 +271,7 @@ impl<'a> Vm<'a> {
         });
         let text = if matches!(marker, Some(0x15 | 0x16)) {
             text.trim_start_matches('\u{fffd}').trim_start_matches(['\u{15}', '\u{16}'])
-        } else { &text };
+        } else { text.as_str() };
         // BYOND only inserts an article before alphabetic names it reads as
         // improper. A leading digit or punctuation (the ticket statclick's
         // dynamic "0" name is the live example), and leading whitespace
@@ -281,7 +282,7 @@ impl<'a> Vm<'a> {
             || marker != Some(0x16)
                 && first.is_some_and(|c| c.is_uppercase() || !c.is_alphabetic());
         if proper || text.is_empty() {
-            return text.to_owned();
+            return original;
         }
         let vowel = text.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']);
         let prefix = match (article, code) {
@@ -295,7 +296,8 @@ impl<'a> Vm<'a> {
             (8, _) | (_, 1) => "the ",
             _ => "",
         };
-        format!("{prefix}{text}")
+        // Article selection inspects the visible name; interpolation retains its controls.
+        format!("{prefix}{original}")
     }
 
     pub(crate) fn output(&self, target: Val, text: &str) -> Result<(), String> {
@@ -364,7 +366,7 @@ impl<'a> Vm<'a> {
             }
         }
         if let Some(&id) = map.get(&s)
-            && self.string_raw.get(id as usize).is_none_or(|raw| raw.as_slice() == s.as_bytes())
+            && self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, &s))
         {
             return id;
         }
