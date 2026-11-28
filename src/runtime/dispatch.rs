@@ -191,8 +191,13 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn world_proc(&self, name: &str) -> Option<usize> {
-        self.proc_index.get(&format!("/world/proc/{name}"))
-            .or_else(|| self.proc_index.get(&format!("/world/{name}"))).copied()
+        // `/world/proc/Foo()` and `/world/Foo()` are both world procs. dd.exe
+        // dispatches to the last definition in the DMB, regardless of which form
+        // declared it: TG ships a null TGS stub first and the real override
+        // second, while other DMBs do the reverse. The method index already
+        // keeps the highest (latest) proc id for duplicate names.
+        let methods = self.method_index.get_or_init(|| index_class_methods(self.proc_index));
+        methods.get("/world").and_then(|names| names.get(name)).copied()
     }
 
     /// A user override of a built-in `/client` proc uses the built-in as its
