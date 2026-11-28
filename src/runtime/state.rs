@@ -2627,6 +2627,9 @@ pub(crate) struct Vm<'a> {
     pub(crate) loc_id_spatial: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Rc<Vec<Vec<u32>>>,
+    /// Declared field ids that have no special read/write behaviour, per class.
+    /// Built lazily from `class_var_order` and `class_defaults`.
+    pub(crate) plain_class_fields: std::cell::OnceCell<Vec<std::collections::HashSet<u32>>>,
     pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
     pub(crate) world_var_ids: Rc<Vec<u32>>,
     pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,

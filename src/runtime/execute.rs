@@ -6494,6 +6494,43 @@ impl<'a> Vm<'a> {
         Ok(Val::num(f32::from(saved)))
     }
 
+    /// Names whose field reads have behaviour beyond `slot.fields`/class defaults.
+    /// A plain datum with one of these falls through to the full gate chain.
+    const NON_PLAIN_FIELD_NAMES: &[&str] = &[
+        "len", "vars", "type", "parent_type", "contents", "x", "y", "z", "size",
+        "appearance", "transform", "icon", "overlays", "underlays", "verbs", "filters",
+        "vis_flags", "vis_contents", "vis_locs", "group", "locs", "key", "ckey", "tag",
+        "dir", "loc", "fps", "tick_lag", "color",
+    ];
+
+    fn plain_class_fields(&self) -> &Vec<std::collections::HashSet<u32>> {
+        self.plain_class_fields.get_or_init(|| {
+            let names: std::collections::HashSet<&str> = Self::NON_PLAIN_FIELD_NAMES.iter().copied().collect();
+            let excluded: std::collections::HashSet<u32> = self.strings.iter().enumerate()
+                .filter(|(_, text)| names.contains(text.as_str()))
+                .map(|(id, _)| id as u32)
+                .collect();
+            let mut sets: Vec<std::collections::HashSet<u32>> = self.class_var_order.iter()
+                .map(|ids| ids.iter().copied().filter(|id| !excluded.contains(id)).collect())
+                .collect();
+            for (class_id, defaults) in self.class_defaults.iter().enumerate() {
+                if sets.len() <= class_id {
+                    sets.resize(class_id + 1, std::collections::HashSet::new());
+                }
+                for (id, _) in defaults {
+                    if !excluded.contains(id) {
+                        sets[class_id].insert(*id);
+                    }
+                }
+            }
+            sets
+        })
+    }
+
+    fn is_plain_field(&self, class_id: u32, field: u32) -> bool {
+        self.plain_class_fields().get(class_id as usize).is_some_and(|ids| ids.contains(&field))
+    }
+
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
@@ -6502,6 +6539,27 @@ impl<'a> Vm<'a> {
         }
         if matches!(var, Var::Caller | Var::Callee) {
             return Ok(self.active_proc_ref(f, matches!(var, Var::Caller)));
+        }
+        // Direct reads of a declared ordinary datum field have no special
+        // behaviour: the existing full gate chain only matters for magic names or
+        // special receiver kinds. Skipping it is the hot path for TG's datums.
+        if let Var::Field(id) = *var
+            && f.cache.get().tag == 0x29
+        {
+            let receiver = f.cache.get();
+            let objects = f.objects.borrow();
+            if let Some(slot) = objects.get(receiver.data as usize)
+                && slot.class_id != DELETED_CLASS
+                && f.class_tags.get(slot.class_id as usize) == Some(&0x20)
+                && !self.class_is_client(slot.class_id)
+                && !self.is_image_family(slot.class_id)
+                && !self.is_filter(receiver)
+                && !self.is_savefile(receiver)
+                && self.is_plain_field(slot.class_id, id)
+            {
+                let out = object_field(f, slot, id).unwrap_or(Val::null());
+                return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
+            }
         }
         // A duplicate-name filter proxy late-binds before parameter validation, so
         // filter_read validates the newest live filter with that name.
