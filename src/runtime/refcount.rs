@@ -256,12 +256,12 @@ impl RefCounts {
         }
     }
 
-    fn keyed_mobs(&self) -> Vec<u32> {
-        self.keyed_mobs.iter().copied().collect()
+    fn keyed_mobs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.keyed_mobs.iter().copied()
     }
 
-    fn pinned_lists(&self) -> Vec<u32> {
-        self.pinned.iter().copied().collect()
+    fn pinned_lists(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pinned.iter().copied()
     }
 }
 
@@ -775,9 +775,9 @@ impl<'a> Vm<'a> {
         // A mob with a key/ckey is rooted by BYOND's login table even when no DM
         // variable points at it. The set is maintained at the key/ckey write site,
         // so a query never has to scan every object in a large world.
-        let keyed_mobs = self.world.ref_counts.borrow().keyed_mobs();
         if let Ok(objects) = self.objects.try_borrow() {
-            for id in keyed_mobs {
+            let counts = self.world.ref_counts.borrow();
+            for id in counts.keyed_mobs() {
                 let Some(slot) = objects.get(id as usize) else { continue };
                 if slot.class_id == DELETED_CLASS
                     || self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08)
@@ -1662,5 +1662,42 @@ impl<'a> Vm<'a> {
             &[returned, f.src],
             false,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "release root iteration microbenchmark; run explicitly with --ignored --nocapture"]
+    fn benchmark_root_iteration() {
+        use std::{hint::black_box, time::Instant};
+        let mut counts = RefCounts::default();
+        for id in 0..128 {
+            counts.set_keyed_mob(id, true);
+            counts.pin_list(id);
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        for run in 0..3 {
+            for borrowed in if run % 2 == 0 { [false, true] } else { [true, false] } {
+                let start = Instant::now();
+                let mut sum = 0u64;
+                for _ in 0..100_000 {
+                    if borrowed {
+                        for id in counts.keyed_mobs() { sum += u64::from(black_box(id)); }
+                        for id in counts.pinned_lists() { sum += u64::from(black_box(id)); }
+                    } else {
+                        let mobs: Vec<_> = counts.keyed_mobs().collect();
+                        let lists: Vec<_> = counts.pinned_lists().collect();
+                        for id in mobs { sum += u64::from(black_box(id)); }
+                        for id in lists { sum += u64::from(black_box(id)); }
+                    }
+                }
+                assert_eq!(sum, 128 * 127 * 100_000);
+                times[usize::from(borrowed)].push(start.elapsed().as_secs_f64());
+            }
+        }
+        println!("root_iteration copied_seconds={:?} borrowed_seconds={:?}", times[0], times[1]);
     }
 }
