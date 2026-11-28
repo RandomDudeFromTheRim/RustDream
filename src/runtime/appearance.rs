@@ -298,6 +298,7 @@ pub(crate) struct AppearanceStore {
     /// Objects being turned into an appearance right now, to break cycles of
     /// mutable appearances that hold each other.
     converting: Vec<u32>,
+    field_scratch: Vec<(u32, Val)>,
 }
 
 impl AppearanceStore {
@@ -538,7 +539,7 @@ impl<'a> Vm<'a> {
         let mut stored: Vec<(u32, Val)> = Vec::with_capacity(fields.len() + 1);
         let mut frozen: Vec<(usize, Vec<Val>)> = Vec::new();
         let mut matrices: Vec<(usize, [f32; 6])> = Vec::new();
-        for (id, v) in fields {
+        for (id, v) in fields.drain(..) {
             if v.tag == 0x28 {
                 let mut items = self.lists().items(v.data);
                 // A mutable appearance keeps raw overlay entries; they become
@@ -580,8 +581,15 @@ impl<'a> Vm<'a> {
             stored.push((id, v));
         }
         bits.key(&mut key, &mut stored);
-        if let Some(&id) = self.appearances.borrow().index.get(&key) {
-            return Val { tag: APPEARANCE, data: id };
+        {
+            let mut store = self.appearances.borrow_mut();
+            // Recursive overlay conversion may have returned a buffer already.
+            if fields.capacity() > store.field_scratch.capacity() {
+                store.field_scratch = fields;
+            }
+            if let Some(&id) = store.index.get(&key) {
+                return Val { tag: APPEARANCE, data: id };
+            }
         }
         for (at, items) in frozen {
             stored[at].1 = Val { tag: 0x28, data: self.lists().create(items, false) };
@@ -604,9 +612,9 @@ impl<'a> Vm<'a> {
     /// `x.appearance` on an atom, image or mutable appearance: the interned appearance.
     pub(crate) fn read_appearance(&self, f: &Frame, owner: Val) -> Val {
         let ids = self.appearance_var_ids();
-        let fields: Vec<(u32, Val)> = ids.base.iter().chain(&ids.extra)
-            .filter_map(|&id| self.appearance_source_var(f, owner, id).map(|v| (id, v)))
-            .collect();
+        let mut fields = std::mem::take(&mut self.appearances.borrow_mut().field_scratch);
+        fields.extend(ids.base.iter().chain(&ids.extra)
+            .filter_map(|&id| self.appearance_source_var(f, owner, id).map(|v| (id, v))));
         let object = (owner.tag == 0x29).then_some(owner.data);
         if let Some(object) = object {
             self.appearances.borrow_mut().converting.push(object);
@@ -622,12 +630,12 @@ impl<'a> Vm<'a> {
     /// The appearance of type path `class`: its prototype's var values.
     fn prototype_appearance(&self, f: &Frame, class: u32) -> Val {
         let ids = self.appearance_var_ids();
-        let fields: Vec<(u32, Val)> = ids.base.iter().chain(&ids.extra)
+        let mut fields = std::mem::take(&mut self.appearances.borrow_mut().field_scratch);
+        fields.extend(ids.base.iter().chain(&ids.extra)
             .filter_map(|&id| {
                 class_default_value(&self.class_defaults, self.class_tags_rc.as_slice(), class, id)
                     .map(|v| (id, v))
-            })
-            .collect();
+            }));
         let bits = AppearanceBits::from_word(
             self.class_flags_rc.get(class as usize).copied().unwrap_or(0),
         );

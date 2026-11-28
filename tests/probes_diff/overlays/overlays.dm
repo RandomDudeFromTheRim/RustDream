@@ -596,3 +596,14 @@
 	o.overlays += m
 	o.overlays += n
 	return "[d(o.overlays[1])] [d(o.overlays[2])] [o.overlays[1] == o.overlays[2]] [e(o.overlays[1])] [e(o.overlays[2])]"
+
+// Explicit release performance workload; the differential driver does not call it.
+/proc/bench()
+    var/image/I = new
+    I.icon_state = "bench"
+    I.overlays += "overlay"
+    var/reference = I.appearance
+    var/matches = 0
+    for(var/i in 1 to 100000)
+        matches += I.appearance == reference
+    return matches == 100000 ? 100 : 0
