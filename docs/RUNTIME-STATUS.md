@@ -32,8 +32,9 @@ the collapse path to one root scan per query cut profiled `HandleQueue` time fro
 ~7-8 ms per 15-tick window, close to the ~3-7 ms no-collapse baseline. A live client retest
 reported the garbage subsystem much improved with the round still playable. The 308/308 unit
 and `checks=2520 PASS=2463 FAIL=0 N-A=57` differential results predate that consolidation;
-they have not been rerun since. The OpenDream corpus could not run: its checkout is absent
-from this machine.
+they have not been rerun since. The `refcountgc` probe is included with six known FAILs
+(T2, T4, T5, T9, T10, T11) to track remaining reclamation behaviour gaps. The OpenDream
+corpus could not run: its checkout is absent from this machine.
 
 rustyond runs compiled BYOND 516 worlds (`.dmb` + `.rsc`) headless and serves them to stock
 DreamSeeker. The target is /tg/station at parity with DreamDaemon (`dd.exe`). The runtime is
