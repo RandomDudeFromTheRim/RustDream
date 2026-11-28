@@ -149,6 +149,7 @@ def command(argv):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', default='release')
+    parser.add_argument('--exe', type=Path, help='alternate rustyond executable for baseline comparisons')
     parser.add_argument('--pixel-only', action='store_true',
                         help='check only map/HUD pixel endpoints and an explicit pixel-zero endpoint')
     args = parser.parse_args()
@@ -165,8 +166,11 @@ def main():
         started = False
         cap = ROOT / f'logs/animation-sequences-{engine}.wire'
         try:
-            command(serve + ['start', '--engine', engine, '--build', args.build,
-                            '--dmb', str(live / 'animation_sequences.dmb'), '--port', str(port), '--max-sec', '90'])
+            start = serve + ['start', '--engine', engine, '--build', args.build,
+                             '--dmb', str(live / 'animation_sequences.dmb'), '--port', str(port), '--max-sec', '90']
+            if engine == 'ours' and args.exe:
+                start += ['--exe', str(args.exe.resolve())]
+            command(start)
             started = True
             relay = popen([sys.executable, '-I', str(ROOT / 'tools/proxy/wire_relay.py'),
                            str(port + 10), str(port), str(cap)], cwd=ROOT)

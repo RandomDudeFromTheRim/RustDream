@@ -1,5 +1,38 @@
 # Runtime status (START HERE)
 
+## Allocation reductions and parity inventory, 2026-11-28
+
+Image visual fields now memoize their classification by existing string id, keeping
+name aliases and invalid-id behavior intact without interning a new set of names.
+Image deletion caches the loc id and uses hashed membership for duplicate suppression;
+event traversal and update timing are unchanged. Refcount root sets now expose borrowed
+iterators; their visitors only count/mark values and do not invoke DM or mutate counts.
+
+Appearance materialization reuses an empty field buffer. Recursive overlay conversion
+takes its own buffer; no appearance values or derived looks are cached. Three release
+runs of 100,000 appearance reads measured median 329.29 ms before versus 305.90 ms after
+(7.1% less wall time, including executable startup). Lookup-only microbenchmarks measured
+image classification at 111.75 -> 46.88 ms for two million lookups and root enumeration
+at 60.29 -> 38.46 ms for 100,000 traversals of 128 keyed mobs plus 128 pinned lists.
+These are workload results, not a claim that live input latency is fixed.
+
+Validation: 310 release unit tests PASS, 4 benchmarks ignored by default; both new
+microbenchmarks pass explicitly. Full differential: checks=2535 PASS=2478 FAIL=0 N-A=57.
+With collapse and refcount audit enabled, the focused run was 125 PASS, 0 FAIL, 5 N/A
+and no refcount-audit mismatch lines. Final release TG smoke boot reached MC at tick
+943 in 117.413 s with 0 runtime error lines and stopped itself. Boot time is validation,
+not a controlled performance comparison.
+
+The renewed OpenDream corpus has 473 PASS and three failures: caller(), and two
+interpolation cases. The hidden-client animation runner also fails its continuation
+and parallel checks while passing all three pixel checks. All these failures reproduce
+on the saved pre-change release, with DD passing the live checks; they remain open,
+not suppressed. [Parity inventory](PARITY-GAPS.md) records them alongside reviewed
+source gaps. `tools/scripts/parity_inventory.py` collects full-suite TSV outcomes into
+an ignored report, keeping failures separate from oracle/driver/compile exclusions.
+Both corpus and animation runners now accept `--exe PATH` for baseline comparisons.
+
+
 ## Indexed pending tasks, 2026-11-28
 
 The scheduler now indexes large pending queues by wake time and insertion sequence.
@@ -98,10 +131,10 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 | Check | Result |
 |---|---|
 | `cargo build --release` | builds successfully (2026-11-28) |
-| `cargo test --release` | `301 passed; 7 failed` (known-flaky `net::server` timing tests, left alone); an earlier `RUST_TEST_THREADS=1` run was `308 passed; 0 failed` (2026-11-28) |
-| Differential suite (`run_diff.ps1`) | after the perf changes, `-ReuseOracle` run `checks=2533 PASS=2474 FAIL=2 N-A=57` (2026-11-28; both failures the known-flaky `byondapi` T42/T46, T45 passed); an earlier fresh release run was `PASS=2476 FAIL=0 N-A=57`; focused refcount run `checks=52 PASS=52 FAIL=0 N-A=0`. N/A is 55 rows where dd.exe and rustyond both raise a runtime error, plus the two `controlflow` DRIVER rows |
-| OpenDream corpus (`run_od.py`) | `PASS=474`; `FAIL_ERR=1` and `FAIL_MSG=1` are the known intentional `Text/StringInterpolation7.dm` and `Text/StringInterpolation8.dm`; `NA_ORACLE=1`, `SKIP_COMPILE=47`, `SKIP_FLAG=169` (2026-11-24; not rerun because `..\OpenDream` is absent from this workspace) |
-| /tg/station headless boot (`watch_boot.py`, release) | after the perf changes: opt-in collapse MC initialized at tick 1300 after 139.2 s; default tick 778 after 79.1 s; both had 0 runtime error lines (2026-11-28). Profiling roughly doubles wall time, so compare profiled runs only with profiled runs. The tick count follows wall time: TG's `CHECK_TICK` sleeps once `world.tick_usage` (wall time since the tick began) passes its limit, so a slower or busier run uses more ticks |
+| `cargo test --release -- --test-threads=1` | 310 passed, 0 failed, 4 ignored benchmarks; both new allocation microbenchmarks pass explicitly (2026-11-28) |
+| Differential suite (`run_diff.ps1`) | Release cached full suite: checks=2535 PASS=2478 FAIL=0 N-A=57 (55 matching runtime-error rows plus two DRIVER rows); collapse+audit focused run: 125 PASS, 0 FAIL, 5 N/A (2026-11-28) |
+| OpenDream corpus (`run_od.py`) | PASS=473 FAIL_ERR=1 FAIL_MSG=2 NA_ORACLE=1 SKIP_COMPILE=47 SKIP_FLAG=169 (2026-11-28). All three failures reproduce on the pre-allocation-change release; see [Parity gaps](PARITY-GAPS.md) |
+| /tg/station headless boot (`watch_boot.py`, release) | Final allocation-change smoke: MC tick 943, 117.413 s, 0 runtime error lines (2026-11-28), default collapse setting, explicit 4096 MiB guard. Not a controlled performance comparison. TG's wall-time tick budget changes ticks-to-init with machine load |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals). `check_layers.ps1 -Fixture radial` (2026-11-26) matches dd.exe at every map pixel with a blank image holder whose three `vis_contents` children are the only visible sprites; hidden mouse moves and clicks reach both slices' `MouseEntered()`/`Click()` (net/imagevis) |
 | Suit-storage radial first open | 2026-11-27, user visual check: the first radial opened after a fresh server login through a clean DreamSeeker matches dd.exe. Previously only the second open worked. The fix republishes stale dynamic overlay bodies after their icon ordinals arrive and sends image-child record updates only after the image frame has named the children (net/imagevis) |
 | TG DreamSeeker title (2026-11-26) | The serve loop polls live `world.name` and broadcasts 0x72 on change, so TG's MC-time station name reaches both existing and later DreamSeekers. A temporary TG serve logged `[net] world.name changed: Thanksgiving Waypoint Seventy`; user visual confirmation of the DS title is still pending |
@@ -162,9 +195,10 @@ VM:
   waits up to 30 s); `startup()` child worlds are not supported.
 - `world.Export`/`Import` are unimplemented.
 - `json_decode` is strict JSON: dd.exe also accepts comments, NaN/Infinity, unquoted and
-  number keys and the `{"__number__":...}` form, decodes trailing text ("[1,2] x") as
+  number keys, and decodes trailing text ("[1,2] x") as
   null, and words its parse errors differently ("Unknown value at x (character 1)").
-  Only the empty-input error matches. The `json_decode(text, flags)` flags are ignored.
+  The special `{"__number__":...}` form is implemented in `json_raw_to_val`.
+  The `json_decode(text, flags)` flags are ignored.
 - view()/viewers() (`src/runtime/vision.rs`) match dd.exe on every probe layout
   (`viewrules`, `viewrules2`, `visibility`, `lighting`, `lightwalls`). Not probed: light
   around walls when the viewer has `see_in_dark`, a wall lit by its area beside an unlit

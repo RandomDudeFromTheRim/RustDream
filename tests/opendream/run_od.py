@@ -234,7 +234,7 @@ def load_oracle() -> dict[str, dict]:
     return m
 
 
-def run_one(rel: str, src: Path, oracle: dict | None, refresh: bool) -> dict:
+def run_one(rel: str, src: Path, oracle: dict | None, refresh: bool, exe: Path = OURS_EXE) -> dict:
     d = prepare(rel, src)
     ok, ctext = compile_world(d)
     row = {"test": rel}
@@ -246,7 +246,7 @@ def run_one(rel: str, src: Path, oracle: dict | None, refresh: bool) -> dict:
         oracle = {"status": st if r else "none", "res": r["res"] if r else "",
                   "err": r["err"] if r else "", "msg": r["msg"] if r else ""}
     row["oracle"] = oracle
-    r, st = run_until_out([str(OURS_EXE), "od.dmb", "--auto", "--boot", "--serve", "80", "--quiet"],
+    r, st = run_until_out([str(exe), "od.dmb", "--auto", "--boot", "--serve", "80", "--quiet"],
                           d, d / "od_out.txt", 30, d / "ours_log.txt")
     ours = {"status": st if r else "none", "res": r["res"] if r else "",
             "err": r["err"] if r else "", "msg": r["msg"] if r else ""}
@@ -272,19 +272,21 @@ def main() -> int:
     ap.add_argument("-k", dest="filter", default=None)
     ap.add_argument("--refresh", action="store_true")
     ap.add_argument("-j", type=int, default=6)
+    ap.add_argument("--exe", type=Path, default=OURS_EXE, help="alternate release executable for baseline comparisons")
     a = ap.parse_args()
+    exe = a.exe.resolve()
 
     if not OD_TESTS.is_dir():
         print(f"OpenDream tests not found at {OD_TESTS}", file=sys.stderr)
         return 2
-    if not OURS_EXE.is_file():
-        print(f"{OURS_EXE} missing: run `cargo build --release` first", file=sys.stderr)
+    if not exe.is_file():
+        print(f"{exe} missing: run `cargo build --release` first", file=sys.stderr)
         return 2
     # The corpus runs the release binary; one older than the sources measures old code.
-    built = OURS_EXE.stat().st_mtime
+    built = exe.stat().st_mtime
     newer = [p for p in (REPO / "src").rglob("*.rs") if p.stat().st_mtime > built]
     if newer:
-        print(f"WARNING: {OURS_EXE.name} is older than {len(newer)} source file(s) "
+        print(f"WARNING: {exe.name} is older than {len(newer)} source file(s) "
               f"(e.g. {newer[0].relative_to(REPO)}); run `cargo build --release` first",
               file=sys.stderr, flush=True)
     tests = discover(a.filter)
@@ -298,7 +300,7 @@ def main() -> int:
             todo.append((rel, p))
 
     with cf.ThreadPoolExecutor(max_workers=a.j) as ex:
-        futs = {ex.submit(run_one, rel, p, oracle.get(rel), a.refresh): rel for rel, p in todo}
+        futs = {ex.submit(run_one, rel, p, oracle.get(rel), a.refresh, exe): rel for rel, p in todo}
         for n, f in enumerate(cf.as_completed(futs), 1):
             rel = futs[f]
             try:
