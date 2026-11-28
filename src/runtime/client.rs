@@ -42,18 +42,35 @@ impl<'a> Vm<'a> {
     /// The live object whose `tag` var is `tag`, or null. The name is resolved to
     /// its field ids once, so the scan costs one field lookup per object; resolving
     /// it per object made each call scan the whole string table that many times.
+    /// TG's weakrefs use `REF()`'s tag form, so this runs hundreds of times a tick:
+    /// a validated text -> id cache keeps stable tags O(1) while still following
+    /// renames and deletes.
     pub(crate) fn locate_by_tag(&self, tag: &str) -> Val {
-        let ids = self.string_ids("tag");
+        let ids = self.world.tag_ids.get_or_init(|| self.string_ids("tag"));
         let defaults = self.tag_class_defaults.get_or_init(|| {
             let mut values = Vec::with_capacity(self.class_defaults.len() * ids.len());
             for class in 0..self.class_defaults.len() {
-                for &field in &ids {
+                for &field in ids {
                     values.push(class_default_value(&self.class_defaults,
                         &self.class_tags_rc, class as u32, field));
                 }
             }
             (ids.len(), values)
         });
+
+        if let Some(&id) = self.world.tag_cache.borrow().get(tag) {
+            let objects = self.objects.borrow();
+            let still_tagged = objects.get(id as usize)
+                .filter(|slot| slot.class_id != DELETED_CLASS)
+                .filter(|slot| self.class_tags_rc.get(slot.class_id as usize)
+                    .is_some_and(|&class_tag| class_tag != 0))
+                .and_then(|slot| cached_tag_value(slot, &ids, defaults))
+                .is_some_and(|value| value.tag == 0x06 && self.string_of(value.data) == tag);
+            if still_tagged {
+                return Val::object(id);
+            }
+        }
+
         let objects = self.objects.borrow();
         for (id, slot) in objects.iter().enumerate() {
             if self.class_tags_rc.get(slot.class_id as usize).is_none_or(|&class_tag| class_tag == 0) {
@@ -62,6 +79,7 @@ impl<'a> Vm<'a> {
             // As `field_by_name`: the first populated binding is the object's tag.
             let value = cached_tag_value(slot, &ids, defaults);
             if value.is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag) {
+                self.world.tag_cache.borrow_mut().insert(tag.to_owned(), id as u32);
                 return Val::object(id as u32);
             }
         }

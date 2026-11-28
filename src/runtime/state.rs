@@ -200,6 +200,13 @@ pub(crate) struct WorldState {
     pub(crate) assoc_only: RefCell<std::collections::HashSet<u32>>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
+    /// Every DMB string id spelling `tag`, filled on the first tag lookup so a
+    /// `tag` write can invalidate the cache without another string-table scan.
+    pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
+    /// Tag text -> object id, filled by `locate_by_tag`. Entries are validated
+    /// on every hit, and tag writes remove the old and new tag keys, so
+    /// duplicate tags fall back to the same ordered scan as before.
+    pub(crate) tag_cache: RefCell<HashMap<String, u32>>,
     /// Maintained DM reference counts for objects and lists.
     pub(crate) ref_counts: RefCell<super::refcount::RefCounts>,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
@@ -718,6 +725,19 @@ pub(crate) fn object_field_from(
 
 pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val> {
     object_field_from(slot, field, f.class_defaults.as_slice(), f.class_tags.as_slice())
+}
+
+fn frame_string(f: &Frame, id: u32) -> String {
+    if let Some(text) = f.strings.get(id as usize) {
+        return text.clone();
+    }
+    let base = f.strings.len() as u32;
+    if id >= base
+        && let Some(text) = f.dyn_strings.borrow().get((id - base) as usize)
+    {
+        return text.clone();
+    }
+    String::new()
 }
 
 fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
@@ -1857,6 +1877,21 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     }
                 }
                 let val = coerce_atom_var(f, o, id, val);
+                if f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
+                    // BYOND's tag registry removes only the written object's old
+                    // mapping. TG's base Destroy() writes `tag = null` on every
+                    // qdel, including untagged datums; clearing the whole cache
+                    // for those no-op writes made the weakref cache useless.
+                    let old_tag = old.filter(|v| v.tag == 0x06).map(|v| frame_string(f, v.data));
+                    let new_tag = (val.tag == 0x06).then(|| frame_string(f, val.data));
+                    let mut cache = f.world.tag_cache.borrow_mut();
+                    if let Some(old) = old_tag {
+                        cache.remove(&old);
+                    }
+                    if let Some(new) = new_tag {
+                        cache.remove(&new);
+                    }
+                }
                 let mut objs = f.objects.borrow_mut();
                 if let Some(slot) = objs.get_mut(o) {
                     slot.fields.insert(id, val);
