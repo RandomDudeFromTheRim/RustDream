@@ -27,6 +27,11 @@ was 44/44 PASS, covering refcounts, lifecycle and the indexed queue. The new DD
 fixture exercises more than 512 parked tasks, mixed deadlines, nested spawns and
 sleeping datums deleted before they resume. No oracle expectations were relaxed.
 
+The final release TG smoke boot (`watch_boot.py --dmb ../tgstation/tgstation.dmb
+--build release --max-sec 240 -- --boot-max-rss-mib 4096`) reached MC at tick 942
+in 118.207 seconds with 0 runtime error lines; the watcher stopped the runtime.
+This is a boot validation, not a comparable live-round performance measurement.
+
 ## Measured runtime optimizations, 2026-11-23
 
 `c75be39` replaces boxed field iterators with a concrete borrowed iterator.
