@@ -6693,7 +6693,7 @@ impl<'a> Vm<'a> {
                     && object.fields.get(&id).is_none()
                     && !vars_known(f, object.class_id as usize, id)
                     && !(self.is_image_family(object.class_id)
-                        && super::client_images::IMAGE_VISUAL_VARS.contains(&self.string_of(id).as_str()))
+                        && self.is_image_visual_var(id))
                 {
                     let path = self.class_paths.get(object.class_id as usize).map_or("", String::as_str);
                     return Err(format!("undefined variable {path}/var/{}", self.string_of(id)));

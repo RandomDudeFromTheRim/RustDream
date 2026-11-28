@@ -18,7 +18,7 @@
 //! that dd.exe turns into a message is recorded as an [`ImageEvent`]; the net
 //! layer replays them in order after VM work (`src/net/images.rs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::state::*;
@@ -63,6 +63,8 @@ pub(crate) struct ClientImages {
     by_list: HashMap<u32, u32>,
     by_client: HashMap<u32, u32>,
     events: Vec<ImageEvent>,
+    visual_vars: HashMap<u32, bool>,
+    loc_var: Option<u32>,
 }
 
 impl ClientImages {
@@ -365,8 +367,13 @@ impl<'a> Vm<'a> {
             }
             images.by_list.keys().copied().collect()
         };
-        let loc_id = self.alloc_string("loc".to_owned());
-        let mut seen: Vec<u32> = Vec::new();
+        let cached_loc = self.client_images.borrow().loc_var;
+        let loc_id = cached_loc.unwrap_or_else(|| {
+            let id = self.alloc_string("loc".to_owned());
+            self.client_images.borrow_mut().loc_var = Some(id);
+            id
+        });
+        let mut seen = HashSet::new();
         for list in lists {
             for item in f.lists().items(list) {
                 if item.tag != 0x29 || seen.contains(&item.data) {
@@ -376,7 +383,7 @@ impl<'a> Vm<'a> {
                     .and_then(|slot| slot.fields.get(&loc_id).copied())
                     == Some(Val::object(atom));
                 if on_atom {
-                    seen.push(item.data);
+                    seen.insert(item.data);
                     if let Some(slot) = f.objects.borrow_mut().get_mut(item.data as usize) {
                         slot.fields.insert(loc_id, Val::null());
                     }
@@ -384,6 +391,19 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+    }
+
+    pub(crate) fn is_image_visual_var(&self, field: u32) -> bool {
+        if let Some(&visual) = self.client_images.borrow().visual_vars.get(&field) {
+            return visual;
+        }
+        // Do not cache an invalid id: a future interned string could acquire it.
+        if field as usize >= self.strings.len() + self.dyn_strings.borrow().len() {
+            return false;
+        }
+        let visual = IMAGE_VISUAL_VARS.contains(&self.string_of(field).as_str());
+        self.client_images.borrow_mut().visual_vars.insert(field, visual);
+        visual
     }
 
     /// Before an assignment: note an image var write that may change what a
@@ -397,7 +417,7 @@ impl<'a> Vm<'a> {
         if !self.is_image_value(f, Val::object(owner)) {
             return None;
         }
-        if !IMAGE_VISUAL_VARS.contains(&self.string_of(field).as_str()) {
+        if !self.is_image_visual_var(field) {
             return None;
         }
         let before = f.objects.borrow().get(owner as usize).and_then(|slot| slot.fields.get(&field).copied());
@@ -434,5 +454,40 @@ impl<'a> Vm<'a> {
             self.client_images_add(f, list, image)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "release field lookup microbenchmark; run explicitly with --ignored --nocapture"]
+    fn benchmark_image_visual_lookup() {
+        use std::{hint::black_box, time::Instant};
+        let names: Vec<String> = IMAGE_VISUAL_VARS.iter().chain(&["unrelated_var"])
+            .map(|name| (*name).to_owned()).collect();
+        let mut images = ClientImages::default();
+        for (id, name) in names.iter().enumerate() {
+            images.visual_vars.insert(id as u32, IMAGE_VISUAL_VARS.contains(&name.as_str()));
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        for run in 0..3 {
+            for cached in if run % 2 == 0 { [false, true] } else { [true, false] } {
+                let start = Instant::now();
+                let mut count = 0;
+                for i in 0..2_000_000 {
+                    let id = black_box(i % names.len()) as u32;
+                    count += usize::from(if cached {
+                        images.visual_vars[&id]
+                    } else {
+                        IMAGE_VISUAL_VARS.contains(&black_box(names[id as usize].clone()).as_str())
+                    });
+                }
+                assert_eq!(count, 2_000_000 - 2_000_000 / names.len());
+                times[usize::from(cached)].push(start.elapsed().as_secs_f64());
+            }
+        }
+        println!("image_lookup_only string_seconds={:?} cached_seconds={:?}", times[0], times[1]);
     }
 }
