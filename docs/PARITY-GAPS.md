@@ -58,10 +58,11 @@ value checks confirm the behavior beyond those stopped assertions.
 
 ## Remaining live mismatch
 
-The last `tests/live/check_animation_sequences.py` comparison (before the caller/text
-fixes) passed on DD and failed continuation/parallel checks on both the saved baseline
-and the allocation-change candidate. All three pixel checks passed. This remains an
-open wire/source investigation, not a resolved visual feature.
+The latest `tests/live/check_animation_sequences.py` comparison (2026-11-29, rebuilt
+release including the overlay-filter fix) passes on DD and fails continuation/parallel
+checks on rustyond. All three pixel checks pass. Earlier baseline comparisons fail
+the same two checks. This remains an open wire/source investigation, not a resolved
+visual feature.
 
 No expectation was weakened or case suppressed. The live runner and corpus runner accept `--exe PATH` to repeat
 checks against a saved baseline without swapping the active release executable.
