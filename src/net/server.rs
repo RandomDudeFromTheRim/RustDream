@@ -154,6 +154,82 @@ struct LoginCredential {
     /// The credential's guest check word equals `CRC("Guest" + hex)`. DD
     /// refuses a guest key record without it (`0x0000` reason 6).
     guest_check: bool,
+    /// Account name decoded from a mode-0 member record. This is the key DD
+    /// uses before hub certification; it is not authenticated.
+    account_key: Option<String>,
+}
+
+/// The fixed Tfm key applied to mode-0 account records before the world-domain
+/// key (byondcore.dll VA 0x103b8790).
+const LOGIN_TFM_KEY: &[u8] = &[0x3c, 0x7c, 0x33, 0x5e, 0x0a, 0x71, 0x0d, 0x5b];
+
+/// DD's `Buf_AddIndexBytes` (102bade0): `domain[i] += i`. The transformed
+/// bytes are the second Tfm key for login records; DD keeps at most 255.
+pub(crate) fn login_domain_key(domain: &[u8]) -> Vec<u8> {
+    domain.iter().take(u8::MAX as usize).enumerate()
+        .map(|(i, &b)| b.wrapping_add(i as u8))
+        .collect()
+}
+
+/// Inverse of `maybe_Tfm_DecodeWithKey` (102bae60). The key index starts on
+/// the last byte, and both the running sum and byte arithmetic wrap at 8 bits.
+fn tfm_decode(data: &mut [u8], key: &[u8]) {
+    if key.is_empty() {
+        return;
+    }
+    let mut sum = 0u8;
+    let mut key_idx = 0usize;
+    for i in (0..data.len()).rev() {
+        data[i] = data[i].wrapping_sub(sum);
+        let plain = data[i].wrapping_sub(key[key_idx]);
+        sum = sum.wrapping_add(plain);
+        data[i] = plain;
+        key_idx = if key_idx + 1 < key.len() { key_idx + 1 } else { 0 };
+    }
+}
+
+/// Decode the account name from a mode-0 login record without hub help. The
+/// clock-skew words are deliberately not enforced: they belong to DD's hub
+/// challenge path, and a display-only key must survive an offline server.
+fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
+    let mut plain = record.to_vec();
+    tfm_decode(&mut plain, LOGIN_TFM_KEY);
+    tfm_decode(&mut plain, domain_key);
+    // DD checks `len - record[0] == 7`, where record[0] is the account string's
+    // length including its terminator. The trailer is [day u16][priority u16]
+    // [xor byte][add byte].
+    if plain.len() < 7 {
+        return None;
+    }
+    let name_len = usize::from(plain[0]);
+    if plain.len().checked_sub(name_len) != Some(7) {
+        return None;
+    }
+    let xor = plain[..plain.len() - 2].iter().fold(0u8, |a, &b| a ^ b);
+    if xor != plain[plain.len() - 2] {
+        return None;
+    }
+    let add = plain[..plain.len() - 1].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    if add != plain[plain.len() - 1] {
+        return None;
+    }
+    let name = plain.get(1..1 + name_len)?;
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let raw = std::str::from_utf8(&name[..end]).ok()?;
+    // DD splits at `|` (the gender suffix) before storing ClientLink.key.
+    let key = raw.split('|').next().unwrap_or("");
+    // A guest record also decrypts to a name; DD replaces it with
+    // `Guest-<computer id>`, which the caller already derives from the tail.
+    if key.eq_ignore_ascii_case("Guest") {
+        return None;
+    }
+    if key.is_empty() || key.len() >= 0x1f
+        || key.bytes().any(|b| matches!(b, b'<' | b'>' | b'"' | b'\\' | 0xff))
+        || !key.bytes().any(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(key.to_owned())
 }
 
 /// Parse a login body the way DD's key handler does: a cstring (the connect
@@ -161,11 +237,12 @@ struct LoginCredential {
 /// from the end (0 -> 6 bytes, 1..5 -> 12, n -> n + 6). The tail is
 /// `[u8][u32 window][u8 resource flags]`, then, when it is long enough, a
 /// 16-byte machine digest and the guest check word.
-fn parse_login(body: &[u8]) -> LoginCredential {
+fn parse_login(body: &[u8], domain_key: &[u8]) -> LoginCredential {
     use super::resource::res_id;
-    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-    let topic = strip_topic_lead(&String::from_utf8_lossy(&body[..end])).to_owned();
     let len = body.len();
+    let end = body.iter().position(|&b| b == 0).unwrap_or(len);
+    let topic = strip_topic_lead(&String::from_utf8_lossy(&body[..end])).to_owned();
+    let cursor = if end < len { end + 1 } else { len };
     let tail_len = match len.checked_sub(6).map(|at| body[at]) {
         None => 0,
         Some(0) => 6,
@@ -186,7 +263,18 @@ fn parse_login(body: &[u8]) -> LoginCredential {
         .filter(|t| t.len() >= 32)
         .and_then(|t| le32(&t[22..26]))
         .is_some_and(|word| word == res_id(format!("Guest{hex}").as_bytes()));
-    LoginCredential { topic, computer_id, guest_check }
+    // Mode 0 carries a BYOND account record; 0xff is a Steam/guest record and
+    // has no account name to display.
+    let account_key = match body.get(cursor) {
+        Some(0) if tail_len <= len => {
+            let record_end = len - tail_len;
+            (cursor + 1 <= record_end)
+                .then(|| decode_account_key(&body[cursor + 1..record_end], domain_key))
+                .flatten()
+        }
+        _ => None,
+    };
+    LoginCredential { topic, computer_id, guest_check, account_key }
 }
 
 #[derive(Clone, Debug)]
@@ -318,6 +406,8 @@ pub struct ServerConfig {
     pub verb_definitions: HashMap<u16, Vec<u8>>,
     /// Lines sent as 0x00a7 output to the default control after login.
     pub motd: Vec<String>,
+    /// Transformed `world.domain` bytes used as the second login-record cipher.
+    pub login_domain_key: Vec<u8>,
 }
 
 impl Default for ServerConfig {
@@ -340,6 +430,7 @@ impl Default for ServerConfig {
             verb_frames: Vec::new(),
             verb_definitions: HashMap::new(),
             motd: Vec::new(),
+            login_domain_key: Vec::new(),
         }
     }
 }
@@ -4923,18 +5014,19 @@ impl Server {
     }
 
     fn on_login(&mut self, idx: usize, body: &[u8]) {
+        let login = parse_login(body, &self.config.login_domain_key);
         {
             let c = &mut self.clients[idx];
             c.phase = Phase::Active;
-            let login = parse_login(body);
-            // rustyond has no hub, so it cannot open a member's key record:
-            // every player is a guest, keyed by computer id as DD keys one.
             c.computer_id = login.computer_id.to_string();
-            c.display_key = format!("Guest-{}", c.computer_id);
-            if !login.guest_check {
+            // A mode-0 record gives us DD's locally decoded key. It is shown
+            // as-is but never certified by the hub, so it is display-only.
+            c.display_key = login.account_key.clone()
+                .unwrap_or_else(|| format!("Guest-{}", c.computer_id));
+            if !login.guest_check && login.account_key.is_none() {
                 // DD refuses a *guest* key record whose check word is missing
-                // or wrong (reason 6); a member record skips the check. The
-                // record is not decoded here, so the login is kept.
+                // or wrong (reason 6); a member record skips the check. Keep
+                // unknown records as guests rather than dropping the link.
                 eprintln!(
                     "[net] {} login credential has no valid guest check ({} bytes); DD would refuse a guest record",
                     c.addr,
@@ -6232,13 +6324,15 @@ mod tests {
         body[21..37].copy_from_slice(&digest);
         body[37..41].copy_from_slice(&(cid ^ 0x3C20_1960).to_le_bytes());
         body[41] = 0x1a;
-        let login = parse_login(&body);
-        assert_eq!(login, LoginCredential { topic: String::new(), computer_id: cid, guest_check: true });
+        let login = parse_login(&body, &[]);
+        assert_eq!(login, LoginCredential {
+            topic: String::new(), computer_id: cid, guest_check: true, account_key: None,
+        });
 
         // The leading cstring is TopicData with one `?`/`#` dropped, never a key.
         let mut with_topic = b"?SomeAdmin\0".to_vec();
         with_topic.extend_from_slice(&body[1..]);
-        let login = parse_login(&with_topic);
+        let login = parse_login(&with_topic, &[]);
         assert_eq!(login.topic, "SomeAdmin");
         assert_eq!(login.computer_id, cid);
 
@@ -6246,14 +6340,67 @@ mod tests {
         let mut short = body.clone();
         short[29..37].fill(0);
         let trimmed: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let login = parse_login(&short);
+        let login = parse_login(&short, &[]);
         assert_eq!(login.computer_id, res_id(trimmed.as_bytes()));
         assert!(!login.guest_check);
 
         // No digest: the CRC of an empty hex, and no guest check.
-        let login = parse_login(b"guest");
+        let login = parse_login(b"guest", &[]);
         assert_eq!(login.computer_id, res_id(b""));
         assert!(!login.guest_check);
+    }
+
+    #[test]
+    fn member_credential_decodes_the_account_key() {
+        // Decrypted 0x001a body from the recorded signed-in client login
+        // (logs/tg-movement.cap.txt, decrypted under K_login 0x1A7318CD).
+        let body = b"\x00\x00\x4d\xa1\xf9\xda\x3b\x1f\x73\x19\x57\x53\x70\x5e\xce\xaa\
+                    \x09\xbc\x09\x6d\x40\x46\x1b\x64\x5c\x00\x66\x79\x7b\x7e\x7f\xbb\
+                    \x8c\x71\xba\x1d\x07\xf9\xd4\xf0\xb1\x10\x0b\x96\x7e\x8a\x40\x16\
+                    \x00\x00\x00\x00\x00";
+        let login = parse_login(body, &[]);
+        assert_eq!(login.account_key.as_deref(), Some("Astelyth"));
+        let mut broken = *body;
+        broken[2] ^= 1;
+        assert_eq!(parse_login(&broken, &[]).account_key, None);
+    }
+
+    #[test]
+    fn member_credential_uses_the_world_domain_cipher() {
+        // Inverse of tfm_decode, for building a client-side record in the test.
+        fn tfm_encode(data: &mut [u8], key: &[u8]) {
+            if key.is_empty() {
+                return;
+            }
+            let mut sum = 0u8;
+            let mut key_idx = 0usize;
+            for i in (0..data.len()).rev() {
+                let plain = data[i];
+                let next_sum = sum.wrapping_add(plain);
+                data[i] = plain.wrapping_add(key[key_idx]).wrapping_add(sum);
+                sum = next_sum;
+                key_idx = if key_idx + 1 < key.len() { key_idx + 1 } else { 0 };
+            }
+        }
+        assert_eq!(login_domain_key(b"abc"), b"ace");
+
+        let name = b"Bob";
+        let mut record = vec![0u8; name.len() + 1 + 7];
+        record[0] = (name.len() + 1) as u8;
+        record[1..1 + name.len()].copy_from_slice(name);
+        let n = record.len();
+        record[n - 2] = record[..n - 2].iter().fold(0u8, |a, &b| a ^ b);
+        record[n - 1] = record[..n - 1].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        tfm_encode(&mut record, &login_domain_key(b"tg.example"));
+        tfm_encode(&mut record, LOGIN_TFM_KEY);
+        let mut body = vec![0, 0]; // empty TopicData, mode 0
+        body.extend_from_slice(&record);
+        body.extend_from_slice(&[0; 6]); // six-byte tail with discriminator 0
+
+        let key = login_domain_key(b"tg.example");
+        assert_eq!(parse_login(&body, &key).account_key.as_deref(), Some("Bob"));
+        assert_eq!(parse_login(&body, b"wrong").account_key, None);
+        assert_eq!(parse_login(&body, &[]).account_key, None);
     }
 
     #[test]

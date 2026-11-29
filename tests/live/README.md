@@ -81,10 +81,11 @@ visible and the NPC moves, arrow keys move the player one tile with a `LIVE:
 moved` line each, the `Where` verb is listed and answers. With two clients,
 each sees the other's mob and its moves.
 
-Keys differ by design: dd.exe logs the client in with the BYOND account the
-pager is signed in to (both clients get that key, and the second connection
-ends the first), while rustyond does not authenticate and makes each
-connection its own `Guest-<id>`.
+Keys are display-only: dd.exe certifies the BYOND account the pager is signed
+in to through the hub, while rustyond decodes the same login record locally and
+uses its account key for `client.key`/`client.ckey` without contacting BYOND.
+Two clients signed in to the same account therefore still end one another;
+guests and undecodable records get their own `Guest-<id>`.
 
 Generated files (`live.dmi`, `live.dmb`, `live.rsc`, screenshots, logs) are not
 committed.

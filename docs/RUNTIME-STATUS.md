@@ -487,12 +487,11 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   `0x0033`/`0x0035` frame, as dd.exe does, so blank radial holders draw and click).
   Nullspace or off-view atoms outside an image holder, remote turfs and image entries
   in ordinary atom `vis_contents` are not sent yet (`docs/NETWORK-TODO.md`).
-- Keys are not authenticated. A machine gets one stable guest key from its computer id,
-  as on dd.exe, and when a second connection uses a ckey rustyond ends the one with the
-  older input with `0x0000` reason 3 as dd.exe does ("Another connection has been made
-  using your login key"), so two DreamSeekers on one machine cannot both stay connected
-  (the live kit gives each client its own key); the initial input tick of a link is
-  unverified.
+- Client keys from mode-0 login records are decoded locally, so signed-in players show
+  their real account ckey, but they are not hub-certified: forged keys, medals, hub bans
+  and the `0x0036` challenge are still unhandled. Guest/failed records get one stable
+  `Guest-<computer id>` key. A second connection with the same key ends the older link
+  with `0x0000` reason 3; the initial input tick of a link is unverified.
 - `world/Reboot()`'s built-in (s2c `0x001e`, recycled links, an in-process DMB reload)
   and `world.Export` are missing; inbound world Topic (`0x0083`) answers number and text
   results only, and what dd.exe sends for other results is not known.

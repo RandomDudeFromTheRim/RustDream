@@ -16,6 +16,8 @@ pub(crate) struct WorldSettings {
     pub(crate) turf: u32,
     pub(crate) area: u32,
     pub(crate) global_initializer: u32,
+    /// String id of `world.domain`, which DD uses as the second login-key cipher.
+    pub(crate) domain: u32,
     pub(crate) name: u32,
     pub(crate) tick_millis: u32,
     /// String id of the compiled `/client/script`, if any.
@@ -42,7 +44,7 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
     let area = r.id(large);
     r.id(large); // world procs
     let global_initializer = r.id(large);
-    r.id(large); // world.domain
+    let domain = r.id(large);
     let name = r.id(large);
     if !large && ver < 0x170 {
         r.id(large);
@@ -141,6 +143,7 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
         turf,
         area,
         global_initializer,
+        domain,
         name,
         tick_millis,
         client_script,
@@ -353,6 +356,8 @@ pub(crate) struct Layout {
     pub(crate) world_mob: u32,
     pub(crate) view_size: (i32, i32),
     pub(crate) world_name: u32,
+    /// String id of `world.domain`, used to decode member login records.
+    pub(crate) world_domain: u32,
     pub(crate) world_turf: u32,
     pub(crate) world_area: u32,
     pub(crate) global_initializer: u32,
@@ -613,6 +618,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         world_mob: world.mob,
         view_size: world.view_size,
         world_name: world.name,
+        world_domain: world.domain,
         world_turf: world.turf,
         world_area: world.area,
         global_initializer: world.global_initializer,
@@ -781,6 +787,7 @@ pub(crate) fn compute_layout_from_offsets(
         world_mob: world.mob,
         view_size: world.view_size,
         world_name: world.name,
+        world_domain: world.domain,
         world_turf: world.turf,
         world_area: world.area,
         global_initializer: world.global_initializer,
@@ -991,7 +998,10 @@ mod tests {
         let end = b.0.len();
         b.u32(0);
         let w = read_world_settings(&b.0, &h, 0, 255, 255);
-        assert_eq!((w.mob, w.turf, w.area, w.global_initializer, w.name), (678, 21746, 22631, 80024, 707));
+        assert_eq!(
+            (w.mob, w.turf, w.area, w.global_initializer, w.domain, w.name),
+            (678, 21746, 22631, 80024, 0xffff, 707)
+        );
         assert_eq!(w.tick_millis, 50);
         assert_eq!(w.client_script, Some(87808));
         assert_eq!(w.view_size, (15, 15));

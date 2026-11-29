@@ -1508,6 +1508,7 @@ fn build_server_config(
     args: &[String],
     listen: &str,
     default_verb_category: ClientVerbCategory,
+    login_domain_key: Vec<u8>,
 ) -> Option<net::server::ServerConfig> {
     let addr = match parse_listen_addr(listen) {
         Some(a) => a,
@@ -1556,6 +1557,7 @@ fn build_server_config(
     );
     config.resources = resources;
     config.motd = option_values(args, "--motd").into_iter().map(str::to_string).collect();
+    config.login_domain_key = login_domain_key;
     Some(config)
 }
 
@@ -3706,8 +3708,16 @@ fn run() {
                     &string_raw,
                     override_list.and_then(|id| lists.get(id as usize).map(Vec::as_slice)),
                 );
-                let Some(mut config) = build_server_config(path, &args, listen, default_verb_category)
-                else { return };
+                // DD derives the second login-record cipher from world.domain's
+                // raw DMB bytes. 0xffff means no domain, so there is no second pass.
+                let login_domain_key = layout.as_ref()
+                    .filter(|l| l.world_domain != 0xffff && l.world_domain != u32::MAX)
+                    .and_then(|l| string_raw.get(l.world_domain as usize))
+                    .map(|domain| net::server::login_domain_key(domain))
+                    .unwrap_or_default();
+                let Some(mut config) = build_server_config(
+                    path, &args, listen, default_verb_category, login_domain_key,
+                ) else { return };
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
                 net::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
