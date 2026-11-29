@@ -68,6 +68,7 @@ Set to any value to enable unless noted.
 | `RUSTYOND_REFCOUNT_COLLAPSE_LOG_LIMIT` | Maximum `[refcount-collapse]` reclamation lines (default 50). |
 | `RUSTYOND_REFCOUNT_GUARD`, `RUSTYOND_REFCOUNT_GUARD_LOG`, `RUSTYOND_REFCOUNT_GUARD_STATS` | Reachability safety net for collapse: skip reachable candidates, and log or time the walk. |
 | `RUSTYOND_REFCOUNT_SETTLE_STATS` | `[refcount-settle]` queue counters: pops, stale entries, root-held deferrals, candidates and kills. |
+| `RUSTYOND_REFCOUNT_EXIT_THRESHOLD` | Minimum queued zero transitions before a large world settles on proc exit (default 4096). `0` disables proc-exit settling; explicit `refcount()`/`del` safe points still settle. |
 | `RUSTYOND_REFCOUNT_AUDIT`, `RUSTYOND_REFCOUNT_AUDIT_EVERY`, `RUSTYOND_REFCOUNT_WATCH`, `RUSTYOND_REFCOUNT_HOLDERS` | Compare maintained counts with the old walk, watch one id, or dump its holders. |
 | `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot), `hud` (every 500 per-client HUD refreshes: mean fingerprint and rebuild time, skips). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |
 | `DM_DEBUG_LAYOUT` | DMB layout parsing: offsets, view size, icon size, map format. |

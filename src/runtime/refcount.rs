@@ -59,6 +59,19 @@ fn collapse_debug() -> bool {
     })
 }
 
+/// Minimum queued zero transitions before a large world settles on proc exit.
+/// Raising it trades peak memory for fewer root scans during boot; `0` disables
+/// proc-exit settling entirely, leaving explicit `refcount()`/`del` safe points.
+fn exit_settle_threshold() -> usize {
+    static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("RUSTYOND_REFCOUNT_EXIT_THRESHOLD")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(4096)
+    })
+}
+
 fn settle_stats() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RUSTYOND_REFCOUNT_SETTLE_STATS").is_some())
@@ -1655,8 +1668,10 @@ impl<'a> Vm<'a> {
         // only here when the queue grows past a bound: an unconditional root
         // scan per return still stalled TG even after native snapshots became
         // maintained counts, without changing what those safe points observe.
-        if self.objects.borrow().len() + self.dmlists.borrow().len() >= 200_000
-            && self.world.ref_counts.borrow().zero_len() < 4096
+        let threshold = exit_settle_threshold();
+        if threshold == 0
+            || (self.objects.borrow().len() + self.dmlists.borrow().len() >= 200_000
+                && self.world.ref_counts.borrow().zero_len() < threshold)
         {
             return;
         }
