@@ -2599,7 +2599,11 @@ pub fn atom_record_body(
             .to_string();
     }
     let icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
-    let icon_state = text_any(vm, object_id, "icon_state");
+    // A runtime `icon_state = null` is a deliberate clear, not a request to
+    // inherit the compiled state. TG does this to hide areas after LateInitialize;
+    // using the fallback resolver here republished their compiled icons on the
+    // 0x00f1 area-binding refresh.
+    let icon_state = text_any_live(vm, object_id, "icon_state");
     let dir = match role {
         AtomRole::OwnMob { dir, .. } => dir,
         _ => number_any(vm, object_id, "dir").unwrap_or(2.0) as u8,
