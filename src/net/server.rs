@@ -312,6 +312,16 @@ pub struct VerbInvocation {
     pub refs: WireRefMap,
 }
 
+/// A decoded c2s 0x003f expansion or 0x0039 list-resolve waiting for the VM.
+#[derive(Clone, Debug)]
+pub struct VerbListInvocation {
+    pub connection: u64,
+    pub self_ref: u32,
+    pub request: VerbListRequest,
+    /// Wire refs this client was sent, mapped back to VM object ids.
+    pub refs: WireRefMap,
+}
+
 /// A decoded c2s mouse command waiting for the VM's `/client` mouse proc.
 #[derive(Clone, Debug)]
 pub struct MouseInvocation {
@@ -1438,6 +1448,10 @@ pub struct Server {
     /// instead of replacing it with a fresh full snapshot after every tick.
     world: Option<WireWorld>,
     verbs: Vec<VerbInvocation>,
+    /// Decoded verb-argument expansions (c2s 0x003f) and resolutions (c2s
+    /// 0x0039), both of which need a VM call before a reply can be sent.
+    verb_expands: Vec<VerbListInvocation>,
+    verb_resolves: Vec<VerbListInvocation>,
     /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
     moves: Vec<MoveIntent>,
     /// Arrival order of `moves` and `verbs` (true: the next verb), so the
@@ -2163,7 +2177,7 @@ impl Server {
         Ok(Self {
             resource_ordinals,
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
-            verbs: Vec::new(), moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(), moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
@@ -2391,6 +2405,16 @@ impl Server {
         out.extend(verbs.map(ClientCommand::Verb));
         out.extend(moves.map(ClientCommand::Move));
         out
+    }
+
+    /// Verb-argument expansion requests (c2s 0x003f) since the previous poll.
+    pub fn take_verb_expands(&mut self) -> Vec<VerbListInvocation> {
+        std::mem::take(&mut self.verb_expands)
+    }
+
+    /// Verb-argument resolution requests (c2s 0x0039) since the previous poll.
+    pub fn take_verb_resolves(&mut self) -> Vec<VerbListInvocation> {
+        std::mem::take(&mut self.verb_resolves)
     }
 
     /// Mouse commands decoded since the previous poll, for the main thread.
@@ -3529,6 +3553,17 @@ impl Server {
                 c.send(typ, body);
             }
         }
+    }
+
+    /// Reply to one c2s request by its stable connection id. Unlike a VM
+    /// outbound this is tied to the socket that asked, even if another client
+    /// was created or removed while the VM evaluated the verb argument.
+    pub fn send_to_connection(&mut self, connection: u64, typ: u16, body: &[u8]) -> bool {
+        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+            return false;
+        };
+        client.send(typ, body);
+        true
     }
 
     /// Drop markers whose move produced no journal record, so a later teleport
@@ -5941,6 +5976,39 @@ impl Server {
                     }
                 }
             }
+            C2S_VERB_EXPAND | C2S_LIST_RESOLVE => {
+                if let Some(request) = parse_verb_list_request(body) {
+                    let mut wanted: Vec<(u8, u32)> = Vec::new();
+                    if Table::for_input_kind(request.src_kind).is_some() {
+                        wanted.push((request.src_kind, request.src_ref));
+                    }
+                    for arg in &request.args {
+                        if let VerbArg::Atom { kind, ref_id, .. } = arg
+                            && Table::for_input_kind(*kind).is_some()
+                        {
+                            wanted.push((*kind, *ref_id));
+                        }
+                    }
+                    let refs = self.client_ref_map(idx, &wanted);
+                    if wire_log_enabled() {
+                        self.clients[idx].log(format!(
+                            "verb list type=0x{typ:04x} filter={} mask={:#x} text={:?}",
+                            request.filter, request.type_mask, request.text
+                        ));
+                    }
+                    let invocation = VerbListInvocation {
+                        connection: self.clients[idx].conn_id,
+                        self_ref: self.clients[idx].self_rec.reference,
+                        request,
+                        refs,
+                    };
+                    if typ == C2S_VERB_EXPAND {
+                        self.verb_expands.push(invocation);
+                    } else {
+                        self.verb_resolves.push(invocation);
+                    }
+                }
+            }
             C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
             C2S_STAT_TAB => {
                 // [u16 index][u8 token][name\0]: the player picked a stat tab.
@@ -7870,6 +7938,61 @@ mod tests {
         assert_eq!(body[0], 0x0d, "an image is named by ref type 0x0d");
         assert_eq!(&body[1..5], &23u32.to_le_bytes());
         assert_eq!(&body[5..7], &0u16.to_le_bytes());
+    }
+
+    #[test]
+    fn verb_expansion_and_resolve_frames_reach_the_vm_queues() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        let connection = server.clients[0].conn_id;
+
+        // The real 0x0a40 shape for TG's Jump To Area: filter 0x000a, area
+        // mask 0x100, own-mob src, no prior args, typed/picked text.
+        let mut body = 0x0au16.to_le_bytes().to_vec();
+        body.extend_from_slice(&0x100u32.to_le_bytes());
+        body.push(0x02);
+        body.extend_from_slice(&0x29u32.to_le_bytes());
+        body.push(0);
+        body.extend_from_slice(b"AI-Upload-Area\0");
+
+        client.send(&mut server, C2S_VERB_EXPAND, &body);
+        let expands = server.take_verb_expands();
+        assert_eq!(expands.len(), 1);
+        assert_eq!(expands[0].connection, connection);
+        assert_eq!(expands[0].request.filter, 0x0a);
+        assert_eq!(expands[0].request.type_mask, 0x100);
+        assert_eq!((expands[0].request.src_kind, expands[0].request.src_ref), (2, 0x29));
+        assert_eq!(expands[0].request.text, "AI-Upload-Area");
+        assert!(server.take_verb_resolves().is_empty());
+
+        client.send(&mut server, C2S_LIST_RESOLVE, &body);
+        let resolves = server.take_verb_resolves();
+        assert_eq!(resolves.len(), 1);
+        assert_eq!(resolves[0].connection, connection);
+        assert_eq!(resolves[0].request.text, "AI-Upload-Area");
+        assert!(server.take_verb_expands().is_empty());
+
+        // The VM-side answer must go back to the connection that asked, by
+        // stable connection id rather than the VM client currently bound to it.
+        let choices = vec!["AI-Upload-Area".to_owned()];
+        let expected = input_choices(&choices);
+        assert!(server.send_to_connection(connection, S2C_INPUT_CHOICES, &expected));
+        server.poll(Duration::ZERO).unwrap();
+        let frames = client.read_until(S2C_INPUT_CHOICES);
+        assert_eq!(frames.last().unwrap(), &(S2C_INPUT_CHOICES, expected));
+
+        let expected = input_resolved(0x04, 0x2a);
+        assert!(server.send_to_connection(connection, S2C_INPUT_RESOLVED, &expected));
+        server.poll(Duration::ZERO).unwrap();
+        let frames = client.read_until(S2C_INPUT_RESOLVED);
+        assert_eq!(frames.last().unwrap(), &(S2C_INPUT_RESOLVED, expected));
+        assert!(!server.send_to_connection(connection + 1, S2C_INPUT_RESOLVED, &[]));
+
+        // A truncated request is ignored instead of reaching the VM.
+        client.send(&mut server, C2S_VERB_EXPAND, b"short");
+        assert!(server.take_verb_expands().is_empty());
     }
 
     #[test]

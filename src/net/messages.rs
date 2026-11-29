@@ -79,6 +79,12 @@ pub const C2S_CERT_ANSWER: u16 = 0x0036;
 /// Answered with `S2C_INPUT_RESOLVED`; turfs use it because they have no atom
 /// table ref and are named to the client by cell id.
 pub const C2S_ATOM_ARG_RESOLVE: u16 = 0x002d;
+/// Verb-argument expansion: ask the server to evaluate a verb's `in <list>`
+/// argproc and return the names the client may pick from.
+pub const C2S_VERB_EXPAND: u16 = 0x003f;
+/// Verb-argument resolution: ask which value in that list a typed/picked name
+/// means. Uses the same request body as `C2S_VERB_EXPAND`.
+pub const C2S_LIST_RESOLVE: u16 = 0x0039;
 pub const C2S_INPUT_RESOLVE: u16 = 0x0063;
 pub const C2S_INPUT_EXPAND: u16 = 0x0064;
 pub const C2S_RESDECLARE: u16 = 0x003c;
@@ -756,6 +762,187 @@ pub fn file_push_blocked(name: &str) -> bool {
     [".exe", ".cab", ".jar", ".com", ".cmd", ".bat"].iter().any(|e| lower.ends_with(e))
 }
 
+/// A name in a c2s 0x003f expansion reply. DD's name builder only escapes a
+/// leading quote or backslash; the client does the full `listPickText`
+/// transformation when the user picks a row.
+pub fn verb_choice_text(name: &str) -> String {
+    if name.starts_with(['\\', '\'', '"']) {
+        format!("\\{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The text stock DreamSeeker sends back in c2s 0x0039 for a picked expansion
+/// choice: DM-escape it and write spaces as `-`, with no trailing space.
+#[cfg(test)]
+pub fn verb_pick_text(choice: &str) -> String {
+    let escaped: String = choice.chars().filter(|&c| c != '\r').flat_map(|c| {
+        if c == '\t' {
+            "\\t".chars().collect::<Vec<_>>()
+        } else if c == '\n' {
+            "\\n".chars().collect::<Vec<_>>()
+        } else if c == '\\' || c == '"' || c == '\'' {
+            vec!['\\', c]
+        } else {
+            vec![c]
+        }
+    }).collect();
+    escaped.replace(' ', "-")
+}
+
+/// BYOND's `FullWordsEquiv` for the delimiters that matter to verb names: an
+/// exact case-insensitive match, then word-by-word with `-`, space, tab,
+/// newline, `.` and backslash escapes treated as equivalent separators.
+/// Returns the byte offset in `phrase` just after a full-word match, like
+/// BYOND's `FullWordsEquiv` returning a cursor into the phrase. The caller
+/// decides whether a partial match is enough.
+fn full_words_equiv(word: &str, phrase: &str) -> Option<usize> {
+    if word.eq_ignore_ascii_case(phrase) {
+        return Some(phrase.len());
+    }
+    let w = word.as_bytes();
+    let p = phrase.as_bytes();
+    let mut i = 0;
+    let mut j = 0;
+    loop {
+        let wi = i;
+        while i < w.len() && !matches!(w[i], b' ' | b'\t' | b'\n' | b'.' | b'-' | b'\\') {
+            i += 1;
+        }
+        let seg = &word[wi..i];
+        let pj = j;
+        while j < p.len() && !matches!(p[j], b' ' | b'\t' | b'\n' | b'.' | b'-' | b'\\') {
+            j += 1;
+        }
+        if p[pj..j].len() < seg.len()
+            || !p[pj..pj + seg.len()].eq_ignore_ascii_case(seg.as_bytes())
+        {
+            return None;
+        }
+        j = pj + seg.len();
+        let Some(sep) = w.get(i).copied() else { return Some(j) };
+        let Some(psep) = p.get(j).copied() else { return None };
+        match sep {
+            b'\\' => {
+                let Some(esc) = w.get(i + 1).copied() else { return Some(j) };
+                let want = match esc {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    other => other,
+                };
+                if psep != want {
+                    return None;
+                }
+                i += 2;
+                j += 1;
+            }
+            b'-' => {
+                if psep != b'-' && psep != b' ' {
+                    return None;
+                }
+                i += 1;
+                j += 1;
+            }
+            b' ' | b'\t' | b'\n' => {
+                if !matches!(psep, b' ' | b'\t' | b'\n' | b'-') {
+                    return None;
+                }
+                i += 1;
+                j += 1;
+            }
+            b'.' => {
+                // A numeric dot suffix is a ref index, not part of the name.
+                if psep != b'.' {
+                    return None;
+                }
+                let digits = w[i + 1..].iter().take_while(|&&b| b.is_ascii_digit()).count();
+                i += 1 + digits;
+                j = (j + 1 + digits).min(p.len());
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// One whitespace-delimited word of a name, using the same quote and backslash
+/// rules as BYOND's word scanner (`FUN_1024c310`). Returns the start and end of
+/// the next word, or `None` at the end of the text.
+fn next_word(text: &str, mut at: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    if at == bytes.len() {
+        return None;
+    }
+    let start = at;
+    if matches!(bytes[at], b'\'' | b'"') {
+        let quote = bytes[at];
+        at += 1;
+        while at < bytes.len() {
+            if bytes[at] == b'\\' && at + 1 < bytes.len() {
+                at += 2;
+            } else if bytes[at] == quote {
+                return Some((at + 1, at + 1));
+            } else {
+                at += 1;
+            }
+        }
+        return Some((start, bytes.len()));
+    }
+    while at < bytes.len() {
+        if bytes[at] == b'\\' && at + 1 < bytes.len() {
+            at += 2;
+        } else if bytes[at].is_ascii_whitespace() {
+            break;
+        } else {
+            at += 1;
+        }
+    }
+    Some((start, at))
+}
+
+/// BYOND's `WordsEqual`: a typed word names a phrase if `FullWordsEquiv`
+/// consumes the whole phrase from its start or from one of its later words.
+pub fn words_equal(word: &str, phrase: &str) -> bool {
+    let bytes = phrase.as_bytes();
+    let mut at = 0;
+    while let Some((start, end)) = next_word(phrase, at) {
+        if full_words_equiv(word, &phrase[start..]) == Some(bytes.len() - start) {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
+/// Expansion filters its list by whether the typed text contains the name as a
+/// whole word. An empty typed string therefore offers every name.
+pub fn contains_full_word(word: &str, text: &str) -> bool {
+    let mut at = 0;
+    while let Some((start, end)) = next_word(text, at) {
+        if full_words_equiv(word, &text[start..]).is_some() {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
+/// The inverse of `verb_choice_text`: DD escapes only a leading `\`, `'`, or
+/// `"` in a choice, and the client removes that one backslash before showing it.
+pub fn unescape_verb_text(raw: &str) -> &str {
+    if raw.starts_with('\\') && raw.len() > 1 { &raw[1..] } else { raw }
+}
+
+/// DD appends the typed/picked text to an argproc's arguments only when the
+/// proc's declared argument count is exactly the prior arguments plus one.
+pub fn verb_argproc_wants_text(declared: usize, prior: usize) -> bool {
+    declared == prior + 1
+}
+
 /// A choice as stock DreamSeeker names it to the server in c2s 0x0063:
 /// DM-escape the text, write spaces as `-`, and append one trailing space.
 pub fn input_choice_text(choice: &str) -> String {
@@ -985,6 +1172,48 @@ pub enum VerbArg {
     Atom { kind: u8, ref_id: u32, x: u16, y: u16 },
 }
 
+fn read_verb_arg(r: &mut Reader<'_>) -> Option<VerbArg> {
+    Some(match read_mouse_value(r)? {
+        MouseValue::Text(text) => VerbArg::Text(text),
+        MouseValue::Number(number) => VerbArg::Number(number),
+        MouseValue::Atom { kind, ref_id, x, y } => VerbArg::Atom { kind, ref_id, x, y },
+    })
+}
+
+/// One c2s 0x003f (VerbExpansion) or 0x0039 (ListResolve) request. Both carry
+/// the argument's argproc ordinal and type mask, the verb's real src, the
+/// arguments already supplied, and the text typed/picked for this argument.
+/// DD's `0x003f` handler validates the ordinal against the DMB argproc table;
+/// `0x0039` uses the same layout with the choice text in place of the empty
+/// expansion text.
+#[derive(Clone, Debug)]
+pub struct VerbListRequest {
+    pub filter: u16,
+    pub type_mask: u32,
+    pub src_kind: u8,
+    pub src_ref: u32,
+    pub args: Vec<VerbArg>,
+    pub text: String,
+}
+
+pub fn parse_verb_list_request(body: &[u8]) -> Option<VerbListRequest> {
+    let mut r = Reader::new(body);
+    let filter = r.u16le()?;
+    let type_mask = r.u32le()?;
+    let src_kind = r.u8()?;
+    let src_ref = r.u32le()?;
+    let argc = r.u8()? as usize;
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        args.push(read_verb_arg(&mut r)?);
+    }
+    let text = r.cstr_lossy()?;
+    if !r.is_empty() {
+        return None;
+    }
+    Some(VerbListRequest { filter, type_mask, src_kind, src_ref, args, text })
+}
+
 /// c2s 0x0002 unified input. The verb shape sent by stock DreamSeeker 516 is
 /// `[02 00][id][src kind u8][src ref u32][argc u8][args...]`, the id 4 bytes
 /// in a wide-id world and 2 otherwise (the handshake's wide flag; a dd.exe
@@ -1172,11 +1401,7 @@ pub fn parse_input(body: &[u8], wide: bool) -> Option<InputCommand> {
                 // [0] is an atom ref, whose kind is a second byte. Reading the
                 // tag as the kind shifts every following byte by one and turns
                 // a valid obj ref into null on the VM side.
-                args.push(match read_mouse_value(&mut r)? {
-                    MouseValue::Text(text) => VerbArg::Text(text),
-                    MouseValue::Number(number) => VerbArg::Number(number),
-                    MouseValue::Atom { kind, ref_id, x, y } => VerbArg::Atom { kind, ref_id, x, y },
-                });
+                args.push(read_verb_arg(&mut r)?);
             }
             Some(InputCommand::Verb { id, src_kind, src_ref, args })
         }
@@ -1936,5 +2161,70 @@ mod tests {
         drag[2] = 0x93;
         let Some(InputCommand::MouseExt(c)) = parse_input(&drag, true) else { panic!("not parsed") };
         assert_eq!(c.proc_name(), Some("MouseDrag"));
+    }
+
+    #[test]
+    fn verb_list_request_layout() {
+        // 0x0a40: filter 0x000a, area mask 0x100, src mob ref 0x29, no prior
+        // arguments, typed text. The resolve frame uses the same prefix.
+        let mut body = 0x0au16.to_le_bytes().to_vec();
+        body.extend_from_slice(&0x100u32.to_le_bytes());
+        body.push(0x02);
+        body.extend_from_slice(&0x29u32.to_le_bytes());
+        body.push(0);
+        body.extend_from_slice(b"AI-Upload-Area\0");
+        let req = parse_verb_list_request(&body).unwrap();
+        assert_eq!(req.filter, 0x0a);
+        assert_eq!(req.type_mask, 0x100);
+        assert_eq!((req.src_kind, req.src_ref), (2, 0x29));
+        assert!(req.args.is_empty());
+        assert_eq!(req.text, "AI-Upload-Area");
+        // One tagged prior argument: text, then the picked choice.
+        let mut prior = body[..12].to_vec();
+        prior[11] = 1;
+        prior.push(2);
+        prior.extend_from_slice(b"Admin\0");
+        prior.extend_from_slice(b"AI-Upload-Area\0");
+        let prior = parse_verb_list_request(&prior).unwrap();
+        assert_eq!(prior.args.len(), 1);
+        assert!(matches!(&prior.args[0], VerbArg::Text(t) if t == "Admin"));
+        assert_eq!(prior.text, "AI-Upload-Area");
+        body.push(0);
+        assert!(parse_verb_list_request(&body).is_none());
+    }
+
+    #[test]
+    fn verb_choice_and_pick_text() {
+        assert_eq!(verb_choice_text("Assistant"), "Assistant");
+        assert_eq!(verb_choice_text("'quoted"), "\\'quoted");
+        assert_eq!(verb_choice_text("\\slash"), "\\\\slash");
+        assert_eq!(unescape_verb_text("\\'quoted"), "'quoted");
+        assert_eq!(verb_pick_text("AI Upload Area"), "AI-Upload-Area");
+        assert_eq!(verb_pick_text("Captain's Office"), "Captain\\'s-Office");
+        assert_eq!(verb_pick_text("a\tb\r\nc"), "a\\tb\\nc");
+        assert_eq!(input_choices(&["A".into(), "B".into()]), [2, 0, b'A', 0, b'B', 0]);
+        assert_eq!(input_resolved(4, 0x2a), [4, 0x2a, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn verb_word_matching() {
+        // WordsEqual requires FullWordsEquiv to consume the rest of the phrase
+        // from one of its word starts: a single middle word is not enough.
+        assert!(!words_equal("Upload", "AI Upload Area"));
+        assert!(words_equal("AI Upload Area", "AI Upload Area"));
+        assert!(words_equal("AI-Upload-Area", "AI Upload Area"));
+        assert!(words_equal("area", "AI Upload Area"));
+        assert!(words_equal("Upload Area", "AI Upload Area"));
+        assert!(!words_equal("AI", "AI Upload Area"));
+        assert!(contains_full_word("", "AI Upload Area"));
+        assert!(contains_full_word("Upload", "AI Upload Area"));
+        assert!(contains_full_word("upload-area", "AI Upload Area"));
+        // Expansion's filter only needs any FullWordsEquiv cursor, so a typed
+        // prefix still offers the name; resolution above is the strict check.
+        assert!(contains_full_word("Up", "AI Upload Area"));
+        assert!(!contains_full_word("Zulu", "AI Upload Area"));
+        assert!(verb_argproc_wants_text(1, 0));
+        assert!(!verb_argproc_wants_text(0, 0));
+        assert!(!verb_argproc_wants_text(2, 0));
     }
 }

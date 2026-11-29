@@ -415,6 +415,15 @@ fn wire_atom_val(
             .map(Val::object)
             .unwrap_or(Val::null());
     }
+    if kind == 4 {
+        // An area resolved by a runtime list is named by its VM object id
+        // (NetRef_EncodeTypeId's wire type 4), not by an atom-table ref.
+        let class = vm.objects.borrow().get(ref_id as usize).map(|slot| slot.class_id);
+        let area = class.is_some_and(|class| {
+            vm.class_paths.get(class as usize).is_some_and(|path| class_type_tag(path) == 0x0B)
+        });
+        return if area { Val::object(ref_id) } else { Val::null() };
+    }
     let Some(table) = net::ids::Table::for_input_kind(kind) else { return Val::null() };
     match refs.get(&(table, ref_id)) {
         Some(&object_id) if vm.objects.borrow().get(object_id as usize).is_some() => Val::object(object_id),
@@ -884,6 +893,168 @@ fn dispatch_verbs(
         match vm.call_as(run, args, 0, src, player) {
             Ok(_) => {}
             Err(error) => eprintln!("[verb] {path} error: {error}"),
+        }
+    }
+}
+
+/// A list value as c2s DMValue `(kind, value)`, following DD's
+/// `NetRef_EncodeTypeId`. The client sends exactly this pair inside the final
+/// c2s 0x0002 verb frame after a 0x0039 resolution.
+fn dm_wire_ref(vm: &Vm<'_>, value: Val) -> (u8, u32) {
+    match value.tag {
+        0x00 => (0x00, 0x0000_ffff),
+        0x29 => {
+            let class = vm.objects.borrow().get(value.data as usize).map(|slot| slot.class_id);
+            let type_tag = class.and_then(|class| vm.class_paths.get(class as usize))
+                .map_or(0, |path| class_type_tag(path));
+            match type_tag {
+                0x08 => (0x02, value.data),
+                0x09 => (0x01, value.data),
+                0x0A => (0x07, value.data),
+                0x0B => (0x04, value.data),
+                _ => (0x09, (0x29u32 << 24) | value.data),
+            }
+        }
+        0x2A => (0x0A, value.data),
+        tag => (0x09, (tag as u32) << 24 | value.data),
+    }
+}
+
+/// Which DMB list entries the argproc's type mask lets this client choose.
+fn verb_type_mask_accepts(vm: &Vm<'_>, mask: u32, value: Val) -> bool {
+    use runtime::ticker::arg_type;
+    if mask == 0 || mask & arg_type::ANYTHING != 0 {
+        return true;
+    }
+    let bit = match value.tag {
+        0x00 => arg_type::NULL,
+        0x06 => arg_type::TEXT | arg_type::MESSAGE,
+        0x2A => arg_type::NUM,
+        0x29 => {
+            let class = vm.objects.borrow().get(value.data as usize).map(|slot| slot.class_id);
+            class.and_then(|class| vm.class_paths.get(class as usize))
+                .map_or(0, |path| match class_type_tag(path) {
+                    0x08 => arg_type::MOB,
+                    0x09 => arg_type::OBJ,
+                    0x0A => arg_type::TURF,
+                    0x0B => arg_type::AREA,
+                    _ => 0,
+                })
+        }
+        _ => 0,
+    };
+    bit != 0 && mask & bit != 0
+}
+
+fn verb_list_value(vm: &Vm<'_>, arg: &net::messages::VerbArg, link_z: Option<u16>, refs: &net::wire::WireRefMap) -> Val {
+    match arg {
+        net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
+        net::messages::VerbArg::Number(number) => Val::num(*number),
+        net::messages::VerbArg::Atom { kind, ref_id, x, y } => {
+            wire_atom_val(vm, *kind, *ref_id, *x, *y, link_z, refs)
+        }
+    }
+}
+
+/// Evaluate the argproc named by a 0x003f/0x0039 `Filter`. DD appends the
+/// request's text as one more DM string only when that is the proc's next
+/// declared argument (`GetArgList`); otherwise it calls the proc with just the
+/// arguments the client already supplied.
+fn call_verb_argproc(
+    vm: &Vm<'_>,
+    invocation: &net::server::VerbListInvocation,
+    src: Val,
+    player: Val,
+    link_z: Option<u16>,
+) -> Option<Val> {
+    use net::messages::{unescape_verb_text, verb_argproc_wants_text};
+    let request = &invocation.request;
+    let proc_id = *vm.argprocs.get(request.filter as usize)? as usize;
+    let mut args: Vec<Val> = request.args.iter()
+        .map(|arg| verb_list_value(vm, arg, link_z, &invocation.refs))
+        .collect();
+    let declared = vm.procs.get(proc_id)
+        .and_then(|info| vm.lists.get(info.args))
+        .map_or(0, |words| words.len() / 4);
+    if verb_argproc_wants_text(declared, request.args.len()) {
+        let text = unescape_verb_text(&request.text).to_owned();
+        args.push(Val { tag: 0x06, data: vm.alloc_string(text) });
+    }
+    vm.call_as(proc_id, args, 0, src, player).ok()
+}
+
+fn verb_list_items(vm: &Vm<'_>, value: Val) -> Vec<Val> {
+    if value.tag == 0x28 { vm.lists().items(value.data) } else { vec![value] }
+}
+
+fn verb_choice_name(vm: &Vm<'_>, value: Val) -> String {
+    strip_text_markers(&vm.render_val(&value)).into_owned()
+}
+
+/// Answer c2s 0x003f with the names in the argproc's filtered list, and c2s
+/// 0x0039 with the list value the typed or picked name resolves to. Both run
+/// on the VM tick because the list can be any DM expression.
+fn dispatch_verb_list_requests(
+    vm: &Vm<'_>,
+    expands: Vec<net::server::VerbListInvocation>,
+    resolves: Vec<net::server::VerbListInvocation>,
+    server: &mut net::server::Server,
+) {
+    use net::messages::{contains_full_word, input_choices, input_resolved, verb_choice_text, words_equal, S2C_INPUT_CHOICES, S2C_INPUT_RESOLVED};
+    for (invocation, resolving) in expands.into_iter().map(|i| (i, false))
+        .chain(resolves.into_iter().map(|i| (i, true)))
+    {
+        let Some(client_id) = server.vm_client_for(invocation.connection) else {
+            eprintln!("[verb-list] connection={} has no VM client", invocation.connection);
+            continue;
+        };
+        let client = Val::object(client_id);
+        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+            .unwrap_or(Val::null());
+        let link_z = link_avatar_z(vm, client);
+        let src = verb_ref_val(
+            vm,
+            invocation.request.src_kind,
+            invocation.request.src_ref,
+            invocation.self_ref,
+            link_z,
+            client,
+            &invocation.refs,
+        );
+        let Some(list) = call_verb_argproc(vm, &invocation, src, player, link_z) else {
+            let body = if resolving { input_resolved(0, 0xffff) } else { input_choices(&[]) };
+            let typ = if resolving { S2C_INPUT_RESOLVED } else { S2C_INPUT_CHOICES };
+            server.send_to_connection(invocation.connection, typ, &body);
+            continue;
+        };
+        let items = verb_list_items(vm, list);
+        if resolving {
+            let found = items.into_iter()
+                .find(|&value| verb_type_mask_accepts(vm, invocation.request.type_mask, value)
+                    && words_equal(&invocation.request.text, &verb_choice_name(vm, value)));
+            let (kind, value) = found.map_or((0, 0xffff), |value| dm_wire_ref(vm, value));
+            server.send_to_connection(
+                invocation.connection,
+                S2C_INPUT_RESOLVED,
+                &input_resolved(kind, value),
+            );
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            let mut choices = Vec::new();
+            for value in items {
+                if !verb_type_mask_accepts(vm, invocation.request.type_mask, value) {
+                    continue;
+                }
+                let name = verb_choice_name(vm, value);
+                if seen.insert(name.clone()) && contains_full_word(&invocation.request.text, &name) {
+                    choices.push(verb_choice_text(&name));
+                }
+            }
+            server.send_to_connection(
+                invocation.connection,
+                S2C_INPUT_CHOICES,
+                &input_choices(&choices),
+            );
         }
     }
 }
@@ -2116,6 +2287,7 @@ fn run() {
         .unwrap_or_default();
     let mut proc_infos: Vec<ProcInfo> = Vec::new();
     let mut proc_paths: Vec<String> = Vec::new();
+    let argprocs: Vec<u32> = layout.as_ref().map(|l| l.argprocs.clone()).unwrap_or_default();
 
     let mut lr = Reader::new(&data, lists_off);
     let list_count = lr.id(h.large);
@@ -3515,6 +3687,7 @@ fn run() {
             mob_vision: mob_vision_rc.clone(),
             lists: &lists,
             procs: &proc_infos,
+            argprocs: &argprocs,
             proc_refs: RefCell::new(Vec::new()),
             len_id: strings
                 .iter()
@@ -4011,6 +4184,20 @@ fn run() {
                         sync_client_views(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
+                    // A verb's `in <list>` argument asks the server to expand or
+                    // resolve its list while the client is still building the
+                    // command. The list is DM code, so evaluate it here on the
+                    // VM tick and send the answer to the connection that asked.
+                    let expands = server.take_verb_expands();
+                    let resolves = server.take_verb_resolves();
+                    if !expands.is_empty() || !resolves.is_empty() {
+                        dispatch_verb_list_requests(&vm, expands, resolves, &mut server);
+                        vm.drain();
+                        refresh_client_huds(&vm, &mut server, &wire_resources);
+                        flush_map_mutations(&mut server, &vm, &wire_resources);
+                        flush_outbound(&mut server, &vm);
+                        flush_verb_updates(&mut server, &vm);
+                    }
                     // Movement keys and verbs are commands: one regular command
                     // per client per tick, `set instant` verbs any time, each
                     // client's in the order it sent them. Commands that arrived
@@ -4210,6 +4397,7 @@ fn run() {
             mob_vision: mob_vision_rc.clone(),
             lists: &lists,
             procs: &proc_infos,
+            argprocs: &argprocs,
             proc_refs: RefCell::new(Vec::new()),
             len_id: strings
                 .iter()

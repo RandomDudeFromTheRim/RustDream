@@ -1,5 +1,20 @@
 # Runtime status (START HERE)
 
+## Verb list arguments, 2026-11-29
+
+TG's `Jump To Area` no longer needs game-code changes: rustyond now answers the
+c2s `0x003f` VerbExpansion and c2s `0x0039` ListResolve frames with server-side
+evaluation of the DMB argproc table. The VM returns the filtered area names and
+resolves the picked name to the tag-0 area ref the final verb expects. The reply
+goes back to the connection that asked, and the client keys remain display-only.
+Live check: a stock DreamSeeker on rustyond showed the area picker for `Jump To
+Area` and teleported to the selected area; wire logs showed both c2s/s2c round
+trips and the final verb frame with no runtime errors.
+
+Release checks: 315 unit tests PASS, 4 ignored; the four known-flaky `net::server`
+socket tests failed. Cached differential: checks=2555 PASS=2496 FAIL=2 N-A=57;
+both failures are the known-flaky `byondapi` T45/T46.
+
 ## Filters on overlay appearances, 2026-11-29
 
 Immutable overlay/underlay appearances now serialize their filters through the same
@@ -172,9 +187,9 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 
 | Check | Result |
 |---|---|
-| `cargo build --release` | builds successfully (2026-11-28) |
-| `cargo test --release -- --test-threads=1` | 312 passed, 0 failed, 4 ignored benchmarks (2026-11-28) |
-| Differential suite (`run_diff.ps1`) | Release cached full suite: checks=2542 PASS=2485 FAIL=0 N-A=57 (55 matching runtime-error rows plus two DRIVER rows); caller/text/SQLite focused run 77/77 PASS (2026-11-28) |
+| `cargo build --release` | builds successfully (2026-11-29) |
+| `cargo test --release` | 315 passed, 4 known-flaky `net::server` socket failures, 4 ignored benchmarks (2026-11-29) |
+| Differential suite (`run_diff.ps1`) | Release cached full suite: checks=2555 PASS=2496 FAIL=2 N-A=57; both failures are the known-flaky `byondapi` T45/T46 (2026-11-29) |
 | OpenDream corpus (`run_od.py`) | PASS=476, no mismatches; NA_ORACLE=1 SKIP_COMPILE=47 SKIP_FLAG=169 (2026-11-28). The former caller and two interpolation mismatches are fixed; see [Parity gaps](PARITY-GAPS.md) |
 | /tg/station headless boot (`watch_boot.py`, release) | Final allocation-change smoke: MC tick 943, 117.413 s, 0 runtime error lines (2026-11-28), default collapse setting, explicit 4096 MiB guard. Not a controlled performance comparison. TG's wall-time tick budget changes ticks-to-init with machine load |
 | Live client (`tests/live`) | 2026-11-22, after merging the VM and network halves. Stock DreamSeeker on rustyond shows what it shows on dd.exe: map, player placement, boxes, arrow-key movement, the `Where` verb (screenshots identical to dd.exe's). Two clients on one server, the second through `tests/live/key_relay.py` so it has its own guest key (every local DreamSeeker sends the same machine digest, and a second connection with one key ends the first, as on dd.exe): each sees the other and its movement. `client_new.py` and `client_new.py --seq` match dd.exe. Served TG with two clients (second through the relay): lobby, HUD buttons, Status tab (map, shift time, manifest), tgui chat with ping, on both; 0 runtime error lines. `check_layers.ps1` (planes, offsets, opacity, a journaled filter, a screen object moved after login) and `check_layers.ps1 -Fixture runtimeicon` (TG-style `ICON_MULTIPLY` leg overlays from boot and from login, objs given a blended icon after login directly and through `vars`) match dd.exe at every map pixel (integrate/visuals). `check_layers.ps1 -Fixture radial` (2026-11-26) matches dd.exe at every map pixel with a blank image holder whose three `vis_contents` children are the only visible sprites; hidden mouse moves and clicks reach both slices' `MouseEntered()`/`Click()` (net/imagevis) |

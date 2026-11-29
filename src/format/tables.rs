@@ -88,7 +88,7 @@ pub(crate) fn parse_vars(data: &[u8], vgen: u32, lhs: u32, large: bool, off: usi
     Some((r.p, n))
 }
 
-pub(crate) fn parse_sb7(data: &[u8], large: bool, off: usize) -> Option<(usize, usize)> {
+pub(crate) fn parse_sb7(data: &[u8], large: bool, off: usize) -> Option<(usize, usize, Vec<u32>)> {
     if off + 2 > data.len() {
         return None;
     }
@@ -97,13 +97,20 @@ pub(crate) fn parse_sb7(data: &[u8], large: bool, off: usize) -> Option<(usize, 
     if n > 1_000_000 {
         return None;
     }
+    // The entries are the DMB's verb-argument procs, indexed by the `Filter`
+    // word of a c2s 0x003f / 0x0039 request. Keep the ids: the runtime needs
+    // them to evaluate the list for an `in <expr>` verb argument.
+    let mut ids = Vec::with_capacity(n.min(65536));
+    let width = if large { 4 } else { 2 };
     for _ in 0..n {
-        r.id(large);
-        if r.p > data.len() {
+        // `Reader` clamps a short read to zero, so check the width before it:
+        // a truncated table must not be mistaken for a table of zero ids.
+        if r.p + width > data.len() {
             return None;
         }
+        ids.push(r.id(large));
     }
-    Some((r.p, n))
+    Some((r.p, n, ids))
 }
 
 pub(crate) fn parse_instances(data: &[u8], large: bool, off: usize) -> Option<(usize, usize)> {
@@ -136,7 +143,7 @@ pub(crate) fn discover(data: &[u8], h: &Header) -> Option<(usize, usize, usize, 
         let Some((lend, ln)) = parse_lists(data, h.large, off) else { continue };
         let Some((pend, pn)) = parse_procs(data, h.vgen, h.large, lend, ln) else { continue };
         let Some((vend, vn)) = parse_vars(data, h.vgen, h.lhs, h.large, pend) else { continue };
-        let Some((send, _)) = parse_sb7(data, h.large, vend) else { continue };
+        let Some((send, _, _)) = parse_sb7(data, h.large, vend) else { continue };
         let Some((iend, inn)) = parse_instances(data, h.large, send) else { continue };
         let rem = data.len().saturating_sub(iend);
         if pn > 0 && vn > 0 && inn > 0 && ln >= pn && rem >= 8 && rem < 1 << 16 && rem < best_rem {
@@ -361,7 +368,7 @@ pub(crate) fn discover_by_strings(data: &[u8], h: &Header) -> Option<(usize, usi
             continue;
         };
         eprintln!("    vars ok vn={vn} end=0x{vend:x}");
-        let Some((send, _)) = parse_sb7(data, h.large, vend) else {
+        let Some((send, _, _)) = parse_sb7(data, h.large, vend) else {
             eprintln!("    sb7 failed @0x{vend:x}");
             continue;
         };
@@ -381,5 +388,24 @@ pub(crate) fn discover_by_strings(data: &[u8], h: &Header) -> Option<(usize, usi
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sb7_keeps_argproc_ids() {
+        // A narrow-id table: count, then three proc ids. The filter word of a
+        // c2s 0x003f/0x0039 request indexes this vector.
+        let data = [3, 0, 0x0a, 0, 0xff, 0x01, 0x2c, 0];
+        assert_eq!(parse_sb7(&data, false, 0), Some((8, 3, vec![0x0a, 0x1ff, 0x2c])));
+
+        let data = [2, 0, 0, 0, 0x0a, 0, 0, 0, 0x14, 0, 0, 0];
+        assert_eq!(parse_sb7(&data, true, 0), Some((12, 2, vec![0x0a, 0x14])));
+
+        // A count that runs past the table is not a valid argproc table.
+        assert_eq!(parse_sb7(&[2, 0, 0x0a, 0], false, 0), None);
+    }
 }
 

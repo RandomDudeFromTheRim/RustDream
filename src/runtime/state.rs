@@ -2466,6 +2466,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) mob_vision: Rc<Vec<Option<MobVision>>>,
     pub(crate) lists: &'a [Vec<u32>],
     pub(crate) procs: &'a [ProcInfo],
+    /// DMB verb-argument proc ids, indexed by a c2s 0x003f / 0x0039 `Filter`.
+    pub(crate) argprocs: &'a [u32],
     pub(crate) proc_refs: RefCell<Vec<std::rc::Weak<super::proc_refs::ProcRef>>>,
     /// Interned string id of `len` (built-in list length var).
     pub(crate) len_id: u32,

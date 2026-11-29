@@ -349,6 +349,8 @@ pub(crate) struct Layout {
     pub(crate) procs: usize,
     pub(crate) vars: usize,
     pub(crate) sb7: usize,
+    /// DMB verb-argument proc ids, indexed by a c2s 0x003f / 0x0039 `Filter`.
+    pub(crate) argprocs: Vec<u32>,
     pub(crate) instances: usize,
     pub(crate) instances_end: usize,
     pub(crate) map_add: Vec<(u16, u32)>,
@@ -541,8 +543,9 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     if sb7_count > 1_000_000 {
         return None;
     }
+    let mut argprocs = Vec::with_capacity(sb7_count.min(65536));
     for _ in 0..sb7_count {
-        sr.id(h.large);
+        argprocs.push(sr.id(h.large));
     }
 
     // instances
@@ -612,6 +615,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         procs,
         vars,
         sb7,
+        argprocs,
         instances,
         instances_end: ir.p,
         map_add,
@@ -709,8 +713,9 @@ pub(crate) fn compute_layout_from_offsets(
     if sb7_count > 1_000_000 {
         return None;
     }
+    let mut argprocs = Vec::with_capacity(sb7_count.min(65536));
     for _ in 0..sb7_count {
-        sr.id(h.large);
+        argprocs.push(sr.id(h.large));
     }
 
     let instances = sr.p;
@@ -781,6 +786,7 @@ pub(crate) fn compute_layout_from_offsets(
         procs,
         vars,
         sb7,
+        argprocs,
         instances,
         instances_end: ir.p,
         map_add,

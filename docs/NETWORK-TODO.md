@@ -52,8 +52,11 @@ whatever src ref the client cached; with no `set src`, a verb defined on `/atom`
 `/atom/movable` takes the default of the object it runs on. Each argument is checked
 against its `as` type and atom pool (its `in` clause, or `view()` without one). Verbs
 and movement keys reach the tick's command queue in the order the client sent them;
-their map changes go out at the next tick's flush. Still missing: `in list(...)`
-argument pools, file/icon/sound uploads, the random choice among several `set src =`
+their map changes go out at the next tick's flush. An `in <expr>` argument now uses
+the client's c2s `0x003f`/`0x0039` round trips: the server evaluates the DMB argproc,
+sends back the filtered names, and resolves the typed/picked name to a tagged value;
+the final verb trusts that resolved value instead of re-checking list membership.
+Still missing: file/icon/sound uploads, the random choice among several `set src =`
 candidates, and whatever dd.exe sends the client when it refuses a command (rustyond
 only logs `[verb] ... refused`). None of the refusals is compared with dd.exe yet; the
 live kit is the place to do it. Object verbs still resolve through the wire ref map and
