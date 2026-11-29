@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::appearance::{
-    appearance, color_matrix, short_label, sort_layered, AppearanceParams, AppearanceRecord, ColorValue,
-    FilterRecord, MatrixEntry, Pointer, IDENTITY_COLOR_MATRIX, IDENTITY_TRANSFORM,
+    appearance, color_matrix, short_label, sort_layered, AppearanceParams, AppearanceRecord,
+    AppearanceVars, ColorValue, FilterRecord, MatrixEntry, Pointer, IDENTITY_COLOR_MATRIX,
+    IDENTITY_TRANSFORM,
 };
 use super::bytes::Writer;
 use super::ids::{AppidAllocator, ObjectIndex, Table, WireRefs};
@@ -1754,6 +1755,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         visible: bool,
         extra: &VisualExtra,
         aflags: Option<u32>,
+        vars: Option<&AppearanceVars>,
         layered: &Layered,
     ) -> u32 {
         self.by_key.insert(
@@ -1789,6 +1791,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             overlays: &layered.over,
             underlays: &layered.under,
             aflags,
+            vars,
             ..Default::default()
         }).unwrap_or_else(|| world::APP_OBSTACLE.to_vec());
         if let Some(slot) = self.appearances.iter_mut().find(|(id, _)| *id == appid) {
@@ -1836,7 +1839,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 (
                     name,
                     self.icon_ordinal(field_any_live(self.vm, id, "icon")),
-                    text_of(self.vm, field_any(self.vm, id, "icon_state")),
+                    text_any_live(self.vm, id, "icon_state"),
                     num_of(field_any(self.vm, id, "layer"), default_layer(0x0a)),
                 )
             }
@@ -1852,7 +1855,20 @@ impl<'a, 'b> Builder<'a, 'b> {
         let verbs = self.default_turf_instance
             .map(|id| verb_ids(self.vm, field_any(self.vm, id, "verbs")))
             .unwrap_or_default();
-        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &verbs, visible, &extra, aflags, &Layered::default())
+        // A default-turf cell is a real live atom: its appearance tail must be
+        // built from that atom just like a map-loaded turf's is. The old
+        // `put_visual` path copied only the class template's empty tail, which
+        // left TG's default `/turf/open/space/basic` on plane 0 instead of
+        // PLANE_SPACE (-21), so isolated default cells painted over every game
+        // plane. Carry the same live vars as `map_appearance_body()`.
+        let mut vars = AppearanceVars::default();
+        if let Some(id) = self.default_turf_instance
+            && let Some(mut record) = AppearanceRecord::template(template(0x0a, DIR_SOUTH))
+        {
+            fill_live_record(self.vm, self.resources, id, &mut record);
+            vars = record.vars;
+        }
+        self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &verbs, visible, &extra, aflags, Some(&vars), &Layered::default())
     }
 
     /// Appearance 1 is always the implicit default `/area`, even when no cell
@@ -1872,6 +1888,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     true,
                     &VisualExtra::default(),
                     None,
+                    None,
                     &Layered::default(),
                 );
             }
@@ -1889,6 +1906,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             &[],
             visible,
             &VisualExtra::default(),
+            None,
             None,
             &Layered::default(),
         )
@@ -2375,6 +2393,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         &client_verbs,
         true,
         &VisualExtra::default(),
+        None,
         None,
         &Layered::default(),
     );
