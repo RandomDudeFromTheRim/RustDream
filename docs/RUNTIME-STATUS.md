@@ -14,7 +14,9 @@ Pixel checks pass before movement, after movement and after returning (160,000 m
 pixels each). The live harness refreshes changed generated icon assets and rejects
 blank/incomplete oracle scenes. Release checks: 312 unit tests PASS, 4 ignored;
 full differential checks=2554 PASS=2497 FAIL=0 N-A=57, including the newly pulled
-iteration/world-proc fixtures. These are correctness checks, not a round-speed claim.
+iteration/world-proc fixtures. OpenDream remains PASS=476 with no mismatches.
+The saved pre-fix release fails the wire regression with an absent filter; the
+rebuilt release passes. These are correctness checks, not a round-speed claim.
 
 ## Caller/text parity and command timing, 2026-11-28
 
