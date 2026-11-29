@@ -431,6 +431,34 @@ fn wire_atom_val(
     }
 }
 
+/// DD's `0x0039` reply encodes the matched DM value, so an `in world` pick
+/// names the atom by its VM object id in the final verb frame. A picked atom
+/// still in the client's table sends that table ref instead, as Point To does.
+/// Try the table first, then that direct ref when it names the same atom kind.
+fn verb_arg_atom_val(
+    vm: &Vm<'_>,
+    kind: u8,
+    ref_id: u32,
+    x: u16,
+    y: u16,
+    link_z: Option<u16>,
+    refs: &net::wire::WireRefMap,
+) -> Val {
+    let value = wire_atom_val(vm, kind, ref_id, x, y, link_z, refs);
+    if value.tag != 0x00 || !matches!(kind, 1 | 2) {
+        return value;
+    }
+    let expected_type = if kind == 1 { 0x09 } else { 0x08 };
+    let class = {
+        let objects = vm.objects.borrow();
+        let Some(slot) = objects.get(ref_id as usize) else { return Val::null() };
+        slot.class_id
+    };
+    let direct = vm.class_paths.get(class as usize)
+        .is_some_and(|path| class_type_tag(path) == expected_type);
+    if direct { Val::object(ref_id) } else { Val::null() }
+}
+
 /// A verb's `src`: kinds `0x08`/`0x00` name the client, and a mob src that is
 /// the connection's own self ref is a client verb shown on the mob. A turf src
 /// carries packed x/y rather than a table ref. Anything else must be an atom
@@ -874,7 +902,7 @@ fn dispatch_verbs(
                 ),
                 net::messages::VerbArg::Number(number) => runtime::ticker::SentArg::Number(*number),
                 net::messages::VerbArg::Atom { kind, ref_id, x, y } => runtime::ticker::SentArg::Atom(
-                    wire_atom_val(vm, *kind, *ref_id, *x, *y, link_z, &verb.refs),
+                    verb_arg_atom_val(vm, *kind, *ref_id, *x, *y, link_z, &verb.refs),
                 ),
             };
             let Some(desc) = descs.get(i) else {
@@ -955,8 +983,9 @@ fn dm_wire_ref(vm: &Vm<'_>, value: Val) -> (u8, u32) {
 }
 
 /// `dm_wire_ref` names obj/mob atoms by their VM object id, which is only the
-/// wire value after a verb is already running. A client picks an atom by the
-/// atom-table ref it holds, so an expansion/resolve reply must use that ref.
+/// wire value after a verb is already running. An argproc list reply must use
+/// the atom-table ref the client holds, since DS appends that ref to the picked
+/// name; the `in world` popup has no such suffix and uses `dm_wire_ref` directly.
 fn held_ref_for(table: net::ids::Table, object: u32, refs: &net::wire::WireRefMap) -> Option<u32> {
     refs.iter()
         .find(|&((held_table, _), held_object)| *held_table == table && *held_object == object)
@@ -1009,7 +1038,7 @@ fn verb_list_value(vm: &Vm<'_>, arg: &net::messages::VerbArg, link_z: Option<u16
         net::messages::VerbArg::Text(text) => Val { tag: 0x06, data: vm.alloc_string(text.clone()) },
         net::messages::VerbArg::Number(number) => Val::num(*number),
         net::messages::VerbArg::Atom { kind, ref_id, x, y } => {
-            wire_atom_val(vm, *kind, *ref_id, *x, *y, link_z, refs)
+            verb_arg_atom_val(vm, *kind, *ref_id, *x, *y, link_z, refs)
         }
     }
 }
@@ -1055,6 +1084,21 @@ fn verb_list_items(vm: &Vm<'_>, value: Val) -> Vec<Val> {
 
 fn verb_choice_name(vm: &Vm<'_>, value: Val) -> String {
     strip_text_markers(&vm.render_val(&value)).into_owned()
+}
+
+/// `for (x in world)` in DD's order: mobs, objs, areas, then turfs, each in
+/// creation order. The c2s 0x007c popup and plain-name 0x002d resolve use this
+/// same atom set, without calling a DMB argproc.
+fn world_arg_atoms(vm: &Vm<'_>) -> Vec<Val> {
+    let objects = vm.objects.borrow();
+    [0x08u8, 0x09, 0x0b, 0x0a].into_iter()
+        .flat_map(|kind| {
+            objects.iter().enumerate().filter_map(move |(id, slot)| {
+                (vm.class_tags_rc.get(slot.class_id as usize) == Some(&kind))
+                    .then(|| Val::object(id as u32))
+            })
+        })
+        .collect()
 }
 
 /// Answer c2s 0x003f with the names in the argproc's filtered list, and c2s
@@ -1161,6 +1205,72 @@ fn dispatch_verb_list_requests(
                 if seen.insert(name.clone()) && contains_full_word(&invocation.request.text, &name) {
                     choices.push(verb_choice_text(&name));
                 }
+            }
+            server.send_to_connection(
+                invocation.connection,
+                S2C_INPUT_CHOICES,
+                &input_choices(&choices),
+            );
+        }
+    }
+}
+
+/// Answer c2s 0x007c with the world atoms whose names contain the typed text,
+/// and c2s 0x002d plain names with the world atom DD's `Verb_MatchNameInList`
+/// would choose. Unlike 0x003f, neither goes through a DMB argproc: the `in
+/// world` descriptor's high filter byte has no argproc entry.
+fn dispatch_world_arg_requests(
+    vm: &Vm<'_>,
+    expands: Vec<net::server::WorldArgInvocation>,
+    resolves: Vec<net::server::WorldArgInvocation>,
+    server: &mut net::server::Server,
+) {
+    use net::messages::{
+        contains_full_word, input_choices, input_resolved, verb_choice_text, words_equal,
+        S2C_INPUT_CHOICES, S2C_INPUT_RESOLVED,
+    };
+    if expands.is_empty() && resolves.is_empty() {
+        return;
+    }
+    let atoms = world_arg_atoms(vm);
+    for (invocation, resolving) in expands.into_iter().map(|i| (i, false))
+        .chain(resolves.into_iter().map(|i| (i, true)))
+    {
+        let named: Vec<(Val, String)> = atoms.iter().copied()
+            .filter(|&value| verb_type_mask_accepts(vm, invocation.type_mask, value))
+            .map(|value| (value, verb_choice_name(vm, value)))
+            .collect();
+        if resolving {
+            let found = named.iter()
+                .find(|(_, name)| words_equal(&invocation.text, name))
+                .map(|(value, _)| *value);
+            // DD's `0x0039` reply sends the matched DM value through
+            // `NetRef_EncodeTypeId`, not a client-held table ref.
+            let (kind, value) = found.map_or((0, 0xffff), |value| dm_wire_ref(vm, value));
+            if net::trace("ui") {
+                eprintln!(
+                    "[world-arg] resolve mask={:#x} text={:?} -> {}:{}",
+                    invocation.type_mask, invocation.text, kind, value
+                );
+            }
+            server.send_to_connection(
+                invocation.connection,
+                S2C_INPUT_RESOLVED,
+                &input_resolved(kind, value),
+            );
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            let mut choices = Vec::new();
+            for (_, name) in named {
+                if seen.insert(name.clone()) && contains_full_word(&invocation.text, &name) {
+                    choices.push(verb_choice_text(&name));
+                }
+            }
+            if net::trace("ui") {
+                eprintln!(
+                    "[world-arg] expand mask={:#x} text={:?} choices={:?}",
+                    invocation.type_mask, invocation.text, choices
+                );
             }
             server.send_to_connection(
                 invocation.connection,
@@ -4302,8 +4412,13 @@ fn run() {
                     // VM tick and send the answer to the connection that asked.
                     let expands = server.take_verb_expands();
                     let resolves = server.take_verb_resolves();
-                    if !expands.is_empty() || !resolves.is_empty() {
+                    let world_expands = server.take_world_arg_expands();
+                    let world_resolves = server.take_world_arg_resolves();
+                    if !expands.is_empty() || !resolves.is_empty()
+                        || !world_expands.is_empty() || !world_resolves.is_empty()
+                    {
                         dispatch_verb_list_requests(&vm, expands, resolves, &mut server);
+                        dispatch_world_arg_requests(&vm, world_expands, world_resolves, &mut server);
                         vm.drain();
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);

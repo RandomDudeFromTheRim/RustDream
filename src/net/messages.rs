@@ -82,6 +82,10 @@ pub const C2S_ATOM_ARG_RESOLVE: u16 = 0x002d;
 /// Verb-argument expansion: ask the server to evaluate a verb's `in <list>`
 /// argproc and return the names the client may pick from.
 pub const C2S_VERB_EXPAND: u16 = 0x003f;
+/// `in world` verb-argument expansion: `[type mask u32][text\0]`. DD answers
+/// with `S2C_INPUT_CHOICES` like `C2S_VERB_EXPAND`, but builds the names from
+/// world atoms rather than an argproc list.
+pub const C2S_WORLD_ARG_EXPAND: u16 = 0x007c;
 /// Verb-argument resolution: ask which value in that list a typed/picked name
 /// means. Uses the same request body as `C2S_VERB_EXPAND`.
 pub const C2S_LIST_RESOLVE: u16 = 0x0039;
@@ -1141,6 +1145,15 @@ pub fn parse_atom_arg_resolve(body: &[u8]) -> Option<(u32, String)> {
     Some((r.u32le()?, r.cstr_lossy()?))
 }
 
+/// c2s 0x007c: `[type mask u32][text]`. DD writes a NUL at the reader's cursor
+/// before `ReadStringRef`, so a stock client's body may omit the terminator.
+pub fn parse_world_arg_expand(body: &[u8]) -> Option<(u32, String)> {
+    let mask = le32(body.get(0..4)?)?;
+    let rest = body.get(4..)?;
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    Some((mask, String::from_utf8_lossy(&rest[..end]).into_owned()))
+}
+
 /// Turn the `.0x...` suffix DreamSeeker sends into a c2s atom ref. The high
 /// byte is BYOND's ref type id; the remaining bits are the wire value: a flat
 /// cell for turfs, an atom-table ref for mobs/objs/areas.
@@ -1882,6 +1895,22 @@ mod tests {
         assert_eq!(input_resolved(7, 0x29), [7, 0x29, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(atom_arg_ref_from_text("obj.0x2002092"), Some((1, 0x2092)));
         assert_eq!(atom_arg_ref_from_text("datum.0x21000001"), None);
+    }
+
+    #[test]
+    fn world_arg_expand_tolerates_missing_terminator() {
+        let mut body = 0x0001u32.to_le_bytes().to_vec();
+        body.extend_from_slice(b"assistant\0");
+        assert_eq!(
+            parse_world_arg_expand(&body),
+            Some((1, "assistant".to_owned()))
+        );
+        body.pop();
+        assert_eq!(
+            parse_world_arg_expand(&body),
+            Some((1, "assistant".to_owned()))
+        );
+        assert_eq!(parse_world_arg_expand(&[1, 0, 0]), None);
     }
 
     #[test]

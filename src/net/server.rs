@@ -321,6 +321,15 @@ pub struct VerbListInvocation {
     pub refs: WireRefMap,
 }
 
+/// A c2s 0x007c expansion, or a c2s 0x002d resolve whose text names an atom
+/// rather than carrying a `.0x` ref. DD builds both from every atom in world.
+#[derive(Clone, Debug)]
+pub struct WorldArgInvocation {
+    pub connection: u64,
+    pub type_mask: u32,
+    pub text: String,
+}
+
 /// A decoded c2s mouse command waiting for the VM's `/client` mouse proc.
 #[derive(Clone, Debug)]
 pub struct MouseInvocation {
@@ -1451,6 +1460,10 @@ pub struct Server {
     /// 0x0039), both of which need a VM call before a reply can be sent.
     verb_expands: Vec<VerbListInvocation>,
     verb_resolves: Vec<VerbListInvocation>,
+    /// `in world` expansions (c2s 0x007c) and plain-name resolves (c2s
+    /// 0x002d), both built from the VM's world atoms on a tick.
+    world_arg_expands: Vec<WorldArgInvocation>,
+    world_arg_resolves: Vec<WorldArgInvocation>,
     /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
     moves: Vec<MoveIntent>,
     /// Arrival order of `moves` and `verbs` (true: the next verb), so the
@@ -2176,7 +2189,9 @@ impl Server {
         Ok(Self {
             resource_ordinals,
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
-            verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(), moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
+            world_arg_expands: Vec::new(), world_arg_resolves: Vec::new(),
+            moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
@@ -2414,6 +2429,16 @@ impl Server {
     /// Verb-argument resolution requests (c2s 0x0039) since the previous poll.
     pub fn take_verb_resolves(&mut self) -> Vec<VerbListInvocation> {
         std::mem::take(&mut self.verb_resolves)
+    }
+
+    /// `in world` expansion requests (c2s 0x007c) since the previous poll.
+    pub fn take_world_arg_expands(&mut self) -> Vec<WorldArgInvocation> {
+        std::mem::take(&mut self.world_arg_expands)
+    }
+
+    /// Plain-name `in world` resolves (c2s 0x002d) since the previous poll.
+    pub fn take_world_arg_resolves(&mut self) -> Vec<WorldArgInvocation> {
+        std::mem::take(&mut self.world_arg_resolves)
     }
 
     /// Mouse commands decoded since the previous poll, for the main thread.
@@ -5844,11 +5869,35 @@ impl Server {
                 // encode a turf's ref directly, so it sends the name and DM
                 // ref from the popup row and waits for a ResolveReply before
                 // it sends the verb frame. dd.exe's reply is [kind][cell][0].
-                if let Some((_mask, text)) = parse_atom_arg_resolve(body) {
-                    let (kind, value) = atom_arg_ref_from_text(&text).unwrap_or((0, 0x0000_ffff));
-                    let reply = input_resolved(kind, value);
-                    self.clients[idx].log(format!("atom arg resolve {text:?} -> {kind}:{value}"));
-                    self.clients[idx].send(S2C_INPUT_RESOLVED, &reply);
+                if let Some((mask, text)) = parse_atom_arg_resolve(body) {
+                    if let Some((kind, value)) = atom_arg_ref_from_text(&text) {
+                        let reply = input_resolved(kind, value);
+                        self.clients[idx].log(format!("atom arg resolve {text:?} -> {kind}:{value}"));
+                        self.clients[idx].send(S2C_INPUT_RESOLVED, &reply);
+                    } else {
+                        // The world-atom popup DD builds for 0x007c sends a
+                        // plain name, without a `.0x` suffix. Find that atom
+                        // among the world atoms on the next VM tick.
+                        self.world_arg_resolves.push(WorldArgInvocation {
+                            connection: self.clients[idx].conn_id,
+                            type_mask: mask,
+                            text,
+                        });
+                    }
+                }
+            }
+            C2S_WORLD_ARG_EXPAND => {
+                // DD builds the `in world` popup from every atom in world,
+                // filtered by this mask and the typed text.
+                if let Some((type_mask, text)) = parse_world_arg_expand(body) {
+                    self.clients[idx].log(format!(
+                        "world arg expand mask={type_mask:#x} text={text:?}"
+                    ));
+                    self.world_arg_expands.push(WorldArgInvocation {
+                        connection: self.clients[idx].conn_id,
+                        type_mask,
+                        text,
+                    });
                 }
             }
             C2S_INPUT_RESOLVE => {
@@ -8023,6 +8072,47 @@ mod tests {
         // A truncated request is ignored instead of reaching the VM.
         client.send(&mut server, C2S_VERB_EXPAND, b"short");
         assert!(server.take_verb_expands().is_empty());
+    }
+
+    #[test]
+    fn world_arg_expansion_and_plain_name_resolve_reach_the_vm_queues() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        let connection = server.clients[0].conn_id;
+
+        // Jump To Mob's `in world` mask, with a plain name as DD's 0x007c
+        // popup sends it. The trailing NUL is optional in the stock frame.
+        let mut body = 0x0001u32.to_le_bytes().to_vec();
+        body.extend_from_slice(b"Assistant");
+        client.send(&mut server, C2S_WORLD_ARG_EXPAND, &body);
+        server.poll(Duration::from_millis(50)).unwrap();
+        let expands = server.take_world_arg_expands();
+        assert_eq!(expands.len(), 1);
+        assert_eq!(expands[0].connection, connection);
+        assert_eq!(expands[0].type_mask, 1);
+        assert_eq!(expands[0].text, "Assistant");
+        assert!(server.take_world_arg_resolves().is_empty());
+
+        body.push(0);
+        client.send(&mut server, C2S_ATOM_ARG_RESOLVE, &body);
+        server.poll(Duration::from_millis(50)).unwrap();
+        let resolves = server.take_world_arg_resolves();
+        assert_eq!(resolves.len(), 1);
+        assert_eq!(resolves[0].connection, connection);
+        assert_eq!(resolves[0].type_mask, 1);
+        assert_eq!(resolves[0].text, "Assistant");
+        assert!(server.take_world_arg_expands().is_empty());
+
+        // A `.0x` ref still takes DD's immediate reply path.
+        let mut ref_body = 0x0001u32.to_le_bytes().to_vec();
+        ref_body.extend_from_slice(b"Assistant.0x3000123\0");
+        client.send(&mut server, C2S_ATOM_ARG_RESOLVE, &ref_body);
+        assert!(server.take_world_arg_resolves().is_empty());
+        server.poll(Duration::from_millis(50)).unwrap();
+        let frames = client.read_until(S2C_INPUT_RESOLVED);
+        assert_eq!(frames.last().unwrap().1, input_resolved(2, 0x123));
     }
 
     #[test]
