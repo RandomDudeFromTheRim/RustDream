@@ -1,0 +1,61 @@
+#include "layers_input.dmf"
+
+/world
+	name = "Area Transfer Test"
+	maxx = 19
+	maxy = 19
+	view = 4
+	turf = /turf/floor
+	mob = /mob/player
+
+/turf/floor
+	icon = 'live.dmi'
+	icon_state = "floor"
+
+/turf/floor/tinted
+	color = "#332521"
+
+/mob/player
+	icon = 'live.dmi'
+	icon_state = "player"
+
+/mob/player/Login()
+	..()
+	loc = locate(9,9,1)
+	new /turf/floor/tinted(locate(9,8,1))
+	spawn(5)
+		var/area/A = new
+		A.name = "transfer area A"
+		var/image/I = image('live.dmi', icon_state = "box")
+		I.name = "transfer overlay A"
+		I.layer = 10
+		A.overlays += I
+		var/turf/T = locate(8,9,1)
+		A.contents += T
+		sleep(3)
+		A.name = "transfer area A updated"
+		A.overlays.Cut()
+		I = image('live.dmi', icon_state = "npc")
+		I.name = "transfer overlay A updated"
+		I.layer = 10
+		A.overlays += I
+		sleep(3)
+		var/area/B = new
+		B.name = "transfer area B"
+		B.overlays += image('live.dmi', icon_state = "box", layer = 10)
+		B.contents += T
+		var/turf/U = locate(10,9,1)
+		B.contents += U
+		A.contents += locate(9,10,1)
+		sleep(3)
+		world.log << "AREA_TRANSFER: ready"
+
+/mob/player/verb/Grow()
+	world.maxz = 2
+	sleep(3)
+	var/area/C = new
+	C.name = "transfer area after growth"
+	C.overlays += image('live.dmi', icon_state = "npc", layer = 10)
+	C.contents += locate(8,9,2)
+	C.contents += locate(11,9,1)
+	world.log << "AREA_TRANSFER: grown"

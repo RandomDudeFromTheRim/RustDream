@@ -56,13 +56,21 @@ Matching the corpus means matching DD's first assertion failure too; the two int
 assertions still fail under DD. Their error outcomes now agree, and the new direct
 value checks confirm the behavior beyond those stopped assertions.
 
-## Remaining live mismatch
+## Live animation and area publication (2026-11-29)
 
-The latest `tests/live/check_animation_sequences.py` comparison (2026-11-29, rebuilt
-release including the overlay-filter fix) passes on DD and fails continuation/parallel
-checks on rustyond. All three pixel checks pass. Earlier baseline comparisons fail
-the same two checks. This remains an open wire/source investigation, not a resolved
-visual feature.
+The live animation fixture now covers explicit-target continuation after another
+object's call, parallel chains, three pixel endpoint cases, the main-tick clock,
+and instant image animation between ticks. On the available release, the first six
+checks match DD; the seventh outside-tick image check passes on DD and still fails
+on rustyond. Keep that expectation intact. A fresh release comparison is needed
+after the latest upstream changes; these results do not establish their coverage.
+
+The generic area-transfer fixture covers newly allocated areas, later area appearance
+changes, repeated turf transfers and transfers after grid growth. Its wire checker
+requires native cell-refresh area bindings, not merely matching final VM loc values.
+The tested candidate matched three 160,000-pixel scenes; the saved old release lacked
+those bindings and differed at 5,940 pixels in the strengthened fixture. The shared
+input skin and fixture sources are tracked; captures remain ignored.
 
 No expectation was weakened or case suppressed. The live runner and corpus runner accept `--exe PATH` to repeat
 checks against a saved baseline without swapping the active release executable.
