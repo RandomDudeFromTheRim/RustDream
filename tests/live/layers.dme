@@ -100,7 +100,29 @@ var/global/obj/box/lower_box
 	lower_box = lower
 	new /obj/cover(locate(5, 5, 1))
 	new /obj/multiply(locate(7, 5, 1))
+	new /obj/masked_holder(locate(7, 7, 1))
 	// The wall column at x = 3 hides the box at x = 2 from the player at 5,5.
 	for (var/y in 3 to 7)
 		new /turf/wall(locate(3, y, 1))
 	new /obj/box(locate(2, 5, 1))
+
+
+// Nested underlay with a run-time alpha-mask icon: clipping must survive
+// conversion from /image to immutable appearances and resource publication.
+/obj/masked_holder
+    icon = 'live.dmi'
+    icon_state = "box"
+    appearance_flags = KEEP_TOGETHER
+    New()
+        ..()
+        var/icon/mask = icon('live.dmi', "blank")
+        mask.DrawBox("#ffffffff", 9, 9, 24, 24)
+        var/image/fill = image('live.dmi', icon_state = "player", layer = FLOAT_LAYER)
+        fill.name = "masked fill"
+        fill.filters = filter(type = "alpha", icon = mask)
+        var/image/foreground = image('live.dmi', icon_state = "blank", layer = FLOAT_LAYER)
+        foreground.underlays = list(fill)
+        var/image/window = image('live.dmi', icon_state = "blank", layer = FLOAT_LAYER)
+        window.overlays = list(foreground)
+        overlays = list(window)
+        world.log << "MASKED: [x],[y],[z] overlays=[overlays.len]"

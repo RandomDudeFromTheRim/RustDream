@@ -1265,6 +1265,10 @@ fn filters_any(vm: &Vm<'_>, resources: &[ResourceFile], id: u32) -> Option<Vec<F
         let list = field_any(vm, id, "filters").filter(|v| v.tag == 0x28)?;
         vm.dmlists.borrow().get(list.data as usize)?.to_vec()
     };
+    filter_records(vm, resources, items)
+}
+
+fn filter_records(vm: &Vm<'_>, resources: &[ResourceFile], items: Vec<Val>) -> Option<Vec<FilterRecord>> {
     let records: Vec<FilterRecord> = items.into_iter()
         .filter_map(|value| filter_record(vm, resources, value))
         .collect();
@@ -2832,6 +2836,7 @@ fn appearance_value_body(
     v.vis_flags = num("vis_flags").map_or(0, |n| n.clamp(0.0, 65535.0) as u16);
     // TILE_MOVER does not fit the word; it is bit 0 of the second flag word.
     v.flags2 = (flags >> 11) & 1;
+    v.filters = filter_records(vm, resources, vm.appearance_filters(value));
     let layered = layered_ids(vm, resources, value, sink);
     record.overlays = sort_layered(&layered.over, false);
     record.underlays = sort_layered(&layered.under, true);

@@ -1,5 +1,21 @@
 # Runtime status (START HERE)
 
+## Filters on overlay appearances, 2026-11-29
+
+Immutable overlay/underlay appearances now serialize their filters through the same
+encoder as live atoms and images. Previously only the live-object path wrote them,
+so nested alpha-mask effects were published unmasked. The network accessor reads
+the snapshot's filter values without allocating mutable DM list copies.
+
+The generic live layers fixture includes a nested underlay with a runtime alpha-mask
+icon. `tests/live/check_overlay_filters.py` checks the native and runtime wire records
+for that named underlay, including the filter slots and declared mask resource.
+Pixel checks pass before movement, after movement and after returning (160,000 map
+pixels each). The live harness refreshes changed generated icon assets and rejects
+blank/incomplete oracle scenes. Release checks: 312 unit tests PASS, 4 ignored;
+full differential checks=2554 PASS=2497 FAIL=0 N-A=57, including the newly pulled
+iteration/world-proc fixtures. These are correctness checks, not a round-speed claim.
+
 ## Caller/text parity and command timing, 2026-11-28
 
 All three recorded corpus mismatches are fixed without changing oracle expectations.

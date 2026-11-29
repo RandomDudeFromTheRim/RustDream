@@ -751,6 +751,15 @@ impl<'a> Vm<'a> {
         id
     }
 
+    /// Network filter values without materializing a mutable DM list copy.
+    pub(crate) fn appearance_filters(&self, source: Val) -> Vec<Val> {
+        let id = self.special_list_ids()[3];
+        let list = self.appearances.borrow().entries.get(source.data as usize)
+            .and_then(|fields| fields.get(&id).copied());
+        list.filter(|value| value.tag == 0x28)
+            .map(|value| self.lists().items(value.data)).unwrap_or_default()
+    }
+
     /// The overlay and underlay entries of an atom, image-family object or
     /// appearance value, in list order, for the network side. Null entries stay.
     pub(crate) fn layered_appearances(&self, source: Val) -> (Vec<Val>, Vec<Val>) {

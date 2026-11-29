@@ -22,6 +22,9 @@ $fixtures = @{
     radial = @{ Title = 'Radial Image Vis Test'; Ready = 'RADIAL: ready'; Prefix = 'radial' }
 }
 $fx = $fixtures[$Fixture]
+# The nested masked underlay may be hidden by other layers at a camera position;
+# check its transmitted filter as well as visible map pixels.
+if ($Fixture -eq 'layers') { $CaptureWire = $true }
 # Centre of a solid-colour state in a capture, in window coordinates. The
 # fixture's slices have distinct colours, so this finds them without hardcoding
 # where the client places an image's vis_contents children.
@@ -55,11 +58,12 @@ New-Item -ItemType Directory -Force -Path $output | Out-Null
 # Rebuild the fixture when its source is newer than the .dmb (or it is missing).
 $dme = Join-Path $PSScriptRoot "$Fixture.dme"
 $liveDmi = Join-Path $PSScriptRoot 'live.dmi'
-if (-not (Test-Path $liveDmi)) {
+$generator = Join-Path $PSScriptRoot 'make_dmi.py'
+if (-not (Test-Path $liveDmi) -or (Get-Item $generator).LastWriteTime -gt (Get-Item $liveDmi).LastWriteTime) {
     python -I (Join-Path $PSScriptRoot 'make_dmi.py') $liveDmi
     if ($LASTEXITCODE -ne 0) { throw "live.dmi was not written" }
 }
-if (-not (Test-Path $dmb) -or (Get-Item $dme).LastWriteTime -gt (Get-Item $dmb).LastWriteTime) {
+if (-not (Test-Path $dmb) -or (Get-Item $dme).LastWriteTime -gt (Get-Item $dmb).LastWriteTime -or (Get-Item $liveDmi).LastWriteTime -gt (Get-Item $dmb).LastWriteTime) {
     . (Join-Path $PSScriptRoot '..\byond.ps1')
     $dmExe = Join-Path (Assert-Byond) 'dm.exe'
     & $dmExe $dme | Out-Null
@@ -159,18 +163,25 @@ foreach ($suffix in @('', '-moved', '-returned')) {
     $actual = [System.Drawing.Bitmap]::new((Join-Path $output "$($fx.Prefix)-after$suffix.png"))
     try {
         $different = 0
+        $colours = [System.Collections.Generic.HashSet[int]]::new()
         # Compare the fixture's map rectangle, excluding window chrome and status.
         for ($y = 31; $y -lt 431; $y++) {
             for ($x = 8; $x -lt 408; $x++) {
+                [void]$colours.Add($oracle.GetPixel($x, $y).ToArgb())
                 if ($oracle.GetPixel($x, $y).ToArgb() -ne $actual.GetPixel($x, $y).ToArgb()) {
                     $different++
                 }
             }
         }
+        if ($colours.Count -lt 4) { throw "$Fixture oracle$suffix is blank or incomplete ($($colours.Count) colours); comparison is inconclusive" }
         if ($different) { throw "$Fixture parity$suffix differs at $different map pixels" }
         Write-Host "$Fixture parity$suffix PASS (160000 map pixels)"
     } finally {
         $oracle.Dispose()
         $actual.Dispose()
     }
+}
+if ($Fixture -eq 'layers') {
+    python (Join-Path $PSScriptRoot 'check_overlay_filters.py') (Join-Path $output 'layers-dd.wire') (Join-Path $output 'layers-after.wire')
+    if ($LASTEXITCODE -ne 0) { throw 'Nested overlay filter wire comparison failed' }
 }
