@@ -1,0 +1,18 @@
+"aa" = (
+/obj/mii_crate{
+	label = "crate";
+	amount = 7
+	},
+/mob/mii_observer{
+	role = "watcher"
+	},
+/turf/mii_floor{
+	marker = 23
+	},
+/area/mii_dock{
+	dock_id = "dock"
+	},
+)
+(1,1,1) = {"
+aa
+"}

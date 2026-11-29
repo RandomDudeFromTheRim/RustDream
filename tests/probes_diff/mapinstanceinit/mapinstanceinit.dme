@@ -1,0 +1,51 @@
+// A DMM atom's `{ ... }` overrides are compiled into a per-instance init proc.
+// BYOND runs it after class initializers and before New(), so a proc called from
+// /world/New must see the map values, not just the type defaults.
+
+/world
+	name = "map instance init probe"
+
+/turf/mii_floor
+	var/marker = 0
+
+/obj/mii_crate
+	var/label = ""
+	var/amount = 0
+
+/mob/mii_observer
+	var/role = ""
+
+/area/mii_dock
+	var/dock_id = ""
+
+/proc/t1()
+	var/turf/mii_floor/t = locate(1, 1, 1)
+	if (!t)
+		return "no turf"
+	var/obj/mii_crate/o
+	var/mob/mii_observer/m
+	for (var/atom/a in t)
+		if (istype(a, /obj/mii_crate))
+			o = a
+		else if (istype(a, /mob/mii_observer))
+			m = a
+	var/area/mii_dock/dock = t.loc
+	var/obj_label = "none"
+	if (o)
+		obj_label = o.label
+	var/obj_amount = -1
+	if (o)
+		obj_amount = o.amount
+	var/mob_role = "none"
+	if (m)
+		mob_role = m.role
+	var/dock_id = "none"
+	if (dock)
+		dock_id = dock.dock_id
+	return "[t.type]|[t.marker]|[obj_label]|[obj_amount]|[m.type]|[mob_role]|[dock.type]|[dock_id]"
+
+/world/New()
+	..()
+	text2file("t1=[t1()]\n", "oracle_mapinstanceinit.txt")
+
+#include "mapinstanceinit.dmm"

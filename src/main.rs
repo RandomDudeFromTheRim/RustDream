@@ -171,19 +171,28 @@ fn parse_u32_arg(s: &str) -> Option<u32> {
 /// order with their turf as `loc`. This runs after the global initializers and
 /// `/world/Genesis` and before `/world/New`. A sleeping `New()` does not hold up
 /// the map load.
-fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32)], areas: &[(u32, u32)]) {
+fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32, u32)], areas: &[(u32, u32, u32)]) {
     vm.boot_progress("mapped_atom_initializers", true, None);
-    for &(id, class_id) in instances {
+    for &(id, class_id, init) in instances {
         if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0, None) {
             eprintln!("BOOT mapped atom initializer error: {error}");
+        }
+        // A DMB instance carries a generated init proc for the var overrides
+        // written on that map atom (DMM `{ ... }`). BYOND runs it with src set
+        // to the atom, after class initializers and before New(); TG's docking
+        // ports get `json_key` and `roundstart_template` this way.
+        if init != 0xFFFF && init != u32::MAX && (init as usize) < vm.procs.len() {
+            if let Err(error) = vm.call_as(init as usize, Vec::new(), 0, Val::object(id), Val::null()) {
+                eprintln!("BOOT mapped atom instance init error: {error}");
+            }
         }
     }
     vm.boot_progress("mapped_atom_constructors", true, None);
     let tag_of = |class_id: u32| vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
-    let turfs = instances.iter().rev().filter(|&&(_, class)| tag_of(class) == 0x0A);
-    let movables = instances.iter().filter(|&&(_, class)| matches!(tag_of(class), 0x08 | 0x09));
-    let calls = areas.iter().chain(turfs).map(|&(id, class)| (id, class, false))
-        .chain(movables.map(|&(id, class)| (id, class, true)));
+    let turfs = instances.iter().rev().filter(|&&(_, class, _)| tag_of(class) == 0x0A);
+    let movables = instances.iter().filter(|&&(_, class, _)| matches!(tag_of(class), 0x08 | 0x09));
+    let calls = areas.iter().chain(turfs).map(|&(id, class, _)| (id, class, false))
+        .chain(movables.map(|&(id, class, _)| (id, class, true)));
     for (id, class_id, with_loc) in calls {
         let Some(new) = vm.find_new_proc(class_id) else { continue };
         let atom = Val::object(id);
@@ -3258,6 +3267,7 @@ fn run() {
             let mut first_turf_class: Option<u32> = None;
             let mut first_area_class: Option<u32> = None;
             let mut area_ids = HashMap::new();
+            let init_for = |inst: u32| l.instance_initializers.get(inst as usize).copied().unwrap_or(0xFFFF);
             let mut cell_turf: Vec<u32> = Vec::with_capacity(cells as usize);
             let mut turf_hist: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
             {
@@ -3274,8 +3284,8 @@ fn run() {
                                 fields.insert(type_field, Val { tag: 0x0B, data: class_id });
                                 o.push(ObjSlot { class_id, fields: fields.into(), created: next_created });
                                 next_created += 1;
-                                mapped_areas.push((id, class_id));
-                                mapped_instances.push((id, class_id));
+                                mapped_areas.push((id, class_id, init_for(*a)));
+                                mapped_instances.push((id, class_id, init_for(*a)));
                                 areas += 1;
                                 id
                             })
@@ -3296,7 +3306,7 @@ fn run() {
                                 }
                                 o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
                                 next_created += 1;
-                                mapped_instances.push((turf_id, val));
+                                mapped_instances.push((turf_id, val, init_for(*t)));
                                 *turf_hist.entry(val).or_insert(0) += 1;
                                 turfs += 1;
                             }
@@ -3339,7 +3349,7 @@ fn run() {
                         let extra_id = o.len() as u32;
                         o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
                         next_created += 1;
-                        mapped_instances.push((extra_id, val));
+                        mapped_instances.push((extra_id, val, init_for(*inst)));
                         extras += 1;
                         extra_cells.push(pos);
                     }
