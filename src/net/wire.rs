@@ -3636,8 +3636,8 @@ impl WireWorld {
     /// so a larger batch is split into several frames. Fugue reads the two id
     /// columns as RLE streams whose run marker is `0xffffffff`; appearance ids
     /// and area indices never take that value.
-    pub fn cell_refresh_bodies(cells: &[(u32, u32, u32)]) -> Vec<Vec<u8>> {
-        cells
+    pub fn cell_refresh_bodies(cells: &[(u32, u32, u32)], areas: &[(u32, u32)]) -> Vec<Vec<u8>> {
+        let mut bodies: Vec<_> = cells
             .chunks(u16::MAX as usize)
             .map(|chunk| {
                 let mut w = Writer::with_capacity(2 + chunk.len() * 12);
@@ -3653,7 +3653,19 @@ impl WireWorld {
                 }
                 w.into_vec()
             })
-            .collect()
+            .collect();
+        for (part, chunk) in areas.chunks(u16::MAX as usize).enumerate() {
+            if part > 0 || bodies.is_empty() {
+                bodies.push(0u16.to_le_bytes().to_vec());
+            }
+            let body = bodies.last_mut().unwrap();
+            body.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            for (index, appid) in chunk {
+                body.extend_from_slice(&index.to_le_bytes());
+                body.extend_from_slice(&appid.to_le_bytes());
+            }
+        }
+        bodies
     }
 
     /// Frames that retract deleted records by naming them in the `new` array
@@ -4935,9 +4947,21 @@ mod tests {
     }
 
     #[test]
+    fn cell_refresh_carries_area_bindings_with_or_without_cells() {
+        let frames = WireWorld::cell_refresh_bodies(&[(159, 0, 1)], &[(1, 8)]);
+        assert_eq!(frames, vec![vec![
+            1, 0, 159, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            1, 0, 1, 0, 0, 0, 8, 0, 0, 0,
+        ]]);
+        assert_eq!(WireWorld::cell_refresh_bodies(&[], &[(1, 6)]), vec![vec![
+            0, 0, 1, 0, 1, 0, 0, 0, 6, 0, 0, 0,
+        ]]);
+    }
+
+    #[test]
     fn cell_refresh_splits_at_the_u16_count() {
         let cells: Vec<(u32, u32, u32)> = (0..70_000).map(|i| (i, 5, 0)).collect();
-        let bodies = WireWorld::cell_refresh_bodies(&cells);
+        let bodies = WireWorld::cell_refresh_bodies(&cells, &[]);
         assert_eq!(bodies.len(), 2);
         assert_eq!(u16::from_le_bytes([bodies[0][0], bodies[0][1]]), u16::MAX);
         assert_eq!(u16::from_le_bytes([bodies[1][0], bodies[1][1]]) as usize, 70_000 - u16::MAX as usize);

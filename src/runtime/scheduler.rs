@@ -351,6 +351,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn advance_tick(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
+        self.world.animation_clock_gap.set(0.0);
         let started = std::time::Instant::now();
         self.world.tick_started.set(started);
         self.world.set_tick_deadline(started + std::time::Duration::from_secs_f64(

@@ -491,10 +491,7 @@ impl Vm<'_> {
         let (target, mut chain) = match args.object {
             Some(object) => {
                 let target = self.animate_target(f, object)?;
-                (
-                    target,
-                    continue_flag && last_alive.is_some_and(|(last, _)| last.write == target.write),
-                )
+                (target, continue_flag)
             }
             None => {
                 let Some((target, _)) = last_alive else {
@@ -587,7 +584,7 @@ impl Vm<'_> {
         {
             self.record_image_update(target.owner, to.clone(), call_id);
         }
-        let now = self.world.time.get();
+        let now = self.world.time.get() + self.world.animation_clock_gap.get();
         let command = args.command.filter(|v| v.tag != 0x00).map(|v| self.render_val(&v));
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
@@ -679,7 +676,7 @@ impl Vm<'_> {
 
     /// `animate(object)` or `animate(object, tag = t)` with nothing to change.
     fn animate_stop(&self, owner: u32, tag: u32, flags: u32) {
-        let now = self.world.time.get();
+        let now = self.world.time.get() + self.world.animation_clock_gap.get();
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
             let Some(anim) = r.objects.get_mut(&owner) else { return };

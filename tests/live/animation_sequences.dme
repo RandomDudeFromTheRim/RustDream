@@ -1,7 +1,8 @@
-#include "layers.dmf"
+#include "layers_input.dmf"
 
 /world
 	name = "Animation Sequence Test"
+	tick_lag = 10
 	maxx = 19
 	maxy = 19
 	view = 4
@@ -51,3 +52,11 @@
 		Z.pixel_z = 40
 		animate(Z, pixel_z = 0, time = 67)
 		world.log << "ANIMATION_SEQUENCES: ready"
+
+/mob/player/verb/Pulse()
+	set instant = 1
+	var/image/I = image(icon = 'live.dmi', loc = src, icon_state = "box")
+	client.images += I
+	animate(I, pixel_x = 4, time = 83)
+	spawn(20)
+		client.images -= I

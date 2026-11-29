@@ -100,10 +100,11 @@ def appearance_info(body):
 
 
 def checks(path):
-    """Return (interleaved, parallel, pixel, hud_pixel, pixel_zero)."""
+    """Return continuation, parallel, three endpoint checks and main-tick clock."""
     interleaved = parallel = pixel = hud_pixel = pixel_zero = False
+    clock, seen, outside_clock = True, False, False
     if not path.exists():
-        return False, False, False, False, False
+        return (False,) * 7
     appearances = {}
     for kind, body in s2c_frames(path):
         if kind == 0x26:
@@ -114,6 +115,12 @@ def checks(path):
             continue
         steps = sequences(body)
         times = [step[0] for step in steps]
+        delay = struct.unpack_from('<f', body, 7)[0]
+        if times == [83.0]:
+            outside_clock |= delay == 10.0
+            continue
+        clock &= delay == 0.0
+        seen = True
         if times == [100.0, 100.0]:
             interleaved |= not steps[1][1] & (0x40000000 | 4)
         if times == [100.0, 1.0, 0.0]:
@@ -136,7 +143,7 @@ def checks(path):
                 pixel_zero |= (frm != to and frm_pixel is not None and frm_pixel[3] == 40
                                and (to_pixel is None or to_pixel == (0, 0, 0, 0)))
     return (bool(interleaved), bool(parallel), bool(pixel),
-            bool(hud_pixel), bool(pixel_zero))
+            bool(hud_pixel), bool(pixel_zero), bool(clock and seen), bool(outside_clock))
 
 
 def command(argv):
@@ -179,18 +186,23 @@ def main():
             stream = 'err' if engine == 'dd' else 'out'
             command(seeker + ['-Action', 'waitlog', '-Log', str(Path(tempfile.gettempdir()) / f'rustyond-serve/{port}.{stream}'),
                               '-Pattern', 'ANIMATION_SEQUENCES: ready', '-Desktop', desktop, '-WaitSec', '15'])
+            # Instant commands arriving between main ticks use the accumulated
+            # native clock. Several pulses avoid depending on a single arrival phase.
+            for _ in range(3):
+                command(seeker + ['-Action', 'text', '-Title', 'Animation Sequence Test',
+                                  '-Text', 'Pulse', '-Desktop', desktop])
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 got = checks(cap)
                 pixel_ok = got[2] and got[3] and got[4]
-                if pixel_ok if args.pixel_only else got == (True, True, True, True, True):
+                if pixel_ok if args.pixel_only else got == (True,) * 7:
                     break
                 time.sleep(.05)
             else:
                 raise AssertionError(f'{engine}: interleaved/parallel/pixel checks={got}')
             print(f'{engine}: '
                   + ('map, HUD and pixel-zero step checks PASS' if args.pixel_only
-                     else 'explicit continuation, parallel+continue and pixel-step checks PASS'), flush=True)
+                     else 'explicit continuation, parallel+continue, pixel-step and both tick-clock checks PASS'), flush=True)
         finally:
             command(seeker + ['-Action', 'cleanup', '-Desktop', desktop])
             if relay:

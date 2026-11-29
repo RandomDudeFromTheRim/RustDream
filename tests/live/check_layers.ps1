@@ -5,7 +5,7 @@ param(
     [string]$Build = 'fast',
     [string]$BaselineExe,
     [string]$RuntimeExe,
-    [ValidateSet('layers', 'runtimeicon', 'visualgraph', 'radial')]
+    [ValidateSet('layers', 'runtimeicon', 'visualgraph', 'radial', 'area_transfer')]
     [string]$Fixture = 'layers',
     [switch]$CaptureWire
 )
@@ -20,11 +20,12 @@ $fixtures = @{
     runtimeicon = @{ Title = 'Runtime Icon Test'; Ready = 'RUNTIMEICON: login'; Prefix = 'runtimeicon' }
     visualgraph = @{ Title = 'Visual Graph Test'; Ready = 'VISUALGRAPH: ready'; Prefix = 'visualgraph' }
     radial = @{ Title = 'Radial Image Vis Test'; Ready = 'RADIAL: ready'; Prefix = 'radial' }
+    area_transfer = @{ Title = 'Area Transfer Test'; Ready = 'AREA_TRANSFER: ready'; Prefix = 'area-transfer' }
 }
 $fx = $fixtures[$Fixture]
 # The nested masked underlay may be hidden by other layers at a camera position;
 # check its transmitted filter as well as visible map pixels.
-if ($Fixture -eq 'layers') { $CaptureWire = $true }
+if ($Fixture -in @('layers', 'area_transfer')) { $CaptureWire = $true }
 # Centre of a solid-colour state in a capture, in window coordinates. The
 # fixture's slices have distinct colours, so this finds them without hardcoding
 # where the client places an image's vis_contents children.
@@ -66,8 +67,10 @@ if (-not (Test-Path $liveDmi) -or (Get-Item $generator).LastWriteTime -gt (Get-I
 if (-not (Test-Path $dmb) -or (Get-Item $dme).LastWriteTime -gt (Get-Item $dmb).LastWriteTime -or (Get-Item $liveDmi).LastWriteTime -gt (Get-Item $dmb).LastWriteTime) {
     . (Join-Path $PSScriptRoot '..\byond.ps1')
     $dmExe = Join-Path (Assert-Byond) 'dm.exe'
-    & $dmExe $dme | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "$Fixture.dme did not compile" }
+    $compileOutput = @(& $dmExe $dme)
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Fixture.dme did not compile: $($compileOutput | Select-Object -Last 40 | Out-String)"
+    }
 }
 
 $runs = @(@{ Port = 26171; Engine = 'dd'; Label = 'dd'; Ready = $fx.Ready })
@@ -97,12 +100,12 @@ foreach ($run in $runs) {
         }
         & $seeker -Action start -Port $clientPort -Title $fx.Title -Desktop $desktop -WaitSec 25
         $log = Join-Path $state "$($run.Port).err"
-        if ($Fixture -in @('visualgraph', 'radial') -and $run.Engine -eq 'ours') {
+        if ($Fixture -in @('visualgraph', 'radial', 'area_transfer') -and $run.Engine -eq 'ours') {
             $log = Join-Path $state "$($run.Port).out"
         }
-        # visualgraph/radial log their ready line from DM (stdout in ours); the
+        # These fixtures log their ready line from DM (stdout in ours); the
         # others use the server's world-burst marker (stderr in ours).
-        $ready = if ($Fixture -in @('visualgraph', 'radial')) { $fx.Ready } else { $run.Ready }
+        $ready = if ($Fixture -in @('visualgraph', 'radial', 'area_transfer')) { $fx.Ready } else { $run.Ready }
         & $seeker -Action waitlog -Log $log -Pattern $ready -WaitSec 15 -Desktop $desktop
         # Let the client paint the received map before PrintWindow.
         Start-Sleep -Milliseconds 1100
@@ -110,12 +113,15 @@ foreach ($run in $runs) {
         & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out $capture
         if ($Fixture -eq 'visualgraph') {
             & $seeker -Action waitlog -Log $log -Pattern 'VISUALGRAPH: moved card_in_pda=1' -WaitSec 15 -Desktop $desktop
+        } elseif ($Fixture -eq 'area_transfer') {
+            & $seeker -Action text -Title $fx.Title -Desktop $desktop -Text 'Grow'
+            & $seeker -Action waitlog -Log $log -Pattern 'AREA_TRANSFER: grown' -WaitSec 15 -Desktop $desktop
         } else {
             & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'right,right,right,right,right,right'
         }
         Start-Sleep -Milliseconds 1100
         & $seeker -Action shot -Title $fx.Title -Desktop $desktop -Out (Join-Path $output "$($fx.Prefix)-$($run.Label)-moved.png")
-        if ($Fixture -ne 'visualgraph') {
+        if ($Fixture -notin @('visualgraph', 'area_transfer')) {
             & $seeker -Action keys -Title $fx.Title -Desktop $desktop -Keys 'left,left,left,left,left,left'
         }
         Start-Sleep -Milliseconds 1100
@@ -184,4 +190,9 @@ foreach ($suffix in @('', '-moved', '-returned')) {
 if ($Fixture -eq 'layers') {
     python (Join-Path $PSScriptRoot 'check_overlay_filters.py') (Join-Path $output 'layers-dd.wire') (Join-Path $output 'layers-after.wire')
     if ($LASTEXITCODE -ne 0) { throw 'Nested overlay filter wire comparison failed' }
+}
+
+if ($Fixture -eq 'area_transfer') {
+    python (Join-Path $PSScriptRoot 'check_area_transfer.py') (Join-Path $output 'area-transfer-dd.wire') (Join-Path $output 'area-transfer-after.wire')
+    if ($LASTEXITCODE -ne 0) { throw 'Live area transfer wire comparison failed' }
 }

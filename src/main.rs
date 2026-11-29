@@ -3376,6 +3376,7 @@ fn run() {
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
         tick_started: Cell::new(std::time::Instant::now()),
+        animation_clock_gap: Cell::new(0.0),
         tick_deadline: Cell::new(std::time::Instant::now()
             + std::time::Duration::from_secs_f64((f64::from(tick_lag) / 10.0).max(0.001))),
         log: Cell::new(CONSOLE_LOG),
@@ -3859,6 +3860,7 @@ fn run() {
                         busy = std::time::Duration::ZERO;
                         map_busy = std::time::Duration::ZERO;
                         last_tick = std::time::Instant::now();
+                        let animation_clock_gap = f64::from(vm.world.tick_lag.get());
                         vm.advance_tick();
                         if profiler::active() {
                             profiler::set_tick(vm.now.get());
@@ -3909,6 +3911,9 @@ fn run() {
                         if server.update_world_name(&live_name) {
                             eprintln!("[net] world.name changed: {live_name}");
                         }
+                        // Preserve the accumulated/saved gap from tick entry even
+                        // when DM changed tick_lag during this pass.
+                        vm.world.animation_clock_gap.set(animation_clock_gap);
                     }
                     // A dropped connection runs the DMB's `/client/Del` and the
                     // built-in detach, which calls `mob.Logout()` and leaves the

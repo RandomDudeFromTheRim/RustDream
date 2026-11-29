@@ -1895,6 +1895,38 @@ fn map_body(
     body
 }
 
+/// Create the binding when an area first acquires a published turf. An area can
+/// be allocated and edited long before it has any cells in a client's map.
+fn ensure_live_area(
+    vm: &Vm<'_>,
+    resources: &[ResourceFile],
+    world: &mut WireWorld,
+    area: u32,
+    recycled: &mut Vec<u32>,
+) -> Option<u32> {
+    let index = world.area_index.get(&area).copied();
+    if let Some(index) = index
+        && world.area_appids.iter().any(|&(bound, _)| bound == index)
+    {
+        return Some(index);
+    }
+    let body = map_body(vm, resources, world, area, 0, recycled)?;
+    let (appid, _, fresh) = world.intern_appearance(body);
+    if let Some(old) = world.visual_appid(area) {
+        world.release_appearance(old);
+    }
+    let index = index.unwrap_or_else(|| {
+        world.area_index.values().copied().max().unwrap_or(0).saturating_add(1)
+    });
+    world.area_index.insert(area, index);
+    world.area_appids.push((index, appid));
+    world.set_visual_appid(area, appid);
+    if fresh {
+        recycled.push(appid);
+    }
+    Some(index)
+}
+
 fn map_body_snapshot(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
@@ -3547,7 +3579,6 @@ impl Server {
         if trace {
             eprintln!("[map] visual={object} kind={kind:#x} old={old_appid:?} cell={cell:?}");
         }
-        let Some(old_appid) = old_appid else { return };
         // Stock republishes an area's appearance silently in a world with no
         // visible area cells; there is no post-login frame for the minimal area
         // probe, so keep its id stable and only refresh the cached body.
@@ -3555,7 +3586,7 @@ impl Server {
             // Weather and other plane overlays live on the area appearance
             // (`area.overlays`). Keeping the old id and silently replacing its
             // cached body leaves every connected client with the old area, so
-            // publish a fresh area body and its 0x0086 binding.
+            // publish a fresh area body in the map's 0x00f1 binding section.
             let Some(index) = world.area_index.get(&object).copied() else {
                 return;
             };
@@ -3578,18 +3609,33 @@ impl Server {
             if recycled {
                 self.invalidate_appid(appid);
             }
-            let mut reply = index.to_le_bytes().to_vec();
-            reply.extend_from_slice(&appid.to_le_bytes());
+            let refresh = WireWorld::cell_refresh_bodies(&[], &[(index, appid)]);
             let Some(world) = self.world.as_ref() else { return };
             for c in &mut self.clients {
-                if !c.sent_refresh { continue; }
+                if !c.sent_refresh || !c.areas_bound.contains(&index) { continue; }
                 c.ensure_appid(world, appid);
-                c.send(S2C_AREA_APPEARANCE, &reply);
+                for body in &refresh {
+                    c.send(S2C_CELL_REFRESH, body);
+                }
             }
             return;
         }
         let Some(cell) = cell else { return };
+        let Some(old_appid) = old_appid else { return };
+        let area_object = vm.objects.borrow().get(object as usize)
+            .and_then(|slot| slot.fields.get(&vm.loc_id_spatial).copied())
+            .filter(|loc| loc.tag == 0x29 && live_object_kind(vm, loc.data) == Some(0x0b))
+            .map(|loc| loc.data);
         let mut fresh = Vec::new();
+        let area = match area_object {
+            Some(area) => {
+                let Some(index) = ensure_live_area(vm, &config.resources, world, area, &mut fresh) else { return };
+                index
+            }
+            None => 0xffff,
+        };
+        let previous_area = world.turf_area_index.get(cell).copied().unwrap_or(0xffff);
+        let area_appid = world.area_appids.iter().find(|&&(index, _)| index == area).map(|&(_, appid)| appid);
         let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
         let (appid, _, recycled) = world.intern_appearance(probe);
         if !fresh.is_empty() {
@@ -3606,19 +3652,22 @@ impl Server {
         if appid == previous {
             // Interning acquired a second use of the id this cell already has.
             world.release_appearance(appid);
-            world.set_visual_appid(object, appid);
+        } else {
+            world.release_appearance(previous);
+            world.set_turf_appid(cell, appid);
+        }
+        world.set_visual_appid(object, appid);
+        if let Some(index) = world.turf_area_index.get_mut(cell) {
+            *index = area;
+        }
+        if appid == previous && area == previous_area {
             return;
         }
-        world.release_appearance(previous);
-        world.set_turf_appid(cell, appid);
-        world.set_visual_appid(object, appid);
-        let area = world.turf_area_index.get(cell).copied().unwrap_or(0);
         let Some((x, y, z)) = world.cell_wire_coords(cell) else { return };
         if recycled {
             self.invalidate_appid(appid);
         }
         let Some(world) = self.world.as_ref() else { return };
-        let refresh = WireWorld::cell_refresh_bodies(&[(cell as u32, appid, area)]);
         for c in &mut self.clients {
             // A client whose cache does not cover the cell picks the new appid
             // up from the live grid on its next map refresh.
@@ -3626,6 +3675,14 @@ impl Server {
                 continue;
             }
             c.ensure_appid(world, appid);
+            let binding = area_appid.filter(|_| c.areas_bound.insert(area))
+                .map(|area_appid| {
+                    c.ensure_appid(world, area_appid);
+                    (area, area_appid)
+                });
+            let refresh = WireWorld::cell_refresh_bodies(
+                &[(cell as u32, appid, area)], binding.as_slice(),
+            );
             for body in &refresh {
                 c.send(S2C_CELL_REFRESH, body);
             }
@@ -3958,11 +4015,10 @@ impl Server {
         image_updates: &HashMap<u64, Vec<(u64, super::images::WireImage)>>,
     ) {
         use super::animate::{AnimInput, AnimStepInput, WireAnimStep};
-        // DD builds a step's start from the active tick value, but sends the frame
-        // with the previous tick's time (byond-re `FUN_10228e90` and
-        // `ServerSendAnimateMsg`), so a step made this tick has a 0.5 delay here.
+        // DD subtracts its saved tick clock, which is also world.time. During
+        // the main tick a zero-delay step starts at this same clock value.
         let now = vm.world.time.get();
-        let send_time = now - f64::from(vm.world.tick_lag.get());
+        let send_time = now;
         let config = Arc::clone(&self.config);
         let mut inputs = Vec::with_capacity(updates.len());
         // Overlay ids interning recycled while step bodies were built.
@@ -4044,7 +4100,7 @@ impl Server {
             } else {
                 Vec::new()
             };
-            inputs.push(AnimInput { object, steps, send: update.by_call && animatable });
+            inputs.push(AnimInput { object, steps, send: update.by_call && animatable, immediate: image });
         }
         for id in fresh {
             self.invalidate_appid(id);
@@ -4058,8 +4114,8 @@ impl Server {
         self.send_animation_frames_with(inputs, send_time, send_time, &HashMap::new());
     }
 
-    /// Intern the new steps' bodies, keep the ids per object, and send one frame
-    /// per animate() call that added steps. A step already sent keeps its ids (by
+    /// Intern the new steps' bodies and publish atom lists once per pass, or image
+    /// steps once per call. A step already sent keeps its ids (by
     /// `uid`); a step retired by a new sequence keeps its ids until its animation
     /// would have finished, so an old look is not rebound while a client is still
     /// fading it. Image modifies queued for a call are sent just before that
@@ -4140,10 +4196,11 @@ impl Server {
             if input.send {
                 let frames = if steps.is_empty() {
                     vec![AnimFrame { call_id: 0, continued: false, steps: Vec::new() }]
-                } else if added.is_empty() {
-                    // A stop call can change the existing list without adding a step.
+                } else if !input.immediate || added.is_empty() {
+                    // Map/screen atoms are queued once and send the complete current
+                    // chain. Images retain their per-call publication below.
                     vec![AnimFrame {
-                        call_id: steps[0].call_id,
+                        call_id: added.first().unwrap_or(&steps[0]).call_id,
                         continued: false,
                         steps: steps.iter().map(|s| s.step.clone()).collect(),
                     }]
@@ -7026,7 +7083,16 @@ mod tests {
                 retain_until: 0.0,
             }).collect(),
             send: true,
+            immediate: false,
         }
+    }
+
+    fn image_anim_input_calls(object: u32, steps: &[(u64, u64, bool, &[u8], &[u8])])
+        -> super::super::animate::AnimInput
+    {
+        let mut input = anim_input_calls(object, steps);
+        input.immediate = true;
+        input
     }
 
     fn appearances(frames: &[(u16, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {
@@ -7226,7 +7292,7 @@ mod tests {
         })]);
         let calls = [(1, 77, false, b"F".as_slice(), b"G".as_slice())];
         server.send_animation_frames_with(
-            vec![anim_input_calls(954, &calls)], 9.5, 10.0, &updates,
+            vec![image_anim_input_calls(954, &calls)], 9.5, 10.0, &updates,
         );
         server.poll(Duration::ZERO).unwrap();
         let frames = a.read_until(S2C_ANIMATE);
@@ -7276,7 +7342,7 @@ mod tests {
             (2, 78, false, b"G".as_slice(), b"H".as_slice()),
         ];
         server.send_animation_frames_with(
-            vec![anim_input_calls(954, &calls)], 9.5, 10.0, &updates,
+            vec![image_anim_input_calls(954, &calls)], 9.5, 10.0, &updates,
         );
         server.poll(Duration::ZERO).unwrap();
         let first = a.read_until(S2C_ANIMATE);
@@ -7551,7 +7617,7 @@ mod tests {
     }
 
     #[test]
-    fn animate_frames_follow_each_call_and_tick_delay() {
+    fn atom_animation_flushes_the_complete_chain_and_tick_delay() {
         use super::super::animate::S2C_ANIMATE;
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
         let mut server = Server::bind(config).unwrap();
@@ -7579,26 +7645,20 @@ mod tests {
         server.poll(Duration::ZERO).unwrap();
         a.read_until(S2C_INVIEW);
 
-        // Three animate() calls in one flush: one fresh frame, then two appends.
+        // Three calls on an atom coalesce into one fresh complete chain.
         let calls = [(1, 10, false, b"A".as_slice(), b"B".as_slice()),
                      (2, 11, true, b"B".as_slice(), b"C".as_slice()),
                      (3, 12, true, b"C".as_slice(), b"D".as_slice())];
         server.send_animation_frames(vec![anim_input_calls(952, &calls)], 9.5);
         server.poll(Duration::ZERO).unwrap();
-        let mut anims = Vec::new();
-        for _ in 0..3 {
-            let frames = a.read_until(S2C_ANIMATE);
-            anims.extend(frames.into_iter()
-                .filter(|(typ, _)| *typ == S2C_ANIMATE)
-                .map(|(_, body)| body));
-        }
-        assert_eq!(anims.len(), 3);
-        for (i, body) in anims.iter().enumerate() {
-            assert_eq!(&body[1..5], &reference.to_le_bytes());
-            assert_eq!(body[11], if i == 0 { 1 } else { 0 }, "only the first call is fresh");
-            assert_eq!(u16::from_le_bytes([body[12], body[13]]), 1, "one step per call");
-            assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), 0.5);
-        }
+        let frames = a.read_until(S2C_ANIMATE);
+        let anims: Vec<_> = frames.iter().filter(|(typ, _)| *typ == S2C_ANIMATE).collect();
+        assert_eq!(anims.len(), 1);
+        let body = &anims[0].1;
+        assert_eq!(&body[1..5], &reference.to_le_bytes());
+        assert_eq!(body[11], 1, "the complete chain replaces the cached list");
+        assert_eq!(u16::from_le_bytes([body[12], body[13]]), 3, "all steps in one frame");
+        assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), 0.5);
         assert!(a.nothing_pending());
 
         // A client that starts holding an already-animated object gets the whole

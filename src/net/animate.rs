@@ -131,6 +131,8 @@ pub struct AnimInput {
     /// Send the list to the clients that see the object (an animate() call changed it).
     /// False when only finished sequences were dropped.
     pub send: bool,
+    /// Images publish individual calls; map and screen atoms publish their full list.
+    pub immediate: bool,
 }
 
 /// A step in the list last sent, with the call that made it and the appearance ids it

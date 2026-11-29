@@ -155,6 +155,8 @@ pub(crate) struct WorldState {
     /// Set by the serve loop; nothing is recorded until something drains it.
     pub(crate) journal_enabled: Cell<bool>,
     pub(crate) time: Cell<f64>,
+    /// Native active clock is one saved tick ahead between main-tick passes.
+    pub(crate) animation_clock_gap: Cell<f64>,
     pub(crate) tick_lag: Cell<f32>,
     /// Wall-clock start of the current tick. `world.tick_usage` is elapsed time
     /// from here, as in dd.exe; it is not the backlog gate used by `sleep(-1)`.
@@ -799,6 +801,7 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     if is_turf && previous_data != next_data {
+        f.world.note_mutation(MapMutation::Visual(id));
         let coords = f.world.grid.borrow().positions.get(&id).copied();
         if let Some(coords) = coords {
             let mut grid = f.world.grid.borrow_mut();
