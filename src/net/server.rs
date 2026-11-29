@@ -316,7 +316,6 @@ pub struct VerbInvocation {
 #[derive(Clone, Debug)]
 pub struct VerbListInvocation {
     pub connection: u64,
-    pub self_ref: u32,
     pub request: VerbListRequest,
     /// Wire refs this client was sent, mapped back to VM object ids.
     pub refs: WireRefMap,
@@ -3506,6 +3505,24 @@ impl Server {
         self.clients.iter().find(|c| c.conn_id == connection)?.vm_client
     }
 
+    /// Every atom-table ref this connection still holds. A list expansion can
+    /// name any of them, not just the src and already-supplied args in the
+    /// request, so a resolve reply has to translate through this whole map.
+    pub(crate) fn client_held_refs(&self, connection: u64) -> WireRefMap {
+        let Some(client) = self.clients.iter().find(|c| c.conn_id == connection) else {
+            return WireRefMap::new();
+        };
+        let mut refs: WireRefMap = client.held.iter()
+            .map(|(&(table, reference), held)| ((table, reference), held.object))
+            .collect();
+        // `bind_self_mob` unholds the mob and gives it a self record instead,
+        // but DS can still pick it by that mob-table ref. Mirror `resolve_ref`.
+        if let Some(mob) = client.self_mob {
+            refs.insert((Table::Mob, client.self_rec.reference), mob);
+        }
+        refs
+    }
+
     /// The TopicData a connection logged in with (the connect URL's query, one
     /// leading `#`/`?` dropped). DD passes it to `client/New(TopicData)`,
     /// whose default calls `client/Topic` with it when it is set.
@@ -5992,13 +6009,12 @@ impl Server {
                     let refs = self.client_ref_map(idx, &wanted);
                     if wire_log_enabled() {
                         self.clients[idx].log(format!(
-                            "verb list type=0x{typ:04x} filter={} mask={:#x} text={:?}",
-                            request.filter, request.type_mask, request.text
+                            "verb list type=0x{typ:04x} filter={} mask={:#x} src_kind={:#x} src_ref={:#x} text={:?}",
+                            request.filter, request.type_mask, request.src_kind, request.src_ref, request.text
                         ));
                     }
                     let invocation = VerbListInvocation {
                         connection: self.clients[idx].conn_id,
-                        self_ref: self.clients[idx].self_rec.reference,
                         request,
                         refs,
                     };
@@ -6939,6 +6955,20 @@ mod tests {
         let map = server.client_ref_map(0, &[(1, reference)]);
         assert_eq!(map.get(&(Table::Obj, reference)), Some(&903));
         assert!(server.client_ref_map(0, &[(1, reference.wrapping_add(1000))]).is_empty());
+    }
+
+    #[test]
+    fn verb_held_refs_include_the_clients_own_mob() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let (c, _peer) = loopback_client();
+        let connection = c.conn_id;
+        server.clients.push(c);
+        server.clients[0].self_mob = Some(900);
+        server.clients[0].self_rec = SelfRec { reference: 4, key: 7 };
+
+        let refs = server.client_held_refs(connection);
+        assert_eq!(refs.get(&(Table::Mob, 4)), Some(&900));
     }
 
     pub(super) struct MockClient {

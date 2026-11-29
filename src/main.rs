@@ -454,6 +454,29 @@ fn verb_ref_val(
     wire_atom_val(vm, kind, ref_id, 0, 0, link_z, refs)
 }
 
+/// The verb's real src for an argproc request. Fugue's `encodeVerbExpansionRequest`
+/// sends the verb's src, so a mob naming its own self ref is the player mob, not
+/// the client object. TG's `view(client.view, src)` argproc reads `src.client.view`
+/// first; with the client as src that field read errors on `/client/var/client`
+/// before `view()` is even called.
+fn verb_list_src_val(
+    vm: &Vm<'_>,
+    kind: u8,
+    ref_id: u32,
+    link_z: Option<u16>,
+    client: Val,
+    refs: &net::wire::WireRefMap,
+) -> Val {
+    if kind == 0x08 || kind == 0x00 {
+        return client;
+    }
+    if kind == 3 {
+        let (x, y) = unpack_turf_ref(ref_id);
+        return wire_atom_val(vm, kind, 0, x, y, link_z, refs);
+    }
+    wire_atom_val(vm, kind, ref_id, 0, 0, link_z, refs)
+}
+
 /// Read a string value from a `params2list` result by its key.
 fn topic_list_value(vm: &Vm<'_>, list: Val, key: &str) -> Option<String> {
     if list.tag != 0x28 {
@@ -910,13 +933,48 @@ fn dm_wire_ref(vm: &Vm<'_>, value: Val) -> (u8, u32) {
             match type_tag {
                 0x08 => (0x02, value.data),
                 0x09 => (0x01, value.data),
-                0x0A => (0x07, value.data),
+                0x0A => {
+                    // A turf has no atom-table ref: DS names it by its flat
+                    // wire cell id, the same number `turf_by_cell` reads.
+                    let grid = vm.world.grid.borrow();
+                    grid.positions.get(&(value.data as u32)).copied()
+                        .and_then(|(x, y, z)| {
+                            let (maxx, maxy, _) = grid.dimensions;
+                            (x >= 1 && y >= 1 && z >= 1)
+                                .then(|| (((z - 1) * maxy + (y - 1)) * maxx + (x - 1)) as u32)
+                        })
+                        .map_or((0x09, (0x29u32 << 24) | value.data), |cell| (0x07, cell))
+                }
                 0x0B => (0x04, value.data),
                 _ => (0x09, (0x29u32 << 24) | value.data),
             }
         }
         0x2A => (0x0A, value.data),
         tag => (0x09, (tag as u32) << 24 | value.data),
+    }
+}
+
+/// `dm_wire_ref` names obj/mob atoms by their VM object id, which is only the
+/// wire value after a verb is already running. A client picks an atom by the
+/// atom-table ref it holds, so an expansion/resolve reply must use that ref.
+fn held_ref_for(table: net::ids::Table, object: u32, refs: &net::wire::WireRefMap) -> Option<u32> {
+    refs.iter()
+        .find(|&((held_table, _), held_object)| *held_table == table && *held_object == object)
+        .map(|((_, reference), _)| *reference)
+}
+
+fn client_dm_wire_ref(
+    vm: &Vm<'_>,
+    value: Val,
+    refs: &net::wire::WireRefMap,
+) -> (u8, u32) {
+    let (kind, object) = dm_wire_ref(vm, value);
+    match kind {
+        0x01 | 0x02 => {
+            let table = if kind == 0x02 { net::ids::Table::Mob } else { net::ids::Table::Obj };
+            held_ref_for(table, object, refs).map_or((kind, object), |reference| (kind, reference))
+        }
+        _ => (kind, object),
     }
 }
 
@@ -980,7 +1038,15 @@ fn call_verb_argproc(
         let text = unescape_verb_text(&request.text).to_owned();
         args.push(Val { tag: 0x06, data: vm.alloc_string(text) });
     }
-    vm.call_as(proc_id, args, 0, src, player).ok()
+    match vm.call_as(proc_id, args, 0, src, player) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            if net::trace("ui") {
+                eprintln!("[verb-list] argproc {proc_id} error: {error}");
+            }
+            None
+        }
+    }
 }
 
 fn verb_list_items(vm: &Vm<'_>, value: Val) -> Vec<Val> {
@@ -1000,7 +1066,11 @@ fn dispatch_verb_list_requests(
     resolves: Vec<net::server::VerbListInvocation>,
     server: &mut net::server::Server,
 ) {
-    use net::messages::{contains_full_word, input_choices, input_resolved, verb_choice_text, words_equal, S2C_INPUT_CHOICES, S2C_INPUT_RESOLVED};
+    use net::messages::{
+        atom_arg_ref_from_text, contains_full_word, input_choices, input_resolved,
+        verb_choice_text, verb_list_choice_text, words_equal, S2C_INPUT_CHOICES,
+        S2C_INPUT_RESOLVED,
+    };
     for (invocation, resolving) in expands.into_iter().map(|i| (i, false))
         .chain(resolves.into_iter().map(|i| (i, true)))
     {
@@ -1012,11 +1082,13 @@ fn dispatch_verb_list_requests(
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
         let link_z = link_avatar_z(vm, client);
-        let src = verb_ref_val(
+        // A resolve can name any atom the client holds; the request's `refs`
+        // only carries its src and supplied args, so use the full held map.
+        let wire_refs = server.client_held_refs(invocation.connection);
+        let src = verb_list_src_val(
             vm,
             invocation.request.src_kind,
             invocation.request.src_ref,
-            invocation.self_ref,
             link_z,
             client,
             &invocation.refs,
@@ -1029,10 +1101,50 @@ fn dispatch_verb_list_requests(
         };
         let items = verb_list_items(vm, list);
         if resolving {
-            let found = items.into_iter()
-                .find(|&value| verb_type_mask_accepts(vm, invocation.request.type_mask, value)
-                    && words_equal(&invocation.request.text, &verb_choice_name(vm, value)));
-            let (kind, value) = found.map_or((0, 0xffff), |value| dm_wire_ref(vm, value));
+            let text = verb_list_choice_text(&invocation.request.text);
+            let suffix_ref = atom_arg_ref_from_text(&invocation.request.text);
+            let listed: Vec<(Val, String, (u8, u32))> = items.iter().copied()
+                .map(|value| (value, verb_choice_name(vm, value), client_dm_wire_ref(vm, value, &wire_refs)))
+                .collect();
+            // DS appends a unique atom ref to every picked name. Two atoms in
+            // view() can share a name, so prefer that exact ref over the name.
+            let found = suffix_ref.and_then(|want| {
+                listed.iter().find(|(value, _, wire)| {
+                    verb_type_mask_accepts(vm, invocation.request.type_mask, *value)
+                        && *wire == want
+                }).map(|(value, _, _)| *value)
+            }).or_else(|| {
+                listed.iter().find(|(value, name, _)| {
+                    verb_type_mask_accepts(vm, invocation.request.type_mask, *value)
+                        && words_equal(text, name)
+                }).map(|(value, _, _)| *value)
+            });
+            let (kind, value) = found.map_or((0, 0xffff), |value| {
+                client_dm_wire_ref(vm, value, &wire_refs)
+            });
+            if net::trace("ui") {
+                let listed_dbg: Vec<(u32, &str, (u8, u32))> = listed.iter()
+                    .map(|(value, name, wire)| (value.data, name.as_str(), *wire))
+                    .collect();
+                eprintln!(
+                    "[verb-list] resolve filter={} proc={:?} mask={:#x} req_src={:#x}/{:#x} src={:#x}/{} player={:#x}/{} text={:?} name={:?} ref={:?} listed={:?} -> {}:{}",
+                    invocation.request.filter,
+                    vm.argprocs.get(invocation.request.filter as usize),
+                    invocation.request.type_mask,
+                    invocation.request.src_kind,
+                    invocation.request.src_ref,
+                    src.tag,
+                    src.data,
+                    player.tag,
+                    player.data,
+                    invocation.request.text,
+                    text,
+                    suffix_ref,
+                    listed_dbg,
+                    kind,
+                    value,
+                );
+            }
             server.send_to_connection(
                 invocation.connection,
                 S2C_INPUT_RESOLVED,
@@ -4610,5 +4722,16 @@ mod tests {
         assert_eq!(unpack_turf_ref(0x000e_0011), (17, 14));
         assert_eq!(unpack_turf_ref(0), (0, 0));
         assert_eq!(unpack_turf_ref(0xffff_ffff), (0xffff, 0xffff));
+    }
+
+    #[test]
+    fn verb_list_obj_ref_comes_from_client_table() {
+        use net::ids::Table;
+        let mut refs = net::wire::WireRefMap::new();
+        refs.insert((Table::Obj, 0x7ead), 210168);
+        refs.insert((Table::Mob, 0x4c), 1638753);
+        assert_eq!(held_ref_for(Table::Obj, 210168, &refs), Some(0x7ead));
+        assert_eq!(held_ref_for(Table::Mob, 1638753, &refs), Some(0x4c));
+        assert_eq!(held_ref_for(Table::Obj, 1638753, &refs), None);
     }
 }

@@ -937,6 +937,20 @@ pub fn unescape_verb_text(raw: &str) -> &str {
     if raw.starts_with('\\') && raw.len() > 1 { &raw[1..] } else { raw }
 }
 
+/// DreamSeeker appends `.0x<ref>` to atom names in a verb prompt, including in
+/// the choice text it sends back with c2s `0x0039`. The server compares that
+/// text with the argproc's plain DM names, so strip the suffix first. The
+/// suffix itself is checked separately with `atom_arg_ref_from_text`.
+pub fn verb_list_choice_text(raw: &str) -> &str {
+    let Some((name, hex)) = raw.rsplit_once(".0x").or_else(|| raw.rsplit_once(".0X")) else {
+        return raw;
+    };
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return raw;
+    }
+    name
+}
+
 /// DD appends the typed/picked text to an argproc's arguments only when the
 /// proc's declared argument count is exactly the prior arguments plus one.
 pub fn verb_argproc_wants_text(declared: usize, prior: usize) -> bool {
@@ -1129,15 +1143,16 @@ pub fn parse_atom_arg_resolve(body: &[u8]) -> Option<(u32, String)> {
 
 /// Turn the `.0x...` suffix DreamSeeker sends into a c2s atom ref. The high
 /// byte is BYOND's ref type id; the remaining bits are the wire value: a flat
-/// cell for turfs, an atom-table ref for mobs/objs.
+/// cell for turfs, an atom-table ref for mobs/objs/areas.
 pub fn atom_arg_ref_from_text(text: &str) -> Option<(u8, u32)> {
-    let hex = text.rsplit_once(".0x")?.1;
+    let hex = text.rsplit_once(".0x").or_else(|| text.rsplit_once(".0X"))?.1;
     let raw = u32::from_str_radix(hex, 16).ok()?;
     let value = raw & 0x00ff_ffff;
     match raw >> 24 {
         0x01 => Some((7, value)), // /turf: kind 7 carries the cell id
         0x02 => Some((1, value)), // /obj
         0x03 => Some((2, value)), // /mob
+        0x04 => Some((4, value)), // /area
         _ => None,
     }
 }
@@ -2226,5 +2241,25 @@ mod tests {
         assert!(verb_argproc_wants_text(1, 0));
         assert!(!verb_argproc_wants_text(0, 0));
         assert!(!verb_argproc_wants_text(2, 0));
+    }
+
+    #[test]
+    fn verb_picked_atom_ref() {
+        assert_eq!(
+            verb_list_choice_text("reinforced-window.0x2007ead"),
+            "reinforced-window"
+        );
+        assert_eq!(verb_list_choice_text("monkey-(42).0x300000b"), "monkey-(42)");
+        assert_eq!(verb_list_choice_text("AI Upload Area"), "AI Upload Area");
+        assert_eq!(verb_list_choice_text("area.0xzz"), "area.0xzz");
+        assert_eq!(atom_arg_ref_from_text("reinforced-window.0x2007ead"), Some((1, 0x7ead)));
+        assert_eq!(atom_arg_ref_from_text("monkey-(42).0x300000b"), Some((2, 0xb)));
+        assert_eq!(atom_arg_ref_from_text("floor.0x100007f"), Some((7, 0x7f)));
+        assert_eq!(atom_arg_ref_from_text("AI Upload.0x4000001"), Some((4, 1)));
+        assert_eq!(atom_arg_ref_from_text("AI Upload Area"), None);
+        assert!(words_equal(
+            verb_list_choice_text("reinforced-window.0x2007ead"),
+            "reinforced window"
+        ));
     }
 }
