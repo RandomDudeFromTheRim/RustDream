@@ -411,9 +411,10 @@ impl<'a> Vm<'a> {
     }
 
     /// fcopy(src, dst). When both names end in `/` the directory tree is copied.
-    /// Otherwise `src` is one file (or resource); dd.exe creates the directories
-    /// leading to `dst` first, so `fcopy("a.txt", "dir/")` leaves `dir/` behind and
-    /// still fails (probe `worldfix`).
+    /// Otherwise `src` is one file (or resource). dd.exe opens `dst` before it
+    /// reads `src`, so a failed copy still leaves an empty destination file; it
+    /// also creates the directories leading to `dst` first, so `fcopy("a.txt",
+    /// "dir/")` leaves `dir/` behind and fails (probes `worldfix`, `fcopyempty`).
     pub(crate) fn copy_path(&self, src: Val, dst_raw: &str) -> bool {
         let is_dir_name = |s: &str| s.ends_with('/') || s.ends_with('\\');
         let dst = self.resolve_path(dst_raw);
@@ -424,16 +425,22 @@ impl<'a> Vm<'a> {
                 return is_dir_name(dst_raw) && from.is_dir() && copy_tree(&from, &dst).is_ok();
             }
         }
-        let Some(bytes) = self.file_bytes(src) else {
-            return false;
-        };
         let dir = if is_dir_name(dst_raw) { Some(dst.as_path()) } else { dst.parent() };
         if let Some(dir) = dir
             && std::fs::create_dir_all(dir).is_err()
         {
             return false;
         }
-        !is_dir_name(dst_raw) && std::fs::write(&dst, bytes).is_ok()
+        if is_dir_name(dst_raw) {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::create(&dst) else {
+            return false;
+        };
+        let Some(bytes) = self.file_bytes(src) else {
+            return false;
+        };
+        std::io::Write::write_all(&mut file, &bytes).is_ok()
     }
 
     pub(crate) fn file_bytes(&self, file: Val) -> Option<std::borrow::Cow<'_, [u8]>> {
