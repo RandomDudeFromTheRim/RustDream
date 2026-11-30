@@ -643,7 +643,7 @@ impl<'a> Vm<'a> {
         );
         let (icon_slots, pixel_bytes, resource_bytes) = self.icon_store.retained_bytes();
         let cache = self.icon_store.decoded.borrow();
-        let (cache_entries, cache_bytes, cache_limit) = cache.memory_stats();
+        let (cache_entries, cache_bytes, cache_limit, weak_entries) = cache.memory_stats();
         let (rss, private, _) = super::progress::process_memory();
         eprintln!("[mem-detail] {}", serde_json::json!({
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
@@ -656,9 +656,10 @@ impl<'a> Vm<'a> {
             "intern_key_bytes": self.intern.borrow().keys().map(String::capacity).sum::<usize>(),
             "icon_slots": icon_slots, "unique_pixel_bytes": pixel_bytes, "dynamic_resource_bytes": resource_bytes,
             "decoded_cache_entries": cache_entries, "decoded_cache_bytes": cache_bytes,
-            "decoded_cache_limit": cache_limit, "filter_cache_entries": super::filters::cache_sizes(),
+            "decoded_cache_limit": cache_limit, "decoded_base_weak_entries": weak_entries,
+            "filter_cache_entries": super::filters::cache_sizes(),
             "refcounts": self.world.ref_counts.borrow().memory_stats(),
-            "automatic_reclamation": objects + lists < 200_000
+            "zero_count_reclamation_allowed": objects + lists < 200_000
                 || std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_some_and(|value| value != "0"),
         }));
         self.dump_proc_profile();

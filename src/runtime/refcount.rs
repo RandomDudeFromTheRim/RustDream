@@ -239,6 +239,7 @@ impl RefCounts {
             "queued": self.zero.len(), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>(),
             "pinned_lists": self.pinned.len(), "keyed_mobs": self.keyed_mobs.len(),
+            "proc_exit_threshold": exit_settle_threshold(),
         })
     }
 
