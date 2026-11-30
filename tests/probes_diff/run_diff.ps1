@@ -509,7 +509,7 @@ if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
             }
             $line = Get-Content -LiteralPath $job.Log -ErrorAction SilentlyContinue | Where-Object { $_ -match "^\s*-> $([regex]::Escape($name)):" } | Select-Object -Last 1
             if (-not $line) { $line = "  -> ${name}: (no summary line; see below)" }
-            $bad = @($rowsByProbe[$name] | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') }).Count
+            $bad = @($rowsByProbe[$name] | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR', 'CACHE_MISS') }).Count
             if ($bad -gt 0 -or -not $rowsOk) {
                 Write-Host $line -ForegroundColor Red
                 Get-Content -LiteralPath $job.Log -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch '^\s*$' } | ForEach-Object { Write-Host "     $_" }
@@ -569,6 +569,12 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
             StdErr = (Get-Text (Join-Path $dir 'dd_stderr.txt'))
         }
         Say "  oracle reused  $oracleFile"
+    } elseif ($OfflineOracle) {
+        $table.Add([pscustomobject]@{
+            Probe = $name; Check = '<oracle-cache>'; Status = 'CACHE_MISS'; Oracle = ''; Ours = ''
+            Note = 'No matching cached oracle; DreamDaemon was not started'
+        })
+        continue
     } else {
         $oracle = Invoke-Oracle -dir $dir -name $name
         if ($oracle.Ok) {
@@ -733,7 +739,7 @@ if ($RowsPath) {
 # ---------------------------------------------------------------------------
 $total = $table.Count
 $pass = @($table | Where-Object { $_.Status -eq 'PASS' -or $_.Status -eq 'PASS_NUM' }).Count
-$fail = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') }).Count
+$fail = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR', 'CACHE_MISS') }).Count
 $na = @($table | Where-Object { $_.Status -like 'ORACLE*' -or $_.Status -eq 'DRIVER' -or $_.Status -eq 'ORACLE_ERR' }).Count
 $other = $total - $pass - $fail - $na
 
@@ -744,12 +750,12 @@ Write-Host ("=" * 100)
 $byProbe = $table | Group-Object Probe | Sort-Object Name
 foreach ($g in $byProbe) {
     $p = @($g.Group | Where-Object { $_.Status -in @('PASS', 'PASS_NUM') }).Count
-    $f = @($g.Group | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') }).Count
+    $f = @($g.Group | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR', 'CACHE_MISS') }).Count
     $n = @($g.Group | Where-Object { $_.Status -like 'ORACLE*' -or $_.Status -eq 'DRIVER' -or $_.Status -eq 'ORACLE_ERR' }).Count
     Say ("  {0,-16} pass={1,-3} fail={2,-3} na={3}" -f $g.Name, $p, $f, $n)
 }
 
-$failRows = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR') })
+$failRows = @($table | Where-Object { $_.Status -in @('FAIL', 'OURS_ERR', 'OURS_TIMEOUT', 'OURS_NOEXEC', 'OURS_NOPROC', 'COMPILE_ERR', 'CACHE_MISS') })
 if ($failRows.Count -gt 0) {
     Write-Host ""
     Write-Host "FAILURES:" -ForegroundColor Red
