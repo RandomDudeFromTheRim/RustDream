@@ -5,7 +5,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -316,14 +316,18 @@ impl Icon {
 struct CachedIcon {
     icon: Rc<Icon>,
     bytes: usize,
-    touched: u64,
+    previous: Option<u32>,
+    next: Option<u32>,
 }
 
 pub(crate) struct DecodedIcons {
     entries: HashMap<u32, CachedIcon>,
     bytes: usize,
     limit: usize,
-    clock: u64,
+    oldest: Option<u32>,
+    newest: Option<u32>,
+    live_bases: HashMap<u32, Weak<Icon>>,
+    insertions: usize,
 }
 
 impl Default for DecodedIcons {
@@ -337,11 +341,12 @@ impl Default for DecodedIcons {
 
 impl DecodedIcons {
     fn with_limit(limit: usize) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, limit, clock: 0 }
+        Self { entries: HashMap::new(), bytes: 0, limit, oldest: None, newest: None,
+            live_bases: HashMap::new(), insertions: 0 }
     }
 
-    pub(crate) fn memory_stats(&self) -> (usize, usize, usize) {
-        (self.entries.len(), self.bytes, self.limit)
+    pub(crate) fn memory_stats(&self) -> (usize, usize, usize, usize) {
+        (self.entries.len(), self.bytes, self.limit, self.live_bases.len())
     }
 
     fn values(&self) -> impl Iterator<Item = &Rc<Icon>> {
@@ -349,28 +354,86 @@ impl DecodedIcons {
     }
 
     fn get(&mut self, id: u32) -> Option<Rc<Icon>> {
-        let entry = self.entries.get_mut(&id)?;
-        self.clock = self.clock.saturating_add(1);
-        entry.touched = self.clock;
-        Some(Rc::clone(&entry.icon))
+        let Some(entry) = self.entries.get(&id) else {
+            let icon = self.live_bases.get(&id).and_then(Weak::upgrade);
+            if let Some(icon) = &icon {
+                // A live icon may still own this base after LRU eviction. Reuse
+                // it rather than decoding another copy of the same pixels.
+                self.insert(id, Rc::clone(icon));
+            } else {
+                self.live_bases.remove(&id);
+            }
+            return icon;
+        };
+        let icon = Rc::clone(&entry.icon);
+        let (previous, next) = (entry.previous, entry.next);
+        if self.newest != Some(id) {
+            self.unlink(previous, next);
+            if let Some(newest) = self.newest {
+                self.entries.get_mut(&newest).unwrap().next = Some(id);
+            } else {
+                self.oldest = Some(id);
+            }
+            let entry = self.entries.get_mut(&id).unwrap();
+            entry.previous = self.newest;
+            entry.next = None;
+            self.newest = Some(id);
+        }
+        Some(icon)
+    }
+
+    fn unlink(&mut self, previous: Option<u32>, next: Option<u32>) {
+        if let Some(previous) = previous {
+            self.entries.get_mut(&previous).unwrap().next = next;
+        } else {
+            self.oldest = next;
+        }
+        if let Some(next) = next {
+            self.entries.get_mut(&next).unwrap().previous = previous;
+        } else {
+            self.newest = previous;
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        if let Some(entry) = self.entries.remove(&id) {
+            if Rc::strong_count(&entry.icon) == 1 {
+                self.live_bases.remove(&id);
+            }
+            self.unlink(entry.previous, entry.next);
+            self.bytes -= entry.bytes;
+        }
     }
 
     fn insert(&mut self, id: u32, icon: Rc<Icon>) {
-        if let Some(old) = self.entries.remove(&id) {
-            self.bytes -= old.bytes;
+        self.remove(id);
+        self.insertions += 1;
+        if self.insertions == 256 {
+            self.live_bases.retain(|_, icon| icon.strong_count() > 0);
+            if self.live_bases.capacity() > self.live_bases.len().saturating_mul(4).max(64) {
+                self.live_bases.shrink_to(self.live_bases.len().saturating_mul(2));
+            }
+            self.insertions = 0;
         }
+        self.live_bases.insert(id, Rc::downgrade(&icon));
         let bytes = decoded_storage_bytes(&icon);
         if bytes > self.limit || self.limit == 0 {
             return;
         }
         while self.bytes > self.limit - bytes {
-            let victim = self.entries.iter().min_by_key(|(_, entry)| entry.touched).map(|(&id, _)| id);
-            let Some(victim) = victim else { break };
-            self.bytes -= self.entries.remove(&victim).unwrap().bytes;
+            self.remove(self.oldest.expect("nonempty decoded-icon LRU"));
         }
-        self.clock = self.clock.saturating_add(1);
-        self.entries.insert(id, CachedIcon { icon, bytes, touched: self.clock });
+        self.entries.insert(id, CachedIcon { icon, bytes, previous: self.newest, next: None });
+        if let Some(newest) = self.newest {
+            self.entries.get_mut(&newest).unwrap().next = Some(id);
+        } else {
+            self.oldest = Some(id);
+        }
+        self.newest = Some(id);
         self.bytes += bytes;
+        if self.entries.capacity() > self.entries.len().saturating_mul(4).max(64) {
+            self.entries.shrink_to(self.entries.len().saturating_mul(2));
+        }
     }
 }
 
@@ -2318,9 +2381,49 @@ mod client_ordinal_tests {
             assert!(cache.bytes <= cache.limit);
             assert!(cache.entries.len() <= 2);
         }
-        assert!(cache.get(1).is_none());
+        assert!(!cache.entries.contains_key(&1));
+        assert!(Rc::ptr_eq(&cache.get(1).unwrap(), &held));
         assert_eq!(held.states[0].tiles[0][0], [3; 4]);
         assert_eq!(icon.states[0].tiles[0][0], [3; 4]);
+    }
+
+    #[test]
+    fn large_decode_evicts_a_small_icon_working_set_in_lru_order() {
+        let small = pixels([1; 4]);
+        let cost = decoded_storage_bytes(&small);
+        let mut cache = DecodedIcons::with_limit(cost * 1_000);
+        for id in 0..1_000 { cache.insert(id, Rc::clone(&small)); }
+        assert_eq!(cache.oldest, Some(0));
+        assert_eq!(cache.newest, Some(999));
+        cache.get(0);
+        assert_eq!(cache.oldest, Some(1));
+        assert_eq!(cache.newest, Some(0));
+        let mut large = (*small).clone();
+        large.states[0].tiles[0].resize((cache.limit - cost) / 4, [2; 4]);
+        cache.insert(1_000, Rc::new(large));
+        assert!(cache.bytes <= cache.limit);
+        assert!(cache.entries.len() <= 2);
+        assert_eq!(cache.newest, Some(1_000));
+        assert!(cache.entries.capacity() <= 64);
+        cache.insert(1_000, pixels([3; 4]));
+        assert!(cache.get(1_000).is_some());
+        assert_eq!(cache.newest, Some(1_000));
+    }
+
+    #[test]
+    fn zero_budget_reuses_live_bases_without_retaining_dead_pixel_allocations() {
+        let mut cache = DecodedIcons::with_limit(0);
+        let icon = pixels([7; 4]);
+        cache.insert(1, Rc::clone(&icon));
+        let held = cache.get(1).unwrap();
+        assert!(Rc::ptr_eq(&held, &icon));
+        assert!(cache.entries.is_empty());
+        drop(held);
+        drop(icon);
+        assert!(cache.get(1).is_none());
+        for id in 2..10_002 { cache.insert(id, pixels([id as u8; 4])); }
+        assert!(cache.live_bases.len() <= 256);
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]
