@@ -207,7 +207,7 @@ impl Vm<'_> {
 }
 
 #[cfg(windows)]
-fn process_memory() -> (Option<u64>, Option<u64>, Option<u64>) {
+pub(super) fn process_memory() -> (Option<u64>, Option<u64>, Option<u64>) {
     #[repr(C)]
     struct Counters {
         size: u32,
@@ -237,7 +237,7 @@ fn process_memory() -> (Option<u64>, Option<u64>, Option<u64>) {
 }
 
 #[cfg(not(windows))]
-fn process_memory() -> (Option<u64>, Option<u64>, Option<u64>) {
+pub(super) fn process_memory() -> (Option<u64>, Option<u64>, Option<u64>) {
     let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
         status.lines().find_map(|line| {
             line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<u64>().ok()

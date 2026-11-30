@@ -3,6 +3,21 @@
 use super::state::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+fn memory_sample_due(
+    last: &std::cell::Cell<Option<(u64, std::time::Instant)>>,
+    epoch: u64,
+    now: std::time::Instant,
+) -> bool {
+    if last.get().is_some_and(|(old_epoch, time)| {
+        old_epoch == epoch && now.saturating_duration_since(time) < std::time::Duration::from_secs(15)
+    }) {
+        return false;
+    }
+    last.set(Some((epoch, now)));
+    true
+}
+
+
 #[derive(Default)]
 struct InitCalls {
     entered: u64,
@@ -570,10 +585,27 @@ impl<'a> Vm<'a> {
         if !self.debug.mem_log {
             return;
         }
+        thread_local! {
+            static LAST_SAMPLE: std::cell::Cell<Option<(u64, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+        }
+        if !LAST_SAMPLE.with(|last| memory_sample_due(last, self.world.filter_epoch.get(), std::time::Instant::now())) {
+            return;
+        }
         let objects = self.objects.borrow().len();
         let fields: usize = self.objects.borrow().iter().map(|o| o.fields.len()).sum();
-        let lists = self.dmlists.borrow().len();
-        let list_items: usize = self.dmlists.borrow().iter().map(Vec::len).sum();
+        let (lists, list_items, list_bytes, dead_lists) = {
+            let lists = self.dmlists.borrow();
+            let dead = self.world.dead_lists.borrow();
+            let mut items = 0;
+            let mut bytes = lists.capacity() * size_of::<Vec<Val>>();
+            let mut killed = 0;
+            for (id, list) in lists.iter().enumerate() {
+                items += list.len();
+                bytes += list.capacity() * size_of::<Val>();
+                killed += usize::from(dead.get(id / 64).is_some_and(|word| word >> (id % 64) & 1 != 0));
+            }
+            (lists.len(), items, bytes, killed)
+        };
         let assoc = self.assoc.borrow().len();
         let dyn_strings = self.dyn_strings.borrow().len();
         let (pending, pending_frames, pending_stack) = {
@@ -591,6 +623,7 @@ impl<'a> Vm<'a> {
         for slot in self.objects.borrow().iter() {
             *by_class.entry(slot.class_id as usize).or_insert(0) += 1;
         }
+        let dead_objects = by_class.remove(&(DELETED_CLASS as usize)).unwrap_or(0);
         let mut top: Vec<(usize, usize)> = by_class.into_iter().collect();
         top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         let top_text: String = top
@@ -608,6 +641,26 @@ impl<'a> Vm<'a> {
             "[mem] {label} tick={} objects={objects} fields={fields} lists={lists} items={list_items} assoc={assoc} dynstrings={dyn_strings} pending={pending} frames={pending_frames} stackvals={pending_stack} errlog={errors} | {top_text}",
             self.now.get()
         );
+        let (icon_slots, pixel_bytes, resource_bytes) = self.icon_store.retained_bytes();
+        let cache = self.icon_store.decoded.borrow();
+        let (cache_entries, cache_bytes, cache_limit) = cache.memory_stats();
+        let (rss, private, _) = super::progress::process_memory();
+        eprintln!("[mem-detail] {}", serde_json::json!({
+            "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
+            "object_slots": objects, "live_objects": objects - dead_objects, "dead_objects": dead_objects,
+            "object_table_bytes": self.objects.borrow().capacity() * size_of::<ObjSlot>(),
+            "list_slots": lists, "dead_lists": dead_lists, "list_storage_bytes": list_bytes,
+            "assoc_entries": self.assoc.borrow().iter().map(Assoc::len).sum::<usize>(),
+            "assoc_header_bytes": self.assoc.borrow().capacity() * size_of::<Assoc>(),
+            "dynamic_string_bytes": self.dyn_strings.borrow().iter().map(String::capacity).sum::<usize>(),
+            "intern_key_bytes": self.intern.borrow().keys().map(String::capacity).sum::<usize>(),
+            "icon_slots": icon_slots, "unique_pixel_bytes": pixel_bytes, "dynamic_resource_bytes": resource_bytes,
+            "decoded_cache_entries": cache_entries, "decoded_cache_bytes": cache_bytes,
+            "decoded_cache_limit": cache_limit, "filter_cache_entries": super::filters::cache_sizes(),
+            "refcounts": self.world.ref_counts.borrow().memory_stats(),
+            "automatic_reclamation": objects + lists < 200_000
+                || std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_some_and(|value| value != "0"),
+        }));
         self.dump_proc_profile();
     }
 
@@ -672,4 +725,19 @@ impl<'a> Vm<'a> {
         self.resume_chain(frames);
     }
 
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn memory_samples_are_rate_limited_per_world() {
+        let last = std::cell::Cell::new(None);
+        let start = std::time::Instant::now();
+        assert!(memory_sample_due(&last, 1, start));
+        assert!(!memory_sample_due(&last, 1, start + std::time::Duration::from_secs(14)));
+        assert!(memory_sample_due(&last, 1, start + std::time::Duration::from_secs(15)));
+        assert!(memory_sample_due(&last, 2, start + std::time::Duration::from_secs(16)));
+    }
 }

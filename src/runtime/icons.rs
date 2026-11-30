@@ -340,6 +340,10 @@ impl DecodedIcons {
         Self { entries: HashMap::new(), bytes: 0, limit, clock: 0 }
     }
 
+    pub(crate) fn memory_stats(&self) -> (usize, usize, usize) {
+        (self.entries.len(), self.bytes, self.limit)
+    }
+
     fn values(&self) -> impl Iterator<Item = &Rc<Icon>> {
         self.entries.values().map(|entry| &entry.icon)
     }
@@ -2249,7 +2253,7 @@ mod client_ordinal_tests {
         IconStore {
             archive: PathBuf::new(), dmb: &[], large: false, resources: Default::default(),
             dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
-            decoded: Default::default(), appearance: Default::default(),
+            decoded: RefCell::new(DecodedIcons::with_limit(64 * 1024 * 1024)), appearance: Default::default(),
         }
     }
 

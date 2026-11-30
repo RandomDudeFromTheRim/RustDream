@@ -226,6 +226,22 @@ impl RefCounts {
         self.zero.len()
     }
 
+    fn discard_zero(&mut self) -> usize {
+        let count = self.zero.len();
+        self.zero.clear();
+        count
+    }
+
+    pub(crate) fn memory_stats(&self) -> serde_json::Value {
+        serde_json::json!({
+            "object_slots": self.objects.len(), "list_slots": self.lists.len(),
+            "counter_bytes": (self.objects.capacity() + self.lists.capacity()) * size_of::<u32>(),
+            "queued": self.zero.len(), "deferred": self.deferred.len(),
+            "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>(),
+            "pinned_lists": self.pinned.len(), "keyed_mobs": self.keyed_mobs.len(),
+        })
+    }
+
     /// Move values parked for `frame` back into the active queue as that frame
     /// ends. Its own operand stack is gone, so the exit scan can check them
     /// against the caller's roots exactly once.
@@ -1249,14 +1265,9 @@ impl<'a> Vm<'a> {
             // Counts stay maintained, but nothing is reclaimed. Still drain the
             // queue so long-lived worlds do not accumulate stale candidates.
             let drain_start = stats.then(std::time::Instant::now);
-            loop {
-                let next = self.world.ref_counts.borrow_mut().pop_zero();
-                if next.is_none() {
-                    break;
-                }
-                if stats {
-                    SETTLE_POPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+            let discarded = self.world.ref_counts.borrow_mut().discard_zero();
+            if stats {
+                SETTLE_POPPED.fetch_add(discarded as u64, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(start) = drain_start {
                 SETTLE_DRAIN_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1697,6 +1708,21 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_candidates_leave_counts_and_frame_deferrals_intact() {
+        let mut counts = RefCounts::default();
+        counts.add(Val::object(7));
+        for id in 0..10_000 { counts.queue(0x28, id, 0); }
+        counts.deferred.push((0x28, 10_001, 42));
+        let sequence = counts.candidate_seq;
+        assert_eq!(counts.discard_zero(), 10_000);
+        assert!(!counts.has_zero());
+        assert_eq!(counts.object(7), 1);
+        assert_eq!(counts.deferred, vec![(0x28, 10_001, 42)]);
+        assert_eq!(counts.candidate_seq, sequence);
+        assert_eq!(counts.discard_zero(), 0);
+    }
 
     #[test]
     #[ignore = "release root iteration microbenchmark; run explicitly with --ignored --nocapture"]

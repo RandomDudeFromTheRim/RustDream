@@ -132,6 +132,11 @@ thread_local! {
     static EPOCH: Cell<u64> = const { Cell::new(0) };
 }
 
+pub(crate) fn cache_sizes() -> [usize; 4] {
+    [OWNERS.with(|m| m.borrow().len()), DETACHED.with(|s| s.borrow().len()),
+     FILTER_LISTS.with(|m| m.borrow().len()), NON_FILTER_LISTS.with(|s| s.borrow().len())]
+}
+
 /// Remove memoized classification only after the list has been killed.
 pub(crate) fn forget_cached_list(id: u32) {
     FILTER_LISTS.with(|m| { m.borrow_mut().remove(&id); });
