@@ -313,6 +313,76 @@ impl Icon {
     }
 }
 
+struct CachedIcon {
+    icon: Rc<Icon>,
+    bytes: usize,
+    touched: u64,
+}
+
+pub(crate) struct DecodedIcons {
+    entries: HashMap<u32, CachedIcon>,
+    bytes: usize,
+    limit: usize,
+    clock: u64,
+}
+
+impl Default for DecodedIcons {
+    fn default() -> Self {
+        let mib = std::env::var("RUSTYOND_ICON_CACHE_MIB")
+            .map(|value| value.parse::<usize>().expect("RUSTYOND_ICON_CACHE_MIB must be a nonnegative integer"))
+            .unwrap_or(64);
+        Self::with_limit(mib.checked_mul(1024 * 1024).expect("RUSTYOND_ICON_CACHE_MIB is too large"))
+    }
+}
+
+impl DecodedIcons {
+    fn with_limit(limit: usize) -> Self {
+        Self { entries: HashMap::new(), bytes: 0, limit, clock: 0 }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Rc<Icon>> {
+        self.entries.values().map(|entry| &entry.icon)
+    }
+
+    fn get(&mut self, id: u32) -> Option<Rc<Icon>> {
+        let entry = self.entries.get_mut(&id)?;
+        self.clock = self.clock.saturating_add(1);
+        entry.touched = self.clock;
+        Some(Rc::clone(&entry.icon))
+    }
+
+    fn insert(&mut self, id: u32, icon: Rc<Icon>) {
+        if let Some(old) = self.entries.remove(&id) {
+            self.bytes -= old.bytes;
+        }
+        let bytes = decoded_storage_bytes(&icon);
+        if bytes > self.limit || self.limit == 0 {
+            return;
+        }
+        while self.bytes > self.limit - bytes {
+            let victim = self.entries.iter().min_by_key(|(_, entry)| entry.touched).map(|(&id, _)| id);
+            let Some(victim) = victim else { break };
+            self.bytes -= self.entries.remove(&victim).unwrap().bytes;
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.entries.insert(id, CachedIcon { icon, bytes, touched: self.clock });
+        self.bytes += bytes;
+    }
+}
+
+fn decoded_storage_bytes(icon: &Icon) -> usize {
+    size_of::<Icon>() + size_of::<CachedIcon>() + 2 * size_of::<usize>()
+        + icon.ref_state.as_ref().map_or(0, String::capacity)
+        + icon.states.capacity() * size_of::<State>()
+        + icon.states.iter().map(|state| {
+            state.name.capacity() + state.delay.as_ref().map_or(0, String::capacity)
+                + state.extra.capacity() * size_of::<(String, String)>()
+                + state.extra.iter().map(|(key, value)| key.capacity() + value.capacity()).sum::<usize>()
+                + state.tiles.capacity() * size_of::<Vec<Pixel>>()
+                + state.tiles.iter().map(|tile| tile.capacity() * size_of::<Pixel>()).sum::<usize>()
+        }).sum::<usize>()
+}
+
 pub(crate) struct IconStore<'a> {
     pub(crate) archive: PathBuf,
     pub(crate) dmb: &'a [u8],
@@ -330,7 +400,7 @@ pub(crate) struct IconStore<'a> {
     /// `icon()` still returns an independent icon value: callers share this Rc
     /// only until a mutation, which uses `Rc::make_mut`. A changed file becomes
     /// a different resource id, so there is no stale-content path.
-    pub(crate) decoded: RefCell<HashMap<u32, Rc<Icon>>>,
+    pub(crate) decoded: RefCell<DecodedIcons>,
     /// Run-time icons appearances use, and what the clients know of them.
     pub(crate) appearance: RefCell<AppearanceIcons>,
 }
@@ -1260,7 +1330,7 @@ impl Vm<'_> {
         // decoded base icon; the returned Rc is copy-on-write for every mutating
         // icon proc, so sharing is not visible to DM.
         if value.tag == 0x0c {
-            if let Some(icon) = self.icon_store.decoded.borrow().get(&value.data).cloned() {
+            if let Some(icon) = self.icon_store.decoded.borrow_mut().get(value.data) {
                 return Ok(icon);
             }
             let bytes = self
@@ -2225,6 +2295,45 @@ mod client_ordinal_tests {
         store.decoded.borrow_mut().insert(1, shared);
         store.decoded.borrow_mut().insert(2, pixels([2; 4]));
         assert_eq!(store.retained_bytes(), (2, 128, 0));
+    }
+
+    #[test]
+    fn decoded_cache_evicts_least_recently_used_without_invalidating_live_icons() {
+        let icon = pixels([3; 4]);
+        let cost = decoded_storage_bytes(&icon);
+        let mut cache = DecodedIcons::with_limit(cost * 2);
+        cache.insert(1, Rc::clone(&icon));
+        cache.insert(2, pixels([4; 4]));
+        let held = cache.get(1).unwrap();
+        cache.insert(3, pixels([5; 4]));
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(3).is_some());
+        for id in 4..10_004 {
+            cache.insert(id, pixels([id as u8; 4]));
+            assert!(cache.bytes <= cache.limit);
+            assert!(cache.entries.len() <= 2);
+        }
+        assert!(cache.get(1).is_none());
+        assert_eq!(held.states[0].tiles[0][0], [3; 4]);
+        assert_eq!(icon.states[0].tiles[0][0], [3; 4]);
+    }
+
+    #[test]
+    fn oversized_and_disabled_decodes_do_not_flush_useful_cache_entries() {
+        let small = pixels([1; 4]);
+        let cost = decoded_storage_bytes(&small);
+        let mut cache = DecodedIcons::with_limit(cost);
+        cache.insert(1, small);
+        let mut large = (*pixels([2; 4])).clone();
+        large.states[0].tiles[0].resize(1024, [2; 4]);
+        cache.insert(2, Rc::new(large));
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        let mut disabled = DecodedIcons::with_limit(0);
+        disabled.insert(1, pixels([1; 4]));
+        assert_eq!(disabled.bytes, 0);
+        assert!(disabled.entries.is_empty());
     }
 
     #[test]
