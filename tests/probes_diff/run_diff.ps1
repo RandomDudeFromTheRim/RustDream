@@ -18,6 +18,7 @@
   the probe's source files (everything git tracks or would track in its folder) and the
   BYOND version. Any edit to a probe, or a new probe, reruns dd.exe for that probe, so a
   reused oracle is never stale.
+  -OfflineOracle requires that valid cache and fails instead of starting dd.exe.
 
   Probes run in parallel (-Jobs, default: the number of CPUs; -Jobs 1 runs them in this
   process one after another). Results and the summary are the same either way.
@@ -40,6 +41,8 @@
 param(
     [string[]]$Probe = @(),
     [switch]$ReuseOracle,
+    # Require a matching cached oracle; never launch DreamDaemon.
+    [switch]$OfflineOracle,
     [switch]$NoOurs,
     [string]$RuntimePath,
     [string]$Build = 'release',
@@ -55,6 +58,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($OfflineOracle) { $ReuseOracle = $true }
 # `-File run_diff.ps1 -Probe a,b` passes one string; accept a comma list either way.
 $Probe = @($Probe | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $root = $PSScriptRoot
@@ -264,6 +268,9 @@ function Compile-Probe([string]$dir, [string]$name) {
 }
 
 function Invoke-Oracle([string]$dir, [string]$name) {
+    if ($OfflineOracle) {
+        throw "OfflineOracle: '$name' has no valid cached oracle. DreamDaemon was not started."
+    }
     $file = Join-Path $dir "oracle_$name.txt"
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
     $so = Join-Path $dir 'dd_stdout.txt'
@@ -480,6 +487,7 @@ if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
                 '-Probe', $pd.Name, '-Jobs', '1', '-RowsPath', "`"$rows`"", '-RuntimePath', "`"$oursExe`"",
                 '-OracleTimeoutSec', $OracleTimeoutSec, '-OursTimeoutSec', $OursTimeoutSec)
             if ($ReuseOracle) { $childArgs += '-ReuseOracle' }
+            if ($OfflineOracle) { $childArgs += '-OfflineOracle' }
             if ($NoOurs) { $childArgs += '-NoOurs' }
             if ($DmbRewrite) { $childArgs += @('-DmbRewrite', "`"$DmbRewrite`"") }
             $p = Start-Process -FilePath $psExe -ArgumentList $childArgs -NoNewWindow -PassThru `
