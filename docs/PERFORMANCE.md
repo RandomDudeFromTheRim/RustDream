@@ -1,5 +1,51 @@
 # Performance: measured work and faithful optimization routes
 
+## Long-round memory fixes (2026-12-01)
+
+Icon mutation now releases private pixel results after committing them to the
+original icon slot. Public icon identities and aliases remain stable; bytecodes
+that expose a separate result retain it. An offline 10,000-mutation regression
+keeps two icon slots and 128 pixel bytes instead of appending one slot per mutation.
+
+Immutable resource decodes have a 64 MiB LRU retention budget, configurable with
+`RUSTYOND_ICON_CACHE_MIB`; `0` disables strong cache retention. Recency updates and
+victim selection use linked resource IDs rather than repeated full-map scans.
+Weak entries reuse bases still owned by live icon values after eviction, avoiding
+duplicate decoding while another owner keeps the pixels alive. Dead weak entries
+are periodically pruned. The budget counts estimated decoded allocations; hash
+table and allocator overhead are additional. Live icon values own memory outside
+this budget. Compressed resources and client resource ordinals are preserved.
+
+Reclaimed object/list IDs now leave the filter metadata caches. Live detached
+filter proxies keep their existing status. Retired animation pruning reuses its
+allocation. Gated zero-candidate draining clears the plain-value queue in one
+operation, preserving counts, deferrals and diagnostic totals.
+
+`RUSTYOND_MEM_LOG` samples once per world initially and then at 15-second intervals.
+The existing text line is followed by `[mem-detail]` JSON: live/dead object counts,
+reserved object/list storage, assoc entry/header counts, string buffers, distinct
+pixel allocations, decoded-cache usage, filter metadata and refcount queues,
+plus RSS/private bytes. Shared pixel allocations are counted once; decoded bases
+held only by the cache are included. These counters are not a complete heap
+profiler: B-tree node/allocator overhead and file-backed mapping classification
+are not fully accounted for.
+Freed payloads may also remain in allocator-reserved pages, so lower live byte
+counts need not immediately lower RSS. Filter-cache entry counts are ordered as
+owners, detached proxies, attached-list classifications and negative classifications.
+
+Remaining lifetime work: returned icon values, interned dynamic text and stable
+dynamic resources still require root-aware reclamation. Large-world zero-count
+reclamation remains gated by `RUSTYOND_REFCOUNT_COLLAPSE`; the diagnostics report
+that gate separately from the proc-exit threshold. Infinite-animation retirement
+still needs its exact replacement/cancellation ownership rules; no arbitrary
+timeout or global ID reuse was introduced.
+
+Release verification can use `tests/probes_diff/run_diff.ps1 -OfflineOracle`.
+It requires a matching native cache and fails before launching DreamDaemon when
+the cache is missing or stale. It does not generate new oracle evidence.
+
+## Earlier measurements
+
 Status: 2026-11-25. The allocator/profiler changes here were first measured in
 the separate `RustDream-playground` copy (same source at the time) against real
 Voidcrew and the existing perf fixtures. The real tree was not used as a lab.
@@ -53,8 +99,8 @@ runs are 45/45.
 Remaining work: `master/Initialize` and `early_assets/Initialize` still account
 for most measured action time, and `refcount()` remains ~1.8 s of the 300-tick
 run. The next faithful gains need generic call/field/list work, not game-specific
-shortcuts. The icon cache is currently unbounded; if long-round RSS grows,
-add an LRU by decoded bytes (eviction is unobservable; it only re-decodes).
+shortcuts. The decoded-icon cache is now bounded as described above; cache
+retention and the lifetime of returned icon values are separate concerns.
 
 Decisions:
 

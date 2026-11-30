@@ -1,5 +1,33 @@
 # Runtime status (START HERE)
 
+## Memory retention fixes and offline validation, 2026-12-01
+
+Private icon-mutation results are reclaimed after committing their pixels to the
+original slot; aliases and bytecode-visible results are preserved. A 10,000-mutation
+test keeps two slots and 128 pixel bytes. Immutable resource decodes now use a
+64 MiB retention budget (`RUSTYOND_ICON_CACHE_MIB`, 0 disables strong retention),
+linked LRU recency and weak reuse of bases still owned by live values. Pixel
+accounting deduplicates shared allocations and includes cache-only decoded bases.
+
+Dead object/list IDs leave filter metadata caches. Retired animation pruning keeps
+its allocation, and the disabled-reclamation path clears its zero queue in one
+operation without changing counts or deferrals. `RUSTYOND_MEM_LOG` now samples at
+15-second intervals and adds `[mem-detail]` storage/capacity, cache, reclamation-gate
+and process-memory counters; see [Performance](PERFORMANCE.md).
+
+Release validation without servers: 278 unit tests PASS, 4 benchmarks ignored,
+57 socket/server tests filtered out. Offline differential checks=2556 PASS=2498
+FAIL=1 N-A=57: the sole failure is `mapinstanceinit <oracle-cache> CACHE_MISS`,
+not a compared-value mismatch. Its matching native oracle was unavailable and
+DreamDaemon was not started. A further 64 icon checks PASS with the strong cache
+disabled. `check_offline_guard.ps1` verifies that the missing-cache path rejects
+before starting a process or deleting oracle output. No expectations were relaxed.
+
+This is not evidence that hours-long growth is eliminated. Large-world reclamation
+remains gated, returned icon values and dynamic text still need root-aware lifetime
+work, and infinite-animation retirement needs exact ownership rules before release
+deadlines change. No boot, live-client run or new native oracle was performed.
+
 ## Verb list arguments, 2026-11-29
 
 TG's `Jump To Area` no longer needs game-code changes: rustyond now answers the

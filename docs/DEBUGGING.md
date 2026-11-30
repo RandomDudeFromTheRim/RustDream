@@ -38,6 +38,17 @@ move it here.
 | `tools/scripts/savdump.py` | Decodes a `.sav` savefile block by block: header, nodes, unscrambled names and value bytes (`docs/savefile-format.md`). |
 | `tools/scripts/show_oracle.py PROBE [--fail [--words]]` | A probe's oracle one check at a time; `--fail` puts rustyond's value beside it and `--words` prints only the differing words of long `name=value` lines. |
 
+## Regression checks without DreamDaemon
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -OfflineOracle -Build release -Quiet
+```
+
+This compiles probes and executes Rust procs against matching cached native output.
+It never generates fresh DreamDaemon oracles. A missing/stale cache is a failing
+`CACHE_MISS`, not a pass or N/A; refresh it later with a normal authorized run.
+`tests/probes_diff/check_offline_guard.ps1` tests the launch/deletion guard.
+
 ## /tg/station test builds
 
 /tg/station has compile flags for testing, documented in `../tgstation/tools/build/build_flags.jsonc` (the same file drives its VS Code build tasks). `tools/scripts/build_tg.py <preset>` builds one beside the normal `.dmb`; boot it with `watch_boot.py --dmb ../tgstation/tgstation.<preset>.dmb` or serve it with `serve.py --dmb ...`.
@@ -63,7 +74,8 @@ Set to any value to enable unless noted.
 | `RUSTYOND_PROFILE_PROCS` | Like `RUSTYOND_PROFILE` but skips the per-opcode timer: proc/action timing only, lower overhead. |
 | `RUSTYOND_PROFILE_OPS` | Adds the per-opcode timer when `RUSTYOND_PROFILE_PROCS` is set. |
 | `RUSTYOND_CAPTURE_FLAG` | [Live round profiler](PROFILER.md) with sampled DM call trees, serve timings, optional game-flow trace, and a local HTML report. |
-| `RUSTYOND_MEM_LOG` | Periodic `[mem]` lines: object/list/field counts and the top classes. |
+| `RUSTYOND_MEM_LOG` | Initial and 15-second `[mem]` / `[mem-detail]` samples: live/dead IDs, reserved tables, list payloads, strings, unique pixels, caches, refcount queues and RSS/private bytes. Header estimates exclude some container/allocator overhead. |
+| `RUSTYOND_ICON_CACHE_MIB` | Estimated decoded-icon LRU retention budget in MiB (default 64; 0 disables strong retention). Live values and stable resource bytes are separate owners. |
 | `RUSTYOND_REFCOUNT_COLLAPSE` | `1` enables zero-count reclamation on large worlds; unset or `0` keeps the maintained counters but skips deletion. |
 | `RUSTYOND_REFCOUNT_COLLAPSE_LOG_LIMIT` | Maximum `[refcount-collapse]` reclamation lines (default 50). |
 | `RUSTYOND_REFCOUNT_GUARD`, `RUSTYOND_REFCOUNT_GUARD_LOG`, `RUSTYOND_REFCOUNT_GUARD_STATS` | Reachability safety net for collapse: skip reachable candidates, and log or time the walk. |
