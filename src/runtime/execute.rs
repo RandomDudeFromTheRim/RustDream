@@ -2367,6 +2367,7 @@ impl<'a> Vm<'a> {
                     stack.push(transformed);
                 }
                 0xe3 | 0x111 | 0x112 => {
+                    let temporary_start = self.icon_store.icons.borrow().len();
                     let var = decode_var(words, &mut pc);
                     let mut integer = || stack.pop().unwrap_or_else(Val::null).as_f32() as i32;
                     let (base, transformed) = match op {
@@ -2392,13 +2393,14 @@ impl<'a> Vm<'a> {
                             (base, self.crop_icon(base, [x1, y1, x2, y2])?)
                         }
                     };
-                    let transformed = self.icon_in_place(base, transformed);
+                    let transformed = self.icon_in_place_since(base, transformed, temporary_start);
                     self.assign(f, var, transformed, depth)?;
                     if op != 0xe3 {
                         stack.push(transformed);
                     }
                 }
                 0xdf | 0xe2 => {
+                    let temporary_start = self.icon_store.icons.borrow().len();
                     // TurnOrFlipIcon (mode 5 turn, 9 antialiased turn, 6 flip) and
                     // SwapColor on the icon in a variable (/icon/proc/Turn, Flip, SwapColor).
                     let mode = if op == 0xdf {
@@ -2422,9 +2424,10 @@ impl<'a> Vm<'a> {
                             _ => return Err(format!("unknown TurnOrFlipIcon mode {mode}")),
                         }
                     };
-                    self.assign(f, var, self.icon_in_place(icon, transformed), depth)?;
+                    self.assign(f, var, self.icon_in_place_since(icon, transformed, temporary_start), depth)?;
                 }
                 0x119 => {
+                    let temporary_start = self.icon_store.icons.borrow().len();
                     let var = decode_var(words, &mut pc);
                     let y = stack.pop().unwrap_or_else(Val::null);
                     let x = stack.pop().unwrap_or_else(Val::null);
@@ -2432,34 +2435,37 @@ impl<'a> Vm<'a> {
                     let source = stack.pop().unwrap_or_else(Val::null);
                     let base = self.read_var(f, &var)?;
                     let blended = self.icon_blend(base, source, mode, x, y)?;
-                    self.assign(f, var, self.icon_in_place(base, blended), depth)?;
+                    self.assign(f, var, self.icon_in_place_since(base, blended, temporary_start), depth)?;
                 }
                 // icon.DrawBox(rgb, x1, y1, x2, y2) on the icon in a variable (OPCODES 0x105).
                 0x105 => {
+                    let temporary_start = self.icon_store.icons.borrow().len();
                     let var = decode_var(words, &mut pc);
                     let mut pop = || stack.pop().unwrap_or_else(Val::null);
                     let (y2, x2, y1, x1, color) = (pop(), pop(), pop(), pop(), pop());
                     let base = self.read_var(f, &var)?;
                     let drawn = self.draw_box(base, color, [x1, y1, x2, y2])?;
-                    self.assign(f, var, self.icon_in_place(base, drawn), depth)?;
+                    self.assign(f, var, self.icon_in_place_since(base, drawn, temporary_start), depth)?;
                 }
                 // icon.Blend(other, function) at 1,1 (OPCODES 0x0e0).
                 0xe0 => {
+                    let temporary_start = self.icon_store.icons.borrow().len();
                     let var = decode_var(words, &mut pc);
                     let mode = stack.pop().unwrap_or_else(Val::null);
                     let source = stack.pop().unwrap_or_else(Val::null);
                     let base = self.read_var(f, &var)?;
                     let blended = self.icon_blend(base, source, mode, Val::num(1.0), Val::num(1.0))?;
-                    self.assign(f, var, self.icon_in_place(base, blended), depth)?;
+                    self.assign(f, var, self.icon_in_place_since(base, blended, temporary_start), depth)?;
                 }
                 // icon.SetIntensity(r, g, b) (OPCODES 0x0e1).
                 0xe1 => {
+                    let temporary_start = self.icon_store.icons.borrow().len();
                     let var = decode_var(words, &mut pc);
                     let mut pop = || stack.pop().unwrap_or_else(Val::null);
                     let (b, g, r) = (pop(), pop(), pop());
                     let base = self.read_var(f, &var)?;
                     let scaled = self.set_intensity(base, r, g, b)?;
-                    self.assign(f, var, self.icon_in_place(base, scaled), depth)?;
+                    self.assign(f, var, self.icon_in_place_since(base, scaled, temporary_start), depth)?;
                 }
                 0x11a => {
                     let axis = stack.pop().unwrap_or_else(Val::null);

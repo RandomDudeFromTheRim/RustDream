@@ -351,10 +351,28 @@ pub(crate) struct AppearanceIcons {
 }
 
 impl IconStore<'_> {
+    fn replace_pixels(&self, target: u32, source: u32, temporary_start: Option<usize>) {
+        let mut icons = self.icons.borrow_mut();
+        let Some(pixels) = icons.get(source as usize).cloned() else { return };
+        let Some(slot) = icons.get_mut(target as usize) else { return };
+        *slot = pixels;
+        if let Some(start) = temporary_start
+            && (target as usize) < start && start <= icons.len()
+        {
+            // Only the intrinsic's unexposed results lie beyond this checkpoint.
+            // Bytecodes that also return the temporary must keep those slots.
+            icons.truncate(start);
+        }
+    }
+
     pub(crate) fn retained_bytes(&self) -> (usize, usize, usize) {
         let icons = self.icons.borrow();
-        let decoded = icons.iter().flat_map(|icon| &icon.states)
-            .flat_map(|state| &state.tiles).map(|tile| tile.capacity() * size_of::<Pixel>()).sum();
+        let cached = self.decoded.borrow();
+        let mut seen = std::collections::HashSet::new();
+        let decoded = icons.iter().chain(cached.values())
+            .filter(|icon| seen.insert(Rc::as_ptr(icon)))
+            .flat_map(|icon| &icon.states).flat_map(|state| &state.tiles)
+            .map(|tile| tile.capacity() * size_of::<Pixel>()).sum();
         let resources = self.dynamic.borrow().iter().map(|(_, bytes)| bytes.len()).sum();
         (icons.len(), decoded, resources)
     }
@@ -1301,6 +1319,7 @@ impl Vm<'_> {
         args.push(target);
         args.extend_from_slice(argv);
         let arg = |i| args.get(i).copied().unwrap_or_else(Val::null);
+        let temporary_start = self.icon_store.icons.borrow().len();
         // Every other /icon proc changes the icon in place and returns null
         // (tests/probes_diff/iconproc T33-T35).
         let result = match name {
@@ -1339,7 +1358,7 @@ impl Vm<'_> {
             _ => return None,
         };
         Some(result.map(|changed| {
-            self.icon_in_place(target, changed);
+            self.icon_in_place_since(target, changed, temporary_start);
             Val::null()
         }))
     }
@@ -1837,14 +1856,15 @@ impl Vm<'_> {
         let (Some(target), Some(source)) = (self.icon_slot(base), self.icon_slot(result)) else {
             return result;
         };
-        if target != source {
-            let mut icons = self.icon_store.icons.borrow_mut();
-            if let Some(pixels) = icons.get(source as usize).cloned()
-                && let Some(slot) = icons.get_mut(target as usize)
-            {
-                *slot = pixels;
-            }
-        }
+        self.icon_store.replace_pixels(target, source, None);
+        base
+    }
+
+    pub(crate) fn icon_in_place_since(&self, base: Val, result: Val, temporary_start: usize) -> Val {
+        let (Some(target), Some(source)) = (self.icon_slot(base), self.icon_slot(result)) else {
+            return result;
+        };
+        self.icon_store.replace_pixels(target, source, Some(temporary_start));
         base
     }
 
@@ -2161,6 +2181,50 @@ mod client_ordinal_tests {
             dynamic: Default::default(), resource_meta: Default::default(), icons: Default::default(),
             decoded: Default::default(), appearance: Default::default(),
         }
+    }
+
+    fn pixels(colour: Pixel) -> Rc<Icon> {
+        let mut state = State::new(String::new());
+        state.tiles.push(vec![colour; 16]);
+        Rc::new(Icon { width: 4, height: 4, states: vec![state], ref_state: None })
+    }
+
+    #[test]
+    fn in_place_mutation_reclaims_only_private_intermediates() {
+        let store = store();
+        store.icons.borrow_mut().extend([pixels([1; 4]), pixels([2; 4])]);
+        for n in 0..10_000 {
+            let start = store.icons.borrow().len();
+            let previous = Rc::downgrade(&store.icons.borrow()[0]);
+            store.icons.borrow_mut().push(pixels([n as u8; 4]));
+            store.replace_pixels(0, start as u32, Some(start));
+            assert!(previous.upgrade().is_none(), "old pixels must lose their owner");
+            let icons = store.icons.borrow();
+            assert_eq!(icons.len(), 2);
+            assert_eq!(icons[0].states[0].tiles[0][0], [n as u8; 4]);
+            assert_eq!(icons[1].states[0].tiles[0][0], [2; 4]);
+        }
+        assert_eq!(store.retained_bytes().1, 128);
+    }
+
+    #[test]
+    fn a_result_exposed_by_bytecode_keeps_its_slot() {
+        let store = store();
+        store.icons.borrow_mut().extend([pixels([1; 4]), pixels([2; 4])]);
+        store.replace_pixels(0, 1, None);
+        let icons = store.icons.borrow();
+        assert_eq!(icons.len(), 2);
+        assert!(Rc::ptr_eq(&icons[0], &icons[1]));
+    }
+
+    #[test]
+    fn pixel_accounting_counts_shared_and_cache_only_allocations_once() {
+        let store = store();
+        let shared = pixels([1; 4]);
+        store.icons.borrow_mut().extend([Rc::clone(&shared), Rc::clone(&shared)]);
+        store.decoded.borrow_mut().insert(1, shared);
+        store.decoded.borrow_mut().insert(2, pixels([2; 4]));
+        assert_eq!(store.retained_bytes(), (2, 128, 0));
     }
 
     #[test]
