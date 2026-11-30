@@ -132,6 +132,19 @@ thread_local! {
     static EPOCH: Cell<u64> = const { Cell::new(0) };
 }
 
+/// Remove memoized classification only after the list has been killed.
+pub(crate) fn forget_cached_list(id: u32) {
+    FILTER_LISTS.with(|m| { m.borrow_mut().remove(&id); });
+    NON_FILTER_LISTS.with(|s| { s.borrow_mut().remove(&id); });
+}
+
+/// Detached status must survive while a filter value is live.
+pub(crate) fn forget_cached_object(epoch: u64, id: u32) {
+    if EPOCH.with(Cell::get) != epoch { return; }
+    OWNERS.with(|m| { m.borrow_mut().remove(&id); });
+    DETACHED.with(|s| { s.borrow_mut().remove(&id); });
+}
+
 /// Drop id-keyed filter caches when a different world starts on this thread.
 fn sync_filter_epoch(epoch: u64) {
     if EPOCH.with(|e| e.replace(epoch)) == epoch {
@@ -1089,6 +1102,38 @@ mod tests {
         assert!(FILTER_CLASS.with(Cell::get).is_none());
         assert!(FILTER_LISTS.with(|m| m.borrow().is_empty()));
         assert!(NON_FILTER_LISTS.with(|s| s.borrow().is_empty()));
+    }
+
+    #[test]
+    fn deleted_ids_drop_cache_entries_without_changing_live_proxies() {
+        sync_filter_epoch(201);
+        OWNERS.with(|m| { m.borrow_mut().extend([(10, 1), (20, 2)]); });
+        DETACHED.with(|s| { s.borrow_mut().extend([10, 20]); });
+        FILTER_LISTS.with(|m| { m.borrow_mut().extend([(30, 1), (40, 2)]); });
+        NON_FILTER_LISTS.with(|s| { s.borrow_mut().extend([30, 40]); });
+
+        forget_cached_object(201, 10);
+        forget_cached_list(30);
+        forget_cached_object(999, 20);
+
+        assert!(!OWNERS.with(|m| m.borrow().contains_key(&10)));
+        assert!(OWNERS.with(|m| m.borrow().contains_key(&20)));
+        assert!(!DETACHED.with(|s| s.borrow().contains(&10)));
+        assert!(DETACHED.with(|s| s.borrow().contains(&20)));
+        assert!(!FILTER_LISTS.with(|m| m.borrow().contains_key(&30)));
+        assert!(FILTER_LISTS.with(|m| m.borrow().contains_key(&40)));
+        assert!(!NON_FILTER_LISTS.with(|s| s.borrow().contains(&30)));
+        assert!(NON_FILTER_LISTS.with(|s| s.borrow().contains(&40)));
+
+        for id in 100..10_100 {
+            NON_FILTER_LISTS.with(|s| { s.borrow_mut().insert(id); });
+            DETACHED.with(|s| { s.borrow_mut().insert(id); });
+            forget_cached_list(id);
+            forget_cached_object(201, id);
+        }
+        assert_eq!(NON_FILTER_LISTS.with(|s| s.borrow().len()), 1);
+        assert_eq!(DETACHED.with(|s| s.borrow().len()), 1);
+        sync_filter_epoch(202);
     }
 
     #[test]

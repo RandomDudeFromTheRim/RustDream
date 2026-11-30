@@ -344,6 +344,7 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        super::filters::forget_cached_object(self.world.filter_epoch.get(), id);
         self.vis_forget(id);
         self.regex_store.remove(id);
         self.database_store.forget(id);

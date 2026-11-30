@@ -315,6 +315,7 @@ impl Lists<'_> {
     }
 
     fn kill_with(&self, id: u32, counts: bool) {
+        super::filters::forget_cached_list(id);
         self.assoc_only.borrow_mut().remove(&id);
         if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
             if counts {
