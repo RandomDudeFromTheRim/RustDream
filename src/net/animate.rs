@@ -182,16 +182,15 @@ impl AnimCache {
     /// Release looks whose animations have finished. `world` is passed by the
     /// caller so the allocator can recycle their ids only now.
     pub fn prune(&mut self, world: &mut super::wire::WireWorld, now: f64) {
-        let mut live = Vec::new();
-        for step in std::mem::take(&mut self.retired) {
+        self.retired.retain(|step| {
             if step.retain_until >= 0.0 && step.retain_until + 3.5 < now {
                 world.release_appearance(step.step.from);
                 world.release_appearance(step.step.to);
+                false
             } else {
-                live.push(step);
+                true
             }
-        }
-        self.retired = live;
+        });
     }
 }
 
@@ -233,7 +232,13 @@ mod tests {
             step: wire_step,
             retain_until: 50.0,
         }]);
-        cache.prune(&mut world, 50.0);
+        let allocation = cache.retired.as_ptr();
+        let capacity = cache.retired.capacity();
+        for _ in 0..1_024 {
+            cache.prune(&mut world, 50.0);
+            assert_eq!(cache.retired.as_ptr(), allocation);
+            assert_eq!(cache.retired.capacity(), capacity);
+        }
         assert!(world.appearances.contains_key(&from), "a live fade still names its old look");
         assert!(world.appearances.contains_key(&to));
         cache.prune(&mut world, 60.0);
