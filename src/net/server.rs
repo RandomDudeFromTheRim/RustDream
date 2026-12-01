@@ -3027,13 +3027,25 @@ impl Server {
     /// callback here: its old-message fades must go out before its new image
     /// create, even though those frames come from different queues.
     pub fn flush_images_then_animations(&mut self, vm: &Vm<'_>) {
+        self.flush_images_and_selected_animations(vm, false);
+    }
+
+    pub fn flush_between_tick_image_animations(&mut self, vm: &Vm<'_>) {
+        if vm.has_dirty_image_animations() {
+            self.declare_vm_resources(vm);
+            self.flush_images_and_selected_animations(vm, true);
+        }
+    }
+
+    fn flush_images_and_selected_animations(&mut self, vm: &Vm<'_>, images_only: bool) {
         let config = Arc::clone(&self.config);
         let plain = vm.take_plain_image_events();
         let animate_images = vm.take_animate_image_events();
         let dirty = self.image_dirty_connections(&plain, &animate_images);
         self.refresh_client_images_events(vm, &config.resources, plain);
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
-        self.send_animations(vm, vm.take_animations(), &update_frames);
+        let animations = if images_only { vm.take_image_animations() } else { vm.take_animations() };
+        self.send_animations(vm, animations, &update_frames);
         self.flush_image_frames();
         let desired = self.world.as_ref()
             .map(|world| desired_image_children(vm, world, &self.images.held))

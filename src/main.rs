@@ -4455,6 +4455,9 @@ fn run() {
                     // last tick cached.
                     if ran_commands {
                         sync_client_views(&vm, &mut server, &wire_resources);
+                        // Native image animation sends immediately; atom animations
+                        // stay queued for the next map pass.
+                        server.flush_between_tick_image_animations(&vm);
                     }
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {

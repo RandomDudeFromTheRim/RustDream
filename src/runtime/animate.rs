@@ -307,6 +307,18 @@ impl Vm<'_> {
     /// Step lists changed since the last call, for the net loop. The field snapshots
     /// of the steps handed out are dropped here: the net loop keeps their appearance ids.
     pub(crate) fn take_animations(&self) -> Vec<AnimUpdate> {
+        self.take_animations_where(false)
+    }
+
+    pub(crate) fn take_image_animations(&self) -> Vec<AnimUpdate> {
+        self.take_animations_where(true)
+    }
+
+    pub(crate) fn has_dirty_image_animations(&self) -> bool {
+        REGISTRY.with(|r| r.borrow().dirty.keys().any(|&object| self.is_image_object(object)))
+    }
+
+    fn take_animations_where(&self, images_only: bool) -> Vec<AnimUpdate> {
         let now = self.world.time.get();
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
@@ -315,7 +327,10 @@ impl Vm<'_> {
                 self.prune_animations(&mut r, now);
             }
             let dirty = std::mem::take(&mut r.dirty);
-            dirty.into_iter().map(|(object, by_call)| {
+            let (selected, deferred): (std::collections::BTreeMap<_, _>, _) = dirty.into_iter()
+                .partition(|(object, _)| !images_only || self.is_image_object(*object));
+            r.dirty = deferred;
+            selected.into_iter().map(|(object, by_call)| {
                 let steps = match r.objects.get_mut(&object) {
                     Some(anim) => {
                         let steps = anim.steps.clone();
