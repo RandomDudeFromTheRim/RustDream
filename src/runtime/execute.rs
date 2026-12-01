@@ -1364,9 +1364,10 @@ impl<'a> Vm<'a> {
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
-                // json_decode(text) and json_decode(text, flags). The flags (strict, allow
-                // comments) are not modelled: decoding is strict JSON either way.
+                // JSON_STRICT's permissive-grammar counterpart remains incomplete;
+                // comment handling is independent of that bit.
                 0x139 | 0x168 => {
+                    let mut flags = 2_u16;
                     if op == 0x168 {
                         let argc = *words.get(pc).unwrap_or(&0);
                         pc += 1;
@@ -1375,6 +1376,8 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                         if argc >= 2 {
+                            flags = stack.get(stack.len().saturating_sub(argc as usize) + 1)
+                                .map_or(0, |value| value.as_f32() as i64 as u16);
                             stack.truncate(stack.len().saturating_sub(argc as usize - 1));
                         }
                     }
@@ -1388,9 +1391,21 @@ impl<'a> Vm<'a> {
                             text.len() + 1
                         ));
                     }
-                    let parsed = serde_json::from_str::<Box<serde_json::value::RawValue>>(&text);
+                    let text = if flags & 2 != 0 {
+                        super::json::without_comments(&text).map_err(|at| format!(
+                            "json_decode error: Unterminated comment at {} (character {})",
+                            text[at..].chars().take(30).collect::<String>(), at + 1,
+                        ))?
+                    } else { std::borrow::Cow::Borrowed(text.as_str()) };
+                    let mut values = serde_json::Deserializer::from_str(&text)
+                        .into_iter::<Box<serde_json::value::RawValue>>();
+                    let parsed = values.next().unwrap_or_else(|| serde_json::from_str(""));
                     match parsed {
                         Ok(j) => {
+                            if !text[values.byte_offset()..].trim().is_empty() {
+                                stack.push(Val::null());
+                                continue;
+                            }
                             let out = self.json_raw_to_val(f, &j)?;
                             stack.push(out);
                         }

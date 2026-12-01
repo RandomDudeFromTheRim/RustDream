@@ -1,6 +1,46 @@
 use super::state::*;
 use serde_json::value::RawValue;
 
+pub(crate) fn without_comments(text: &str) -> Result<std::borrow::Cow<'_, str>, usize> {
+    let bytes = text.as_bytes();
+    let mut output = None;
+    let mut at = 0;
+    let mut quote = None;
+    while at < bytes.len() {
+        if let Some(delimiter) = quote {
+            if bytes[at] == b'\\' { at += 2; continue; }
+            if bytes[at] == delimiter { quote = None; }
+            at += 1;
+            continue;
+        }
+        if matches!(bytes[at], b'"' | b'\'') {
+            quote = Some(bytes[at]);
+            at += 1;
+            continue;
+        }
+        let line = bytes.get(at..at + 2) == Some(b"//");
+        let block = bytes.get(at..at + 2) == Some(b"/*");
+        if !line && !block { at += 1; continue; }
+        let start = at;
+        at += 2;
+        if line {
+            while at < bytes.len() && bytes[at] != b'\n' { at += 1; }
+        } else {
+            while at + 1 < bytes.len() && &bytes[at..at + 2] != b"*/" { at += 1; }
+            if at + 1 >= bytes.len() { return Err(start); }
+            at += 2;
+        }
+        let output = output.get_or_insert_with(|| bytes.to_vec());
+        for byte in &mut output[start..at] {
+            if !matches!(*byte, b'\r' | b'\n') { *byte = b' '; }
+        }
+    }
+    Ok(match output {
+        Some(output) => std::borrow::Cow::Owned(String::from_utf8(output).expect("comment masking preserves UTF-8")),
+        None => std::borrow::Cow::Borrowed(text),
+    })
+}
+
 struct Object(Vec<(String, Box<RawValue>)>);
 
 impl<'de> serde::Deserialize<'de> for Object {

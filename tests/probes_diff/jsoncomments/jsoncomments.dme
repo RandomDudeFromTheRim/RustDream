@@ -1,0 +1,3 @@
+#define PROBE "jsoncomments"
+#include "jsoncomments.dm"
+#include "../_shared/oracle.dm"
