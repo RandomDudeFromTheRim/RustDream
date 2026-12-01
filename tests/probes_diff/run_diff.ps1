@@ -591,11 +591,10 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         Say "  oracle         ok=$($oracle.Ok) file=$([System.IO.Path]::GetFileName($oracle.File)) marker=[$ddTail]"
     }
     $ora = ConvertFrom-OracleText $oracle.Text
+    . (Join-Path $PSScriptRoot 'oracle_errors.ps1')
     $oracleErrors = @{}
     if ($oracle.StdErr) {
-        foreach ($m in [regex]::Matches($oracle.StdErr, 'runtime error: ([^\r\n]*)\r?\n(?:\r?\n)*proc name: ([A-Za-z_][A-Za-z0-9_]*)')) {
-            $oracleErrors[$m.Groups[2].Value.ToLowerInvariant()] = $m.Groups[1].Value.Trim()
-        }
+        $oracleErrors = Get-OracleRuntimeErrors $oracle.StdErr
         if ($oracleErrors.Count -gt 0) {
             Say ("  oracle rt-errs  " + (($oracleErrors.Keys | ForEach-Object { "$_=$($oracleErrors[$_])" }) -join '; ')) -ForegroundColor DarkYellow
         }
