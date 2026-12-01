@@ -99,9 +99,9 @@ fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::se
     // dynamic archive is appended after the cached entries.
     let mut cache_keys: Vec<(u32, u8)> = Vec::new();
     if sibling.exists() {
-        if let Ok(dmb) = fs::read(path) {
-            let header = binary::parse_header(&dmb);
-            if let Ok(resources) = format::resources::Resources::open(&sibling, &dmb, header.large) {
+        if let Ok(dmb) = MappedFile::open(path) {
+            let header = binary::parse_header(dmb.as_slice());
+            if let Ok(resources) = format::resources::Resources::open(&sibling, dmb.as_slice(), header.large) {
                 cache_keys = resources.cache_entries().to_vec();
             }
         }
@@ -1947,8 +1947,8 @@ fn build_server_config(
     // Default the protocol flags to the DMB header, which is what stock DD
     // reports. `--world-flags` overrides it for probes.
     if option_value(args, "--world-flags").is_none() {
-        if let Ok(dmb) = fs::read(dmb_path) {
-            config.world_flags = binary::parse_header(&dmb).flags;
+        if let Ok(dmb) = MappedFile::open(dmb_path) {
+            config.world_flags = binary::parse_header(dmb.as_slice()).flags;
         }
     }
     config.config_body = net::messages::world_config(
@@ -2275,7 +2275,10 @@ fn run() {
         .unwrap_or(usize::MAX);
 
     if let Some(p) = &progress { p.report("read_dmb", true, || serde_json::Value::Null); }
-    let data = fs::read(path).expect("read dmb");
+    // DMB archives are immutable inputs. Keeping the file mapped avoids a private
+    // heap copy of megabytes of strings, bytecode and cache records.
+    let dmb_map = MappedFile::open(std::path::Path::new(path)).expect("read dmb");
+    let data = dmb_map.as_slice();
     let base_dir = std::path::Path::new(path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

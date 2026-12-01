@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
+use super::mmap::MappedFile;
+
 pub(crate) type ResourceKey = (u32, u8);
 
 struct Resource {
@@ -10,7 +12,7 @@ struct Resource {
 }
 
 pub(crate) struct Resources {
-    archive: Vec<u8>,
+    archive: MappedFile,
     entries: HashMap<ResourceKey, Resource>,
     cache: Vec<ResourceKey>,
 }
@@ -18,16 +20,17 @@ pub(crate) struct Resources {
 impl Resources {
     pub(crate) fn open(path: &Path, dmb: &[u8], large: bool) -> Result<Self, String> {
         let archive =
-            std::fs::read(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+            MappedFile::open(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+        let data = archive.as_slice();
         let mut entries = HashMap::new();
         let mut offset = 0;
-        while offset < archive.len() {
-            let header = archive
+        while offset < data.len() {
+            let header = data
                 .get(offset..offset + 5)
                 .ok_or("short RSC entry header")?;
             let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
             let start = offset + 5;
-            let entry = archive.get(start..start + size).ok_or("short RSC entry")?;
+            let entry = data.get(start..start + size).ok_or("short RSC entry")?;
             offset = start + size;
             if header[4] == 0 {
                 continue;
@@ -115,7 +118,7 @@ impl Resources {
 
     pub(crate) fn get(&self, id: u32) -> Option<&[u8]> {
         let key = self.cache.get(id as usize)?;
-        self.archive.get(self.entries.get(key)?.bytes.clone())
+        self.archive.as_slice().get(self.entries.get(key)?.bytes.clone())
     }
 
     pub(crate) fn name(&self, id: u32) -> Option<&str> {
