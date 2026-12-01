@@ -143,6 +143,10 @@ $seqSpecs = @{
         't1' = @('st_go', 't1', 't1', 't1', 't1')
         't2' = @('sp_go', 't2', 't2', 't2', 't2')
     }
+    'resleeproots' = @{
+        # Start, re-sleep the inner proc, finish it, then read the outer local.
+        't1' = @('resleep_start', 'resleep_tick', 'resleep_tick', 'resleep_tick', 't1')
+    }
 }
 
 $results = [System.Collections.Generic.List[object]]::new()

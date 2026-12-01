@@ -53,6 +53,8 @@ def main():
     ap.add_argument("--stall-sec", type=float, default=30)
     ap.add_argument("--max-sec", type=float, default=900)
     ap.add_argument("--keep-running", action="store_true", help="don't stop at MC init")
+    ap.add_argument("--until-init-complete", action="store_true",
+                    help="keep running past MC init and stop at TG's 'Initializations complete' line")
     ap.add_argument("--profile", action="store_true", help="RUSTYOND_PROFILE=1")
     ap.add_argument("--logs", default=str(Path(tempfile.gettempdir()) / "rustyond-boot"))
     ap.add_argument("extra", nargs="*", help="extra runtime arguments (after --)")
@@ -93,7 +95,7 @@ def main():
 
     proc = popen(cmd, cwd=dmb.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                  text=True, encoding="utf-8", errors="replace", bufsize=1)
-    state = {"progress": None, "mc": None, "errors": 0, "lines": 0}
+    state = {"progress": None, "mc": None, "init_complete": None, "errors": 0, "lines": 0}
     lock = threading.Lock()
 
     def pump(stream, path, is_err):
@@ -109,9 +111,11 @@ def main():
                             pass
                     elif line.startswith("MC initialized at tick"):
                         state["mc"] = line.strip()
+                    elif "Initializations complete" in line:
+                        state["init_complete"] = line.strip()
                     elif "runtime error" in line:
                         state["errors"] += 1
-                if line.startswith("[prof") or line.startswith("MC initial"):
+                if line.startswith("[prof") or line.startswith("MC initial") or "Initializations complete" in line:
                     print(line.rstrip(), flush=True)
 
     threads = [threading.Thread(target=pump, args=(proc.stdout, out_path, False), daemon=True),
@@ -129,7 +133,7 @@ def main():
         now = time.monotonic()
         wall = now - start
         with lock:
-            p, mc, errors = state["progress"], state["mc"], state["errors"]
+            p, mc, init_complete, errors = state["progress"], state["mc"], state["init_complete"], state["errors"]
         vm = (p or {}).get("vm") or {}
         calls = vm.get("proc_calls")
         rate = None
@@ -145,7 +149,11 @@ def main():
             print(f"[{wall:6.0f}s] tick={vm.get('tick')} phase={(p or {}).get('phase')} "
                   f"calls/s={rate if rate is None else round(rate)} objects={vm.get('live_objects')} "
                   f"rss={rss / 2**20:.0f}MiB errors={errors} {chain}", flush=True)
-        if mc and not args.keep_running:
+        if args.until_init_complete:
+            if init_complete:
+                verdict, code = init_complete, 0
+                break
+        elif mc and not args.keep_running:
             verdict, code = mc, 0
             break
         if proc.poll() is not None:

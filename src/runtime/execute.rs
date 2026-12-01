@@ -4721,6 +4721,12 @@ impl<'a> Vm<'a> {
                     } else if v == WORLD {
                         // `del world` is ShutdownWorld: deferred, the proc carries on.
                         self.request_shutdown();
+                    } else if v.tag == 0x28 && v.data != u32::MAX {
+                        // A killed list drops its item/assoc buffers immediately.
+                        // The id is not recycled, so stale values and weakrefs
+                        // keep their meaning.
+                        self.lists().kill(v.data);
+                        self.settle_zero_queue_in_frame(f, stack, Val::null());
                     } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
                         // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
                         // probe `worldfix`).

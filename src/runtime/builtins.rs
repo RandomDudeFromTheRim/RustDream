@@ -125,6 +125,10 @@ impl<'a> Vm<'a> {
         if v.tag == 0x29 {
             return self.objects.borrow().get(v.data as usize).is_some_and(|slot| slot.class_id != DELETED_CLASS);
         }
+        // `del(list)` kills the list id; every surviving reference reads as null.
+        if v.tag == 0x28 && v.data != u32::MAX {
+            return self.lists().is_live(v.data);
+        }
         v.truthy()
     }
 
