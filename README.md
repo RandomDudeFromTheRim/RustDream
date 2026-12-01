@@ -50,7 +50,15 @@ while native-root coverage is under review.
 Release validation on 2026-12-01 covers runtime revision `bf5ec24`, including the
 archive-mapping and list-deletion changes. The boot validator was corrected afterward
 in `8e07141`; runtime code was unchanged. Validation found an existing live animation
-mismatch and unclassified full-station errors, so `main` has not been promoted.
+mismatch and full-station errors. The follow-up below fixes animation timing and
+identifies the missing native dependency; `main` has not yet been promoted.
+
+Follow-up at `2e2c884`: all seven live animation checks now match DreamDaemon.
+Installing TG's declared rust-g 7.0.0 x64 library reduced the station's runtime
+headers from 260 to 3. Two expose the still-unimplemented `world.Profile()` API;
+the third is an expected shell rejection in safe mode (the native comparison used
+trusted mode). Full initialization still completes. These remaining limitations
+are recorded in [runtime status](docs/RUNTIME-STATUS.md).
 
 | Check | Last recorded result | Coverage / limits |
 |---|---|---|

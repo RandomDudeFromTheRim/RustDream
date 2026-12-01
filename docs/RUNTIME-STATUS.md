@@ -1,5 +1,43 @@
 # Runtime status (START HERE)
 
+## Animation timing fixed; station errors reduced, 2026-12-01
+
+`2e2c884` publishes image animations after between-tick commands, before the saved
+world clock advances. Atom animations remain queued for the normal map pass.
+Commands without dirty image animations skip the new publication work. Native
+behavior was reviewed at `0x10218870`, `0x101dffe0` and `0x10228da0` in the separate
+source workspace. No native implementation was copied. The final release passes
+all seven animation-sequence checks against DD's seven; the former outside-tick
+image-delay mismatch is resolved. Release unit tests: 335 PASS, 4 ignored. Cached
+differential: checks=2558 PASS=2501 FAIL=0 N-A=57 OTHER=0. Expectations unchanged.
+
+The earlier 260 station errors were dominated by missing native functionality:
+the TG checkout had only the 32-bit rust-g DLL. Its hash matches the declared
+7.0.0 release. Installing the matching official 64-bit DLL in the game directory
+(outside this runtime repository) removed the JSON, greyscale, sound, cave-generation
+and asset cascades. No fallback values or game logic were patched.
+
+Both engines ran the same separately compiled full-station fixture. DD reached
+initialization completion after about 108 s of launcher observation (game-reported
+86.1062 s), with no runtime errors logged. The final RustDream release reached the
+completion marker after about 165 s (game-reported 157.3 s), sampled RSS peak
+3,156 MiB and private bytes 3,457 MiB. The Rust run retained the explicit 4 GiB /
+600-second guards. Concurrent validation and native-generated caches make these
+observations unsuitable as a controlled speed comparison.
+
+RustDream emitted three remaining headers: two profiler warnings caused by the
+unconditional null `world.Profile()` implementation, and one shell-safety rejection.
+The shell case is expected: the runtime run used default safe mode, while the DD
+launcher used `-trusted`. It attempted the game's initialization-toast shell helper;
+shell execution was not enabled to suppress its warning. This is a configuration
+difference, not evidence that shell rejection is incorrect.
+
+Main promotion remains pending the genuine profiler API gap. Native source confirms
+that it must return measured data, not fabricated empty reports. Exact CPU/overtime
+and sendmaps collection rules still need source access. The Ghidra project currently
+rejects annotation with ownership `viher`; existing-export retrieval is being checked.
+All owned validation servers and clients have been stopped.
+
 ## Full release validation after archive/list updates, 2026-12-01
 
 Runtime revision `bf5ec24` builds in release. The complete release unit suite passes
