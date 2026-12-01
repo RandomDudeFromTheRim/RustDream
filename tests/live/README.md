@@ -103,9 +103,11 @@ compares the four screenshots' map area. `--engines ours` reruns one side;
 ## Map planes and offsets
 
 The `client_new.py` fixture compares `/client/New` return values with DD. Run
-`python tools/scripts/machine_slot.py live -- python -I tests/live/client_new.py --build fast`.
+`python tools/scripts/machine_slot.py live -- python -I tests/live/client_new.py --build release`.
 Add `--seq` to exercise reconnects and sleeping constructors in one session.
 Admission depends on the client's mob after construction, rather than the return value.
+Case `g` (`clientnew_dup.dm`) checks that a second definition of the same proc is the one
+called and that its `..()` reaches the first definition.
 
 Generate `live.dmi` as above and compile `layers.dme` with Dream Maker.
 From the repo root, run the hidden-client comparison:

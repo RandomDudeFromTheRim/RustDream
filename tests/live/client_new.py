@@ -1,9 +1,9 @@
 """Live check of client/New's return value on dd.exe and rustyond.
 
-Serves each world in tests/live/clientnew/ (case_a.dme .. case_f.dme, case_v.dme;
-the cases are described in clientnew.dm) on dd.exe and on rustyond, connects one
-stock DreamSeeker on the hidden test desktop (seeker.ps1), waits for the world's
-`CN: done` line and
+Serves each world in tests/live/clientnew/ (case_a.dme .. case_f.dme, case_v.dme,
+case_g.dme; the cases are described in clientnew.dm and clientnew_dup.dm) on
+dd.exe and on rustyond, connects one stock DreamSeeker on the hidden test desktop
+(seeker.ps1), waits for the world's `CN: done` line and
 prints the `CN:` lines each engine logged, side by side per case. Exit code 1 when
 any case differs between the engines.
 
@@ -24,10 +24,11 @@ reconnect with the same key gets the mob that key already has; the per-connectio
 check of a refused client never logs, as a sleeper whose src was deleted ends). (a) ..() then null: admitted
 on /mob/player. (b) null without ..(): client/Del runs, no mob, the link ends. (c) its
 own mob, then null: admitted on that mob. (d) ..() then another mob: stays on
-/mob/player. rustyond matches. The `mobs=N` count is left out of the comparison unless
---strict: rustyond has one extra mob from boot (the wire snapshot's preview mob,
-docs/audit/lifecycle.md) and does not garbage-collect an unreferenced mob with no loc
-(case d's /mob/other), which dd.exe does.
+/mob/player. (g) two /client/New definitions: the second runs, and its ..() runs the
+first before the built-in admits the client. rustyond matches. The `mobs=N` count is
+left out of the comparison unless --strict: rustyond has one extra mob from boot (the
+wire snapshot's preview mob, docs/audit/lifecycle.md) and does not garbage-collect an
+unreferenced mob with no loc (case d's /mob/other), which dd.exe does.
 """
 
 import argparse
@@ -122,7 +123,7 @@ def run_seq(engine, dmb, build, conns, timeout):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build", default="fast", help="rustyond build (target/<build>)")
-    ap.add_argument("--cases", default="a,b,c,d,e")
+    ap.add_argument("--cases", default="a,b,c,d,e,g")
     ap.add_argument("--engines", default="dd,ours")
     ap.add_argument("--timeout", type=float, default=30)
     ap.add_argument("--strict", action="store_true", help="also compare the mobs=N counts")
