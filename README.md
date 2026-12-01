@@ -47,19 +47,27 @@ while native-root coverage is under review.
 
 ## Recorded validation
 
-Results below are dated evidence, not a fresh certification of every later commit.
-The December 1 results cover the memory-fix series through `977827f`; the archive
-mapping and list-deletion commits pulled afterward have not been revalidated here.
+Release validation on 2026-12-01 covers runtime revision `bf5ec24`, including the
+archive-mapping and list-deletion changes. The boot validator was corrected afterward
+in `8e07141`; runtime code was unchanged. Validation found an existing live animation
+mismatch and unclassified full-station errors, so `main` has not been promoted.
 
 | Check | Last recorded result | Coverage / limits |
 |---|---|---|
-| Release unit tests, 2026-12-01 | 278 passed; 4 benchmarks ignored | 57 socket/server tests excluded from the server-free run |
-| Offline differential suite, 2026-12-01 | 2,498 matched; 57 N/A; one `CACHE_MISS` | Nonzero exit: `mapinstanceinit` lacked a matching cached oracle; no compared-value mismatches |
-| Icon checks with strong decode-cache retention disabled, 2026-12-01 | 64 passed | Additional cached-native comparisons |
-| OpenDream corpus, last recorded 2026-11-29 | 476 passed; no compared mismatches | 1 oracle exclusion, 47 compile skips, 169 flag skips |
+| Release build and full unit suite | Build passed; 335 tests passed; 4 benchmarks ignored | Includes all socket/server tests; none filtered out |
+| Differential suite with fresh DreamDaemon oracles | 2,501 passed; 0 failed; 57 N/A | 2,558 total; includes mapped-instance, list-deletion and re-sleep checks |
+| OpenDream corpus | 476 passed; no compared mismatches | Cached native oracles; 1 oracle exclusion, 47 compile skips, 169 flag skips |
+| Hidden-client layers and area transfer | Six 160,000-pixel scenes matched | Includes nested-filter and area-binding wire checks |
+| Hidden-client input timing | Four complete command timelines | Instrumentation smoke check, not a gameplay-speed measurement |
+| Hidden-client animation sequences | RustDream 6/7; DreamDaemon 7/7 | Existing between-tick image-animation timing mismatch remains |
+| Full-station build and boot | Compile: 0 errors/warnings; initialization-complete marker at about 163 s | 260 DM runtime headers; sampled peak RSS 3,183 MiB, private bytes 3,492 MiB; not an error-free or controlled performance result |
+| Boot-validator regression tests | 6 passed | Selected completion milestone, process failure and DM error counting |
 
 N/A and skipped rows are not successful behavior checks. Native comparisons,
 unit tests and live-client checks cover different parts of the runtime.
+The station run used an explicit 4 GiB RSS guard and 600-second deadline. It was
+stopped at the completion marker; no validation server was left running. See
+[runtime status](docs/RUNTIME-STATUS.md) for the exact command and remaining work.
 
 ## Build
 

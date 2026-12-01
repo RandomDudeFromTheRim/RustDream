@@ -1,5 +1,54 @@
 # Runtime status (START HERE)
 
+## Full release validation after archive/list updates, 2026-12-01
+
+Runtime revision `bf5ec24` builds in release. The complete release unit suite passes
+335 tests, with 4 benchmarks ignored and no socket/server exclusions. Fresh DD
+differential checks=2558 PASS=2501 FAIL=0 N-A=57 OTHER=0, including the updated
+list-deletion, re-sleep and mapped-instance probes. OpenDream gives PASS=476,
+NA_ORACLE=1 SKIP_COMPILE=47 SKIP_FLAG=169 against cached native oracles.
+No expectations were relaxed.
+
+Hidden-client layers and dynamic-area transfer match six 160,000-pixel scenes,
+including the filter and area-binding wire assertions. Input instrumentation
+records four complete receive-to-flush command timelines; this does not establish
+round performance. Animation sequences remain DD 7/7 versus RustDream 6/7: the
+previously recorded between-tick image clock mismatch is still current.
+
+A separate full-station fixture compiled with zero errors/warnings from the local
+TG checkout (`b3949ec3`, with existing local source edits preserved). Its normal
+`tgstation.dmb` was not overwritten. Commands:
+
+```powershell
+python tools/scripts/build_tg.py --name validation
+python tools/scripts/watch_boot.py --dmb ../tgstation/tgstation.validation.dmb --build release --until-init-complete --max-sec 600 --logs logs/validation-boot -- --listen 127.0.0.1:26391 --boot-max-rss-mib 4096 --boot-wall-limit 600
+```
+
+The game printed `Initializations complete within 154.2 seconds!`; watcher elapsed
+time was about 163 seconds. The final progress sample was tick 1253 at 161.5 s.
+Sampled peak RSS was 3,183 MiB and private bytes 3,492 MiB. The 4 GiB override was
+deliberate for this full-map validation; default limits were not changed. Other
+checks ran concurrently, so this is not a controlled benchmark or a comparison
+against the upstream boot-time report. The watcher stopped its process after the
+completion marker. All owned validation clients and servers were stopped.
+
+The boot emitted 260 timestamped DM runtime headers. Largest header-site groups
+were icon helpers, greyscale processing and cave generation (51 each), followed by
+greyscale previews (20). These are site counts, not root-cause fingerprints, and
+have not been classified against a matching native station boot. Initialization
+completion does not imply error parity or a clean boot.
+
+The old watcher incorrectly reported zero errors for these headers and rejected
+listening-mode completion without the headless-only MC summary. Commit `8e07141`
+fixes both validator issues without changing VM behavior. Six server-free tests in
+`tests/tools/check_boot_watcher.py` cover the gates and error counter. The original
+run's validator exited 2 despite the observed completion marker; its output is not
+presented as a successful validator exit.
+
+`README.md` now uses RustDream and the transferred private repository URL. Main
+promotion remains deferred because the live animation mismatch and unclassified
+station errors remain open. No hours-long memory-stability claim is made.
+
 ## Memory retention fixes and offline validation, 2026-12-01
 
 Private icon-mutation results are reclaimed after committing their pixels to the

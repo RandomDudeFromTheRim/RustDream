@@ -62,8 +62,9 @@ The live animation fixture now covers explicit-target continuation after another
 object's call, parallel chains, three pixel endpoint cases, the main-tick clock,
 and instant image animation between ticks. On the available release, the first six
 checks match DD; the seventh outside-tick image check passes on DD and still fails
-on rustyond. Keep that expectation intact. A fresh release comparison is needed
-after the latest upstream changes; these results do not establish their coverage.
+on rustyond. Keep that expectation intact. Fresh hidden-client release validation
+on 2026-12-01 at `bf5ec24` reproduced the same 6/7 versus 7/7 result after the
+archive-mapping and list-deletion updates.
 
 The generic area-transfer fixture covers newly allocated areas, later area appearance
 changes, repeated turf transfers and transfers after grid growth. Its wire checker
