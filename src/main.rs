@@ -69,7 +69,11 @@ fn load_server_skin(path: &std::path::Path, args: &[String]) -> String {
     fs::read_to_string(dmf).unwrap_or_default()
 }
 
-fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::server::ResourceFile> {
+fn load_server_resources(
+    path: &std::path::Path,
+    dmb: &MappedFile,
+    args: &[String],
+) -> Vec<net::server::ResourceFile> {
     use net::resource::{kind_for_name, parse_rsc, RscResource};
     use std::collections::{HashMap, HashSet};
 
@@ -99,11 +103,9 @@ fn load_server_resources(path: &std::path::Path, args: &[String]) -> Vec<net::se
     // dynamic archive is appended after the cached entries.
     let mut cache_keys: Vec<(u32, u8)> = Vec::new();
     if sibling.exists() {
-        if let Ok(dmb) = MappedFile::open(path) {
-            let header = binary::parse_header(dmb.as_slice());
-            if let Ok(resources) = format::resources::Resources::open(&sibling, dmb.as_slice(), header.large) {
-                cache_keys = resources.cache_entries().to_vec();
-            }
+        let header = binary::parse_header(dmb.as_slice());
+        if let Ok(resources) = format::resources::Resources::open(&sibling, dmb.as_slice(), header.large) {
+            cache_keys = resources.cache_entries().to_vec();
         }
     }
 
@@ -1907,6 +1909,7 @@ fn client_default_verb_category(
 
 fn build_server_config(
     path: &str,
+    dmb: &MappedFile,
     args: &[String],
     listen: &str,
     default_verb_category: ClientVerbCategory,
@@ -1932,7 +1935,7 @@ fn build_server_config(
         config.hub = h.to_string();
     }
     config.skin = load_server_skin(dmb_path, args);
-    let resources = load_server_resources(dmb_path, args);
+    let resources = load_server_resources(dmb_path, dmb, args);
     if config.skin.is_empty() {
         if let Some(skin) = resources.iter().find(|r| r.name.ends_with(".dmf")) {
             config.skin = String::from_utf8_lossy(&skin.data).into_owned();
@@ -1947,9 +1950,7 @@ fn build_server_config(
     // Default the protocol flags to the DMB header, which is what stock DD
     // reports. `--world-flags` overrides it for probes.
     if option_value(args, "--world-flags").is_none() {
-        if let Ok(dmb) = MappedFile::open(dmb_path) {
-            config.world_flags = binary::parse_header(dmb.as_slice()).flags;
-        }
+        config.world_flags = binary::parse_header(dmb.as_slice()).flags;
     }
     config.config_body = net::messages::world_config(
         config.world_flags,
@@ -4124,7 +4125,7 @@ fn run() {
                     .map(|domain| net::server::login_domain_key(domain))
                     .unwrap_or_default();
                 let Some(mut config) = build_server_config(
-                    path, &args, listen, default_verb_category, login_domain_key,
+                    path, &dmb_map, &args, listen, default_verb_category, login_domain_key,
                 ) else { return };
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
