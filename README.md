@@ -8,10 +8,6 @@ DreamDaemon behavior, with the native engine as the reference.
 The current runtime is on [`main`](https://github.com/RandomDudeFromTheRim/RustDream/tree/main).
 Compatibility and long-round reliability are still works in progress.
 
-> **Private repository.** Recorded DreamDaemon protocol fixtures and /tg/station UI
-> data are embedded in `src/net/world.rs` for regression tests. Keep the repository
-> private and push only to the configured private `origin`.
-
 ## Current capabilities
 
 - DM objects, type paths, lists and associative lists, initializers, proc dispatch,
