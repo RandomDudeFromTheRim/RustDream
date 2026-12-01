@@ -113,7 +113,7 @@ def main():
                         state["mc"] = line.strip()
                     elif "Initializations complete" in line:
                         state["init_complete"] = line.strip()
-                    elif "runtime error" in line:
+                    elif "runtime error" in line or (line.startswith("[") and "] Runtime in " in line):
                         state["errors"] += 1
                 if line.startswith("[prof") or line.startswith("MC initial") or "Initializations complete" in line:
                     print(line.rstrip(), flush=True)
@@ -180,8 +180,10 @@ def main():
     for t in threads:
         t.join(timeout=5)
     mc = state["mc"]
-    if code == 0 and not mc:
-        verdict, code = "MC initialization did not complete", 2
+    completed = state["init_complete"] if args.until_init_complete else mc
+    if code == 0 and not completed:
+        milestone = "World initialization" if args.until_init_complete else "MC initialization"
+        verdict, code = f"{milestone} did not complete", 2
     wall = time.monotonic() - start
     print(f"result: {verdict}  ({wall:.0f} s, {state['errors']} runtime error lines)")
     if code == 0 and mc:
