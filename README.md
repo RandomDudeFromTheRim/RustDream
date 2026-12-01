@@ -5,7 +5,7 @@ compiled DM worlds (`.dmb`) and their `.rsc` resources, executes DM bytecode, an
 the network protocol used by stock DreamSeeker clients. The goal is faithful
 DreamDaemon behavior, with the native engine as the reference.
 
-Development currently happens on [`refcount-clean`](https://github.com/RandomDudeFromTheRim/RustDream/tree/refcount-clean).
+The current runtime is on [`main`](https://github.com/RandomDudeFromTheRim/RustDream/tree/main).
 Compatibility and long-round reliability are still works in progress.
 
 > **Private repository.** Recorded DreamDaemon protocol fixtures and /tg/station UI
@@ -51,7 +51,7 @@ Release validation on 2026-12-01 covers runtime revision `bf5ec24`, including th
 archive-mapping and list-deletion changes. The boot validator was corrected afterward
 in `8e07141`; runtime code was unchanged. Validation found an existing live animation
 mismatch and full-station errors. The follow-up below fixes animation timing and
-identifies the missing native dependency; `main` has not yet been promoted.
+identifies the missing native dependency. These changes have been promoted to `main`.
 
 Follow-up at `2e2c884`: all seven live animation checks now match DreamDaemon.
 Installing TG's declared rust-g 7.0.0 x64 library reduced the station's runtime
@@ -67,7 +67,7 @@ are recorded in [runtime status](docs/RUNTIME-STATUS.md).
 | OpenDream corpus | 476 passed; no compared mismatches | Cached native oracles; 1 oracle exclusion, 47 compile skips, 169 flag skips |
 | Hidden-client layers and area transfer | Six 160,000-pixel scenes matched | Includes nested-filter and area-binding wire checks |
 | Hidden-client input timing | Four complete command timelines | Instrumentation smoke check, not a gameplay-speed measurement |
-| Hidden-client animation sequences | RustDream 6/7; DreamDaemon 7/7 | Existing between-tick image-animation timing mismatch remains |
+| Hidden-client animation sequences, follow-up at `2e2c884` | RustDream 7/7; DreamDaemon 7/7 | Between-tick image-animation timing mismatch fixed |
 | Full-station build and boot | Compile: 0 errors/warnings; initialization-complete marker at about 163 s | 260 DM runtime headers; sampled peak RSS 3,183 MiB, private bytes 3,492 MiB; not an error-free or controlled performance result |
 | Boot-validator regression tests | 6 passed | Selected completion milestone, process failure and DM error counting |
 
@@ -83,7 +83,7 @@ Use a Rust toolchain and the native build tools required by its target.
 The development and oracle tooling is primarily Windows-oriented.
 
 ```powershell
-git clone --branch refcount-clean https://github.com/RandomDudeFromTheRim/RustDream.git
+git clone https://github.com/RandomDudeFromTheRim/RustDream.git
 cd RustDream
 .\tools\cargo.ps1 build --release
 ```

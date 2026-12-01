@@ -8,6 +8,7 @@ This index is generic to rustyond; game-specific investigations belong outside g
 
 | Area | Current implementation | Owning source |
 |---|---|---|
+| Built-in profiling | `world.Profile()` returns null unconditionally; collection and native-format reports remain unimplemented. This can produce profiler warnings when game code requests a dump. | `src/runtime/builtins.rs`, `Profile` branch |
 | Automatic walking | The walk-family opcode branch accepts starts/stops but does not drive movement. Ordinary `step()` and client movement use other paths. | `src/runtime/execute.rs`, `if is_walk` |
 | World reboot | The built-in diagnoses the missing reload/reconnect action and leaves the world running. | `src/runtime/lifecycle.rs`, `world_builtin`, `Reboot` |
 | Configured bans | Built-in `world/IsBanned` returns null, with a diagnostic when the ban config is populated. A DM override is a separate path. | `src/runtime/lifecycle.rs`, `world_builtin`, `IsBanned` |

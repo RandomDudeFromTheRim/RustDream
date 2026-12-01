@@ -32,10 +32,11 @@ launcher used `-trusted`. It attempted the game's initialization-toast shell hel
 shell execution was not enabled to suppress its warning. This is a configuration
 difference, not evidence that shell rejection is incorrect.
 
-Main promotion remains pending the genuine profiler API gap. Native source confirms
+Main promotion was explicitly authorized with the profiler API gap documented. Native source confirms
 that it must return measured data, not fabricated empty reports. Exact CPU/overtime
-and sendmaps collection rules still need source access. The Ghidra project currently
-rejects annotation with ownership `viher`; existing-export retrieval is being checked.
+and sendmaps collection rules need further implementation review. Existing exports
+are accessible with `decomp.py get --no-annotate` despite Ghidra annotation ownership
+restrictions; this does not block the merge. The profiler API is not claimed complete.
 All owned validation servers and clients have been stopped.
 
 ## Full release validation after archive/list updates, 2026-12-01
