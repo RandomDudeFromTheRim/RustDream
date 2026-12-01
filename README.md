@@ -47,7 +47,9 @@ while native-root coverage is under review.
 
 ## Recorded validation
 
-Release validation on 2026-12-01 covers runtime revision `bf5ec24`, including the
+Release validation on 2026-12-01 through `ef3856b` includes JSON comment flags,
+335 unit passes, 2,511 differential passes and 476 OpenDream passes. Earlier
+validation at `bf5ec24` covered the
 archive-mapping and list-deletion changes. The boot validator was corrected afterward
 in `8e07141`; runtime code was unchanged. Validation found an existing live animation
 mismatch and full-station errors. The follow-up below fixes animation timing and
@@ -63,7 +65,7 @@ are recorded in [runtime status](docs/RUNTIME-STATUS.md).
 | Check | Last recorded result | Coverage / limits |
 |---|---|---|
 | Release build and full unit suite | Build passed; 335 tests passed; 4 benchmarks ignored | Includes all socket/server tests; none filtered out |
-| Differential suite with fresh DreamDaemon oracles | 2,501 passed; 0 failed; 57 N/A | 2,558 total; includes mapped-instance, list-deletion and re-sleep checks |
+| Differential suite, through `ef3856b` | 2,511 passed; 0 failed; 62 N/A | 2,573 total; cached native oracles, fresh JSON-comment cases |
 | OpenDream corpus | 476 passed; no compared mismatches | Cached native oracles; 1 oracle exclusion, 47 compile skips, 169 flag skips |
 | Hidden-client layers and area transfer | Six 160,000-pixel scenes matched | Includes nested-filter and area-binding wire checks |
 | Hidden-client input timing | Four complete command timelines | Instrumentation smoke check, not a gameplay-speed measurement |

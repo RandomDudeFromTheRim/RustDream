@@ -1,5 +1,32 @@
 # Runtime status (START HERE)
 
+## JSON comment flags and oracle error attribution, 2026-12-01
+
+`ef3856b` implements comment handling for both JSON decoder opcodes: omitted flags
+use 2, explicit zero disables comments, and `JSON_STRICT` does not implicitly enable
+comments. Line/block markers inside quoted strings remain text; comments separate
+tokens rather than joining them. Unconsumed top-level data returns null. Native
+rules were reviewed at `0x10135cd0`, `0x10152841`, `0x10177150` and `0x10158d10`
+in the separate source workspace, then checked against fresh DD oracles.
+
+The new `jsoncomments` fixture has 10 matching values and 5 matching runtime-error
+cases. Native unterminated-block scanning can read beyond the input terminator;
+its error suffix is not stable input-derived data. The fixture checks the caught
+error class prefix and requires both engines to error for unhandled cases. The
+runtime reports the malformed comment safely rather than copying the invalid read.
+Permissive keys/strings, extended numbers and the native recursion bound remain
+open; this is not a claim that the whole JSON gap is closed.
+
+`e63e8e1` fixes a harness error exposed by the fixture: multiline native exception
+messages were not attributed to their procs. The helper now preserves and escapes
+them for TSV output; a server-free regression checks attribution and LF/CRLF.
+The apparent strict-mode null result was a missed native error, not VM behavior.
+
+Release validation: build PASS; unit tests 335 PASS, 4 ignored; full cached-native
+differential checks=2573 PASS=2511 FAIL=0 N-A=62 OTHER=0. OpenDream remains PASS=476,
+NA_ORACLE=1 SKIP_COMPILE=47 SKIP_FLAG=169. The focused JSON probe used fresh native
+oracles. No existing expectations were relaxed. No production server was started.
+
 ## Animation timing fixed; station errors reduced, 2026-12-01
 
 `2e2c884` publishes image animations after between-tick commands, before the saved
