@@ -62,8 +62,12 @@ def start(args):
     if args.engine == "dd":
         cmd = [str(byond_bin() / "dd.exe"), dmb.name, str(args.port), "-trusted", "-invisible"]
     else:
-        exe = Path(args.exe) if args.exe else REPO / "target" / args.build / "byond-dmb.exe"
-        cmd = [str(exe), dmb.name, "--auto", "--listen", f"127.0.0.1:{args.port}", "--ticks", *args.extra]
+        exe = Path(args.exe) if args.exe else REPO / "target" / args.build / ("byond-dmb.exe" if os.name == "nt" else "byond-dmb")
+        # `--ticks` was passed here for years but the runtime never parsed it; the
+        # flag is `--serve N` (0 = serve until killed). Keep passing nothing when
+        # the caller did not ask for a tick limit, so `serve.py start` keeps a
+        # server up until `serve.py stop`.
+        cmd = [str(exe), dmb.name, "--auto", "--listen", f"127.0.0.1:{args.port}", *args.extra]
     out = open(STATE / f"{args.port}.out", "w")
     err = open(STATE / f"{args.port}.err", "w")
     proc = popen(cmd, cwd=dmb.parent, stdout=out, stderr=err)
