@@ -40,6 +40,8 @@
 [CmdletBinding()]
 param(
     [string[]]$Probe = @(),
+    # Alternate fixture tree (for explicit runs of known-failing reductions).
+    [string]$ProbeRoot,
     [switch]$ReuseOracle,
     # Require a matching cached oracle; never launch DreamDaemon.
     [switch]$OfflineOracle,
@@ -62,6 +64,7 @@ if ($OfflineOracle) { $ReuseOracle = $true }
 # `-File run_diff.ps1 -Probe a,b` passes one string; accept a comma list either way.
 $Probe = @($Probe | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $root = $PSScriptRoot
+$probeBase = if ($ProbeRoot) { (Resolve-Path -LiteralPath $ProbeRoot).Path } else { $root }
 if (-not $RuntimePath) {
     $RuntimePath = Join-Path $root "..\..\target\$Build\byond-dmb.exe"
 }
@@ -458,14 +461,14 @@ function Shorten([string]$s, [int]$n = 72) {
 # ---------------------------------------------------------------------------
 # main loop
 # ---------------------------------------------------------------------------
-$probeDirs = Get-ChildItem -LiteralPath $root -Directory |
+$probeDirs = Get-ChildItem -LiteralPath $probeBase -Directory |
     Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "$($_.Name).dme") } |
     Sort-Object Name
 if ($Probe.Count -gt 0) {
     $probeDirs = $probeDirs | Where-Object { $Probe -contains $_.Name }
 }
 if (-not $probeDirs -or $probeDirs.Count -eq 0) {
-    Write-Host "No probe directories found under $root" -ForegroundColor Red
+    Write-Host "No probe directories found under $probeBase" -ForegroundColor Red
     exit 2
 }
 
@@ -494,6 +497,7 @@ if ($Jobs -gt 1 -and $probeDirs.Count -gt 1 -and -not $RowsPath) {
             $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
                 '-Probe', $pd.Name, '-Jobs', '1', '-RowsPath', "`"$rows`"", '-RuntimePath', "`"$oursExe`"",
                 '-OracleTimeoutSec', $OracleTimeoutSec, '-OursTimeoutSec', $OursTimeoutSec)
+            if ($ProbeRoot) { $childArgs += @('-ProbeRoot', "`"$probeBase`"") }
             if ($ReuseOracle) { $childArgs += '-ReuseOracle' }
             if ($OfflineOracle) { $childArgs += '-OfflineOracle' }
             if ($NoOurs) { $childArgs += '-NoOurs' }
@@ -771,7 +775,7 @@ if ($failRows.Count -gt 0) {
     }
 }
 
-$tsvPath = Join-Path $root 'results.tsv'
+$tsvPath = Join-Path $probeBase 'results.tsv'
 $tsv = @("Probe`tCheck`tStatus`tOracle`tOurs`tNote") + ($table | ForEach-Object {
         "{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $_.Probe, $_.Check, $_.Status, ($_.Oracle -replace "`r?`n", ' '), ($_.Ours -replace "`r?`n", ' '), ($_.Note -replace "`r?`n", ' ')
     })

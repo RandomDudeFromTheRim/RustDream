@@ -1,0 +1,26 @@
+# Confirmed missing interpreter scratch roots
+
+This is a failing reduction, not part of the green regression total. Native
+oracles are generated, never replaced with the runtime's result.
+
+```powershell
+.\tools\scripts\run_hidden.ps1 -Script tests/probes_diff/run_diff.ps1 `
+  -Parameters @{ ProbeRoot='tests/probes_pending'; Probe='steproots'; Build='release' } `
+  -Log logs/step-roots.txt
+```
+
+At `a9e3062` plus the diagnostic report, all five checks fail. During Cross,
+DD still sees the temporary mover, while RustDream has already run its Del.
+The count observed before detachment is 4 on DD and 2 on RustDream. The exact
+post-step lifetime differs between step/rand and the target-taking variants.
+Do not make these expectations positional, hand-maintained or runtime-derived.
+
+The source-backed cause is two interpreter-invocation scratch Values omitted
+from root enumeration. They are separate from frame cache/cache_key. Step's
+operand is transferred into one of these slots; other opcodes replace/release
+them. They clear at native return/sleep and are not part of suspended frame data.
+Fixing only the synchronous call scope would give the wrong post-call lifetime.
+
+See [the interpreter ownership rules](../../../docs/INTERPRETER-ROOTS.md) for the
+reviewed native writers and the incomplete inventory. Keep large-world collapse
+disabled until root coverage and destruction boundaries are established.
