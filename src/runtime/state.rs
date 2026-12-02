@@ -894,11 +894,15 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         };
         (VarProxy::Obj(oid), Some(cid))
     };
-    // Every read hands out the same list (`D.vars["vars"] == D.vars`, OpenDream
-    // List/vars_list). The proxy id is kept in the owner's own `vars` slot.
+    let owning_view = cid.is_some_and(|cid| matches!(f.class_tags.get(cid), Some(0x08 | 0x09 | 0x20))
+        && !frame_class_is_client(f, cid));
+    // Identity caching is weak: putting an owning view in an owner's counted
+    // fields would manufacture a self-reference cycle on the first vars read.
     let memo = match proxy {
         VarProxy::Global => return make_global_vars(f),
         VarProxy::World => f.world.dynamic_fields.borrow().get(&f.vars_id).copied(),
+        VarProxy::Obj(oid) if owning_view => f.world.ref_counts.borrow().view_for_owner(oid)
+            .map(|id| Val { tag: 0x28, data: id }),
         VarProxy::Obj(oid) => f.objects.borrow().get(oid as usize).and_then(|slot| slot.fields.get(&f.vars_id).copied()),
     };
     if let Some(memo) = memo.filter(|v| v.tag == 0x28)
@@ -962,7 +966,9 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
             f.world.dynamic_fields.borrow_mut().insert(f.vars_id, list);
         }
         VarProxy::Obj(oid) => {
-            if let Some(slot) = f.objects.borrow_mut().get_mut(oid as usize) {
+            if owning_view {
+                f.world.ref_counts.borrow_mut().register_view(id, oid);
+            } else if let Some(slot) = f.objects.borrow_mut().get_mut(oid as usize) {
                 slot.fields.insert(f.vars_id, list);
             }
         }

@@ -571,6 +571,12 @@ impl<'a> Vm<'a> {
         if let Some(client) = frames.last().and_then(|outer| outer.stat_cycle) {
             self.stat_chain_done(client);
         }
+        if let Some(outer) = frames.last() {
+            // A resumed root has no ordinary call-return boundary to settle
+            // values released by its final slice. Hook results are now rooted
+            // in the lifecycle queue; a discarded root result owns nothing.
+            self.settle_zero_queue_on_exit(&outer.f, Val::null());
+        }
     }
 
     pub(crate) fn drain(&self) {

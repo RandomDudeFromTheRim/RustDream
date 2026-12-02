@@ -181,9 +181,28 @@ pub(crate) struct RefCounts {
     /// Mobs with a truthy `key`/`ckey`. BYOND roots these in its login table, so
     /// they must be visible to `refcount()` without scanning every object.
     keyed_mobs: std::collections::HashSet<u32>,
+    /// Synthetic backing lists represent owner-specific native view values.
+    view_owners: std::collections::HashMap<u32, u32>,
+    owner_views: std::collections::HashMap<u32, u32>,
 }
 
 impl RefCounts {
+    pub(crate) fn owner_value(&self, value: Val) -> Val {
+        if value.tag == 0x28 && let Some(&owner) = self.view_owners.get(&value.data) {
+            return Val::object(owner);
+        }
+        value
+    }
+
+    pub(crate) fn view_for_owner(&self, owner: u32) -> Option<u32> {
+        self.owner_views.get(&owner).copied()
+    }
+
+    pub(crate) fn register_view(&mut self, list: u32, owner: u32) {
+        assert!(self.view_owners.insert(list, owner).is_none());
+        assert!(self.owner_views.insert(owner, list).is_none());
+        self.pin_list(list);
+    }
     fn grow_objects(&mut self, id: u32) {
         if self.objects.len() <= id as usize {
             self.objects.resize(id as usize + 1, 0);
@@ -197,6 +216,8 @@ impl RefCounts {
     }
 
     pub(crate) fn add(&mut self, value: Val) {
+        let owner = self.owner_value(value);
+        if owner != value { self.add(owner); }
         match value.tag {
             0x29 => {
                 self.grow_objects(value.data);
@@ -213,6 +234,8 @@ impl RefCounts {
     }
 
     pub(crate) fn remove(&mut self, value: Val) {
+        let owner = self.owner_value(value);
+        if owner != value { self.remove(owner); }
         match value.tag {
             0x29 => {
                 if let Some(count) = self.objects.get_mut(value.data as usize) {
@@ -250,7 +273,8 @@ impl RefCounts {
     }
 
     fn queue(&mut self, tag: u8, id: u32, origin: usize) {
-        self.zero.push((tag, id, origin));
+        let value = self.owner_value(Val { tag, data: id });
+        self.zero.push((value.tag, value.data, origin));
         self.candidate_seq += 1;
     }
 
@@ -259,7 +283,10 @@ impl RefCounts {
     }
 
     fn pop_zero(&mut self) -> Option<(u8, u32, usize)> {
-        self.zero.pop()
+        self.zero.pop().map(|(tag, id, origin)| {
+            let value = self.owner_value(Val { tag, data: id });
+            (value.tag, value.data, origin)
+        })
     }
 
     fn has_zero(&self) -> bool {
@@ -320,6 +347,7 @@ impl RefCounts {
 
     fn forget_dead_list(&mut self, id: u32) {
         self.pinned.remove(&id);
+        if let Some(owner) = self.view_owners.remove(&id) { self.owner_views.remove(&owner); }
         if self.pinned.capacity() > 1024 && self.pinned.len() < self.pinned.capacity() / 4 {
             self.pinned.shrink_to_fit();
         }
@@ -342,7 +370,7 @@ impl RefCounts {
     }
 
     fn pinned_lists(&self) -> impl Iterator<Item = u32> + '_ {
-        self.pinned.iter().copied()
+        self.pinned.iter().copied().filter(|id| !self.view_owners.contains_key(id))
     }
 }
 
@@ -481,6 +509,10 @@ pub(crate) fn candidate(value: Val) {
 }
 
 impl Vm<'_> {
+    fn refcount_key(&self, value: Val) -> u64 {
+        key(self.world.ref_counts.borrow().owner_value(value))
+    }
+
     /// Establish maintained counts once the world and boot heap exist.
     pub(crate) fn rebuild_ref_counts(&self) {
         activate(&self.world.ref_counts);
@@ -752,6 +784,7 @@ impl Walk<'_, '_> {
     }
 
     fn reach(&mut self, v: Val) {
+        let v = self.vm.world.ref_counts.borrow().owner_value(v);
         match v.tag {
             0x29 => {
                 if let Some(seen) = self.seen_objects.get_mut(v.data as usize) && !*seen {
@@ -975,10 +1008,10 @@ impl<'a> Vm<'a> {
     /// `RUSTYOND_REFCOUNT_AUDIT` is set.
     fn refcount_walk(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
         let mut walk = self.walk();
-        let wanted = key(target);
+        let wanted = self.refcount_key(target);
         let mut count = 0u32;
         let mut seed = |value: Val| {
-            if key(value) == wanted {
+            if self.refcount_key(value) == wanted {
                 count += 1;
             }
             walk.reach(value);
@@ -986,7 +1019,7 @@ impl<'a> Vm<'a> {
         for_each_direct_value(f, stack, aug, &mut seed);
         self.for_each_audit_root_value(&mut seed);
         walk.run(|value| {
-            if key(value) == wanted {
+            if self.refcount_key(value) == wanted {
                 count += 1;
             }
         });
@@ -1199,7 +1232,7 @@ impl<'a> Vm<'a> {
         extra_roots: &[Val],
         count_target: bool,
     ) -> (u32, u32, std::collections::HashSet<u64>, bool) {
-        let wanted = key(target);
+        let wanted = self.refcount_key(target);
         let stats = settle_stats();
         let mut direct = 0;
         let mut outer = 0;
@@ -1208,14 +1241,14 @@ impl<'a> Vm<'a> {
         let direct_start = stats.then(std::time::Instant::now);
         if frame_roots {
             for_each_direct_value(f, stack, aug, |value| {
-                if count_target && key(value) == wanted {
+                if count_target && self.refcount_key(value) == wanted {
                     direct += 1;
                 }
             });
             // The compiler cache is a transient borrow: `refcount()` counts it,
             // but it must not keep a dropped value alive for collapse checks.
             for_each_direct_value_inner(f, stack, aug, false, |value| {
-                let k = key(value);
+                let k = self.refcount_key(value);
                 if candidates.is_some_and(|set| set.contains(&k)) {
                     root_hits.insert(k);
                 }
@@ -1225,7 +1258,7 @@ impl<'a> Vm<'a> {
             // not defer their own candidates. Values handed back to the caller
             // and every still-live caller frame do own references.
             let mut note = |value: Val| {
-                let k = key(value);
+                let k = self.refcount_key(value);
                 if count_target && k == wanted {
                     direct += 1;
                 }
@@ -1251,11 +1284,11 @@ impl<'a> Vm<'a> {
         }
         let roots_start = stats.then(std::time::Instant::now);
         self.for_each_root_value_filtered(wanted, candidates, |value| {
-            if count_target && key(value) == wanted {
+            if count_target && self.refcount_key(value) == wanted {
                 outer += 1;
             }
-            if candidates.is_some_and(|set| set.contains(&key(value))) {
-                root_hits.insert(key(value));
+            if candidates.is_some_and(|set| set.contains(&self.refcount_key(value))) {
+                root_hits.insert(self.refcount_key(value));
             }
         });
         if let Some(start) = roots_start {
@@ -1268,8 +1301,8 @@ impl<'a> Vm<'a> {
         if candidates.is_some() {
             let native_start = stats.then(std::time::Instant::now);
             complete = self.for_each_native_root_value(f, frame_roots, |value| {
-                if candidates.is_some_and(|set| set.contains(&key(value))) {
-                    root_hits.insert(key(value));
+                if candidates.is_some_and(|set| set.contains(&self.refcount_key(value))) {
+                    root_hits.insert(self.refcount_key(value));
                 }
             });
             if let Some(start) = native_start {
@@ -1453,7 +1486,7 @@ impl<'a> Vm<'a> {
                 } else {
                     Val { tag: 0x28, data: id }
                 };
-                key(value)
+                self.refcount_key(value)
             })
             .collect();
         let (d, o, root_hits, roots_complete) =
@@ -1541,7 +1574,7 @@ impl<'a> Vm<'a> {
             } else {
                 Val { tag: 0x28, data: id }
             };
-            if root_hits.contains(&key(target)) {
+            if root_hits.contains(&self.refcount_key(target)) {
                 // A root still owns this value. Leave it alone; when that root
                 // releases it, release_frame_roots queues it again. Requeueing
                 // here would rescan every root-held value on each query.
@@ -1657,6 +1690,7 @@ impl<'a> Vm<'a> {
     /// `refcount(target)` evaluated in frame `f` with operand stack `stack` (the
     /// argument already popped) and `aug` the frame's last augmented operand.
     pub(crate) fn refcount(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
+        let target = self.world.ref_counts.borrow().owner_value(target);
         let counted = match target.tag {
             0x28 => target.data != u32::MAX,
             0x29 => {
@@ -1786,6 +1820,29 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_edges_count_the_owner_without_rooting_the_weak_cache() {
+        let mut counts = RefCounts::default();
+        let view = Val { tag: 0x28, data: 41 };
+        counts.register_view(41, 7);
+        assert_eq!(counts.view_for_owner(7), Some(41));
+        assert_eq!(counts.owner_value(view), Val::object(7));
+        assert_eq!(counts.pinned_lists().count(), 0);
+        assert!(counts.is_pinned(41));
+        counts.add(view);
+        counts.add(Val::object(7));
+        assert_eq!(counts.object(7), 2);
+        assert_eq!(counts.list(41), 1);
+        counts.remove(view);
+        assert_eq!(counts.object(7), 1);
+        assert_eq!(counts.list(41), 0);
+        assert_eq!(counts.pop_zero(), Some((0x29, 7, current_frame())));
+        counts.forget_dead_list(41);
+        assert_eq!(counts.view_for_owner(7), None);
+        assert_eq!(counts.owner_value(view), view);
+        assert!(!counts.is_pinned(41));
+    }
 
     #[test]
     fn scoped_native_roots_survive_nested_callbacks_and_release_on_exit() {

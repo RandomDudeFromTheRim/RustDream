@@ -27,7 +27,40 @@ var/global/deleted = 0
     refcount(force)
     text2file("[result] released=[deleted == 1]", "log.txt")
     check_query()
+    check_counts()
+    check_explicit()
+    check_del_view()
     text2file("ok", "done.txt")
+
+/proc/check_counts()
+    var/datum/subject/subject = new
+    var/a = refcount(subject)
+    var/list/view = subject.vars
+    var/b = refcount(subject)
+    var/c = refcount(view)
+    var/list/holder = list(view)
+    var/d = refcount(subject)
+    view = null
+    var/e = refcount(subject)
+    holder = null
+    var/f = refcount(subject)
+    text2file("counts=[a],[b],[c],[d],[e],[f]", "log.txt")
+
+/proc/check_explicit()
+    var/datum/subject/subject = new
+    var/list/view = subject.vars
+    del(subject)
+    text2file("explicit null=[isnull(view)] len=[length(view)]", "log.txt")
+
+/proc/check_del_view()
+    var/datum/subject/subject = new
+    var/list/view = subject.vars
+    var/error = "none"
+    try
+        del(view)
+    catch(var/exception/e)
+        error = e.name
+    text2file("delview objectnull=[isnull(subject)] viewnull=[isnull(view)] error=[error]", "log.txt")
 
 /proc/check_query()
     fdel("query-root.db")

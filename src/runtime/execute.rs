@@ -3249,6 +3249,9 @@ impl<'a> Vm<'a> {
                     if lst.tag == 0x28 && self.is_filter(out) && self.filter_list_owner(f, lst).is_some() {
                         out = self.mark_inline_from_list(f, lst, out);
                     }
+                    if out.tag == 0x28 && f.lists().is_dead(out.data) {
+                        out = Val::null();
+                    }
                     stack.push(out);
                 }
                 0x7c => {
@@ -4748,6 +4751,9 @@ impl<'a> Vm<'a> {
                         // `del world` is ShutdownWorld: deferred, the proc carries on.
                         self.request_shutdown();
                     } else if v.tag == 0x28 && v.data != u32::MAX {
+                        if self.world.ref_counts.borrow().owner_value(v) != v {
+                            return Err("bad del".into());
+                        }
                         // A killed list drops its item/assoc buffers immediately.
                         // The id is not recycled, so stale values and weakrefs
                         // keep their meaning.

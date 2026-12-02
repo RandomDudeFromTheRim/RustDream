@@ -1,13 +1,14 @@
 # Owner lifetime evidence
 
-This is a standalone known-mismatch fixture, not a passing differential check.
+This is a standalone ownership diagnostic; the covered vars cases now match.
 Run `python tools/scripts/dd_world.py tests/dd_worlds/root_views --ours release`.
 Use the hidden-desktop launcher when running native worlds from an agent.
 
 It checks whether a retained datum vars view keeps its owner alive, then checks
-destruction after the helper frame ends. DD reports held=1/readable=1/released=1;
-the current runtime reports held=0/readable=0/released=1. The source findings and
-required ownership-model change are in `docs/MEMORY-ROOT-AUDIT.md`.
+destruction after the helper frame ends. Both now report held=1/readable=1/released=1.
+The additional counter, explicit deletion and bad-del cases also match. The former
+runtime result was held=0/readable=0/released=1. Automated coverage is now in
+`tests/probes_diff/varsroots`; findings are in `docs/MEMORY-ROOT-AUDIT.md`.
 
 The database case checks that a prepared SELECT still yields row 1/value 17 after
 dropping the ordinary database variable. Both engines match on that case; it is

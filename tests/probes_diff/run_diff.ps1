@@ -148,6 +148,9 @@ $seqSpecs = @{
         # Start, re-sleep the inner proc, finish it, then read the outer local.
         't1' = @('resleep_start', 'resleep_tick', 'resleep_tick', 'resleep_tick', 't1')
     }
+    'varsroots' = @{
+        't11' = @('view_resume_start', 'view_resume_tick', 'view_resume_tick', 't11')
+    }
 }
 
 $results = [System.Collections.Generic.List[object]]::new()

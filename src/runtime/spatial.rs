@@ -344,6 +344,11 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        let view = self.world.ref_counts.borrow().view_for_owner(id);
+        if let Some(view) = view {
+            self.vars_proxies.borrow_mut().remove(&view);
+            self.lists().kill(view);
+        }
         super::filters::forget_cached_object(self.world.filter_epoch.get(), id);
         self.vis_forget(id);
         self.regex_store.remove(id);
@@ -353,12 +358,11 @@ impl Vm<'_> {
     }
 
     pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
-        self.forget_object(id);
         f.world.note_mutation(MapMutation::Deleted(id));
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
-            self.vis_forget(id);
+            self.forget_object(id);
             self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
             let mut objects = f.objects.borrow_mut();
