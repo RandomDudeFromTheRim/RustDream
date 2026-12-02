@@ -77,6 +77,8 @@ Set to any value to enable unless noted.
 | `RUSTYOND_MEM_LOG` | Initial and 15-second `[mem]` / `[mem-detail]` samples: live/dead IDs, reserved tables, list payloads, strings, unique pixels, caches, refcount queues and RSS/private bytes. Header estimates exclude some container/allocator overhead. |
 | `RUSTYOND_ICON_CACHE_MIB` | Estimated decoded-icon LRU retention budget in MiB (default 64; 0 disables strong retention). Live values and stable resource bytes are separate owners. |
 | `RUSTYOND_REFCOUNT_COLLAPSE` | `1` enables zero-count reclamation on large worlds; unset or `0` keeps the maintained counters but skips deletion. |
+| `RUSTYOND_REFCOUNT_DRY_RUN` | `1` disables automatic reclamation on both small and large worlds (overrides `COLLAPSE=1`) and samples the zero queue without deleting candidates. Explicit DM `del()` is unchanged. Diagnostic-only: retained outgoing edges can change later counts. |
+| `RUSTYOND_REFCOUNT_DRY_RUN_EVERY`, `_LIMIT`, `_SAMPLE`, `_WALK_SLOTS`, `_WALK_EDGES` | Defaults: every 1024 settle calls, at most 32 reports, inspect the latest 64 queue entries, at most 1,000,000 object+list slots and 250,000 heap-walk operations. Sample caps at 4096. Incomplete walks report unknown reachability. See [the ownership audit](MEMORY-ROOT-AUDIT.md). |
 | `RUSTYOND_REFCOUNT_COLLAPSE_LOG_LIMIT` | Maximum `[refcount-collapse]` reclamation lines (default 50). |
 | `RUSTYOND_REFCOUNT_GUARD`, `RUSTYOND_REFCOUNT_GUARD_LOG`, `RUSTYOND_REFCOUNT_GUARD_STATS` | Reachability safety net for collapse: skip reachable candidates, and log or time the walk. |
 | `RUSTYOND_REFCOUNT_SETTLE_STATS` | `[refcount-settle]` queue counters: pops, stale entries, root-held deferrals, candidates and kills. |

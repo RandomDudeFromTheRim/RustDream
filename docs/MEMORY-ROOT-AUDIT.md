@@ -175,12 +175,61 @@ families have not been generalized by assumption.
    values have left a visited VM store; verify cancellation, errors and early exit.
 3. Audit retain/release symmetry for appearance/animation snapshots and API holds;
    distinguish true ownership from weak indexes and serialized resource IDs.
-4. Add a bounded, non-deleting candidate report and compare candidates against an
-   independently seeded reachability walk. Existing `RUSTYOND_REFCOUNT_GUARD`
-   protects candidates but is not that non-deleting mode; do not describe it as one.
+4. Use the bounded, non-deleting candidate report described below to compare the
+   counter/candidate path with a separate heap reachability traversal. Shared
+   omissions in the root inventory can still fool both. This is diagnostic
+   evidence, not proof that all candidate deletion is safe.
 5. Run repeated offline large allocation/release batches with owner-specific
    survival and destruction assertions. Then perform an explicitly authorized
    controlled long-round test before changing the default gate.
+
+## Non-deleting candidate report
+
+`RUSTYOND_REFCOUNT_DRY_RUN=1` suppresses automatic reclamation for all world sizes,
+including when `RUSTYOND_REFCOUNT_COLLAPSE=1` is also set. It does not suppress
+explicit DM deletion. Reports inspect the most recent bounded queue sample,
+compare direct/native root hits with a heap walk seeded from map, globals,
+defaults and known engine owners, and write JSON to stderr. No report history is
+retained in memory. The zero queue is cleared so a diagnostic run cannot build
+an unlimited candidate backlog; it is not a simulation of cascaded collection.
+
+Defaults are 32 reports, one per 1024 settle calls (including the first), and 64
+queue entries inspected per report. `_LIMIT`, `_EVERY`, `_SAMPLE`, `_WALK_SLOTS`
+and `_WALK_EDGES` appended to `RUSTYOND_REFCOUNT_DRY_RUN` control the limits.
+Walk arrays are skipped above 1,000,000 object+list slots; traversal stops after
+250,000 node/edge operations. The sample cap is 4096. Root enumeration itself is
+still proportional to known root stores; these are not hard wall-clock limits.
+
+`roots_readable` only establishes that the inspected stores could be borrowed.
+`walk_complete` only establishes completion within the configured traversal
+budget. Incomplete reachability is JSON null, never false. Neither field proves
+the ownership inventory complete or labels an object safe to delete. Sampling
+the newest entries can miss older candidates. Retained objects/lists still own
+their outgoing values, so this diagnostic mode can change later DM counts and
+must not be used to generate normal semantic oracle expectations.
+
+`python tests/tools/check_root_report.py` compiles a tiny fixture and runs seven
+headless release cases: default, explicitly disabled, enabled, collection
+override, edge limit, slot limit and report limit. Default/disabled destroy the
+same objects; all five enabled cases run zero automatic Del calls and preserve
+the live global. The report limit and unknown truncated walks are asserted.
+No server or DreamDaemon is started by this check.
+
+## Newly confirmed interpreter root omission
+
+All five cases in `tests/probes_pending/steproots` currently fail against fresh
+DD oracles: RustDream destroys a detached temporary mover during Cross while DD
+still sees it. The entry count is 2 here versus 4 on DD. This is an explicitly
+failing reduction, separate from the green default regression total.
+
+The source identifies two invocation-local scratch Values, separate from
+cache/cache_key, and counted argument arrays held by builtin callback dispatch.
+Scratch operands can outlive a synchronous call and are replaced by later
+instructions; a call-only pin would give incorrect release behavior. The native
+root visitor includes these Values, and suspension/return clears them. The
+reviewed rules and remaining writer inventory are in
+[Interpreter scratch roots](INTERPRETER-ROOTS.md). This is the current fix
+priority; the audit and large-world gate remain open.
 
 ## Separate memory work
 

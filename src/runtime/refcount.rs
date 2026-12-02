@@ -24,6 +24,8 @@ use std::cell::{Cell, RefCell};
 
 use super::state::*;
 
+mod report;
+
 fn visit_root_store<T>(store: &RefCell<T>, visit: impl FnOnce(&T)) -> bool {
     let Ok(values) = store.try_borrow() else { return false };
     visit(&values);
@@ -822,7 +824,17 @@ impl Walk<'_, '_> {
     /// reachable container. Counting and queuing happen in the same pass; an
     /// intermediate per-node value vector made every snapshot allocate and copy
     /// every field/list entry a second time.
-    fn run(&mut self, mut count: impl FnMut(Val)) -> bool {
+    fn run(&mut self, count: impl FnMut(Val)) -> bool {
+        self.run_bounded(usize::MAX, count)
+    }
+
+    fn run_bounded(&mut self, mut budget: usize, mut count: impl FnMut(Val)) -> bool {
+        macro_rules! charge {
+            () => {
+                if budget == 0 { return false; }
+                budget -= 1;
+            };
+        }
         let vm = self.vm;
         let Ok(objects) = vm.objects.try_borrow() else { return false };
         let Ok(lists) = vm.dmlists.try_borrow() else { return false };
@@ -831,6 +843,7 @@ impl Walk<'_, '_> {
         let tags = &vm.class_tags_rc;
         let loc_id = vm.loc_id_spatial;
         while let Some(v) = self.work.pop() {
+            charge!();
             if v.tag == 0x29 {
                 let Some(slot) = objects.get(v.data as usize) else { continue };
                 if slot.class_id == DELETED_CLASS {
@@ -842,6 +855,7 @@ impl Walk<'_, '_> {
                     if id == loc_id && kind == 0x0A {
                         continue;
                     }
+                    charge!();
                     count(value);
                     self.reach(value);
                 }
@@ -855,6 +869,7 @@ impl Walk<'_, '_> {
                     count(v);
                 }
                 for &member in contents.get(v.data) {
+                    charge!();
                     self.reach(Val { tag: 0x29, data: member });
                 }
             } else {
@@ -862,12 +877,14 @@ impl Walk<'_, '_> {
                 // Being in a vis_locs is not a reference (DM reference, vis_locs).
                 if let Some(items) = lists.get(id).filter(|_| !contents.vis.is_locs_view(v.data)) {
                     for &value in items {
+                        charge!();
                         count(value);
                         self.reach(value);
                     }
                 }
                 if let Some(tree) = assoc.get(id) {
                     for (k, value) in tree.iter() {
+                        charge!();
                         count(k);
                         count(value);
                         self.reach(k);
@@ -1386,6 +1403,20 @@ impl<'a> Vm<'a> {
                 );
             }
         };
+        if let Some(config) = report::config() {
+            self.report_zero_candidates(f, stack, aug, frame_roots, extra_roots, config);
+            self.world.ref_counts.borrow_mut().discard_zero();
+            if count_target {
+                let (d, o, ..) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
+                *direct = d;
+                *outer = o;
+            } else {
+                *direct = 0;
+                *outer = 0;
+            }
+            report("dry-run");
+            return;
+        }
         // Auto-reclamation is still under native-root audit. On a large world a
         // missed owner must not delete live state; keep counts maintained but do
         // not collapse until the audit covers every owner. Small test worlds
