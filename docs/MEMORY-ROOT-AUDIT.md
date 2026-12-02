@@ -25,14 +25,17 @@ native reference dispatch charges a view to its owner.
 | Object fields, list items, association keys/values | Maintained counts in `Fields`, `Lists`, `RefCounts` | Replace, Cut, kill, completed destruction | Existing regression coverage; not a proof of every write path |
 | Globals and class defaults | Maintained counts; walker seeds defaults | Global replacement; immutable defaults live with world | Inspected |
 | World vars, config values, stat lines | Root visitor in `for_each_root_value_filtered` | Setter, line replacement, cycle/link cleanup | Inspected; borrowed-store/reentrancy coverage still needs systematic cases |
-| Current frame locals, args, src/usr/dot, operand stack | Direct frame/stack scan; realized args list visited separately | Frame/root slot release | Existing refcount probes |
+| Current frame locals, args, src/usr/dot, cache/cache-key, operand stack | Direct frame/stack scan; realized args list visited separately | Frame/root slot release, native cache replacement before member access | Cache/key are owning counted Values; `cacheroots` covers replacement, sleep and reentrant Del |
 | Active caller frames | `ActiveFrame` guards | Call return | Existing caller tests |
 | Suspended tasks, prompts, constant resume results | TaskQueue visitor, `PromptWait`, `PushConst` | Resume/cancel and continuation release | Existing sleep/prompt coverage; cancellation permutations remain |
 | Resuming callers' operand stacks | Scoped native roots, in addition to `ActiveFrame` | End of execution slice | New `resleeproots` T2 matches DD |
-| Iterator snapshots, cached list keys, realized args | Frame native visitor | Frame release | Inspected; more alias/mutation tests desirable |
+| Iterator snapshots, realized args | Frame native visitor | Frame release | Inspected; more alias/mutation tests desirable |
 | Savefile read/write alias caches | Operation value visitor | Outermost operation completion or handle removal queues released roots | Fixed; new `savefileroots` matches DD |
 | Pending engine callback results | Lifecycle queue visitor | Transferred to scoped batch roots until consumer finishes | Fixed; scoped-root unit regression |
 | Values held by reentrant Rust scopes | `NativeRootScopes` tied to the world/counter lifetime | Guard drop unregisters and queues zero-count values | Added; nested ownership/borrow/release unit regression |
+| Synchronous atom-builtin arguments | Counted borrowed slice registration, scoped to the world | Builtin return unregisters and queues released values | `396a095`; three native Enter/Exit checks; receiver and future iterator members are not extra pins |
+| Invocation-local interpreter scratch Values A/B | Not yet represented completely | Source says overwrite, return and sleep; not suspended-frame cache slots | Confirmed omission; five pending `steproots` comparisons remain failing |
+| Datum whose Del omits its parent | Its outgoing fields remain counted; automatic-dispatch bias tracked separately | Default/parent Del performs deallocation and removes metadata | Native `delownership` regression; retained fields must not be dropped merely because the override returned |
 | Byondapi args, awaited results, persistent/temporary values | Native visitor | Context/await completion, release, tick boundary | Borrow failure now explicitly makes scan incomplete |
 | Regex cursor | Native visitor | Cursor replacement/removal | Borrow failure now explicitly makes scan incomplete; cursor is currently a text value |
 | Queued VM client-image snapshots | Native visitor over snapshot fields | Event consumption/disconnect | Inspected; transfer into network-local snapshots needs an explicit no-reentry/ownership review |
@@ -217,10 +220,12 @@ No server or DreamDaemon is started by this check.
 
 ## Newly confirmed interpreter root omission
 
-All five cases in `tests/probes_pending/steproots` currently fail against fresh
-DD oracles: RustDream destroys a detached temporary mover during Cross while DD
-still sees it. The entry count is 2 here versus 4 on DD. This is an explicitly
-failing reduction, separate from the green default regression total.
+All five cases in `tests/probes_pending/steproots` remain failing reductions,
+separate from the green default regression total. Before callback-argv ownership
+was fixed, RustDream destroyed the detached mover during Cross and reported an
+entry count of 2 versus DD's 4. Registering the builtin argument buffer fixes
+survival inside Cross and raises the count to 3; it does not supply the missing
+invocation scratch owner or its post-call release boundary.
 
 The source identifies two invocation-local scratch Values, separate from
 cache/cache_key, and counted argument arrays held by builtin callback dispatch.
@@ -230,6 +235,29 @@ root visitor includes these Values, and suspension/return clears them. The
 reviewed rules and remaining writer inventory are in
 [Interpreter scratch roots](INTERPRETER-ROOTS.md). This is the current fix
 priority; the audit and large-world gate remain open.
+
+## Cache and destruction-boundary corrections
+
+The frame cache and cached list key are owning Values, not borrowed identities.
+They now participate consistently in count queries, candidate protection and the
+independent walk. A seven-case native fixture covers replacement, cache-key
+counts and sleep/resume. Bytecode GetVar/SetVar and cache-pop replacement settle
+the old owner before the final member access; reentrant Del sees the assignment
+operand still owned. Existing evaluation stacks are temporarily published to the
+root visitor across this reentry without treating unpublication as a release.
+Other reentrant opcode paths still need the invocation-scratch audit.
+
+The earlier borrowed-cache workaround hid a second bug: automatic datum deletion
+unconditionally cleared fields after a user Del override returned. Native keeps
+those fields unless the default/parent Del is reached. The corrected path tracks
+the persistent native deletion bias, suppresses repeated automatic dispatch,
+permits later explicit cleanup, and reports the native DM-visible biased count.
+The six-case `delownership` probe also distinguishes compiler-cleared locals from
+actual destruction. This is intentional native retention, not memory RustDream
+may reclaim just because the object is no longer reachable through DM locals.
+
+These corrections improve lifetime correctness. They do not prove all root stores
+covered, establish bounded long-round RSS, or justify enabling global collection.
 
 ## Separate memory work
 
@@ -251,6 +279,12 @@ attribute the remaining GiBs or promise a reduction without those measurements.
 
 ## Validation for the implemented fixes
 
+- Callback/cache/destruction release build: PASS; full release units: 346 PASS,
+  4 ignored. Focused native checks: 98/98. Full differential:
+  checks=2630 PASS=2568 FAIL=0 N-A=62 OTHER=0. OpenDream: PASS=476,
+  NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. Seven offline non-deleting report
+  modes pass. The separate pending scratch fixture is 0/5, with the remaining
+  count/release mismatches shown above. No production run was performed.
 - Latest contents/root-scan release build: PASS; full unit suite: 342 PASS,
   4 ignored. Focused DD checks: 79/79. Full differential:
   checks=2614 PASS=2552 FAIL=0 N-A=62 OTHER=0. OpenDream remains PASS=476,

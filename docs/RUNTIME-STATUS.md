@@ -1,5 +1,32 @@
 # Runtime status (START HERE)
 
+## Native callback/cache ownership and datum destruction
+
+`396a095` retains synchronous atom-builtin arguments across reentrant DM calls.
+Frame cache and cache-key values are now consistently counted owning roots,
+including while sleeping. Replacing a bytecode-selected cache releases its old
+owner before accessing the final member; operand-stack and assignment values stay
+protected if that release runs user Del. Seven new `cacheroots` checks match DD.
+
+This exposed an independent destruction error: datum Del overrides that omit
+their parent retain their fields in native BYOND. RustDream now leaves those
+owning fields intact, tracks the persistent native deletion bias, suppresses
+repeated automatic dispatch and permits later explicit parent cleanup. Six new
+`delownership` checks and the three callback-argument checks match live DD.
+
+Release build: PASS. Full release units: **346 PASS, 0 FAIL, 4 ignored**.
+Full differential: **checks=2630 PASS=2568 FAIL=0 N-A=62 OTHER=0**.
+OpenDream: **PASS=476, NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169**.
+The seven offline root-report modes also pass. No production server was started.
+
+The separate pending `steproots` fixture remains **0/5**. Builtin argv ownership
+fixes survival inside Cross and increases its observed count from 2 to 3; DD's
+count is 4. Missing invocation-local scratch Values A/B and their distinct
+post-call lifetimes remain the confirmed next fix. Cache ownership does not
+replace those slots. Large-world collection remains gated; hours-long memory
+stability is not established. See [the audit](MEMORY-ROOT-AUDIT.md) and
+[reviewed native lifetime rules](INTERPRETER-ROOTS.md).
+
 ## Contents owner lifetime and root-scan safety, 2026-12-02
 
 `867e332` replaces per-read movable/turf contents snapshots with weakly cached

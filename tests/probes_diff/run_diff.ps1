@@ -84,6 +84,9 @@ $driverLimited = @{
     'controlflow' = @('tr1', 'tr3')
 }
 $seqSpecs = @{
+    'cacheroots' = @{
+        't4' = @('cache_sleep_start', 'cache_sleep_tick', 'cache_sleep_tick', 't4')
+    }
     'corevalues' = @{
         't22' = @('core_caller_start', 'core_caller_tick', 't22')
     }

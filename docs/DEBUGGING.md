@@ -10,6 +10,7 @@ move it here.
 |---|---|
 | `cargo build --profile fast` | Debug build that rebuilds in ~2 s; overflow checks and debug assertions on. Release for TG boots. |
 | `tests/probes_diff/run_diff.ps1` | Differential suite against dd.exe. `-ReuseOracle -Build fast -Quiet` while iterating (~25 s); `-Probe a,b`; ends with a `FAILURES:` list. |
+| `tools/scripts/run_hidden.ps1` | Runs a PowerShell test script on a never-shown desktop under Windows PowerShell 5.1. Use `-Script tests/probes_diff/run_diff.ps1 -Parameters @{Probe='cacheroots';Build='release';ReuseOracle=$true;Quiet=$true} -Log logs/check.txt`; named parameters are a hashtable, and the script returns the child's real exit code. |
 | `tools/scripts/new_probe.py` | Creates a probe whose oracle is written from every `/proc/tN` (shared `tests/probes_diff/_shared/oracle.dm`). |
 | `tools/scripts/make_dmi.py` | Writes DMI fixtures (states, dirs, frames, movement, delays, per-pixel RGBA) from a JSON spec, e.g. `tests/probes_diff/iconblend/fixtures.json`. |
 | `tools/scripts/dd_world.py` | Compiles a one-off world (a `.dme`, or a directory holding one, e.g. `tests/dd_worlds/`) and runs it once on dd.exe (no window), then with `--ours fast` under rustyond too (`--only-ours` skips dd.exe). Each run stops on `done.txt`, exit or timeout and reports the world's `log.txt`, its output, the files it left, and whether it finished, exited, crashed or hung. For behaviour a `tN` probe can't hold: dd.exe crashing, bytes of a file a world writes, files after the world ends. |
@@ -31,6 +32,7 @@ move it here.
 | `tools/cargo.ps1` | cargo for Windows PowerShell 5.1 with the real exit code (5.1 reports stderr output as failure). |
 | `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |
 | `tools/scripts/dmref.py` | Looks up the DM reference. |
+| `tests/tools/check_root_report.py` | Seven offline headless checks of bounded non-deleting root reports. Compiles its tiny fixture in an owned temporary directory; starts neither DD nor a game server. |
 | `byond-dmb.exe game.dmb --auto --quiet --exec N --exec-list` | Runs a proc and prints its returned list as `EXEC-LIST` JSON rows with rendered keys, associated values and tags. Useful for inspecting production Spawn type lists without starting a client. |
 | `--exec-seq-until PREFIX` | After `--exec-seq`, repeats its final read proc until its rendered result starts with PREFIX. Bounded to 1,000 extra polls and ten seconds. Used to wait for background-loop completion before comparing the complete oracle result. |
 | `tools/scripts/dmb_rewrite.py` | Rewrites a `.dmb` into another GEN / min-compatibility layout (514, 515, class compat 468..516), lossless or refused; `--show` prints the version-gated fields. Used by `run_diff.ps1 -DmbRewrite` and `tools/scripts/dmb_versions.py`. |

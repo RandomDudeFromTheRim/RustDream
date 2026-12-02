@@ -1478,13 +1478,22 @@ impl<'a> Vm<'a> {
                 0x15c => {
                     if !stack.is_empty() {
                         let v = stack.remove(0);
+                        let old = f.cache_key.get();
                         f.cache_key.set(v);
+                        super::refcount::candidate(old);
+                        let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                        self.settle_cache_release(f, old, v);
+                        drop(roots);
                     }
                 }
                 0x143 => {
                     if !stack.is_empty() {
                         let v = stack.remove(0);
+                        let old = f.cache.get();
                         f.set_cache(v);
+                        let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                        self.settle_cache_release(f, old, v);
+                        drop(roots);
                     }
                     pending_cache_receiver = true;
                 }
@@ -1876,6 +1885,9 @@ impl<'a> Vm<'a> {
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
+                        } else if let Some(result) = self.datum_builtin_del(name, f.src, f) {
+                            out = result?;
+                            f.flag = self.truthy(&out);
                         } else if let Some(result) = self.savefile_datum_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
                             f.flag = self.truthy(&out);
@@ -1915,14 +1927,29 @@ impl<'a> Vm<'a> {
                 }
                 0x33 => {
                     let var = decode_var(words, &mut pc);
-                    let v = self.read_var(f, &var)?;
+                    let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                    let v = self.read_cache_target(f, &var)?;
+                    drop(roots);
                     stack.push(v);
                 }
                 0x34 | 0x35 => {
                     last_aug_operand = Some(pc);
                     let var = decode_var(words, &mut pc);
                     let v = stack.pop().unwrap_or(Val::null());
+                    let values = [v, v];
+                    let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                    let operand = matches!(v.tag, 0x28 | 0x29).then(|| super::refcount::BorrowedValueRoots::enter(
+                        &values[..if op == 0x35 { 2 } else { 1 }], &self.world.ref_counts));
+                    let var = self.assignment_cache_target(f, var)?;
+                    let old_cache = f.cache.get();
+                    let old_key = f.cache_key.get();
+                    let cache_write = matches!(var, Var::Cache);
+                    let key_write = matches!(var, Var::CacheKey);
                     self.assign(f, var, v, depth)?;
+                    drop(operand);
+                    if cache_write { self.settle_cache_release(f, old_cache, f.cache.get()); }
+                    if key_write { self.settle_cache_release(f, old_key, f.cache_key.get()); }
+                    drop(roots);
                     if op == 0x35 {
                         stack.push(v);
                     }
@@ -4771,7 +4798,9 @@ impl<'a> Vm<'a> {
                 0x0c => {
                     let v = stack.pop().unwrap_or(Val::null());
                     if v.tag == 0x29 {
+                        let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
                         self.delete_object(f, v, depth)?;
+                        drop(roots);
                         // Clearing the object's fields can make dependents zero;
                         // run their `Del()` before this proc returns.
                         self.settle_zero_queue_in_frame(f, stack, Val::null());
@@ -6294,6 +6323,40 @@ impl<'a> Vm<'a> {
                 && matches!(owner.tag, 0x00 | 0x06 | 0x2A)
             {
                 return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
+            }
+        }
+        Ok(var)
+    }
+
+    fn settle_cache_release(&self, f: &Frame, old: Val, new: Val) {
+        if old != new && matches!(old.tag, 0x28 | 0x29) {
+            self.settle_zero_queue_in_frame(f, &[], Val::null());
+        }
+    }
+
+    fn replace_cache(&self, f: &Frame, value: Val) {
+        let old = f.cache.get();
+        f.set_cache(value);
+        self.settle_cache_release(f, old, value);
+    }
+
+    /// Release the old cache before accessing a bytecode-selected member.
+    fn read_cache_target(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if let Var::SetCache(base, member) = var {
+            let receiver = self.read_cache_target(f, base)?;
+            self.replace_cache(f, receiver);
+            return self.read_cache_target(f, member);
+        }
+        self.read_var(f, var)
+    }
+
+    fn assignment_cache_target(&self, f: &Frame, mut var: Var) -> Result<Var, String> {
+        while let Var::SetCache(base, member) = var {
+            let receiver = self.read_cache_target(f, &base)?;
+            self.replace_cache(f, receiver);
+            var = *member;
+            if let Var::Field(id) = var && matches!(receiver.tag, 0x00 | 0x06 | 0x2a) {
+                return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, receiver), self.string_of(id)));
             }
         }
         Ok(var)

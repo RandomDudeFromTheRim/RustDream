@@ -43,6 +43,12 @@ while native-root coverage is under review.
 
 ## Recorded validation
 
+Latest native-root audit checkpoint: release build and 346 unit tests pass
+(4 ignored); differential checks=2630, PASS=2568, FAIL=0, N-A=62; OpenDream
+PASS=476. This adds callback/cache ownership and datum-destruction regressions.
+A separate five-case pending scratch-root fixture still fails; large-world
+collection stays gated. These results do not establish hours-long memory stability.
+
 Release validation on 2026-12-01 through `ef3856b` includes JSON comment flags,
 335 unit passes, 2,511 differential passes and 476 OpenDream passes. Earlier
 validation at `bf5ec24` covered the

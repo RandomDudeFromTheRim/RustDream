@@ -149,6 +149,9 @@ impl<'a> Vm<'a> {
         if let Some(result) = self.world_builtin(name, target, f) {
             return result;
         }
+        if let Some(result) = self.datum_builtin_del(name, target, f) {
+            return result;
+        }
         if let Some(result) = self.matrix_builtin(f, target, name, argv) {
             return result;
         }

@@ -71,13 +71,13 @@ impl Vm<'_> {
             (None, false, "slot-limit")
         } else if let Some(mut walk) = self.walk() {
             if frame_roots {
-                for_each_direct_value_inner(f, stack, aug, false, |value| walk.reach(value));
+                for_each_direct_value(f, stack, aug, |value| walk.reach(value));
             } else {
                 for &value in extra_roots { walk.reach(value); }
                 with_frames(|frames| {
                     for frame in frames {
                         if !std::ptr::eq(*frame, f) {
-                            for_each_frame_value_inner(frame, false, |value| walk.reach(value));
+                            for_each_frame_value(frame, |value| walk.reach(value));
                         }
                     }
                 });
@@ -109,6 +109,7 @@ impl Vm<'_> {
                     Some(slot) if matches!(self.class_tags_rc.get(slot.class_id as usize), Some(0x0a | 0x0b))
                         || self.class_is_client(slot.class_id) => "map-or-client",
                     Some(_) if counts.is_collapsing(value.data) => "collapsing",
+                    Some(_) if counts.datum_delete_started.contains(&value.data) => "del-retained",
                     _ => "candidate",
                 }
             };

@@ -154,7 +154,7 @@ var/global/gc_del_log = ""
 	drop_mobs()
 	return "[gc_del_log]"
 
-// T11: Del() without ..() still frees the datum when refcount drops to 0.
+// T11: Del() without ..() retains the datum's owning fields at count zero.
 /datum/gc_noparent
 	var/datum/other
 

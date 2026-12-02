@@ -11,7 +11,9 @@ oracles are generated, never replaced with the runtime's result.
 
 At `a9e3062` plus the diagnostic report, all five checks fail. During Cross,
 DD still sees the temporary mover, while RustDream has already run its Del.
-The count observed before detachment is 4 on DD and 2 on RustDream. The exact
+The count observed before detachment was 4 on DD and 2 on RustDream. After the
+callback-argument fix (`396a095`), the mover survives inside Cross and the count
+is 3, but all five complete comparisons still fail. The exact
 post-step lifetime differs between step/rand and the target-taking variants.
 Do not make these expectations positional, hand-maintained or runtime-derived.
 

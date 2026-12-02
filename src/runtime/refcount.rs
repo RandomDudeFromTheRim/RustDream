@@ -41,6 +41,7 @@ thread_local! {
 pub(crate) struct BorrowedValueRoots<'a> {
     values: &'a [Val],
     counts: &'a RefCell<RefCounts>,
+    release: bool,
 }
 
 impl<'a> BorrowedValueRoots<'a> {
@@ -48,7 +49,14 @@ impl<'a> BorrowedValueRoots<'a> {
         BORROWED_VALUES.with(|active| active.borrow_mut().push(RootSpan {
             values: values.as_ptr(), len: values.len(), counts,
         }));
-        Self { values, counts }
+        Self { values, counts, release: true }
+    }
+
+    /// Publish an existing operand stack without ending its ownership on drop.
+    pub(crate) fn stack(values: &'a [Val], counts: &'a RefCell<RefCounts>) -> Self {
+        let mut roots = Self::enter(values, counts);
+        roots.release = false;
+        roots
     }
 }
 
@@ -60,6 +68,7 @@ impl Drop for BorrowedValueRoots<'_> {
             assert_eq!(span.len, self.values.len());
             assert!(std::ptr::eq(span.counts, self.counts));
         });
+        if !self.release { return; }
         let mut counts = self.counts.borrow_mut();
         for &value in self.values {
             let owner = counts.owner_value(value);
@@ -246,6 +255,9 @@ pub(crate) struct RefCounts {
     /// Objects whose `Del()` is already running. A re-entrant query must not
     /// reclaim the same object a second time before its `Del()` has returned.
     collapsing: std::collections::HashSet<u32>,
+    /// Native datums keep a deletion bias after automatic Del dispatch. An
+    /// override that omits its parent keeps its fields and is not auto-run again.
+    datum_delete_started: std::collections::HashSet<u32>,
     /// Mobs with a truthy `key`/`ckey`. BYOND roots these in its login table, so
     /// they must be visible to `refcount()` without scanning every object.
     keyed_mobs: std::collections::HashSet<u32>,
@@ -255,6 +267,10 @@ pub(crate) struct RefCounts {
 }
 
 impl RefCounts {
+    pub(crate) fn forget_datum_deletion(&mut self, id: u32) {
+        self.datum_delete_started.remove(&id);
+    }
+
     pub(crate) fn owner_value(&self, value: Val) -> Val {
         if value.tag == 0x28 && let Some(&owner) = self.view_owners.get(&value.data) {
             return Val::object(owner);
@@ -382,6 +398,7 @@ impl RefCounts {
             "queued": self.zero.len(), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>(),
             "pinned_lists": self.pinned.len(), "keyed_mobs": self.keyed_mobs.len(),
+            "datum_delete_started": self.datum_delete_started.len(),
             "view_alias_entries": self.view_owners.len(), "view_alias_capacity": self.view_owners.capacity(),
             "view_cache_entries": self.owner_views.len(), "view_cache_capacity": self.owner_views.capacity(),
             "proc_exit_threshold": exit_settle_threshold(),
@@ -699,11 +716,8 @@ fn key(v: Val) -> u64 {
     (u64::from(v.tag) << 32) | u64::from(v.data)
 }
 
-/// Values a frame holds directly. The compiler's `cache` is a borrow used for
-/// chained expressions, not an owning reference: it can keep a dead value
-/// visible after the last real reference is dropped, so candidate checks skip
-/// it while `refcount()` still counts it as dd.exe does.
-fn for_each_frame_value_inner(f: &Frame, include_cache: bool, mut visit: impl FnMut(Val)) {
+/// Values a frame owns directly, including its native chained-expression cache.
+fn for_each_frame_value(f: &Frame, mut visit: impl FnMut(Val)) {
     for &value in &f.locals {
         visit(value);
     }
@@ -718,23 +732,17 @@ fn for_each_frame_value_inner(f: &Frame, include_cache: bool, mut visit: impl Fn
     for value in [f.src, f.usr, f.dot] {
         visit(value);
     }
-    if include_cache {
-        visit(f.cache.get());
-    }
-}
-
-fn for_each_frame_value(f: &Frame, visit: impl FnMut(Val)) {
-    for_each_frame_value_inner(f, true, visit);
+    visit(f.cache.get());
+    visit(f.cache_key.get());
 }
 
 /// Native frame slots that are not part of `refcount()`'s answer but still keep
-/// a container alive: `args` as a realized list, the cached list key, and
+/// a container alive: `args` as a realized list and
 /// snapshot values held by `for()` iterators.
 fn for_each_frame_native_value(f: &Frame, mut visit: impl FnMut(Val)) {
     if let Some(id) = f.args_list.get() {
         visit(Val { tag: 0x28, data: id });
     }
-    visit(f.cache_key.get());
     for iter in f.iters.iter().chain(f.saved_iters.iter()) {
         for &value in &iter.items {
             visit(value);
@@ -758,22 +766,17 @@ pub(crate) fn release_cont_roots(cont: &Cont) {
 }
 
 /// Values the current call holds outside the heap.
-fn for_each_direct_value_inner(
+fn for_each_direct_value(
     f: &Frame,
     stack: &[Val],
     aug: Val,
-    include_cache: bool,
     mut visit: impl FnMut(Val),
 ) {
-    for_each_frame_value_inner(f, include_cache, &mut visit);
+    for_each_frame_value(f, &mut visit);
     for &value in stack {
         visit(value);
     }
     visit(aug);
-}
-
-fn for_each_direct_value(f: &Frame, stack: &[Val], aug: Val, visit: impl FnMut(Val)) {
-    for_each_direct_value_inner(f, stack, aug, true, visit);
 }
 
 /// Something that reaches heap containers from outside the heap.
@@ -1346,9 +1349,7 @@ impl<'a> Vm<'a> {
                     direct += 1;
                 }
             });
-            // The compiler cache is a transient borrow: `refcount()` counts it,
-            // but it must not keep a dropped value alive for collapse checks.
-            for_each_direct_value_inner(f, stack, aug, false, |value| {
+            for_each_direct_value(f, stack, aug, |value| {
                 let k = self.refcount_key(value);
                 if candidates.is_some_and(|set| set.contains(&k)) {
                     root_hits.insert(k);
@@ -1375,8 +1376,7 @@ impl<'a> Vm<'a> {
                     if std::ptr::eq(*frame, f) {
                         continue;
                     }
-                    // The caller's compiler cache is a transient borrow.
-                    for_each_frame_value_inner(frame, false, &mut note);
+                    for_each_frame_value(frame, &mut note);
                 }
             });
         }
@@ -1569,6 +1569,7 @@ impl<'a> Vm<'a> {
                 };
                 if deleted
                     || self.world.ref_counts.borrow().is_collapsing(id)
+                    || self.world.ref_counts.borrow().datum_delete_started.contains(&id)
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
@@ -1654,7 +1655,7 @@ impl<'a> Vm<'a> {
                         if std::ptr::eq(*frame, f) {
                             continue;
                         }
-                        for_each_frame_value_inner(frame, false, |value| walk.reach(value));
+                        for_each_frame_value(frame, |value| walk.reach(value));
                     }
                 });
             }
@@ -1760,6 +1761,7 @@ impl<'a> Vm<'a> {
                 };
                 if deleted
                     || self.world.ref_counts.borrow().is_collapsing(id)
+                    || self.world.ref_counts.borrow().datum_delete_started.contains(&id)
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
@@ -1779,6 +1781,9 @@ impl<'a> Vm<'a> {
                 if !self.world.ref_counts.borrow_mut().begin_collapse(id) {
                     continue;
                 }
+                if kind == 0x20 {
+                    self.world.ref_counts.borrow_mut().datum_delete_started.insert(id);
+                }
                 // DD runs `Del()` when the last reference is released, before
                 // the object's fields are dropped. `forget_object()` only clears
                 // side tables, so the proc has to be invoked explicitly here.
@@ -1789,6 +1794,19 @@ impl<'a> Vm<'a> {
                     let _ = result;
                 }
                 self.world.ref_counts.borrow_mut().end_collapse(id);
+                if kind == 0x20 {
+                    // The default/parent Del performs deallocation. A user
+                    // override can deliberately retain its fields by omitting it.
+                    if self.class_method(class as usize, "Del").is_none() {
+                        self.deallocate_datum(f, Val::object(id));
+                    }
+                    if stats && self.objects.borrow().get(id as usize)
+                        .is_some_and(|slot| slot.class_id == DELETED_CLASS)
+                    {
+                        SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    continue;
+                }
                 if self.objects.borrow().get(id as usize)
                     .is_none_or(|slot| slot.class_id == DELETED_CLASS)
                 {
@@ -1806,6 +1824,21 @@ impl<'a> Vm<'a> {
             }
         }
         report("done");
+    }
+
+    pub(crate) fn prepare_datum_del(&self, f: &Frame, target: Val) -> bool {
+        let (direct, outer, _, complete) = self.scan_query_roots(
+            f, &[], Val::null(), target, None, true, &[], true,
+        );
+        if !complete { return true; }
+        let mut counts = self.world.ref_counts.borrow_mut();
+        let referenced = direct != 0 || outer != 0 || counts.object(target.data) != 0;
+        if !referenced {
+            // Del releases its operand before dispatch. A sole-reference call
+            // takes the same biased, once-only path as automatic release.
+            return counts.datum_delete_started.insert(target.data);
+        }
+        true
     }
 
     /// `refcount(target)` evaluated in frame `f` with operand stack `stack` (the
@@ -1848,6 +1881,12 @@ impl<'a> Vm<'a> {
             );
         }
         let total = local + outer + heap;
+        let bias = if target.tag == 0x29
+            && self.world.ref_counts.borrow().datum_delete_started.contains(&target.data)
+        {
+            0x7000_0000
+        } else { 0 };
+        let total = total.saturating_add(bias);
         if std::env::var_os("RUSTYOND_REFCOUNT_AUDIT").is_some() {
             let every = std::env::var("RUSTYOND_REFCOUNT_AUDIT_EVERY")
                 .ok()
@@ -1856,7 +1895,7 @@ impl<'a> Vm<'a> {
                 .unwrap_or(1);
             let call = AUDIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if call % every == 0 {
-                let walked = self.refcount_walk(f, stack, aug, target);
+                let walked = self.refcount_walk(f, stack, aug, target).map(|count| count.saturating_add(bias));
                 if let Some(walked) = walked.filter(|&walked| walked != total) {
                     let (kind, detail) = if target.tag == 0x29 {
                         let class = self.objects.borrow().get(target.data as usize)
@@ -1984,6 +2023,18 @@ mod tests {
         values.clear();
         assert!(for_each_borrowed_value(&second, |value| values.push(value)));
         assert_eq!(values, b);
+    }
+
+    #[test]
+    fn publishing_a_live_stack_does_not_queue_its_values_as_released() {
+        let counts = RefCell::new(RefCounts::default());
+        let values = [Val::object(7)];
+        let roots = BorrowedValueRoots::stack(&values, &counts);
+        let mut visited = Vec::new();
+        assert!(for_each_borrowed_value(&counts, |value| visited.push(value)));
+        assert_eq!(visited, values);
+        drop(roots);
+        assert!(!counts.borrow().has_zero());
     }
 
     #[test]

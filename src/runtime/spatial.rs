@@ -297,9 +297,9 @@ impl Vm<'_> {
         Vec::new()
     }
 
-    /// `del(x)` on an object: dd.exe runs its `Del()`, then the object is gone and
-    /// every reference to it reads as null (tests/probes_diff/delsem). Turfs, areas
-    /// and clients keep their own lifecycles.
+    /// Datum deallocation belongs to the default/parent Del; an override can
+    /// retain its fields by omitting it (tests/probes_diff/delownership).
+    /// Turfs, areas and clients keep their own lifecycles.
     pub(crate) fn delete_object(&self, f: &Frame, v: Val, depth: usize) -> Result<(), String> {
         let Some(class) = f.objects.borrow().get(v.data as usize).map(|slot| slot.class_id) else {
             return Ok(());
@@ -311,12 +311,14 @@ impl Vm<'_> {
         if matches!(kind, 0x0A | 0x0B) {
             return Ok(());
         }
+        if kind == 0x20 && !self.prepare_datum_del(f, v) { return Ok(()); }
         if let Some(proc) = self.class_method(class as usize, "Del") {
             // `del` does not wait for a Del() that sleeps.
             let suspended = self.suspended.replace(false);
             let result = self.call_frame(proc, Vec::new(), depth + 1, v, f);
             self.suspended.set(suspended);
             result?;
+            if kind == 0x20 { return Ok(()); }
         }
         if f.objects.borrow().get(v.data as usize).is_none_or(|slot| slot.class_id == DELETED_CLASS) {
             return Ok(());
@@ -342,8 +344,30 @@ impl Vm<'_> {
         Ok(())
     }
 
+    pub(crate) fn datum_builtin_del(&self, name: &str, src: Val, f: &Frame) -> Option<Result<Val, String>> {
+        if name != "Del" || src.tag != 0x29 || object_tag(f, src.data) != 0x20 {
+            return None;
+        }
+        self.deallocate_datum(f, src);
+        Some(Ok(Val::null()))
+    }
+
+    pub(crate) fn deallocate_datum(&self, f: &Frame, src: Val) {
+        if self.database_store.delete_crashes(src.data) {
+            self.diagnose(f, super::database::SECOND_CLOSE.into());
+        }
+        if self.is_image_value(f, src) { self.forget_client_image(f, src.data); }
+        self.forget_object(src.data);
+        if let Some(slot) = f.objects.borrow_mut().get_mut(src.data as usize) {
+            slot.class_id = DELETED_CLASS;
+            slot.fields.clear();
+            slot.fields = Default::default();
+        }
+    }
+
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        self.world.ref_counts.borrow_mut().forget_datum_deletion(id);
         let contents_view = self.contents.borrow_mut().forget_direct_view(id);
         if let Some(view) = contents_view { self.lists().kill(view); }
         let view = self.world.ref_counts.borrow().view_for_owner(id);
