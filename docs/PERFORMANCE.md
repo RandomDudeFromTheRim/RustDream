@@ -4,6 +4,10 @@
 
 See [Memory root audit](MEMORY-ROOT-AUDIT.md) for the current engine-owner inventory,
 completed safety/metadata fixes and the now-resolved managed vars-view mismatch.
+Direct object/mob/turf contents reads also reuse a live cached view, replacing
+per-read snapshots. Empty obj/mob views now retain their owner correctly; 28
+native checks cover lifetime and list operations. This is a verified allocation
+path change, not a measured reduction in production RSS.
 Large-world collection remains gated. The pin-set regression bounds metadata after
 30,000 list deaths; it does not reclaim dense ID headers or prove long-round safety.
 Reports now include dense object-field heap/spare bytes and view-index capacities;

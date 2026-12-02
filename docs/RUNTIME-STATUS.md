@@ -1,5 +1,34 @@
 # Runtime status (START HERE)
 
+## Contents owner lifetime and root-scan safety, 2026-12-02
+
+`867e332` replaces per-read movable/turf contents snapshots with weakly cached
+live views. Held obj/mob views retain their owner, even when empty, using the
+owner-normalized counter/root machinery shared with vars views. Independent view
+caches coexist without a counted self-cycle; completed owner destruction kills
+their backings and invalidates tested aliases. Turf views retain map lifetime.
+
+The new mapped `contentsroots` fixture matches DD on 28 checks: lifetime/release,
+counts, cached identity, live moves, Copy, list methods and compound operations,
+obj-before-mob ordering, invalid reads/writes, deletion and native Splice's
+double-range quirk. Returning the native live view also removes the old allocation
+of one snapshot list per contents read. No production RSS reduction is claimed.
+
+`6bc9f62` makes ordinary root visitors and optional reachability guards report
+incomplete scans instead of panicking or silently skipping borrowed stores.
+Candidate batches are deferred when either ordinary or native enumeration is
+incomplete. The maintained-counter/heap safe-point contracts still apply.
+
+Release build: PASS. Full release units: 342 PASS, 4 ignored. Differential:
+checks=2614 PASS=2552 FAIL=0 N-A=62 OTHER=0. Focused native checks: 79/79.
+OpenDream: PASS=476, NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169.
+No production server was started.
+
+The memory audit remains active. Remaining special-view ownership, transient
+engine-held values, a bounded non-deleting candidate report and stable-ID table
+storage still need work. Large-world collection remains gated; these changes do
+not establish bounded hours-long memory use. See [the audit](MEMORY-ROOT-AUDIT.md).
+
 ## Managed vars-view lifetime fixed, 2026-12-02
 
 `98072fd` resolves the confirmed datum vars-view mismatch and covers obj/image

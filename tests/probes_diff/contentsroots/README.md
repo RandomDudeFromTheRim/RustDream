@@ -26,5 +26,6 @@ Native behavior findings from the separate source-reader workspace:
   arguments directly to Cut instead. The regression checks both branches.
 
 This fixture does not establish turf-overhang visibility, every special-list
-operator/numeric conversion edge, or ownership rules for vis/overlay/verb/filter/dir views. Those remain
-separate audit items; passing these cases does not enable large-world collapse.
+operator/numeric conversion edge, or ownership rules for vis/overlay/verb/filter/dir
+views. Those remain separate audit items; passing these cases does not enable
+large-world collapse.

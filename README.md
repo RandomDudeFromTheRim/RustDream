@@ -60,8 +60,8 @@ are recorded in [runtime status](docs/RUNTIME-STATUS.md).
 
 | Check | Last recorded result | Coverage / limits |
 |---|---|---|
-| Release build and full unit suite, 2026-12-02 | Build passed; 340 tests passed; 4 benchmarks ignored | Includes all socket/server tests; none filtered out |
-| Differential suite, owner-lifetime fixes | 2,524 passed; 0 failed; 62 N/A | 2,586 total; new vars-root cases use fresh native oracles |
+| Release build and full unit suite, 2026-12-02 | Build passed; 342 tests passed; 4 benchmarks ignored | Includes all socket/server tests; none filtered out |
+| Differential suite, owner-lifetime fixes | 2,552 passed; 0 failed; 62 N/A | 2,614 total; new vars/contents-root cases use fresh native oracles |
 | OpenDream corpus | 476 passed; no compared mismatches | Cached native oracles; 1 oracle exclusion, 47 compile skips, 169 flag skips |
 | Hidden-client layers and area transfer | Six 160,000-pixel scenes matched | Includes nested-filter and area-binding wire checks |
 | Hidden-client input timing | Four complete command timelines | Instrumentation smoke check, not a gameplay-speed measurement |

@@ -39,7 +39,9 @@ native reference dispatch charges a view to its owner.
 | Interned appearance fields, VM animation endpoints | Maintained retain/release calls; pinned derived lists | Step replacement/pruning or world lifetime | Inspected; public appearance/icon reclamation still unresolved |
 | Pinned native lists | Pin set | List kill | Dead pin entries now removed; excess set capacity reduced |
 | Managed-object vars views | Owner-normalized counters/root keys; weak identity cache | Completed owner destruction invalidates backing and drops indexes | Fixed for tested datum/obj/image cases; 11 native checks including aliases and sleep |
-| Contents/vis/overlay/verb/filter/dir views | Mixed lists, pins and owner-ID maps | Owner/view-specific | Must classify individually; do not assume datum.vars rule applies to every view |
+| Object/mob contents views | Owner-normalized counters/root keys; weak contents-index cache | Completed owner destruction kills backing and drops both indexes | Live views replace per-read snapshots; 28 native regression checks cover ownership and operations |
+| Turf/area/world contents views | Map/world lifetime; live index-backed reads | Map/world-specific | Turf views do not retain a counted movable owner; turf overhangs remain incomplete |
+| Vis/overlay/verb/filter/dir views | Mixed lists, pins and owner-ID maps | Owner/view-specific | Native object visual/appearance view tags retain their owner; exact per-kind mapping/invalidation still needs work |
 | Database/query native state | Native handle store, query connection IDs | Close, query finalization, object destruction | Native query owns a connection; ownership of DM wrapper needs separate proof |
 | Generators/vectors | Copied numeric/vector/color/matrix payloads | World/store lifetime | No contained DM object/list roots in inspected generator endpoints |
 | Proc references | Frame-owned `Rc`, weak registry/caller links | Frame death | Args list already covered by frame; source/src mutation and stale-ref cases remain |
@@ -67,11 +69,45 @@ machine-checked proof that every short-lived Rust `Val` local is protected.
   root completion settles values after continuation roots are released.
 - `5af104e`: memory diagnostics include dense field-vector allocations and unused
   capacity, plus view-alias/cache entry counts and capacities.
+- `6bc9f62`: ordinary root stores and optional guard walks propagate incomplete
+  enumeration, so a failed borrow cannot authorize candidate destruction.
+- `867e332`: direct contents become cached live views, with owner retention,
+  independent weak caches and deletion cleanup. Twenty-eight checks match DD.
 
-The partial-scan rule covers native stores using fallible borrows, including the
-Byondapi and regex stores. Other root visitors still use infallible borrows;
-their reentrancy rules need testing. Neither a borrow panic nor a partial scan is
-evidence that a value is unreachable.
+`6bc9f62` extends the partial-scan rule to world dynamic fields, config sets,
+outbound choices, stat values, keyed mobs and pending frames. Candidate scans
+combine completeness from both ordinary and native visitors. Optional guard
+walks also defer deletion if their seeds, heap stores or animation registry cannot
+be read. Count-audit walks return no comparison for an incomplete walk. Safe
+points still require the maintained counter table and heap metadata to be
+accessible; this is not a general reentrant heap transaction mechanism.
+
+A regression checks that an unreadable middle store marks the whole enumeration
+incomplete while roots in other readable stores are still visited. Neither a
+borrow panic nor a partial scan is evidence that a value is unreachable.
+
+## Contents-view root omission fixed
+
+The former ordinary movable/turf `.contents` path allocated a new snapshot on
+every read. It both missed empty-view ownership and exposed stale membership.
+Native getters/reference dispatch (`0x1015f460`, `0x1015d560`, `0x10224600`,
+`0x10223d50`) instead use an owner-specific live view; object/mob views retain the
+owner even when empty. Turf views have a different, uncounted map lifetime.
+
+`ContentsIndex` now caches direct views weakly; the backing vector is empty and
+membership comes from the live index. Owning views normalize to the same owner
+key as vars views, but their independent caches do not overwrite each other.
+Completed owner destruction removes both caches and kills the backings, including
+aliases held in ordinary lists. Repeated reads reuse the cached view instead of
+allocating another contents snapshot. No production memory reduction is claimed.
+
+`contentsroots` confirms lifetime/release for empty obj/mob owners, native counts,
+vars/contents coexistence, live moves, aliases, turf reads, object-before-mob
+ordering, Copy, Add/Remove/RemoveAll/Cut/Insert, length writes, compound
+intersection/xor and errors. It also checks native Splice's unusual double-range
+path and its separate two-argument Cut dispatch. Expectations are DD-generated.
+Turf overhangs, numeric conversion edge cases and Byondapi special-view rewrites
+remain separate gaps; this does not generalize every special-list family.
 
 ## Vars-view blocker: tested families fixed
 
@@ -130,9 +166,11 @@ families have not been generalized by assumption.
 
 ## Gates before large-world reclamation
 
-1. Extend the owner/view audit beyond the tested vars families. In particular,
-   ordinary movable/turf `.contents` still returns a snapshot in `get_var`; do not
-   confuse that with a native owner-backed live view or add a permanent owner root.
+1. Extend the owner/view audit beyond the tested vars and contents families.
+   Native object visual/appearance view tags route reference operations to their
+   owner, whereas the corresponding turf tags are uncounted. Identify exact
+   per-kind mappings and deletion rules before changing vis/overlay/verb/filter/dir
+   storage; do not create counted owner/cache cycles.
 2. Finish the Rust-local audit at every call back into DM. Use scoped roots where
    values have left a visited VM store; verify cancellation, errors and early exit.
 3. Audit retain/release symmetry for appearance/animation snapshots and API holds;
@@ -164,6 +202,10 @@ attribute the remaining GiBs or promise a reduction without those measurements.
 
 ## Validation for the implemented fixes
 
+- Latest contents/root-scan release build: PASS; full unit suite: 342 PASS,
+  4 ignored. Focused DD checks: 79/79. Full differential:
+  checks=2614 PASS=2552 FAIL=0 N-A=62 OTHER=0. OpenDream remains PASS=476,
+  NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. No production run was performed.
 - Owner fix release build: PASS; full unit suite: 339 PASS, 4 ignored. With the
   additional allocation-accounting regression: 340 PASS, 4 ignored.
 - Focused owner/count/deletion checks: 62/62 matched fresh DD oracles; the new
