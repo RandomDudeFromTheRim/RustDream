@@ -274,6 +274,13 @@ impl RefCounts {
         self.pinned.insert(id);
     }
 
+    fn forget_dead_list(&mut self, id: u32) {
+        self.pinned.remove(&id);
+        if self.pinned.capacity() > 1024 && self.pinned.len() < self.pinned.capacity() / 4 {
+            self.pinned.shrink_to_fit();
+        }
+    }
+
     pub(crate) fn is_pinned(&self, id: u32) -> bool {
         self.pinned.contains(&id)
     }
@@ -392,6 +399,15 @@ pub(crate) fn pin_list(id: u32) {
         if let Ok(mut counts) = counts.try_borrow_mut() {
             counts.pin_list(id);
         }
+    });
+}
+
+pub(crate) fn forget_dead_list(id: u32) {
+    ACTIVE_COUNTS.with(|active| {
+        let Some(counts) = *active.borrow() else { return };
+        // SAFETY: the active world owns the table and list destruction runs on
+        // its VM thread, after counter borrows for outgoing values have ended.
+        unsafe { &*counts }.borrow_mut().forget_dead_list(id);
     });
 }
 
@@ -1709,6 +1725,39 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destroyed_pinned_lists_release_metadata_without_reusing_ids() {
+        let counts = RefCell::new(RefCounts::default());
+        struct Restore(Option<*const RefCell<RefCounts>>);
+        impl Drop for Restore {
+            fn drop(&mut self) { ACTIVE_COUNTS.with(|active| *active.borrow_mut() = self.0); }
+        }
+        let _restore = Restore(ACTIVE_COUNTS.with(|active| active.replace(Some(&counts))));
+        let items = RefCell::new(Vec::new());
+        let assoc = RefCell::new(Vec::new());
+        let alists = RefCell::new(std::collections::HashSet::new());
+        let dead = RefCell::new(Vec::new());
+        let assoc_only = RefCell::new(std::collections::HashSet::new());
+        let objects = RefCell::new(Vec::new());
+        let lists = super::super::lists::Lists {
+            items: &items, assoc: &assoc, alists: &alists, dead: &dead,
+            assoc_only: &assoc_only, objects: &objects, class_tags: &[],
+        };
+        let survivor = lists.create_pinned(vec![Val::num(42.0)], false);
+        for batch in 0..3 {
+            let start = items.borrow().len() as u32;
+            for _ in 0..10_000 { lists.create_pinned(vec![Val::num(1.0); 16], false); }
+            assert_eq!(counts.borrow().pinned.len(), 10_001);
+            for id in start..start + 10_000 { lists.kill(id); }
+            assert_eq!(counts.borrow().pinned.len(), 1);
+            assert!(counts.borrow().is_pinned(survivor));
+            assert!(counts.borrow().pinned.capacity() <= 1024);
+            assert_eq!(items.borrow().len(), 1 + (batch + 1) * 10_000);
+            assert!(items.borrow().iter().skip(1).all(|list| list.capacity() == 0));
+        }
+        assert_eq!(lists.items(survivor)[0].as_f32(), 42.0);
+    }
 
     #[test]
     fn discarded_candidates_leave_counts_and_frame_deferrals_intact() {

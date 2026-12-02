@@ -340,6 +340,7 @@ impl Lists<'_> {
             dead.resize(word + 1, 0);
         }
         dead[word] |= 1 << (id % 64);
+        super::refcount::forget_dead_list(id);
     }
 
     fn ensure(&self, id: u32) {
