@@ -1,5 +1,31 @@
 # Runtime status (START HERE)
 
+## Engine-root audit and first safety fixes, 2026-12-02
+
+[Memory root audit](MEMORY-ROOT-AUDIT.md) inventories owners, release boundaries,
+evidence and the conditions required before enabling large-world collection.
+The audit goal is active; ownership completeness has not been proved.
+
+Three logical fixes are committed: dead pinned-list metadata and excess set
+capacity are released (`1a05dd3`); savefile alias caches are protected and incomplete
+native scans defer collection (`238c574`); scoped native roots protect engine-hook
+result batches and resumed caller operand stacks (`d4016fb`). The 30,000-list unit
+regression retains one live pin with bounded pin-set capacity; monotonic list table
+slots still remain. This is not a GiB reduction claim.
+
+Source review and a standalone DD comparison confirm a major remaining mismatch:
+a retained datum `.vars` view keeps its owner alive in DD, but the runtime deletes
+the owner early. `tests/dd_worlds/root_views` records this outside the passing
+differential catalogue. A counted backlink would create a cycle with today's
+counted owner memo; view ownership and weak caching need a coordinated model fix.
+The default large-world collapse gate and stable-ID policy are unchanged.
+
+Release unit tests: 338 PASS, 4 ignored. Fresh focused lifetime checks: 40/40.
+Full differential: checks=2575 PASS=2513 FAIL=0 N-A=62 OTHER=0. OpenDream: PASS=476,
+NA_ORACLE=1 SKIP_COMPILE=47 SKIP_FLAG=169. Synthetic hidden-client input smoke:
+four complete command timelines. Merged portability changes pass release checking.
+No production server was started; these are not hours-long memory-stability results.
+
 ## JSON comment flags and oracle error attribution, 2026-12-01
 
 `ef3856b` implements comment handling for both JSON decoder opcodes: omitted flags

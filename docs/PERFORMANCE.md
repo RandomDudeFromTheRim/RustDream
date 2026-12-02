@@ -1,5 +1,12 @@
 # Performance: measured work and faithful optimization routes
 
+## Ownership audit (2026-12-02)
+
+See [Memory root audit](MEMORY-ROOT-AUDIT.md) for the current engine-owner inventory,
+three completed safety/metadata fixes and the confirmed vars-view lifetime mismatch.
+Large-world collection remains gated. The pin-set regression bounds metadata after
+30,000 list deaths; it does not reclaim dense ID headers or prove long-round safety.
+
 ## Long-round memory fixes (2026-12-01)
 
 Icon mutation now releases private pixel results after committing them to the
