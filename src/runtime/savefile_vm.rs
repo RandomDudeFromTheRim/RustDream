@@ -88,6 +88,18 @@ struct Op {
     read_lists: HashMap<(Vec<String>, u32), Val>,
 }
 
+impl Op {
+    fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        for &value in self.read.values().chain(self.read_lists.values()) { visit(value); }
+        for &id in self.written.keys() { visit(Val::object(id)); }
+        for &id in self.lists.keys() { visit(Val { tag: 0x28, data: id }); }
+    }
+
+    fn release_roots(&self) {
+        self.for_each_value(super::refcount::candidate);
+    }
+}
+
 /// One value being turned into its buffer encoding.
 #[derive(Default)]
 struct Walk {
@@ -126,6 +138,14 @@ pub(crate) struct SavefileStore {
 }
 
 impl SavefileStore {
+    /// Alias tables belong to the current serialization operation, not a DM
+    /// slot. They protect referenced containers only until the outer op ends.
+    pub(crate) fn for_each_operation_value(&self, mut visit: impl FnMut(Val)) {
+        for op in self.ops.values() {
+            op.for_each_value(&mut visit);
+        }
+    }
+
     pub(crate) fn new(dmb_compat: u32) -> Self {
         SavefileStore { dmb_compat, ..Self::default() }
     }
@@ -141,7 +161,7 @@ impl SavefileStore {
                 self.files.remove(&key);
             }
         }
-        self.ops.remove(id);
+        if let Some(op) = self.ops.remove(id) { op.release_roots(); }
         self.dir_lists.retain(|_, view| view.sf != *id);
     }
 
@@ -518,18 +538,19 @@ impl Vm<'_> {
     /// The end of an operation; the outermost one writes the file if anything
     /// inside it changed the tree.
     fn op_leave(&self, sf: u32) {
-        let done = {
+        let finished = {
             let mut store = self.savefiles.borrow_mut();
             match store.ops.get_mut(&sf) {
                 Some(op) => {
                     op.depth -= 1;
-                    op.depth == 0 && store.ops.remove(&sf).is_some()
+                    if op.depth == 0 { store.ops.remove(&sf) } else { None }
                 }
-                None => false,
+                None => None,
             }
         };
-        if done && self.handle_file(sf).is_some_and(|file| file.borrow().dirty) {
-            self.save_savefile(sf);
+        if let Some(op) = finished {
+            op.release_roots();
+            if self.handle_file(sf).is_some_and(|file| file.borrow().dirty) { self.save_savefile(sf); }
         }
     }
 

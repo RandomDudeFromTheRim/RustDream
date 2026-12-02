@@ -1092,7 +1092,8 @@ impl<'a> Vm<'a> {
     /// Native owners that `refcount()` deliberately does not report, but that
     /// must still stop collapse. Every store is borrowed defensively: a caller in
     /// the middle of updating one of them may have re-entered `refcount()`.
-    fn for_each_native_root_value(&self, f: &Frame, include_frame: bool, mut visit: impl FnMut(Val)) {
+    fn for_each_native_root_value(&self, f: &Frame, include_frame: bool, mut visit: impl FnMut(Val)) -> bool {
+        let mut complete = true;
         if include_frame {
             for_each_frame_native_value(f, &mut visit);
         }
@@ -1115,22 +1116,26 @@ impl<'a> Vm<'a> {
                     }
                 }
             }
-        }
+        } else { complete = false; }
         if let Some(value) = self.pending_throw.get() {
             visit(value);
         }
         if let Some(value) = self.move_obstacle.get() {
             visit(value);
         }
-        self.regex_store.try_for_each_value(&mut visit);
+        complete &= self.regex_store.try_for_each_value(&mut visit);
         // Interned appearance values and animation snapshots are already in the
         // maintained table: appearance interning calls `track_add`, and an
         // animation step calls it when pushed and `track_remove` when released.
         // Their pinned overlay lists never enter the candidate queue.
         if let Ok(images) = self.client_images.try_borrow() {
             images.for_each_value(&mut visit);
-        }
-        super::byondapi::for_each_native_value(&mut visit);
+        } else { complete = false; }
+        if let Ok(savefiles) = self.savefiles.try_borrow() {
+            savefiles.for_each_operation_value(&mut visit);
+        } else { complete = false; }
+        complete &= super::byondapi::for_each_native_value(&mut visit);
+        complete
     }
 
     /// Scan every value held outside the heap once. This serves both sides of
@@ -1147,12 +1152,13 @@ impl<'a> Vm<'a> {
         frame_roots: bool,
         extra_roots: &[Val],
         count_target: bool,
-    ) -> (u32, u32, std::collections::HashSet<u64>) {
+    ) -> (u32, u32, std::collections::HashSet<u64>, bool) {
         let wanted = key(target);
         let stats = settle_stats();
         let mut direct = 0;
         let mut outer = 0;
         let mut root_hits = std::collections::HashSet::new();
+        let mut complete = true;
         let direct_start = stats.then(std::time::Instant::now);
         if frame_roots {
             for_each_direct_value(f, stack, aug, |value| {
@@ -1215,7 +1221,7 @@ impl<'a> Vm<'a> {
         // held values or suspended frames.
         if candidates.is_some() {
             let native_start = stats.then(std::time::Instant::now);
-            self.for_each_native_root_value(f, frame_roots, |value| {
+            complete = self.for_each_native_root_value(f, frame_roots, |value| {
                 if candidates.is_some_and(|set| set.contains(&key(value))) {
                     root_hits.insert(key(value));
                 }
@@ -1224,7 +1230,7 @@ impl<'a> Vm<'a> {
                 QUERY_NATIVE_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        (direct, outer, root_hits)
+        (direct, outer, root_hits, complete)
     }
 
     /// Reclaim a zero-count container the way DD's value release does: its
@@ -1290,7 +1296,7 @@ impl<'a> Vm<'a> {
                 SETTLE_DRAIN_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             if count_target {
-                let (d, o, _) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
+                let (d, o, ..) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
                 *direct = d;
                 *outer = o;
             } else {
@@ -1383,7 +1389,7 @@ impl<'a> Vm<'a> {
         }
         if candidates.is_empty() {
             if count_target {
-                let (d, o, _) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
+                let (d, o, ..) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
                 *direct = d;
                 *outer = o;
             } else {
@@ -1404,7 +1410,7 @@ impl<'a> Vm<'a> {
                 key(value)
             })
             .collect();
-        let (d, o, root_hits) =
+        let (d, o, root_hits, roots_complete) =
             self.scan_query_roots(
                 f,
                 stack,
@@ -1417,6 +1423,15 @@ impl<'a> Vm<'a> {
             );
         *direct = d;
         *outer = o;
+
+        if !roots_complete {
+            // A borrowed native store is unknown, not empty. Retry at a later
+            // safe point rather than reclaiming against a partial root set.
+            let mut counts = self.world.ref_counts.borrow_mut();
+            for (tag, id, origin) in candidates { counts.queue(tag, id, origin); }
+            report("native-roots-borrowed");
+            return;
+        }
 
         // The reachability guard is a diagnostic safety net, not part of the
         // normal path. A counter bug is diagnosed with

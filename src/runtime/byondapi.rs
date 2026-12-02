@@ -173,27 +173,33 @@ fn queue(job: Job) {
 /// Every value a native Byondapi caller still holds. These are reported by
 /// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
 /// `native_root_holds` uses them to keep a candidate from being collapsed.
-pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) {
-    let _ = CTX.try_with(|contexts| {
+pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) -> bool {
+    let contexts_complete = CTX.try_with(|contexts| {
         if let Ok(contexts) = contexts.try_borrow() {
             for cx in contexts.iter() {
                 for &value in &cx.args {
                     visit(value);
                 }
             }
+            true
+        } else {
+            false
         }
-    });
-    let _ = AWAITS.try_with(|awaits| {
+    }).unwrap_or(false);
+    let awaits_complete = AWAITS.try_with(|awaits| {
         if let Ok(awaits) = awaits.try_borrow() {
             for slot in awaits.values() {
                 if let Some(value) = slot.result {
                     visit(value);
                 }
             }
+            true
+        } else {
+            false
         }
-    });
+    }).unwrap_or(false);
     let mut visit_table = |table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>| {
-        let _ = table.try_with(|held| {
+        table.try_with(|held| {
             if let Ok(held) = held.try_borrow() {
                 for (&(tag, data), &count) in held.iter() {
                     let value = Val { tag, data };
@@ -201,11 +207,15 @@ pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) {
                         visit(value);
                     }
                 }
+                true
+            } else {
+                false
             }
-        });
+        }).unwrap_or(false)
     };
-    visit_table(&PERSISTENT);
-    visit_table(&TEMPORARY);
+    let persistent_complete = visit_table(&PERSISTENT);
+    let temporary_complete = visit_table(&TEMPORARY);
+    contexts_complete && awaits_complete && persistent_complete && temporary_complete
 }
 
 /// Once per tick: the references handed out during it on the VM thread end.
@@ -1783,6 +1793,16 @@ mod shim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_native_context_is_an_incomplete_root_scan() {
+        assert!(for_each_native_value(|_| {}));
+        CTX.with(|contexts| {
+            let _editing = contexts.borrow_mut();
+            assert!(!for_each_native_value(|_| {}));
+        });
+        assert!(for_each_native_value(|_| {}));
+    }
 
     #[test]
     fn parses_function_prefixes() {

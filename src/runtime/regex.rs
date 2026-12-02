@@ -38,13 +38,16 @@ impl RegexStore {
 
     /// Cursor values kept outside the object heap. `try_borrow` keeps a nested
     /// `refcount()` from panicking when a caller is already updating this store.
-    pub(crate) fn try_for_each_value(&self, mut visit: impl FnMut(Val)) {
+    pub(crate) fn try_for_each_value(&self, mut visit: impl FnMut(Val)) -> bool {
         if let Ok(states) = self.states.try_borrow() {
             for state in states.values() {
                 if let Some((value, _)) = state.cursor {
                     visit(value);
                 }
             }
+            true
+        } else {
+            false
         }
     }
 
