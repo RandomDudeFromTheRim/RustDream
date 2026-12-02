@@ -2131,6 +2131,17 @@ impl Fields {
             Fields::Dense { entries, .. } => entries.len(),
         }
     }
+
+    /// Owned field-vector capacity, excluding the inline object table storage.
+    pub(crate) fn heap_storage_bytes(&self) -> (usize, usize) {
+        match self {
+            Fields::Inline { .. } => (0, 0),
+            Fields::Dense { entries, .. } => {
+                let element = size_of::<(u32, Val)>();
+                (entries.capacity() * element, (entries.capacity() - entries.len()) * element)
+            }
+        }
+    }
 }
 
 impl Fields {
@@ -2986,6 +2997,20 @@ mod tests {
             fields.clear();
             assert!(fields.entries().next().is_none());
         }
+    }
+
+    #[test]
+    fn field_heap_accounting_distinguishes_clear_from_release() {
+        let mut fields = Fields::default();
+        for id in 0..4 { fields.insert(id, Val::num(1.0)); }
+        assert_eq!(fields.heap_storage_bytes(), (0, 0));
+        for id in 4..33 { fields.insert(id, Val::num(1.0)); }
+        let (reserved, unused) = fields.heap_storage_bytes();
+        assert_eq!(reserved - unused, 33 * size_of::<(u32, Val)>());
+        fields.clear();
+        assert_eq!(fields.heap_storage_bytes(), (reserved, reserved));
+        fields = Fields::default();
+        assert_eq!(fields.heap_storage_bytes(), (0, 0));
     }
 
     #[test]

@@ -310,6 +310,8 @@ impl RefCounts {
             "queued": self.zero.len(), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>(),
             "pinned_lists": self.pinned.len(), "keyed_mobs": self.keyed_mobs.len(),
+            "view_alias_entries": self.view_owners.len(), "view_alias_capacity": self.view_owners.capacity(),
+            "view_cache_entries": self.owner_views.len(), "view_cache_capacity": self.owner_views.capacity(),
             "proc_exit_threshold": exit_settle_threshold(),
         })
     }

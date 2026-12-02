@@ -606,7 +606,11 @@ impl<'a> Vm<'a> {
             return;
         }
         let objects = self.objects.borrow().len();
-        let fields: usize = self.objects.borrow().iter().map(|o| o.fields.len()).sum();
+        let (fields, field_heap, field_spare) = self.objects.borrow().iter().fold(
+            (0usize, 0usize, 0usize), |(fields, heap, spare), object| {
+                let (allocated, unused) = object.fields.heap_storage_bytes();
+                (fields + object.fields.len(), heap + allocated, spare + unused)
+            });
         let (lists, list_items, list_bytes, dead_lists) = {
             let lists = self.dmlists.borrow();
             let dead = self.world.dead_lists.borrow();
@@ -663,6 +667,7 @@ impl<'a> Vm<'a> {
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
             "object_slots": objects, "live_objects": objects - dead_objects, "dead_objects": dead_objects,
             "object_table_bytes": self.objects.borrow().capacity() * size_of::<ObjSlot>(),
+            "object_field_heap_bytes": field_heap, "object_field_spare_bytes": field_spare,
             "list_slots": lists, "dead_lists": dead_lists, "list_storage_bytes": list_bytes,
             "assoc_entries": self.assoc.borrow().iter().map(Assoc::len).sum::<usize>(),
             "assoc_header_bytes": self.assoc.borrow().capacity() * size_of::<Assoc>(),
