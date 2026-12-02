@@ -470,6 +470,14 @@ impl<'a> Vm<'a> {
                     .iter().rev()
                     .map(|outer| super::refcount::ActiveFrame::enter(&outer.f))
                     .collect();
+                let operand_values: Vec<_> = frames[k + 1..].iter().flat_map(|outer| {
+                    outer.stack.iter().copied().chain(match outer.action {
+                        ResumeAction::PushConst(value) => Some(value),
+                        _ => None,
+                    })
+                }).collect();
+                let _operand_roots = (!operand_values.is_empty()).then(||
+                    self.world.native_root_scopes.hold(&self.world.ref_counts, operand_values));
                 self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true)
             };
             drop(parents);

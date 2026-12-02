@@ -24,6 +24,50 @@ use std::cell::{Cell, RefCell};
 
 use super::state::*;
 
+/// Strong engine ownership across a Rust scope that may re-enter DM.
+#[derive(Default)]
+pub(crate) struct NativeRootScopes {
+    next: Cell<u64>,
+    values: RefCell<std::collections::BTreeMap<u64, Vec<Val>>>,
+}
+
+pub(crate) struct NativeRootScope<'a> {
+    registry: &'a NativeRootScopes,
+    counts: &'a RefCell<RefCounts>,
+    id: u64,
+}
+
+impl NativeRootScopes {
+    pub(crate) fn hold<'a>(&'a self, counts: &'a RefCell<RefCounts>, values: Vec<Val>) -> NativeRootScope<'a> {
+        let id = self.next.get();
+        self.next.set(id.checked_add(1).expect("native root scope IDs exhausted"));
+        self.values.borrow_mut().insert(id, values);
+        NativeRootScope { registry: self, counts, id }
+    }
+
+    fn for_each_value(&self, mut visit: impl FnMut(Val)) -> bool {
+        let Ok(scopes) = self.values.try_borrow() else { return false };
+        for values in scopes.values() { for &value in values { visit(value); } }
+        true
+    }
+}
+
+impl Drop for NativeRootScope<'_> {
+    fn drop(&mut self) {
+        if let Some(values) = self.registry.values.borrow_mut().remove(&self.id) {
+            let mut counts = self.counts.borrow_mut();
+            for value in values {
+                let count = match value.tag {
+                    0x29 => counts.object(value.data),
+                    0x28 if value.data != u32::MAX => counts.list(value.data),
+                    _ => continue,
+                };
+                if count == 0 { counts.queue(value.tag, value.data, current_frame()); }
+            }
+        }
+    }
+}
+
 static GUARD_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GUARD_SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GUARD_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1135,6 +1179,8 @@ impl<'a> Vm<'a> {
             savefiles.for_each_operation_value(&mut visit);
         } else { complete = false; }
         complete &= super::byondapi::for_each_native_value(&mut visit);
+        complete &= self.world.native_root_scopes.for_each_value(&mut visit);
+        complete &= self.lifecycle.for_each_hook_value(&mut visit);
         complete
     }
 
@@ -1740,6 +1786,31 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_native_roots_survive_nested_callbacks_and_release_on_exit() {
+        let scopes = NativeRootScopes::default();
+        let counts = RefCell::new(RefCounts::default());
+        let value = Val::object(7);
+        let outer = scopes.hold(&counts, vec![value, Val { tag: 0x28, data: 9 }]);
+        let inner = scopes.hold(&counts, vec![value]);
+        assert_eq!(counts.borrow().object(7), 0);
+        let mut held = Vec::new();
+        assert!(scopes.for_each_value(|value| held.push(value)));
+        assert_eq!(held.len(), 3);
+        {
+            let _editing = scopes.values.borrow_mut();
+            assert!(!scopes.for_each_value(|_| panic!("borrowed store must not be read")));
+        }
+        drop(outer);
+        held.clear();
+        assert!(scopes.for_each_value(|value| held.push(value)));
+        assert_eq!(held, vec![value]);
+        drop(inner);
+        assert!(scopes.values.borrow().is_empty());
+        assert!(counts.borrow().has_zero());
+        assert_eq!(counts.borrow().object(7), 0);
+    }
 
     #[test]
     fn destroyed_pinned_lists_release_metadata_without_reusing_ids() {

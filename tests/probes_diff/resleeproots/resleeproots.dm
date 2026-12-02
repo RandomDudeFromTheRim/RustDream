@@ -10,6 +10,22 @@
 	maxz = 1
 
 var/global/resleep_result = "before"
+var/global/stack_result = "before"
+
+/proc/stack_sleeper()
+	sleep(1)
+	var/datum/force = new
+	refcount(force)
+	sleep(1)
+	return 1
+
+/proc/consume_stack(list/L, unused)
+	stack_result = "[L[1]]:[L.len]"
+
+/proc/stack_start()
+	stack_result = "before"
+	consume_stack(list("stack"), stack_sleeper())
+	return ""
 
 /proc/resleep_sleeper()
 	sleep(1)
@@ -29,7 +45,12 @@ var/global/resleep_result = "before"
 /proc/t1()
 	return resleep_result
 
+/proc/t2()
+	return stack_result
+
 /world/New()
 	..()
 	resleep_start()
 	text2file("T1=[t1()]\n", "oracle_resleeproots.txt")
+	stack_start()
+	text2file("T2=[t2()]\n", "oracle_resleeproots.txt")

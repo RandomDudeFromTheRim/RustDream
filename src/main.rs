@@ -3822,6 +3822,7 @@ fn run() {
         tag_ids: Default::default(),
         tag_cache: RefCell::new(HashMap::new()),
         ref_counts: RefCell::new(Default::default()),
+        native_root_scopes: Default::default(),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(

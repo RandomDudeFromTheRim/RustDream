@@ -211,6 +211,7 @@ pub(crate) struct WorldState {
     pub(crate) tag_cache: RefCell<HashMap<String, u32>>,
     /// Maintained DM reference counts for objects and lists.
     pub(crate) ref_counts: RefCell<super::refcount::RefCounts>,
+    pub(crate) native_root_scopes: super::refcount::NativeRootScopes,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
     pub(crate) ticker: TickerWorld,
 }

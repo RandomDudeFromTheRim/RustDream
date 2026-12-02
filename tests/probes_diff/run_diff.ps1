@@ -144,6 +144,7 @@ $seqSpecs = @{
         't2' = @('sp_go', 't2', 't2', 't2', 't2')
     }
     'resleeproots' = @{
+        't2' = @('stack_start', 'resleep_tick', 'resleep_tick', 'resleep_tick', 't2')
         # Start, re-sleep the inner proc, finish it, then read the outer local.
         't1' = @('resleep_start', 'resleep_tick', 'resleep_tick', 'resleep_tick', 't1')
     }

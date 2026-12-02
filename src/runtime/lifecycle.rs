@@ -27,6 +27,14 @@ pub(crate) struct WorldLifecycle {
     hook_results: RefCell<Vec<(u32, Val)>>,
 }
 
+impl WorldLifecycle {
+    pub(crate) fn for_each_hook_value(&self, mut visit: impl FnMut(Val)) -> bool {
+        let Ok(results) = self.hook_results.try_borrow() else { return false };
+        for &(_, value) in results.iter() { visit(value); }
+        true
+    }
+}
+
 /// What `world/IsBanned` decided for a login.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BanVerdict {
@@ -137,8 +145,16 @@ impl Vm<'_> {
     }
 
     /// Hooked calls that returned since the previous call.
-    pub(crate) fn take_hook_results(&self) -> Vec<(u32, Val)> {
-        std::mem::take(&mut *self.lifecycle.hook_results.borrow_mut())
+    pub(crate) fn take_hook_results(&self) -> impl Iterator<Item = (u32, Val)> + '_ {
+        let results = std::mem::take(&mut *self.lifecycle.hook_results.borrow_mut());
+        let roots = (!results.is_empty()).then(|| self.world.native_root_scopes.hold(
+            &self.world.ref_counts, results.iter().map(|&(_, value)| value).collect()));
+        let mut results = results.into_iter();
+        std::iter::from_fn(move || {
+            // The whole batch must survive callbacks while earlier results are consumed.
+            let _keep_alive = &roots;
+            results.next()
+        })
     }
 
     /// The built-in `/world` procs reached through `..()` or a call with no
