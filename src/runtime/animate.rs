@@ -135,16 +135,16 @@ fn for_each_step_value(step: &AnimStep, mut visit: impl FnMut(Val)) {
 
 /// The steps still held by the animation registry. They are native snapshots,
 /// so they keep their values alive until the net loop takes them.
-pub(crate) fn for_each_value(mut visit: impl FnMut(Val)) {
+pub(crate) fn for_each_value(mut visit: impl FnMut(Val)) -> bool {
     REGISTRY.try_with(|registry| {
-        if let Ok(registry) = registry.try_borrow() {
-            for anim in registry.objects.values() {
-                for step in &anim.steps {
-                    for_each_step_value(step, &mut visit);
-                }
+        let Ok(registry) = registry.try_borrow() else { return false };
+        for anim in registry.objects.values() {
+            for step in &anim.steps {
+                for_each_step_value(step, &mut visit);
             }
         }
-    }).ok();
+        true
+    }).unwrap_or(false)
 }
 
 fn release_step(step: &AnimStep) {

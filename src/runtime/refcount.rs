@@ -24,6 +24,12 @@ use std::cell::{Cell, RefCell};
 
 use super::state::*;
 
+fn visit_root_store<T>(store: &RefCell<T>, visit: impl FnOnce(&T)) -> bool {
+    let Ok(values) = store.try_borrow() else { return false };
+    visit(&values);
+    true
+}
+
 /// Strong engine ownership across a Rust scope that may re-enter DM.
 #[derive(Default)]
 pub(crate) struct NativeRootScopes {
@@ -808,12 +814,12 @@ impl Walk<'_, '_> {
     /// reachable container. Counting and queuing happen in the same pass; an
     /// intermediate per-node value vector made every snapshot allocate and copy
     /// every field/list entry a second time.
-    fn run(&mut self, mut count: impl FnMut(Val)) {
+    fn run(&mut self, mut count: impl FnMut(Val)) -> bool {
         let vm = self.vm;
-        let objects = vm.objects.borrow();
-        let lists = vm.dmlists.borrow();
-        let assoc = vm.assoc.borrow();
-        let contents = vm.contents.borrow();
+        let Ok(objects) = vm.objects.try_borrow() else { return false };
+        let Ok(lists) = vm.dmlists.try_borrow() else { return false };
+        let Ok(assoc) = vm.assoc.try_borrow() else { return false };
+        let Ok(contents) = vm.contents.try_borrow() else { return false };
         let tags = &vm.class_tags_rc;
         let loc_id = vm.loc_id_spatial;
         while let Some(v) = self.work.pop() {
@@ -862,6 +868,7 @@ impl Walk<'_, '_> {
                 }
             }
         }
+        true
     }
 }
 
@@ -879,8 +886,8 @@ impl<'a> Vm<'a> {
 
     /// Values held outside the table: world vars, client config sets, active
     /// frames and sleeping tasks.
-    fn for_each_root_value(&self, visit: impl FnMut(Val)) {
-        self.for_each_root_value_filtered(0, None, visit);
+    fn for_each_root_value(&self, visit: impl FnMut(Val)) -> bool {
+        self.for_each_root_value_filtered(0, None, visit)
     }
 
     /// A settle query only cares about its target and the current candidate
@@ -891,30 +898,31 @@ impl<'a> Vm<'a> {
         _wanted: u64,
         _candidates: Option<&std::collections::HashSet<u64>>,
         mut visit: impl FnMut(Val),
-    ) {
+    ) -> bool {
+        let mut complete = true;
         for &value in self.world.fields.values() {
             visit(value);
         }
-        for &value in self.world.dynamic_fields.borrow().values() {
-            visit(value);
-        }
-        for set in self.config_sets.borrow().values() {
-            for &value in set.values() {
-                visit(value);
+        complete &= visit_root_store(&self.world.dynamic_fields, |fields| {
+            for &value in fields.values() { visit(value); }
+        });
+        complete &= visit_root_store(&self.config_sets, |sets| {
+            for set in sets.values() {
+                for &value in set.values() { visit(value); }
             }
-        }
-        for outbound in self.outbound.borrow().iter() {
-            if let Outbound::InputPrompt { choices, .. } = outbound {
-                for (_, _, _, value) in choices {
-                    visit(*value);
+        });
+        complete &= visit_root_store(&self.outbound, |outbound| {
+            for action in outbound {
+                if let Outbound::InputPrompt { choices, .. } = action {
+                    for (_, _, _, value) in choices { visit(*value); }
                 }
             }
-        }
-        self.stat.borrow().for_each_value(&mut visit);
+        });
+        complete &= visit_root_store(&self.stat, |stat| stat.for_each_value(&mut visit));
         // A mob with a key/ckey is rooted by BYOND's login table even when no DM
         // variable points at it. The set is maintained at the key/ckey write site,
         // so a query never has to scan every object in a large world.
-        if let Ok(objects) = self.objects.try_borrow() {
+        complete &= visit_root_store(&self.objects, |objects| {
             let counts = self.world.ref_counts.borrow();
             for id in counts.keyed_mobs() {
                 let Some(slot) = objects.get(id as usize) else { continue };
@@ -930,7 +938,7 @@ impl<'a> Vm<'a> {
                     visit(Val::object(id));
                 }
             }
-        }
+        });
         ACTIVE.with(|a| {
             let mut frames: Vec<*const Frame> = a.borrow().clone();
             frames.sort();
@@ -941,36 +949,41 @@ impl<'a> Vm<'a> {
                 for_each_frame_value(unsafe { &*frame }, &mut visit);
             }
         });
-        for task in self.pending.borrow().iter() {
-            for cont in &task.frames {
-                for_each_frame_value(&cont.f, &mut visit);
-                for &value in &cont.stack {
-                    visit(value);
+        complete &= visit_root_store(&self.pending, |pending| {
+            for task in pending.iter() {
+                for cont in &task.frames {
+                    for_each_frame_value(&cont.f, &mut visit);
+                    for &value in &cont.stack { visit(value); }
                 }
             }
-        }
+        });
+        complete
     }
 
     /// Root values for the reachability oracle. Globals are counted by the
     /// maintained table on the normal path; the walker must seed them too or it
     /// cannot see global-only owners.
-    fn for_each_audit_root_value(&self, mut visit: impl FnMut(Val)) {
-        for &value in self.globals.borrow().iter() {
-            visit(value);
-        }
-        self.for_each_root_value(&mut visit);
+    fn for_each_audit_root_value(&self, mut visit: impl FnMut(Val)) -> bool {
+        let complete = visit_root_store(&self.globals, |globals| {
+            for &value in globals { visit(value); }
+        });
+        self.for_each_root_value(&mut visit) && complete
     }
 
-    fn walk(&self) -> Walk<'_, 'a> {
+    fn walk(&self) -> Option<Walk<'_, 'a>> {
+        let objects = self.objects.try_borrow().ok()?;
+        let lists = self.dmlists.try_borrow().ok()?;
+        let clients = self.vm_clients.try_borrow().ok()?;
+        let globals = self.globals.try_borrow().ok()?;
+        let appearances = self.appearances.try_borrow().ok()?;
         let mut walk = Walk {
             vm: self,
-            seen_objects: vec![false; self.objects.borrow().len()],
-            seen_lists: vec![false; self.dmlists.borrow().len()],
+            seen_objects: vec![false; objects.len()],
+            seen_lists: vec![false; lists.len()],
             work: Vec::new(),
         };
         // The map keeps its turfs and areas, and through their contents everything
         // placed on it; connected clients keep their mobs.
-        let objects = self.objects.borrow();
         for (id, slot) in objects.iter().enumerate() {
             let kind = self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
             if slot.class_id != DELETED_CLASS && matches!(kind, 0x0A | 0x0B) {
@@ -991,10 +1004,10 @@ impl<'a> Vm<'a> {
             }
         }
         drop(objects);
-        for &client in self.vm_clients.borrow().iter() {
+        for &client in clients.iter() {
             walk.reach(Val { tag: 0x29, data: client });
         }
-        for &value in self.globals.borrow().iter() {
+        for &value in globals.iter() {
             walk.reach(value);
         }
         self.for_each_class_default_value(|value| walk.reach(value));
@@ -1002,14 +1015,14 @@ impl<'a> Vm<'a> {
         for id in self.world.ref_counts.borrow().pinned_lists() {
             walk.reach(Val { tag: 0x28, data: id });
         }
-        self.appearances.borrow().for_each_value(|value| walk.reach(value));
-        walk
+        appearances.for_each_value(|value| walk.reach(value));
+        Some(walk)
     }
 
     /// Debug oracle: the old reachability walk. Only used when
     /// `RUSTYOND_REFCOUNT_AUDIT` is set.
-    fn refcount_walk(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
-        let mut walk = self.walk();
+    fn refcount_walk(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> Option<u32> {
+        let mut walk = self.walk()?;
         let wanted = self.refcount_key(target);
         let mut count = 0u32;
         let mut seed = |value: Val| {
@@ -1019,13 +1032,14 @@ impl<'a> Vm<'a> {
             walk.reach(value);
         };
         for_each_direct_value(f, stack, aug, &mut seed);
-        self.for_each_audit_root_value(&mut seed);
-        walk.run(|value| {
+        let mut complete = self.for_each_audit_root_value(&mut seed);
+        complete &= self.for_each_native_root_value(f, true, |value| walk.reach(value));
+        complete &= walk.run(|value| {
             if self.refcount_key(value) == wanted {
                 count += 1;
             }
         });
-        count
+        complete.then_some(count)
     }
 
     /// Where a root-held value lives. Diagnostic only.
@@ -1285,7 +1299,7 @@ impl<'a> Vm<'a> {
             QUERY_DIRECT_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let roots_start = stats.then(std::time::Instant::now);
-        self.for_each_root_value_filtered(wanted, candidates, |value| {
+        complete &= self.for_each_root_value_filtered(wanted, candidates, |value| {
             if count_target && self.refcount_key(value) == wanted {
                 outer += 1;
             }
@@ -1302,7 +1316,7 @@ impl<'a> Vm<'a> {
         // held values or suspended frames.
         if candidates.is_some() {
             let native_start = stats.then(std::time::Instant::now);
-            complete = self.for_each_native_root_value(f, frame_roots, |value| {
+            complete &= self.for_each_native_root_value(f, frame_roots, |value| {
                 if candidates.is_some_and(|set| set.contains(&self.refcount_key(value))) {
                     root_hits.insert(self.refcount_key(value));
                 }
@@ -1312,6 +1326,12 @@ impl<'a> Vm<'a> {
             }
         }
         (direct, outer, root_hits, complete)
+    }
+
+    fn defer_incomplete_scan(&self, candidates: Vec<(u8, u32, usize)>, report: impl FnOnce(&str)) {
+        let mut counts = self.world.ref_counts.borrow_mut();
+        for (tag, id, origin) in candidates { counts.queue(tag, id, origin); }
+        report("roots-borrowed");
     }
 
     /// Reclaim a zero-count container the way DD's value release does: its
@@ -1508,10 +1528,7 @@ impl<'a> Vm<'a> {
         if !roots_complete {
             // A borrowed native store is unknown, not empty. Retry at a later
             // safe point rather than reclaiming against a partial root set.
-            let mut counts = self.world.ref_counts.borrow_mut();
-            for (tag, id, origin) in candidates { counts.queue(tag, id, origin); }
-            report("native-roots-borrowed");
-            return;
+            return self.defer_incomplete_scan(candidates, report);
         }
 
         // The reachability guard is a diagnostic safety net, not part of the
@@ -1524,7 +1541,9 @@ impl<'a> Vm<'a> {
             || std::env::var_os("RUSTYOND_REFCOUNT_GUARD_STATS").is_some();
         let guard = if guard_enabled {
             let started = std::time::Instant::now();
-            let mut walk = self.walk();
+            let Some(mut walk) = self.walk() else {
+                return self.defer_incomplete_scan(candidates, report);
+            };
             if frame_roots {
                 for_each_direct_value(f, stack, aug, |value| walk.reach(value));
             } else {
@@ -1540,15 +1559,16 @@ impl<'a> Vm<'a> {
                     }
                 });
             }
-            self.for_each_root_value(|value| walk.reach(value));
-            self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value));
+            let mut complete = self.for_each_root_value(|value| walk.reach(value));
+            complete &= self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value));
             // The audit walker seeds all maintained roots, including the native
             // snapshots the candidate path now knows through counters.
-            if let Ok(appearances) = self.appearances.try_borrow() {
+            complete &= visit_root_store(&self.appearances, |appearances| {
                 appearances.for_each_value(&mut |value| walk.reach(value));
-            }
-            super::animate::for_each_value(&mut |value| walk.reach(value));
-            walk.run(|_| {});
+            });
+            complete &= super::animate::for_each_value(&mut |value| walk.reach(value));
+            complete &= walk.run(|_| {});
+            if !complete { return self.defer_incomplete_scan(candidates, report); }
             let elapsed = started.elapsed();
             GUARD_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             GUARD_NANOS.fetch_add(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1738,7 +1758,7 @@ impl<'a> Vm<'a> {
             let call = AUDIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if call % every == 0 {
                 let walked = self.refcount_walk(f, stack, aug, target);
-                if walked != total {
+                if let Some(walked) = walked.filter(|&walked| walked != total) {
                     let (kind, detail) = if target.tag == 0x29 {
                         let class = self.objects.borrow().get(target.data as usize)
                             .and_then(|slot| self.class_paths.get(slot.class_id as usize))
@@ -1822,6 +1842,25 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_root_store_does_not_hide_other_roots_or_report_success() {
+        let first = RefCell::new(vec![Val::object(7)]);
+        let second = RefCell::new(vec![Val::object(8)]);
+        let third = RefCell::new(vec![Val::object(9)]);
+        let blocked = second.borrow_mut();
+        let mut values = Vec::new();
+        let mut complete = true;
+        for store in [&first, &second, &third] {
+            complete &= visit_root_store(store, |roots| values.extend_from_slice(roots));
+        }
+        assert!(!complete);
+        assert_eq!(values, vec![Val::object(7), Val::object(9)]);
+        drop(blocked);
+        values.clear();
+        assert!(visit_root_store(&second, |roots| values.extend_from_slice(roots)));
+        assert_eq!(values, vec![Val::object(8)]);
+    }
 
     #[test]
     fn view_edges_count_the_owner_without_rooting_the_weak_cache() {
