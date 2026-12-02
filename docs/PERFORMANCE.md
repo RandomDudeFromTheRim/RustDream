@@ -3,9 +3,11 @@
 ## Ownership audit (2026-12-02)
 
 See [Memory root audit](MEMORY-ROOT-AUDIT.md) for the current engine-owner inventory,
-three completed safety/metadata fixes and the confirmed vars-view lifetime mismatch.
+completed safety/metadata fixes and the now-resolved managed vars-view mismatch.
 Large-world collection remains gated. The pin-set regression bounds metadata after
 30,000 list deaths; it does not reclaim dense ID headers or prove long-round safety.
+Reports now include dense object-field heap/spare bytes and view-index capacities;
+these expose previously uncounted storage without claiming a measured game reduction.
 
 ## Long-round memory fixes (2026-12-01)
 

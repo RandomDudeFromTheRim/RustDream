@@ -11,7 +11,8 @@ runtime result was held=0/readable=0/released=1. Automated coverage is now in
 `tests/probes_diff/varsroots`; findings are in `docs/MEMORY-ROOT-AUDIT.md`.
 
 The database case checks that a prepared SELECT still yields row 1/value 17 after
-dropping the ordinary database variable. Both engines match on that case; it is
+dropping the ordinary database variable and returning from its creator. Weak
+lookup still finds the wrapper on both engines. Both match on that case; it is
 not proof that all database/native-connection lifetime cases are correct.
 
 Generated outputs are ignored. No recorded native logs are committed.

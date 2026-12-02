@@ -38,7 +38,7 @@ native reference dispatch charges a view to its owner.
 | Queued VM client-image snapshots | Native visitor over snapshot fields | Event consumption/disconnect | Inspected; transfer into network-local snapshots needs an explicit no-reentry/ownership review |
 | Interned appearance fields, VM animation endpoints | Maintained retain/release calls; pinned derived lists | Step replacement/pruning or world lifetime | Inspected; public appearance/icon reclamation still unresolved |
 | Pinned native lists | Pin set | List kill | Dead pin entries now removed; excess set capacity reduced |
-| Object vars views | Synthetic list plus memo in owner's fields | Not equivalent to native owner-specific reference handling | Confirmed mismatch; blocks wider collapse |
+| Managed-object vars views | Owner-normalized counters/root keys; weak identity cache | Completed owner destruction invalidates backing and drops indexes | Fixed for tested datum/obj/image cases; 11 native checks including aliases and sleep |
 | Contents/vis/overlay/verb/filter/dir views | Mixed lists, pins and owner-ID maps | Owner/view-specific | Must classify individually; do not assume datum.vars rule applies to every view |
 | Database/query native state | Native handle store, query connection IDs | Close, query finalization, object destruction | Native query owns a connection; ownership of DM wrapper needs separate proof |
 | Generators/vectors | Copied numeric/vector/color/matrix payloads | World/store lifetime | No contained DM object/list roots in inspected generator endpoints |
@@ -62,20 +62,26 @@ machine-checked proof that every short-lived Rust `Val` local is protected.
 - `d4016fb`: scoped roots protect queued callback results while callbacks run and
   suspended callers' operand stacks while a chain resumes. Empty callback batches
   do not allocate a scope.
+- `98072fd`: managed vars views retain their owners without a counted memo cycle.
+  Owner deletion invalidates held aliases, including indexed list reads. Resumed
+  root completion settles values after continuation roots are released.
+- `5af104e`: memory diagnostics include dense field-vector allocations and unused
+  capacity, plus view-alias/cache entry counts and capacities.
 
 The partial-scan rule covers native stores using fallible borrows, including the
 Byondapi and regex stores. Other root visitors still use infallible borrows;
 their reentrancy rules need testing. Neither a borrow panic nor a partial scan is
 evidence that a value is unreachable.
 
-## Confirmed blocker: views retain their owner
+## Vars-view blocker: tested families fixed
 
 Native datum `.vars` values are owner-specific views. The getter and reference
 dispatch at `0x1015ad50`, `0x10224600`, `0x10223d50` show owner retention; the
 reference-erasure paths `0x10155d10`/`0x10156440` cover invalidation on deletion.
 These are behavior findings from the separate source workspace, not copied code.
 
-Run the standalone evidence fixture, outside the green differential catalogue:
+The original standalone evidence fixture now matches on its covered observations;
+the automated regression is in `tests/probes_diff/varsroots`:
 
 ```powershell
 python tools/scripts/dd_world.py tests/dd_worlds/root_views --ours release
@@ -84,19 +90,20 @@ python tools/scripts/dd_world.py tests/dd_worlds/root_views --ours release
 The helper returns before checking final destruction, eliminating temporary frame
 cache ownership from the observation:
 
-| Observation | DD 516.1667 | Current RustDream |
-|---|---|---|
-| Datum survives while `.vars` is held | yes | no |
-| Its declared value remains readable | yes | no |
-| Datum is destroyed after the helper releases the view | yes | yes, but prematurely |
+| Observation | DD 516.1667 | Before fix | At `98072fd` |
+|---|---|---|---|
+| Datum survives while `.vars` is held | yes | no | yes |
+| Its declared value remains readable | yes | no | yes |
+| Datum is destroyed after the helper releases the view | yes | prematurely | yes |
 
 The same fixture checks a prepared database query after dropping the ordinary
-database variable. Both currently return row 1 and value 17. This positive case
+database variable and returning from its creator frame. Both currently return row
+1 and value 17, and weak lookup still finds the database wrapper. This positive case
 does not establish wrapper destruction or explicit Close semantics. Native
 query association/finalization (`0x102bc780`, `0x102bc920`, `0x102bc820`) retains
 and releases the underlying connection separately from the outer DM wrapper.
 
-### Required view fix
+### Applied design and remaining view work
 
 1. Represent view ownership explicitly, including the owner and view kind. A
    synthetic ordinary list is not sufficient by itself.
@@ -111,18 +118,21 @@ and releases the underlying connection separately from the outer DM wrapper.
 5. Test datum, obj and image views separately; world, area and turf views have
    different lifetime rules. Move confirmed-green cases into the main suite.
 
-Concrete implementation boundaries: `state.rs::make_vars_list_with` currently
-stores the memo as a counted `ObjSlot.fields` entry, while `VarProxy::Obj` stores
-an uncounted owner ID. Move identity caching out of counted fields, then define
-view-owner normalization for counter updates, query keys and candidate/root keys
-in `refcount.rs`. List operations still need a valid view backing; completed owner
-destruction must invalidate it and remove indexes in the deletion path. Test weak
-cache identity, multiple view aliases, nesting in ordinary lists/fields, explicit
-deletion and sleep/resume. Do not repair only the direct-local-variable example.
+`state.rs::make_vars_list_with` now uses a weak counter-side identity lookup for
+managed views instead of a counted `ObjSlot.fields` entry. `refcount.rs` normalizes
+stored edges, query keys and candidate/root keys to the owner. Synthetic backing
+lists do not become independent owning roots merely because their storage is
+pinned. Completed owner destruction invalidates backing data and removes indexes.
+The fix includes contained objects, not just directly deleted datums. Native cases
+verify weak caching, multiple aliases, list/field/global storage, bad `del(view)`,
+explicit deletion and sleep/resume. World/area/turf/client and other special-list
+families have not been generalized by assumption.
 
 ## Gates before large-world reclamation
 
-1. Fix and verify the owner/view model above.
+1. Extend the owner/view audit beyond the tested vars families. In particular,
+   ordinary movable/turf `.contents` still returns a snapshot in `get_var`; do not
+   confuse that with a native owner-backed live view or add a permanent owner root.
 2. Finish the Rust-local audit at every call back into DM. Use scoped roots where
    values have left a visited VM store; verify cancellation, errors and early exit.
 3. Audit retain/release symmetry for appearance/animation snapshots and API holds;
@@ -142,20 +152,28 @@ measurement and API design. Interned text, public icon/resource values and retir
 infinite animations also have separate lifetime policies. The 64 MiB decoded cache
 limit covers only retained immutable decodes, not every live icon allocation.
 
-Existing memory reports omit the heap capacity behind dense object fields and do
-not fully count association-tree/allocator overhead. Add those measurements before
-attributing the remaining GiBs or promising a specific memory reduction.
+Memory reports now include `object_field_heap_bytes` and
+`object_field_spare_bytes`, separately from inline `object_table_bytes`. A regression
+distinguishes clearing a dense field vector from actually releasing its capacity.
+Counter reports include `view_alias_entries`, `view_alias_capacity`,
+`view_cache_entries` and `view_cache_capacity`. A copied, isolated fixture running
+one headless tick produced the new fields (24 object slots, 72 field-heap bytes,
+zero spare bytes, one active view alias/cache). It is not a game-memory benchmark.
+Association-tree/allocator overhead is still not fully accounted for. Do not
+attribute the remaining GiBs or promise a reduction without those measurements.
 
 ## Validation for the implemented fixes
 
-- Release build: PASS; full unit suite: 338 PASS, 4 ignored.
-- Focused lifetime probes: 40/40 matched fresh DD oracles.
-- Full differential: checks=2575 PASS=2513 FAIL=0 N-A=62 OTHER=0.
+- Owner fix release build: PASS; full unit suite: 339 PASS, 4 ignored. With the
+  additional allocation-accounting regression: 340 PASS, 4 ignored.
+- Focused owner/count/deletion checks: 62/62 matched fresh DD oracles; the new
+  vars ownership fixture is 11/11.
+- Full differential at the owner fix: checks=2586 PASS=2524 FAIL=0 N-A=62 OTHER=0.
 - OpenDream: PASS=476, NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169.
 - Hidden synthetic-client input smoke: four complete command timelines. This is
   a connection/instrumentation regression, not a production-round test.
 - The concurrently merged portability change only adds explicit static lifetimes
   to a constant and adjusts the launcher/docs; merged HEAD passes release checking.
 
-The standalone owner-view fixture remains a known mismatch and is not included
-among passing checks. Root completeness and long-round stability remain unproven.
+The former standalone vars mismatch is resolved and has automated coverage.
+Root completeness and long-round stability remain unproven; the audit goal is active.

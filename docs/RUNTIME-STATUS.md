@@ -1,5 +1,38 @@
 # Runtime status (START HERE)
 
+## Managed vars-view lifetime fixed, 2026-12-02
+
+`98072fd` resolves the confirmed datum vars-view mismatch and covers obj/image
+owners too. Owning view edges and root/query keys normalize to the owner; identity
+is cached weakly instead of creating a counted self-cycle. Owner destruction drops
+the backing and indexes. Explicit deletion invalidates held aliases in locals,
+fields and indexed ordinary-list reads. Bad `del(view)` raises `bad del` without
+deleting the owner or other aliases. Completing a resumed root now settles its
+released values after continuation cleanup; queued engine results are protected.
+
+The new `varsroots` differential fixture is 11/11 against fresh DD oracles,
+including lifetime/release, the native counter sequence, heap/global aliases,
+cache identity, explicit deletion, contained objects and sleep/resume. The old
+standalone mismatch fixture now matches all its covered vars observations. Its
+database check also returns from the creator frame and observes the wrapper by a
+weak textual ref; both engines keep the query usable and wrapper observable in
+that sequence. This does not certify every database Close/destruction path.
+
+`5af104e` adds dense field-vector allocation/spare-capacity and view-index capacity
+accounting. A unit regression distinguishes clearing fields from freeing storage.
+The JSON metrics were exercised in a copied tiny fixture for one headless tick,
+without writing into oracle caches or starting a production server.
+
+Release build and 340 unit tests PASS, 4 ignored. Full owner-fix differential:
+checks=2586 PASS=2524 FAIL=0 N-A=62 OTHER=0. OpenDream: PASS=476, NA_ORACLE=1,
+SKIP_COMPILE=47, SKIP_FLAG=169. Synthetic hidden-client input smoke records four
+complete command timelines. The additional metrics are diagnostic-only.
+
+The [ownership audit](MEMORY-ROOT-AUDIT.md) and goal remain active. Other special
+view families, transient network-local transfers, native resource lifetimes and
+the non-deleting candidate report still need work. Large-world collection remains
+gated; this is not a claim that hours-long growth or the 3+ GiB baseline is solved.
+
 ## Engine-root audit and first safety fixes, 2026-12-02
 
 [Memory root audit](MEMORY-ROOT-AUDIT.md) inventories owners, release boundaries,

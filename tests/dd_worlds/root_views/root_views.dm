@@ -1,4 +1,5 @@
 var/global/deleted = 0
+var/global/query_database_ref
 /datum/subject
     var/value = 17
     Del()
@@ -64,14 +65,20 @@ var/global/deleted = 0
 
 /proc/check_query()
     fdel("query-root.db")
-    var/database/connection = new("query-root.db")
-    var/database/query/query = new("SELECT 17")
-    query.Execute(connection)
-    connection = null
+    var/database/query/query = build_query()
     var/datum/force = new
     refcount(force)
     var/row = query.NextRow()
     var/value = query.GetColumn(1)
     text2file("query row=[row] value=[value]", "log.txt")
+    text2file("query wrapper_alive=[!isnull(locate(query_database_ref))]", "log.txt")
     del(query)
     fdel("query-root.db")
+
+/proc/build_query()
+    var/database/connection = new("query-root.db")
+    query_database_ref = "\ref[connection]"
+    var/database/query/query = new("SELECT 17")
+    query.Execute(connection)
+    connection = null
+    return query
