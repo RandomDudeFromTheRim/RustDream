@@ -61,6 +61,9 @@ impl<'a> Vm<'a> {
         if src.tag != 0x29 || !matches!(object_tag(f, src.data), 0x08 | 0x09 | 0x0A | 0x0B) {
             return None;
         }
+        // Native dispatch owns copied arguments while the builtin can call DM.
+        // The receiver and future contents-iterator participants are separate.
+        let _arguments = (!argv.is_empty()).then(|| super::refcount::BorrowedValueRoots::enter(argv, &self.world.ref_counts));
         let arg = |i: usize| argv.get(i).copied().unwrap_or_else(Val::null);
         let movable = matches!(object_tag(f, src.data), 0x08 | 0x09);
         Some(match name {

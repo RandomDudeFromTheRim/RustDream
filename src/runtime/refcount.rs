@@ -26,6 +26,66 @@ use super::state::*;
 
 mod report;
 
+#[derive(Clone, Copy)]
+struct RootSpan {
+    values: *const Val,
+    len: usize,
+    counts: *const RefCell<RefCounts>,
+}
+
+thread_local! {
+    static BORROWED_VALUES: RefCell<Vec<RootSpan>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Counted native argument storage whose Rust slice stays immutable across DM calls.
+pub(crate) struct BorrowedValueRoots<'a> {
+    values: &'a [Val],
+    counts: &'a RefCell<RefCounts>,
+}
+
+impl<'a> BorrowedValueRoots<'a> {
+    pub(crate) fn enter(values: &'a [Val], counts: &'a RefCell<RefCounts>) -> Self {
+        BORROWED_VALUES.with(|active| active.borrow_mut().push(RootSpan {
+            values: values.as_ptr(), len: values.len(), counts,
+        }));
+        Self { values, counts }
+    }
+}
+
+impl Drop for BorrowedValueRoots<'_> {
+    fn drop(&mut self) {
+        BORROWED_VALUES.with(|active| {
+            let span = active.borrow_mut().pop().expect("missing native argument roots");
+            assert_eq!(span.values, self.values.as_ptr());
+            assert_eq!(span.len, self.values.len());
+            assert!(std::ptr::eq(span.counts, self.counts));
+        });
+        let mut counts = self.counts.borrow_mut();
+        for &value in self.values {
+            let owner = counts.owner_value(value);
+            let count = match owner.tag {
+                0x29 => counts.object(owner.data),
+                0x28 if owner.data != u32::MAX => counts.list(owner.data),
+                _ => continue,
+            };
+            if count == 0 { counts.queue(owner.tag, owner.data, current_frame()); }
+        }
+    }
+}
+
+fn for_each_borrowed_value(counts: &RefCell<RefCounts>, mut visit: impl FnMut(Val)) -> bool {
+    BORROWED_VALUES.with(|active| {
+        let Ok(spans) = active.try_borrow() else { return false };
+        for span in spans.iter() {
+            if !std::ptr::eq(span.counts, counts) { continue; }
+            // SAFETY: the guard's shared slice borrow outlives its registration.
+            // Values cannot move or be mutated until its LIFO guard is dropped.
+            for &value in unsafe { std::slice::from_raw_parts(span.values, span.len) } { visit(value); }
+        }
+        true
+    })
+}
+
 fn visit_root_store<T>(store: &RefCell<T>, visit: impl FnOnce(&T)) -> bool {
     let Ok(values) = store.try_borrow() else { return false };
     visit(&values);
@@ -924,7 +984,7 @@ impl<'a> Vm<'a> {
         _candidates: Option<&std::collections::HashSet<u64>>,
         mut visit: impl FnMut(Val),
     ) -> bool {
-        let mut complete = true;
+        let mut complete = for_each_borrowed_value(&self.world.ref_counts, &mut visit);
         for &value in self.world.fields.values() {
             visit(value);
         }
@@ -1881,6 +1941,50 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_native_arguments_survive_nested_calls_and_queue_on_release() {
+        let counts = RefCell::new(RefCounts::default());
+        let outer = [Val::object(7), Val { tag: 0x28, data: 9 }];
+        let inner = [Val::object(8)];
+        let first = BorrowedValueRoots::enter(&outer, &counts);
+        {
+            let second = BorrowedValueRoots::enter(&inner, &counts);
+            let mut values = Vec::new();
+            assert!(for_each_borrowed_value(&counts, |value| values.push(value)));
+            assert_eq!(values, vec![outer[0], outer[1], inner[0]]);
+            let blocked = BORROWED_VALUES.with(|active| {
+                let _updating = active.borrow_mut();
+                for_each_borrowed_value(&counts, |_| panic!("borrowed root set must defer"))
+            });
+            assert!(!blocked);
+            drop(second);
+        }
+        let mut values = Vec::new();
+        assert!(for_each_borrowed_value(&counts, |value| values.push(value)));
+        assert_eq!(values, outer);
+        // These are direct roots, not counted heap edges.
+        assert_eq!(counts.borrow().object(7), 0);
+        drop(first);
+        assert!(BORROWED_VALUES.with(|active| active.borrow().is_empty()));
+        assert_eq!(counts.borrow().zero_len(), 3);
+    }
+
+    #[test]
+    fn borrowed_arguments_are_scoped_to_their_world() {
+        let first = RefCell::new(RefCounts::default());
+        let second = RefCell::new(RefCounts::default());
+        let a = [Val::object(7)];
+        let b = [Val::object(9)];
+        let _outer = BorrowedValueRoots::enter(&a, &first);
+        let _inner = BorrowedValueRoots::enter(&b, &second);
+        let mut values = Vec::new();
+        assert!(for_each_borrowed_value(&first, |value| values.push(value)));
+        assert_eq!(values, a);
+        values.clear();
+        assert!(for_each_borrowed_value(&second, |value| values.push(value)));
+        assert_eq!(values, b);
+    }
 
     #[test]
     fn incomplete_root_store_does_not_hide_other_roots_or_report_success() {
