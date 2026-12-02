@@ -344,6 +344,8 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        let contents_view = self.contents.borrow_mut().forget_direct_view(id);
+        if let Some(view) = contents_view { self.lists().kill(view); }
         let view = self.world.ref_counts.borrow().view_for_owner(id);
         if let Some(view) = view {
             self.vars_proxies.borrow_mut().remove(&view);

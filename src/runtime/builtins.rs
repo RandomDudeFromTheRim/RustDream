@@ -656,7 +656,7 @@ impl<'a> Vm<'a> {
             if lists.is_alist(a.data) {
                 lists.alist_merge(a.data, b, true);
             } else if b.tag == 0x28 {
-                let (items, values) = (lists.items(b.data), lists.values_of(b.data));
+                let (items, values) = (f.list_items(b.data), lists.values_of(b.data));
                 lists.append(a.data, &items, &values);
             } else {
                 // `L += null` appends a null (dd.exe).
@@ -801,7 +801,7 @@ impl<'a> Vm<'a> {
                 return a;
             }
             let (more, values) = if b.tag == 0x28 {
-                (lists.items(b.data), lists.values_of(b.data))
+                (f.list_items(b.data), lists.values_of(b.data))
             } else {
                 (vec![b], Vec::new())
             };
@@ -820,7 +820,9 @@ impl<'a> Vm<'a> {
     /// `L + x`: a new list with L's items, then x's (a list's items and values).
     pub(crate) fn dm_add(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
-            let id = f.lists().copy(a.data, None);
+            let id = if a == WORLD_CONTENTS || f.contents_view_len(a.data).is_some() {
+                f.push_list(f.list_items(a.data))
+            } else { f.lists().copy(a.data, None) };
             self.dm_add_inplace(f, Val { tag: 0x28, data: id }, b);
             return Val { tag: 0x28, data: id };
         }
@@ -931,7 +933,7 @@ impl<'a> Vm<'a> {
                     let n = if a0 == WORLD_CONTENTS {
                         f.world_contents_len()
                     } else if a0.tag == 0x28 {
-                        f.area_contents_len(a0.data).unwrap_or_else(|| f.lists().len(a0.data))
+                        f.contents_view_len(a0.data).unwrap_or_else(|| f.lists().len(a0.data))
                     } else if a0.tag == 0x06 {
                         self.string_of(a0.data).len()
                     } else if matches!(a0.tag, 0x0c | 0x27) {
@@ -1270,6 +1272,83 @@ impl<'a> Vm<'a> {
         parts.join(&glue)
     }
 
+    pub(crate) fn direct_contents_method(&self, f: &Frame, id: u32, name: &str, argv: &[Val]) -> Option<Result<Val, String>> {
+        let owner = f.contents.borrow().direct_owner_of_view(id)?;
+        let spread = |args: &[Val]| -> Vec<Val> {
+            args.iter().flat_map(|value| if value.tag == 0x28 {
+                f.list_items(value.data)
+            } else { vec![*value] }).collect()
+        };
+        let result = match name {
+                "Join" | "Find" | "Copy" => return None,
+                "Add" | "Insert" => {
+                    if name == "Insert" && argv.is_empty() {
+                        return Some(Err("not enough arguments".into()));
+                    }
+                    let values = spread(if name == "Insert" { &argv[1..] } else { argv });
+                    for value in values {
+                        if value.tag != 0x29 || !matches!(object_tag(f, value.data), 0x08 | 0x09) {
+                            return Some(Err("cannot append to list".into()));
+                        }
+                        if object_loc(f, value.data) != Some(owner) {
+                            set_loc(f, value.data, Val::object(owner));
+                            if object_loc(f, value.data) != Some(owner) {
+                                return Some(Err("cannot append to list".into()));
+                            }
+                        }
+                    }
+                    Ok(if name == "Insert" {
+                        Val::num(f.contents_view_len(id).unwrap_or(0) as f32)
+                    } else { Val::null() })
+                }
+                "Remove" | "RemoveAll" => {
+                    let mut removed = 0;
+                    for value in spread(argv) {
+                        if value.tag == 0x29 && object_loc(f, value.data) == Some(owner) {
+                            set_loc(f, value.data, Val::null());
+                            removed += 1;
+                        }
+                    }
+                    Ok(Val::num(if name == "Remove" { 0.0 } else { removed as f32 }))
+                }
+                "Cut" => {
+                    let items = f.list_items(id);
+                    let start = argv.first().map_or(1.0, |value| value.as_f32());
+                    let end = argv.get(1).map_or(0.0, |value| value.as_f32());
+                    let range = list_range(start, end, items.len());
+                    range.map(|(start, end)| {
+                        for value in items[start..end].iter().rev() {
+                            if object_loc(f, value.data) == Some(owner) { set_loc(f, value.data, Val::null()); }
+                        }
+                        Val::null()
+                    })
+                }
+                "Swap" => Err("swap not allowed for this list".into()),
+                "Splice" => {
+                    let items = f.list_items(id);
+                    let start = argv.first().map_or(1.0, |value| value.as_f32());
+                    let end = argv.get(1).map_or(0.0, |value| value.as_f32());
+                    let (first, last) = match list_range(start, end, items.len()) {
+                        Ok(range) => range,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let snapshot = &items[first..last];
+                    // DD copies the requested range, then applies the same
+                    // boundaries again on that copy when replacements exist.
+                    let (first, last) = if argv.len() >= 3 {
+                        splice_range(start, end, snapshot.len())
+                    } else { (0, snapshot.len()) };
+                    for value in &snapshot[first..last] {
+                        if object_loc(f, value.data) == Some(owner) { set_loc(f, value.data, Val::null()); }
+                    }
+                    self.direct_contents_method(f, id, "Add", argv.get(2..).unwrap_or(&[]))
+                        .expect("contents view disappeared")
+                }
+                _ => Err("cannot write to indexed value in this type of list".into()),
+        };
+        Some(result)
+    }
+
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
         if name == "Add" && self.client_screen_owner(id).is_some() {
             for &value in argv { self.client_screen_add(f, Val { tag: 0x28, data: id }, value); }
@@ -1303,6 +1382,7 @@ impl<'a> Vm<'a> {
         if let Some(result) = self.vis_list_method(name, id, argv)? {
             return Ok(result);
         }
+        if let Some(result) = self.direct_contents_method(f, id, name, argv) { return result; }
         let area = f.contents.borrow().area_of_view(id);
         if let Some(area) = area {
             match name {
@@ -1353,7 +1433,7 @@ impl<'a> Vm<'a> {
                     if alist {
                         lists.alist_merge(id, *v, true);
                     } else if v.tag == 0x28 {
-                        let (more, values) = (lists.items(v.data), lists.values_of(v.data));
+                        let (more, values) = (f.list_items(v.data), lists.values_of(v.data));
                         lists.append(id, &more, &values);
                     } else {
                         lists.append(id, &[*v], &[]);
@@ -1447,7 +1527,7 @@ impl<'a> Vm<'a> {
                     }
                     return Ok(Val::null());
                 }
-                if name == "Copy" && (id == WORLD_CONTENTS.data || f.area_contents_len(id).is_some()) {
+                if name == "Copy" && (id == WORLD_CONTENTS.data || f.contents_view_len(id).is_some()) {
                     // A contents view has no storage of its own: copy what it shows.
                     Ok(Val { tag: 0x28, data: f.push_list(items[s0..e0].to_vec()) })
                 } else if name == "Copy" {

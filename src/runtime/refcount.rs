@@ -205,8 +205,12 @@ impl RefCounts {
     }
 
     pub(crate) fn register_view(&mut self, list: u32, owner: u32) {
-        assert!(self.view_owners.insert(list, owner).is_none());
         assert!(self.owner_views.insert(owner, list).is_none());
+        self.register_owned_view(list, owner);
+    }
+
+    pub(crate) fn register_owned_view(&mut self, list: u32, owner: u32) {
+        assert!(self.view_owners.insert(list, owner).is_none());
         self.pin_list(list);
     }
     fn grow_objects(&mut self, id: u32) {
@@ -355,7 +359,11 @@ impl RefCounts {
 
     fn forget_dead_list(&mut self, id: u32) {
         self.pinned.remove(&id);
-        if let Some(owner) = self.view_owners.remove(&id) { self.owner_views.remove(&owner); }
+        if let Some(owner) = self.view_owners.remove(&id)
+            && self.owner_views.get(&owner) == Some(&id)
+        {
+            self.owner_views.remove(&owner);
+        }
         if self.pinned.capacity() > 1024 && self.pinned.len() < self.pinned.capacity() / 4 {
             self.pinned.shrink_to_fit();
         }
@@ -1883,6 +1891,27 @@ mod tests {
         assert_eq!(counts.view_for_owner(7), None);
         assert_eq!(counts.owner_value(view), view);
         assert!(!counts.is_pinned(41));
+    }
+
+    #[test]
+    fn distinct_view_families_release_without_removing_each_others_cache() {
+        let mut counts = RefCounts::default();
+        counts.register_view(41, 7);
+        counts.register_owned_view(42, 7);
+        counts.add(Val { tag: 0x28, data: 41 });
+        counts.add(Val { tag: 0x28, data: 42 });
+        assert_eq!(counts.object(7), 2);
+        counts.remove(Val { tag: 0x28, data: 42 });
+        counts.forget_dead_list(42);
+        assert_eq!(counts.view_for_owner(7), Some(41));
+        assert_eq!(counts.owner_value(Val { tag: 0x28, data: 41 }), Val::object(7));
+        assert_eq!(counts.object(7), 1);
+        counts.remove(Val { tag: 0x28, data: 41 });
+        counts.forget_dead_list(41);
+        assert_eq!(counts.object(7), 0);
+        assert!(counts.owner_views.is_empty());
+        assert!(counts.view_owners.is_empty());
+        assert!(counts.pinned.is_empty());
     }
 
     #[test]

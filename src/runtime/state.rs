@@ -1195,6 +1195,13 @@ impl Frame {
         if let Some(area) = contents.area_of_view(id) {
             return contents.area_items(area).map(Val::object).collect();
         }
+        if let Some(owner) = contents.direct_owner_of_view(id) {
+            // Native contents chains list objects before mobs, independently of
+            // the order in which the two kinds entered the container.
+            return [0x09, 0x08].into_iter().flat_map(|kind| contents.get(owner).iter().copied()
+                .filter(move |&member| object_tag(self, member) == kind)
+                .map(Val::object)).collect();
+        }
         self.dmlists.borrow().get(id as usize).cloned().unwrap_or_default()
     }
 
@@ -1215,14 +1222,25 @@ impl Frame {
         contents.get(id).iter().copied().map(Val::object).collect()
     }
 
-    pub(crate) fn area_contents_len(&self, list: u32) -> Option<usize> {
+    pub(crate) fn contents_view_len(&self, list: u32) -> Option<usize> {
         let contents = self.contents.borrow();
+        if let Some(owner) = contents.direct_owner_of_view(list) {
+            return Some(contents.get(owner).len());
+        }
         let area = contents.area_of_view(list)?;
         Some(contents.area_items(area).count())
     }
 
-    pub(crate) fn area_contents_index(&self, list: u32, key: Val) -> Option<Val> {
+    pub(crate) fn contents_view_index(&self, list: u32, key: Val) -> Option<Val> {
         let contents = self.contents.borrow();
+        if let Some(owner) = contents.direct_owner_of_view(list) {
+            let index = key.as_f32() as usize;
+            return Some(index.checked_sub(1).and_then(|index| [0x09, 0x08].into_iter()
+                .flat_map(|kind| contents.get(owner).iter().copied()
+                    .filter(move |&member| object_tag(self, member) == kind))
+                .nth(index).map(Val::object))
+                .unwrap_or_else(Val::null));
+        }
         let area = contents.area_of_view(list)?;
         let index = key.as_f32() as usize;
         Some(index.checked_sub(1).and_then(|index| contents.area_items(area).nth(index))
@@ -1260,7 +1278,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                 return f.world_contents_index(key);
             }
             if lst.tag == 0x28 {
-                if let Some(value) = f.area_contents_index(lst.data, key) {
+                if let Some(value) = f.contents_view_index(lst.data, key) {
                     return value;
                 }
                 let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
@@ -1380,14 +1398,26 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                 });
                 return Val { tag: 0x28, data: id };
             }
-            // A turf, obj or mob's contents are what the contents index holds (dd.exe:
-            // `new /obj(T)` shows up in T.contents). Returned as a snapshot list, so
-            // adding to or removing from it does not move anything yet.
+            // Contents are live owner-specific views, including when empty.
             if *id == f.contents_id && let Some(receiver) = field_target(f)
                 && matches!(object_tag(f, receiver as u32), 0x08 | 0x09 | 0x0A)
             {
-                let items: Vec<Val> = f.contents.borrow().get(receiver as u32).iter().copied().map(Val::object).collect();
-                return Val { tag: 0x28, data: f.push_list(items) };
+                let owner = receiver as u32;
+                let cached = f.contents.borrow().direct_views.get(&owner).copied();
+                let list = cached.unwrap_or_else(|| {
+                    let list = f.push_list(Vec::new());
+                    let mut contents = f.contents.borrow_mut();
+                    contents.direct_views.insert(owner, list);
+                    contents.view_direct.insert(list, owner);
+                    drop(contents);
+                    if matches!(object_tag(f, owner), 0x08 | 0x09) {
+                        f.world.ref_counts.borrow_mut().register_owned_view(list, owner);
+                    } else {
+                        super::refcount::pin_list(list);
+                    }
+                    list
+                });
+                return Val { tag: 0x28, data: list };
             }
             // `.len` is the built-in length var of a list (real BYOND: 516 accepts
             // `L.len` reads and `L.len = n` resizes the list).
@@ -1453,7 +1483,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                     if lst == WORLD_CONTENTS {
                         return Val::num(f.world_contents_len() as f32);
                     }
-                    if let Some(count) = f.area_contents_len(lst.data) {
+                    if let Some(count) = f.contents_view_len(lst.data) {
                         return Val::num(count as f32);
                     }
                     return Val::num(f.lists().len(lst.data) as f32);
@@ -2217,6 +2247,8 @@ pub(crate) struct ContentsIndex {
     members: HashMap<u32, Vec<u32>>,
     area_views: HashMap<u32, u32>,
     view_areas: HashMap<u32, u32>,
+    direct_views: HashMap<u32, u32>,
+    view_direct: HashMap<u32, u32>,
     /// `vis_contents` / `vis_locs` relations (`super::vis`).
     pub(crate) vis: super::vis::VisIndex,
 }
@@ -2255,6 +2287,16 @@ impl ContentsIndex {
 
     pub(crate) fn area_of_view(&self, list: u32) -> Option<u32> {
         self.view_areas.get(&list).copied()
+    }
+
+    pub(crate) fn direct_owner_of_view(&self, list: u32) -> Option<u32> {
+        self.view_direct.get(&list).copied()
+    }
+
+    pub(crate) fn forget_direct_view(&mut self, owner: u32) -> Option<u32> {
+        let list = self.direct_views.remove(&owner)?;
+        self.view_direct.remove(&list);
+        Some(list)
     }
 
     pub(crate) fn area_items(&self, area: u32) -> impl Iterator<Item = u32> + '_ {

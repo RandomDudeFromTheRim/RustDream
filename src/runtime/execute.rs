@@ -1952,7 +1952,7 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     if op == 0x3f && a.tag == 0x28 {
-                        let id = if f.vars_proxies.borrow().contains_key(&a.data) || f.area_contents_len(a.data).is_some()
+                        let id = if f.vars_proxies.borrow().contains_key(&a.data) || f.contents_view_len(a.data).is_some()
                             || a == WORLD_CONTENTS
                         {
                             f.push_list(f.list_items(a.data))
@@ -3027,7 +3027,7 @@ impl<'a> Vm<'a> {
                     let n = match v.tag {
                         0x28 if v == WORLD_CONTENTS => f.world_contents_len(),
                         0x28 => {
-                            if let Some(count) = f.area_contents_len(v.data) {
+                            if let Some(count) = f.contents_view_len(v.data) {
                                 stack.push(Val::num(count as f32));
                                 continue;
                             }
@@ -3191,7 +3191,7 @@ impl<'a> Vm<'a> {
                     } else if lst == WORLD_CONTENTS {
                         out = f.world_contents_index(idx);
                     } else if lst.tag == 0x28 {
-                        if let Some(value) = f.area_contents_index(lst.data, idx) {
+                        if let Some(value) = f.contents_view_index(lst.data, idx) {
                             stack.push(value);
                             continue;
                         }
@@ -3269,7 +3269,9 @@ impl<'a> Vm<'a> {
                     if self.call_operator_args(f, lst, "[]=", vec![idx, value], depth)?.is_some() {
                         continue;
                     }
-                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some() {
+                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some()
+                        || (lst.tag == 0x28 && f.contents.borrow().direct_owner_of_view(lst.data).is_some())
+                    {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
                     if lst.tag == 0x06 {
@@ -4252,6 +4254,32 @@ impl<'a> Vm<'a> {
                     }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
+                    if a.tag == 0x28 && matches!(op, 0x45 | 0x46 | 0x4b)
+                        && let Some(result) = self.direct_contents_method(f, a.data, if op == 0x46 { "Remove" } else { "Add" }, &[b])
+                    {
+                        result?;
+                        continue;
+                    }
+                    let direct_contents = a.tag == 0x28 && f.contents.borrow().direct_owner_of_view(a.data).is_some();
+                    if direct_contents && matches!(op, 0x4a | 0x4c) {
+                        let current = f.list_items(a.data);
+                        let values = if b.tag == 0x28 { f.list_items(b.data) } else { vec![b] };
+                        for item in &current {
+                            let present = values.iter().any(|value| val_eq(item, value));
+                            if (op == 0x4a && !present) || (op == 0x4c && present) {
+                                set_loc(f, item.data, Val::null());
+                            }
+                        }
+                        if op == 0x4c {
+                            for item in values {
+                                if !current.iter().any(|value| val_eq(&item, value)) {
+                                    self.direct_contents_method(f, a.data, "Add", &[item])
+                                        .expect("contents view disappeared")?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // `overlays += x` / `|=` / `-=` convert x to appearances (dd.exe).
                     if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
                         let edit = if op == 0x46 {
@@ -6360,6 +6388,18 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
         }
+        let cache = f.cache.get();
+        if cache.tag == 0x28 && f.contents.borrow().direct_owner_of_view(cache.data).is_some() {
+            match var {
+                Var::CacheIndex => return Err("cannot write to indexed value in this type of list".into()),
+                Var::Field(id) if id == f.len_id => {
+                    self.direct_contents_method(f, cache.data, "Cut", &[Val::num(value.as_f32() + 1.0)])
+                        .expect("contents view disappeared")?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         if is_typepath_list_default(f.cache.get()) && matches!(var, Var::CacheIndex) {
             return Err("cannot write to indexed value in this type of list".into());
         }
@@ -6951,12 +6991,22 @@ fn splice_bounds(len: usize, start: i64, end: i64, reversed_cuts_to_end: bool) -
 }
 
 fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
-    if lst.tag != 0x28 || idx.tag != 0x2a || lst == WORLD_CONTENTS {
+    if lst.tag != 0x28 || lst == WORLD_CONTENTS {
         return Ok(());
     }
+    if f.contents.borrow().direct_owner_of_view(lst.data).is_some() {
+        if idx.tag != 0x2a { return Err("bad index".into()); }
+        let index = idx.as_f32();
+        let len = f.contents_view_len(lst.data).unwrap_or(0);
+        if !(index >= 1.0) || index as usize > len {
+            return Err("list index out of bounds".into());
+        }
+        return Ok(());
+    }
+    if idx.tag != 0x2a { return Ok(()); }
     if f.vars_proxies.borrow().contains_key(&lst.data)
         || f.alist_ids.borrow().contains(&lst.data)
-        || f.area_contents_index(lst.data, idx).is_some()
+        || f.contents_view_index(lst.data, idx).is_some()
     {
         return Ok(());
     }
