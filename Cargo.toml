@@ -19,6 +19,7 @@ mimalloc = { version = "0.1", default-features = false }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 socket2 = "0.6"
+xxhash-rust = { version = "0.8", features = ["xxh32"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 # Debug/iteration build: `cargo build --profile fast` -> target/fast/byond-dmb.exe.

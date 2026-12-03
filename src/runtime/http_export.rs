@@ -2,6 +2,7 @@
 
 use super::state::{Frame, TaskState, Val, Vm};
 use curl::easy::{Easy, HttpVersion};
+use xxhash_rust::xxh32::xxh32;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -17,15 +18,11 @@ pub(super) fn is_export_file(value: Val) -> bool {
     value.tag == 0x0c && value.data >> 30 == 1
 }
 
-/// Scope this HTTP implementation to the DMAPI Startup/Prime bridge.
-fn is_tgs_bridge_url(url: &str) -> bool {
-    let Some((port, path)) = url.strip_prefix("http://127.0.0.1:")
-        .and_then(|rest| rest.split_once('/'))
-    else { return false; };
-    !port.is_empty()
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|port| port != 0)
-        && (path.starts_with("api/Bridge?") || path.starts_with("Bridge?"))
+fn is_http_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, address)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && !address.is_empty()
+    })
 }
 
 #[derive(Default)]
@@ -35,21 +32,73 @@ struct Response {
     body: Vec<u8>,
 }
 
+fn header_bucket(name: &str, capacity: usize) -> usize {
+    let hash = xxh32(name.as_bytes(), u32::MAX).wrapping_mul(0x9e3779b9);
+    (hash >> (32 - capacity.trailing_zeros())) as usize
+}
+
+// Native HTTP replies expose the transport's header-map iteration through DM lists.
+fn ordered_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut buckets: Vec<Vec<(String, String)>> = vec![Vec::new(); 128];
+    let mut names = HashSet::new();
+    for (original, value) in headers.into_iter().rev() {
+        let mut name = original.clone();
+        let mut suffix = 2;
+        while names.contains(&name) {
+            name = format!("{original}32{suffix}");
+            suffix += 1;
+        }
+        names.insert(name.clone());
+        let index = header_bucket(&name, buckets.len());
+        buckets[index].push((name, value));
+        if names.len() > buckets.len() * 3 / 4 {
+            let mut grown = vec![Vec::new(); buckets.len() * 2];
+            for bucket in buckets.into_iter().rev() {
+                for (name, value) in bucket {
+                    let index = header_bucket(&name, grown.len());
+                    grown[index].push((name, value));
+                }
+            }
+            buckets = grown;
+        }
+    }
+    buckets.into_iter().flatten().collect()
+}
+
 impl Response {
     fn get(url: &str) -> Option<Self> {
+        if !is_http_url(url) { return None; }
         let mut http = Easy::new();
-        if !is_tgs_bridge_url(url) { return None; }
         http.noproxy("*").ok()?;
         http.follow_location(false).ok()?;
-        http.url(url).ok()?;
         http.get(true).ok()?;
         http.timeout(Duration::from_secs(60)).ok()?;
         http.http_version(HttpVersion::V11).ok()?;
         http.useragent("libbyond/516.1667").ok()?;
+        let mut url = url.to_owned();
+        for redirects in 0..=10 {
+            http.url(&url).ok()?;
+            let response = Self::receive(&mut http)?;
+            let Some(next) = http.redirect_url().ok()?.map(str::to_owned) else {
+                return Some(response);
+            };
+            // WinHTTP follows redirects, except a downgrade from HTTPS to HTTP.
+            if redirects == 10 || !is_http_url(&next)
+                || (url[..5].eq_ignore_ascii_case("https") && !next[..5].eq_ignore_ascii_case("https"))
+            {
+                return None;
+            }
+            url = next;
+        }
+        None
+    }
+
+    fn receive(http: &mut Easy) -> Option<Self> {
         let mut response = Self::default();
         let mut header_bytes = 0usize;
         let mut header_complete = false;
         let mut exceeded_body = false;
+        let mut invalid_headers = false;
         {
             let mut transfer = http.transfer();
             transfer.header_function(|bytes| {
@@ -60,12 +109,20 @@ impl Response {
                 let line = String::from_utf8_lossy(bytes);
                 let line = line.trim_end_matches(['\r', '\n']);
                 if let Some((_, status)) = line.split_once(' ').filter(|(version, _)| version.starts_with("HTTP/")) {
-                    response.status = status.trim_end().to_owned();
+                    let code = status.split_ascii_whitespace().next().unwrap_or("0");
+                    // The Windows transport leaves BYOND's reason-text pointer unset.
+                    response.status = format!("{code} (null)");
                     response.headers.clear();
                     header_complete = false;
                 } else if line.is_empty() {
                     header_complete = !response.status.starts_with('1') && !response.status.is_empty();
                 } else if let Some((key, value)) = line.split_once(':') {
+                    if !key.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                        || b"!#$%&'*+-.^_`|~".contains(&byte))
+                    {
+                        invalid_headers = true;
+                        return false;
+                    }
                     response.headers.push((key.to_owned(), value.trim_ascii().to_owned()));
                 }
                 true
@@ -81,7 +138,10 @@ impl Response {
             // DreamDaemon can return headers received before a transfer fails.
             let _ = transfer.perform();
         }
-        (header_complete && header_bytes <= MAX_HEADER_BYTES && !exceeded_body).then_some(response)
+        if invalid_headers || !header_complete {
+            return Some(Self { status: "0 (null)".into(), ..Self::default() });
+        }
+        (header_bytes <= MAX_HEADER_BYTES && !exceeded_body).then_some(response)
     }
 }
 
@@ -163,8 +223,8 @@ impl Vm<'_> {
             return Ok(Val::null());
         }
         let url = self.string_of(address.data);
-        if !is_tgs_bridge_url(&url) {
-            self.diagnose(f, "world.Export currently supports only the loopback TGS HTTP bridge".into());
+        if !is_http_url(&url) {
+            self.diagnose(f, "world.Export URL protocol is not implemented".into());
             return Ok(Val::null());
         }
         if let Some(method) = argv.get(4).filter(|v| v.tag != 0) {
@@ -208,8 +268,8 @@ impl Vm<'_> {
         let lists = self.lists();
         let result = lists.create(Vec::new(), false);
         let text = |s: String| Val { tag: 0x06, data: self.alloc_string(s) };
-        lists.set_assoc(result, text("STATUS".into()), text(reply.status));
-        for (name, value) in reply.headers {
+        lists.set(result, text("STATUS".into()), text(reply.status));
+        for (name, value) in ordered_headers(reply.headers) {
             let key = text(name);
             let value = text(value);
             if let Some(previous) = lists.get(result, key) {
@@ -217,14 +277,14 @@ impl Vm<'_> {
                     lists.append(previous.data, &[value], &[]);
                 } else {
                     let duplicates = lists.create(vec![previous, value], false);
-                    lists.set_assoc(result, key, Val { tag: 0x28, data: duplicates });
+                    lists.set(result, key, Val { tag: 0x28, data: duplicates });
                 }
             } else {
-                lists.set_assoc(result, key, value);
+                lists.set(result, key, value);
             }
         }
         let content = self.http_exports.borrow_mut().keep_file(reply.body);
-        lists.set_assoc(result, text("CONTENT".into()), content);
+        lists.set(result, text("CONTENT".into()), content);
         Val { tag: 0x28, data: result }
     }
 }
@@ -232,15 +292,15 @@ impl Vm<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_tgs_bridge_url;
+    use super::is_http_url;
 
     #[test]
-    fn http_export_is_limited_to_the_loopback_tgs_bridge() {
-        assert!(is_tgs_bridge_url("http://127.0.0.1:5000/api/Bridge?data=hello"));
-        assert!(is_tgs_bridge_url("http://127.0.0.1:5000/Bridge?data=hello"));
-        assert!(!is_tgs_bridge_url("https://127.0.0.1:5000/api/Bridge?data=hello"));
-        assert!(!is_tgs_bridge_url("http://example.test:5000/api/Bridge?data=hello"));
-        assert!(!is_tgs_bridge_url("http://127.0.0.1:5000/other"));
-        assert!(!is_tgs_bridge_url("http://127.0.0.1:0/api/Bridge?data=hello"));
+    fn http_export_accepts_generic_http_addresses() {
+        assert!(is_http_url("http://127.0.0.1:5000/other"));
+        assert!(is_http_url("https://example.test/path?query=value"));
+        assert!(is_http_url("HTTP://localhost:5000/"));
+        assert!(!is_http_url("http://"));
+        assert!(!is_http_url("file:///private.txt"));
+        assert!(!is_http_url("ftp://example.test/file"));
     }
 }
