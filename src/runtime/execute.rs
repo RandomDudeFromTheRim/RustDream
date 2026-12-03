@@ -3270,7 +3270,7 @@ impl<'a> Vm<'a> {
                             if idx.tag == 0x06 {
                                 if let VarProxy::Obj(owner) = proxy {
                                     let cache = f.cache.replace(Val::object(owner));
-                                    self.ensure_vis_field(f, idx.data);
+                                    self.ensure_overlay_list(f, &Var::Field(idx.data));
                                     f.set_cache(cache);
                                 }
                                 out = match proxy {
@@ -6942,6 +6942,14 @@ impl<'a> Vm<'a> {
             return Ok(value);
         }
         self.ensure_overlay_list(f, var);
+        if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28 && f.cache_key.get().tag == 0x06 {
+            let proxy = f.vars_proxies.borrow().get(&f.cache.get().data).copied();
+            if let Some(VarProxy::Obj(owner)) = proxy {
+                let cache = f.cache.replace(Val::object(owner));
+                self.ensure_overlay_list(f, &Var::Field(f.cache_key.get().data));
+                f.set_cache(cache);
+            }
+        }
         if let Var::Field(id) = *var
             && id == f.parent_type_id
             && f.cache.get().tag == 0x29

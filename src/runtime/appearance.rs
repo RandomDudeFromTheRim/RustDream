@@ -310,9 +310,6 @@ impl AppearanceStore {
                 visit(value);
             }
         }
-        for &list in self.special.keys() {
-            visit(Val { tag: 0x28, data: list });
-        }
     }
 }
 
@@ -439,6 +436,8 @@ impl<'a> Vm<'a> {
                     self.new_overlay_list(f, target, id == ids.underlays, items)
                 };
                 Val { tag: 0x28, data: list }
+            } else if id == self.special_list_ids()[2] && !mutable && v.tag == 0x28 {
+                Val { tag: 0x28, data: self.new_verbs_list(target, self.lists().items(v.data)) }
             } else {
                 v
             };
@@ -467,6 +466,8 @@ impl<'a> Vm<'a> {
             let v = if (id == ids.overlays || id == ids.underlays) && v.tag == 0x28 {
                 let items = self.lists().items(v.data);
                 Val { tag: 0x28, data: self.new_overlay_list(f, image, id == ids.underlays, items) }
+            } else if id == self.special_list_ids()[2] && v.tag == 0x28 {
+                Val { tag: 0x28, data: self.new_verbs_list(image, self.lists().items(v.data)) }
             } else {
                 v
             };
@@ -740,15 +741,39 @@ impl<'a> Vm<'a> {
         items.into_iter().map(|item| self.overlay_appearance(f, item)).collect()
     }
 
-    /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
+    /// The owner's canonical live view, with replacement data converted first.
     fn new_overlay_list(&self, f: &Frame, owner: u32, under: bool, items: Vec<Val>) -> u32 {
-        let id = self.lists().create_pinned(Vec::new(), false);
-        self.appearances.borrow_mut().special.insert(id, (owner, under));
-        if !items.is_empty() {
-            let list = Val { tag: 0x28, data: self.lists().create_pinned(items, false) };
-            self.overlay_list_edit(f, id, OverlayOp::Add, list);
-        }
+        let items = items.into_iter().map(|value| self.overlay_appearance(f, value).0).collect();
+        let ids = self.appearance_var_ids();
+        let field = if under { ids.underlays } else { ids.overlays };
+        let existing = self.world.ref_counts.borrow().builtin_view(owner, field);
+        let id = existing.unwrap_or_else(|| {
+            let id = self.lists().create(Vec::new(), false);
+            self.world.ref_counts.borrow_mut().register_builtin_view(id, owner, field);
+            self.appearances.borrow_mut().special.insert(id, (owner, under));
+            id
+        });
+        self.lists().replace_items(id, items);
         id
+    }
+
+    /// Remove weak native caches before invalidating their public aliases. Vis
+    /// inverse entries need their own cleanup and must not release holder refs.
+    pub(crate) fn forget_visual_views(&self, owner: u32) {
+        let views = self.world.ref_counts.borrow_mut().take_builtin_views(owner);
+        if let Some(slot) = self.objects.borrow_mut().get_mut(owner as usize) {
+            for &(field, list) in &views {
+                if slot.fields.get(&field) == Some(&Val { tag: 0x28, data: list }) {
+                    slot.fields.remove_untracked(field);
+                }
+            }
+        }
+        self.vis_forget(owner);
+        for (_, list) in views {
+            self.appearances.borrow_mut().special.remove(&list);
+            self.verb_list_owners.borrow_mut().remove(&list);
+            if !self.lists().is_dead(list) { self.lists().kill(list); }
+        }
     }
 
     /// Network filter values without materializing a mutable DM list copy.
@@ -830,7 +855,7 @@ impl<'a> Vm<'a> {
         true
     }
 
-    /// `A.overlays = value` / `A.underlays = value`: a new list holding converted
+    /// `A.overlays = value` / `A.underlays = value`: replace the live view's converted
     /// copies of the items. Anything but a list (null, text, an atom) leaves the
     /// list empty (dd.exe). None when `var` is neither.
     pub(crate) fn overlay_assign(&self, f: &Frame, var: &Var, value: Val) -> Option<Val> {
@@ -839,6 +864,18 @@ impl<'a> Vm<'a> {
         let list = self.new_overlay_list(f, owner, under, items);
         self.overlay_owner_changed(f, owner);
         Some(Val { tag: 0x28, data: list })
+    }
+
+    fn new_verbs_list(&self, owner: u32, items: Vec<Val>) -> u32 {
+        let field = self.special_list_ids()[2];
+        let existing = self.world.ref_counts.borrow().builtin_view(owner, field);
+        let list = existing.unwrap_or_else(|| {
+            let list = self.lists().create(Vec::new(), false);
+            self.world.ref_counts.borrow_mut().register_builtin_view(list, owner, field);
+            list
+        });
+        self.lists().replace_items(list, items);
+        list
     }
 
     /// `Add`, `Insert`, `Remove`, `RemoveAll` and `Splice` on an overlays list convert
@@ -957,6 +994,18 @@ impl<'a> Vm<'a> {
             if !own {
                 let items = current.filter(|v| v.tag == 0x28).map(|v| f.list_keys(v.data)).unwrap_or_default();
                 let list = self.new_overlay_list(f, owner as u32, id == under, items);
+                if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
+                    slot.fields.insert(id, Val { tag: 0x28, data: list });
+                }
+            }
+            return;
+        }
+        if id == verbs && !self.is_mutable_appearance(f, Val::object(owner as u32)) {
+            let existing = self.world.ref_counts.borrow().builtin_view(owner as u32, id);
+            if existing.is_none() || current.is_none_or(|value| Some(value.data) != existing || value.tag != 0x28) {
+                let items = current.filter(|value| value.tag == 0x28)
+                    .map(|value| f.list_keys(value.data)).unwrap_or_default();
+                let list = self.new_verbs_list(owner as u32, items);
                 if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
                     slot.fields.insert(id, Val { tag: 0x28, data: list });
                 }

@@ -333,6 +333,9 @@ pub(crate) struct RefCounts {
     /// Synthetic backing lists represent owner-specific native view values.
     view_owners: std::collections::HashMap<u32, u32>,
     owner_views: std::collections::HashMap<u32, u32>,
+    /// Weak native field caches. Only this exact owner/field link is uncounted;
+    /// the same view in a user field or list is an owning reference.
+    builtin_views: std::collections::HashMap<u32, Vec<(u32, u32)>>,
 }
 
 impl RefCounts {
@@ -359,6 +362,24 @@ impl RefCounts {
     pub(crate) fn register_owned_view(&mut self, list: u32, owner: u32) {
         assert!(self.view_owners.insert(list, owner).is_none());
         self.pin_list(list);
+    }
+
+    pub(crate) fn builtin_view(&self, owner: u32, field: u32) -> Option<u32> {
+        self.builtin_views.get(&owner)?.iter().find(|&&(id, _)| id == field).map(|&(_, list)| list)
+    }
+
+    pub(crate) fn register_builtin_view(&mut self, list: u32, owner: u32, field: u32) {
+        assert!(self.builtin_view(owner, field).is_none());
+        self.register_owned_view(list, owner);
+        self.builtin_views.entry(owner).or_default().push((field, list));
+    }
+
+    pub(crate) fn is_builtin_view_field(&self, owner: u32, field: u32, value: Val) -> bool {
+        value.tag == 0x28 && self.builtin_view(owner, field) == Some(value.data)
+    }
+
+    pub(crate) fn take_builtin_views(&mut self, owner: u32) -> Vec<(u32, u32)> {
+        self.builtin_views.remove(&owner).unwrap_or_default()
     }
     fn grow_objects(&mut self, id: u32) {
         if self.objects.len() <= id as usize {
@@ -470,6 +491,7 @@ impl RefCounts {
             "datum_delete_started": self.datum_delete_started.len(),
             "view_alias_entries": self.view_owners.len(), "view_alias_capacity": self.view_owners.capacity(),
             "view_cache_entries": self.owner_views.len(), "view_cache_capacity": self.owner_views.capacity(),
+            "builtin_view_owners": self.builtin_views.len(),
             "proc_exit_threshold": exit_settle_threshold(),
         })
     }
@@ -585,16 +607,28 @@ pub(crate) fn activate(counts: &RefCell<RefCounts>) {
 }
 
 pub(crate) fn track_replace(old: Option<Val>, new: Option<Val>) {
+    track_replace_at(None, old, new);
+}
+
+pub(crate) fn track_field_replace(owner: u32, field: u32, old: Option<Val>, new: Option<Val>) {
+    track_replace_at(Some((owner, field)), old, new);
+}
+
+fn track_replace_at(field: Option<(u32, u32)>, old: Option<Val>, new: Option<Val>) {
     ACTIVE_COUNTS.with(|active| {
         let Some(counts) = *active.borrow() else { return };
         // SAFETY: the world outlives every VM operation and only the VM thread
         // mutates the counter table.
         let counts = unsafe { &*counts };
         if let Ok(mut counts) = counts.try_borrow_mut() {
-            if let Some(old) = old {
+            if let Some(old) = old
+                && !field.is_some_and(|(owner, field)| counts.is_builtin_view_field(owner, field, old))
+            {
                 counts.remove(old);
             }
-            if let Some(new) = new {
+            if let Some(new) = new
+                && !field.is_some_and(|(owner, field)| counts.is_builtin_view_field(owner, field, new))
+            {
                 counts.add(new);
             }
         } else if track_debug() && TRACK_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
@@ -935,6 +969,10 @@ impl Walk<'_, '_> {
 
     fn reach(&mut self, v: Val) {
         let v = self.vm.world.ref_counts.borrow().owner_value(v);
+        self.reach_raw(v);
+    }
+
+    fn reach_raw(&mut self, v: Val) {
         match v.tag {
             0x29 => {
                 if let Some(seen) = self.seen_objects.get_mut(v.data as usize) && !*seen {
@@ -988,8 +1026,22 @@ impl Walk<'_, '_> {
                         continue;
                     }
                     charge!();
+                    if vm.world.ref_counts.borrow().is_builtin_view_field(v.data, id, value) {
+                        // Reach the native backing's children without inventing
+                        // an owner -> own-view reference in the count audit.
+                        self.reach_raw(value);
+                        continue;
+                    }
                     count(value);
                     self.reach(value);
+                }
+                if let Some(views) = vm.world.ref_counts.borrow().builtin_views.get(&v.data) {
+                    // Inverse vis operations can create a native relation
+                    // before its owner's DM field has ever been read.
+                    for &(_, list) in views {
+                        charge!();
+                        self.reach_raw(Val { tag: 0x28, data: list });
+                    }
                 }
                 if matches!(kind, 0x08 | 0x09)
                     && slot.fields.get(&loc_id).is_some_and(|loc| loc.tag == 0x29)
@@ -2204,6 +2256,38 @@ mod tests {
         assert!(counts.owner_views.is_empty());
         assert!(counts.view_owners.is_empty());
         assert!(counts.pinned.is_empty());
+    }
+
+    #[test]
+    fn builtin_view_cache_is_weak_but_user_field_aliases_own_the_owner() {
+        let counts = RefCell::new(RefCounts::default());
+        let previous = ACTIVE_COUNTS.with(|active| active.replace(Some(&counts as *const _)));
+        let view = Val { tag: 0x28, data: 41 };
+        counts.borrow_mut().register_builtin_view(41, 7, 100);
+        let mut fields = crate::runtime::state::Fields::default();
+        fields.set_owner(7);
+        fields.insert(100, view);
+        assert_eq!(counts.borrow().object(7), 0);
+        assert_eq!(counts.borrow().list(41), 0);
+        // An ordinary field holding its own view is a real DM self-cycle.
+        fields.insert(101, view);
+        assert_eq!(counts.borrow().object(7), 1);
+        assert_eq!(counts.borrow().list(41), 1);
+        // The same builtin field name on another object is also an owning edge.
+        let mut other = crate::runtime::state::Fields::default();
+        other.set_owner(8);
+        other.insert(100, view);
+        assert_eq!(counts.borrow().object(7), 2);
+        other.clear();
+        fields.clear();
+        assert_eq!(counts.borrow().object(7), 0);
+        assert_eq!(counts.borrow().list(41), 0);
+        assert_eq!(counts.borrow_mut().take_builtin_views(7), vec![(100, 41)]);
+        counts.borrow_mut().forget_dead_list(41);
+        assert!(counts.borrow().builtin_views.is_empty());
+        assert!(counts.borrow().view_owners.is_empty());
+        assert!(counts.borrow().pinned.is_empty());
+        ACTIVE_COUNTS.with(|active| { active.replace(previous); });
     }
 
     #[test]

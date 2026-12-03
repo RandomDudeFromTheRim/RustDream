@@ -36,27 +36,34 @@ do not infer it from the direct-view rules. Native comparisons are required.
 the direct view tags must also be checked per owner and alias path before using
 these findings as a reclamation-completeness claim.
 
-## Confirmed runtime blocker
+## Runtime correction and validation
 
-`tests/probes_pending/viewroots` is a six-case live DD reduction outside the green
-suite. Five cases fail: a returned obj overlays/underlays/verbs/vis view keeps its
-owner alive on DD, but RustDream destroys the owner at the getter's exit. The
-filters negative control passes: its separate record does not retain the owner.
-Vis aliases additionally become non-lists here after the premature owner deletion.
+The original six-case reduction exposed five premature owner destructions.
+`tests/probes_diff/viewroots` now has 21 live-DD comparisons: 20 pass and one is
+the matching native error for direct assignment to atom.verbs. Native getters
+retain obj/mob/image owners through externally held direct views. Filters remain
+independent and do not retain the owner.
 
-This agrees with code: owner normalization is registered for vars/contents,
-whereas visual getters return field/backing list IDs. Overlay backing lists are
-stored in owner fields and pinned, with separate owner lookup metadata. Simply
-normalizing those existing IDs would count the owner's own backing link as an
-extra owner reference and create a permanent cycle.
+Each runtime visual view has one canonical list ID bound to its owner and field.
+External aliases normalize to the owner's counted identity. The exact builtin
+field cache link is weak; storing that same view in a user field or ordinary list
+still counts it, including a genuine user-created self-cycle. The reachability
+walker traverses the native backing's children without inventing a self-reference.
+Inverse vis operations can create backing data before a field read, so those
+backings are also reached from the owner's native-view registry.
 
-The next fix needs a distinct external view value bound to (owner, view kind),
-with a weak identity cache and separate internal backing storage. Reads and list
-methods must resolve the owner's current data, including after replacement;
-native API conversion must preserve the correct view kind. Completed owner
-destruction must invalidate aliases and release their metadata without retargeting
-stale values to another object. Test explicit deletion per kind before choosing
-its behavior. Keep the independently counted filter record separate.
+Overlays/underlays replacements mutate the canonical backing after capturing and
+converting the source, preserving held aliases and self-assignment. The former
+pinned temporary input list is gone. Completed owner deletion removes cache
+fields, releases relation data, unregisters views/pins and makes tested aliases
+null (isnull=1, islist=0, length=0). Verbs remain read-only as a property; their
+live view supports the tested mutations. Native API type-tag conversion is a
+separate remaining coverage gap, not established by these DM-only checks.
 
-Do not enable default large-world reclamation while these five lifetime checks
-fail. Pinning every backing list is not a substitute for native view ownership.
+Offline disabled/enabled/guarded checks exceed 210,000 slots. Enabled modes
+preserve five view-only owners, then reclaim all 261 visual objects and all 1,305
+view entries after the last aliases end. A separate bounded boot fixture creates
+the large heap in world.New, returns, then exercises the same lifecycle at tick 1;
+both enabled modes finish tick 4 with zero pins/view-owner entries. These tests
+do not establish production or hours-long memory stability, and the large-world
+default gate remains unchanged.

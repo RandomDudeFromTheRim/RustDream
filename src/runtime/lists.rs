@@ -384,6 +384,7 @@ impl Lists<'_> {
     }
 
     /// A list owned by an engine store rather than a DM slot.
+    #[cfg(test)]
     pub(crate) fn create_pinned(&self, items: Vec<Val>, alist: bool) -> u32 {
         let id = self.create(items, alist);
         super::refcount::pin_list(id);

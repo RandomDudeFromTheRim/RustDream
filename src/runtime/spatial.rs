@@ -376,7 +376,7 @@ impl Vm<'_> {
             self.lists().kill(view);
         }
         super::filters::forget_cached_object(self.world.filter_epoch.get(), id);
-        self.vis_forget(id);
+        self.forget_visual_views(id);
         self.regex_store.remove(id);
         self.database_store.forget(id);
         self.builtin_types.borrow_mut().remove(&id);

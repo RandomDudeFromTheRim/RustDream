@@ -2080,15 +2080,15 @@ impl Fields {
 
     pub(crate) fn set_owner(&mut self, owner: u32) {
         let previous = self.owner();
-        let values: Vec<Val> = self.entries().map(|(_, value)| value).collect();
+        let values: Vec<(u32, Val)> = self.entries().collect();
         match self {
             Fields::Inline { owner: current, .. } | Fields::Dense { owner: current, .. } => {
                 *current = owner;
             }
         }
         if previous == u32::MAX && owner != u32::MAX {
-            for value in values {
-                super::refcount::track_add(value);
+            for (field, value) in values {
+                super::refcount::track_field_replace(owner, field, None, Some(value));
             }
         }
     }
@@ -2097,7 +2097,7 @@ impl Fields {
         let owner = self.owner();
         let old = self.insert_inner(id, value);
         if owner != u32::MAX {
-            super::refcount::track_replace(old, Some(value));
+            super::refcount::track_field_replace(owner, id, old, Some(value));
         }
         old
     }
@@ -2106,6 +2106,25 @@ impl Fields {
     /// special case: it is the map's area link, not a DM reference to the area.
     pub(crate) fn insert_untracked(&mut self, id: u32, value: Val) -> Option<Val> {
         self.insert_inner(id, value)
+    }
+
+    /// Remove an already-unowned native cache link before its backing dies.
+    pub(crate) fn remove_untracked(&mut self, id: u32) {
+        match self {
+            Fields::Inline { ids, values, len, .. } => {
+                if let Ok(at) = Self::inline_pos(ids, *len as usize, id) {
+                    ids.copy_within(at + 1..*len as usize, at);
+                    values.copy_within(at + 1..*len as usize, at);
+                    *len -= 1;
+                    values[*len as usize] = Val::null();
+                }
+            }
+            Fields::Dense { entries, .. } => {
+                if let Ok(at) = entries.binary_search_by_key(&id, |(key, _)| *key) {
+                    entries.remove(at);
+                }
+            }
+        }
     }
 
     fn insert_inner(&mut self, id: u32, value: Val) -> Option<Val> {
@@ -2148,9 +2167,9 @@ impl Fields {
     pub(crate) fn clear(&mut self) {
         let owner = self.owner();
         if owner != u32::MAX {
-            let values: Vec<Val> = self.entries().map(|(_, value)| value).collect();
-            for value in values {
-                super::refcount::track_remove(value);
+            let values: Vec<(u32, Val)> = self.entries().collect();
+            for (field, value) in values {
+                super::refcount::track_field_replace(owner, field, Some(value), None);
             }
         }
         match self {
