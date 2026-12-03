@@ -836,6 +836,7 @@ impl<'a> Vm<'a> {
             }
         });
         self.pending.borrow_mut().push(TaskState {
+            http_export: None,
             frames: vec![Cont {
                 words: words.to_vec(),
                 pc,

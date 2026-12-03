@@ -1334,6 +1334,24 @@ impl<'a> Vm<'a> {
         self.for_each_root_value(&mut visit) && complete
     }
 
+    pub(super) fn sweep_export_files(&self) {
+        let Some(mut walk) = self.walk() else { return };
+        let mut files = std::collections::HashSet::new();
+        let mut seed = |v| {
+            if super::http_export::is_export_file(v) { files.insert(v.data); }
+            walk.reach(v);
+        };
+        if !self.for_each_audit_root_value(&mut seed) { return; }
+        self.for_each_class_default_value(&mut seed);
+        let Ok(appearances) = self.appearances.try_borrow() else { return };
+        appearances.for_each_value(&mut seed);
+        drop(appearances);
+        if !walk.run(|v| {
+            if super::http_export::is_export_file(v) { files.insert(v.data); }
+        }) { return; }
+        self.http_exports.borrow_mut().retain_files(&files);
+    }
+
     fn walk(&self) -> Option<Walk<'_, 'a>> {
         let objects = self.objects.try_borrow().ok()?;
         let lists = self.dmlists.try_borrow().ok()?;

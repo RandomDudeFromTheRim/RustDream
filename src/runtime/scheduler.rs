@@ -425,9 +425,12 @@ impl<'a> Vm<'a> {
     /// Resume a suspended call chain from the innermost frame outward. `frames[0]` is the
     /// deepest proc; each finishing frame's value is delivered to its caller's continuation.
     pub(crate) fn resume_chain(&self, frames: Vec<Cont>) {
+        self.resume_chain_with(frames, None);
+    }
+
+    pub(super) fn resume_chain_with(&self, frames: Vec<Cont>, mut value: Option<Val>) {
         let mut frames = frames;
         let hook = frames.last().and_then(|c| c.hook);
-        let mut value: Option<Val> = None;
         let mut k = 0;
         while k < frames.len() {
             // A sleeping proc whose src was deleted ends when it would resume
@@ -591,6 +594,7 @@ impl<'a> Vm<'a> {
         let _stage = crate::profiler::stage("VM drain");
         self.finish_headless_shutdown();
         self.byondapi_pump();
+        self.pump_http_exports();
         let now = self.now.get();
         for _ in 0..50_000 {
             let next = {
