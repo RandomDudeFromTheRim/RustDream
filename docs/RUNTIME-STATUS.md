@@ -1,5 +1,47 @@
 # Runtime status (START HERE)
 
+## Container release and indexed roots, 2026-12-03
+
+Pop and proc exit now release values before the caller continues, including above
+200,000 slots. ListGet/ListSet use native A/B ownership; reentrant indexed writes
+retain their RHS through world.Error. Ordinary association keys borrow the vector
+entry. Native alist-destruction and failed-index retains are recorded explicitly.
+Nested list destruction is synchronous and depth first, preserving unreleased
+siblings through Del callbacks. Native list calls settle their released values
+before returning. mob.group aliases retain their mob and invalidate on deletion.
+
+Iterator snapshots share immutable storage and a lazily built membership index.
+A weak reverse view index handles alias normalization at query time. This removes
+the per-query full scan of large map iterators without freezing view ownership.
+
+Release build PASS; release units **352 PASS, 4 ignored**. Differential:
+**checks=2694 PASS=2631 FAIL=0 N-A=63 OTHER=0**. OpenDream **476 PASS**,
+NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. The 19 new ordinary-world ownership
+checks are promoted; five opt-in largeexit checks also match fresh DD oracles.
+Six offline large-world modes, two post-boot modes and seven root-report modes
+pass, including zero pending release work and cleaned visual-view registries.
+
+The collection-enabled full-game validation used the same target/flags as the
+previous gated reference, with a 300-second wall guard. It advanced to tick 2202
+and reached area LateInitialize/power propagation, then exited with the expected
+wall-guard code 75 after 306 seconds. RSS was about 1.93 GiB at the guard, with
+12 planes / 780,300 cells. Four runtime lines are existing profiler warnings;
+this is not MC completion. Native-root time fell from the earlier 71 us/query
+sample to 3 us/query in this run; ordinary root scans averaged 8 us/query.
+These are diagnostic runs with differing generated content, not a controlled
+performance comparison.
+
+The next audit run kept the 600-second wall ceiling but reached its configured
+3000-tick MC limit after 422 seconds: **135/136 entered subsystems initialized**,
+with air.setup_allturfs suspended in stoplag. Source confirms CHECK_TICK yields
+inside its finite turf setup/comparison loops. It ended with ten events across
+two profiler-warning fingerprints, no reagent errors, RSS **2.35 GiB**, 247,095
+dead objects and 2,079,772 dead lists at the last memory sample. Pending releases,
+deferred candidates and recorded native retains were all zero there. This is
+not MC completion. The next watched run keeps the same 600-second wall ceiling
+and gives the conditional MC driver a 10,000-tick timeout; collection remains
+opt-in until it completes. Authentication is proceeding in parallel as requested.
+
 ## Visual-view ownership and bounded post-boot collection, 2026-12-03
 
 Direct overlays/underlays/verbs/vis views retain their owner without turning the

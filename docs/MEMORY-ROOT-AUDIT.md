@@ -2,8 +2,8 @@
 
 Status: in progress, 2026-12-03. This is an ownership inventory and evidence log,
 not a claim that large-world reclamation is safe or long-round memory is bounded.
-The large-world collapse gate stays disabled by default. No production server was
-started for this audit.
+The large-world collapse gate stays disabled by default. Headless full-game boots
+are recorded below; no network listener was opened for the memory validation.
 
 ## Completion goal and next task
 
@@ -14,10 +14,10 @@ with live-state preservation and payload/metadata accounting. Enable the normal
 large-world path only after these checks pass; keep the diagnostic guard available.
 Commit and push the completed changes.
 
-Immediately afterward, implement DreamDaemon-backed player authentication:
-certification success must be bound to the exact RustDream client session.
-Unverified names or matching IP addresses are not authentication. This follows
-the memory completion gate, rather than competing with it.
+DreamDaemon-backed player authentication is now proceeding in parallel at the
+user's explicit request (2026-12-03). Certification success must be bound to the
+exact RustDream client session. Unverified names or matching IP addresses are
+not authentication. This does not relax the memory completion gate.
 
 ## Ownership model
 
@@ -421,3 +421,42 @@ attribute the remaining GiBs or promise a reduction without those measurements.
 
 The former standalone vars mismatch is resolved and has automated coverage.
 Root completeness and long-round stability remain unproven; the audit goal is active.
+
+## Container-release checkpoint, 2026-12-03
+
+Commits f49c0c2 and e22fc96 correct indexed operand lifetimes, ordinary association
+key counts, synchronous nested releases, the native list-call release boundary
+and mob.group ownership. Pending detached payloads retain their existing edges
+until their turn; nested callbacks cannot consume an outer destructor's siblings.
+The independent walker includes these detached edges and native retained Values.
+Reports separate pending_list_releases from retained_native_values.
+
+BYOND 516 itself retains keys when an alist is destroyed and retains the popped
+RHS when an indexed setter throws. These are source-reviewed and oracle-tested;
+the runtime tracks them explicitly, and explicit deletion invalidates the records.
+Cut/Remove release alist keys normally. Do not remove these native retains merely
+to improve a memory number.
+
+Validation: 352 release units, 2631 differential passes / zero failures, 476
+OpenDream passes. All 24 focused new DD checks pass (19 promoted, five opt-in
+large-world checks). Six offline, two post-boot and seven report modes pass.
+The 300-second full-game run reclaimed 1,631,077 objects/lists cumulatively by its
+last settle sample and reached area LateInitialize at tick 2202; the wall guard
+stopped it before MC returned. RSS was 1.93 GiB with 12 z planes. Its four runtime
+lines were profiler warnings, not a new game error class. This does not close
+the production gate; a watched completion run is still required.
+
+Remaining direct-view parity includes client screen/images link ownership and
+world/global proxy count semantics. Client objects are excluded from automatic
+zero-count deletion, so the former is also an explicit-disconnection cleanup
+question; these cases must not be described as already verified. Stable-ID
+tables still retain their historical high-water storage after payload collection.
+
+The subsequent 600-second-ceiling run ended at the separate 3000-tick MC timeout,
+422 seconds, in air.setup_allturfs -> stoplag. Of 136 entered subsystems, 135 had
+initialized; it did not fail a frame or trigger the memory guard. Last memory
+sample: 247,095 dead object slots, 2,079,772 dead lists, RSS 2.35 GiB, zero pending
+list releases/deferred candidates/native-retain records. Ten errors collapse to
+two existing profiler-warning fingerprints. A new conditional-MC run retains
+the 600-second wall ceiling with a larger tick timeout because the source loop
+legitimately yields on CHECK_TICK; it is not being declared successful early.
