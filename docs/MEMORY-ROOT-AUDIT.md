@@ -1,9 +1,10 @@
 # Engine ownership audit
 
-Status: in progress, 2026-12-03. This is an ownership inventory and evidence log,
-not a claim that large-world reclamation is safe or long-round memory is bounded.
-The large-world collapse gate stays disabled by default. Headless full-game boots
-are recorded below; no network listener was opened for the memory validation.
+Status: the bounded large-world post-boot completion gate passed, 2026-12-03.
+Zero-count payload reclamation is enabled by default, with a diagnostic opt-out.
+This remains an ownership inventory and evidence log, not a claim that hours-long
+memory is bounded or every native-view parity gap is closed. Headless full-game
+boots are recorded below; no listener was opened for the memory validation.
 
 ## Completion goal and next task
 
@@ -460,3 +461,35 @@ list releases/deferred candidates/native-retain records. Ten errors collapse to
 two existing profiler-warning fingerprints. A new conditional-MC run retains
 the 600-second wall ceiling with a larger tick timeout because the source loop
 legitimately yields on CHECK_TICK; it is not being declared successful early.
+
+## Full-game completion and default path
+
+The larger conditional-MC timeout completed, rather than merely reaching a fixed
+tick: MC tick3302, 455.365 seconds, normal exit after tick3307. The source-reviewed
+air turf loops finished. All140 audited subsystems initialized; there were zero
+reagent errors and nine events in three existing fingerprints (profiler8,
+blocked shell1). Post-MC audit recorded25 subsystem fire entries, lasttick3305.
+The master_ready sample used2,592,542,720 bytes RSS and2,884,444,160 private bytes;
+the last detailed sample contained264,177 dead objects and2,375,693 dead lists,
+with no queued/deferred/pending release work or native-retain records.
+No listener was opened.
+
+The normal large-world path is now enabled. Explicit COLLAPSE=0 and dry-run/guard
+diagnostics remain. Default-mode regressions compare identical payload and
+retained-alias assertions against explicit enablement and the independent guard:
+eight offline modes, three bounded post-boot modes and seven report modes pass.
+The combined release has357 passing units (four ignored),2636 differential passes
+(zero failures,63 N/A), and a normal default-mode Runtime Station completion at
+tick560 /77.626seconds. Five largeexit checks are promoted to the ordinary suite.
+
+The gate concerns release safety and payload/metadata cleanup after boot.
+Dense historical ID storage, client/world view parity noted above, large active
+appearance graphs and long-round churn remain follow-up work. The observed full
+boot is slower than the earlier gated reference; generated content and release
+behavior differ, so no controlled performance ratio is claimed. Native-root
+indexing reduced its measured scan component, but ordinary root scans still cost
+time and must be profiled before promising a faster collection-enabled boot.
+
+DD-backed account implementation proceeded in parallel and passed native local
+stock-client handoff/reconnect and unsigned-guest checks. Remote-WAN acceptance
+is not established; see tools/dd_auth/README.md.

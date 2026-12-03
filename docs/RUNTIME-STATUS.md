@@ -1,5 +1,44 @@
 # Runtime status (START HERE)
 
+## Large-world collection enabled; DD account certification, 2026-12-03
+
+Large-world zero-count payload reclamation is now enabled by default.
+`RUSTYOND_REFCOUNT_COLLAPSE=0` remains a diagnostic opt-out above 200,000 slots;
+the independent guard/report modes remain available. IDs and reserved tables
+still keep their historical high-water storage: this does not prove bounded
+memory across hours-long rounds or eliminate every retention policy.
+
+The full-game validation completed MC at **tick 3302 / 455.365 seconds** and
+exited normally after tick 3307. **140/140 audited subsystems initialized**;
+reagent errors were **0**. Its nine events were eight profiler warnings across
+two fingerprints plus the existing blocked-shell error. Twenty-five subsystem
+fire entries occurred in the post-MC window, last at tick 3305. At master_ready,
+RSS was **2,592,542,720 bytes (2.41 GiB)** and private commit 2,884,444,160 bytes.
+The last detailed memory sample recorded 264,177 dead objects, 2,375,693 dead
+lists and zero queued/deferred/pending releases or native-retain records.
+Validation used the intentional 4096 MiB / 600-second override; it did not raise
+the ordinary guard defaults. Collection adds substantial root-scan work: this
+is a correctness/memory milestone, not a boot-speed improvement.
+
+The combined release passes **357 unit tests, 4 ignored**, and differential
+**checks=2699 PASS=2636 FAIL=0 N-A=63 OTHER=0**. All 24 new ownership checks are in
+the ordinary harness, including the five large-world cases. Eight offline
+large-world modes, three post-boot modes (default/enabled/guarded), seven bounded
+root-report modes and three watchdog tests pass. The combined default-mode
+Runtime Station boot also completes: MC tick 560 / 77.626 seconds, normal exit.
+The earlier release-boundary OpenDream run remains 476 PASS, NA_ORACLE=1,
+SKIP_COMPILE=47, SKIP_FLAG=169.
+
+Account certification is implemented in commit 815a752. `--dd-auth` uses a
+dedicated private native DD oracle, requires a live hub challenge and a
+post-rekey proof from the same public client socket before VM login. Stock
+DreamSeeker integration passes two signed-in logins/reconnects plus an unsigned
+guest on the same server. Without a verifier, claimed names remain unverified
+Guest identities. The VM receives the original TCP peer and trusted native
+key/CID/membership metadata. See [setup](../tools/dd_auth/README.md).
+An independent WAN peer, Steam/web clients and cached-only certification remain
+unverified/unsupported; local integration is not a WAN acceptance claim.
+
 ## Container release and indexed roots, 2026-12-03
 
 Pop and proc exit now release values before the caller continues, including above
