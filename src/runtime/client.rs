@@ -721,6 +721,7 @@ impl<'a> Vm<'a> {
             slot.fields = Default::default();
         }
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
+        self.client_member_days.borrow_mut().remove(&client.data);
     }
 
     /// Disconnect a client from its mob, calling the mob's `Logout()` while the
@@ -772,6 +773,7 @@ impl<'a> Vm<'a> {
             slot.fields = Default::default();
         }
         self.vm_clients.borrow_mut().retain(|&id| id != client);
+        self.client_member_days.borrow_mut().remove(&client);
     }
 
     fn call_mob_logout(&self, mob: Val, depth: usize) {

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use super::appearance::{referenced_appids, wide_verb_ids, AppearanceRecord};
 use super::bytes::{le32, Writer};
 use super::cipher::{decrypt_body, encrypt_body};
+use super::dd_auth::{self, Oracle, Stage};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
-use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
+use super::handshake::{login_key, make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::images::WireImage;
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bundle, BundleFile};
@@ -391,6 +392,8 @@ pub struct ClientLogin {
     pub connection: u64,
     /// `client.key`: the account key, or `Guest-<computer id>` for a guest.
     pub key: String,
+    /// DreamDaemon's membership result for a hub-certified account.
+    pub member_days: Option<i32>,
     pub addr: SocketAddr,
     pub build: u32,
     /// `client.computer_id`, decimal, from the login credential.
@@ -402,6 +405,8 @@ pub struct ClientLogin {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
+    /// Private DreamDaemon listener serving the RustDream auth oracle.
+    pub dd_auth: Option<SocketAddr>,
     /// Server protocol major version reported in the handshake reply.
     pub version: u32,
     /// FormatFlags word in the 0x003b config frame.
@@ -432,6 +437,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:4000".parse().unwrap(),
+            dd_auth: None,
             version: 516,
             world_flags: 0x2100,
             skin: String::new(),
@@ -456,7 +462,10 @@ impl Default for ServerConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Handshake,
+    AwaitingOracleHandshake,
     AwaitingLogin,
+    AwaitingCertification,
+    ConfirmingCertification,
     Active,
 }
 
@@ -483,6 +492,8 @@ struct Client {
     skin_sent: bool,
     phase: Phase,
     key: Option<u32>,
+    oracle: Option<Oracle>,
+    cert_proof: Option<(u32, Instant, dd_auth::Identity)>,
     seq: u16,
     /// How many entries of the resource list (static, then dynamic, in
     /// ordinal order) this connection has been sent. A `0x000e` appends to the
@@ -661,6 +672,8 @@ impl Client {
             skin_sent: false,
             phase: Phase::Handshake,
             key: None,
+            oracle: None,
+            cert_proof: None,
             seq: 1,
             res_sent: 0,
             res_listed: false,
@@ -1425,6 +1438,12 @@ impl Client {
         }
     }
 
+    fn queue_oracle_frame(&mut self, frame: &Frame) -> Result<(), &'static str> {
+        let data = encode_frame(frame.typ, &frame.payload).ok_or("oversized DD auth response")?;
+        self.out.extend_from_slice(&data);
+        Ok(())
+    }
+
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
         while !self.out.is_empty() {
@@ -2180,6 +2199,9 @@ fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
 
 impl Server {
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
+        if config.dd_auth.is_some_and(|addr| !addr.is_ipv4() || !addr.ip().is_loopback() || addr.port() == 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "DD auth must use a private IPv4 loopback endpoint"));
+        }
         let listener = TcpListener::bind(config.listen)?;
         listener.set_nonblocking(true)?;
         let mut resource_ordinals = HashMap::new();
@@ -4848,7 +4870,7 @@ impl Server {
                     }
                     Ok(n) => {
                         client.last_input_at = Instant::now();
-                        if wire_log_enabled() {
+                        if wire_log_enabled() && client.phase == Phase::Active {
                             eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
                         }
                         client.reader.feed(&buf[..n]);
@@ -4894,10 +4916,29 @@ impl Server {
                 let err = self.handle_frame(i, seq, f);
                 if let Err(e) = err {
                     self.clients[i].log(format!("!! handle error: {e}"));
+                    if matches!(self.clients[i].phase, Phase::AwaitingOracleHandshake | Phase::AwaitingCertification | Phase::ConfirmingCertification) {
+                        eprintln!("[net] DD auth client exchange failed for connection {} ({e})", self.clients[i].conn_id);
+                    }
                     if !closed.contains(&i) {
                         closed.push(i);
                     }
                     break;
+                }
+            }
+        }
+
+        for i in 0..self.clients.len() {
+            if self.clients[i].cert_proof.as_ref().is_some_and(|(_, sent, _)| sent.elapsed() >= Duration::from_secs(8)) {
+                eprintln!("[net] DD auth client confirmation timed out for connection {}", self.clients[i].conn_id);
+                closed.push(i);
+            }
+            if !closed.contains(&i) && self.clients[i].oracle.is_some() {
+                match self.poll_oracle(i) {
+                    Ok(progress) => had_work |= progress,
+                    Err(error) => {
+                        eprintln!("[net] DD auth failed for connection {} ({error})", self.clients[i].conn_id);
+                        closed.push(i);
+                    }
                 }
             }
         }
@@ -5023,7 +5064,7 @@ impl Server {
             return Ok(());
         }
 
-        // All other bodies are encrypted with K_login.
+        // All other bodies are encrypted with the current transport key.
         let key = self.clients[idx].key.ok_or("no session key")?;
         let plain = decrypt_body(&f.payload, key).map_err(|_| "bad body checksum".to_string())?;
         if typ == C2S_CONNECTION_TEST {
@@ -5039,7 +5080,32 @@ impl Server {
             if typ != C2S_LOGIN {
                 return Err(format!("expected 0x1a login, got 0x{typ:04x}"));
             }
-            self.on_login(idx, &plain);
+            return self.on_login(idx, seq, f, &plain);
+        }
+        if self.clients[idx].phase == Phase::AwaitingCertification {
+            let oracle = self.clients[idx].oracle.as_mut().ok_or("missing DD auth connection")?;
+            if typ == C2S_KEEPALIVE {
+                return Ok(());
+            }
+            if !matches!(oracle.stage, Stage::Answer) || typ != C2S_CERT_ANSWER
+                || plain.len() != 5 || plain[0] != 0
+            {
+                return Err("expected fresh hub certificate answer".into());
+            }
+            oracle.send(Some(seq), f)?;
+            oracle.stage = Stage::Ack { next_seq: dd_auth::next_sequence(seq) };
+            return Ok(());
+        }
+        if self.clients[idx].phase == Phase::ConfirmingCertification {
+            let c = &mut self.clients[idx];
+            if typ == C2S_KEEPALIVE {
+                return Ok(());
+            }
+            let (nonce, _, identity) = c.cert_proof.take().ok_or("missing DD auth client confirmation")?;
+            if typ != C2S_MEASURE_TEXT || plain.len() != 8 || le32(&plain[4..]) != Some(nonce) {
+                return Err("invalid DD auth client confirmation".into());
+            }
+            self.finish_login(idx, identity.key, identity.computer_id, Some(identity.member_days));
             return Ok(());
         }
 
@@ -5071,11 +5137,20 @@ impl Server {
         }
         let base = session_key(&hs);
         let seq = if seq != 0 { seq } else { hs.first_seq().max(1) };
+        if let Some(addr) = self.config.dd_auth {
+            let mut oracle = Oracle::connect(addr, base).map_err(|_| "DD auth backend unavailable")?;
+            oracle.send(None, Frame::new(C2S_HANDSHAKE, body.to_owned()))?;
+            let c = &mut self.clients[idx];
+            c.phase = Phase::AwaitingOracleHandshake;
+            c.reader.set_mode(C2sMode::Sequenced);
+            c.build = hs.build();
+            c.seq = seq;
+            c.oracle = Some(oracle);
+            return Ok(());
+        }
         self.establish_key(idx, &hs, seq);
-        let key = self.clients[idx].key.unwrap();
         self.clients[idx].log(format!(
-            "handshake proto={} build={} seq={} base={:08x} key={:08x}",
-            hs.proto, hs.build(), seq, base, key
+            "handshake proto={} build={} seq={}", hs.proto, hs.build(), seq
         ));
         Ok(())
     }
@@ -5102,33 +5177,101 @@ impl Server {
         c.phase = Phase::AwaitingLogin;
     }
 
-    fn on_login(&mut self, idx: usize, body: &[u8]) {
+    fn on_login(&mut self, idx: usize, seq: u16, frame: Frame, body: &[u8]) -> Result<(), String> {
         let login = parse_login(body, &self.config.login_domain_key);
+        let c = &mut self.clients[idx];
+        c.login_topic = login.topic;
+        if let Some(oracle) = c.oracle.as_mut()
+            && login.account_key.is_some()
+        {
+            oracle.send(Some(seq), frame)?;
+            oracle.stage = Stage::Challenge;
+            c.phase = Phase::AwaitingCertification;
+            return Ok(());
+        }
+        if !login.guest_check && login.account_key.is_none() {
+            c.log("guest login credential has no valid guest check");
+        }
+        c.oracle = None;
+        let computer_id = login.computer_id.to_string();
+        let key = format!("Guest-{computer_id}");
+        self.finish_login(idx, key, computer_id, None);
+        Ok(())
+    }
+
+    fn poll_oracle(&mut self, idx: usize) -> Result<bool, String> {
+        let mut oracle = self.clients[idx].oracle.take().ok_or("missing DD auth connection")?;
+        let mut processed = false;
+        while let Some(frame) = oracle.poll()? {
+            processed = true;
+            let c = &mut self.clients[idx];
+            match oracle.stage {
+                Stage::Handshake { base } if frame.typ == S2C_HANDSHAKE => {
+                    let mut reply = decrypt_body(&frame.payload, base).map_err(|_| "invalid DD auth handshake")?;
+                    let nonce = reply.get(11..).filter(|nonce| !nonce.is_empty() && nonce.len() % 4 == 0)
+                        .ok_or("invalid DD auth handshake nonce")?;
+                    c.key = Some(login_key(base, nonce));
+                    reply[10] = if wide_verb_ids() { 3 } else { 1 };
+                    c.send_raw_frame(S2C_HANDSHAKE, encrypt_body(&reply, base));
+                    c.phase = Phase::AwaitingLogin;
+                    oracle.stage = Stage::Login;
+                }
+                Stage::Challenge if frame.typ == dd_auth::CERT_CHALLENGE => {
+                    let key = c.key.ok_or("missing DD auth transport key")?;
+                    let body = decrypt_body(&frame.payload, key).map_err(|_| "invalid DD auth challenge")?;
+                    if body != [0] {
+                        return Err("DD auth requires live hub verification".into());
+                    }
+                    c.queue_oracle_frame(&frame)?;
+                    oracle.stage = Stage::Answer;
+                }
+                Stage::Ack { next_seq } if frame.typ == dd_auth::CERT_ACK => {
+                    let key = c.key.ok_or("missing DD auth transport key")?;
+                    if !frame.payload.is_empty() && decrypt_body(&frame.payload, key) != Ok(Vec::new()) {
+                        return Err("invalid DD auth acknowledgement".into());
+                    }
+                    c.log("DD auth fresh hub acknowledgement received");
+                    // Hold the original acknowledgement until the replacement
+                    // server has the key required for all following frames.
+                    oracle.stage = Stage::Config { ack: frame, next_seq };
+                }
+                Stage::Config { ref ack, next_seq } if frame.typ == S2C_CONFIG => {
+                    let key = dd_auth::config_key(&frame).ok_or("DD auth world config is incompatible")?;
+                    let ack = ack.clone();
+                    oracle.send(Some(next_seq), Frame::new(C2S_PRODUCED, encrypt_body(&[], key)))?;
+                    oracle.stage = Stage::Marker { ack, key };
+                }
+                Stage::Marker { ref ack, key } => {
+                    if let Some(identity) = dd_auth::identity(&frame, key) {
+                        let (nonce, query) = dd_auth::proof_query()?;
+                        c.queue_oracle_frame(ack)?;
+                        c.key = Some(key);
+                        c.send(S2C_MEASURE_TEXT, &query);
+                        c.cert_proof = Some((nonce, Instant::now(), identity));
+                        c.phase = Phase::ConfirmingCertification;
+                        return Ok(true);
+                    }
+                }
+                _ => return Err(format!("unexpected DD auth frame 0x{:04x}", frame.typ)),
+            }
+        }
+        self.clients[idx].oracle = Some(oracle);
+        Ok(processed)
+    }
+
+    fn finish_login(&mut self, idx: usize, key: String, computer_id: String, member_days: Option<i32>) {
         {
             let c = &mut self.clients[idx];
             c.phase = Phase::Active;
-            c.computer_id = login.computer_id.to_string();
-            // A mode-0 record gives us DD's locally decoded key. It is shown
-            // as-is but never certified by the hub, so it is display-only.
-            c.display_key = login.account_key.clone()
-                .unwrap_or_else(|| format!("Guest-{}", c.computer_id));
-            if !login.guest_check && login.account_key.is_none() {
-                // DD refuses a *guest* key record whose check word is missing
-                // or wrong (reason 6); a member record skips the check. Keep
-                // unknown records as guests rather than dropping the link.
-                eprintln!(
-                    "[net] {} login credential has no valid guest check ({} bytes); DD would refuse a guest record",
-                    c.addr,
-                    body.len()
-                );
-            }
-            c.log(format!("login 0x1a key={:?} topic={:?} ({} bytes)", c.display_key, login.topic, body.len()));
-            c.login_topic = login.topic;
+            c.computer_id = computer_id;
+            c.display_key = key;
+            c.log(if member_days.is_some() { "login certified by DreamDaemon" } else { "unverified guest login" });
         }
         let c = &self.clients[idx];
         self.logins.push(ClientLogin {
             connection: c.conn_id,
             key: c.display_key.clone(),
+            member_days,
             addr: c.addr,
             build: c.build,
             computer_id: c.computer_id.clone(),
@@ -6086,7 +6229,7 @@ impl Server {
                     }
                 }
             }
-            C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
+            C2S_CERT_ANSWER => { /* only the pending certification exchange accepts a certificate */ }
             C2S_STAT_TAB => {
                 // [u16 index][u8 token][name\0]: the player picked a stat tab.
                 if let (Some(client), Some((index, token, name))) =
@@ -6178,7 +6321,6 @@ mod tests {
     use super::super::cipher::decrypt_body;
     use super::super::frame::{encode_c2s, encode_frame, FrameReader};
     use super::super::view::ViewTarget;
-    use super::super::handshake::login_key;
     use super::super::resource::make_pull;
 
     fn recv_frame(stream: &mut TcpStream, reader: &mut FrameReader) -> Frame {
@@ -6510,8 +6652,7 @@ mod tests {
         assert_eq!(parse_login(&broken, &[]).account_key, None);
     }
 
-    #[test]
-    fn member_credential_uses_the_world_domain_cipher() {
+    fn account_credential(name: &[u8], domain: &[u8]) -> Vec<u8> {
         // Inverse of tfm_decode, for building a client-side record in the test.
         fn tfm_encode(data: &mut [u8], key: &[u8]) {
             if key.is_empty() {
@@ -6527,25 +6668,139 @@ mod tests {
                 key_idx = if key_idx + 1 < key.len() { key_idx + 1 } else { 0 };
             }
         }
-        assert_eq!(login_domain_key(b"abc"), b"ace");
-
-        let name = b"Bob";
         let mut record = vec![0u8; name.len() + 1 + 7];
         record[0] = (name.len() + 1) as u8;
         record[1..1 + name.len()].copy_from_slice(name);
         let n = record.len();
         record[n - 2] = record[..n - 2].iter().fold(0u8, |a, &b| a ^ b);
         record[n - 1] = record[..n - 1].iter().fold(0u8, |a, &b| a.wrapping_add(b));
-        tfm_encode(&mut record, &login_domain_key(b"tg.example"));
+        tfm_encode(&mut record, &login_domain_key(domain));
         tfm_encode(&mut record, LOGIN_TFM_KEY);
         let mut body = vec![0, 0]; // empty TopicData, mode 0
         body.extend_from_slice(&record);
         body.extend_from_slice(&[0; 6]); // six-byte tail with discriminator 0
+        body
+    }
+
+    #[test]
+    fn member_credential_uses_the_world_domain_cipher() {
+        assert_eq!(login_domain_key(b"abc"), b"ace");
+        let body = account_credential(b"Bob", b"tg.example");
 
         let key = login_domain_key(b"tg.example");
         assert_eq!(parse_login(&body, &key).account_key.as_deref(), Some("Bob"));
         assert_eq!(parse_login(&body, b"wrong").account_key, None);
         assert_eq!(parse_login(&body, &[]).account_key, None);
+    }
+
+    #[test]
+    fn unsigned_account_claim_gets_guest_identity() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let (client, _peer) = loopback_client();
+        server.clients.push(client);
+        let body = account_credential(b"ClaimedAccount", &[]);
+        let frame = Frame::new(C2S_LOGIN, Vec::new());
+        server.on_login(0, 7, frame, &body).unwrap();
+        let login = server.take_logins().pop().unwrap();
+        assert_eq!(login.key, format!("Guest-{}", login.computer_id));
+        assert_eq!(login.member_days, None);
+    }
+
+    #[test]
+    fn oracle_certification_stays_on_its_own_link_and_hands_off_rekey() {
+        let oracle = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            dd_auth: Some(oracle.local_addr().unwrap()),
+            ..ServerConfig::default()
+        }).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let hs = Handshake { proto: 516, field2: 276, field3: 33344, extra1: (1667 << 16) | 7 };
+        let base = session_key(&hs);
+        let first_key = 0xff22_afab;
+        let rekey = 0x7744_7ffe;
+        let mut first = TcpStream::connect(server_addr).unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let mut second = TcpStream::connect(server_addr).unwrap();
+        for public in [&mut first, &mut second] {
+            public.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            public.write_all(&encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.clients.iter().filter(|c| c.oracle.is_some()).count() < 2 {
+            assert!(Instant::now() < deadline);
+            server.poll(Duration::from_millis(1)).unwrap();
+        }
+        let mut backends = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) = oracle.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = FrameReader::new();
+            assert_eq!(recv_frame(&mut socket, &mut reader).payload, hs.encode());
+            let reply = make_reply_plain(516, 490, [1, 1, 1], &nonce_for_key(base, first_key));
+            socket.write_all(&encode_frame(S2C_HANDSHAKE, &encrypt_body(&reply, base)).unwrap()).unwrap();
+            backends.push(socket);
+        }
+
+        let mut first_reader = FrameReader::new();
+        let mut second_reader = FrameReader::new();
+        for (public, reader) in [(&mut first, &mut first_reader), (&mut second, &mut second_reader)] {
+            assert_eq!(recv_handshake(&mut server, public, reader).typ, S2C_HANDSHAKE);
+            let login = account_credential(b"UnprovenClaim", &[]);
+            public.write_all(&encode_c2s(7, C2S_LOGIN, &login, first_key).unwrap()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.clients.iter().filter(|c| c.phase == Phase::AwaitingCertification).count() < 2 {
+            assert!(Instant::now() < deadline);
+            server.poll(Duration::from_millis(1)).unwrap();
+        }
+        assert!(server.take_logins().is_empty());
+        // The first verifier asks for a real hub answer. The other offers the
+        // DD offline shortcut, which must close only its own Rust connection.
+        for (socket, flag) in backends.iter_mut().zip([0, 1]) {
+            let challenge = encrypt_body(&[flag], first_key);
+            socket.write_all(&encode_frame(dd_auth::CERT_CHALLENGE, &challenge).unwrap()).unwrap();
+        }
+        assert_eq!(recv_handshake(&mut server, &mut first, &mut first_reader).typ, dd_auth::CERT_CHALLENGE);
+        first.write_all(&encode_c2s(8, C2S_CERT_ANSWER, &[0, 19, 42, 3, 83], first_key).unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.clients.iter().any(|c| c.oracle.as_ref().is_some_and(|o| matches!(o.stage, Stage::Ack { .. }))) {
+            assert!(Instant::now() < deadline);
+            server.poll(Duration::from_millis(1)).unwrap();
+        }
+        let first_backend = &mut backends[0];
+        first_backend.write_all(&encode_frame(dd_auth::CERT_ACK, &[0]).unwrap()).unwrap();
+        assert!(server.take_logins().is_empty());
+        let config = world_config(0x2100, 0, 1667, Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        let config = encrypt_body(&config, rekey);
+        first_backend.write_all(&encode_frame(S2C_CONFIG, &config).unwrap()).unwrap();
+        let marker = encrypt_body(
+            b"RustDream auth 519 14 CertifiedAccount\n\0",
+            rekey,
+        );
+        first_backend.write_all(&encode_frame(S2C_TEXT_OUTPUT, &marker).unwrap()).unwrap();
+        let ack = recv_handshake(&mut server, &mut first, &mut first_reader);
+        assert_eq!(ack.typ, dd_auth::CERT_ACK);
+        assert!(server.take_logins().is_empty());
+        let query = recv_frame(&mut first, &mut first_reader);
+        assert_eq!(query.typ, S2C_MEASURE_TEXT);
+        let plaintext = decrypt_body(&query.payload, rekey).unwrap();
+        let mut reply = [0xff; 8];
+        reply[4..].copy_from_slice(&plaintext[plaintext.len() - 4..]);
+        first.write_all(&encode_c2s(9, C2S_MEASURE_TEXT, &reply, rekey).unwrap()).unwrap();
+        server.poll(Duration::from_millis(1)).unwrap();
+        let config = recv_frame(&mut first, &mut first_reader);
+        assert_eq!(config.typ, S2C_CONFIG);
+        assert!(decrypt_body(&config.payload, rekey).is_ok());
+        let logins = server.take_logins();
+        assert_eq!(logins.len(), 1);
+        assert_eq!(logins[0].addr, first_addr);
+        assert_eq!(logins[0].key, "CertifiedAccount");
+        assert_eq!(logins[0].computer_id, "519");
+        assert_eq!(logins[0].member_days, Some(14));
     }
 
     #[test]

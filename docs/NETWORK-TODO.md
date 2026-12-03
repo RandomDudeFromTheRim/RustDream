@@ -344,20 +344,18 @@ the `0x001a` body codes the tail length, the tail holds a 16-byte machine
 digest, and the id is the resource CRC of the digest's lowercase hex (up to its
 last nonzero byte). The leading cstring is the connect URL's TopicData, never
 the key; it is passed to `client/New(TopicData)`, and the built-in `client/New`
-calls `client/Topic` with it once the mob is bound. A mode-0 record is decoded
-locally with DD's fixed Tfm key and the transformed `world.domain` bytes; its
-account name becomes `client.key`/`client.ckey` (the `|gender` suffix is
-dropped). Nothing here is hub-certified, so the key is display-only. Mode 0xff,
-a `Guest` record, or a record that fails the checksums falls back to
-`Guest-<computer id>`. Two clients using the same key are resolved as
+calls `client/Topic` with it once the mob is bound. The mode-0 Tfm record
+identifies an account login candidate. The [DreamDaemon verifier](../tools/dd_auth/README.md)
+supplies `client.key`, `client.ckey` and membership for certified accounts.
+Unsigned logins use `Guest-<computer id>`. Two clients using the same key are resolved as
 `Login_KickDuplicateKey` does: links match on ckey, and with no login priority
 the link whose latest input tick is not later than the other's gets `0x0000`
 reason 3 (a tie drops the newcomer). An older link that is ended has its
 `client/Del` run before the newcomer's `client/New`. Unverified: rustyond
 starts a link's input tick at its connect time; the annotation does not show
 the initial value, and two Guest clients on dd.exe have not been compared. A
-guest body without a valid check word is logged (dd.exe refuses it with reason
-6) but kept.
+guest body without a valid check word remains an unverified guest. DreamDaemon
+refuses it with reason 6.
 
 ## World lifecycle on the wire
 

@@ -16,6 +16,7 @@ pub mod animate;
 pub mod appearance;
 pub mod bytes;
 pub mod cipher;
+mod dd_auth;
 pub mod frame;
 pub mod handshake;
 pub mod ids;

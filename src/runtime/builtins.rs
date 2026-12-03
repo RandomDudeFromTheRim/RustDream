@@ -1102,11 +1102,10 @@ impl<'a> Vm<'a> {
         if cname == "Profile" {
             return Some(Ok(Val::null()));
         }
-        // `/client` membership query. BYOND returns the days of membership left,
-        // or 0 for a non-member. A guest server has no hub identity, so every
-        // client is a non-member: 0 is the exact answer, not a stub.
+        // The DreamDaemon oracle reports the native result at certification.
         if cname == "IsByondMember" {
-            return Some(Ok(Val::num(0.0)));
+            let days = self.client_member_days.borrow().get(&target.data).copied().unwrap_or(0);
+            return Some(Ok(Val::num(days as f32)));
         }
         if cname == "sound" {
             if self.debug.sound {

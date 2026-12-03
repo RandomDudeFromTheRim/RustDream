@@ -2619,6 +2619,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) mob_ids: Rc<Vec<u32>>,
     /// VM ids of live `/client` objects, newest last.
     pub(crate) vm_clients: RefCell<Vec<u32>>,
+    /// DreamDaemon's membership result for a hub-certified live client.
+    pub(crate) client_member_days: RefCell<HashMap<u32, i32>>,
     pub(crate) now: Cell<u64>,
     /// dd.exe's generator (Mersenne Twister, seeded by `rand_seed`).
     pub(crate) rng: RefCell<super::pure::MtRand>,

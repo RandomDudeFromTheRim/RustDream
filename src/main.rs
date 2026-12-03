@@ -347,6 +347,9 @@ fn start_client(
         vm.set_field_by_name(client, name, value);
     }
     vm.vm_clients.borrow_mut().push(client_id);
+    if let Some(days) = login.member_days {
+        vm.client_member_days.borrow_mut().insert(client_id, days);
+    }
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
     // so a reconnect can tell it is reusing an old mob.
     let usr = vm.login_mob_hint(client);
@@ -1925,6 +1928,13 @@ fn build_server_config(
     let dmb_path = std::path::Path::new(path);
     let mut config = net::server::ServerConfig::default();
     config.listen = addr;
+    if args.iter().any(|arg| arg == "--dd-auth") {
+        let Some(oracle) = option_value(args, "--dd-auth").and_then(|value| value.parse().ok()) else {
+            eprintln!("[net] --dd-auth requires a loopback socket address");
+            return None;
+        };
+        config.dd_auth = Some(oracle);
+    }
     if let Some(v) = option_value(args, "--version").and_then(parse_u32_arg) {
         config.version = v;
     }
@@ -3988,6 +3998,7 @@ fn run() {
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
             vm_clients: RefCell::new(Vec::new()),
+            client_member_days: RefCell::new(HashMap::new()),
             now: Cell::new(0),
             rng: RefCell::new(MtRand::new(5489)),
             dyn_strings: Rc::new(RefCell::new(Vec::new())),
@@ -4707,6 +4718,7 @@ fn run() {
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
             vm_clients: RefCell::new(Vec::new()),
+            client_member_days: RefCell::new(HashMap::new()),
             now: Cell::new(0),
             rng: RefCell::new(MtRand::new(5489)),
             dyn_strings: Rc::new(RefCell::new(Vec::new())),

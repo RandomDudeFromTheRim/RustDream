@@ -81,11 +81,9 @@ visible and the NPC moves, arrow keys move the player one tile with a `LIVE:
 moved` line each, the `Where` verb is listed and answers. With two clients,
 each sees the other's mob and its moves.
 
-Keys are display-only: dd.exe certifies the BYOND account the pager is signed
-in to through the hub, while rustyond decodes the same login record locally and
-uses its account key for `client.key`/`client.ckey` without contacting BYOND.
-Two clients signed in to the same account therefore still end one another;
-guests and undecodable records get their own `Guest-<id>`.
+The default test server assigns unverified `Guest-<id>` keys. Use
+`check_dd_auth.py` for the hidden signed-in DreamSeeker check of the
+[DreamDaemon certification handoff](../../tools/dd_auth/README.md).
 
 Generated files (`live.dmi`, `live.dmb`, `live.rsc`, screenshots, logs) are not
 committed.

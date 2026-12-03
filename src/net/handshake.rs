@@ -67,7 +67,6 @@ pub fn make_reply_plain(major: u32, field2: u32, flags: [u8; 3], nonce: &[u8]) -
 
 /// K_login = base + delta(nonce), where delta is the nonce word after the first
 /// terminator word. No terminator, or one in the last word, gives K_login = base.
-#[cfg(test)]
 pub fn login_key(base: u32, nonce: &[u8]) -> u32 {
     let n = nonce.len() / 4;
     let mut i = 0usize;
