@@ -1081,6 +1081,9 @@ impl<'a> Vm<'a> {
             _ => return,
         };
         let list = f.push_list(items);
+        if name == "group" {
+            self.world.ref_counts.borrow_mut().register_builtin_view(list, owner as u32, id);
+        }
         if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
             slot.fields.insert(id, Val { tag: 0x28, data: list });
         }
