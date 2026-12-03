@@ -356,10 +356,10 @@ pub(crate) struct RefCounts {
 impl RefCounts {
     pub(crate) fn forget_datum_deletion(&mut self, id: u32) {
         self.datum_delete_started.remove(&id);
-        self.forget_destroyed_alist_key(Val::object(id));
+        self.forget_native_retain(Val::object(id));
     }
 
-    fn forget_destroyed_alist_key(&mut self, value: Val) {
+    fn forget_native_retain(&mut self, value: Val) {
         if let Some(count) = self.retained_native_values.remove(&(value.tag, value.data)) {
             for _ in 0..count { self.remove(value); }
         }
@@ -565,7 +565,7 @@ impl RefCounts {
     }
 
     fn forget_dead_list(&mut self, id: u32) {
-        self.forget_destroyed_alist_key(Val { tag: 0x28, data: id });
+        self.forget_native_retain(Val { tag: 0x28, data: id });
         self.pinned.remove(&id);
         if let Some(owner) = self.view_owners.remove(&id) {
             if let Some(views) = self.owned_views.get_mut(&owner) {
@@ -699,10 +699,10 @@ pub(crate) fn queue_list_releases(values: Vec<Val>) {
 pub(crate) fn retain_failed_index_value(value: Val) {
     // The setter has popped C before throwing; native unwind never releases C.
     track_add(value);
-    retain_destroyed_alist_key(value);
+    record_native_retain(value);
 }
 
-pub(crate) fn retain_destroyed_alist_key(value: Val) {
+pub(crate) fn record_native_retain(value: Val) {
     ACTIVE_COUNTS.with(|active| {
         let Some(counts) = *active.borrow() else { return };
         // SAFETY: the active world owns this table for the entire VM operation.
@@ -1775,12 +1775,10 @@ impl<'a> Vm<'a> {
             report("dry-run");
             return;
         }
-        // Auto-reclamation is still under native-root audit. On a large world a
-        // missed owner must not delete live state; keep counts maintained but do
-        // not collapse until the audit covers every owner. Small test worlds
-        // keep exercising the full path.
+        // Keep the large-world diagnostic opt-out for comparisons and root
+        // audits. Normal execution releases zero-count payloads at every size.
         if std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE")
-            .is_none_or(|value| value == "0")
+            .is_some_and(|value| value == "0")
             && self.objects.borrow().len() + self.dmlists.borrow().len() >= 200_000
         {
             // Counts stay maintained, but nothing is reclaimed. Still drain the
@@ -2577,6 +2575,23 @@ mod tests {
             assert!(items.borrow().iter().skip(1).all(|list| list.capacity() == 0));
         }
         assert_eq!(lists.items(survivor)[0].as_f32(), 42.0);
+    }
+
+    #[test]
+    fn explicit_deletion_invalidates_only_matching_native_retains() {
+        let mut counts = RefCounts::default();
+        counts.add(Val::object(7));
+        counts.add(Val::object(7));
+        counts.add(Val { tag: 0x28, data: 8 });
+        counts.retained_native_values.insert((0x29, 7), 2);
+        counts.retained_native_values.insert((0x28, 8), 1);
+        counts.forget_datum_deletion(7);
+        assert_eq!(counts.object(7), 0);
+        assert_eq!(counts.list(8), 1);
+        assert_eq!(counts.retained_native_values.len(), 1);
+        counts.forget_dead_list(8);
+        assert_eq!(counts.list(8), 0);
+        assert!(counts.retained_native_values.is_empty());
     }
 
     #[test]

@@ -24,11 +24,13 @@ def main():
         for source in (ROOT / "tests/tools/large_roots").iterdir():
             shutil.copyfile(source, work / source.name)
         checked([str(compiler), "large_boot.dme"], cwd=work)
-        for guard in (False, True):
+        for name, explicit, guard in (("default", False, False), ("enabled", True, False), ("guarded", True, True)):
             result_file = work / "post_boot.txt"
             if result_file.exists():
                 result_file.unlink()
-            env = dict(base, RUSTYOND_MEM_LOG="1", RUSTYOND_REFCOUNT_COLLAPSE="1")
+            env = dict(base, RUSTYOND_MEM_LOG="1")
+            if explicit:
+                env["RUSTYOND_REFCOUNT_COLLAPSE"] = "1"
             if guard:
                 env["RUSTYOND_REFCOUNT_GUARD"] = "1"
             output, error = checked([str(executable), "large_boot.dmb", "--auto", "--quiet",
@@ -44,7 +46,8 @@ def main():
             assert row["tick"] >= 4 and row["object_slots"] + row["list_slots"] >= 200000, row
             assert row["dead_objects"] >= 261 and row["refcounts"]["builtin_view_owners"] == 0, row
             assert row["refcounts"]["view_alias_entries"] == 0 and row["refcounts"]["pinned_lists"] == 0, row
-            print(json.dumps({"guard": guard, "post_boot": fields, **row}), flush=True)
+            assert row["refcounts"]["pending_list_releases"] == 0, row
+            print(json.dumps({"mode": name, "guard": guard, "post_boot": fields, **row}), flush=True)
     print("PASS: post-boot reclamation, retained aliases, release and metadata cleanup; no listener", flush=True)
 
 

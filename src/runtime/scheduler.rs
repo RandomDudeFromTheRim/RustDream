@@ -687,7 +687,7 @@ impl<'a> Vm<'a> {
             "filter_cache_entries": super::filters::cache_sizes(),
             "refcounts": self.world.ref_counts.borrow().memory_stats(),
             "zero_count_reclamation_allowed": objects + lists < 200_000
-                || std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_some_and(|value| value != "0"),
+                || std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_none_or(|value| value != "0"),
         }));
         self.dump_proc_profile();
     }

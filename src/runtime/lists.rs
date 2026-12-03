@@ -327,7 +327,7 @@ impl Lists<'_> {
             // then vector entries last-to-first. Unreleased siblings still own
             // their references while a child's Del reenters the interpreter.
             for (key, value) in assoc.iter() {
-                if self.is_alist(id) { super::refcount::retain_destroyed_alist_key(key); }
+                if self.is_alist(id) { super::refcount::record_native_retain(key); }
                 releases.push(value);
             }
         }

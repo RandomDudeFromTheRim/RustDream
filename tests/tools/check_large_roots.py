@@ -46,8 +46,10 @@ def main():
         procs = {name: index for index, name in re.findall(r"(?m)^proc\[(\d+)\] path=/proc/(\w+)\b", output)}
         assert "run_large_roots" in procs and "run_large_visual_roots" in procs, "large-roots fixture procs missing"
 
-        def case(name, enabled, guard=False, visual=False):
-            env = dict(base, RUSTYOND_MEM_LOG="1", RUSTYOND_REFCOUNT_COLLAPSE=str(int(enabled)))
+        def case(name, enabled, guard=False, visual=False, default=False):
+            env = dict(base, RUSTYOND_MEM_LOG="1")
+            if not default:
+                env["RUSTYOND_REFCOUNT_COLLAPSE"] = str(int(enabled))
             if guard:
                 env["RUSTYOND_REFCOUNT_GUARD"] = "1"
             proc = "run_large_visual_roots" if visual else "run_large_roots"
@@ -73,14 +75,16 @@ def main():
             return row
 
         disabled = case("disabled", False)
+        normal = case("default", True, default=True)
         enabled = case("enabled", True)
         guarded = case("guarded", True, True)
-        for row in (enabled, guarded):
+        for row in (normal, enabled, guarded):
             assert disabled["list_storage_bytes"] - row["list_storage_bytes"] >= 256 * 1024 * 8
             assert disabled["object_field_heap_bytes"] > row["object_field_heap_bytes"]
             assert disabled["assoc_entries"] - row["assoc_entries"] >= 256
         for enabled, guard in ((False, False), (True, False), (True, True)):
             case(f"visual-{'enabled' if enabled else 'disabled'}{'-guarded' if guard else ''}", enabled, guard, visual=True)
+        case("visual-default", True, visual=True, default=True)
         print("PASS: large-world payload reclamation, retained roots, guarded agreement; stable-ID tables remain", flush=True)
 
 
