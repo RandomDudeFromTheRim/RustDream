@@ -39,3 +39,5 @@ that concurrent sockets keep separate certification state.
 ```powershell
 python tools/scripts/machine_slot.py live -- python -I tests/live/check_dd_auth.py
 ```
+
+[BYOND Hub publishing design](../../docs/HUB-PUBLISHING.md)
