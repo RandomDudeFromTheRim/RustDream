@@ -27,6 +27,14 @@ class BootWatcherChecks(unittest.TestCase):
                          env=dict(os.environ, TEMP=temporary, TMP=temporary))
             return result.returncode, result.stdout + result.stderr
 
+    def test_listening_mode_requires_world_milestone_before_launch(self):
+        result = run([sys.executable, str(ROOT / "tools/scripts/watch_boot.py"),
+                      "--dmb", "missing-world.dmb", "--", "--listen", "127.0.0.1:0"],
+                     capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("add --until-init-complete", result.stderr)
+        self.assertNotIn("no such .dmb", result.stderr)
+
     def test_world_completion_does_not_require_headless_mc_line(self):
         code, output = self.run_world("Initializations complete", True)
         self.assertEqual(code, 0, output)
