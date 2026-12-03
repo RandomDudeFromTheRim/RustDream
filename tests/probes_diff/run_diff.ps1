@@ -173,16 +173,7 @@ function Say {
 # The oracle key: the BYOND version plus every source file of a probe (what git tracks
 # or would track in its folder; generated output is gitignored, so it never counts).
 $byondBanner = (& $dmExe 2>&1 | Select-Object -First 1) -join ''
-$probeSources = @{}
 $repoRoot = (Resolve-Path (Join-Path $root '..\..')).Path
-$listed = & git -C $repoRoot ls-files -co --exclude-standard -- 'tests/probes_diff' 2>$null
-foreach ($rel in $listed) {
-    $parts = $rel -split '/'
-    if ($parts.Count -lt 4) { continue }
-    $probeName = $parts[2]
-    if (-not $probeSources.ContainsKey($probeName)) { $probeSources[$probeName] = [System.Collections.Generic.List[string]]::new() }
-    $probeSources[$probeName].Add($rel)
-}
 
 function Get-ProbeKey([string]$name) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -190,8 +181,11 @@ function Get-ProbeKey([string]$name) {
     $add = { param([byte[]]$b) $buf.Write($b, 0, $b.Length) }
     & $add ([System.Text.Encoding]::UTF8.GetBytes("byond=$byondBanner`n"))
     if ($DmbRewrite) { & $add ([System.Text.Encoding]::UTF8.GetBytes("rewrite=$DmbRewrite`n")) }
-    $files = @()
-    if ($probeSources.ContainsKey($name)) { $files = @($probeSources[$name] | Sort-Object) }
+    # Other probes can be creating/removing temporary trees in parallel. Enumerate
+    # only this fixture, before it executes, and honor an alternate ProbeRoot.
+    $sourceDir = Join-Path $probeBase $name
+    $prefix = (& git -C $sourceDir rev-parse --show-prefix) -join ''
+    $files = @(& git -C $sourceDir ls-files -co --exclude-standard -- . | ForEach-Object { $prefix + $_ } | Sort-Object)
     foreach ($rel in $files) {
         $full = Join-Path $repoRoot $rel
         if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
@@ -639,10 +633,10 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
                 [pscustomobject]@{ Name = $_; Num = $n }
             } | Sort-Object Num)
         foreach ($tp in $ourTProcs) {
-            if (-not ($labels | ForEach-Object { $_.ToLowerInvariant() }) -contains $tp.Name) { $labels.Add($tp.Name) }
+            if (($labels | ForEach-Object { $_.ToLowerInvariant() }) -notcontains $tp.Name) { $labels.Add($tp.Name) }
         }
         foreach ($k in $specs.Keys) {
-            if (-not ($labels | ForEach-Object { $_.ToLowerInvariant() }) -contains $k) { $labels.Add($k) }
+            if (($labels | ForEach-Object { $_.ToLowerInvariant() }) -notcontains $k) { $labels.Add($k) }
         }
     }
 
