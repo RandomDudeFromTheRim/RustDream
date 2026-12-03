@@ -493,9 +493,16 @@ pub(crate) enum Var {
 
 #[derive(Clone)]
 pub(crate) struct IterState {
-    pub(crate) items: Vec<Val>,
+    pub(crate) items: Rc<Vec<Val>>,
+    pub(crate) root_index: Rc<std::cell::OnceCell<super::refcount::IteratorRoots>>,
     pub(crate) index: usize,
     pub(crate) kind: u32,
+}
+
+impl IterState {
+    pub(crate) fn new(items: Vec<Val>, kind: u32) -> Self {
+        Self { items: Rc::new(items), root_index: Default::default(), index: 0, kind }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -315,24 +315,21 @@ impl Lists<'_> {
     }
 
     fn kill_with(&self, id: u32, counts: bool) {
+        if self.is_dead(id) { return; }
         super::filters::forget_cached_list(id);
         self.assoc_only.borrow_mut().remove(&id);
-        if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
-            if counts {
-                for &item in items.iter() {
-                    super::refcount::track_remove(item);
-                }
+        let mut releases = self.items.borrow_mut().get_mut(id as usize)
+            .map(std::mem::take).unwrap_or_default();
+        let assoc = self.assoc.borrow_mut().get_mut(id as usize)
+            .map(std::mem::take).unwrap_or_default();
+        if counts {
+            // The release stack is LIFO: native tree values go last-to-first,
+            // then vector entries last-to-first. Unreleased siblings still own
+            // their references while a child's Del reenters the interpreter.
+            for (key, value) in assoc.iter() {
+                if self.is_alist(id) { super::refcount::retain_destroyed_alist_key(key); }
+                releases.push(value);
             }
-            *items = Vec::new();
-        }
-        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
-            if counts {
-                for (key, value) in assoc.iter() {
-                    super::refcount::track_remove(key);
-                    super::refcount::track_remove(value);
-                }
-            }
-            *assoc = Assoc::default();
         }
         let mut dead = self.dead.borrow_mut();
         let word = id as usize / 64;
@@ -340,7 +337,9 @@ impl Lists<'_> {
             dead.resize(word + 1, 0);
         }
         dead[word] |= 1 << (id % 64);
+        drop(dead);
         super::refcount::forget_dead_list(id);
+        if counts { super::refcount::queue_list_releases(releases); }
     }
 
     fn ensure(&self, id: u32) {
@@ -435,7 +434,7 @@ impl Lists<'_> {
                 }
             }
         }
-        if !assoc_has_key {
+        if !assoc_has_key && self.is_alist(id) {
             super::refcount::track_add(key);
         }
         super::refcount::track_replace(old_value, Some(value));
@@ -491,9 +490,8 @@ impl Lists<'_> {
         }
         let keys: Vec<(AKey, Val)> = removed.iter().map(|&v| (self.key(v), v)).collect();
         if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
-            for (key, key_value) in keys {
+            for (key, _) in keys {
                 if let Some(value) = assoc.get(key) {
-                    super::refcount::track_remove(key_value);
                     super::refcount::track_remove(value);
                 }
                 assoc.remove(key);
@@ -525,7 +523,7 @@ impl Lists<'_> {
         self.dirty(id);
         let akey = self.key(key);
         let old_value = self.assoc.borrow().get(id as usize).and_then(|a| a.get(akey));
-        if old_value.is_none() {
+        if old_value.is_none() && self.is_alist(id) {
             super::refcount::track_add(key);
         }
         super::refcount::track_replace(old_value, Some(value));
@@ -658,7 +656,7 @@ impl Lists<'_> {
         }
         if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
             for (key, value) in assoc.iter() {
-                super::refcount::track_remove(key);
+                if self.is_alist(id) { super::refcount::track_remove(key); }
                 super::refcount::track_remove(value);
             }
             *assoc = Assoc::default();
@@ -699,7 +697,7 @@ impl Lists<'_> {
             if items.iter().any(|item| val_eq(item, &key)) {
                 let akey = self.key(key);
                 let old = assoc[id as usize].get(akey);
-                if old.is_none() {
+                if old.is_none() && self.is_alist(id) {
                     super::refcount::track_add(key);
                 }
                 super::refcount::track_replace(old, Some(value));
@@ -761,9 +759,9 @@ impl Lists<'_> {
                 super::refcount::track_add(item);
             }
         }
-        for assoc in self.assoc.borrow().iter() {
+        for (id, assoc) in self.assoc.borrow().iter().enumerate() {
             for (key, value) in assoc.iter() {
-                super::refcount::track_add(key);
+                if self.is_alist(id as u32) { super::refcount::track_add(key); }
                 super::refcount::track_add(value);
             }
         }

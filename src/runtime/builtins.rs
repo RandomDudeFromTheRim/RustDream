@@ -1350,6 +1350,19 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn list_method(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
+        let outcome = {
+            let _arguments = super::refcount::BorrowedValueRoots::enter(argv, &self.world.ref_counts);
+            self.list_method_inner(name, id, argv, f)
+        };
+        if let Ok(value) = outcome {
+            let values = [value];
+            let _returned = super::refcount::BorrowedValueRoots::stack(&values, &self.world.ref_counts);
+            self.settle_zero_queue_in_frame(f, &[], Val::null());
+        }
+        outcome
+    }
+
+    fn list_method_inner(&self, name: &str, id: u32, argv: &[Val], f: &Frame) -> Result<Val, String> {
         if name == "Add" && self.client_screen_owner(id).is_some() {
             for &value in argv { self.client_screen_add(f, Val { tag: 0x28, data: id }, value); }
             return Ok(Val::null());

@@ -159,3 +159,39 @@ Do not treat the table or candidate count as a complete implementation spec.
 The full Interp_RunProc export at 0x1013dd30 is disassembly because whole-function
 decompilation failed; the existing per-handler exports provide the reviewed
 behavior above.
+
+## Indexed operands and synchronous release (2026-12-03)
+
+Native ListGet (0x10152c58) transfers the index to B, leaves A unchanged,
+and keeps the receiver on the operand stack until the retained result replaces
+it. ListSet (0x10152cbe) transfers the index to B and receiver to A. Its
+separately owned RHS C survives reentrant setter calls and is released on normal
+return. These are owning Values, not the frame's member cache.
+
+For an out-of-bounds ordinary-list write, the setter throws before C's normal
+release. The interpreter catch (0x10153496) and frame cleanup
+(0x101589c0/0x1022a690) clear only registered active slots; C was already popped.
+It remains retained after the failing proc returns. Null indexed writes take
+the same unwind path; numeric indices raise
+`cannot write to indexed value in this type of list`, other indices
+`bad index`. Failed writes must report world.Error while C is still owned.
+The runtime records these native retained Values separately; explicit deletion
+invalidates their records. This is native parity, not a reclamation optimization.
+
+Pop releases its operand before the next instruction. Proc-exit release likewise
+precedes the caller's next instruction, including above 200,000 slots. The normal
+exit-settle threshold is now 1; larger diagnostic overrides delay observable Del
+side effects.
+
+Native ordinary-list destruction (0x101f81b0/0x1010d0a0) removes the list identity
+before callbacks, releases association values in descending native-key order,
+then vector entries in reverse order. Child releases complete before the next
+sibling. The runtime detaches payloads without dropping their retained edges
+early, then drains an iterative release stack. Nested Del callbacks cannot drain
+the outer destructor's unreleased siblings.
+
+Ordinary association tree keys borrow the vector entry; they do not add another
+reference. Alist insertion retains its own key. BYOND 516 alist destruction
+(0x101f82e0) releases values without releasing keys, while full Cut and key
+removal release both. These retained keys are explicitly accounted for rather
+than conflated with a queued release.

@@ -299,15 +299,7 @@ impl<'a> Vm<'a> {
                 if capture {
                     crate::profiler::error();
                 }
-                self.capture_error_origin(f, e);
-                if self.open_tries.get() == 0 && f.proc_index < self.procs.len() {
-                    // Native world.Error executes before the failing frame,
-                    // operand stack and invocation scratch owners are released.
-                    f.error_reported = true;
-                    let _frame_roots = super::refcount::ActiveFrame::enter(f);
-                    let _stack_roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-                    self.report_frame_error(self.cur_proc.get(), f, e);
-                }
+                self.report_uncaught_with_roots(f, stack, e);
             }
             match out {
                 Err(e) if !f.tries.is_empty() && !extra => {
@@ -2731,7 +2723,7 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(v as f32));
                 }
                 0x51 => {
-                    stack.pop();
+                    if let Some(value) = stack.pop() { self.discard_value(f, stack, value); }
                 }
                 0x52 => {
                     let kind = *words.get(pc).unwrap_or(&5);
@@ -2830,7 +2822,7 @@ impl<'a> Vm<'a> {
                     if filter_applies && kind != 20 {
                         items.retain(|&item| atom_filter_accepts(f, filter, item));
                     }
-                    f.iters.push(IterState { items, index: 0, kind });
+                    f.iters.push(IterState::new(items, kind));
                 }
 
 
@@ -2857,7 +2849,7 @@ impl<'a> Vm<'a> {
                     if !more
                         && let Some(it) = f.iters.pop()
                     {
-                        for &value in &it.items {
+                        for &value in it.items.iter() {
                             super::refcount::candidate(value);
                         }
                     }
@@ -2881,7 +2873,7 @@ impl<'a> Vm<'a> {
                 }
                 0x55 => {
                     if let Some(it) = f.iters.pop() {
-                        for &value in &it.items {
+                        for &value in it.items.iter() {
                             super::refcount::candidate(value);
                         }
                     }
@@ -2889,7 +2881,7 @@ impl<'a> Vm<'a> {
                         Some(it) => f.iters.push(it),
                         None => {
                             for it in f.iters.drain(..) {
-                                for &value in &it.items {
+                                for &value in it.items.iter() {
                                     super::refcount::candidate(value);
                                 }
                             }
@@ -3234,13 +3226,15 @@ impl<'a> Vm<'a> {
                 }
                 0x7b => {
                     let idx = stack.pop().unwrap_or(Val::null());
-                    let lst = stack.pop().unwrap_or(Val::null());
+                    self.scratch_replace(f, stack, scratch, 1, idx);
+                    let lst = *stack.last().unwrap_or(&Val::null());
                     if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
-                        stack.push(self.global_var_read(f, idx)?);
+                        let value = self.global_var_read(f, idx)?;
+                        self.finish_index_read(f, stack, value);
                         continue;
                     }
                     if let Some(result) = self.with_operand_roots(stack, || self.call_operator(f, lst, "[]", idx, depth))? {
-                        stack.push(result);
+                        self.finish_index_read(f, stack, result);
                         continue;
                     }
                     list_index_in_bounds(f, lst, idx)?;
@@ -3256,7 +3250,7 @@ impl<'a> Vm<'a> {
                         out = f.world_contents_index(idx);
                     } else if lst.tag == 0x28 {
                         if let Some(value) = f.contents_view_index(lst.data, idx) {
-                            stack.push(value);
+                            self.finish_index_read(f, stack, value);
                             continue;
                         }
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
@@ -3316,7 +3310,7 @@ impl<'a> Vm<'a> {
                     if out.tag == 0x28 && f.lists().is_dead(out.data) {
                         out = Val::null();
                     }
-                    stack.push(out);
+                    self.finish_index_read(f, stack, out);
                 }
                 0x7c => {
                     let idx0 = *stack.last().unwrap_or(&Val::null());
@@ -3324,14 +3318,21 @@ impl<'a> Vm<'a> {
                         self.typekey_sets.set(self.typekey_sets.get() + 1);
                     }
                     let idx = stack.pop().unwrap_or(Val::null());
+                    self.scratch_replace(f, stack, scratch, 1, idx);
                     let lst = stack.pop().unwrap_or(Val::null());
+                    self.scratch_replace(f, stack, scratch, 0, lst);
                     let value = stack.pop().unwrap_or(Val::null());
+                    let outcome = {
+                        let values = [value];
+                        let _value = BorrowedValueRoots::enter(&values, &self.world.ref_counts);
+                        let outcome = (|| -> Result<(), String> {
                     if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
                         self.global_index_write(f, idx, value)?;
-                        continue;
+                        return Ok(());
                     }
-                    if self.with_operand_roots(stack, || self.call_operator_args(f, lst, "[]=", vec![idx, value], depth))?.is_some() {
-                        continue;
+                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator_args(f, lst, "[]=", vec![idx, value], depth))? {
+                        self.discard_value(f, stack, result);
+                        return Ok(());
                     }
                     if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some()
                         || (lst.tag == 0x28 && f.contents.borrow().direct_owner_of_view(lst.data).is_some())
@@ -3354,7 +3355,7 @@ impl<'a> Vm<'a> {
                     if let Some(owner) = owner
                         && self.filter_list_index_set(f, owner, lst, idx, value)?
                     {
-                        continue;
+                        return Ok(());
                     }
                     if lst.tag == 0x28 {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
@@ -3369,7 +3370,7 @@ impl<'a> Vm<'a> {
                                 {
                                     let list = self.filters_list_for(f, owner, value);
                                     vars_set(f, proxy, idx.data, list);
-                                    continue;
+                                    return Ok(());
                                 }
                                 let handled = match proxy {
                                     VarProxy::Obj(owner) => self
@@ -3399,7 +3400,23 @@ impl<'a> Vm<'a> {
                         // belongs here alongside ListGet's read.
                         let key = self.render_val(&idx);
                         self.savefile_write(f, lst.data, &key, value, depth)?;
+                    } else if lst.tag == 0 {
+                        return Err(if idx.tag == 0x2a {
+                            "cannot write to indexed value in this type of list"
+                        } else { "bad index" }.into());
                     }
+                            Ok(())
+                        })();
+                        if let Err(error) = &outcome {
+                            self.report_uncaught_with_roots(f, stack, error);
+                            super::refcount::retain_failed_index_value(value);
+                        }
+                        outcome
+                    };
+                    if outcome.is_ok() {
+                        self.with_operand_roots(stack, || self.settle_zero_queue_in_frame(f, stack, Val::null()));
+                    }
+                    outcome?;
                 }
                 // rgb(r, g, b, a) the compiler couldn't fold.
                 0x113 => {
@@ -6466,6 +6483,28 @@ impl<'a> Vm<'a> {
             }
         }
         Ok(var)
+    }
+
+    fn report_uncaught_with_roots(&self, f: &mut Frame, stack: &[Val], error: &str) {
+        self.capture_error_origin(f, error);
+        if !f.error_reported && self.open_tries.get() == 0 && f.proc_index < self.procs.len() {
+            f.error_reported = true;
+            let _frame_roots = super::refcount::ActiveFrame::enter(f);
+            let _stack_roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+            self.report_frame_error(self.cur_proc.get(), f, error);
+        }
+    }
+
+    fn discard_value(&self, f: &Frame, stack: &[Val], value: Val) {
+        if !matches!(value.tag, 0x28 | 0x29) { return; }
+        super::refcount::candidate(value);
+        self.with_operand_roots(stack, || self.settle_zero_queue_in_frame(f, stack, Val::null()));
+    }
+
+    fn finish_index_read(&self, f: &Frame, stack: &mut Vec<Val>, value: Val) {
+        let container = stack.pop().unwrap_or(Val::null());
+        stack.push(value);
+        self.discard_value(f, stack, container);
     }
 
     fn assign_scratch(&self, f: &mut Frame, scratch: &ScratchValues, var: Var, value: Val, depth: usize) -> Result<(), String> {
