@@ -465,22 +465,23 @@ legitimately yields on CHECK_TICK; it is not being declared successful early.
 ## Full-game completion and default path
 
 The larger conditional-MC timeout completed, rather than merely reaching a fixed
-tick: MC tick3302, 455.365 seconds, normal exit after tick3307. The source-reviewed
-air turf loops finished. All140 audited subsystems initialized; there were zero
-reagent errors and nine events in three existing fingerprints (profiler8,
-blocked shell1). Post-MC audit recorded25 subsystem fire entries, lasttick3305.
-The master_ready sample used2,592,542,720 bytes RSS and2,884,444,160 private bytes;
-the last detailed sample contained264,177 dead objects and2,375,693 dead lists,
-with no queued/deferred/pending release work or native-retain records.
+tick: MC tick 3302, 455.365 seconds, normal exit after tick 3307. The source-reviewed
+air turf loops finished. All 140 audited subsystems initialized; there were zero
+reagent errors and nine events in three existing fingerprints (eight profiler
+warnings, one blocked shell call). Post-MC audit recorded 25 subsystem fire entries,
+last at tick 3305. The master_ready sample used 2,592,542,720 bytes RSS and
+2,884,444,160 private bytes; the last detailed sample contained 264,177 dead objects
+and 2,375,693 dead lists, with no queued/deferred/pending release work or
+native-retain records.
 No listener was opened.
 
 The normal large-world path is now enabled. Explicit COLLAPSE=0 and dry-run/guard
 diagnostics remain. Default-mode regressions compare identical payload and
 retained-alias assertions against explicit enablement and the independent guard:
 eight offline modes, three bounded post-boot modes and seven report modes pass.
-The combined release has357 passing units (four ignored),2636 differential passes
-(zero failures,63 N/A), and a normal default-mode Runtime Station completion at
-tick560 /77.626seconds. Five largeexit checks are promoted to the ordinary suite.
+The combined release has 357 passing units (four ignored), 2636 differential passes
+(zero failures, 63 N/A), and a normal default-mode Runtime Station completion at
+tick 560 / 77.626 seconds. Five largeexit checks are promoted to the ordinary suite.
 
 The gate concerns release safety and payload/metadata cleanup after boot.
 Dense historical ID storage, client/world view parity noted above, large active
