@@ -161,3 +161,11 @@ The project grew out of `runtime-modular/` in the earlier `byond500` tree; the
 network implementation joined the split repository in November 2026.
 Native binaries and reverse-engineering material remain in the separate local
 `byond-re` workspace.
+
+## Linux and managed hosting
+
+The runtime builds natively on Linux; DreamMaker remains a separate compiler
+dependency. See [Linux and TGS integration](docs/TGS-LINUX.md) for native library
+requirements, launch parameters and the experimental TGS adapter in larp-daemon.
+Full TGS deployment validation is not yet supported; the adapter keeps validation
+checks enabled while the HTTP DMAPI and reboot lifecycle gaps are addressed.

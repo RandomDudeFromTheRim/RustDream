@@ -1,6 +1,7 @@
 //! Command-line entry point and orchestration for the BYOND DMB runtime.
 
 mod binary;
+mod launch;
 mod bytecode;
 mod commands;
 mod latency;
@@ -1928,12 +1929,9 @@ fn build_server_config(
     let dmb_path = std::path::Path::new(path);
     let mut config = net::server::ServerConfig::default();
     config.listen = addr;
-    if args.iter().any(|arg| arg == "--dd-auth") {
-        let Some(oracle) = option_value(args, "--dd-auth").and_then(|value| value.parse().ok()) else {
-            eprintln!("[net] --dd-auth requires a loopback socket address");
-            return None;
-        };
-        config.dd_auth = Some(oracle);
+    match launch::dd_auth(args, env::var("RUSTDREAM_DD_AUTH").ok().as_deref()) {
+        Ok(oracle) => config.dd_auth = oracle,
+        Err(error) => { eprintln!("[net] {error}"); return None; }
     }
     if let Some(v) = option_value(args, "--version").and_then(parse_u32_arg) {
         config.version = v;
@@ -3763,7 +3761,7 @@ fn run() {
         (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
         (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
         (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
-        (id_of("port"), Val::num(0.0)),
+        (id_of("port"), Val::num(listen.as_deref().and_then(parse_listen_addr).map_or(0, |address| address.port()) as f32)),
         (id_of("host"), Val { tag: 0x06, data: id_of("") }),
         (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
         (id_of("params"), world_params),
@@ -4063,6 +4061,7 @@ fn run() {
         };
         vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
+        vm.world.set(id_of("params"), vm.params2list(&launch::world_params(&args)));
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
@@ -4783,6 +4782,7 @@ fn run() {
         };
         vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
+        vm.world.set(id_of("params"), vm.params2list(&launch::world_params(&args)));
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
             construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);

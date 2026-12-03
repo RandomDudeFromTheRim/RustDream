@@ -94,7 +94,7 @@ def check_guest(port, log):
         raise SystemExit("test guest did not reach the RustDream VM")
 
 
-def check(exe, expected, connections):
+def check(exe, expected, connections, use_environment=False):
     with tempfile.TemporaryDirectory(prefix="rustdream-dd-auth-") as tmp:
         work = Path(tmp)
         for source in ("oracle.dm", "oracle.dme"):
@@ -112,9 +112,13 @@ def check(exe, expected, connections):
         ]
         game = [
             str(exe), "game.dmb", "--auto", "--listen", f"127.0.0.1:{game_port}",
-            "--dd-auth", f"127.0.0.1:{oracle_port}",
         ]
         env = os.environ.copy()
+        env.pop("RUSTDREAM_DD_AUTH", None)
+        if use_environment:
+            env["RUSTDREAM_DD_AUTH"] = f"127.0.0.1:{oracle_port}"
+        else:
+            game.extend(["--dd-auth", f"127.0.0.1:{oracle_port}"])
         env.pop("RUSTYOND_WIRE_LOG", None)
         with (
             (work / "game.log").open("w") as log,
@@ -171,5 +175,6 @@ if __name__ == "__main__":
     parser.add_argument("--exe", type=Path, default=ROOT / "target" / "release" / "byond-dmb.exe")
     parser.add_argument("--expect-guest", action="store_true", help="use when stock DreamSeeker is signed out")
     parser.add_argument("--connections", type=int, default=2, choices=range(1, 10))
+    parser.add_argument("--environment", action="store_true", help="configure the verifier through TGS-style server.env")
     options = parser.parse_args()
-    check(options.exe.resolve(), "GUEST" if options.expect_guest else "ACCOUNT", options.connections)
+    check(options.exe.resolve(), "GUEST" if options.expect_guest else "ACCOUNT", options.connections, options.environment)
