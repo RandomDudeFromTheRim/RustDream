@@ -5,8 +5,6 @@ not a claim that large-world reclamation is safe or long-round memory is bounded
 The large-world collapse gate stays disabled by default. No production server was
 started for this audit.
 
-## The distinction that matters
-
 ## Completion goal and next task
 
 The requested completion gate is safe large-world reclamation **after boot**,
@@ -62,7 +60,7 @@ native reference dispatch charges a view to its owner.
 | Managed-object vars views | Owner-normalized counters/root keys; weak identity cache | Completed owner destruction invalidates backing and drops indexes | Fixed for tested datum/obj/image cases; 11 native checks including aliases and sleep |
 | Object/mob contents views | Owner-normalized counters/root keys; weak contents-index cache | Completed owner destruction kills backing and drops both indexes | Live views replace per-read snapshots; 28 native regression checks cover ownership and operations |
 | Turf/area/world contents views | Map/world lifetime; live index-backed reads | Map/world-specific | Turf views do not retain a counted movable owner; turf overhangs remain incomplete |
-| Vis/overlay/verb/filter/dir views | Mixed lists, pins and owner-ID maps | Owner/view-specific | Confirmed five failing visual owner checks; filters negative control passes. Source tag table and required data/cache separation are in VIEW-ROOTS.md |
+| Vis/overlay/verb/filter/dir views | Canonical direct aliases normalize to owner; exact builtin field links are weak; filters independent | Owner deletion kills backing data and removes pins/registries | 21 native checks: 20 PASS, one matching error. API tags and unreviewed kinds still open; see VIEW-ROOTS.md |
 | Database/query native state | Native handle store, query connection IDs | Close, query finalization, object destruction | Native query owns a connection; ownership of DM wrapper needs separate proof |
 | Generators/vectors | Copied numeric/vector/color/matrix payloads | World/store lifetime | No contained DM object/list roots in inspected generator endpoints |
 | Proc references | Frame-owned `Rc`, weak registry/caller links | Frame death | Args list already covered by frame; source/src mutation and stale-ref cases remain |
@@ -348,6 +346,25 @@ covered, establish bounded long-round RSS, or justify enabling global collection
 
 ## Separate memory work
 
+Visual views now pass 20 native checks plus the matching forbidden-verbs-write
+error. Weak builtin caches do not retain their owner; external aliases and user
+fields do. Replacing overlays preserves a held alias, and owner deletion invalidates
+the tested views. The pinned overlay-conversion temporary is removed.
+
+The expanded large-world test creates 261 visual objects and 1,305 native-view
+backings. Enabled and guarded modes preserve five view-held objects until their
+aliases end, then leave zero view-owner entries, zero aliases and zero pins.
+The post-boot variant loads the >210,000-slot padding in world.New and releases
+the test objects after world.New returns, at tick 1; both modes finish at tick 4
+with the same cleanup. This is a bounded fixture, not a production leak claim.
+
+The separate mapped-step mismatch is over-retention: the runtime moves a
+Cross-detached mover back onto the destination. The new named-local/direct-Move
+cases demonstrate this even without temporary-object lifetime effects. Native
+unblocked movement checks the old location, while a blocked-slide path can bypass
+that guard. The exact branch distinction still needs implementation; a blanket
+old-location guard is contradicted by the existing three-tile-map fixture.
+
 Even correct collection will not shrink dense ID tables below their historic high
 water mark. Page-backed storage or another stable-ID indirection needs its own
 measurement and API design. Interned text, public icon/resource values and retired
@@ -365,6 +382,12 @@ Association-tree/allocator overhead is still not fully accounted for. Do not
 attribute the remaining GiBs or promise a reduction without those measurements.
 
 ## Validation for the implemented fixes
+
+- Visual-view release build PASS; full release units: 349 PASS, 4 ignored.
+  Differential: checks=2675 PASS=2612 FAIL=0 N-A=63 OTHER=0. OpenDream: PASS=476,
+  NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. Six offline large-world modes,
+  two bounded post-boot modes and seven non-deleting report modes pass.
+  Mapped step remains 3/7, including the two new location regressions.
 
 - Error/caller/spawn owner release build: PASS; full release units: 348 PASS,
   4 ignored. Differential: checks=2654 PASS=2592 FAIL=0 N-A=62 OTHER=0.

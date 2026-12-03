@@ -52,8 +52,26 @@ var/global/step_count = 0
 /proc/t5()
 	return run_step_root(5)
 
+/proc/step_location(direct)
+	step_deleted = 0
+	var/obj/step_subject/mover = new(locate(3,3,1))
+	var/result
+	if(direct)
+		result = mover.Move(locate(4,3,1), EAST)
+	else
+		result = step(mover, EAST)
+	var/location = mover.loc ? "[mover.x],[mover.y],[mover.z]" : "null"
+	var/output = "[result]:[location]:[step_deleted]"
+	del mover
+	return output
+
+/proc/t6()
+	return step_location(0)
+/proc/t7()
+	return step_location(1)
+
 /world/New()
 	var/list/out = list()
-	for(var/i in 1 to 5)
+	for(var/i in 1 to 7)
 		out += "T[i]=[call("/proc/t[i]")()]"
 	text2file(jointext(out, "\n"), "oracle_steproots.txt")

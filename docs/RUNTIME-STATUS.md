@@ -1,5 +1,36 @@
 # Runtime status (START HERE)
 
+## Visual-view ownership and bounded post-boot collection, 2026-12-03
+
+Direct overlays/underlays/verbs/vis views retain their owner without turning the
+owner's builtin cache link into a self-reference. User fields/list aliases still
+own the same value. Overlay replacement preserves live aliases; completed owner
+deletion releases backings, pins and identity registries. The pinned temporary
+overlay conversion list is removed. Filters remain independently owned.
+
+The promoted viewroots pack has **20 PASS, one matching runtime error**. Full
+release build PASS; units **349 PASS, 4 ignored**. Differential:
+**checks=2675 PASS=2612 FAIL=0 N-A=63 OTHER=0**. OpenDream **476 PASS**,
+NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. The harness now keys alternate probe
+trees correctly, discovers missing labels correctly, and avoids other probes'
+temporary-directory races during source enumeration.
+
+Six offline large-world modes pass, including visual alias release. Enabled and
+guarded collection preserve five view-only owners until their aliases end, then
+reclaim 261 visual objects and all 1,305 view entries. The bounded boot fixture
+loads >210,000 slots during world.New, returns, and exercises collection at tick 1;
+both modes finish tick 4 with zero pins/view-owner entries. These are synthetic
+headless checks with no listener; production and hours-long stability are not
+established. The large-world default gate remains unchanged pending validation.
+
+Mapped step now has **3/7** comparisons passing: the original three target-taking
+cases pass; plain/random steps and the added named-local step/direct-Move cases
+reinsert a Cross-detached mover here when DD leaves it detached. This is
+over-retention, rather than a current premature-destruction failure. A source
+review distinguishes native guarded unblocked movement from blocked-slide paths;
+a blanket old-location check would regress the existing three-tile-map fixture.
+See [VIEW-ROOTS.md](VIEW-ROOTS.md) and [the audit](MEMORY-ROOT-AUDIT.md).
+
 ## Error, caller-stack and immediate-spawn owners, 2026-12-03
 
 world.Error runs while the failing frame and A/B are still owned, with the original

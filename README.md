@@ -43,13 +43,14 @@ while native-root coverage is under review.
 
 ## Recorded validation
 
-Latest native-root audit checkpoint: release build and 348 unit tests pass
-(4 ignored); differential checks=2654, PASS=2592, FAIL=0, N-A=62; OpenDream
+Latest native-root audit checkpoint: release build and 349 unit tests pass
+(4 ignored); differential checks=2675, PASS=2612, FAIL=0, N-A=63; OpenDream
 PASS=476. This covers invocation scratch roots, allocation/constructor ownership,
-callback/cache ownership, error delivery and datum destruction. Separate pending
-checks expose five visual-view owner failures and two step lifetime differences.
-Offline large-world
-payload reclamation passes with held roots preserved, but collection stays gated.
+callback/cache ownership, error delivery, datum destruction and 21 visual-view
+checks (20 pass, one matching runtime error). Six offline large-world modes and
+a bounded post-boot regression preserve held roots and release visual metadata.
+Separate pending checks still expose movement-related over-retention. Normal
+large-world collection stays gated pending validation.
 These results do not establish hours-long memory stability.
 
 Release validation on 2026-12-01 through `ef3856b` includes JSON comment flags,

@@ -43,19 +43,21 @@ def main():
         checked([str(compiler), str(dme)], cwd=work)
         dmb = dme.with_suffix(".dmb")
         output, _ = checked([str(executable), str(dmb), "--auto"], cwd=work)
-        match = re.search(r"(?m)^proc\[(\d+)\] path=/proc/run_large_roots\b", output)
-        assert match, "large-roots fixture proc missing"
-        command = [str(executable), str(dmb), "--auto", "--quiet", "--exec", match[1]]
+        procs = {name: index for index, name in re.findall(r"(?m)^proc\[(\d+)\] path=/proc/(\w+)\b", output)}
+        assert "run_large_roots" in procs and "run_large_visual_roots" in procs, "large-roots fixture procs missing"
 
-        def case(name, enabled, guard=False):
+        def case(name, enabled, guard=False, visual=False):
             env = dict(base, RUSTYOND_MEM_LOG="1", RUSTYOND_REFCOUNT_COLLAPSE=str(int(enabled)))
             if guard:
                 env["RUSTYOND_REFCOUNT_GUARD"] = "1"
+            proc = "run_large_visual_roots" if visual else "run_large_roots"
+            command = [str(executable), str(dmb), "--auto", "--quiet", "--exec", procs[proc]]
             started = time.monotonic()
             output, error = checked(command, cwd=work, env=env)
             assert not re.search(r"runtime error:|EXEC error:", output + error, re.I), (output + error)[-2000:]
             expected = 256 if enabled else 0
-            assert f'EXEC ok result="{expected}:1025:210000:42"' in output, output[-1500:] + error[-1500:]
+            result = f"{expected}:5:{261 if enabled else 0}" if visual else f"{expected}:1025:210000:42"
+            assert f'EXEC ok result="{result}"' in output, output[-1500:] + error[-1500:]
             rows = [json.loads(line.split("] ", 1)[1]) for line in error.splitlines()
                     if line.startswith("[mem-detail] ")]
             assert len(rows) == 1, f"{name}: expected one headless memory report"
@@ -63,6 +65,9 @@ def main():
             assert row["object_slots"] + row["list_slots"] >= 200000
             assert row["zero_count_reclamation_allowed"] == enabled
             assert row["dead_objects"] >= expected
+            if visual:
+                assert row["refcounts"]["builtin_view_owners"] == (0 if enabled else 261), row["refcounts"]
+                assert row["refcounts"]["view_alias_entries"] == (0 if enabled else 1305), row["refcounts"]
             print(json.dumps({"case": name, "seconds": round(time.monotonic() - started, 3),
                               "destroyed": expected, **row}), flush=True)
             return row
@@ -74,6 +79,8 @@ def main():
             assert disabled["list_storage_bytes"] - row["list_storage_bytes"] >= 256 * 1024 * 8
             assert disabled["object_field_heap_bytes"] > row["object_field_heap_bytes"]
             assert disabled["assoc_entries"] - row["assoc_entries"] >= 256
+        for enabled, guard in ((False, False), (True, False), (True, True)):
+            case(f"visual-{'enabled' if enabled else 'disabled'}{'-guarded' if guard else ''}", enabled, guard, visual=True)
         print("PASS: large-world payload reclamation, retained roots, guarded agreement; stable-ID tables remain", flush=True)
 
 

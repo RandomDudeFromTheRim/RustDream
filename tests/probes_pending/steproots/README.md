@@ -20,6 +20,12 @@ old-location gate is contradicted by `moveinterruption` and must not be used to
 make this fixture pass. Native step can take a different pixel-offset Move route;
 its precise remaining branch/lifetime difference remains unresolved. The exact
 post-step lifetime differs between step/rand and the target-taking variants.
+Two added named-local cases make the distinction explicit on this same map:
+native step and direct Move return 0 and leave loc null after Cross detaches it;
+the runtime moves it onto the destination. The expanded pack is 3/7. This is
+over-retention. Source review found an oldloc gate on the unblocked native path,
+but a blocked-slide path can bypass it; do not replace that distinction with a
+coordinate-only edge exception or a universal guard.
 Do not make these expectations positional, hand-maintained or runtime-derived.
 
 The source-backed cause is two interpreter-invocation scratch Values omitted
