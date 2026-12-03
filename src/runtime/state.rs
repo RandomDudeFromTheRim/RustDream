@@ -2549,6 +2549,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) boot_audit: Option<RefCell<super::scheduler::BootAudit>>,
     pub(crate) var_names: &'a [u32],
     pub(crate) world: Rc<WorldState>,
+    pub(crate) world_listener: Option<crate::net::listener::WorldListener>,
     /// DMB id width. Small-ID worlds reserve `0x86` atom bits on the wire;
     /// large-ID worlds reserve `0x200` instead.
     pub(crate) large_ids: bool,

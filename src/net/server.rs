@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
+#[cfg(test)]
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,7 @@ use super::dd_auth::{self, Oracle, Stage};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{login_key, make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::images::WireImage;
+use super::listener::WorldListener;
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bundle, BundleFile};
 use super::ids::Table;
@@ -404,6 +407,7 @@ pub struct ClientLogin {
 
 #[derive(Clone)]
 pub struct ServerConfig {
+    #[cfg(test)]
     pub listen: SocketAddr,
     /// Private DreamDaemon listener serving the RustDream auth oracle.
     pub dd_auth: Option<SocketAddr>,
@@ -436,6 +440,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
             listen: "127.0.0.1:4000".parse().unwrap(),
             dd_auth: None,
             version: 516,
@@ -1468,7 +1473,7 @@ impl Client {
 const CACHE_SLACK: u16 = 4;
 
 pub struct Server {
-    listener: TcpListener,
+    listener: WorldListener,
     config: Arc<ServerConfig>,
     clients: Vec<Client>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
@@ -2198,12 +2203,16 @@ fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
 }
 
 impl Server {
+    #[cfg(test)]
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
+        let listener = WorldListener::bind(config.listen)?;
+        Self::with_listener(config, listener)
+    }
+
+    pub(crate) fn with_listener(config: ServerConfig, listener: WorldListener) -> io::Result<Self> {
         if config.dd_auth.is_some_and(|addr| !addr.is_ipv4() || !addr.ip().is_loopback() || addr.port() == 0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "DD auth must use a private IPv4 loopback endpoint"));
         }
-        let listener = TcpListener::bind(config.listen)?;
-        listener.set_nonblocking(true)?;
         let mut resource_ordinals = HashMap::new();
         for (i, r) in config.resources.iter().enumerate() {
             resource_ordinals.entry(r.id).or_insert(i as u32);
@@ -2408,7 +2417,7 @@ impl Server {
 
     /// Bound address, useful when `config.listen` uses port 0.
     #[cfg(test)]
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+    pub fn local_addr(&self) -> Option<SocketAddr> {
         self.listener.local_addr()
     }
 
@@ -4836,7 +4845,7 @@ impl Server {
         let mut had_work = false;
         loop {
             match self.listener.accept() {
-                Ok((s, addr)) => {
+                Ok(Some((s, addr))) => {
                     s.set_nonblocking(true)?;
                     let _ = s.set_nodelay(true);
                     let conn_id = self.next_conn_id;
@@ -4847,7 +4856,7 @@ impl Server {
                     self.note_connect(conn_id);
                     had_work = true;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Ok(None) => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
@@ -7347,6 +7356,31 @@ mod tests {
             self.stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             quiet
         }
+    }
+
+    #[test]
+    fn existing_client_keeps_its_connection_when_the_listener_changes() {
+        let listener = WorldListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut server = Server::with_listener(ServerConfig::default(), listener.clone()).unwrap();
+        let old_address = listener.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, old_address);
+
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = occupied.local_addr().unwrap();
+        assert!(listener.change_port(Some(u32::from(address.port()))).is_err());
+        assert_eq!(server.local_addr(), None);
+        assert!(TcpStream::connect(old_address).is_err());
+        client.send(&mut server, C2S_KEEPALIVE, &[]);
+        client.read_until(S2C_KEEPALIVE);
+
+        drop(occupied);
+        assert_eq!(listener.change_port(Some(u32::from(address.port()))).unwrap(), address.port());
+        assert_eq!(server.local_addr(), Some(address));
+        let _new_client = TcpStream::connect(address).unwrap();
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.clients.len(), 2);
+        client.send(&mut server, C2S_KEEPALIVE, &[]);
+        client.read_until(S2C_KEEPALIVE);
     }
 
     #[test]

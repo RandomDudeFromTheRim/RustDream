@@ -15,6 +15,18 @@
 use super::state::*;
 use std::cell::{Cell, RefCell};
 
+/// A decimal port prefix, as accepted by 32-bit DreamDaemon's strtol.
+fn port_number(text: &str) -> u32 {
+    let text = text.trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'));
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let end = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
+        return 0;
+    }
+    let prefix = &text[..text.len() - digits.len() + end];
+    prefix.parse::<i32>().unwrap_or(if text.starts_with('-') { i32::MIN } else { i32::MAX }) as u32
+}
+
 #[derive(Default)]
 pub(crate) struct WorldLifecycle {
     shutdown: Cell<bool>,
@@ -157,13 +169,49 @@ impl Vm<'_> {
         })
     }
 
+    fn open_world_port(&self, arg: Val) -> Val {
+        let Some(listener) = &self.world_listener else { return Val::num(0.0) };
+        match arg.tag {
+            0x06 => {
+                let text = self.string_of(arg.data);
+                let request = text.split('\0').next().unwrap_or_default();
+                if !request.eq_ignore_ascii_case("auto") {
+                    let port = if request.eq_ignore_ascii_case("none") || request.eq_ignore_ascii_case("local") {
+                        None
+                    } else {
+                        Some(port_number(request))
+                    };
+                    let _ = listener.change_port(port);
+                }
+            }
+            0x2a => {
+                // DD truncates to a signed 32-bit integer before parsing the
+                // port. The unrestricted listener uses its low 16 bits.
+                let port = (arg.as_f32() as i32).max(-i32::MAX) as u32;
+                let _ = listener.change_port(Some(port));
+            }
+            _ => {
+                let _ = listener.change_port(Some(0));
+            }
+        }
+        // DD returns the current port, including zero after a close or a bind
+        // failure. Read it from the actual listener before DM continues.
+        let port = listener.local_addr().map_or(0, |address| address.port());
+        let result = Val::num(f32::from(port));
+        if let Some(id) = self.strings.iter().position(|name| name == "port") {
+            self.world.set(id as u32, result);
+        }
+        result
+    }
+
     /// The built-in `/world` procs reached through `..()` or a call with no
     /// DM override, where rustyond implements them.
-    pub(crate) fn world_builtin(&self, name: &str, src: Val, f: &Frame) -> Option<Result<Val, String>> {
+    pub(crate) fn world_builtin(&self, name: &str, src: Val, argv: &[Val], f: &Frame) -> Option<Result<Val, String>> {
         if src != WORLD {
             return None;
         }
         match name {
+            "OpenPort" => Some(Ok(self.open_world_port(argv.first().copied().unwrap_or(Val::null())))),
             // Default action: shut the world down.
             "Del" => {
                 self.request_shutdown();

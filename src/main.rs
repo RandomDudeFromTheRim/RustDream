@@ -1915,20 +1915,11 @@ fn build_server_config(
     path: &str,
     dmb: &MappedFile,
     args: &[String],
-    listen: &str,
     default_verb_category: ClientVerbCategory,
     login_domain_key: Vec<u8>,
 ) -> Option<net::server::ServerConfig> {
-    let addr = match parse_listen_addr(listen) {
-        Some(a) => a,
-        None => {
-            eprintln!("[net] invalid --listen address {listen:?}");
-            return None;
-        }
-    };
     let dmb_path = std::path::Path::new(path);
     let mut config = net::server::ServerConfig::default();
-    config.listen = addr;
     match launch::dd_auth(args, env::var("RUSTDREAM_DD_AUTH").ok().as_deref()) {
         Ok(oracle) => config.dd_auth = oracle,
         Err(error) => { eprintln!("[net] {error}"); return None; }
@@ -2199,7 +2190,16 @@ fn run() {
         return;
     }
     let path = &args[1];
-    let listen = option_value(&args, "--listen").map(str::to_string);
+    let listen = match option_value(&args, "--listen") {
+        Some(value) => match parse_listen_addr(value) {
+            Some(address) => Some(address),
+            None => {
+                eprintln!("[net] invalid --listen address {value:?}");
+                return;
+            }
+        },
+        None => None,
+    };
     let progress = progress::BootProgress::from_args(&args, started);
     let mut lists_off: usize = args
         .iter()
@@ -3754,6 +3754,16 @@ fn run() {
     if tile_w != tile_h {
         world_text_fields.push((icon_size_id, format!("{tile_w}x{tile_h}")));
     }
+    let world_listener = match listen.map(net::listener::WorldListener::bind).transpose() {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("[net] cannot bind {}: {error}", listen.unwrap());
+            return;
+        }
+    };
+    let world_port = world_listener.as_ref()
+        .and_then(net::listener::WorldListener::local_addr)
+        .map_or(0, |address| address.port());
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
         (id_of("maxx"), Val::num(world_dims.0 as f32)),
@@ -3761,7 +3771,7 @@ fn run() {
         (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
         (id_of("area"), Val { tag: 0x0b, data: layout.as_ref().map_or(0xffff, |l| l.world_area) }),
         (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
-        (id_of("port"), Val::num(listen.as_deref().and_then(parse_listen_addr).map_or(0, |address| address.port()) as f32)),
+        (id_of("port"), Val::num(f32::from(world_port))),
         (id_of("host"), Val { tag: 0x06, data: id_of("") }),
         (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
         (id_of("params"), world_params),
@@ -3925,6 +3935,7 @@ fn run() {
             boot_audit: (headless_round.is_some() || !queue_trace.is_empty() || args.iter().any(|a| a == "--boot-audit")).then(Default::default),
             var_names: &var_names,
             world: world.clone(),
+            world_listener: world_listener.clone(),
             large_ids: h.large,
             instance_prototypes: layout.as_ref().map(|l| l.inst_list.iter()
                 .zip(&l.instance_initializers).map(|(&(tag, data), &init)| (Val { tag, data }, init)).collect()).unwrap_or_default(),
@@ -4104,7 +4115,7 @@ fn run() {
                 vm.created_cfg.get(),
                 vm.typekey_sets.get()
             );
-            if let Some(listen) = listen.as_deref() {
+            if let Some(listener) = world_listener.clone() {
                 // The wire snapshot still needs one representative mob, but
                 // login now creates a separate real client and mob in the VM.
                 let preview_mob = ensure_listen_player(&vm);
@@ -4137,7 +4148,7 @@ fn run() {
                     .map(|domain| net::server::login_domain_key(domain))
                     .unwrap_or_default();
                 let Some(mut config) = build_server_config(
-                    path, &dmb_map, &args, listen, default_verb_category, login_domain_key,
+                    path, &dmb_map, &args, default_verb_category, login_domain_key,
                 ) else { return };
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
@@ -4180,7 +4191,6 @@ fn run() {
                     config.client_script.len(),
                     config.verb_frames.len()
                 );
-                let addr = config.listen;
                 // Run-time icons boot already put on the map join the login
                 // resource list, so the snapshot can name them.
                 for (id, data) in vm.icon_store.take_client_pending() {
@@ -4201,10 +4211,10 @@ fn run() {
                     snapshot.appearances.len(), snapshot.objects.len(), snapshot.area_appids.len(),
                     snapshot.player.x, snapshot.player.y, snapshot.player.z, snapshot.player.appid
                 );
-                let mut server = match net::server::Server::bind(config) {
+                let mut server = match net::server::Server::with_listener(config, listener.clone()) {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!("[net] cannot bind {addr}: {e}");
+                        eprintln!("[net] cannot start server: {e}");
                         return;
                     }
                 };
@@ -4220,7 +4230,9 @@ fn run() {
                 server.set_login_gate(true);
                 let serve_started = std::time::Instant::now();
                 let mut pending_logins = lifecycle::PendingLogins::default();
-                eprintln!("[net] listening on {addr}");
+                if let Some(addr) = listener.local_addr() {
+                    eprintln!("[net] listening on {addr}");
+                }
                 // Ticks run continuously while serving, as in dd.exe (`--ticks`
                 // is still accepted and changes nothing). The first snapshot is
                 // taken before MC initialization, when TG has only its static
@@ -4647,6 +4659,7 @@ fn run() {
             boot_audit: None,
             var_names: &var_names,
             world,
+            world_listener: None,
             large_ids: h.large,
             instance_prototypes: layout.as_ref().map(|l| l.inst_list.iter()
                 .zip(&l.instance_initializers).map(|(&(tag, data), &init)| (Val { tag, data }, init)).collect()).unwrap_or_default(),
