@@ -7297,6 +7297,8 @@ mod tests {
     impl MockClient {
         pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
             let mut stream = TcpStream::connect(addr).unwrap();
+            // Tests poll immediately after small writes; don't let Nagle defer them.
+            stream.set_nodelay(true).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let hs = Handshake {
                 proto: 516,
