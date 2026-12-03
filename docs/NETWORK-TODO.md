@@ -388,7 +388,7 @@ Still missing (re-queued as their own packages): `world/Reboot()`'s built-in
 (s2c `0x001e` to every link, the recycled-link re-handshake, and reloading the
 DMB in-process; `run()` has to keep the `Server` across a VM rebuild; `..()`
 prints a `[rustyond]` line and the world keeps running), `world.Export` to
-`byond://` and `http://`, `world.Import`, c2s `0x002a`, `0x0000` reasons 6-9,
+`byond://`, `world.Import` (HTTP GET is covered by `tests/tools/check_http_export.py`), c2s `0x002a`, `0x0000` reasons 6-9,
 and the encrypted key tail of `0x0083`.
 
 ## Things that are correct but look wrong

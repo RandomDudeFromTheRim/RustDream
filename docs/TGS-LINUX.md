@@ -15,9 +15,10 @@ Build with `cargo build --release --locked` and run from the game's directory:
 the listener running. A manager can pass URL-encoded world parameters through
 repeated `--params` options (the native `-params` spelling is also accepted).
 They are joined and decoded through the ordinary params2list implementation
-before global initialization and world/New. The configured listen port is also
-visible to those startup procs. A requested ephemeral port is not resolved before
-world/New; managed deployments must use a concrete port.
+before global initialization and world/New. The listener binds before those
+startup procs, so world.port contains its actual port even when port 0 requests
+an ephemeral port. world.OpenPort can change or close the listener during play;
+existing client connections survive listener changes.
 
 Native extensions must match the runtime host architecture. Linux x86_64 uses
 ELF x64 libraries, not Windows DLLs or BYOND's 32-bit extensions. A native ARM64
@@ -39,10 +40,15 @@ The installer rejects missing or escaping package paths. Existing deployment
 validation remains enabled.
 
 This is an experimental engine adapter, not verified production TGS support.
-The runtime still lacks world.Export HTTP callbacks used by DMAPI v5, and its
-default world.Reboot does not reload/reconnect the world. Full startup validation,
-watchdog updates, deployment swapping, port reassignment and reboot/reattach must
-be exercised end to end before declaring the managed lifecycle supported.
+The upstream DMAPI source now passes Startup/Prime, authenticated health checks
+and validation-only shutdown on both DreamDaemon and RustDream. It uses the
+generic asynchronous world.Export HTTP GET implementation, not a TGS-specific
+bridge URL exception. The bridge peer in that regression implements the TGS
+contract; it does not run the full management host.
+
+The default world.Reboot still does not reload/reconnect the world. Full host
+deployment validation, watchdog updates, deployment swapping and reboot/reattach
+must be exercised end to end before declaring the managed lifecycle supported.
 Initial process termination uses TGS's existing forced-stop fallback; graceful
 POSIX shutdown must not be assumed.
 
@@ -73,3 +79,31 @@ empty/repeated encoded parameters, global-initializer visibility and pre-New
 world.port against DreamDaemon. The test stores generated files in a temporary
 directory. `tests/live/check_dd_auth.py --environment` checks the TGS-style
 environment configuration with the stock client.
+
+Generic protocol checks:
+
+- `python -B -I tests/tools/check_open_port.py`: startup binding, overrides,
+  live reassignment, failed binding, close/reopen and numeric port conversion
+  against DreamDaemon.
+- `python -B -I tests/tools/check_http_export.py`: HTTP GET response-list
+  contents and ordering, duplicate/case-sensitive headers, header-map resizing,
+  files, redirects, failures and timer progress during a pending transfer.
+- `python -B -I tests/integration/tgs_dmapi/check.py`: compile the sibling
+  TGS DMAPI source and compare validation and live startup on both engines.
+
+## Remaining generic BYOND work
+
+Inbound server-to-server Topic and desktop DreamSeeker serving are implemented.
+Outbound `world.Export("byond://...")`, received-file `world.Import()`, persistent
+server-to-server sessions and native `world.Reboot()` reload/reconnect are still
+missing. Public Hub publishing also needs a full-session DD-link lifecycle and
+status/player reporting; the current DD sidecar certifies login only.
+
+HTTP GET accepts ordinary HTTP/HTTPS destinations. The regression above checks
+plain HTTP against Windows DreamDaemon 516.1667, including that transport's
+`"200 (null)"` status formatting. HTTPS certificate/redirect edge cases, POST
+form uploads, file/persist/client arguments, proxy configuration and matching
+Linux DreamDaemon status text are not validated. Transfers currently retain
+the existing safety ceilings (16 concurrent requests, 8 MiB per body, 256 KiB
+headers, 64 MiB retained files); these are implementation limits, not established
+BYOND limits. This is not a claim of complete world.Export parity.
