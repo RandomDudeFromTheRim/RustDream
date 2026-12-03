@@ -33,6 +33,7 @@ move it here.
 | `tools/scripts/session_timing.py`, `session_friction.py` | Where a Claude Code session's time went; which tool calls failed and why. |
 | `tools/scripts/dmref.py` | Looks up the DM reference. |
 | `tests/tools/check_root_report.py` | Seven offline headless checks of bounded non-deleting root reports. Compiles its tiny fixture in an owned temporary directory; starts neither DD nor a game server. |
+| `tests/tools/check_large_roots.py` | Offline headless allocation/release check above the 200,000-slot collection gate: disabled, enabled and guarded runs; asserts destruction, vars-only owner survival, list/assoc/field payload release. No server or DD; stable-ID tables remain allocated. |
 | `byond-dmb.exe game.dmb --auto --quiet --exec N --exec-list` | Runs a proc and prints its returned list as `EXEC-LIST` JSON rows with rendered keys, associated values and tags. Useful for inspecting production Spawn type lists without starting a client. |
 | `--exec-seq-until PREFIX` | After `--exec-seq`, repeats its final read proc until its rendered result starts with PREFIX. Bounded to 1,000 extra polls and ten seconds. Used to wait for background-loop completion before comparing the complete oracle result. |
 | `tools/scripts/dmb_rewrite.py` | Rewrites a `.dmb` into another GEN / min-compatibility layout (514, 515, class compat 468..516), lossless or refused; `--show` prints the version-gated fields. Used by `run_diff.ps1 -DmbRewrite` and `tools/scripts/dmb_versions.py`. |
@@ -84,6 +85,7 @@ Set to any value to enable unless noted.
 | `RUSTYOND_REFCOUNT_COLLAPSE_LOG_LIMIT` | Maximum `[refcount-collapse]` reclamation lines (default 50). |
 | `RUSTYOND_REFCOUNT_GUARD`, `RUSTYOND_REFCOUNT_GUARD_LOG`, `RUSTYOND_REFCOUNT_GUARD_STATS` | Reachability safety net for collapse: skip reachable candidates, and log or time the walk. |
 | `RUSTYOND_REFCOUNT_SETTLE_STATS` | `[refcount-settle]` queue counters: pops, stale entries, root-held deferrals, candidates and kills. |
+| `RUSTYOND_REFCOUNT_SCRATCH_LOG` | Opt-in A/B replacement trace with proc path and tagged old/new values. Streams to stderr without retaining history; normal runs avoid the log work. |
 | `RUSTYOND_REFCOUNT_EXIT_THRESHOLD` | Minimum queued zero transitions before a large world settles on proc exit (default 4096). `0` disables proc-exit settling; explicit `refcount()`/`del` safe points still settle. |
 | `RUSTYOND_REFCOUNT_AUDIT`, `RUSTYOND_REFCOUNT_AUDIT_EVERY`, `RUSTYOND_REFCOUNT_WATCH`, `RUSTYOND_REFCOUNT_HOLDERS` | Compare maintained counts with the old walk, watch one id, or dump its holders. |
 | `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot), `hud` (every 500 per-client HUD refreshes: mean fingerprint and rebuild time, skips). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |

@@ -1,6 +1,6 @@
 # Engine ownership audit
 
-Status: in progress, 2026-12-02. This is an ownership inventory and evidence log,
+Status: in progress, 2026-12-03. This is an ownership inventory and evidence log,
 not a claim that large-world reclamation is safe or long-round memory is bounded.
 The large-world collapse gate stays disabled by default. No production server was
 started for this audit.
@@ -34,7 +34,8 @@ native reference dispatch charges a view to its owner.
 | Pending engine callback results | Lifecycle queue visitor | Transferred to scoped batch roots until consumer finishes | Fixed; scoped-root unit regression |
 | Values held by reentrant Rust scopes | `NativeRootScopes` tied to the world/counter lifetime | Guard drop unregisters and queues zero-count values | Added; nested ownership/borrow/release unit regression |
 | Synchronous atom-builtin arguments | Counted borrowed slice registration, scoped to the world | Builtin return unregisters and queues released values | `396a095`; three native Enter/Exit checks; receiver and future iterator members are not extra pins |
-| Invocation-local interpreter scratch Values A/B | Not yet represented completely | Source says overwrite, return and sleep; not suspended-frame cache slots | Confirmed omission; five pending `steproots` comparisons remain failing |
+| Invocation-local interpreter scratch Values A/B | World-scoped, stack-allocated owning cells, visited in count/candidate/guard scans | Reviewed instruction overwrites and transfers, same-frame catch, return and sleep | Core implemented; ten native arithmetic/catch/sleep checks pass; specialized writer inventory remains incomplete |
+| New allocation reference and pending constructor argv | Counted scoped roots before initializers; argv transferred before constructor dispatch | Allocation ownership transfers to result; constructor takes argument ownership | Three native allocation checks pass, including temporary arguments and explicit deletion |
 | Datum whose Del omits its parent | Its outgoing fields remain counted; automatic-dispatch bias tracked separately | Default/parent Del performs deallocation and removes metadata | Native `delownership` regression; retained fields must not be dropped merely because the override returned |
 | Byondapi args, awaited results, persistent/temporary values | Native visitor | Context/await completion, release, tick boundary | Borrow failure now explicitly makes scan incomplete |
 | Regex cursor | Native visitor | Cursor replacement/removal | Borrow failure now explicitly makes scan incomplete; cursor is currently a text value |
@@ -220,12 +221,17 @@ No server or DreamDaemon is started by this check.
 
 ## Newly confirmed interpreter root omission
 
-All five cases in `tests/probes_pending/steproots` remain failing reductions,
-separate from the green default regression total. Before callback-argv ownership
+The five cases in `tests/probes_pending/steproots` are separate from the green
+default regression total. Before callback-argv ownership
 was fixed, RustDream destroyed the detached mover during Cross and reported an
 entry count of 2 versus DD's 4. Registering the builtin argument buffer fixes
 survival inside Cross and raises the count to 3; it does not supply the missing
-invocation scratch owner or its post-call release boundary.
+invocation scratch owner or its post-call release boundary. The new invocation
+slots make the entry count match DD's 4 in all five cases, and the three
+target-taking step checks now pass. Step and step_rand still differ after the
+callback. A proposed unconditional Move old-location gate was rejected because
+the direct-Move oracle contradicts it. Native step can select a four-argument
+pixel-offset Move path; the exact remaining branch/lifetime difference is open.
 
 The source identifies two invocation-local scratch Values, separate from
 cache/cache_key, and counted argument arrays held by builtin callback dispatch.
@@ -235,6 +241,52 @@ root visitor includes these Values, and suspension/return clears them. The
 reviewed rules and remaining writer inventory are in
 [Interpreter scratch roots](INTERPRETER-ROOTS.md). This is the current fix
 priority; the audit and large-world gate remain open.
+
+## Invocation and allocation roots implemented
+
+Scratch A/B have stack-allocated Cell storage registered for each active interpreter
+invocation, scoped to its world. Nested invocations remain independently visible.
+They are not cloned into pending frames. Reviewed GetVar/SetVar address modes,
+step operands, comparisons, Test/type tests, LocateType, Throw/Del, common binary
+and compound arithmetic update or transfer these owners. The old diagnostic
+trace.aug_rhs approximation is removed. Numeric Mod/Pow and numeric compound
+shift/modulo preserve B as native does; null compound-add transfers B into A.
+This is not a claim that every specialized instruction branch has been covered.
+
+Same-frame catch clears A while preserving B. Both the first sleep and a re-sleep
+settle released invocation roots after persistent frame copies are queued. Normal
+frame caches remain owned across sleep. New allocation and pending constructor
+arguments now survive initializers; the constructor receives transferred argv,
+and the allocation reference stays owned until the result is published. Explicit
+deletion still invalidates the object. Ten scratch and three allocation oracle
+checks cover these boundaries.
+
+Source review also establishes that world.Error runs before the failing frame and
+scratch values are cleaned up. The runtime still reports that error after leaving
+the execution slice; correcting that boundary is the next concrete safety fix.
+
+## Offline large-world allocation/release check
+
+`python tests/tools/check_large_roots.py` crosses the 200,000-slot gate using a
+tiny headless fixture with 210,264 list slots, then releases four batches of 64
+objects with list payloads, associations and spilled field vectors. It starts no
+server or DreamDaemon. A live object is retained only through its vars view.
+
+| Measurement | Collection disabled | Enabled | Enabled + reachability guard |
+|---|---:|---:|---:|
+| Destroyed batch objects | 0 | 256 | 256 |
+| Live object slots | 258 | 2 | 2 |
+| Dead list slots | 0 | 260 | 260 |
+| List storage bytes | 12,184,320 | 7,987,968 | 7,987,968 |
+| Field heap bytes | 24,744 | 168 | 168 |
+| Association entries | 257 | 1 | 1 |
+
+All three modes preserve the padding and vars-held object's payload/sentinel.
+The enabled paths free 4,196,352 list-storage bytes and 24,576 field bytes while
+keeping the same stable-ID table high-water mark. Counter, association-header
+and object/list slot tables are not reclaimed by this test. Guard agreement
+only checks known roots; shared omissions are still possible. These fixture
+numbers are neither a production RSS prediction nor hours-long leak validation.
 
 ## Cache and destruction-boundary corrections
 
@@ -279,6 +331,10 @@ attribute the remaining GiBs or promise a reduction without those measurements.
 
 ## Validation for the implemented fixes
 
+- Invocation/allocation release build: PASS; full release units: 348 PASS,
+  4 ignored. Full differential: checks=2646 PASS=2584 FAIL=0 N-A=62 OTHER=0.
+  OpenDream: PASS=476, NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. Seven bounded
+  report modes and the three large-world allocation modes pass. No production run.
 - Callback/cache/destruction release build: PASS; full release units: 346 PASS,
   4 ignored. Focused native checks: 98/98. Full differential:
   checks=2630 PASS=2568 FAIL=0 N-A=62 OTHER=0. OpenDream: PASS=476,

@@ -1,5 +1,33 @@
 # Runtime status (START HERE)
 
+## Invocation/allocation root fixes, 2026-12-03
+
+Interpreter scratch A/B now have separate invocation-owned cells, counted and
+visited across nested DM calls, without copying them into sleeping frames.
+Reviewed variable, movement and arithmetic paths transfer/replace the slots;
+same-frame catch preserves B and clears A. First-sleep and re-sleep boundaries
+now settle released temporary owners. The trace.aug_rhs approximation is removed.
+New allocation and pending constructor-argument references are rooted during
+initializers, then transferred to their result/frame owners.
+
+Ten scratch and three allocation checks match fresh DD oracles. The mapped step
+fixture now matches callback count 4 in all five cases, with three complete checks
+passing; step/rand post-callback lifetime still differs. An unconditional Move
+location check was disproved and rejected. The separate direct-Move probe is 3/3;
+`2de0572` prevents a hook-deleted mover from being reinserted into contents.
+
+Release build PASS; full units **348 PASS, 4 ignored**. Differential:
+**checks=2646 PASS=2584 FAIL=0 N-A=62 OTHER=0**. OpenDream **476 PASS**,
+NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. Seven report-mode checks pass.
+
+The new offline large-world check passes disabled/enabled/guarded modes above
+210,000 list slots: enabled collection frees 256 objects, 260 lists, 256 assoc
+entries, 4,196,352 list-storage bytes and 24,576 field bytes, preserving an object
+held only through vars. Dense ID tables keep their high-water mark. No production
+server was started and no hours-long memory claim is made. Collection remains
+gated pending remaining writer/view ownership and world.Error lifetime work.
+See [the memory audit](MEMORY-ROOT-AUDIT.md).
+
 ## Native callback/cache ownership and datum destruction
 
 `396a095` retains synchronous atom-builtin arguments across reentrant DM calls.

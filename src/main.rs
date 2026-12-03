@@ -4618,6 +4618,7 @@ fn run() {
             }
         }
         vm.drain();
+        vm.log_memory("exec-return");
     }
 
     if !exec_seq.is_empty() {
