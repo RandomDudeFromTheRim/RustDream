@@ -296,6 +296,10 @@ impl<'a> Vm<'a> {
             _ => false,
         };
 
+        // A hook can delete the mover; do not reinsert a dead slot into contents.
+        if !matches!(object_tag(f, src.data), 0x08 | 0x09) {
+            return Ok(Val::num(0.0));
+        }
         set_loc(f, src.data, new_loc);
 
         if let Some(o) = old {
