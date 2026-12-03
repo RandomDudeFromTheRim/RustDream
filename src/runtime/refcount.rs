@@ -26,6 +26,75 @@ use super::state::*;
 
 mod report;
 
+/// Native interpreter temporaries. These belong to one invocation, not to the
+/// persistent frame copied by sleep/spawn.
+pub(crate) struct ScratchValues([Cell<Val>; 2]);
+
+impl ScratchValues {
+    pub(crate) fn new() -> Self { Self([Cell::new(Val::null()), Cell::new(Val::null())]) }
+    pub(crate) fn get(&self, slot: usize) -> Val { self.0[slot].get() }
+    pub(crate) fn replace(&self, slot: usize, value: Val) -> Val { self.0[slot].replace(value) }
+    pub(crate) fn take(&self, slot: usize) -> Val { self.replace(slot, Val::null()) }
+}
+
+#[derive(Clone, Copy)]
+struct ScratchSpan {
+    values: *const ScratchValues,
+    counts: *const RefCell<RefCounts>,
+}
+
+thread_local! {
+    static SCRATCH_VALUES: RefCell<Vec<ScratchSpan>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct ScratchRoots<'a> {
+    values: &'a ScratchValues,
+    counts: &'a RefCell<RefCounts>,
+}
+
+impl<'a> ScratchRoots<'a> {
+    pub(crate) fn enter(values: &'a ScratchValues, counts: &'a RefCell<RefCounts>) -> Self {
+        SCRATCH_VALUES.with(|active| active.borrow_mut().push(ScratchSpan { values, counts }));
+        Self { values, counts }
+    }
+}
+
+impl Drop for ScratchRoots<'_> {
+    fn drop(&mut self) {
+        SCRATCH_VALUES.with(|active| {
+            let span = active.borrow_mut().pop().expect("missing interpreter scratch roots");
+            assert!(std::ptr::eq(span.values, self.values));
+            assert!(std::ptr::eq(span.counts, self.counts));
+        });
+        let mut counts = self.counts.borrow_mut();
+        // The zero queue is LIFO; frame-exit candidates are added afterward.
+        for slot in [1, 0] {
+            let value = counts.owner_value(self.values.take(slot));
+            let count = match value.tag {
+                0x29 => counts.object(value.data),
+                0x28 if value.data != u32::MAX => counts.list(value.data),
+                _ => continue,
+            };
+            if count == 0 { counts.queue(value.tag, value.data, current_frame()); }
+        }
+    }
+}
+
+fn for_each_scratch_value(counts: &RefCell<RefCounts>, mut visit: impl FnMut(Val)) -> bool {
+    SCRATCH_VALUES.with(|active| {
+        let Ok(spans) = active.try_borrow() else { return false };
+        for span in spans.iter() {
+            if !std::ptr::eq(span.counts, counts) { continue; }
+            // SAFETY: ScratchRoots borrows the stack-allocated cells for the
+            // entire registration; mutation is only through Cell on this thread.
+            let values = unsafe { &*span.values };
+            visit(values.get(0));
+            visit(values.get(1));
+        }
+        true
+    })
+}
+
 #[derive(Clone, Copy)]
 struct RootSpan {
     values: *const Val,
@@ -988,6 +1057,7 @@ impl<'a> Vm<'a> {
         mut visit: impl FnMut(Val),
     ) -> bool {
         let mut complete = for_each_borrowed_value(&self.world.ref_counts, &mut visit);
+        complete &= for_each_scratch_value(&self.world.ref_counts, &mut visit);
         for &value in self.world.fields.values() {
             visit(value);
         }
@@ -1980,6 +2050,42 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_slots_are_live_invocation_roots_and_transfers_do_not_release() {
+        let counts = RefCell::new(RefCounts::default());
+        let outer = ScratchValues::new();
+        let outer_roots = ScratchRoots::enter(&outer, &counts);
+        outer.replace(0, Val::object(7));
+        {
+            let inner = ScratchValues::new();
+            let _inner_roots = ScratchRoots::enter(&inner, &counts);
+            inner.replace(1, Val::object(9));
+            let mut values = Vec::new();
+            assert!(for_each_scratch_value(&counts, |value| { if value.tag != 0 { values.push(value); } }));
+            assert_eq!(values, vec![Val::object(7), Val::object(9)]);
+            assert_eq!(inner.take(1), Val::object(9));
+        }
+        assert_eq!(counts.borrow().zero_len(), 0);
+        drop(outer_roots);
+        assert_eq!(counts.borrow_mut().pop_zero(), Some((0x29, 7, current_frame())));
+        assert_eq!(outer.get(0), Val::null());
+        assert!(SCRATCH_VALUES.with(|active| active.borrow().is_empty()));
+    }
+
+    #[test]
+    fn scratch_registration_is_world_scoped_and_unreadable_scans_fail_closed() {
+        let first = RefCell::new(RefCounts::default());
+        let second = RefCell::new(RefCounts::default());
+        let values = ScratchValues::new();
+        let _roots = ScratchRoots::enter(&values, &first);
+        values.replace(0, Val::object(7));
+        assert!(for_each_scratch_value(&second, |_| panic!("another world's roots")));
+        SCRATCH_VALUES.with(|active| {
+            let _updating = active.borrow_mut();
+            assert!(!for_each_scratch_value(&first, |_| panic!("incomplete roots")));
+        });
+    }
 
     #[test]
     fn borrowed_native_arguments_survive_nested_calls_and_queue_on_release() {

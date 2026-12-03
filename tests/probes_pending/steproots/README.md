@@ -13,7 +13,12 @@ At `a9e3062` plus the diagnostic report, all five checks fail. During Cross,
 DD still sees the temporary mover, while RustDream has already run its Del.
 The count observed before detachment was 4 on DD and 2 on RustDream. After the
 callback-argument fix (`396a095`), the mover survives inside Cross and the count
-is 3, but all five complete comparisons still fail. The exact
+is 3, but all five complete comparisons still fail at that checkpoint. The new
+invocation-root implementation makes all counts match 4 and passes the three
+target-taking cases. Step/rand's later lifetime still differs. A universal Move
+old-location gate is contradicted by `moveinterruption` and must not be used to
+make this fixture pass. Native step can take a different pixel-offset Move route;
+its precise remaining branch/lifetime difference remains unresolved. The exact
 post-step lifetime differs between step/rand and the target-taking variants.
 Do not make these expectations positional, hand-maintained or runtime-derived.
 

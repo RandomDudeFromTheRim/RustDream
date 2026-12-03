@@ -47,15 +47,17 @@ Only the stated paths have been reviewed.
 | Instructions | Reviewed scratch behavior |
 | --- | --- |
 | End 0x000; Ret 0x012 | Ret transfers its popped result into the frame return slot. Both exit through a tail that tears down the frame, clears A then B, and then delivers the result or callback (0x10153657, 0x1014a249). |
-| New 0x001 | The handler uses stack slots for the type/result and arguments, without directly changing A or B, including across constructor dispatch (0x1014c0e4, 0x10167940). |
+| New 0x001 | The handler uses stack slots for the type/result and arguments, without directly changing A or B (0x1014c0e4, 0x10167940). Datum and object allocators hold an initial reference while type initializers run, before publishing the new instance into the caller's result slot (0x1020fdc0, 0x10210530, 0x10206b60). Argument slots retain their counted values during initialization despite being above the caller's reduced stack depth; constructor dispatch takes over those references without a copy retain (0x10156890, 0x1022a740). The result slot is populated before constructor dispatch. |
 | STEP 0x086, STEP_RAND 0x08a | Move the popped mover into A. STEP with a vector direction first moves that vector into B. |
 | STEP_TO 0x087, STEP_AWAY 0x088, STEP_TOWARDS 0x089 | Move the target into A, then the mover into B, before calling movement. |
 | GetVar 0x033 | Resolve into A, transfer the resolved value onto the stack, then empty A. Resolution can itself update the frame cache. |
 | SetVar 0x034 | Move the popped value into A before assignment. Local, argument, global, cache, and cache-key destinations transfer A into the destination and empty A. An object field write can leave A live. A chained field target first resolves its receiver into A, transfers that receiver into the frame cache, then restores the assignment value to A. |
 | SetVarExpr 0x035 | Copy the top stack value into A, retaining both copies, before assignment. |
 | Comparisons 0x037–0x03c | Move the popped right operand into A before comparing or calling an overload; the left operand initially stays on the stack. |
-| Add, Sub, Mul, Div 0x03e–0x041 | Move the popped right operand into B. Some type-dependent paths also write A. |
-| Mod 0x042 | On the reviewed binary path, move the right operand into B and then the left into A. Other branches require review. |
+| Add, Sub, Mul, Div 0x03e–0x041 | Move the popped right operand into B. Ordinary numeric paths leave A unchanged; overload paths move the left operand into A and push the returned value separately, leaving both operand slots retained. Add/Sub have vector conversion paths that also replace A (0x1013fcca, 0x10140309, 0x10140839, 0x10140bdc). Other specialized branches require review. |
+| Mod 0x042; Pow 0x06a | Overload paths move right into B, left into A, and push the result separately. Ordinary numeric paths leave A and B unchanged. Mod pixloc/vector paths move right into B but leave A unchanged (0x10141179, 0x101429e4). |
+| AugAdd, AugSub, AugMul, AugDiv 0x045–0x048; AugBand, AugBor, AugXor 0x04a–0x04c | Resolve the target into A, then move the popped right operand into B before type dispatch (0x10143905, 0x10143e4f, 0x101441f2, 0x101444d7, 0x10144e2c, 0x101450c5, 0x10145373). AugAdd with a null target transfers B into A and empties B. The ordinary non-null list Add/Sub paths mutate the list and continue with both slots retained; other subsequent paths depend on type and destination. |
+| AugMod 0x049, 0x177 | Resolve the target into A. The ordinary numeric path converts the right operand without writing B; overload and pixloc/vector paths move it into B (0x10144982, 0x10144c08). |
 | Augmented shifts 0x04d–0x04e | Resolve the target into A. The numeric path converts the right operand without moving it into B, then replaces A with the numeric result. The overload path moves the right operand into B and later replaces A with the returned value. |
 | Output 0x003 | Move the output value into A, then the target into B. |
 | Legacy sound output 0x006 | Convert the repeat operand, then move the file into A and the target into B. |
@@ -93,7 +95,22 @@ SetVar destination ownership, as reviewed in 0x1012fef0:
 
 Procedure selectors without dedicated assignment cases fall through to the
 generic field-write helper; this observation does not establish that the write
-succeeds. The exact scratch behavior when an error is caught remains open.
+succeeds.
+
+For a runtime error or throw caught by a handler in the current frame,
+0x10153496 first releases stack values above the saved try depth, then clears
+A and transfers the exception to the operand stack through A, leaving A empty.
+It does not overwrite B. The Throw handler already transfers its exception out
+of A before entering this catch. Later catch-block instructions may write either
+slot. If there is no handler in the current frame but an eligible caller has
+one, the exception is staged for propagation and the current frame exits first:
+frame contents are cleared, then A and B, then the instance and its src/args
+are released before the caller handles the exception (0x10153496, 0x101336e0,
+0x10153657, 0x10158980). If no caller handler applies and world.Error is
+invoked, it runs before this cleanup, while the failing frame and its A/B remain
+live. Its exception argument is copied and retained for the call (0x10153496,
+0x101567c0). Conditional rethrows and scheduling boundaries need separate
+focused comparisons.
 
 The default tile Enter/Exit contents loop uses a live chain iterator, not an
 owning snapshot of all future participants (0x10184e70, 0x10185270, 0x10163f20,
@@ -124,8 +141,8 @@ handler slices identified 176 candidate opcode values; shared tails inflate
 that count, while indirect assignments can add writers the scan misses. Each
 handler and its conditional helper paths still require review, especially
 variable address modes, overloaded operators, iteration and call variants.
-Exception-unwind and caught-error scratch cleanup also require further review;
-the Throw handler alone does not establish their complete behavior.
+Conditional exception rethrows, scheduling boundaries and world.Error behavior
+need focused comparisons; the reviewed cleanup paths are not exhaustive.
 Do not treat the table or candidate count as a complete implementation spec.
 The full Interp_RunProc export at 0x1013dd30 is disassembly because whole-function
 decompilation failed; the existing per-handler exports provide the reviewed

@@ -2,6 +2,7 @@
 
 use super::icons::PIXELS;
 use super::state::*;
+use super::refcount::{BorrowedValueRoots, ScratchRoots, ScratchValues};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -265,6 +266,8 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
+        let scratch = ScratchValues::new();
+        let _scratch_roots = ScratchRoots::enter(&scratch, &self.world.ref_counts);
         self.open_tries.set(self.open_tries.get() + f.tries.len());
         let profile_proc = self.cur_proc.get();
         let profile_root = self.call_stack.borrow().len() == 1;
@@ -286,7 +289,7 @@ impl<'a> Vm<'a> {
             PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
         }
         loop {
-            let out = self.exec_body(words, f, depth, stack, pc, capture);
+            let out = self.exec_body(words, f, depth, stack, pc, capture, &scratch);
             // Byondapi's extra return after an await is not an error: no origin, no catch.
             let extra = matches!(&out, Err(e) if super::byondapi::is_extra_return(e));
             if let Err(e) = &out
@@ -301,6 +304,7 @@ impl<'a> Vm<'a> {
                 Err(e) if !f.tries.is_empty() && !extra => {
                     self.open_tries.set(self.open_tries.get() - 1);
                     pc = self.enter_catch(f, stack, &e);
+                    self.scratch_replace(f, stack, &scratch, 0, Val::null());
                 }
                 other => {
                     self.open_tries.set(self.open_tries.get() - f.tries.len());
@@ -794,7 +798,7 @@ impl<'a> Vm<'a> {
         set.is_none_or(|v| self.truthy(&v))
     }
 
-    fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, capture: bool) -> Result<Outcome, String> {
+    fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, capture: bool, scratch: &ScratchValues) -> Result<Outcome, String> {
         let mut budget: u64 = 0;
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
@@ -1132,6 +1136,12 @@ impl<'a> Vm<'a> {
                         }
                     };
                     let obj = Val { tag: 0x29, data: id };
+                    // Allocation owns the instance before it reaches the result
+                    // stack slot. Pending arguments stay owned through initializers,
+                    // then transfer into the constructor frame without a second copy.
+                    let allocated = [obj];
+                    let allocation_root = BorrowedValueRoots::enter(&allocated, &self.world.ref_counts);
+                    let argument_roots = (!nargs.is_empty()).then(|| BorrowedValueRoots::enter(&nargs, &self.world.ref_counts));
                     f.world.dir_set.init_image_family(id, class_id);
                     if matches!(tag, 0x08 | 0x09 | 0x0a | 0x0b) {
                         if replaced_turf {
@@ -1151,13 +1161,16 @@ impl<'a> Vm<'a> {
                         if depth > 200 {
                             return Err("new depth exceeded".into());
                         }
+                        drop(argument_roots);
                         self.call_frame(proc, nargs, depth + 1, obj, f)?;
                     } else if self.is_image_value(f, obj) {
                         self.apply_image_args(f, id, &nargs, &named)?;
+                        drop(argument_roots);
                     } else {
                         if let Some(result) = self.image_builtin_new(obj, &nargs, f) {
                             result?;
                         }
+                        drop(argument_roots);
                     }
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
@@ -1168,6 +1181,7 @@ impl<'a> Vm<'a> {
                     // safe point reclaim an object that had no owner yet.
                     super::refcount::candidate(obj);
                     stack.push(obj);
+                    drop(allocation_root);
                 }
                 0x09b => {
                     let dst = stack.pop().unwrap_or(Val::null());
@@ -1204,6 +1218,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0d => {
                     let v = stack.pop().unwrap_or(Val::null());
+                    self.scratch_replace(f, stack, scratch, 0, v);
                     f.flag = self.truthy(&v);
                 }
                 0x0da => {
@@ -1317,8 +1332,9 @@ impl<'a> Vm<'a> {
                 }
                 0x12d => {
                     let v = stack.pop().unwrap_or_else(Val::null);
+                    self.scratch_replace(f, stack, scratch, 0, v);
                     let text = self.render_val(&v);
-                    if let Some(old) = self.pending_throw.replace(Some(v)) {
+                    if let Some(old) = self.pending_throw.replace(Some(scratch.take(0))) {
                         super::refcount::candidate(old);
                     }
                     return Err(text);
@@ -1927,38 +1943,43 @@ impl<'a> Vm<'a> {
                 }
                 0x33 => {
                     let var = decode_var(words, &mut pc);
-                    let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-                    let v = self.read_cache_target(f, &var)?;
-                    drop(roots);
+                    let v = self.read_scratch_target(f, stack, scratch, &var)?;
                     stack.push(v);
+                    scratch.take(0);
                 }
                 0x34 | 0x35 => {
                     last_aug_operand = Some(pc);
                     let var = decode_var(words, &mut pc);
                     let v = stack.pop().unwrap_or(Val::null());
-                    let values = [v, v];
-                    let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-                    let operand = matches!(v.tag, 0x28 | 0x29).then(|| super::refcount::BorrowedValueRoots::enter(
-                        &values[..if op == 0x35 { 2 } else { 1 }], &self.world.ref_counts));
-                    let var = self.assignment_cache_target(f, var)?;
+                    let values = [v];
+                    let expression = (op == 0x35).then(|| BorrowedValueRoots::stack(&values, &self.world.ref_counts));
+                    self.scratch_replace(f, stack, scratch, 0, v);
+                    let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                    let var = self.assignment_scratch_target(f, scratch, var)?;
                     let old_cache = f.cache.get();
                     let old_key = f.cache_key.get();
                     let cache_write = matches!(var, Var::Cache);
                     let key_write = matches!(var, Var::CacheKey);
-                    self.assign(f, var, v, depth)?;
-                    drop(operand);
+                    self.assign_scratch(f, scratch, var, v, depth)?;
                     if cache_write { self.settle_cache_release(f, old_cache, f.cache.get()); }
                     if key_write { self.settle_cache_release(f, old_key, f.cache_key.get()); }
                     drop(roots);
                     if op == 0x35 {
                         stack.push(v);
                     }
+                    drop(expression);
                 }
                 0x36 => stack.push(Val::num(if f.flag { 1.0 } else { 0.0 })),
                 0x3e | 0x3f | 0x40 | 0x41 | 0x42 | 0x6a => {
                     let b = stack.pop().unwrap_or(Val::null());
-                    let a = stack.pop().unwrap_or(Val::null());
                     let symbol = match op { 0x3e => "+", 0x3f => "-", 0x40 => "*", 0x41 => "/", 0x42 => "%", _ => "**" };
+                    let a = stack.last().copied().unwrap_or(Val::null());
+                    let overloaded = self.operator_proc(a, symbol).is_some();
+                    if matches!(op, 0x3e..=0x41) || overloaded || (op == 0x42 && a.tag == VEC_TAG) {
+                        self.scratch_replace(f, stack, scratch, 1, b);
+                    }
+                    let a = stack.pop().unwrap_or(Val::null());
+                    if overloaded { self.scratch_replace(f, stack, scratch, 0, a); }
                     if let Some(result) = self.call_operator(f, a, symbol, b, depth)? {
                         stack.push(result);
                         continue;
@@ -2055,6 +2076,7 @@ impl<'a> Vm<'a> {
                 }
                 0x13 | 0x14 | 0x15 | 0x16 | 0x17 => {
                     let v = stack.pop().unwrap_or(Val::null());
+                    self.scratch_replace(f, stack, scratch, 0, v);
                     let ok = if v.tag == 0x29 {
                         let objs = f.objects.borrow();
                         if let Some(o) = objs.get(v.data as usize) {
@@ -2101,6 +2123,7 @@ impl<'a> Vm<'a> {
                 }
                 0x97 => {
                     let container = stack.pop().unwrap_or_else(Val::null);
+                    self.scratch_replace(f, stack, scratch, 0, container);
                     let kind = stack.pop().unwrap_or_else(Val::null);
                     stack.push(self.locate_type(f, kind, container));
                 }
@@ -2597,24 +2620,22 @@ impl<'a> Vm<'a> {
                         stack.pop();
                     }
                     let kind = if is_walk { base - 5 } else { base };
-                    let mut pop = || stack.pop().unwrap_or(Val::null());
-                    let (from, target, extra) = match kind {
-                        0x86 | 0x89 => {
-                            let target = pop();
-                            (pop(), target, Val::null())
+                    let extra = if matches!(kind, 0x87 | 0x88) { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
+                    let target = if matches!(kind, 0x86..=0x89) { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
+                    if !is_walk {
+                        if matches!(kind, 0x87..=0x89) {
+                            self.scratch_replace(f, stack, scratch, 0, target);
+                        } else if kind == 0x86 && target.tag == VEC_TAG {
+                            self.scratch_replace(f, stack, scratch, 1, target);
                         }
-                        0x87 | 0x88 => {
-                            let extra = pop();
-                            let target = pop();
-                            (pop(), target, extra)
-                        }
-                        _ => (pop(), Val::null(), Val::null()),
-                    };
+                    }
+                    let from = stack.pop().unwrap_or(Val::null());
                     if is_walk {
                         // Walking is not driven: walk(Ref, 0) and every walk start
                         // are accepted and do nothing.
                         continue;
                     }
+                    self.scratch_replace(f, stack, scratch, usize::from(matches!(kind, 0x87..=0x89)), from);
                     f.flag = false;
                     if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) {
                         continue;
@@ -2994,8 +3015,7 @@ impl<'a> Vm<'a> {
                 0x178 => {
                     // refcount(x): references to x besides the one just pushed.
                     let target = stack.pop().unwrap_or(Val::null());
-                    let aug = self.trace.borrow().last().map_or(Val::null(), |t| t.aug_rhs);
-                    let n = self.refcount(f, stack, aug, target);
+                    let n = self.refcount(f, stack, Val::null(), target);
                     stack.push(Val::num(n as f32));
                 }
                 0x69 => {
@@ -4200,6 +4220,7 @@ impl<'a> Vm<'a> {
                 }
                 0x37 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c => {
                     let b = stack.pop().unwrap_or(Val::null());
+                    self.scratch_replace(f, stack, scratch, 0, b);
                     let a = stack.pop().unwrap_or(Val::null());
                     if op >= 0x39 {
                         use super::arith::Compare;
@@ -4260,11 +4281,24 @@ impl<'a> Vm<'a> {
                 }
                 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x177 => {
                     last_aug_operand = Some(pc);
-                    let var = self.assignment_target(f, decode_var(words, &mut pc))?;
+                    let var = self.resolve_scratch_target(f, stack, scratch, decode_var(words, &mut pc))?;
+                    self.ensure_overlay_list(f, &var);
+                    let a = self.read_scratch_target(f, stack, scratch, &var)?;
                     let b = stack.pop().unwrap_or(Val::null());
-                    if let Some(t) = self.trace.borrow_mut().last_mut() {
-                        t.aug_rhs = b;
+                    let symbol = match op {
+                        0x45 => "+", 0x46 => "-", 0x47 => "*", 0x48 => "/", 0x49 => "%",
+                        0x4a => "&", 0x4b => "|", 0x4c => "^", 0x4d => "<<", 0x4e => ">>", _ => "%%",
+                    };
+                    let overloaded = self.operator_proc(a, &format!("{symbol}=")).is_some()
+                        || self.operator_proc(a, symbol).is_some();
+                    if matches!(op, 0x45..=0x48 | 0x4a..=0x4c) || a.tag == VEC_TAG || overloaded {
+                        self.scratch_replace(f, stack, scratch, 1, b);
                     }
+                    if op == 0x45 && a.tag == 0 {
+                        scratch.take(1);
+                        self.scratch_replace(f, stack, scratch, 0, b);
+                    }
+                    let _stack_roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.contents_id)
                         && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
@@ -4279,8 +4313,6 @@ impl<'a> Vm<'a> {
                         }
                         continue;
                     }
-                    self.ensure_overlay_list(f, &var);
-                    let a = get_var(f, &var);
                     if a.tag == 0x28 && matches!(op, 0x45 | 0x46 | 0x4b)
                         && let Some(result) = self.direct_contents_method(f, a.data, if op == 0x46 { "Remove" } else { "Add" }, &[b])
                     {
@@ -4340,12 +4372,12 @@ impl<'a> Vm<'a> {
                         };
                         if let Some(r) = self.call_operator(f, a, &format!("{symbol}="), b, depth)? {
                             if r.tag != 0x00 && r != a {
-                                self.assign(f, var, r, depth)?;
+                                self.assign_scratch(f, scratch, var, r, depth)?;
                             }
                             continue;
                         }
                         if let Some(r) = self.call_operator(f, a, symbol, b, depth)? {
-                            self.assign(f, var, r, depth)?;
+                            self.assign_scratch(f, scratch, var, r, depth)?;
                             continue;
                         }
                     }
@@ -4377,7 +4409,7 @@ impl<'a> Vm<'a> {
                             return Err(error);
                         }
                         if let super::arith::Arith::Value(v) = rule {
-                            self.assign(f, var, v, depth)?;
+                            self.assign_scratch(f, scratch, var, v, depth)?;
                             continue;
                         }
                     }
@@ -4388,7 +4420,7 @@ impl<'a> Vm<'a> {
                         if (a.tag == 0x29 || b.tag == 0x29)
                             && let Some(result) = self.matrix_arith(f, symbol, a, b)
                         {
-                            self.assign(f, var, result?, depth)?;
+                            self.assign_scratch(f, scratch, var, result?, depth)?;
                             continue;
                         }
                         if let Some(result) = self.vector_arith(symbol, a, b) {
@@ -4465,7 +4497,9 @@ impl<'a> Vm<'a> {
                             _ => Val::num(super::pure::bit_op(">>", x, y, true)),
                         }
                     };
-                    self.assign(f, var, r, depth)?;
+                    if !(a.tag == 0x28 && matches!(op, 0x45 | 0x46) && r == a) {
+                        self.assign_scratch(f, scratch, var, r, depth)?;
+                    }
                 }
                 0x22 => {
                     // rand() is [0, 1); rand(H) is int(r * (H + 1)), 0 through H.
@@ -4797,6 +4831,9 @@ impl<'a> Vm<'a> {
                 }
                 0x0c => {
                     let v = stack.pop().unwrap_or(Val::null());
+                    self.scratch_replace(f, stack, scratch, 0, v);
+                    self.scratch_replace(f, stack, scratch, 1, Val::null());
+                    self.scratch_replace(f, stack, scratch, 0, Val::null());
                     if v.tag == 0x29 {
                         let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
                         self.delete_object(f, v, depth)?;
@@ -6340,26 +6377,83 @@ impl<'a> Vm<'a> {
         self.settle_cache_release(f, old, value);
     }
 
-    /// Release the old cache before accessing a bytecode-selected member.
-    fn read_cache_target(&self, f: &Frame, var: &Var) -> Result<Val, String> {
-        if let Var::SetCache(base, member) = var {
-            let receiver = self.read_cache_target(f, base)?;
-            self.replace_cache(f, receiver);
-            return self.read_cache_target(f, member);
+    fn scratch_replace(&self, f: &Frame, stack: &[Val], scratch: &ScratchValues, slot: usize, value: Val) {
+        let old = scratch.replace(slot, value);
+        if self.debug.scratch {
+            let path = self.proc_paths.get(self.cur_proc.get()).map_or("?", String::as_str);
+            eprintln!("[scratch] {path} slot={slot} old={:02x}:{} new={:02x}:{}", old.tag, old.data, value.tag, value.data);
         }
-        self.read_var(f, var)
+        if old == value || !matches!(old.tag, 0x28 | 0x29) { return; }
+        // A stored heap edge guarantees survival. Its own later zero transition
+        // will queue the value, so dropping this scratch copy needs no scan.
+        {
+            let counts = self.world.ref_counts.borrow();
+            let owner = counts.owner_value(old);
+            let held = match owner.tag {
+                0x29 => counts.object(owner.data),
+                0x28 => counts.list(owner.data),
+                _ => 1,
+            };
+            if held != 0 { return; }
+        }
+        super::refcount::candidate(old);
+        let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+        self.settle_zero_queue_in_frame(f, &[], Val::null());
+        drop(roots);
     }
 
-    fn assignment_cache_target(&self, f: &Frame, mut var: Var) -> Result<Var, String> {
-        while let Var::SetCache(base, member) = var {
-            let receiver = self.read_cache_target(f, &base)?;
+    /// Resolution writes A; a chained receiver transfers A to the frame cache.
+    fn read_scratch_target(&self, f: &Frame, stack: &[Val], scratch: &ScratchValues, var: &Var) -> Result<Val, String> {
+        if let Var::SetCache(base, member) = var {
+            let receiver = self.read_scratch_target(f, stack, scratch, base)?;
+            scratch.take(0);
+            let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
             self.replace_cache(f, receiver);
+            drop(roots);
+            return self.read_scratch_target(f, stack, scratch, member);
+        }
+        let value = self.read_var(f, var)?;
+        self.scratch_replace(f, stack, scratch, 0, value);
+        Ok(value)
+    }
+
+    fn resolve_scratch_target(&self, f: &Frame, stack: &[Val], scratch: &ScratchValues, mut var: Var) -> Result<Var, String> {
+        while let Var::SetCache(base, member) = var {
+            let receiver = self.read_scratch_target(f, stack, scratch, &base)?;
+            scratch.take(0);
+            let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+            self.replace_cache(f, receiver);
+            drop(roots);
+            var = *member;
+        }
+        Ok(var)
+    }
+
+    fn assignment_scratch_target(&self, f: &Frame, scratch: &ScratchValues, mut var: Var) -> Result<Var, String> {
+        while let Var::SetCache(base, member) = var {
+            let assigned = [scratch.take(0)];
+            let temporary = BorrowedValueRoots::stack(&assigned, &self.world.ref_counts);
+            let receiver = self.read_scratch_target(f, &[], scratch, &base)?;
+            scratch.take(0);
+            self.replace_cache(f, receiver);
+            self.scratch_replace(f, &[], scratch, 0, assigned[0]);
+            drop(temporary);
             var = *member;
             if let Var::Field(id) = var && matches!(receiver.tag, 0x00 | 0x06 | 0x2a) {
                 return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, receiver), self.string_of(id)));
             }
         }
         Ok(var)
+    }
+
+    fn assign_scratch(&self, f: &mut Frame, scratch: &ScratchValues, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        self.scratch_replace(f, &[], scratch, 0, value);
+        let transfer = matches!(var, Var::Usr | Var::Src | Var::Dot | Var::Cache | Var::CacheKey
+            | Var::Arg(_) | Var::Local(_) | Var::Global(_));
+        self.assign(f, var, value, depth)?;
+        if transfer { scratch.take(0); }
+        self.settle_zero_queue_in_frame(f, &[], Val::null());
+        Ok(())
     }
 
     /// The normal var write, for runtime modules outside this file (animate()).

@@ -622,6 +622,7 @@ impl<'a> Vm<'a> {
         let out = self.exec(code, &mut f, depth, &mut stack, 0);
         let returned = match &out {
             Ok(Outcome::Done(value)) => Some(*value),
+            Ok(Outcome::Yielded) => Some(f.dot),
             _ => None,
         };
         self.call_stack.borrow_mut().pop();
@@ -633,6 +634,8 @@ impl<'a> Vm<'a> {
         if let Some(value) = returned {
             // Dropping a frame's locals can make containers zero. Settle them
             // here with the returned value protected as the caller's new root.
+            // A yielding invocation also releases its scratch values; only its
+            // persistent frame copy remains owned by the pending task.
             // Frames that produced no zero transition skip the root scan; a
             // nested call's transition is settled when that call exits.
             // Parked candidates belong to this frame and must be promoted even

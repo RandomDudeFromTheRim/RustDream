@@ -543,6 +543,10 @@ impl<'a> Vm<'a> {
                     if let Some(client) = stat_cycle {
                         self.tag_stat_chain(client);
                     }
+                    // The newly queued chain owns persistent frame values, not
+                    // this invocation's scratch slots or consumed continuations.
+                    super::refcount::release_cont_roots(&c);
+                    self.settle_zero_queue_on_exit(&c.f, c.f.dot);
                     return;
                 }
                 Err(e) => {

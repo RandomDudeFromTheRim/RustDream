@@ -126,24 +126,26 @@ impl<'a> Vm<'a> {
 
     /// `call_operator` with any argument list: `-A` and `++A` pass none, `A++` passes 1.
     pub(crate) fn call_operator_args(&self, f: &Frame, a: Val, symbol: &str, args: Vec<Val>, depth: usize) -> Result<Option<Val>, String> {
-        if a.tag != 0x29 || self.builtin_types.borrow().contains_key(&a.data) {
-            return Ok(None);
-        }
-        let Some(class) = self.objects.borrow().get(a.data as usize).map(|slot| slot.class_id) else {
-            return Ok(None);
-        };
-        if class == DELETED_CLASS
-            || self.class_paths.get(class as usize).is_some_and(|p| p == "/icon" || p == "/matrix" || p == "/sound")
-        {
-            return Ok(None);
-        }
-        let Some(proc) = self.class_method(class as usize, &format!("operator{symbol}")) else {
-            return Ok(None);
-        };
+        let Some(proc) = self.operator_proc(a, symbol) else { return Ok(None) };
         let suspended = self.suspended.replace(false);
         let result = self.call_frame(proc, args, depth + 1, a, f);
         self.suspended.set(suspended);
         result.map(Some)
+    }
+
+    pub(crate) fn operator_proc(&self, a: Val, symbol: &str) -> Option<usize> {
+        if a.tag != 0x29 || self.builtin_types.borrow().contains_key(&a.data) {
+            return None;
+        }
+        let Some(class) = self.objects.borrow().get(a.data as usize).map(|slot| slot.class_id) else {
+            return None;
+        };
+        if class == DELETED_CLASS
+            || self.class_paths.get(class as usize).is_some_and(|p| p == "/icon" || p == "/matrix" || p == "/sound")
+        {
+            return None;
+        }
+        self.class_method(class as usize, &format!("operator{symbol}"))
     }
 
     /// `rule`, except for objects with operators of their own: `/matrix` and `/icon`
