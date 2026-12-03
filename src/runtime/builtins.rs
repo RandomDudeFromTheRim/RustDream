@@ -448,6 +448,9 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn file_bytes(&self, file: Val) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if super::http_export::is_export_file(file) {
+            return self.http_exports.borrow().file(file.data).map(std::borrow::Cow::Owned);
+        }
         match file.tag {
             0x0c => self.icon_store.resource(file.data),
             0x29 if self.is_savefile(file) => self.savefile_bytes(file.data).map(std::borrow::Cow::Owned),
@@ -960,11 +963,7 @@ impl<'a> Vm<'a> {
                     return Some(Ok(Val::num(if p.exists() { 1.0 } else { 0.0 })));
                 }
                 "file2text" => {
-                    let p = self.resolve_path(&self.string_of(a0.data));
-                    let bytes = match std::fs::read(&p) {
-                        Ok(b) => b,
-                        Err(_) => return Some(Ok(Val::null())),
-                    };
+                    let Some(bytes) = self.file_bytes(a0) else { return Some(Ok(Val::null())) };
                     let id = self.alloc_string(text_from_disk(&bytes));
                     return Some(Ok(Val { tag: 0x06, data: id }));
                 }

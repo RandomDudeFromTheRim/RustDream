@@ -14,6 +14,10 @@ Add the private endpoint when launching the RustDream game.
 byond-dmb.exe game.dmb --auto --listen 0.0.0.0:27100 --dd-auth 127.0.0.1:27101
 ```
 
+Managed hosts can instead set `RUSTDREAM_DD_AUTH=127.0.0.1:27101` in the
+engine installation's `server.env`. An explicit `--dd-auth` takes precedence.
+Only IPv4 loopback endpoints with nonzero ports are accepted.
+
 Stock DreamSeeker connects to the game port. RustDream creates a private
 DreamDaemon connection for that one socket and forwards its version handshake,
 account login and response to the live hub challenge. It requires the fresh
@@ -39,3 +43,5 @@ that concurrent sockets keep separate certification state.
 ```powershell
 python tools/scripts/machine_slot.py live -- python -I tests/live/check_dd_auth.py
 ```
+
+[BYOND Hub publishing design](../../docs/HUB-PUBLISHING.md)

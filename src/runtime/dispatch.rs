@@ -146,6 +146,9 @@ impl<'a> Vm<'a> {
         if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
             return result;
         }
+        if target == WORLD && name == "Export" {
+            return self.start_http_export(argv, f);
+        }
         if let Some(result) = self.world_builtin(name, target, f) {
             return result;
         }

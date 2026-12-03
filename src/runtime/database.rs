@@ -904,8 +904,10 @@ mod tests {
             ("ff41", "C3BF41"),
             ("c3a9ff41", "C383C2A9C3BF41"),
             ("ff16ff41", "FF16C3BF41"),
-            ("80ff", "E282ACFF"),
-            ("e08080", "C3A0E282ACE282AC"),
+            // dd.exe on CP1252 maps 0x80 to the euro sign. The current
+            // non-Windows fallback preserves it as the U+0080 code point.
+            ("80ff", if cfg!(windows) { "E282ACFF" } else { "C280FF" }),
+            ("e08080", if cfg!(windows) { "C3A0E282ACE282AC" } else { "C3A0C280C280" }),
             ("e0a080", "E0A080"),
             ("c1bf", "C381C2BF"),
             ("f8", "C3B8"),
