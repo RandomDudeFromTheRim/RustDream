@@ -529,6 +529,8 @@ pub(crate) struct Vector {
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub(crate) detached_spawn: bool,
+    /// Per-invocation marker: the uncaught error was delivered before root cleanup.
+    pub(crate) error_reported: bool,
     pub(crate) proc_index: usize,
     pub(crate) proc_ref: RefCell<Option<Rc<super::proc_refs::ProcRef>>>,
     pub(crate) world: Rc<WorldState>,

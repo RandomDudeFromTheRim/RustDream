@@ -1,5 +1,26 @@
 # Runtime status (START HERE)
 
+## Error, caller-stack and immediate-spawn owners, 2026-12-03
+
+world.Error runs while the failing frame and A/B are still owned, with the original
+exception holder separate from its handler argument copy. Its usr is preserved;
+errors are delivered once. Caller operand prefixes are published across bytecode
+callbacks and reentrant writes, and discarded stacks are released on exit.
+Immediate spawn keeps the parent's independent roots alive while the child runs
+and settles the completed child's roots. Eight new live errorroots checks pass.
+
+Release build PASS; full units **348 PASS, 4 ignored**. Differential:
+**checks=2654 PASS=2592 FAIL=0 N-A=62 OTHER=0**. OpenDream **476 PASS**,
+NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. Offline report and large-world checks
+pass; no production server was started.
+
+Default large-world reclamation remains gated for a confirmed reason: the new
+pending viewroots pack passes **1/6**. Five direct obj visual views lose their
+owner early here; DD retains it. Filters correctly own a separate record and
+must not be normalized the same way. [VIEW-ROOTS.md](VIEW-ROOTS.md) specifies the
+required separation of public owning aliases from internal backing/cache links.
+The separate mapped step pack remains **3/5**, with matching entry count 4.
+
 ## Invocation/allocation root fixes, 2026-12-03
 
 Interpreter scratch A/B now have separate invocation-owned cells, counted and

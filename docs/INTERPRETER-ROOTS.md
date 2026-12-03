@@ -38,6 +38,16 @@ builtin dispatch path does not by itself establish an extra receiver retain
 (0x10132550, 0x10137180). Explicit deletion remains distinct from dropping the
 last ordinary reference.
 
+An immediate `spawn(-1)` clones the execution context and runs the child before
+the parent resumes (0x101497f2, 0x101775d0). The child owns independent copies
+of frame values including locals, args, src, usr, and cache values; the parent
+remains live on the caller chain (0x10155090, 0x101640c0). The child invocation
+has fresh scratch values. Its ordinary return clears its frame and scratch
+before the parent continues; a sleeping child retains the scheduled frame copy
+but not invocation scratch. A flag on the immediate child also stops caller
+try-handler lookup at the spawn boundary (0x101336e0). `errorroots` T6 now checks
+child errors and independent parent-local lifetime against live DD.
+
 ## Reviewed instruction behavior
 
 The named slots below identify the source operand retained by the native
@@ -141,8 +151,10 @@ handler slices identified 176 candidate opcode values; shared tails inflate
 that count, while indirect assignments can add writers the scan misses. Each
 handler and its conditional helper paths still require review, especially
 variable address modes, overloaded operators, iteration and call variants.
-Conditional exception rethrows, scheduling boundaries and world.Error behavior
-need focused comparisons; the reviewed cleanup paths are not exhaustive.
+Eight `errorroots` checks cover ordinary world.Error delivery, argument/cache/B
+ownership, outer operand prefixes, usr, immediate spawn and the exception holder.
+Conditional rethrows and other scheduling boundaries remain incompletely covered;
+the reviewed cleanup paths and writer inventory are not exhaustive.
 Do not treat the table or candidate count as a complete implementation spec.
 The full Interp_RunProc export at 0x1013dd30 is disassembly because whole-function
 decompilation failed; the existing per-handler exports provide the reviewed

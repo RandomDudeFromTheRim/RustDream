@@ -1,1 +1,7 @@
 /results.tsv
+*/oracle_*.txt
+*/oracle_*.key
+*/compile_*.txt
+*/dd_*.txt
+*/ours*.txt
+*/_tmp_ours_*

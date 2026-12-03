@@ -266,6 +266,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
+        f.error_reported = false;
         let scratch = ScratchValues::new();
         let _scratch_roots = ScratchRoots::enter(&scratch, &self.world.ref_counts);
         self.open_tries.set(self.open_tries.get() + f.tries.len());
@@ -299,6 +300,14 @@ impl<'a> Vm<'a> {
                     crate::profiler::error();
                 }
                 self.capture_error_origin(f, e);
+                if self.open_tries.get() == 0 && f.proc_index < self.procs.len() {
+                    // Native world.Error executes before the failing frame,
+                    // operand stack and invocation scratch owners are released.
+                    f.error_reported = true;
+                    let _frame_roots = super::refcount::ActiveFrame::enter(f);
+                    let _stack_roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                    self.report_frame_error(self.cur_proc.get(), f, e);
+                }
             }
             match out {
                 Err(e) if !f.tries.is_empty() && !extra => {
@@ -358,6 +367,9 @@ impl<'a> Vm<'a> {
                         };
                         crate::profiler::trace_end(trace, kind, path, self.world.time.get(), self.capture_src(f, returned));
                     }
+                    // This invocation's original stack is discarded, including
+                    // on error or after its persistent sleep copy is queued.
+                    for &value in stack.iter() { super::refcount::candidate(value); }
                     return other;
                 }
             }
@@ -1025,7 +1037,7 @@ impl<'a> Vm<'a> {
                                 if let Some(list) = arglist {
                                     nargs = self.bind_arglist(proc, list, f)?;
                                 }
-                                self.call_frame(proc, nargs, depth + 1, builtin, f)?;
+                                self.with_operand_roots(stack, || self.call_frame(proc, nargs, depth + 1, builtin, f))?;
                                 if self.suspended.get() {
                                     self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(builtin));
                                     return Ok(Outcome::Yielded);
@@ -1153,16 +1165,16 @@ impl<'a> Vm<'a> {
                     if matches!(tag, 0x08 | 0x09) {
                         set_loc(f, id, location);
                     }
-                    self.run_initializers(class_id, obj, depth, Some(f))?;
+                    self.with_operand_roots(stack, || self.run_initializers(class_id, obj, depth, Some(f)))?;
                     if let Some(init) = prototype_init.filter(|&init| init != 0xFFFF && init != u32::MAX) {
-                        self.call_frame(init as usize, Vec::new(), depth + 1, obj, f)?;
+                        self.with_operand_roots(stack, || self.call_frame(init as usize, Vec::new(), depth + 1, obj, f))?;
                     }
                     if let Some(proc) = constructor {
                         if depth > 200 {
                             return Err("new depth exceeded".into());
                         }
                         drop(argument_roots);
-                        self.call_frame(proc, nargs, depth + 1, obj, f)?;
+                        self.with_operand_roots(stack, || self.call_frame(proc, nargs, depth + 1, obj, f))?;
                     } else if self.is_image_value(f, obj) {
                         self.apply_image_args(f, id, &nargs, &named)?;
                         drop(argument_roots);
@@ -1304,7 +1316,7 @@ impl<'a> Vm<'a> {
                     let args = stack.split_off(start);
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
-                    match self.call_ext(f, depth, library, function, &args)? {
+                    match self.with_operand_roots(stack, || self.call_ext(f, depth, library, function, &args))? {
                         super::byondapi::ApiCall::Value(v) => stack.push(v),
                         super::byondapi::ApiCall::Await(id) => {
                             self.byondapi_park(words, pc, stack, f, id);
@@ -1734,14 +1746,19 @@ impl<'a> Vm<'a> {
                     // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
                     spawned.tries.clear();
                     if delay < 0.0 {
+                        let _spawner_roots = super::refcount::ActiveFrame::enter(f);
+                        let _stack_roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                        let _child_frame = super::refcount::CurrentFrame::enter(&spawned);
                         let suspended = self.suspended.replace(false);
                         let outer_tries = self.open_tries.replace(0);
                         let result = self.exec(words, &mut spawned, depth + 1, &mut Vec::new(), pc);
                         self.open_tries.set(outer_tries);
                         self.suspended.set(suspended);
                         if let Err(error) = result {
-                            self.report_frame_error(self.cur_proc.get(), &spawned, &error);
+                            if !spawned.error_reported { self.report_frame_error(self.cur_proc.get(), &spawned, &error); }
                         }
+                        super::refcount::release_frame_roots(&spawned);
+                        self.settle_zero_queue_on_exit(&spawned, Val::null());
                     } else {
                         let ticks = wake_ticks_for_delay(delay, self.world.tick_lag.get());
                         self.pending.borrow_mut().push(TaskState {
@@ -1778,7 +1795,7 @@ impl<'a> Vm<'a> {
                     };
                     let receiver = pending_cache_receiver.then(|| f.cache.get());
                     pending_cache_receiver = false;
-                    let r = self.invoke(var, argv, f, depth, arglist, receiver)?;
+                    let r = self.with_operand_roots(stack, || self.invoke(var, argv, f, depth, arglist, receiver))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -1806,7 +1823,7 @@ impl<'a> Vm<'a> {
                         found = (path.tag == 0x26).then_some(path.data as usize);
                     }
                     let r = match found {
-                        Some(i) => self.call_frame(i, argv, depth + 1, Val::null(), f)?,
+                        Some(i) => self.with_operand_roots(stack, || self.call_frame(i, argv, depth + 1, Val::null(), f))?,
                         None => return Err("bad proc".into()),
                     };
                     if self.suspended.get() {
@@ -1875,7 +1892,7 @@ impl<'a> Vm<'a> {
                             Some(list) => self.bind_arglist(pidx, list, f)?,
                             None => argv,
                         };
-                        out = self.call_frame(pidx, argv, depth + 1, f.src, f)?;
+                        out = self.with_operand_roots(stack, || self.call_frame(pidx, argv, depth + 1, f.src, f))?;
                         if self.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                             return Ok(Outcome::Yielded);
@@ -1891,23 +1908,23 @@ impl<'a> Vm<'a> {
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v?;
                             f.flag = false;
-                        } else if let Some(result) = self.world_builtin(name, f.src, f) {
+                        } else if let Some(result) = self.with_operand_roots(stack, || self.world_builtin(name, f.src, f)) {
                             out = result?;
                             f.flag = self.truthy(&out);
-                        } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
+                        } else if let Some(result) = self.with_operand_roots(stack, || self.client_builtin(name, f.src, &argv, f, depth)) {
                             out = result?;
                             if self.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
-                        } else if let Some(result) = self.datum_builtin_del(name, f.src, f) {
+                        } else if let Some(result) = self.with_operand_roots(stack, || self.datum_builtin_del(name, f.src, f)) {
                             out = result?;
                             f.flag = self.truthy(&out);
-                        } else if let Some(result) = self.savefile_datum_builtin(name, f.src, &argv, f, depth) {
+                        } else if let Some(result) = self.with_operand_roots(stack, || self.savefile_datum_builtin(name, f.src, &argv, f, depth)) {
                             out = result?;
                             f.flag = self.truthy(&out);
-                        } else if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
+                        } else if let Some(result) = self.with_operand_roots(stack, || self.atom_builtin(name, f.src, &argv, f, depth)) {
                             out = result?;
                             if self.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
@@ -1934,7 +1951,7 @@ impl<'a> Vm<'a> {
                         argv.push(stack.pop().unwrap_or(Val::null()));
                     }
                     argv.reverse();
-                    let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
+                    let r = self.with_operand_roots(stack, || self.call_frame(pid, argv, depth + 1, Val::null(), f))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -1980,7 +1997,7 @@ impl<'a> Vm<'a> {
                     }
                     let a = stack.pop().unwrap_or(Val::null());
                     if overloaded { self.scratch_replace(f, stack, scratch, 0, a); }
-                    if let Some(result) = self.call_operator(f, a, symbol, b, depth)? {
+                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator(f, a, symbol, b, depth))? {
                         stack.push(result);
                         continue;
                     }
@@ -2365,7 +2382,7 @@ impl<'a> Vm<'a> {
                     let paired = f.iters.last().is_some_and(|it| it.kind == 20);
                     let v = if paired { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
                     let flag = f.flag;
-                    self.assign(f, var, v, depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, v, depth))?;
                     f.flag = flag;
                 }
                 0x1b..=0x1e | 0x59 | 0xad => {
@@ -2439,7 +2456,7 @@ impl<'a> Vm<'a> {
                         self.map_icon_colors(&args)?
                     };
                     let base = args.first().copied().unwrap_or_else(Val::null);
-                    self.assign(f, var, self.icon_in_place(base, transformed), depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, self.icon_in_place(base, transformed), depth))?;
                     stack.push(transformed);
                 }
                 0xe3 | 0x111 | 0x112 => {
@@ -2470,7 +2487,7 @@ impl<'a> Vm<'a> {
                         }
                     };
                     let transformed = self.icon_in_place_since(base, transformed, temporary_start);
-                    self.assign(f, var, transformed, depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, transformed, depth))?;
                     if op != 0xe3 {
                         stack.push(transformed);
                     }
@@ -2500,7 +2517,7 @@ impl<'a> Vm<'a> {
                             _ => return Err(format!("unknown TurnOrFlipIcon mode {mode}")),
                         }
                     };
-                    self.assign(f, var, self.icon_in_place_since(icon, transformed, temporary_start), depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, self.icon_in_place_since(icon, transformed, temporary_start), depth))?;
                 }
                 0x119 => {
                     let temporary_start = self.icon_store.icons.borrow().len();
@@ -2511,7 +2528,7 @@ impl<'a> Vm<'a> {
                     let source = stack.pop().unwrap_or_else(Val::null);
                     let base = self.read_var(f, &var)?;
                     let blended = self.icon_blend(base, source, mode, x, y)?;
-                    self.assign(f, var, self.icon_in_place_since(base, blended, temporary_start), depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, self.icon_in_place_since(base, blended, temporary_start), depth))?;
                 }
                 // icon.DrawBox(rgb, x1, y1, x2, y2) on the icon in a variable (OPCODES 0x105).
                 0x105 => {
@@ -2521,7 +2538,7 @@ impl<'a> Vm<'a> {
                     let (y2, x2, y1, x1, color) = (pop(), pop(), pop(), pop(), pop());
                     let base = self.read_var(f, &var)?;
                     let drawn = self.draw_box(base, color, [x1, y1, x2, y2])?;
-                    self.assign(f, var, self.icon_in_place_since(base, drawn, temporary_start), depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, self.icon_in_place_since(base, drawn, temporary_start), depth))?;
                 }
                 // icon.Blend(other, function) at 1,1 (OPCODES 0x0e0).
                 0xe0 => {
@@ -2531,7 +2548,7 @@ impl<'a> Vm<'a> {
                     let source = stack.pop().unwrap_or_else(Val::null);
                     let base = self.read_var(f, &var)?;
                     let blended = self.icon_blend(base, source, mode, Val::num(1.0), Val::num(1.0))?;
-                    self.assign(f, var, self.icon_in_place_since(base, blended, temporary_start), depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, self.icon_in_place_since(base, blended, temporary_start), depth))?;
                 }
                 // icon.SetIntensity(r, g, b) (OPCODES 0x0e1).
                 0xe1 => {
@@ -2541,7 +2558,7 @@ impl<'a> Vm<'a> {
                     let (b, g, r) = (pop(), pop(), pop());
                     let base = self.read_var(f, &var)?;
                     let scaled = self.set_intensity(base, r, g, b)?;
-                    self.assign(f, var, self.icon_in_place_since(base, scaled, temporary_start), depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, self.icon_in_place_since(base, scaled, temporary_start), depth))?;
                 }
                 0x11a => {
                     let axis = stack.pop().unwrap_or_else(Val::null);
@@ -2664,7 +2681,7 @@ impl<'a> Vm<'a> {
                     let dir = if kind == 0x86 { target.as_f32() } else { self.dir_between(f, from, dest) };
                     // Moves go through the Move proc, so overrides and the built-in
                     // Enter/Exit/Cross checks all run (checked against dd.exe).
-                    let moved = self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth)?;
+                    let moved = self.with_operand_roots(stack, || self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
                         return Ok(Outcome::Yielded);
@@ -2936,16 +2953,16 @@ impl<'a> Vm<'a> {
                     let symbol = if matches!(op, 0x62 | 0x63) { "++" } else { "--" };
                     let post = matches!(op, 0x63 | 0x65);
                     let args = if post { vec![Val::num(1.0)] } else { Vec::new() };
-                    if let Some(r) = self.call_operator_args(f, old, symbol, args, depth)? {
+                    if let Some(r) = self.with_operand_roots(stack, || self.call_operator_args(f, old, symbol, args, depth))? {
                         if r.tag != 0x00 {
-                            self.assign(f, var, r, depth)?;
+                            self.with_operand_roots(stack, || self.assign(f, var, r, depth))?;
                         }
                         stack.push(if post || r.tag == 0x00 { old } else { r });
                         continue;
                     }
                     let delta = if op == 0x62 || op == 0x63 { 1.0 } else { -1.0 };
                     let new = Val::num(old.as_f32() + delta);
-                    self.assign(f, var, new, depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, new, depth))?;
                     if op == 0x62 || op == 0x64 {
                         stack.push(new);
                     } else {
@@ -2957,12 +2974,12 @@ impl<'a> Vm<'a> {
                     // Statement `A++` / `++A` on a datum: operator++() runs and its result
                     // is discarded (dd.exe).
                     let symbol = if op == 0x66 { "++" } else { "--" };
-                    if self.call_operator_args(f, get_var(f, &var), symbol, Vec::new(), depth)?.is_some() {
+                    if self.with_operand_roots(stack, || self.call_operator_args(f, get_var(f, &var), symbol, Vec::new(), depth))?.is_some() {
                         continue;
                     }
                     let cur = get_var(f, &var).as_f32();
                     let nv = if op == 0x66 { cur + 1.0 } else { cur - 1.0 };
-                    self.assign(f, var, Val::num(nv), depth)?;
+                    self.with_operand_roots(stack, || self.assign(f, var, Val::num(nv), depth))?;
                 }
                 0x68 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -3004,7 +3021,7 @@ impl<'a> Vm<'a> {
                 0x174 => {
                     // pow(x, -1), which is 1/x.
                     let v = stack.pop().unwrap_or(Val::null());
-                    if let Some(r) = self.pow_operand(f, v, -1.0, depth)? {
+                    if let Some(r) = self.with_operand_roots(stack, || self.pow_operand(f, v, -1.0, depth))? {
                         stack.push(r);
                         continue;
                     }
@@ -3222,7 +3239,7 @@ impl<'a> Vm<'a> {
                         stack.push(self.global_var_read(f, idx)?);
                         continue;
                     }
-                    if let Some(result) = self.call_operator(f, lst, "[]", idx, depth)? {
+                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator(f, lst, "[]", idx, depth))? {
                         stack.push(result);
                         continue;
                     }
@@ -3313,7 +3330,7 @@ impl<'a> Vm<'a> {
                         self.global_index_write(f, idx, value)?;
                         continue;
                     }
-                    if self.call_operator_args(f, lst, "[]=", vec![idx, value], depth)?.is_some() {
+                    if self.with_operand_roots(stack, || self.call_operator_args(f, lst, "[]=", vec![idx, value], depth))?.is_some() {
                         continue;
                     }
                     if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some()
@@ -3518,7 +3535,7 @@ impl<'a> Vm<'a> {
                         stack.push(self.list_bitwise(f, symbol, av, bv));
                         continue;
                     }
-                    if let Some(result) = self.call_operator(f, av, symbol, bv, depth)? {
+                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator(f, av, symbol, bv, depth))? {
                         stack.push(result);
                         continue;
                     }
@@ -3536,7 +3553,7 @@ impl<'a> Vm<'a> {
                 }
                 0x81 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    if let Some(result) = self.call_operator_args(f, v, "~", Vec::new(), depth)? {
+                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator_args(f, v, "~", Vec::new(), depth))? {
                         stack.push(result);
                         continue;
                     }
@@ -3846,7 +3863,7 @@ impl<'a> Vm<'a> {
                     let mut found = None;
                     if name.tag == 0x06 && !self.string_of(name.data).starts_with('/') {
                         // call(object, "name")(): a virtual call by name on the receiver.
-                        out = self.invoke(Var::DynamicProc(name.data), argv, f, depth, None, Some(recv))?;
+                        out = self.with_operand_roots(stack, || self.invoke(Var::DynamicProc(name.data), argv, f, depth, None, Some(recv)))?;
                         if self.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
@@ -3871,7 +3888,7 @@ impl<'a> Vm<'a> {
                         found = Some(name.data as usize);
                     }
                     if let Some(i) = found {
-                        out = self.call_frame(i, argv, depth + 1, recv, f)?;
+                        out = self.with_operand_roots(stack, || self.call_frame(i, argv, depth + 1, recv, f))?;
                         if self.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
@@ -3949,7 +3966,7 @@ impl<'a> Vm<'a> {
                     }
                     // `call(/proc/p)(arglist(L))`: L's keyed items are named arguments.
                     let r = match found {
-                        Some(i) => self.call_frame(i, self.bind_arglist(i, lst, f)?, depth + 1, Val::null(), f)?,
+                        Some(i) => self.with_operand_roots(stack, || self.call_frame(i, self.bind_arglist(i, lst, f)?, depth + 1, Val::null(), f))?,
                         None => return Err("bad proc".into()),
                     };
                     if self.suspended.get() {
@@ -3965,7 +3982,7 @@ impl<'a> Vm<'a> {
                     let result = match proc.tag {
                         0x26 => {
                             let pid = proc.data as usize;
-                            self.call_frame(pid, self.bind_arglist(pid, list, f)?, depth + 1, receiver, f)?
+                            self.with_operand_roots(stack, || self.call_frame(pid, self.bind_arglist(pid, list, f)?, depth + 1, receiver, f))?
                         }
                         0x06 => {
                             let args = if list.tag == 0x28 {
@@ -3973,7 +3990,7 @@ impl<'a> Vm<'a> {
                             } else {
                                 Vec::new()
                             };
-                            self.invoke(Var::DynamicProc(proc.data), args, f, depth, Some(list), Some(receiver))?
+                            self.with_operand_roots(stack, || self.invoke(Var::DynamicProc(proc.data), args, f, depth, Some(list), Some(receiver)))?
                         }
                         _ => return Err("invalid procedure in call()".into()),
                     };
@@ -4097,7 +4114,7 @@ impl<'a> Vm<'a> {
                     let end = stack[n - 1].as_f32();
                     let cur = stack[n - 2].as_f32();
                     if cur <= end {
-                        self.assign(f, var, Val::num(cur), depth)?;
+                        self.with_operand_roots(stack, || self.assign(f, var, Val::num(cur), depth))?;
                         stack[n - 2] = Val::num(cur + 1.0);
                     } else {
                         pc = label;
@@ -4121,7 +4138,7 @@ impl<'a> Vm<'a> {
                     if done {
                         pc = label;
                     } else {
-                        self.assign(f, var, Val::num(cur), depth)?;
+                        self.with_operand_roots(stack, || self.assign(f, var, Val::num(cur), depth))?;
                         stack[n - 3] = Val::num(cur + step);
                     }
                 }
@@ -4256,7 +4273,7 @@ impl<'a> Vm<'a> {
                 0x3d => {
                     let v = stack.pop().unwrap_or(Val::null());
                     // -A calls A.operator-() with no argument.
-                    if let Some(result) = self.call_operator_args(f, v, "-", Vec::new(), depth)? {
+                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator_args(f, v, "-", Vec::new(), depth))? {
                         stack.push(result);
                         continue;
                     }
@@ -4525,7 +4542,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let lst = stack.pop().unwrap_or(Val::null());
                     let argv = self.bind_arglist(pid, lst, f)?;
-                    let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
+                    let r = self.with_operand_roots(stack, || self.call_frame(pid, argv, depth + 1, Val::null(), f))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -5000,7 +5017,7 @@ impl<'a> Vm<'a> {
                 }
                 0x2e => {
                     let pid = self.cur_proc.get();
-                    let r = self.call_frame(pid, Vec::new(), depth + 1, f.src, f)?;
+                    let r = self.with_operand_roots(stack, || self.call_frame(pid, Vec::new(), depth + 1, f.src, f))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -5019,7 +5036,7 @@ impl<'a> Vm<'a> {
                         args
                     };
                     let pid = self.cur_proc.get();
-                    let r = self.call_frame(pid, argv, depth + 1, f.src, f)?;
+                    let r = self.with_operand_roots(stack, || self.call_frame(pid, argv, depth + 1, f.src, f))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -5442,7 +5459,7 @@ impl<'a> Vm<'a> {
                     let list = stack.pop().unwrap_or_else(Val::null);
                     let pid = self.cur_proc.get();
                     let argv = self.bind_arglist(pid, list, f)?;
-                    let r = self.call_frame(pid, argv, depth + 1, f.src, f)?;
+                    let r = self.with_operand_roots(stack, || self.call_frame(pid, argv, depth + 1, f.src, f))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -5455,7 +5472,7 @@ impl<'a> Vm<'a> {
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
                     let args = if list.tag == 0x28 { f.list_items(list.data) } else { Vec::new() };
-                    match self.call_ext(f, depth, library, function, &args)? {
+                    match self.with_operand_roots(stack, || self.call_ext(f, depth, library, function, &args))? {
                         super::byondapi::ApiCall::Value(v) => stack.push(v),
                         super::byondapi::ApiCall::Await(id) => {
                             self.byondapi_park(words, pc, stack, f, id);
@@ -5469,13 +5486,13 @@ impl<'a> Vm<'a> {
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or_else(Val::null);
                     let cur = get_var(f, &var);
-                    match self.call_operator(f, cur, ":=", b, depth)? {
+                    match self.with_operand_roots(stack, || self.call_operator(f, cur, ":=", b, depth))? {
                         Some(r) => {
                             if r.tag != 0x00 && r != cur {
-                                self.assign(f, var, r, depth)?;
+                                self.with_operand_roots(stack, || self.assign(f, var, r, depth))?;
                             }
                         }
-                        None => self.assign(f, var, b, depth)?,
+                        None => self.with_operand_roots(stack, || self.assign(f, var, b, depth))?,
                     }
                 }
                 // `a <=> b`: operator<=> on a datum, else -1, 0 or 1 for numbers (null
@@ -5483,7 +5500,7 @@ impl<'a> Vm<'a> {
                 0x17d => {
                     let b = stack.pop().unwrap_or_else(Val::null);
                     let a = stack.pop().unwrap_or_else(Val::null);
-                    if let Some(r) = self.call_operator(f, a, "<=>", b, depth)? {
+                    if let Some(r) = self.with_operand_roots(stack, || self.call_operator(f, a, "<=>", b, depth))? {
                         stack.push(r);
                         continue;
                     }
@@ -6400,6 +6417,11 @@ impl<'a> Vm<'a> {
         let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
         self.settle_zero_queue_in_frame(f, &[], Val::null());
         drop(roots);
+    }
+
+    fn with_operand_roots<T>(&self, stack: &[Val], call: impl FnOnce() -> T) -> T {
+        let _roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+        call()
     }
 
     /// Resolution writes A; a chained receiver transfers A to the frame cache.

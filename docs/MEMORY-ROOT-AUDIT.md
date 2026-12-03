@@ -7,6 +7,22 @@ started for this audit.
 
 ## The distinction that matters
 
+## Completion goal and next task
+
+The requested completion gate is safe large-world reclamation **after boot**,
+not just an offline audit. Fix the confirmed native-view and transient-owner
+failures, keep the oracle suites green, then validate bounded post-boot collection
+with live-state preservation and payload/metadata accounting. Enable the normal
+large-world path only after these checks pass; keep the diagnostic guard available.
+Commit and push the completed changes.
+
+Immediately afterward, implement DreamDaemon-backed player authentication:
+certification success must be bound to the exact RustDream client session.
+Unverified names or matching IP addresses are not authentication. This follows
+the memory completion gate, rather than competing with it.
+
+## Ownership model
+
 A `Val` copy in Rust is not automatically an owning engine reference. A scalar
 object ID can nevertheless describe a real ownership relationship. Every store
 and reentrant Rust local therefore needs an explicit classification: owning,
@@ -27,6 +43,7 @@ native reference dispatch charges a view to its owner.
 | World vars, config values, stat lines | Root visitor in `for_each_root_value_filtered` | Setter, line replacement, cycle/link cleanup | Inspected; borrowed-store/reentrancy coverage still needs systematic cases |
 | Current frame locals, args, src/usr/dot, cache/cache-key, operand stack | Direct frame/stack scan; realized args list visited separately | Frame/root slot release, native cache replacement before member access | Cache/key are owning counted Values; `cacheroots` covers replacement, sleep and reentrant Del |
 | Active caller frames | `ActiveFrame` guards | Call return | Existing caller tests |
+| Caller operand prefixes during bytecode callbacks | Counted borrowed-stack scopes around proc/operator/native calls, constructors and reentrant writes | Callback return unpublishes; invocation exit queues discarded stack values | `errorroots` T4 matches DD's outer-stack owner count |
 | Suspended tasks, prompts, constant resume results | TaskQueue visitor, `PromptWait`, `PushConst` | Resume/cancel and continuation release | Existing sleep/prompt coverage; cancellation permutations remain |
 | Resuming callers' operand stacks | Scoped native roots, in addition to `ActiveFrame` | End of execution slice | New `resleeproots` T2 matches DD |
 | Iterator snapshots, realized args | Frame native visitor | Frame release | Inspected; more alias/mutation tests desirable |
@@ -45,7 +62,7 @@ native reference dispatch charges a view to its owner.
 | Managed-object vars views | Owner-normalized counters/root keys; weak identity cache | Completed owner destruction invalidates backing and drops indexes | Fixed for tested datum/obj/image cases; 11 native checks including aliases and sleep |
 | Object/mob contents views | Owner-normalized counters/root keys; weak contents-index cache | Completed owner destruction kills backing and drops both indexes | Live views replace per-read snapshots; 28 native regression checks cover ownership and operations |
 | Turf/area/world contents views | Map/world lifetime; live index-backed reads | Map/world-specific | Turf views do not retain a counted movable owner; turf overhangs remain incomplete |
-| Vis/overlay/verb/filter/dir views | Mixed lists, pins and owner-ID maps | Owner/view-specific | Native object visual/appearance view tags retain their owner; exact per-kind mapping/invalidation still needs work |
+| Vis/overlay/verb/filter/dir views | Mixed lists, pins and owner-ID maps | Owner/view-specific | Confirmed five failing visual owner checks; filters negative control passes. Source tag table and required data/cache separation are in VIEW-ROOTS.md |
 | Database/query native state | Native handle store, query connection IDs | Close, query finalization, object destruction | Native query owns a connection; ownership of DM wrapper needs separate proof |
 | Generators/vectors | Copied numeric/vector/color/matrix payloads | World/store lifetime | No contained DM object/list roots in inspected generator endpoints |
 | Proc references | Frame-owned `Rc`, weak registry/caller links | Frame death | Args list already covered by frame; source/src mutation and stale-ref cases remain |
@@ -261,9 +278,27 @@ and the allocation reference stays owned until the result is published. Explicit
 deletion still invalidates the object. Ten scratch and three allocation oracle
 checks cover these boundaries.
 
-Source review also establishes that world.Error runs before the failing frame and
-scratch values are cleaned up. The runtime still reports that error after leaving
-the execution slice; correcting that boundary is the next concrete safety fix.
+world.Error now runs before the failing frame, stack and A/B are cleaned up.
+Its separate original exception holder stays rooted while the handler owns its
+argument copy, and usr is forwarded. Per-invocation bookkeeping prevents duplicate
+delivery after cleanup; native-opcode adapters keep their own error transport.
+Unwound frames and discarded stacks queue their released values. Immediate
+spawn registers its live parent, owns its child frame separately, and releases
+the completed child's roots. Eight live oracle cases cover these boundaries.
+
+## Remaining confirmed activation blocker: visual views
+
+The source-derived `viewroots` reduction is 1/6: filters correctly do not retain
+the owner, while overlays, underlays, verbs, vis_contents and vis_locs all destroy
+their obj owner prematurely. Native direct views retain it. These cases are kept
+outside the default green suite with generated oracle expectations intact.
+
+[VIEW-ROOTS.md](VIEW-ROOTS.md) records the source tag/ownership table and concrete
+design constraint: external owner-backed aliases must be distinct from internal
+field/backing list references, or normalization creates an uncollectible cycle.
+Property replacement, explicit deletion and native API conversion need coverage.
+This is a demonstrated blocker to default large-world collection, not an unknown
+RSS attribution or a reason to flip the gate optimistically.
 
 ## Offline large-world allocation/release check
 
@@ -331,6 +366,11 @@ attribute the remaining GiBs or promise a reduction without those measurements.
 
 ## Validation for the implemented fixes
 
+- Error/caller/spawn owner release build: PASS; full release units: 348 PASS,
+  4 ignored. Differential: checks=2654 PASS=2592 FAIL=0 N-A=62 OTHER=0.
+  OpenDream: PASS=476, NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. Seven bounded
+  report modes and large-world disabled/enabled/guarded checks pass. Separate
+  pending checks: step 3/5; visual views 1/6. No production server was started.
 - Invocation/allocation release build: PASS; full release units: 348 PASS,
   4 ignored. Full differential: checks=2646 PASS=2584 FAIL=0 N-A=62 OTHER=0.
   OpenDream: PASS=476, NA_ORACLE=1, SKIP_COMPILE=47, SKIP_FLAG=169. Seven bounded

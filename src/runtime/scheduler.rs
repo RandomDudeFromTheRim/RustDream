@@ -117,8 +117,12 @@ impl Vm<'_> {
             return;
         };
         let value = thrown.unwrap_or_else(|| self.new_exception(frame, &origin));
+        // The native exception holder remains an owner while ExecProc retains
+        // its separate world.Error argument copy.
+        let exception = [value];
+        let _exception_root = super::refcount::BorrowedValueRoots::enter(&exception, &self.world.ref_counts);
         self.in_error_handler.set(true);
-        let result = self.call_as(proc, vec![value, Val::null()], 0, WORLD, Val::null());
+        let result = self.call_as(proc, vec![value, Val::null()], 0, WORLD, frame.usr);
         self.in_error_handler.set(false);
         // A handler that sleeps keeps running on its own (its frame is already a
         // queued task); the code that raised the error carries on at once instead
@@ -559,7 +563,7 @@ impl<'a> Vm<'a> {
                         k = j;
                         continue;
                     }
-                    self.report_frame_error(c.proc, &c.f, &e);
+                    if !c.f.error_reported { self.report_frame_error(c.proc, &c.f, &e); }
                     value = Some(c.f.dot);
                     k += 1;
                 }

@@ -83,6 +83,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn standalone_frame(&self, src: Val, _depth: usize) -> Frame {
         Frame {
             detached_spawn: false,
+            error_reported: false,
             proc_index: usize::MAX,
             proc_ref: std::cell::RefCell::new(None),
             world: self.world.clone(),

@@ -552,6 +552,7 @@ impl<'a> Vm<'a> {
         argv.resize(argv.len().max(nargs), Val::null());
         let mut f = Frame {
             detached_spawn: false,
+            error_reported: false,
             proc_index: idx,
             proc_ref: std::cell::RefCell::new(None),
             world: self.world.clone(),
@@ -623,7 +624,7 @@ impl<'a> Vm<'a> {
         let returned = match &out {
             Ok(Outcome::Done(value)) => Some(*value),
             Ok(Outcome::Yielded) => Some(f.dot),
-            _ => None,
+            Err(_) => Some(f.dot),
         };
         self.call_stack.borrow_mut().pop();
         self.trace.borrow_mut().pop();
@@ -677,7 +678,7 @@ impl<'a> Vm<'a> {
             // A caller up the chain has an open `try`: unwind to it unreported.
             Err(e) if self.open_tries.get() > 0 => Err(e),
             Err(e) => {
-                self.report_frame_error(idx, &f, &e);
+                if !f.error_reported { self.report_frame_error(idx, &f, &e); }
                 if self.serve || depth != 0 {
                     Ok(f.dot)
                 } else {

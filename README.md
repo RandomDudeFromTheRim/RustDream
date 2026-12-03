@@ -44,10 +44,11 @@ while native-root coverage is under review.
 ## Recorded validation
 
 Latest native-root audit checkpoint: release build and 348 unit tests pass
-(4 ignored); differential checks=2646, PASS=2584, FAIL=0, N-A=62; OpenDream
+(4 ignored); differential checks=2654, PASS=2592, FAIL=0, N-A=62; OpenDream
 PASS=476. This covers invocation scratch roots, allocation/constructor ownership,
-callback/cache ownership and datum destruction. A separate mapped step fixture
-passes 3/5; the remaining lifetime difference stays open. Offline large-world
+callback/cache ownership, error delivery and datum destruction. Separate pending
+checks expose five visual-view owner failures and two step lifetime differences.
+Offline large-world
 payload reclamation passes with held roots preserved, but collection stays gated.
 These results do not establish hours-long memory stability.
 
