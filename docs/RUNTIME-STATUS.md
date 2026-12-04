@@ -32,7 +32,7 @@ savefile Export stalled in the fixture and remains unverified. Transfer limits
 are documented in NETWORK-TODO.md. Native-extension handles/background jobs and
 active server file transfers across reboot need further lifecycle validation.
 
-Combined release validation: **362 unit tests PASS, 4 ignored**; differential
+Combined release validation: **363 unit tests PASS, 4 ignored**; differential
 **checks=2700 PASS=2637 FAIL=0 N-A=63 OTHER=0**. The full-station functional run
 reached MC at **tick 3373 / 468.095 seconds**, completed through tick **3378**,
 and recorded nine known events (eight profiler warnings and one blocked-shell
@@ -40,8 +40,14 @@ error), with zero invalid-reagent events. Sampled peak RSS was
 **2,790,604,800 bytes (2.60 GiB)**; master_ready RSS was 2,594,926,592 bytes.
 Compilation and other checks ran concurrently, so this is not a boot benchmark.
 The boot used a snapshot of the combined release before the subsequent
-CLI-only sequence-driver change; the final build, unit and differential checks
-include that driver change.
+CLI-only sequence-driver and buffered-reader follow-ups. The final build,
+unit and differential checks include those changes.
+
+PR review found a valid reboot-boundary framing bug: constructing a fresh
+client discarded partial input already read from the retained TCP connection.
+Recycling now keeps the complete reader, including its cursor and unread tail.
+A regression splits an encrypted keepalive at all six byte boundaries across
+reboot and verifies the completed reply; signed-in stock-client reboot passes.
 
 Shared checks:
 
