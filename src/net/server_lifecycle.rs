@@ -11,6 +11,7 @@
 //! byond-re sources.
 
 use super::*;
+use crate::net::byond_file::{FileOffer, ImportPacket, ImportTransfer, MAX_FILE_BYTES, SERVER_FILE, TopicFile};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 
@@ -19,6 +20,7 @@ pub const S2C_HOST_TEXT: u16 = 0x00b6;
 /// c2s/s2c `0x0083`: a world Topic query and its reply, on a fresh socket or
 /// a server link negotiated with `0x0015`.
 pub const WORLD_TOPIC: u16 = 0x0083;
+const MAX_ACTIVE_IMPORTS: usize = 16;
 
 /// `0x0000` quit reasons the lifecycle sends (the reason word DreamSeeker
 /// reads to explain why the link ended).
@@ -42,6 +44,7 @@ pub struct WorldTopic {
     /// `Keys`: a list only when the sender set flag 2 and named at least one
     /// key; null otherwise.
     pub keys: Option<Vec<String>>,
+    pub file: Option<TopicFile>,
 }
 
 /// What `world/Topic` returned, as the reply frame carries it.
@@ -117,6 +120,8 @@ pub struct LinkGate {
     /// Connections whose login waits for `admit_login`/`refuse_login`.
     pub(super) held: HashSet<u64>,
     pub(super) world_topics: Vec<WorldTopic>,
+    world_imports: HashMap<u64, ImportTransfer>,
+    imported_files: Vec<(u32, FileOffer, Option<Vec<u8>>)>,
     pub(super) flood: TopicFlood,
     /// The engine's tick counter, as the VM reports it (`set_tick`).
     pub(super) tick: u64,
@@ -154,13 +159,16 @@ pub fn world_topic_reply_body(reply: &TopicReply) -> Vec<u8> {
 /// `[cstring query]`, flag 2 adds `[u16 n]` key strings. Bytes after that
 /// (an encrypted key) are not read. `Keys` is None unless flag 2 named at
 /// least one key.
-pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>>)> {
+pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>>, Option<FileOffer>)> {
     let mut pos = 0usize;
     let flags = *body.first()?;
     pos += 1;
-    if flags & 1 != 0 {
+    let file = if flags & 1 != 0 {
+        let id = le32(body.get(pos..pos + 4)?)?;
+        let size = le32(body.get(pos + 4..pos + 8)?)?;
         pos += 8;
-    }
+        Some(FileOffer { id, size })
+    } else { None };
     let port = le32(body.get(pos..pos + 4)?)?;
     pos += 4;
     let cstr = |pos: &mut usize| -> Option<String> {
@@ -186,7 +194,7 @@ pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>
             keys = Some(list);
         }
     }
-    Some((port, query, keys))
+    Some((port, query, keys, file))
 }
 
 /// The limiter does not count messages from loopback or from the world's own
@@ -350,13 +358,15 @@ impl Server {
         {
             return Err(format!("world topic from {peer} dropped (banned for this session)"));
         }
-        let (port, query, keys) = parse_world_topic(body).ok_or("malformed world topic")?;
+        let (port, query, keys, offer) = parse_world_topic(body).ok_or("malformed world topic")?;
         let c = &self.clients[idx];
         let ip = peer.to_string();
         let addr = if port == 0 { ip } else { format!("{ip}:{port}") };
         let query = query.strip_prefix(['?', '#']).map(str::to_owned).unwrap_or(query);
         c.log(format!("world topic {query:?} from {addr}"));
-        self.lifecycle.world_topics.push(WorldTopic { connection: c.conn_id, query, addr, keys });
+        let file = offer.filter(|_| c.phase == Phase::ServerTopic)
+            .map(|offer| TopicFile { connection: c.conn_id, offer });
+        self.lifecycle.world_topics.push(WorldTopic { connection: c.conn_id, query, addr, keys, file });
         Ok(())
     }
 
@@ -379,6 +389,56 @@ impl Server {
         true
     }
 
+    /// Ask the server that sent this Topic for its attached file.
+    pub(crate) fn request_world_import(&mut self, request: u32, file: TopicFile) {
+        let Some(index) = self.index_of(file.connection).filter(|&index| {
+            self.clients[index].phase == Phase::ServerTopic
+                && file.offer.size as usize <= MAX_FILE_BYTES
+                && self.lifecycle.world_imports.len() < MAX_ACTIVE_IMPORTS
+                && !self.lifecycle.world_imports.contains_key(&file.connection)
+        }) else {
+            self.lifecycle.imported_files.push((request, file.offer, None));
+            return;
+        };
+        let transfer = ImportTransfer::new(request, file.offer);
+        self.clients[index].send(SERVER_FILE, &transfer.pull());
+        self.lifecycle.world_imports.insert(file.connection, transfer);
+    }
+
+    pub(super) fn receive_world_import(&mut self, idx: usize, body: &[u8]) -> Result<(), String> {
+        let client = &mut self.clients[idx];
+        let Some(transfer) = self.lifecycle.world_imports.get_mut(&client.conn_id) else {
+            return Err("unsolicited server file packet".into());
+        };
+        match transfer.receive(body) {
+            Some(ImportPacket::Next(pull)) => client.send(SERVER_FILE, &pull),
+            Some(ImportPacket::Completed(bytes)) => {
+                self.lifecycle.imported_files.push((transfer.request, transfer.offer, Some(bytes)));
+                self.lifecycle.world_imports.remove(&client.conn_id);
+            }
+            None => return Err("invalid server file packet".into()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_world_import(&mut self, connection: u64) {
+        if let Some(transfer) = self.lifecycle.world_imports.remove(&connection) {
+            self.lifecycle.imported_files.push((transfer.request, transfer.offer, None));
+        }
+    }
+
+    pub(super) fn expire_world_imports(&mut self, now: Instant) {
+        let expired: Vec<u64> = self.lifecycle.world_imports.iter()
+            .filter_map(|(&connection, transfer)| (now >= transfer.deadline).then_some(connection)).collect();
+        for connection in expired {
+            self.fail_world_import(connection);
+        }
+    }
+
+    pub(crate) fn take_world_imports(&mut self) -> Vec<(u32, FileOffer, Option<Vec<u8>>)> {
+        std::mem::take(&mut self.lifecycle.imported_files)
+    }
+
     /// The world is shutting down: flush and close every link.
     pub fn close_all(&mut self) {
         for mut c in self.clients.drain(..) {
@@ -398,8 +458,9 @@ mod tests {
         // `00 83 <len> 00 00000000 "?status" 00`: flags 0, port 0.
         let mut body = vec![0u8, 0, 0, 0, 0];
         body.extend_from_slice(b"?status\0");
-        let (port, query, keys) = parse_world_topic(&body).unwrap();
+        let (port, query, keys, file) = parse_world_topic(&body).unwrap();
         assert_eq!((port, query.as_str(), keys), (0, "?status", None));
+        assert_eq!(file, None);
 
         // Flag 1 skips two words; flag 2 adds a key list.
         let mut body = vec![3u8];
@@ -408,10 +469,11 @@ mod tests {
         body.extend_from_slice(b"ping\0");
         body.extend_from_slice(&2u16.to_le_bytes());
         body.extend_from_slice(b"a\0bb\0");
-        let (port, query, keys) = parse_world_topic(&body).unwrap();
+        let (port, query, keys, file) = parse_world_topic(&body).unwrap();
         assert_eq!(port, 4321);
         assert_eq!(query, "ping");
         assert_eq!(keys, Some(vec!["a".to_owned(), "bb".to_owned()]));
+        assert_eq!(file, Some(FileOffer { id: 1, size: 2 }));
         assert!(parse_world_topic(&[0, 1]).is_none());
 
         // Flag 2 with no keys leaves Keys null.

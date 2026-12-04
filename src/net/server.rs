@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use super::appearance::{referenced_appids, wide_verb_ids, AppearanceRecord};
 use super::bytes::{le32, Writer};
 use super::byond_export::{SERVER_HELLO, answer_hello};
+use super::byond_file::SERVER_FILE;
 use super::cipher::{decrypt_body, encrypt_body};
 use super::dd_auth::{self, Oracle, Stage};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
@@ -4999,6 +5000,7 @@ impl Server {
         //     answers so a DM proc parked on winget/winexists cannot stall the
         //     login UI indefinitely.
         let now = Instant::now();
+        self.expire_world_imports(now);
         let mut expired = Vec::new();
         self.winget_sent.retain(|&(req, sent)| {
             if now.duration_since(sent) >= WINGET_TIMEOUT {
@@ -5077,6 +5079,7 @@ impl Server {
             }
             self.lifecycle.last_input.remove(&c.conn_id);
             self.lifecycle.held.remove(&c.conn_id);
+            self.fail_world_import(c.conn_id);
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
         }
 
@@ -5129,6 +5132,7 @@ impl Server {
         if self.clients[idx].phase == Phase::ServerTopic {
             return match typ {
                 WORLD_TOPIC => self.on_world_topic(idx, &plain),
+                SERVER_FILE => self.receive_world_import(idx, &plain),
                 _ => Err(format!("unexpected server message 0x{typ:04x}")),
             };
         }

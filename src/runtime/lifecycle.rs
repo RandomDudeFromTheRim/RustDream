@@ -13,6 +13,7 @@
 //! scheduler finishes it, the result is queued for `take_hook_results`.
 
 use super::state::*;
+use crate::net::byond_file::TopicFile;
 use std::cell::{Cell, RefCell};
 
 /// A decimal port prefix, as accepted by 32-bit DreamDaemon's strtol.
@@ -41,6 +42,18 @@ pub(crate) struct WorldLifecycle {
     next_hook: Cell<u32>,
     /// Engine calls that slept and have since returned: (hook id, result).
     hook_results: RefCell<Vec<(u32, Val)>>,
+    topic_file: Cell<Option<TopicFile>>,
+}
+
+pub(crate) struct TopicFileScope<'a> {
+    context: &'a Cell<Option<TopicFile>>,
+    previous: Option<TopicFile>,
+}
+
+impl Drop for TopicFileScope<'_> {
+    fn drop(&mut self) {
+        self.context.set(self.previous);
+    }
 }
 
 impl WorldLifecycle {
@@ -89,6 +102,15 @@ pub(crate) fn decide_ban(truthy: bool, entry: Option<&dyn Fn(&str) -> BanEntry>)
 }
 
 impl Vm<'_> {
+    pub(crate) fn topic_file_scope(&self, file: Option<TopicFile>) -> TopicFileScope<'_> {
+        let context = &self.lifecycle.topic_file;
+        TopicFileScope { context, previous: context.replace(file) }
+    }
+
+    pub(super) fn take_topic_file(&self) -> Option<TopicFile> {
+        self.lifecycle.topic_file.take()
+    }
+
     /// Ask for a shutdown: idempotent, deferred to the next scheduler pass.
     pub(crate) fn request_shutdown(&self) {
         self.lifecycle.shutdown.set(true);

@@ -385,12 +385,25 @@ status tools can still send unkeyed `0x0083` requests. The runtime leaves inboun
 Topic sockets open for additional requests. A login from an IP the limiter banned
 is logged but not refused (dd.exe treats it as a host ban).
 
+Server Topic attachments use `0x0082` file pulls. The same check sends a 1.1 MB
+file, an empty file and a named savefile, and reads back the imported bytes and
+savefile contents in both directions. `world.Import()` can use an attachment
+during the initial Topic invocation, including a synchronous nested proc. The
+context is consumed by Import and is gone after an unrelated sleep. RustDream
+limits incoming files to 8 MiB each and 16 concurrent transfers.
+
+DreamDaemon 516.1667 returned stale results for some immediate nonpersistent
+exports to the same address. The wire-format fixture separates those cases by
+a tick. A repeated Import of a cached attachment also stalled the native
+receiver in this fixture. RustDream returns its cached attachment directly, and
+the check exercises cache hits against RustDream receivers separately.
+
 Still missing (re-queued as their own packages): `world/Reboot()`'s built-in
 (s2c `0x001e` to every link, the recycled-link re-handshake, and reloading the
 DMB in-process; `run()` has to keep the `Server` across a VM rebuild; `..()`
-prints a `[rustyond]` line and the world keeps running), BYOND Export file
-attachments, persistent links, client key lists and Hub address resolution,
-`world.Import`, c2s `0x002a`, `0x0000` reasons 6-9, and the optional world-key
+prints a `[rustyond]` line and the world keeps running), BYOND Export persistent
+links, client key lists and Hub address resolution,
+c2s `0x002a`, `0x0000` reasons 6-9, and the optional world-key
 tail of `0x0083`. HTTP GET is covered by `tests/tools/check_http_export.py`.
 
 ## Things that are correct but look wrong

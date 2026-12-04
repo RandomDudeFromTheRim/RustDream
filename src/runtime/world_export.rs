@@ -1,10 +1,12 @@
 //! World transfers run off the VM thread. Only completed responses enter DM state.
 
 use super::state::{Frame, TaskState, Val, Vm};
+use crate::net::byond_file::{Attachment, FileOffer, MAX_FILE_BYTES, TopicFile};
 use crate::net::{byond_export::TopicAddress, server::TopicReply};
 use curl::easy::{Easy, HttpVersion};
 use xxhash_rust::xxh32::xxh32;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -35,7 +37,7 @@ struct Response {
 
 enum ExportRequest {
     Http(String),
-    Topic { address: TopicAddress, source_port: u16 },
+    Topic { address: TopicAddress, source_port: u16, attachment: Option<Attachment> },
 }
 
 enum ExportReply {
@@ -47,7 +49,7 @@ impl ExportRequest {
     fn send(self) -> Option<ExportReply> {
         match self {
             Self::Http(url) => Response::get(&url).map(ExportReply::Http),
-            Self::Topic { address, source_port } => address.export(source_port).map(ExportReply::Topic),
+            Self::Topic { address, source_port, attachment } => address.export(source_port, attachment).map(ExportReply::Topic),
         }
     }
 }
@@ -169,6 +171,8 @@ impl Response {
 pub(crate) struct WorldExports {
     running: BTreeMap<u32, Receiver<Option<ExportReply>>>,
     next_request: u32,
+    imports: Vec<(u32, TopicFile)>,
+    imported: HashMap<FileOffer, u32>,
     files: HashMap<u32, Vec<u8>>,
     next_file: u32,
     file_bytes: usize,
@@ -177,12 +181,17 @@ pub(crate) struct WorldExports {
 }
 
 impl WorldExports {
+    fn request_id(&mut self) -> Option<u32> {
+        let id = self.next_request;
+        self.next_request = id.checked_add(1)?;
+        Some(id)
+    }
+
     fn start(&mut self, request: ExportRequest) -> Option<u32> {
         if self.running.len() >= MAX_TRANSFERS {
             return None;
         }
-        let id = self.next_request;
-        self.next_request = id.checked_add(1)?;
+        let id = self.request_id()?;
         let (send, receive) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("dm-world-export".into()).spawn(move || {
             let _ = send.send(request.send());
@@ -206,8 +215,7 @@ impl WorldExports {
     }
 
     fn keep_file(&mut self, bytes: Vec<u8>) -> Val {
-        if bytes.is_empty() || self.next_file >= EXPORT_FILE
-            || self.file_bytes + bytes.len() > MAX_LIVE_FILE_BYTES
+        if self.next_file >= EXPORT_FILE || self.file_bytes + bytes.len() > MAX_LIVE_FILE_BYTES
         {
             return Val::null();
         }
@@ -226,6 +234,7 @@ impl WorldExports {
 
     pub(super) fn retain_files(&mut self, live: &HashSet<u32>) {
         self.files.retain(|id, _| live.contains(id));
+        self.imported.retain(|_, id| self.files.contains_key(id));
         self.file_bytes = self.files.values().map(Vec::len).sum();
         self.unswept_files = 0;
         self.unswept_bytes = 0;
@@ -233,6 +242,10 @@ impl WorldExports {
 
     pub(super) fn file(&self, id: u32) -> Option<Vec<u8>> {
         self.files.get(&id).cloned()
+    }
+
+    fn imported_file(&self, offer: FileOffer) -> Option<Val> {
+        self.imported.get(&offer).map(|&data| Val { tag: 0x0c, data })
     }
 }
 
@@ -253,11 +266,10 @@ impl Vm<'_> {
             }
             ExportRequest::Http(url)
         } else if let Some((_, address)) = url.split_once("://").filter(|(scheme, _)| scheme.eq_ignore_ascii_case("byond")) {
-            if argv.get(1).is_some_and(|value| value.tag != 0)
-                || argv.get(2).is_some_and(|value| self.truthy(value))
+            if argv.get(2).is_some_and(|value| self.truthy(value))
                 || argv.get(3).is_some_and(|value| value.tag != 0)
             {
-                self.diagnose(f, "world.Export BYOND File, Persist and Clients are not implemented".into());
+                self.diagnose(f, "world.Export BYOND Persist and Clients are not implemented".into());
                 return Ok(Val::null());
             }
             let Some(address) = TopicAddress::parse(address) else {
@@ -266,7 +278,8 @@ impl Vm<'_> {
             };
             let source_port = self.world_listener.as_ref().and_then(|listener| listener.local_addr())
                 .map_or(0, |address| address.port());
-            ExportRequest::Topic { address, source_port }
+            let attachment = argv.get(1).and_then(|&file| self.export_attachment(file));
+            ExportRequest::Topic { address, source_port, attachment }
         } else {
             self.diagnose(f, "world.Export URL protocol is not implemented".into());
             return Ok(Val::null());
@@ -275,6 +288,43 @@ impl Vm<'_> {
             self.diagnose(f, "world.Export could not start a transfer".into());
             return Ok(Val::null());
         };
+        self.park_world_transfer(id);
+        Ok(Val::null())
+    }
+
+    fn export_attachment(&self, value: Val) -> Option<Attachment> {
+        if matches!(value.tag, 0x06 | 0x27) {
+            let raw = self.string_of(value.data);
+            let path = self.resolve_path(&raw).canonicalize().ok()?;
+            if !super::security::trusted() {
+                let base = if self.base_dir.is_empty() { "." } else { &self.base_dir };
+                if !path.starts_with(std::path::Path::new(base).canonicalize().ok()?) {
+                    return None;
+                }
+            }
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let mut bytes = Vec::new();
+            std::fs::File::open(path).ok()?.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+            return Attachment::new(name, bytes);
+        }
+        Attachment::new(String::new(), self.file_bytes(value)?.into_owned())
+    }
+
+    pub(super) fn start_world_import(&self) -> Val {
+        let Some(file) = self.take_topic_file() else { return Val::null() };
+        {
+            let mut exports = self.world_exports.borrow_mut();
+            if let Some(value) = exports.imported_file(file.offer) {
+                return value;
+            }
+            let Some(request) = exports.request_id() else { return Val::null() };
+            exports.imports.push((request, file));
+            self.park_world_transfer(request);
+        }
+        Val::null()
+    }
+
+    fn park_world_transfer(&self, id: u32) {
         self.pending.borrow_mut().push(TaskState {
             frames: Vec::new(),
             wake: u64::MAX,
@@ -283,7 +333,32 @@ impl Vm<'_> {
             world_export: Some(id),
         });
         self.suspended.set(true);
-        Ok(Val::null())
+    }
+
+    pub(crate) fn take_world_import_requests(&self) -> Vec<(u32, TopicFile)> {
+        std::mem::take(&mut self.world_exports.borrow_mut().imports)
+    }
+
+    pub(crate) fn complete_world_import(&self, id: u32, offer: FileOffer, bytes: Option<Vec<u8>>) {
+        let value = bytes.map_or_else(Val::null, |bytes| {
+            let mut exports = self.world_exports.borrow_mut();
+            if let Some(file) = exports.imported_file(offer) {
+                return file;
+            }
+            let file = exports.keep_file(bytes);
+            if file.tag == 0x0c {
+                exports.imported.insert(offer, file.data);
+            }
+            file
+        });
+        self.resume_world_transfer(id, value);
+    }
+
+    fn resume_world_transfer(&self, id: u32, value: Val) {
+        let position = self.pending.borrow().iter().position(|task| task.world_export == Some(id));
+        let Some(position) = position else { return };
+        let task = self.pending.borrow_mut().remove(position);
+        self.resume_chain_with(task.frames, Some(value));
     }
 
     pub(super) fn pump_world_exports(&self) {
@@ -293,16 +368,13 @@ impl Vm<'_> {
         }
         let ready = self.world_exports.borrow_mut().take_ready();
         for (id, reply) in ready {
-            let position = self.pending.borrow().iter().position(|task| task.world_export == Some(id));
-            let Some(position) = position else { continue };
-            let task = self.pending.borrow_mut().remove(position);
             let value = match reply {
                 Some(ExportReply::Http(reply)) => self.export_http_reply(reply),
                 Some(ExportReply::Topic(TopicReply::Num(number))) => Val::num(number),
                 Some(ExportReply::Topic(TopicReply::Text(text))) => Val { tag: 0x06, data: self.alloc_string(text) },
                 Some(ExportReply::Topic(TopicReply::Null)) | None => Val::null(),
             };
-            self.resume_chain_with(task.frames, Some(value));
+            self.resume_world_transfer(id, value);
         }
     }
 
@@ -325,7 +397,11 @@ impl Vm<'_> {
                 lists.set(result, key, value);
             }
         }
-        let content = self.world_exports.borrow_mut().keep_file(reply.body);
+        let content = if reply.body.is_empty() {
+            Val::null()
+        } else {
+            self.world_exports.borrow_mut().keep_file(reply.body)
+        };
         lists.set(result, text("CONTENT".into()), content);
         Val { tag: 0x28, data: result }
     }

@@ -4308,6 +4308,7 @@ fn run_world(host: &mut ReloadHost) {
                         eprintln!("[net] server error: {e}");
                         break;
                     }
+                    lifecycle::poll_world_imports(&vm, &mut server);
                     if vm.shutdown_ready() {
                         if vm.reboot_pending() {
                             server.notify_reboot();

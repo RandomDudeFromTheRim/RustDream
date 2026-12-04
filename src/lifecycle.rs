@@ -177,7 +177,11 @@ pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut Pendi
         };
         // rustyond has no parent DreamDaemon, so no sender is Master.
         let args = vec![text(vm, &topic.query), text(vm, &topic.addr), Val::null(), keys];
-        match call_world(vm, proc, args) {
+        let result = {
+            let _context = vm.topic_file_scope(topic.file);
+            call_world(vm, proc, args)
+        };
+        match result {
             (Ok(_), true) => match vm.hook_suspended_call() {
                 Some(id) => {
                     pending.topics.insert(id, topic.connection);
@@ -192,6 +196,15 @@ pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut Pendi
         }
     }
     vm.drain();
+}
+
+pub(crate) fn poll_world_imports(vm: &Vm<'_>, server: &mut Server) {
+    for (request, offer, bytes) in server.take_world_imports() {
+        vm.complete_world_import(request, offer, bytes);
+    }
+    for (request, file) in vm.take_world_import_requests() {
+        server.request_world_import(request, file);
+    }
 }
 
 /// Send `world/Topic`'s result back on its link.

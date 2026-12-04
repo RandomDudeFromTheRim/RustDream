@@ -1909,6 +1909,13 @@ impl<'a> Vm<'a> {
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
+                        } else if name == "Import" && f.src == WORLD {
+                            out = self.with_operand_roots(stack, || self.start_world_import());
+                            if self.suspended.get() {
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                                return Ok(Outcome::Yielded);
+                            }
+                            f.flag = self.truthy(&out);
                         } else if let Some(result) = self.with_operand_roots(stack, || self.world_builtin(name, f.src, &argv, f)) {
                             out = result?;
                             if name == "Reboot" && f.src == WORLD {

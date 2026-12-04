@@ -1,5 +1,6 @@
 //! BYOND server-to-server Topics use a separate hello from DreamSeeker login.
 
+use super::byond_file::{Attachment, SERVER_FILE};
 use super::bytes::{Reader, Writer, le32};
 use super::cipher::{decrypt_body, encrypt_body};
 use super::frame::{Frame, FrameReader, encode_frame};
@@ -38,7 +39,7 @@ impl TopicAddress {
         Some(Self { host: host.to_owned(), port, topic: topic.to_owned() })
     }
 
-    pub(crate) fn export(self, port: u16) -> Option<TopicReply> {
+    pub(crate) fn export(self, port: u16, attachment: Option<Attachment>) -> Option<TopicReply> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
         let mut stream = connect(&self.host, self.port, deadline)?;
         let mut frames = FrameReader::new();
@@ -47,14 +48,28 @@ impl TopicAddress {
         let reply = read_frame(&mut stream, &mut frames, deadline)?;
         let key = (reply.typ == SERVER_HELLO).then(|| hello_key(&reply.payload, old_key))??;
         let mut request = Writer::new();
-        request.u8(0).u32le(u32::from(port)).cstr_wire(&self.topic);
+        request.u8(u8::from(attachment.is_some()));
+        if let Some(attachment) = &attachment {
+            let offer = attachment.offer();
+            request.u32le(offer.id).u32le(offer.size);
+        }
+        request.u32le(u32::from(port)).cstr_wire(&self.topic);
         let request = encrypt_body(&request.into_vec(), key);
         write_frame(&mut stream, WORLD_TOPIC, &request, deadline)?;
-        let reply = read_frame(&mut stream, &mut frames, deadline)?;
-        if reply.typ != WORLD_TOPIC {
-            return None;
+        loop {
+            let reply = read_frame(&mut stream, &mut frames, deadline)?;
+            let body = decrypt_body(&reply.payload, key).ok()?;
+            match reply.typ {
+                WORLD_TOPIC => return parse_reply(&body),
+                SERVER_FILE => {
+                    if let Some(packet) = attachment.as_ref()?.answer(&body).ok()? {
+                        let packet = encrypt_body(&packet, key);
+                        write_frame(&mut stream, SERVER_FILE, &packet, deadline)?;
+                    }
+                }
+                _ => return None,
+            }
         }
-        parse_reply(&decrypt_body(&reply.payload, key).ok()?)
     }
 }
 

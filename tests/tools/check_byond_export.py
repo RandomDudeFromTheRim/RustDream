@@ -5,8 +5,10 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import socket
+from subprocess import TimeoutExpired
 import sys
 import tempfile
 import time
@@ -16,6 +18,11 @@ sys.path.insert(0, str(ROOT / "tools/scripts"))
 import winproc
 
 LOOPBACK = "127.0.0.1"
+FILES = {
+    "payload": random.Random(5161667).randbytes(1_100_000),
+    "compressible": b"server file transfer\x00\n" * 10_000,
+    "empty": b"",
+}
 
 
 def command(engine, world, port, params):
@@ -68,11 +75,25 @@ def check(sender, receiver, root, compiled):
         shutil.copyfile(compiled, world)
         world_files.append(world)
     sender_world, receiver_world = world_files
+    for name, payload in FILES.items():
+        (sender_world.parent / f"{name}.bin").write_bytes(payload)
     receive_port, send_port = ports()
     with listener(receiver, receiver_world, receive_port):
-        result = winproc.run(command(sender, sender_world, send_port, f"peer={receive_port}"),
-                             cwd=sender_world.parent, env=child_environment(), capture_output=True,
-                             text=True, errors="replace", timeout=20)
+        # Native DD can lose the callback for an already cached resource.
+        # Exercise cache hits against RustDream separately from wire parity.
+        params = f"peer={receive_port}" + ("&repeat=1" if not receiver[1] else "")
+        try:
+            result = winproc.run(command(sender, sender_world, send_port, params),
+                                 cwd=sender_world.parent, env=child_environment(), capture_output=True,
+                                 text=True, errors="replace", timeout=25)
+        except TimeoutExpired as error:
+            send_log = (error.stdout or b"").decode(errors="replace")
+            receive_log = (receiver_world.parent / "receiver.log").read_text(errors="replace")
+            cases = [line for line in (send_log + receive_log).splitlines() if "BYOND EXPORT CASE:" in line]
+            progress = sender_world.parent / "progress.txt"
+            if progress.is_file():
+                cases += progress.read_text(errors="replace").splitlines()
+            raise RuntimeError(f"Export timed out\n" + "\n".join(cases)[-2500:]) from error
         output = sender_world.parent / "export.json"
         if result.returncode or not output.is_file():
             evidence = [line for line in (result.stdout + result.stderr).splitlines()
@@ -84,6 +105,9 @@ def check(sender, receiver, root, compiled):
     actual_address = observed.pop("address")
     assert actual_port == send_port, (send_port, actual_port)
     assert actual_address == f"{LOOPBACK}:{send_port}|1|1", (send_port, actual_address, observed)
+    for name, payload in FILES.items():
+        path = receiver_world.parent / f"{name}.received"
+        assert path.is_file() and path.read_bytes() == payload, (name, observed)
     return observed
 
 
@@ -113,15 +137,20 @@ def main():
             raise RuntimeError((compiled.stdout + compiled.stderr)[-2500:])
 
         expected = {"empty": "echo:", "text": "export réponse", "number": -12.75, "null": None,
-                    "unsupported": None, "path": "echo:/path?x=1", "delayed": "awake", "timer": 1}
+                    "unsupported": None, "path": "echo:/path?x=1", "delayed": "awake", "timer": 1,
+                    "file": 1, "late_import": 1, "compressible": 1, "empty_file": 1,
+                    "savefile": "BYOND savefile export",
+                    "missing_file": 1, "outside_topic": 1}
         for sender in engines:
             for receiver in engines:
                 print(f"Checking {sender} to {receiver}", flush=True)
                 directory = work / f"{sender}-{receiver}"
                 directory.mkdir()
                 result = check(engines[sender], engines[receiver], directory, dmb)
+                if receiver == "RustDream":
+                    assert result.pop("cached") == 1, result
                 assert result == expected, (expected, result)
-                print(f"PASS: {sender} to {receiver} Topics and timers", flush=True)
+                print(f"PASS: {sender} to {receiver} Topics, timers and file transfers", flush=True)
 
 
 if __name__ == "__main__":
