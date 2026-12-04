@@ -1,5 +1,32 @@
 # Runtime status (START HERE)
 
+## Tile away/random walking, 2026-12-04
+
+`walk_away()` and `walk_rand()` now schedule normal tile movement instead of
+doing nothing. Away selection enforces the converted signed distance limit,
+uses the configured view radius plus one for zero/negative inputs, and checks
+mutable density before trying rotated alternatives. Random selection preserves
+success/failure state, obstacle-adjacency preference and native draw order.
+In-place callback replacement and cancel/restart have distinct state-update
+behavior, matching DD. Movements still run ordinary DM Move overrides/hooks.
+
+The engine selection generator uses CRT rand separately from modern DM's
+Mersenne Twister. A test-only call_ext library seeds the host CRT after native
+first-use initialization, allowing exact path comparisons without any runtime
+fixture special cases. `python tests/tools/check_walk_selection.py` passes
+**24/24** fresh seeded DD cases, including three seeds, same-position targets,
+cross-z movement, mutable density, blocked/refused attempts, invalid facing,
+off-map recovery and callback replacement. `--small-world`, `--view 1` and
+`--view 19x3` each pass an additional default-distance boundary case (**27 total**).
+DM random-stream isolation and independent reference-count auditing also pass.
+
+This covers ordinary tile bounds. Pixel/vector movement, overhanging collision
+bounds and backlog interruption remain incomplete. `walk_to()` still needs the
+native rectangle-search backend: its Euclidean heuristic, equal cardinal/diagonal
+increments, strict rectangle-gap goal test, adaptive search budget and distant-goal
+expansion do not match the existing 10/14 approximate A*. It was not wired to that
+approximation. Pre-500 shared engine/DM CRT state is not modeled.
+
 ## Client walking cancellation boundary, 2026-12-04
 
 Automatic walking is cancelled in the default `client.Move`, before its movement
@@ -831,9 +858,11 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 VM:
 
 - `shell()` runs synchronously and blocks the whole VM.
-- Scalar directional `walk()` and `walk_towards()` drive legacy tile movement.
-  `walk_to()`, `walk_away()` and `walk_rand()` still do nothing; vector/pixel-speed
-  walking and backlog behavior remain incomplete.
+- `walk()`, `walk_towards()`, `walk_away()` and `walk_rand()` drive ordinary
+  legacy tile movement. `walk_to()` still needs native rectangle search.
+  Vector/pixel-speed movement, overhanging collision bounds, pre-500 shared CRT
+  state and backlog behavior remain incomplete.
+
 
 
 - Reclamation is enabled by default on large worlds, and frame/operand roots
