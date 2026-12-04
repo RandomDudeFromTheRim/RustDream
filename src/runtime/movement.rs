@@ -37,7 +37,7 @@ impl<'a> Vm<'a> {
         self.atom_builtin(name, target, &args, f, depth).unwrap_or(Ok(Val::null()))
     }
 
-    fn dm_method(&self, target: Val, name: &str) -> Option<usize> {
+    pub(super) fn dm_method(&self, target: Val, name: &str) -> Option<usize> {
         if target.tag != 0x29 {
             return None;
         }

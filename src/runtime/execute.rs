@@ -2644,9 +2644,7 @@ impl<'a> Vm<'a> {
                         stack.pop();
                     }
                     let is_walk = base >= 0x8b;
-                    if is_walk {
-                        stack.pop();
-                    }
+                    let lag = if is_walk { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
                     let kind = if is_walk { base - 5 } else { base };
                     let extra = if matches!(kind, 0x87 | 0x88) { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
                     let target = if matches!(kind, 0x86..=0x89) { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
@@ -2659,8 +2657,9 @@ impl<'a> Vm<'a> {
                     }
                     let from = stack.pop().unwrap_or(Val::null());
                     if is_walk {
-                        // Walking is not driven: walk(Ref, 0) and every walk start
-                        // are accepted and do nothing.
+                        if kind == 0x86 && target.tag != VEC_TAG {
+                            self.start_directional_walk(f, from, target, lag);
+                        }
                         continue;
                     }
                     self.scratch_replace(f, stack, scratch, usize::from(matches!(kind, 0x87..=0x89)), from);
