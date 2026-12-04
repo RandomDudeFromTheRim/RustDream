@@ -2268,7 +2268,7 @@ impl Server {
             client.phase = Phase::Recycled;
             client.key = old.key;
             client.seq = old.seq;
-            client.reader.set_mode(C2sMode::Sequenced);
+            client.reader = old.reader;
             client.out = old.out;
             client.display_key = old.display_key;
             client.computer_id = old.computer_id;
@@ -7418,6 +7418,54 @@ mod tests {
             let quiet = self.stream.read(&mut buf).is_err();
             self.stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             quiet
+        }
+    }
+
+    #[test]
+    fn reboot_preserves_partial_frames_and_the_read_cursor() {
+        let packet = encode_c2s(7, C2S_KEEPALIVE, &[], 123).unwrap();
+        for split in 1..packet.len() {
+            let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+            let listener = WorldListener::bind(config.listen).unwrap();
+            let mut server = Server::with_listener(config.clone(), listener.clone()).unwrap();
+            let (mut client, mut peer) = loopback_client();
+            client.stream.set_nonblocking(true).unwrap();
+            peer.set_nodelay(true).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client.phase = Phase::Active;
+            client.key = Some(123);
+            client.reader.set_mode(C2sMode::Sequenced);
+            // Keep both a consumed frame and a partial next frame in the buffer.
+            client.reader.feed(&packet);
+            client.reader.feed(&packet[..split]);
+            assert!(client.reader.next().unwrap().is_some());
+            assert_eq!(client.reader.inner.buffered(), split);
+            server.clients.push(client);
+            server.notify_reboot();
+            let links = server.into_recycled();
+            let mut server = Server::with_listener(config, listener).unwrap();
+            server.restore_recycled(links);
+            assert_eq!(server.clients[0].reader.inner.pos, packet.len());
+            assert_eq!(server.clients[0].reader.inner.buffered(), split);
+
+            peer.write_all(&packet[split..]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                server.poll(Duration::from_millis(1)).unwrap();
+                if server.clients.is_empty() || server.clients[0].reader.inner.buffered() == 0
+                    || Instant::now() >= deadline
+                {
+                    break;
+                }
+            }
+            assert_eq!(server.clients.len(), 1, "split at byte {split}");
+            assert_eq!(server.clients[0].reader.inner.buffered(), 0, "split at byte {split}");
+            let mut received = FrameReader::new();
+            let reboot = recv_frame(&mut peer, &mut received);
+            assert_eq!(reboot.typ, 0x001e);
+            let keepalive = recv_frame(&mut peer, &mut received);
+            assert_eq!(keepalive.typ, S2C_KEEPALIVE, "split at byte {split}");
+            assert_eq!(decrypt_body(&keepalive.payload, 123).unwrap(), Vec::<u8>::new());
         }
     }
 
