@@ -227,7 +227,7 @@ var/global/walk_mode
 
 /world/New()
 	..()
-	if(world.params == "towards_only=1")
+	if(world.params["towards_only"])
 		text2file(json_encode(walk_target_suite()), "walking.json")
 		del(world)
 		return

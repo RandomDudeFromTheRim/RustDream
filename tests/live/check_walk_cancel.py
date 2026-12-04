@@ -38,6 +38,7 @@ def run_world(engine, executable, directory, source):
             output = directory / "walkcancel.json"
             deadline = time.monotonic() + 15
             input_sent = False
+            center_sent = False
             while not output.exists():
                 if not input_sent and (directory / "input_ready.txt").exists():
                     sent = seeker("-Action", "keys", "-Keys", "up",
@@ -45,6 +46,12 @@ def run_world(engine, executable, directory, source):
                     if sent.returncode:
                         raise RuntimeError(f"hidden direction key failed: {sent.stderr[-1500:]}")
                     input_sent = True
+                if not center_sent and (directory / "center_ready.txt").exists():
+                    sent = seeker("-Action", "text", "-Text", "CenterWalk",
+                                  "-Title", "Automatic Walk Cancellation")
+                    if sent.returncode:
+                        raise RuntimeError(f"hidden Center verb failed: {sent.stderr[-1500:]}")
+                    center_sent = True
                 if process.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError(f"{engine} cancellation fixture failed: "
                                        + (directory / "server.txt").read_text(errors="replace")[-2000:])
