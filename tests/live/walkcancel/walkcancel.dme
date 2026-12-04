@@ -9,8 +9,13 @@
 var/global/gate_mode
 var/global/got_input = FALSE
 var/global/input_x
+var/global/got_center = FALSE
+var/global/center_result
 
 /mob/player
+	verb/CenterWalk()
+		center_result = isnull(client.Center())
+		got_center = TRUE
 	Login()
 		loc = locate(5, 5, 1)
 		..()
@@ -30,6 +35,23 @@ var/global/input_x
 				sleep(1)
 			sleep(3)
 			results["input_override_preserves_walk"] = mob.x > input_x
+			walk(mob, 0)
+			mob.loc = locate(5, 5, 1)
+			walk(mob, EAST, 2)
+			sleep(1)
+			var/without_usr = Center()
+			var/before = mob.x
+			sleep(3)
+			results["center_direct"] = list(isnull(without_usr), mob.x > before, usr == mob)
+			walk(mob, 0)
+			mob.loc = locate(5, 5, 1)
+			walk(mob, EAST, 2)
+			text2file("ready", "center_ready.txt")
+			while(!got_center)
+				sleep(1)
+			before = mob.x
+			sleep(3)
+			results["center_usr"] = list(center_result, mob.x == before)
 			walk(mob, 0)
 			text2file(json_encode(results), "walkcancel.json")
 	North()

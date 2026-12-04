@@ -19,7 +19,7 @@ move it here.
 | `tests/tools/check_reboot.py` | Native reboot/Del ordering and override checks; `--repeat`, `--no-parent`, `--long-del`, `--long-shutdown`. |
 | `tests/tools/check_walking.py` | Fresh DD-vs-release comparison of directional and target-following walk timing, callback context/refcounts, replacement, cancellation, blocking, deletion, yielding/error containment and mover/target lifetime/slot order; enables the independent refcount audit. `--towards-only` limits the matrix, `--engine dd` prints only native observations. |
 | `tests/live/check_reboot.py` | Hidden DreamSeeker reboot over one TCP socket; `--certify` also requires DD-certified account identity before and after reload. |
-| `tests/live/check_walk_cancel.py` | Fresh DD-vs-release cancellation checks for default and overridden client movement, including a direction key on the hidden desktop; leaves the user's input untouched and closes its clients/servers. Run under `machine_slot.py live`. |
+| `tests/live/check_walk_cancel.py` | Fresh DD-vs-release cancellation checks for default and overridden client movement and Center's usr-specific cancellation/null result, including a direction key on the hidden desktop; leaves the user's input untouched and closes its clients/servers. Run under `machine_slot.py live`. |
 | `tests/tools/check_byond_export.py` | Four-way DD/RustDream Topic, attachment and savefile interoperability checks. |
 | `tests/tools/check_open_port.py` | Live native-oracle comparison of world.OpenPort startup, overrides, port changes, failed binds and close/reopen. |
 | `tests/tools/check_http_export.py` | Generic HTTP Export comparison with native DD: ordered response lists, duplicate headers, body files, redirects, errors and timer progress. |

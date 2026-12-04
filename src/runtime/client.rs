@@ -275,6 +275,10 @@ impl<'a> Vm<'a> {
                             .unwrap_or(Ok(Val::null())),
                     });
                 }
+                "Center" => {
+                    if f.usr.tag == 0x29 { self.cancel_automatic_walk(f.usr.data); }
+                    return Some(Ok(Val::null()));
+                }
                 "Move" => {
                     // BYOND's built-in `/client/Move(new_loc, dir)` forwards to the
                     // attached mob's `Move()`. TG's `/client/Move` override calls

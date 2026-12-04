@@ -7,11 +7,12 @@ attempt, rather than before dispatching client direction/Move overrides. Overrid
 that omit their parent therefore preserve the walk, as native DD does.
 
 `python tools/scripts/machine_slot.py live -- python tests/live/check_walk_cancel.py`
-passes **6/6 fresh DD comparisons**, including a real hidden-client direction key,
+passes **8/8 fresh DD comparisons**, including a real hidden-client direction key,
 refusing direction/Move overrides, parent calls and a failed null-destination move.
-Both test clients and servers are closed by the checker. Default `client.Center`
-remains outside this batch: its source cancels the call's usr, and its result still
-needs a separate rule and regression.
+Default `client.Center` now returns null and cancels its call's usr rather than
+unconditionally cancelling client.mob. A direct no-usr call and a mob verb call
+cover that distinction. Both test clients and servers are closed by the checker.
+
 
 ## Target-following automatic walking, 2026-12-04
 
