@@ -3817,6 +3817,7 @@ fn run_world(host: &mut ReloadHost) {
         world_fields.insert(view_id, v);
     }
     let world = Rc::new(WorldState {
+        walkers: Default::default(),
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
         mutations: RefCell::new(Vec::new()),
         mutation_index: RefCell::new(HashMap::new()),

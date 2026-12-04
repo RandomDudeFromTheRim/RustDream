@@ -31,6 +31,7 @@ impl<'a> Vm<'a> {
             return Ok(None);
         }
         let depth = 0;
+        self.cancel_automatic_walk(mob.data);
         let old_turf = atom_turf_of(self, mob.data);
         // dd.exe routes a direction key through the client's direction proc
         // (`client.North()`), whose default calls `client.Move()`, whose default

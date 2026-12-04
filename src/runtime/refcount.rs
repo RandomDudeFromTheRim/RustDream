@@ -1325,13 +1325,14 @@ impl<'a> Vm<'a> {
     /// maintained table on the normal path; the walker must seed them too or it
     /// cannot see global-only owners.
     fn for_each_audit_root_value(&self, mut visit: impl FnMut(Val)) -> bool {
+        let walkers_complete = visit_root_store(&self.world.walkers, |walkers| walkers.for_each_value(&mut visit));
         let complete = visit_root_store(&self.globals, |globals| {
             for &value in globals { visit(value); }
         });
         let complete = visit_root_store(&self.world.ref_counts, |counts| {
             counts.for_each_detached_value(&mut visit);
         }) && complete;
-        self.for_each_root_value(&mut visit) && complete
+        self.for_each_root_value(&mut visit) && complete && walkers_complete
     }
 
     pub(super) fn sweep_export_files(&self) {
@@ -1398,6 +1399,7 @@ impl<'a> Vm<'a> {
             walk.reach(Val { tag: 0x28, data: id });
         }
         appearances.for_each_value(|value| walk.reach(value));
+        self.world.walkers.try_borrow().ok()?.for_each_value(|value| walk.reach(value));
         self.world.ref_counts.borrow().for_each_detached_value(|value| walk.reach(value));
         Some(walk)
     }

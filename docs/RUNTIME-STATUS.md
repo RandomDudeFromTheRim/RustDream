@@ -1,5 +1,30 @@
 # Runtime status (START HERE)
 
+## Directional automatic walking, 2026-12-04
+
+Scalar-direction `walk()` now schedules legacy tile movement before ready sleeping
+procs, rather than doing nothing. Walkers retain their movers through maintained
+reference counts and the independent root audit. Cancellation, explicit deletion
+and manual client movement release the walker. Replacement preserves elapsed
+countdown time; blocked moves keep retrying. DM Move overrides run as engine
+entries with mob `usr = src` and obj `usr = 0`, without a synthetic caller reference.
+
+`python tests/tools/check_walking.py` freshly compiles one fixture and compares
+**33 cases** against native DD: tick_lag 0.5/1/2, fractional/negative/zero lag,
+replacement before/at/past the new interval, zero-lag replacement, mutation inside
+Move, blocking, deletion, sleeping and failing Move overrides, mob/obj call context,
+callback refcount values, retained mover lifetime and freed-slot reuse order. The
+RustDream runs also enable the independent refcount audit and reject mismatches.
+
+Release validation: **363 unit tests PASS, 4 ignored**; full differential suite
+**checks=2700 PASS=2637 FAIL=0 N-A=63 OTHER=0**; focused walking comparison
+**33/33 PASS**, with no refcount-audit mismatches.
+
+This closes scalar directional tile walking only. Target/path/random walkers,
+vector and pixel-speed movement, backlog interruption and tick_lag changes during
+an existing walk still need coverage. Manual client cancellation follows the
+source-backed input path but is not part of this headless fixture.
+
 ## Reboot and BYOND file exchange, 2026-12-04
 
 The built-in `world.Reboot()` reloads the DMB in the same process, retaining the
@@ -775,8 +800,10 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 VM:
 
 - `shell()` runs synchronously and blocks the whole VM.
-- `walk()`, `walk_to()`, `walk_towards()`, `walk_away()` and `walk_rand()` are accepted
-  and do nothing.
+- Scalar directional `walk()` drives legacy tile movement. `walk_to()`,
+  `walk_towards()`, `walk_away()` and `walk_rand()` still do nothing; vector/pixel-speed
+  walking and backlog behavior remain incomplete.
+
 - Reclamation is enabled by default on large worlds, and frame/operand roots
   are covered by the ownership audit. ID-indexed tables retain high-water
   storage; bounded memory across hours-long rounds is still unproven.

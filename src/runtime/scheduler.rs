@@ -592,6 +592,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn drain(&self) {
         let _stage = crate::profiler::stage("VM drain");
+        self.advance_automatic_walks();
         self.finish_headless_shutdown();
         self.byondapi_pump();
         self.pump_world_exports();
