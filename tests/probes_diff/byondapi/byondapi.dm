@@ -419,8 +419,19 @@ var/datum/thing/thread_obj
 
 /proc/th_go46()
 	return th_go(2)
+
+/proc/th_read_complete()
+	var/r = th_read()
+	return r && length(splittext(r, "|")) >= 2 ? r : ""
 /proc/t46()
 	th_go46()
+	return th_wait(2)
+
+// The CLI driver must wait for a real delayed worker, not four synthetic ticks.
+/proc/th_go47()
+	return th_go(3)
+/proc/t47()
+	th_go47()
 	return th_wait(2)
 
 // WriteList on special lists: a vars list can't be cut; overlays take the value.

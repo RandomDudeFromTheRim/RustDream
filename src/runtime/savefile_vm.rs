@@ -277,7 +277,7 @@ impl Vm<'_> {
             0x00 => String::new(),
             0x0c => {
                 // A cache entry is copied into a temporary file (DM reference).
-                temp_data = self.icon_store.resource(arg.data).map(|b| b.into_owned());
+                temp_data = self.file_bytes(arg).map(|b| b.into_owned());
                 String::new()
             }
             _ => self.render_val(&arg),

@@ -155,7 +155,7 @@ pub fn refuse_unbound_client(vm: &Vm<'_>, server: &mut Server, login: &ClientLog
 }
 
 /// Answer the world Topic queries since the last poll: `world/Topic(T, Addr,
-/// Master, Keys)` with null usr, its number or text sent back on the link.
+/// Master, Keys)` with null usr and send its result back on the link.
 pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut PendingLogins) {
     let topics = server.take_world_topics();
     if topics.is_empty() {
@@ -163,7 +163,10 @@ pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut Pendi
     }
     for topic in topics {
         // The built-in world/Topic does nothing and returns null.
-        let Some(proc) = vm.world_proc("Topic") else { continue };
+        let Some(proc) = vm.world_proc("Topic") else {
+            server.reply_world_topic(topic.connection, &TopicReply::Null);
+            continue;
+        };
         let keys = match &topic.keys {
             Some(keys) => {
                 let items = keys.iter().map(|k| text(vm, k)).collect();
@@ -174,30 +177,45 @@ pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut Pendi
         };
         // rustyond has no parent DreamDaemon, so no sender is Master.
         let args = vec![text(vm, &topic.query), text(vm, &topic.addr), Val::null(), keys];
-        match call_world(vm, proc, args) {
+        let result = {
+            let _context = vm.topic_file_scope(topic.file);
+            call_world(vm, proc, args)
+        };
+        match result {
             (Ok(_), true) => match vm.hook_suspended_call() {
                 Some(id) => {
                     pending.topics.insert(id, topic.connection);
                 }
                 None => eprintln!("[rustyond] world/Topic slept but no suspended call was found to wait on; no reply is sent"),
             },
-            (Err(error), _) => eprintln!("world/Topic error: {error}"),
+            (Err(error), _) => {
+                eprintln!("world/Topic error: {error}");
+                server.reply_world_topic(topic.connection, &TopicReply::Null);
+            }
             (Ok(value), false) => send_topic_reply(vm, server, topic.connection, value),
         }
     }
     vm.drain();
 }
 
-/// Send `world/Topic`'s number or text result back on its link.
+pub(crate) fn poll_world_imports(vm: &Vm<'_>, server: &mut Server) {
+    for (request, offer, bytes) in server.take_world_imports() {
+        vm.complete_world_import(request, offer, bytes);
+    }
+    for (request, file) in vm.take_world_import_requests() {
+        server.request_world_import(request, file);
+    }
+}
+
+/// Send `world/Topic`'s result back on its link.
 fn send_topic_reply(vm: &Vm<'_>, server: &mut Server, connection: u64, value: Val) {
     let reply = match value.tag {
+        0x00 => TopicReply::Null,
         0x2a => TopicReply::Num(value.as_f32()),
         0x06 => TopicReply::Text(vm.string_of(value.data)),
         tag => {
-            eprintln!(
-                "[rustyond] world/Topic returned a value of type 0x{tag:02x}; rustyond sends no reply for it (dd.exe's reply is not known)"
-            );
-            return;
+            eprintln!("[rustyond] world/Topic returned unsupported value type 0x{tag:02x}");
+            TopicReply::Null
         }
     };
     server.reply_world_topic(connection, &reply);
@@ -208,6 +226,9 @@ fn send_topic_reply(vm: &Vm<'_>, server: &mut Server, connection: u64, value: Va
 pub fn shutdown_serve(vm: &Vm<'_>, server: &mut Server) {
     eprintln!("[net] world shutdown");
     vm.run_world_del();
+    for (_, client) in server.active_vm_clients() {
+        vm.client_gone(client);
+    }
     crate::flush_outbound(server, vm);
     server.close_all();
 }

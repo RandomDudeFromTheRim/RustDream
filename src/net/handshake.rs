@@ -48,6 +48,19 @@ impl Handshake {
     }
 }
 
+/// A recycled link omits the initial-only sequence seed. A new verifier
+/// socket needs that seed, aligned to the public link's next message.
+pub fn fresh_reboot_hello(body: &[u8], next_sequence: u16) -> Option<Vec<u8>> {
+    if body.len() < 12 {
+        return None;
+    }
+    let mut hello = Vec::with_capacity(body.len() + 2);
+    hello.extend_from_slice(&body[..12]);
+    hello.extend_from_slice(&next_sequence.to_le_bytes());
+    hello.extend_from_slice(&body[12..]);
+    Some(hello)
+}
+
 /// Base key = field3 + (field2 << 16) + proto (mod 2^32). Keys the handshake reply.
 pub fn session_key(h: &Handshake) -> u32 {
     h.field3
@@ -106,6 +119,22 @@ pub fn nonce_for_key(base: u32, target: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recycled_hello_restores_sequence_without_changing_version_or_nonce() {
+        let original = super::Handshake {
+            proto: 516, field2: 276, field3: 0x12345678, extra1: (1667 << 16) | 7,
+        };
+        let mut recycled = original.encode();
+        recycled.drain(12..14);
+        let restored = super::fresh_reboot_hello(&recycled, 912).unwrap();
+        let decoded = super::Handshake::decode(&restored).unwrap();
+        assert_eq!(decoded.first_seq(), 912);
+        assert_eq!(decoded.build(), 1667);
+        assert_eq!(super::session_key(&decoded), super::session_key(&original));
+        assert_eq!(&restored[14..], &original.encode()[14..]);
+        assert!(super::fresh_reboot_hello(&[0; 11], 1).is_none());
+    }
+
     use super::*;
 
     #[test]

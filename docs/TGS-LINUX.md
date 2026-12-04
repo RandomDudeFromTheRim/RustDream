@@ -46,9 +46,11 @@ generic asynchronous world.Export HTTP GET implementation, not a TGS-specific
 bridge URL exception. The bridge peer in that regression implements the TGS
 contract; it does not run the full management host.
 
-The default world.Reboot still does not reload/reconnect the world. Full host
-deployment validation, watchdog updates, deployment swapping and reboot/reattach
-must be exercised end to end before declaring the managed lifecycle supported.
+The default world.Reboot now reloads the VM and recycles desktop connections;
+guest and DD-certified same-socket relogin are checked against DreamDaemon.
+Full host deployment validation, watchdog updates, deployment swapping and
+manager reboot/reattach must still be exercised end to end before declaring
+the managed lifecycle supported.
 Initial process termination uses TGS's existing forced-stop fallback; graceful
 POSIX shutdown must not be assumed.
 
@@ -94,9 +96,10 @@ Generic protocol checks:
 ## Remaining generic BYOND work
 
 Inbound server-to-server Topic and desktop DreamSeeker serving are implemented.
-Outbound `world.Export("byond://...")`, received-file `world.Import()`, persistent
-server-to-server sessions and native `world.Reboot()` reload/reconnect are still
-missing. Public Hub publishing also needs a full-session DD-link lifecycle and
+Direct BYOND Export/Import supports native Topics and file attachments, and
+world.Reboot reloads the VM with same-socket desktop relogin. Persistent
+server-to-server sessions, explicit Clients metadata, Hub resolution and
+world-key identity remain missing. Public Hub publishing also needs a full-session DD-link lifecycle and
 status/player reporting; the current DD sidecar certifies login only.
 
 HTTP GET accepts ordinary HTTP/HTTPS destinations. The regression above checks

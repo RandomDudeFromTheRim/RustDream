@@ -147,7 +147,10 @@ impl<'a> Vm<'a> {
             return result;
         }
         if target == WORLD && name == "Export" {
-            return self.start_http_export(argv, f);
+            return self.start_world_export(argv, f);
+        }
+        if target == WORLD && name == "Import" {
+            return Ok(self.start_world_import());
         }
         if let Some(result) = self.world_builtin(name, target, argv, f) {
             return result;

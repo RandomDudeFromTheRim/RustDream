@@ -1,0 +1,113 @@
+/world
+	name = "BYOND server Topic parity"
+	visibility = 0
+	sleep_offline = FALSE
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+var/global/export_timer_ran = FALSE
+var/global/remembered_file
+
+/world/New()
+	..()
+	text2file("ready", "ready.txt")
+	if(!params["peer"])
+		return
+	sleep(1)
+	var/base = "byond://127.0.0.1:[params["peer"]]"
+	var/list/results = list()
+	results["empty"] = Export(base)
+	// Give DreamDaemon a tick to retire its nonpersistent link before the next case.
+	sleep(1)
+	for(var/mode in list("text", "number", "null", "unsupported", "address"))
+		results[mode] = Export("[base]?[mode]")
+		sleep(1)
+	results["path"] = Export("[base]/path?x=1#anchor")
+	sleep(1)
+	spawn(1)
+		export_timer_ran = TRUE
+	results["delayed"] = Export("[base]?delayed")
+	results["timer"] = export_timer_ran
+	sleep(1)
+	world.log << "BYOND EXPORT CASE: file"
+	results["file"] = Export("[base]?file", "payload.bin")
+	text2file("file [results["file"]]\n", "progress.txt")
+	sleep(1)
+	if(params["repeat"])
+		results["cached"] = Export("[base]?cached", "payload.bin")
+		sleep(1)
+	world.log << "BYOND EXPORT CASE: late_import after [results["file"]]"
+	results["late_import"] = Export("[base]?late_import", "payload.bin")
+	text2file("late_import [results["late_import"]]\n", "progress.txt")
+	sleep(1)
+	world.log << "BYOND EXPORT CASE: compressible after [results["late_import"]]"
+	results["compressible"] = Export("[base]?compressible", "compressible.bin")
+	text2file("compressible [results["compressible"]]\n", "progress.txt")
+	sleep(1)
+	var/savefile/outgoing = new("outgoing.sav")
+	outgoing["message"] << "BYOND savefile export"
+	text2file("savefile written\n", "progress.txt")
+	results["savefile"] = Export("[base]?savefile", outgoing)
+	text2file("savefile [results["savefile"]]\n", "progress.txt")
+	sleep(1)
+	results["empty_file"] = Export("[base]?empty_file", "empty.bin")
+	text2file("empty_file [results["empty_file"]]\n", "progress.txt")
+	sleep(1)
+	results["missing_file"] = Export("[base]?missing_file", "missing.bin")
+	results["outside_topic"] = isnull(Import())
+	results["local_port"] = port
+	text2file(json_encode(results), "export.json")
+	del(world)
+
+/world/Topic(query, addr, master, list/keys)
+	switch(query)
+		if("text")
+			return "export réponse"
+		if("number")
+			return -12.75
+		if("null")
+			return null
+		if("unsupported")
+			return list("unsupported")
+		if("address")
+			return "[addr]|[isnull(master)]|[isnull(keys)]"
+		if("delayed")
+			sleep(5)
+			return "awake"
+		if("file")
+			world.log << "BYOND EXPORT CASE: receiving file"
+			remembered_file = ReceiveAttachment()
+			world.log << "BYOND EXPORT CASE: received file [isfile(remembered_file)]"
+			return isfile(remembered_file) && fcopy(remembered_file, "payload.received") && isnull(Import())
+		if("cached")
+			return isfile(remembered_file) && remembered_file == Import()
+		if("late_import")
+			world.log << "BYOND EXPORT CASE: receiving late import"
+			sleep(1)
+			return isnull(Import())
+		if("compressible")
+			world.log << "BYOND EXPORT CASE: receiving compressible file"
+			var/attachment = ReceiveAttachment()
+			return isfile(attachment) && fcopy(attachment, "compressible.received")
+		if("empty_file")
+			world.log << "BYOND EXPORT CASE: receiving empty file"
+			var/attachment = ReceiveAttachment()
+			world.log << "BYOND EXPORT CASE: received empty file [isfile(attachment)]"
+			return isfile(attachment) && fcopy(attachment, "empty.received")
+		if("savefile")
+			world.log << "BYOND EXPORT CASE: receiving savefile"
+			var/attachment = ReceiveAttachment()
+			world.log << "BYOND EXPORT CASE: received savefile [isfile(attachment)]"
+			if(!isfile(attachment))
+				return null
+			var/savefile/incoming = new(attachment)
+			var/message
+			incoming["message"] >> message
+			return message
+		if("missing_file")
+			return isnull(Import())
+	return "echo:[query]"
+
+/world/proc/ReceiveAttachment()
+	return Import()

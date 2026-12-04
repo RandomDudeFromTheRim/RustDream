@@ -448,8 +448,8 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn file_bytes(&self, file: Val) -> Option<std::borrow::Cow<'_, [u8]>> {
-        if super::http_export::is_export_file(file) {
-            return self.http_exports.borrow().file(file.data).map(std::borrow::Cow::Owned);
+        if super::world_export::is_export_file(file) {
+            return self.world_exports.borrow().file(file.data).map(std::borrow::Cow::Owned);
         }
         match file.tag {
             0x0c => self.icon_store.resource(file.data),

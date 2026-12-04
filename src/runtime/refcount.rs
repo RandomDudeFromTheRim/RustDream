@@ -1338,7 +1338,7 @@ impl<'a> Vm<'a> {
         let Some(mut walk) = self.walk() else { return };
         let mut files = std::collections::HashSet::new();
         let mut seed = |v| {
-            if super::http_export::is_export_file(v) { files.insert(v.data); }
+            if super::world_export::is_export_file(v) { files.insert(v.data); }
             walk.reach(v);
         };
         if !self.for_each_audit_root_value(&mut seed) { return; }
@@ -1347,9 +1347,9 @@ impl<'a> Vm<'a> {
         appearances.for_each_value(&mut seed);
         drop(appearances);
         if !walk.run(|v| {
-            if super::http_export::is_export_file(v) { files.insert(v.data); }
+            if super::world_export::is_export_file(v) { files.insert(v.data); }
         }) { return; }
-        self.http_exports.borrow_mut().retain_files(&files);
+        self.world_exports.borrow_mut().retain_files(&files);
     }
 
     fn walk(&self) -> Option<Walk<'_, 'a>> {

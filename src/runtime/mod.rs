@@ -15,7 +15,7 @@ mod errors;
 mod execute;
 mod filters;
 mod generator;
-mod http_export;
+mod world_export;
 mod icons;
 mod initializers;
 mod json;

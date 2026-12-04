@@ -1,5 +1,71 @@
 # Runtime status (START HERE)
 
+## Reboot and BYOND file exchange, 2026-12-04
+
+The built-in `world.Reboot()` reloads the DMB in the same process, retaining the
+listener and connected DreamSeeker TCP sockets. Recycled clients receive the
+empty `0x001e` message, negotiate a new transport key and run client.New against
+the fresh VM. Native DD comparisons cover override parent-call return order,
+repeated requests, an override that omits the parent, world.OpenPort after load,
+and sleeping world.Del. Shutdown waits up to 30 seconds for Del; reboot waits
+for completion instead (a 40-second Del matches DD).
+
+The hidden stock-client regression passes in guest mode and with DD-backed
+certification. It checks one TCP connection carrying both handshakes, preserved
+account identity, fresh mob creation, and world/client deletion order. The
+private verifier gets an initial-format hello with its sequence aligned to the
+recycled public link; genuine hub challenge and post-rekey proof remain required.
+
+Direct `world.Export("byond://host:port?query", file)` and `world.Import()`
+exchange native server hellos, keyed Topics and attachment pulls. All four
+DD/RustDream sender/receiver combinations match for text, number and null replies,
+timer progress, 1.1 MB multipart files, compressed content, empty files and named
+savefiles. Import context lasts for the initial Topic invocation and can be
+consumed once; it is absent after an unrelated sleep.
+
+This is focused interoperability coverage. BYOND persistent exports, explicit
+Clients metadata, Hub resolution and optional world-key identity remain missing.
+Import cache hits deliberately complete instead of reproducing the observed DD
+cached-callback stall; immediate nonpersistent DD calls can also return stale
+results, so independent wire cases are separated by a tick. Unnamed native
+savefile Export stalled in the fixture and remains unverified. Transfer limits
+are documented in NETWORK-TODO.md. Native-extension handles/background jobs and
+active server file transfers across reboot need further lifecycle validation.
+
+Combined release validation: **363 unit tests PASS, 4 ignored**; differential
+**checks=2700 PASS=2637 FAIL=0 N-A=63 OTHER=0**. The full-station functional run
+reached MC at **tick 3373 / 468.095 seconds**, completed through tick **3378**,
+and recorded nine known events (eight profiler warnings and one blocked-shell
+error), with zero invalid-reagent events. Sampled peak RSS was
+**2,790,604,800 bytes (2.60 GiB)**; master_ready RSS was 2,594,926,592 bytes.
+Compilation and other checks ran concurrently, so this is not a boot benchmark.
+The boot used a snapshot of the combined release before the subsequent
+CLI-only sequence-driver and buffered-reader follow-ups. The final build,
+unit and differential checks include those changes.
+
+PR review found a valid reboot-boundary framing bug: constructing a fresh
+client discarded partial input already read from the retained TCP connection.
+Recycling now keeps the complete reader, including its cursor and unread tail.
+A regression splits an encrypted keepalive at all six byte boundaries across
+reboot and verifies the completed reply; signed-in stock-client reboot passes.
+
+Shared checks:
+
+```powershell
+python -B -I tests/tools/check_reboot.py
+python -B -I tests/tools/check_reboot.py --repeat
+python -B -I tests/tools/check_reboot.py --no-parent
+python -B -I tests/tools/check_reboot.py --long-del
+python -B -I tests/tools/check_reboot.py --long-shutdown
+python tools/scripts/machine_slot.py live -- python -B -I tests/live/check_reboot.py --certify
+python -B -I tests/tools/check_byond_export.py
+```
+
+The asynchronous byondapi sequence driver now waits for completion under the
+same ten-second ceiling as the native DM fixture, rather than reading after four
+synthetic ticks. T46 waits for both thread/callback log entries, and T47 adds a deliberately
+delayed worker. Existing expected values and error classifications are unchanged.
+
 ## Generic BYOND networking and managed startup, 2026-12-04
 
 `world.OpenPort()` now controls the actual listener, including calls from
@@ -711,24 +777,19 @@ VM:
 - `shell()` runs synchronously and blocks the whole VM.
 - `walk()`, `walk_to()`, `walk_towards()`, `walk_away()` and `walk_rand()` are accepted
   and do nothing.
-- `del()` of a list does nothing.
-- `refcount()` uses maintained per-object/list counters for stored heap values
-  (object fields, lists, assoc trees, contents, globals), animation steps and
-  interned appearance values, and reclaims zero-count containers. Other frame
-  slots, operand stacks and native-only owners are added from query-time roots;
-  outer frames' operand stacks are still not counted. Automatic reclamation is
-  disabled on worlds with 200k+ objects and lists unless
-  `RUSTYOND_REFCOUNT_COLLAPSE` is set to a non-`0` value.
-- `/world/Reboot()` has no built-in behind `..()` (it prints a `[rustyond]` line), so a
-  passed TG restart vote leaves the world in its ending state instead of rebooting.
-- A `world/Del` run by `del world`/`shutdown()` that sleeps is not waited for (dd.exe
-  waits up to 30 s); `startup()` child worlds are not supported.
-- `world.Export`/`Import` are unimplemented.
-- `json_decode` is strict JSON: dd.exe also accepts comments, NaN/Infinity, unquoted and
-  number keys, and decodes trailing text ("[1,2] x") as
-  null, and words its parse errors differently ("Unknown value at x (character 1)").
-  The special `{"__number__":...}` form is implemented in `json_raw_to_val`.
-  The `json_decode(text, flags)` flags are ignored.
+- Reclamation is enabled by default on large worlds, and frame/operand roots
+  are covered by the ownership audit. ID-indexed tables retain high-water
+  storage; bounded memory across hours-long rounds is still unproven.
+- Reboot reloads the VM and recycles desktop client sockets. Native extension
+  handles/background jobs and active server file transfers across reload are
+  not yet validated. `startup()` child worlds remain unsupported.
+- BYOND Export persistence, Clients metadata, Hub resolution and world-key
+  identity are not implemented. HTTP Export supports GET; uploads and the full
+  file/persist/client contract remain incomplete.
+- `json_decode` supports the comment flag and returns null for trailing text.
+  Permissive keys/strings, extended number forms, native recursion bounds and
+  complete error wording remain incomplete. The special `{"__number__":...}`
+  form is implemented in `json_raw_to_val`.
 - view()/viewers() (`src/runtime/vision.rs`) match dd.exe on every probe layout
   (`viewrules`, `viewrules2`, `visibility`, `lighting`, `lightwalls`). Not probed: light
   around walls when the viewer has `see_in_dark`, a wall lit by its area beside an unlit
@@ -975,14 +1036,14 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   `0x0033`/`0x0035` frame, as dd.exe does, so blank radial holders draw and click).
   Nullspace or off-view atoms outside an image holder, remote turfs and image entries
   in ordinary atom `vis_contents` are not sent yet (`docs/NETWORK-TODO.md`).
-- Client keys from mode-0 login records are decoded locally, so signed-in players show
-  their real account ckey, but they are not hub-certified: forged keys, medals, hub bans
-  and the `0x0036` challenge are still unhandled. Guest/failed records get one stable
-  `Guest-<computer id>` key. A second connection with the same key ends the older link
-  with `0x0000` reason 3; the initial input tick of a link is unverified.
-- `world/Reboot()`'s built-in (s2c `0x001e`, recycled links, an in-process DMB reload)
-  and `world.Export` are missing; inbound world Topic (`0x0083`) answers number and text
-  results only, and what dd.exe sends for other results is not known.
+- Without a DD verifier, claimed account names remain unverified Guest identities.
+  The optional private verifier requires a live hub challenge and post-rekey proof
+  on the same public socket before VM admission. Signed-in desktop reconnect and
+  reboot are covered; independent WAN, Steam/web and cached-only paths are not.
+- Reboot and direct BYOND Export/Import are implemented with the focused coverage
+  at the top of this document. Persistence, Clients metadata, Hub resolution and
+  world-key identity remain incomplete. Inbound Topic null replies are verified;
+  unsupported result kinds are diagnosed and return null.
 - `client.images` changes are replayed as dd.exe sends them (`0x0033`-`0x0035`) and
   checked on a live client with `tests/live/check_layers.ps1 -Fixture radial`: a blank
   image holder with two clickable slices and a third added later matches dd.exe at

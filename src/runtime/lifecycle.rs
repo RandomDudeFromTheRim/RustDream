@@ -13,6 +13,7 @@
 //! scheduler finishes it, the result is queued for `take_hook_results`.
 
 use super::state::*;
+use crate::net::byond_file::TopicFile;
 use std::cell::{Cell, RefCell};
 
 /// A decimal port prefix, as accepted by 32-bit DreamDaemon's strtol.
@@ -30,6 +31,10 @@ fn port_number(text: &str) -> u32 {
 #[derive(Default)]
 pub(crate) struct WorldLifecycle {
     shutdown: Cell<bool>,
+    reboot: Cell<bool>,
+    del_complete: Cell<bool>,
+    del_hook: Cell<Option<u32>>,
+    del_deadline: Cell<Option<std::time::Instant>>,
     /// `world/Del` already ran for this shutdown.
     del_ran: Cell<bool>,
     /// The network serve loop ends the world itself (it closes links first).
@@ -37,6 +42,18 @@ pub(crate) struct WorldLifecycle {
     next_hook: Cell<u32>,
     /// Engine calls that slept and have since returned: (hook id, result).
     hook_results: RefCell<Vec<(u32, Val)>>,
+    topic_file: Cell<Option<TopicFile>>,
+}
+
+pub(crate) struct TopicFileScope<'a> {
+    context: &'a Cell<Option<TopicFile>>,
+    previous: Option<TopicFile>,
+}
+
+impl Drop for TopicFileScope<'_> {
+    fn drop(&mut self) {
+        self.context.set(self.previous);
+    }
 }
 
 impl WorldLifecycle {
@@ -85,6 +102,15 @@ pub(crate) fn decide_ban(truthy: bool, entry: Option<&dyn Fn(&str) -> BanEntry>)
 }
 
 impl Vm<'_> {
+    pub(crate) fn topic_file_scope(&self, file: Option<TopicFile>) -> TopicFileScope<'_> {
+        let context = &self.lifecycle.topic_file;
+        TopicFileScope { context, previous: context.replace(file) }
+    }
+
+    pub(super) fn take_topic_file(&self) -> Option<TopicFile> {
+        self.lifecycle.topic_file.take()
+    }
+
     /// Ask for a shutdown: idempotent, deferred to the next scheduler pass.
     pub(crate) fn request_shutdown(&self) {
         self.lifecycle.shutdown.set(true);
@@ -94,22 +120,49 @@ impl Vm<'_> {
         self.lifecycle.shutdown.get()
     }
 
-    /// Run `world/Del` for the pending shutdown, once. It may not hold the
-    /// shutdown up: a `world/Del` that sleeps is left behind (DD instead lets
-    /// it sleep for up to 30 seconds).
+    pub(crate) fn request_reboot(&self) {
+        if !self.lifecycle.shutdown.replace(true) {
+            self.lifecycle.reboot.set(true);
+            self.run_world_del();
+        }
+    }
+
+    pub(crate) fn reboot_pending(&self) -> bool {
+        self.lifecycle.reboot.get()
+    }
+
+    /// The deletion callback may yield; its completion gates teardown.
     pub(crate) fn run_world_del(&self) {
         if self.lifecycle.del_ran.replace(true) {
             return;
         }
-        let Some(proc) = self.world_proc("Del") else { return };
+        self.lifecycle.del_deadline.set(Some(std::time::Instant::now()
+            + std::time::Duration::from_secs(30)));
+        let Some(proc) = self.world_proc("Del") else {
+            self.lifecycle.del_complete.set(true);
+            return;
+        };
         let suspended = self.suspended.replace(false);
         if let Err(error) = self.call_as(proc, Vec::new(), 0, WORLD, Val::null()) {
             eprintln!("world/Del error: {error}");
         }
         if self.suspended.get() {
-            eprintln!("[rustyond] world/Del slept; the shutdown does not wait for it (dd.exe waits up to 30 s)");
+            let hook = self.hook_suspended_call();
+            self.lifecycle.del_hook.set(hook);
+            self.lifecycle.del_complete.set(hook.is_none());
+        } else {
+            self.lifecycle.del_complete.set(true);
         }
         self.suspended.set(suspended);
+    }
+
+    pub(crate) fn shutdown_ready(&self) -> bool {
+        if !self.shutdown_pending() {
+            return false;
+        }
+        self.run_world_del();
+        self.lifecycle.del_complete.get() || (!self.reboot_pending() && self.lifecycle.del_deadline.get()
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline))
     }
 
     /// The network serve loop takes over shutting down (`shutdown_pending`).
@@ -123,7 +176,9 @@ impl Vm<'_> {
         if !self.shutdown_pending() || self.lifecycle.serve_loop.get() {
             return;
         }
-        self.run_world_del();
+        if self.reboot_pending() || !self.shutdown_ready() {
+            return;
+        }
         // process::exit skips destructors: close the databases first.
         self.database_store.close_all();
         use std::io::Write;
@@ -153,7 +208,11 @@ impl Vm<'_> {
     }
 
     pub(crate) fn deliver_hook(&self, id: u32, value: Val) {
-        self.lifecycle.hook_results.borrow_mut().push((id, value));
+        if self.lifecycle.del_hook.get() == Some(id) {
+            self.lifecycle.del_complete.set(true);
+        } else {
+            self.lifecycle.hook_results.borrow_mut().push((id, value));
+        }
     }
 
     /// Hooked calls that returned since the previous call.
@@ -204,6 +263,15 @@ impl Vm<'_> {
         result
     }
 
+    pub(crate) fn open_port_after_load(&self) {
+        let Some(listener) = &self.world_listener else { return };
+        let Some(proc) = self.world_proc("OpenPort") else { return };
+        let port = listener.local_addr().map_or(0, |address| address.port());
+        let saved = self.suspended.replace(false);
+        let _ = self.call_as(proc, vec![Val::num(f32::from(port))], 0, WORLD, Val::null());
+        self.suspended.set(saved);
+    }
+
     /// The built-in `/world` procs reached through `..()` or a call with no
     /// DM override, where rustyond implements them.
     pub(crate) fn world_builtin(&self, name: &str, src: Val, argv: &[Val], f: &Frame) -> Option<Result<Val, String>> {
@@ -218,10 +286,7 @@ impl Vm<'_> {
                 Some(Ok(Val::null()))
             }
             "Reboot" => {
-                self.diagnose(
-                    f,
-                    "world/Reboot's default action (reload the world and reconnect clients) is not implemented; the world keeps running".to_owned(),
-                );
+                self.request_reboot();
                 Some(Ok(Val::null()))
             }
             // Default action: look the key up in the host's "ban" config set and

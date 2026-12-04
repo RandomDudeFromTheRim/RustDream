@@ -117,7 +117,8 @@ $seqSpecs = @{
         't44' = @('aw_go44', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_read')
         't42' = @('th_go42', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
         't45' = @('th_go45', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
-        't46' = @('th_go46', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read')
+        't46' = @('th_go46', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read_complete')
+        't47' = @('th_go47', 'aw_tick', 'aw_tick', 'aw_tick', 'aw_tick', 'th_read_complete')
     }
     'lifecycle2' = @{
         't2' = @('lc_del_start', 'lc_del_read')
@@ -667,6 +668,15 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
                     $until = switch ($key) {
                         't3' { 's0;r=' }
                         't5' { 'done=' }
+                        default { '' }
+                    }
+                }
+                if ($name -eq 'byondapi') {
+                    $until = switch ($key) {
+                        't42' { 'read:' }
+                        't45' { 'sync:' }
+                        't46' { 'async:' }
+                        't47' { 'async:' }
                         default { '' }
                     }
                 }

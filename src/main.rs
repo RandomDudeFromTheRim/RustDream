@@ -2182,7 +2182,26 @@ fn main() {
     joined.unwrap();
 }
 
+#[derive(Default)]
+struct ReloadHost {
+    listener: Option<net::listener::WorldListener>,
+    links: Option<net::server::RecycledLinks>,
+    reboot: bool,
+}
+
 fn run() {
+    let mut host = ReloadHost::default();
+    loop {
+        host.reboot = false;
+        run_world(&mut host);
+        if !host.reboot {
+            break;
+        }
+        runtime::byondapi::reset_world();
+    }
+}
+
+fn run_world(host: &mut ReloadHost) {
     let started = std::time::Instant::now();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -3754,7 +3773,8 @@ fn run() {
     if tile_w != tile_h {
         world_text_fields.push((icon_size_id, format!("{tile_w}x{tile_h}")));
     }
-    let world_listener = match listen.map(net::listener::WorldListener::bind).transpose() {
+    let world_listener = match host.listener.clone().map(|listener| Ok(Some(listener)))
+        .unwrap_or_else(|| listen.map(net::listener::WorldListener::bind).transpose()) {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("[net] cannot bind {}: {error}", listen.unwrap());
@@ -3997,7 +4017,7 @@ fn run() {
             class_list_defaults: list_defaults_rc.clone(),
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(runtime::TaskQueue::default()),
-            http_exports: RefCell::new(Default::default()),
+            world_exports: RefCell::new(Default::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
             stat: Default::default(),
@@ -4110,6 +4130,7 @@ fn run() {
             } else {
                 println!("BOOT no /world/New proc");
             }
+            vm.open_port_after_load();
             println!(
                 "DIAG config_entry objects created = {}, typepath keys stored = {}",
                 vm.created_cfg.get(),
@@ -4219,6 +4240,9 @@ fn run() {
                     }
                 };
                 server.set_world(snapshot);
+                if let Some(links) = host.links.take() {
+                    server.restore_recycled(links);
+                }
                 // World creation and boot defaults are already represented by
                 // the snapshot; only later VM work belongs to the journal.
                 vm.world.enable_journal();
@@ -4284,7 +4308,20 @@ fn run() {
                         eprintln!("[net] server error: {e}");
                         break;
                     }
-                    if vm.shutdown_pending() {
+                    lifecycle::poll_world_imports(&vm, &mut server);
+                    if vm.shutdown_ready() {
+                        if vm.reboot_pending() {
+                            server.notify_reboot();
+                            for (_, client) in server.active_vm_clients() {
+                                vm.client_gone(client);
+                            }
+                            flush_outbound(&mut server, &vm);
+                            host.listener = world_listener.clone();
+                            host.links = Some(server.into_recycled());
+                            host.reboot = true;
+                            vm.database_store.close_all();
+                            return;
+                        }
                         lifecycle::shutdown_serve(&vm, &mut server);
                         break;
                     }
@@ -4531,6 +4568,12 @@ fn run() {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
                         vm.drain();
                         vm.world_tick();
+                        if vm.reboot_pending() && vm.shutdown_ready() {
+                            host.listener = world_listener.clone();
+                            host.reboot = true;
+                            vm.database_store.close_all();
+                            return;
+                        }
                         vm.advance_tick();
                         vm.log_memory("boot-tick");
                     }
@@ -4547,6 +4590,12 @@ fn run() {
                     for _ in 0..serve_ticks {
                         vm.drain();
                         vm.world_tick();
+                        if vm.reboot_pending() && vm.shutdown_ready() {
+                            host.listener = world_listener.clone();
+                            host.reboot = true;
+                            vm.database_store.close_all();
+                            return;
+                        }
                         vm.advance_tick();
                     }
                 }
@@ -4721,7 +4770,7 @@ fn run() {
             class_list_defaults: list_defaults_rc.clone(),
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(runtime::TaskQueue::default()),
-            http_exports: RefCell::new(Default::default()),
+            world_exports: RefCell::new(Default::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
             outbound: RefCell::new(Vec::new()),
             stat: Default::default(),
@@ -4806,7 +4855,6 @@ fn run() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut sequence = exec_seq.iter().copied();
         let mut next = sequence.next();
-        let mut polls = 0;
         while let Some(idx) = next {
             let complete = match vm.call(idx, Vec::new(), 0, Val::null()) {
                 Ok(v) => {
@@ -4831,11 +4879,12 @@ fn run() {
             vm.world_tick();
             next = sequence.next();
             if next.is_none() && !complete {
-                if polls >= 1000 || std::time::Instant::now() >= deadline {
+                if std::time::Instant::now() >= deadline {
                     eprintln!("EXEC sequence did not reach its completion prefix");
                     std::process::exit(1);
                 }
-                polls += 1;
+                // This driver polls real worker threads, not just simulated ticks.
+                std::thread::sleep(std::time::Duration::from_millis(1));
                 next = Some(idx);
             }
         }
