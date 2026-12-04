@@ -1,0 +1,44 @@
+/world
+	name = "Live Reboot Regression"
+	sleep_offline = FALSE
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+var/global/reboot_generation = 0
+
+/proc/reboot_mark(message)
+	text2file("[reboot_generation]:[message]", "reboot.txt")
+
+/world/New()
+	..()
+	reboot_generation = text2num(file2text("generation.txt")) + 1
+	fdel("generation.txt")
+	text2file("[reboot_generation]", "generation.txt")
+	reboot_mark("world-New")
+
+/world/Del()
+	reboot_mark("world-Del-start")
+	sleep(2)
+	reboot_mark("world-Del-end")
+	..()
+
+/client/New()
+	..()
+	if(world.params["require_account"])
+		var/account = findtext(key, "Guest-") != 1
+		reboot_mark("account=[account]")
+	if(reboot_generation == 1)
+		text2file(ckey, "identity.txt")
+		reboot_mark("client-New")
+		spawn(10)
+			world.Reboot()
+	else
+		var/previous_key = replacetext(file2text("identity.txt"), "\n", "")
+		reboot_mark("client-New identity=[ckey == previous_key] mob=[!isnull(mob)]")
+		spawn(10)
+			del(world)
+
+/client/Del()
+	reboot_mark("client-Del")
+	..()

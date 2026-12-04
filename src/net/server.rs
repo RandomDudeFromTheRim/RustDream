@@ -467,6 +467,7 @@ impl Default for ServerConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Handshake,
+    Recycled,
     AwaitingOracleHandshake,
     AwaitingLogin,
     AwaitingCertification,
@@ -601,6 +602,7 @@ struct Client {
     client_rate: u8,
     /// The key DS uses as the mob's display name in `0x0026`.
     display_key: String,
+    member_days: Option<i32>,
     computer_id: String,
     build: u32,
     vm_client: Option<u32>,
@@ -724,6 +726,7 @@ impl Client {
             login_topic: String::new(),
             client_rate: 0,
             display_key: String::new(),
+            member_days: None,
             computer_id: String::new(),
             build: 0,
             vm_client: None,
@@ -1550,6 +1553,12 @@ pub struct Server {
     pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
 }
 
+/// Connections survive reload; all world-scoped wire state is discarded.
+pub(crate) struct RecycledLinks {
+    clients: Vec<Client>,
+    next_conn_id: u64,
+}
+
 /// Where a vis_contents holder is, for the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VisPlace {
@@ -2240,6 +2249,37 @@ impl Server {
             animations: Default::default(),
             pending_latency: HashMap::new(),
         })
+    }
+
+    pub(crate) fn notify_reboot(&mut self) {
+        for client in &mut self.clients {
+            client.send(0x001e, &[]);
+            client.transfers.clear();
+        }
+    }
+
+    pub(crate) fn into_recycled(mut self) -> RecycledLinks {
+        let clients = std::mem::take(&mut self.clients).into_iter().map(|mut old| {
+            let _ = old.flush();
+            let mut client = Client::new(old.stream, old.addr, old.conn_id);
+            client.phase = Phase::Recycled;
+            client.key = old.key;
+            client.seq = old.seq;
+            client.reader.set_mode(C2sMode::Sequenced);
+            client.out = old.out;
+            client.display_key = old.display_key;
+            client.computer_id = old.computer_id;
+            client.member_days = old.member_days;
+            client.build = old.build;
+            client.login_topic = old.login_topic;
+            client
+        }).collect();
+        RecycledLinks { clients, next_conn_id: self.next_conn_id }
+    }
+
+    pub(crate) fn restore_recycled(&mut self, links: RecycledLinks) {
+        self.clients = links.clients;
+        self.next_conn_id = links.next_conn_id;
     }
 
     /// Bring every connection's view of vis_contents in line with the VM: the holders
@@ -5080,10 +5120,12 @@ impl Server {
             return Err(self.answer_connection_test(idx));
         }
         if typ == C2S_HANDSHAKE {
-            // DD accepts a second version message only on a link a world
-            // reboot recycled. rustyond has no `world.Reboot()` yet, so every
-            // repeat is "unexpected".
-            return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
+            if self.clients[idx].phase != Phase::Recycled {
+                return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
+            }
+            let hello = super::handshake::fresh_reboot_hello(&plain, dd_auth::next_sequence(seq))
+                .ok_or("malformed recycled handshake")?;
+            return self.on_handshake(idx, 0, &hello);
         }
         if self.clients[idx].phase == Phase::AwaitingLogin {
             if typ != C2S_LOGIN {
@@ -5274,6 +5316,7 @@ impl Server {
             c.phase = Phase::Active;
             c.computer_id = computer_id;
             c.display_key = key;
+            c.member_days = member_days;
             c.log(if member_days.is_some() { "login certified by DreamDaemon" } else { "unverified guest login" });
         }
         let c = &self.clients[idx];
@@ -7377,7 +7420,10 @@ mod tests {
         assert_eq!(listener.change_port(Some(u32::from(address.port()))).unwrap(), address.port());
         assert_eq!(server.local_addr(), Some(address));
         let _new_client = TcpStream::connect(address).unwrap();
-        server.poll(Duration::ZERO).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.clients.len() < 2 && Instant::now() < deadline {
+            server.poll(Duration::from_millis(1)).unwrap();
+        }
         assert_eq!(server.clients.len(), 2);
         client.send(&mut server, C2S_KEEPALIVE, &[]);
         client.read_until(S2C_KEEPALIVE);

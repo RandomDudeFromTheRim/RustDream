@@ -161,6 +161,19 @@ pub(crate) fn end_world() {
     jobs.clear();
 }
 
+/// A DMB reload invalidates all handles owned by the previous VM.
+pub(crate) fn reset_world() {
+    end_world();
+    CTX.with(|contexts| contexts.borrow_mut().clear());
+    AWAITS.with(|awaits| awaits.borrow_mut().clear());
+    PERSISTENT.with(|held| held.borrow_mut().clear());
+    TEMPORARY.with(|held| held.borrow_mut().clear());
+    VM.with(|vm| vm.set(std::ptr::null()));
+    NOWAIT.with(|flag| flag.set(false));
+    EXTRA_RETURN.with(|flag| flag.set(false));
+    ENDED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Queue a job for the VM thread; after the world ends it is dropped at once (its
 /// sender with it, so a waiting thread wakes with an error).
 fn queue(job: Job) {

@@ -1911,6 +1911,9 @@ impl<'a> Vm<'a> {
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.with_operand_roots(stack, || self.world_builtin(name, f.src, &argv, f)) {
                             out = result?;
+                            if name == "Reboot" && f.src == WORLD {
+                                return Ok(Outcome::Done(f.dot));
+                            }
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.with_operand_roots(stack, || self.client_builtin(name, f.src, &argv, f, depth)) {
                             out = result?;
