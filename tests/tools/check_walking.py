@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "tools/scripts"))
 import winproc
 
 
-def run_world(engine, executable, directory, source):
+def run_world(engine, executable, directory, source, towards_only):
     shutil.copyfile(source, directory / "walking.dmb")
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
@@ -24,6 +24,8 @@ def run_world(engine, executable, directory, source):
         command += [str(port), "-ip", "127.0.0.1", "-safe", "-invisible", "-nowebclient"]
     else:
         command += ["--auto", "--quiet", "--listen", f"127.0.0.1:{port}"]
+    if towards_only:
+        command += ["-params" if engine == "dd" else "--params", "towards_only=1"]
     env = os.environ.copy()
     env.pop("RUSTDREAM_DD_AUTH", None)
     if engine != "dd":
@@ -31,7 +33,7 @@ def run_world(engine, executable, directory, source):
         env["RUSTYOND_REFCOUNT_AUDIT_EVERY"] = "1"
     print(f"Checking {engine} walking", flush=True)
     result = winproc.run(command, cwd=directory, env=env, capture_output=True,
-                         text=True, errors="replace", timeout=45)
+                         text=True, errors="replace", timeout=65)
     output = directory / "walking.json"
     if result.returncode or not output.is_file():
         raise RuntimeError(f"{engine} walking fixture failed ({result.returncode}):\n{(result.stdout + result.stderr)[-2500:]}")
@@ -43,6 +45,7 @@ def run_world(engine, executable, directory, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=("dd", "both"), default="both")
+    parser.add_argument("--towards-only", action="store_true")
     args = parser.parse_args()
     byond = Path(os.environ.get("BYOND_BIN", "C:/Program Files (x86)/BYOND/bin"))
     with tempfile.TemporaryDirectory(prefix="rustdream-walking-") as temporary:
@@ -60,14 +63,18 @@ def main():
         for engine, executable in engines.items():
             directory = work / engine
             directory.mkdir()
-            results[engine] = run_world(engine, executable, directory, work / "walking.dmb")
+            results[engine] = run_world(engine, executable, directory, work / "walking.dmb", args.towards_only)
         if args.engine == "dd":
             for name, result in results["dd"].items():
                 print(f"{name}: {json.dumps(result, separators=(',', ':'))}")
         else:
-            for name, expected in results["dd"].items():
-                if results["rustdream"].get(name) != expected:
-                    raise RuntimeError(f"{name}: DD={expected!r}; RustDream={results['rustdream'].get(name)!r}")
+            if results["dd"].keys() != results["rustdream"].keys():
+                raise RuntimeError("walking result case sets differ")
+            differences = [name for name, expected in results["dd"].items()
+                           if results["rustdream"].get(name) != expected]
+            if differences:
+                name = differences[0]
+                raise RuntimeError(f"mismatched cases={differences}: first {name}: DD={results['dd'][name]!r}; RustDream={results['rustdream'][name]!r}")
             print(f"PASS: {len(results['dd'])} automatic-walk cases; timing, replacement, cancellation, blocked moves, ownership and slot order")
 
 

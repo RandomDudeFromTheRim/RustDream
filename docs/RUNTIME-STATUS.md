@@ -1,5 +1,22 @@
 # Runtime status (START HERE)
 
+## Target-following automatic walking, 2026-12-04
+
+Legacy tile `walk_towards()` now follows the target's containing turf, using x/y
+even across z levels. Reaching the target, an off-map target or an area target
+pauses the walk; moving the target can resume it. Invalid target types are dropped
+on the next due pass. Target values are strong, audited owners and are released
+on replacement/cancellation. The interpreter retains its popped operands in the
+same scratch slots as native DD, independently of walker ownership. Lag conversion
+uses the native f32 reciprocal multiplication before the bounded integer cast.
+
+Focused release validation: `python tests/tools/check_walking.py` **48/48 PASS**
+against fresh DD output, with no refcount-audit mismatches. The 15 added cases cover
+obj/mob/turf/area targets, cross-z and nested targets, pause/resume, blocking,
+invalid/deleted targets, cross-mode replacement and target lifetime. The previous
+33 directional cases are included. The broad differential suite was not repeated
+for this batch; its recovered prior result is **2637 PASS, 0 FAIL, 63 N/A**.
+
 ## Directional automatic walking, 2026-12-04
 
 Scalar-direction `walk()` now schedules legacy tile movement before ready sleeping
@@ -800,9 +817,10 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 VM:
 
 - `shell()` runs synchronously and blocks the whole VM.
-- Scalar directional `walk()` drives legacy tile movement. `walk_to()`,
-  `walk_towards()`, `walk_away()` and `walk_rand()` still do nothing; vector/pixel-speed
+- Scalar directional `walk()` and `walk_towards()` drive legacy tile movement.
+  `walk_to()`, `walk_away()` and `walk_rand()` still do nothing; vector/pixel-speed
   walking and backlog behavior remain incomplete.
+
 
 - Reclamation is enabled by default on large worlds, and frame/operand roots
   are covered by the ownership audit. ID-indexed tables retain high-water

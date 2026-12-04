@@ -2648,21 +2648,21 @@ impl<'a> Vm<'a> {
                     let kind = if is_walk { base - 5 } else { base };
                     let extra = if matches!(kind, 0x87 | 0x88) { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
                     let target = if matches!(kind, 0x86..=0x89) { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
-                    if !is_walk {
-                        if matches!(kind, 0x87..=0x89) {
-                            self.scratch_replace(f, stack, scratch, 0, target);
-                        } else if kind == 0x86 && target.tag == VEC_TAG {
-                            self.scratch_replace(f, stack, scratch, 1, target);
-                        }
+                    if matches!(kind, 0x87..=0x89) {
+                        self.scratch_replace(f, stack, scratch, 0, target);
+                    } else if kind == 0x86 && target.tag == VEC_TAG {
+                        self.scratch_replace(f, stack, scratch, 1, target);
                     }
                     let from = stack.pop().unwrap_or(Val::null());
+                    self.scratch_replace(f, stack, scratch, usize::from(matches!(kind, 0x87..=0x89)), from);
                     if is_walk {
                         if kind == 0x86 && target.tag != VEC_TAG {
                             self.start_directional_walk(f, from, target, lag);
+                        } else if kind == 0x89 {
+                            self.start_walk_towards(f, from, target, lag);
                         }
                         continue;
                     }
-                    self.scratch_replace(f, stack, scratch, usize::from(matches!(kind, 0x87..=0x89)), from);
                     f.flag = false;
                     if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) {
                         continue;

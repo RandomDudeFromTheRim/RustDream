@@ -3,7 +3,7 @@
 	sleep_offline = FALSE
 	maxx = 20
 	maxy = 20
-	maxz = 1
+	maxz = 2
 
 var/global/walk_start_time = 0
 var/global/list/walk_events
@@ -128,8 +128,109 @@ var/global/walk_mode
 		del(mover)
 	return walk_events
 
+/proc/walk_target_case(mode)
+	world.tick_lag = 1
+	sleep(1)
+	walk_mode = "target"
+	walk_start_time = world.time
+	walk_events = list()
+	var/atom/movable/mover
+	if(mode == "mob")
+		mover = new /mob/walk_probe(locate(2, 2, 1))
+	else
+		mover = new /obj/walk_probe(locate(2, 2, 1))
+	var/atom/movable/target = new /obj(locate(6, 6, 1))
+	var/obj/carrier
+	var/obj/barrier
+	if(mode == "pause")
+		target.loc = mover.loc
+	if(mode == "offmap")
+		target.loc = null
+	if(mode == "cross_z")
+		target.loc = locate(6, 6, 2)
+	if(mode == "contained")
+		carrier = new(locate(6, 6, 1))
+		target.loc = carrier
+	if(mode == "turf")
+		del(target)
+		target = locate(6, 6, 1)
+	if(mode == "area")
+		del(target)
+		var/turf/tile = locate(6, 6, 1)
+		target = tile.loc
+	if(mode == "invalid")
+		del(target)
+		target = list()
+	if(mode == "blocked")
+		mover.density = TRUE
+		barrier = new(locate(3, 3, 1))
+		barrier.density = TRUE
+	if(mode == "from_direction")
+		walk(mover, EAST, 4)
+		sleep(2)
+	var/lag = mode == "delete" ? 4 : 1
+	walk_towards(mover, target, lag)
+	var/list/positions = list()
+	var/list/initial = list(refcount(mover), refcount(target))
+	for(var/tick in 1 to 8)
+		sleep(1)
+		positions += list(list(mover.x, mover.y, refcount(mover), refcount(target)))
+		if(tick == 3)
+			if(mode == "pause" || mode == "offmap")
+				target.loc = locate(6, 6, 1)
+			if(mode == "contained")
+				carrier.loc = locate(2, 8, 1)
+			if(mode == "delete")
+				del(target)
+				positions += list(list("deleted", refcount(mover)))
+			if(mode == "to_direction")
+				walk(mover, NORTH, 2)
+			if(mode == "replace_target")
+				target = new /obj(locate(2, 8, 1))
+				walk_towards(mover, target, 2)
+			if(mode == "blocked")
+				barrier.density = FALSE
+	walk(mover, 0)
+	var/list/result = list("initial" = initial, "positions" = positions, "moves" = walk_events)
+	del(mover)
+	if(isobj(target))
+		del(target)
+	del(carrier)
+	del(barrier)
+	return result
+
+/proc/walk_target_ownership()
+	world.tick_lag = 1
+	sleep(1)
+	var/obj/mover = new
+	var/obj/target = new
+	var/list/before = list(refcount(mover), refcount(target))
+	walk_towards(mover, target, 1)
+	var/list/during = list(refcount(mover), refcount(target))
+	var/reference = "\ref[target]"
+	target = null
+	sleep(1)
+	var/retained = !isnull(locate(reference))
+	walk(mover, NORTH, 1)
+	sleep(1)
+	var/released = isnull(locate(reference))
+	walk(mover, 0)
+	del(mover)
+	return list("before" = before, "during" = during, "retained" = retained, "released" = released)
+
+/proc/walk_target_suite()
+	var/list/results = list()
+	for(var/mode in list("plain", "pause", "offmap", "cross_z", "contained", "turf", "area", "invalid", "mob", "blocked", "delete", "from_direction", "to_direction", "replace_target"))
+		results["towards_[mode]"] = walk_target_case(mode)
+	results["towards_ownership"] = walk_target_ownership()
+	return results
+
 /world/New()
 	..()
+	if(world.params == "towards_only=1")
+		text2file(json_encode(walk_target_suite()), "walking.json")
+		del(world)
+		return
 	var/list/results = list()
 	for(var/tick_lag in list(0.5, 1, 2))
 		for(var/lag in list(0, 0.5, 1, 1.5, 2, -1))
@@ -144,5 +245,8 @@ var/global/walk_mode
 	results["failing_move"] = walk_case(1, 1, "error")
 	results["ownership"] = walk_ownership()
 	results["slot_order"] = walk_slot_order()
+	var/list/target_results = walk_target_suite()
+	for(var/label in target_results)
+		results[label] = target_results[label]
 	text2file(json_encode(results), "walking.json")
 	del(world)
