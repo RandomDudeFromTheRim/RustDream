@@ -1,5 +1,15 @@
 # Runtime status (START HERE)
 
+## Ordinary tile walk_to, 2026-12-04
+
+`walk_to()` now uses a separate rectangle search on each due walker step.
+It uses native gap and view rules, seeded direction ordering, and an adaptive
+budget with a closest-explored fallback. It does not use or change the legacy
+`step_to()` search. `python tests/tools/check_walk_selection.py --path-only`
+compares tile positions, directions, Move calls and refcounts to DreamDaemon
+516.1667 through the real compiled DM entry point. Pixel motion, custom speed
+and overhanging collision bounds remain outside verified coverage.
+
 ## Tile away/random walking, 2026-12-04
 
 `walk_away()` and `walk_rand()` now schedule normal tile movement instead of
@@ -21,11 +31,8 @@ off-map recovery and callback replacement. `--small-world`, `--view 1` and
 DM random-stream isolation and independent reference-count auditing also pass.
 
 This covers ordinary tile bounds. Pixel/vector movement, overhanging collision
-bounds and backlog interruption remain incomplete. `walk_to()` still needs the
-native rectangle-search backend: its Euclidean heuristic, equal cardinal/diagonal
-increments, strict rectangle-gap goal test, adaptive search budget and distant-goal
-expansion do not match the existing 10/14 approximate A*. It was not wired to that
-approximation. Pre-500 shared engine/DM CRT state is not modeled.
+bounds and backlog interruption remain incomplete. Pre-500 shared engine/DM CRT
+state is not modeled.
 
 ## Client walking cancellation boundary, 2026-12-04
 
@@ -858,8 +865,8 @@ shown in them. Re-measure, and update this table, when a change moves any of the
 VM:
 
 - `shell()` runs synchronously and blocks the whole VM.
-- `walk()`, `walk_towards()`, `walk_away()` and `walk_rand()` drive ordinary
-  legacy tile movement. `walk_to()` still needs native rectangle search.
+- `walk()`, `walk_towards()`, `walk_away()`, `walk_rand()` and `walk_to()` drive
+  ordinary legacy tile movement.
   Vector/pixel-speed movement, overhanging collision bounds, pre-500 shared CRT
   state and backlog behavior remain incomplete.
 

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 enum WalkMode {
     Direction(i32),
     Towards,
+    To(i16),
     Away(i16),
     Random,
 }
@@ -166,6 +167,13 @@ impl<'a> Vm<'a> {
         }
     }
 
+    pub(crate) fn start_walk_to(&self, f: &Frame, mover: Val, target: Val, minimum: Val, lag: Val) {
+        if mover.tag != 0x29 || !matches!(object_tag(f, mover.data), 0x08 | 0x09) { return; }
+        let target = if target.tag == 0x29 && matches!(object_tag(f, target.data), 0x08..=0x0b) { target } else { Val::null() };
+        let interval = (lag.as_f32() * self.world.tick_lag.get().recip()) as u16;
+        self.world.walkers.borrow_mut().set(mover, WalkMode::To(minimum.as_f32() as u16 as i16), target, interval, self.now.get());
+    }
+
     pub(crate) fn cancel_automatic_walk(&self, mover: u32) {
         self.world.walkers.borrow_mut().remove(mover);
     }
@@ -176,6 +184,7 @@ impl<'a> Vm<'a> {
             let mut walkers = self.world.walkers.borrow_mut();
             if walkers.last_tick == now { return; }
             walkers.last_tick = now;
+            self.world.path_budget.borrow_mut().advance();
         }
         let mut slot = 0;
         loop {
@@ -204,12 +213,23 @@ impl<'a> Vm<'a> {
             let direction = match walker.mode {
                 WalkMode::Direction(direction) => direction,
                 WalkMode::Random => self.random_walk_direction(&frame, walker.mover, walker.argument),
-                WalkMode::Towards | WalkMode::Away(_) => {
+                WalkMode::Towards | WalkMode::Away(_) | WalkMode::To(_) => {
                     let target = walker.argument;
                     if target.tag != 0x29 || !matches!(object_tag(&frame, target.data), 0x08..=0x0b) {
                         self.cancel_automatic_walk(walker.mover.data);
                         continue;
                     }
+                    if let WalkMode::To(minimum) = walker.mode {
+                        let direction = self.walk_path_direction(&frame, walker.mover, target, minimum);
+                        if direction == 0 && minimum == 0 {
+                            let facing = match (atom_turf(&frame, walker.mover.data), atom_turf(&frame, target.data)) {
+                                (Some(a), Some(b)) => self.dir_between(&frame, Val::object(a), Val::object(b)),
+                                _ => 2.0,
+                            };
+                            if facing != 0.0 { self.set_field_by_name(walker.mover, "dir", Val::num(facing)); }
+                        }
+                        direction
+                    } else {
                     let (Some(from), Some(to)) = (atom_turf(&frame, walker.mover.data), atom_turf(&frame, target.data)) else { continue };
                     let direction = self.dir_between(&frame, Val::object(from), Val::object(to)) as i32;
                     if let WalkMode::Away(maximum) = walker.mode {
@@ -218,6 +238,7 @@ impl<'a> Vm<'a> {
                         super::walk_selection::order(super::walk_selection::opposite(direction)).into_iter()
                             .find(|&dir| self.walker_candidate(&frame, walker.mover, dir).is_some()).unwrap_or(0)
                     } else { direction }
+                    }
                 }
             };
             if direction == 0 {
