@@ -1,0 +1,62 @@
+/world
+	name = "Automatic Walk Cancellation"
+	mob = /mob/player
+	maxx = 100
+	maxy = 20
+	maxz = 1
+	sleep_offline = FALSE
+
+var/global/gate_mode
+var/global/got_input = FALSE
+var/global/input_x
+
+/mob/player
+	Login()
+		loc = locate(5, 5, 1)
+		..()
+
+/client
+	New()
+		. = ..()
+		spawn(0)
+			var/list/results = list()
+			for(var/mode in list("parent", "north_block", "move_block", "move_direct", "null_destination"))
+				results[mode] = check_walk(mode)
+			gate_mode = "input_north_block"
+			mob.loc = locate(5, 5, 1)
+			walk(mob, EAST, 2)
+			text2file("ready", "input_ready.txt")
+			while(!got_input)
+				sleep(1)
+			sleep(3)
+			results["input_override_preserves_walk"] = mob.x > input_x
+			walk(mob, 0)
+			text2file(json_encode(results), "walkcancel.json")
+	North()
+		if(gate_mode == "input_north_block")
+			input_x = mob.x
+			got_input = TRUE
+			return 0
+		if(gate_mode == "north_block")
+			return 0
+		return ..()
+	Move(newloc, direction)
+		if(gate_mode == "move_block" || gate_mode == "move_direct")
+			return 0
+		return ..()
+	proc/check_walk(mode)
+		gate_mode = mode
+		mob.loc = locate(5, 5, 1)
+		walk(mob, EAST, 2)
+		sleep(1)
+		if(mode == "move_direct")
+			Move(locate(5, 6, 1), NORTH)
+		else if(mode == "null_destination")
+			Move(null, NORTH)
+		else
+			North()
+		var/list/result = list(mob.x, mob.y)
+		sleep(3)
+		result += list(mob.x, mob.y)
+		walk(mob, 0)
+		return result
