@@ -1,5 +1,18 @@
 # Runtime status (START HERE)
 
+## Client walking cancellation boundary, 2026-12-04
+
+Automatic walking is cancelled in the default `client.Move`, before its movement
+attempt, rather than before dispatching client direction/Move overrides. Overrides
+that omit their parent therefore preserve the walk, as native DD does.
+
+`python tools/scripts/machine_slot.py live -- python tests/live/check_walk_cancel.py`
+passes **6/6 fresh DD comparisons**, including a real hidden-client direction key,
+refusing direction/Move overrides, parent calls and a failed null-destination move.
+Both test clients and servers are closed by the checker. Default `client.Center`
+remains outside this batch: its source cancels the call's usr, and its result still
+needs a separate rule and regression.
+
 ## Target-following automatic walking, 2026-12-04
 
 Legacy tile `walk_towards()` now follows the target's containing turf, using x/y
