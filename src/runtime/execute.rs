@@ -2662,6 +2662,8 @@ impl<'a> Vm<'a> {
                             self.start_walk_towards(f, from, target, lag);
                         } else if matches!(kind, 0x88 | 0x8a) {
                             self.start_walk_selection(f, from, target, extra, lag, kind == 0x8a);
+                        } else if kind == 0x87 {
+                            self.start_walk_to(f, from, target, extra, lag);
                         }
                         continue;
                     }

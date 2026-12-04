@@ -103,6 +103,10 @@ var/global/case_mode
 	..()
 	var/list/results = list()
 	var/list/options = world.params
+	if(options["path_only"])
+		text2file(json_encode(path_suite()), "selection.json")
+		del(world)
+		return
 	if(options["case"])
 		var/list/settings = splittext(options["case"], ":")
 		results["selected"] = selection_case(settings[1], settings[2], text2num(settings[3]), text2num(settings[4]))
@@ -119,3 +123,79 @@ var/global/case_mode
 		results["random_[mode]"] = selection_case("random", mode)
 	text2file(json_encode(results), "selection.json")
 	del(world)
+
+/proc/path_case(mode, minimum, seed)
+	var/obj/warmup = new(locate(2, 2, 1))
+	walk_away(warmup, locate(1, 2, 1), 5, 1)
+	sleep(1)
+	walk(warmup, 0)
+	del(warmup)
+	rand_seed(12345)
+	case_mode = null
+	started = world.time
+	events = list()
+	var/obj/probe/mover = new(locate(20, 20, 1))
+	var/obj/target = new(locate(25, 20, 1))
+	var/list/barriers = list()
+	if(mode == "detour" || mode == "detour_dense" || mode == "nondense" || mode == "opening")
+		for(var/y in 18 to 22)
+			var/obj/barrier = new(locate(22, y, 1))
+			barrier.density = TRUE
+			barriers += barrier
+	if(mode == "nondense")
+		mover.density = FALSE
+	if(mode == "detour_dense" || mode == "dense_goal")
+		target.density = TRUE
+	if(mode == "cross_z")
+		target.loc = locate(25, 20, 2)
+	if(mode == "same")
+		target.loc = mover.loc
+	if(mode == "far")
+		target.loc = locate(40, 20, 1)
+	if(mode == "diagonal")
+		target.loc = locate(25, 25, 1)
+	if(mode == "offmap")
+		target.loc = null
+	if(mode == "boxed")
+		for(var/dx in -1 to 1)
+			for(var/dy in -1 to 1)
+				if(dx || dy)
+					var/obj/barrier = new(locate(20 + dx, 20 + dy, 1))
+					barrier.density = TRUE
+					barriers += barrier
+	var/seed_result = call_ext("walkseed.dll", "seed_walk")("[seed]")
+	if(seed_result != "seeded")
+		return list("seed_error" = seed_result)
+	var/atom/goal = mode == "turf" ? target.loc : target
+	walk_to(mover, goal, minimum, 1)
+	var/list/positions = list()
+	for(var/tick in 1 to 11)
+		sleep(1)
+		positions += list(list(mover.x, mover.y, mover.dir))
+		if(tick == 2 && mode == "opening")
+			for(var/obj/barrier in barriers)
+				barrier.density = FALSE
+		if(tick == 2 && mode == "moving")
+			target.loc = locate(20, 25, 1)
+		if(tick == 3 && mode == "cancel")
+			walk(mover, 0)
+		if(tick == 3 && mode == "delete")
+			del(target)
+	walk(mover, 0)
+	var/list/result = list("positions" = positions, "moves" = events, "dm_random" = rand(1, 1000000000))
+	del(mover)
+	if(target)
+		del(target)
+	for(var/obj/barrier in barriers)
+		del(barrier)
+	return result
+
+/proc/path_suite()
+	var/list/results = list()
+	for(var/mode in list("plain", "turf", "same", "moving", "cancel", "delete", "cross_z", "offmap", "boxed", "nondense", "dense_goal", "detour", "detour_dense", "far", "diagonal", "opening"))
+		results[mode] = path_case(mode, 0, 42)
+	for(var/minimum in list(1, 2, -1, 0.9, 32768, 65535))
+		results["minimum_[minimum]"] = path_case("plain", minimum, 42)
+	for(var/seed in list(1, 12345))
+		results["detour_[seed]"] = path_case("detour", 0, seed)
+	return results

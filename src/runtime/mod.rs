@@ -3,6 +3,7 @@
 pub(crate) mod animate;
 mod auto_walk;
 mod walk_selection;
+mod path_search;
 mod appearance;
 mod arith;
 mod builtin_vars;

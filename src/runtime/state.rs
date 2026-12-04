@@ -149,6 +149,7 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
+    pub(crate) path_budget: RefCell<super::path_search::Budget>,
     pub(crate) walkers: RefCell<super::auto_walk::Walkers>,
     pub(crate) grid: RefCell<MapGrid>,
     /// VM-owned journal drained by the net layer after each VM quiescence.

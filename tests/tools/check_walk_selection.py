@@ -1,4 +1,4 @@
-"""Compare tile walk_away/walk_rand using test-only host CRT seed control."""
+"""Compare tile walkers with DreamDaemon using test-only host CRT seed control."""
 
 import json
 import argparse
@@ -24,10 +24,13 @@ def checked(command, **kwargs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", help="Only kind:mode:maximum:seed")
+    parser.add_argument("--path-only", action="store_true", help="Compare rectangle walk_to paths")
     parser.add_argument("--small-world", action="store_true")
     parser.add_argument("--view", choices=("1", "19x3"))
     args = parser.parse_args()
-    if (args.small_world or args.view) and not args.case:
+    if args.path_only and (args.case or args.small_world):
+        parser.error("--path-only cannot be combined with --case or --small-world")
+    if (args.small_world or args.view) and not args.case and not args.path_only:
         args.case = "away:plain:0:42"
     byond = Path(os.environ.get("BYOND_BIN", "C:/Program Files (x86)/BYOND/bin"))
     crate = ROOT / "tests/tools/walk_selection_seed"
@@ -62,7 +65,9 @@ def main():
                 command += [str(port), "-ip", "127.0.0.1", "-trusted", "-invisible", "-nowebclient"]
             else:
                 command += ["--auto", "--quiet", "--listen", f"127.0.0.1:{port}"]
-            if args.case:
+            if args.path_only:
+                command += ["-params" if engine == "dd" else "--params", "path_only=1"]
+            elif args.case:
                 command += ["-params" if engine == "dd" else "--params", "case=" + args.case]
             env = os.environ.copy()
             env.pop("RUSTDREAM_DD_AUTH", None)
@@ -78,12 +83,15 @@ def main():
                 raise RuntimeError(f"{engine}: CRT seed control failed")
         differences = [name for name, row in results["dd"].items() if results["rustdream"].get(name) != row]
         if differences:
-            artifacts = ROOT / "logs/walk-selection"
+            artifacts = ROOT / "logs" / ("walk-path" if args.path_only else "walk-selection")
             artifacts.mkdir(parents=True, exist_ok=True)
             for engine, rows in results.items():
                 (artifacts / f"{engine}.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
             name = differences[0]
             raise RuntimeError(f"mismatches={differences}; first {name}: DD={results['dd'][name]!r}; RustDream={results['rustdream'].get(name)!r}")
+        if args.path_only:
+            print(f"PASS: {len(results['dd'])} seeded rectangle walk_to cases")
+            return
         print(f"PASS: {len(results['dd'])} seeded away/random walker cases, including independent DM random state")
 
 
