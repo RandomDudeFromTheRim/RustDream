@@ -15,6 +15,7 @@
 pub mod animate;
 pub mod appearance;
 pub mod bytes;
+pub(crate) mod byond_export;
 pub mod cipher;
 mod dd_auth;
 pub mod frame;

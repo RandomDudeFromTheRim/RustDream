@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::appearance::{referenced_appids, wide_verb_ids, AppearanceRecord};
 use super::bytes::{le32, Writer};
+use super::byond_export::{SERVER_HELLO, answer_hello};
 use super::cipher::{decrypt_body, encrypt_body};
 use super::dd_auth::{self, Oracle, Stage};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
@@ -108,7 +109,7 @@ fn wire_log_enabled() -> bool {
 
 #[path = "server_lifecycle.rs"]
 mod lifecycle;
-pub use lifecycle::{quit, TopicReply};
+pub use lifecycle::{quit, TopicReply, WORLD_TOPIC};
 
 fn hex_dump(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 3);
@@ -468,6 +469,7 @@ impl Default for ServerConfig {
 enum Phase {
     Handshake,
     Recycled,
+    ServerTopic,
     AwaitingOracleHandshake,
     AwaitingLogin,
     AwaitingCertification,
@@ -5106,6 +5108,14 @@ impl Server {
             if typ == lifecycle::WORLD_TOPIC {
                 return self.on_world_topic(idx, &f.payload);
             }
+            if typ == SERVER_HELLO {
+                let (reply, key) = answer_hello(&f.payload).ok_or("malformed server hello")?;
+                let client = &mut self.clients[idx];
+                client.send_raw_frame(SERVER_HELLO, reply);
+                client.key = Some(key.ok_or("incompatible server version")?);
+                client.phase = Phase::ServerTopic;
+                return Ok(());
+            }
             if typ != C2S_HANDSHAKE {
                 return Err(format!("expected handshake, got 0x{typ:04x}"));
             }
@@ -5116,6 +5126,12 @@ impl Server {
         // All other bodies are encrypted with the current transport key.
         let key = self.clients[idx].key.ok_or("no session key")?;
         let plain = decrypt_body(&f.payload, key).map_err(|_| "bad body checksum".to_string())?;
+        if self.clients[idx].phase == Phase::ServerTopic {
+            return match typ {
+                WORLD_TOPIC => self.on_world_topic(idx, &plain),
+                _ => Err(format!("unexpected server message 0x{typ:04x}")),
+            };
+        }
         if typ == C2S_CONNECTION_TEST {
             return Err(self.answer_connection_test(idx));
         }

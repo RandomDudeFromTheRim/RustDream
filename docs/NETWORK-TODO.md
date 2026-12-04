@@ -377,19 +377,21 @@ messages within 5 s or 200 within 10 s ban the IP for the session and drop the
 link). A shutdown (`del world`, `shutdown()`) runs `world/Del` and closes every
 link.
 
-Unverified against dd.exe: the reply bytes (the reply callback is not
-decompiled; the format matches OpenDream and status tools), what DD sends for
-a null or object result (rustyond sends nothing and prints a `[rustyond]`
-line), and whether DD closes a topic link after replying (rustyond leaves it
-open, so idle topic links are not timed out). A login from an IP the limiter
-banned is logged but not refused (dd.exe treats it as a host ban).
+`world.Export("byond://host:port?query")` exchanges a separate `0x0015` server
+hello followed by keyed Topics. `tests/tools/check_byond_export.py` compares
+number, text, null and unsupported return values in both directions with
+DreamDaemon, and checks that the waiting export leaves DM timers running. Direct
+status tools can still send unkeyed `0x0083` requests. The runtime leaves inbound
+Topic sockets open for additional requests. A login from an IP the limiter banned
+is logged but not refused (dd.exe treats it as a host ban).
 
 Still missing (re-queued as their own packages): `world/Reboot()`'s built-in
 (s2c `0x001e` to every link, the recycled-link re-handshake, and reloading the
 DMB in-process; `run()` has to keep the `Server` across a VM rebuild; `..()`
-prints a `[rustyond]` line and the world keeps running), `world.Export` to
-`byond://`, `world.Import` (HTTP GET is covered by `tests/tools/check_http_export.py`), c2s `0x002a`, `0x0000` reasons 6-9,
-and the encrypted key tail of `0x0083`.
+prints a `[rustyond]` line and the world keeps running), BYOND Export file
+attachments, persistent links, client key lists and Hub address resolution,
+`world.Import`, c2s `0x002a`, `0x0000` reasons 6-9, and the optional world-key
+tail of `0x0083`. HTTP GET is covered by `tests/tools/check_http_export.py`.
 
 ## Things that are correct but look wrong
 

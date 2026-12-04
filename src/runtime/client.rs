@@ -315,7 +315,7 @@ impl<'a> Vm<'a> {
                     // The caller's frame is appended by the opcode's suspended
                     // check; the client's `WxH` answer is pushed there on resume.
                     self.pending.borrow_mut().push(TaskState {
-                        http_export: None,
+                        world_export: None,
                         frames: Vec::new(),
                         wake: u64::MAX,
                         winget: None,

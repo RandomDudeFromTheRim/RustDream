@@ -2464,7 +2464,7 @@ pub(crate) struct TaskState {
     /// Set while the task is parked on an `input()`/`alert()`/`MeasureText()`
     /// reply: `wake` is u64::MAX so the tick drain skips it.
     pub(crate) prompt: Option<PromptWait>,
-    pub(crate) http_export: Option<u32>,
+    pub(crate) world_export: Option<u32>,
 }
 
 /// One VM-issued client message, queued for the net loop to deliver. Clients are
@@ -2596,7 +2596,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
     pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<super::task_queue::TaskQueue>,
-    pub(crate) http_exports: RefCell<super::http_export::HttpExports>,
+    pub(crate) world_exports: RefCell<super::world_export::WorldExports>,
     /// Cached name → interned-id sets for the wire's structural field reads. The
     /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
     /// every screen atom, so rescanning the table per read dominates refreshes.

@@ -126,7 +126,7 @@ mod tests {
     use super::*;
 
     fn task(wake: u64, id: u32) -> TaskState {
-        TaskState { http_export: None, frames: Vec::new(), wake, winget: Some(id), prompt: None }
+        TaskState { world_export: None, frames: Vec::new(), wake, winget: Some(id), prompt: None }
     }
 
     fn snapshot(queue: &TaskQueue) -> Vec<(u64, Option<u32>)> {

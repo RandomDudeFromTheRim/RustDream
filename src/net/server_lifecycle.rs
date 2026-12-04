@@ -16,8 +16,8 @@ use std::net::IpAddr;
 
 /// s2c `0x00b6`: text DreamSeeker prints for the host ("Banned by host: ...").
 pub const S2C_HOST_TEXT: u16 = 0x00b6;
-/// c2s/s2c `0x0083`: a world Topic query on a link that never handshook, and
-/// its reply.
+/// c2s/s2c `0x0083`: a world Topic query and its reply, on a fresh socket or
+/// a server link negotiated with `0x0015`.
 pub const WORLD_TOPIC: u16 = 0x0083;
 
 /// `0x0000` quit reasons the lifecycle sends (the reason word DreamSeeker
@@ -47,6 +47,7 @@ pub struct WorldTopic {
 /// What `world/Topic` returned, as the reply frame carries it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TopicReply {
+    Null,
     Num(f32),
     Text(String),
 }
@@ -131,9 +132,10 @@ fn stamps_input(typ: u16) -> bool {
 }
 
 /// Body of a `0x0083` reply: `[0x2a][f32 LE]` for a number, `[0x06][cstring]`
-/// for text (the format status tools and OpenDream use).
+/// for text, and `[0]` for null.
 pub fn world_topic_reply_body(reply: &TopicReply) -> Vec<u8> {
     match reply {
+        TopicReply::Null => vec![0],
         TopicReply::Num(n) => {
             let mut out = vec![0x2a];
             out.extend_from_slice(&n.to_le_bytes());
@@ -164,7 +166,7 @@ pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>
     let cstr = |pos: &mut usize| -> Option<String> {
         let rest = body.get(*pos..)?;
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        let text: String = rest[..end].iter().map(|&b| b as char).collect();
+        let text = String::from_utf8_lossy(&rest[..end]).into_owned();
         *pos += (end + 1).min(rest.len());
         Some(text)
     };
@@ -337,8 +339,8 @@ impl Server {
         outcome
     }
 
-    /// c2s `0x0083` on a link that has not handshaken: queue the query for
-    /// `world/Topic`. A message the flood limiter drops closes the link.
+    /// Queue a world Topic query. A message the flood limiter drops closes
+    /// the link.
     pub(super) fn on_world_topic(&mut self, idx: usize, body: &[u8]) -> Result<(), String> {
         let c = &self.clients[idx];
         let peer = c.addr.ip();
@@ -367,7 +369,12 @@ impl Server {
     pub fn reply_world_topic(&mut self, conn: u64, reply: &TopicReply) -> bool {
         let Some(idx) = self.index_of(conn) else { return false };
         let c = &mut self.clients[idx];
-        c.send_raw_frame(WORLD_TOPIC, world_topic_reply_body(reply));
+        let body = world_topic_reply_body(reply);
+        if c.phase == Phase::ServerTopic {
+            c.send(WORLD_TOPIC, &body);
+        } else {
+            c.send_raw_frame(WORLD_TOPIC, body);
+        }
         let _ = c.flush();
         true
     }

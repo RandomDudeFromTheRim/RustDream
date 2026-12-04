@@ -1,0 +1,50 @@
+/world
+	name = "BYOND server Topic parity"
+	visibility = 0
+	sleep_offline = FALSE
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+var/global/export_timer_ran = FALSE
+
+/world/New()
+	..()
+	text2file("ready", "ready.txt")
+	if(!params["peer"])
+		return
+	sleep(1)
+	var/base = "byond://127.0.0.1:[params["peer"]]"
+	var/list/results = list()
+	results["empty"] = Export(base)
+	// Give DreamDaemon a tick to retire its nonpersistent link before the next case.
+	sleep(1)
+	for(var/mode in list("text", "number", "null", "unsupported", "address"))
+		results[mode] = Export("[base]?[mode]")
+		sleep(1)
+	results["path"] = Export("[base]/path?x=1#anchor")
+	sleep(1)
+	spawn(1)
+		export_timer_ran = TRUE
+	results["delayed"] = Export("[base]?delayed")
+	results["timer"] = export_timer_ran
+	results["local_port"] = port
+	text2file(json_encode(results), "export.json")
+	del(world)
+
+/world/Topic(query, addr, master, list/keys)
+	switch(query)
+		if("text")
+			return "export réponse"
+		if("number")
+			return -12.75
+		if("null")
+			return null
+		if("unsupported")
+			return list("unsupported")
+		if("address")
+			return "[addr]|[isnull(master)]|[isnull(keys)]"
+		if("delayed")
+			sleep(5)
+			return "awake"
+	return "echo:[query]"

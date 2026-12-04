@@ -137,7 +137,7 @@ impl<'a> Vm<'a> {
         let wake = if f.loop_slice.parked_tick == Some(now) { now + 1 } else { now };
         f.loop_slice = LoopSlice { parked_tick: Some(now), ..LoopSlice::background_now() };
         self.pending.borrow_mut().push(TaskState {
-            http_export: None,
+            world_export: None,
             frames: vec![Cont {
                 words: words.to_vec(),
                 pc: resume_pc,

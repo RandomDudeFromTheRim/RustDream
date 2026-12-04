@@ -1710,7 +1710,7 @@ impl<'a> Vm<'a> {
                     let wake = self.now.get() + ticks;
                     self.audit_master_sleep(here, d, wake);
                     self.pending.borrow_mut().push(TaskState {
-                        http_export: None,
+                        world_export: None,
                         frames: vec![Cont {
                             words: words.to_vec(),
                             pc,
@@ -1755,7 +1755,7 @@ impl<'a> Vm<'a> {
                     } else {
                         let ticks = wake_ticks_for_delay(delay, self.world.tick_lag.get());
                         self.pending.borrow_mut().push(TaskState {
-                            http_export: None,
+                            world_export: None,
                             frames: vec![Cont {
                                 words: words.to_vec(),
                                 pc,
@@ -1903,7 +1903,7 @@ impl<'a> Vm<'a> {
                             out = v?;
                             f.flag = false;
                         } else if name == "Export" && f.src == WORLD {
-                            out = self.with_operand_roots(stack, || self.start_http_export(&argv, f))?;
+                            out = self.with_operand_roots(stack, || self.start_world_export(&argv, f))?;
                             if self.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                                 return Ok(Outcome::Yielded);
@@ -5200,7 +5200,7 @@ impl<'a> Vm<'a> {
                                 flag: 0,
                             });
                             self.pending.borrow_mut().push(TaskState {
-                                http_export: None,
+                                world_export: None,
                                 frames: vec![Cont {
                                     words: words.to_vec(),
                                     pc,
@@ -5240,7 +5240,7 @@ impl<'a> Vm<'a> {
                                 flag: 1,
                             });
                             self.pending.borrow_mut().push(TaskState {
-                                http_export: None,
+                                world_export: None,
                                 frames: vec![Cont {
                                     words: words.to_vec(),
                                     pc,
@@ -5291,7 +5291,7 @@ impl<'a> Vm<'a> {
                                 buttons,
                             });
                             self.pending.borrow_mut().push(TaskState {
-                                http_export: None,
+                                world_export: None,
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
                                     stack: stack.clone(), f: f.clone(),
@@ -5371,7 +5371,7 @@ impl<'a> Vm<'a> {
                                     choices: choices.clone(),
                                 });
                                 self.pending.borrow_mut().push(TaskState {
-                                    http_export: None,
+                                    world_export: None,
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
                                         stack: stack.clone(), f: f.clone(),
