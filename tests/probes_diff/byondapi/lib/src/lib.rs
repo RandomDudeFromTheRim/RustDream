@@ -646,6 +646,9 @@ export!(thread_start, |a| {
     std::thread::spawn(move || {
         let job = job;
         let obj = job.0;
+        if job.1 as u32 == 3 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         // Every line is formatted before the log is locked: text() makes a Byondapi
         // call that waits for the server thread, which may be in thread_result.
         match job.1 as u32 {

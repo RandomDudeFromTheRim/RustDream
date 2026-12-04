@@ -159,7 +159,8 @@ def run_world(engine, executable, directory, source, verifier):
                 if started.returncode:
                     raise RuntimeError(f"hidden client launch failed: {started.stderr[-1500:]}")
                 try:
-                    if process.wait(timeout=20):
+                    # The optional native verifier has its own 30-second deadline.
+                    if process.wait(timeout=45):
                         raise RuntimeError(f"{engine} exited with {process.returncode}")
                 except Exception as error:
                     log.flush()

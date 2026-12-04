@@ -4855,7 +4855,6 @@ fn run_world(host: &mut ReloadHost) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut sequence = exec_seq.iter().copied();
         let mut next = sequence.next();
-        let mut polls = 0;
         while let Some(idx) = next {
             let complete = match vm.call(idx, Vec::new(), 0, Val::null()) {
                 Ok(v) => {
@@ -4880,11 +4879,12 @@ fn run_world(host: &mut ReloadHost) {
             vm.world_tick();
             next = sequence.next();
             if next.is_none() && !complete {
-                if polls >= 1000 || std::time::Instant::now() >= deadline {
+                if std::time::Instant::now() >= deadline {
                     eprintln!("EXEC sequence did not reach its completion prefix");
                     std::process::exit(1);
                 }
-                polls += 1;
+                // This driver polls real worker threads, not just simulated ticks.
+                std::thread::sleep(std::time::Duration::from_millis(1));
                 next = Some(idx);
             }
         }
