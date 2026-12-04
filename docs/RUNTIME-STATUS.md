@@ -1,5 +1,59 @@
 # Runtime status (START HERE)
 
+## Generic BYOND networking and managed startup, 2026-12-04
+
+`world.OpenPort()` now controls the actual listener, including calls from
+startup procs and overrides using `..()`. Initial binding happens before
+global initialization and world.New, including ephemeral port allocation.
+Closing or replacing the listener preserves existing client connections.
+Native comparisons cover port conversions, unchanged ports, close/reopen,
+and the native close-before-bind behavior on a failed replacement.
+
+HTTP `world.Export()` GET is no longer restricted to a TGS bridge URL.
+Response keys now participate in ordinary list length/iteration. Header case,
+duplicate suffixes, hash-map iteration/resize order, STATUS/CONTENT collisions,
+Windows status formatting, empty and partial bodies, malformed headers and
+connection resets match the live DreamDaemon fixture. A spawned timer runs
+while the request waits. This is bounded GET coverage, not complete Export;
+see [scope and remaining work](TGS-LINUX.md#remaining-generic-byond-work).
+
+Release build and unit tests pass: **361 PASS, 4 ignored**. Differential:
+**checks=2699 PASS=2636 FAIL=0 N-A=63 OTHER=0**. The generic HTTP fixture
+passes all 11 cases. OpenPort's direct/override comparisons, launch-parameter
+checks, and four upstream-source TGS DMAPI validation/startup cases pass.
+Hidden DreamSeeker client/New cases a/c/g pass. Fresh environment-configured
+DD certification passes two signed-in desktop logins and an unsigned guest.
+
+The final full-station headless check reached MC at **tick 3069 / 421.317 s**,
+completed the four post-MC ticks through **3074**, and left no test processes.
+It recorded **9 events / 3 messages**: four profiling warnings, four sendmaps
+profiling warnings and one existing blocked-shell error; invalid-reagent events
+were **0**. Sampled peak RSS was **2,787,938,304 bytes (2.60 GiB)**; master_ready
+RSS was **2,590,089,216 bytes (2.41 GiB)**. Command:
+
+```powershell
+python tools/scripts/machine_slot.py tgboot -- python -B tools/scripts/watch_boot.py --every 20 --max-sec 660 --logs "$env:TEMP/rustdream-tgs-dmapi-headless" -- --until-mc 6000 --serve 4 --boot-max-rss-mib 4096 --boot-wall-limit 600
+```
+
+This is functional validation, not a controlled timing comparison. An earlier
+listening-mode run printed the game's initialization-complete line, then was
+incorrectly stopped as stalled because that mode emits no headless MC summary.
+The watcher now rejects that combination before launch; listening checks must
+select `--until-init-complete`. Seven watcher-completion and three stall-monitor
+checks pass. Native release build/tests passed on both Ubuntu and Windows in
+[Actions run 47203479316](https://github.com/RandomDudeFromTheRim/RustDream/actions/runs/47203479316).
+
+The real TGS DMAPI source is compiled from the sibling checkout, not vendored.
+Validation-only startup terminates the world; normal Startup/Prime and
+authenticated health Topic succeed. This does not validate a full TGS host
+deployment, watchdog/deployment swaps or native reboot/reconnect.
+
+Three substantial generic gaps remain: default world.Reboot reload/reconnect,
+outbound byond:// Export with Import/file transfer, and public Hub publishing
+with session-lifetime DD links/player reporting. DD account certification
+works locally; independent WAN, Steam/web and cached-only paths remain
+unverified or unsupported.
+
 ## Large-world collection enabled; DD account certification, 2026-12-03
 
 Large-world zero-count payload reclamation is now enabled by default.

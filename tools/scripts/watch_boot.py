@@ -79,6 +79,8 @@ def main():
     ap.add_argument("--logs", default=str(Path(tempfile.gettempdir()) / "rustyond-boot"))
     ap.add_argument("extra", nargs="*", help="extra runtime arguments (after --)")
     args = ap.parse_args()
+    if "--listen" in args.extra and not args.until_init_complete:
+        ap.error("listening mode has no headless MC summary; add --until-init-complete")
 
     exe = Path(args.exe) if args.exe else REPO / "target" / args.build / "byond-dmb.exe"
     dmb = Path(args.dmb).resolve()

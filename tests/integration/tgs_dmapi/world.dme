@@ -1,0 +1,35 @@
+#define TGS_EXTERNAL_CONFIGURATION
+#define TGS_DEFINE_AND_SET_GLOBAL(Name, Value) var/##Name = ##Value
+#define TGS_READ_GLOBAL(Name) global.##Name
+#define TGS_WRITE_GLOBAL(Name, Value) global.##Name = ##Value
+#define TGS_PROTECT_DATUM(Path)
+#define TGS_WORLD_ANNOUNCE(message)
+#define TGS_NOTIFY_ADMINS(event)
+#define TGS_INFO_LOG(message) world.log << message
+#define TGS_WARNING_LOG(message) world.log << "TGS warning: [##message]"
+#define TGS_ERROR_LOG(message) world.log << "TGS error: [##message]"
+#define TGS_CLIENT_COUNT 0
+
+#include "DMAPI/tgs.dm"
+#include "DMAPI/tgs/includes.dm"
+
+/world
+	name = "DMAPI integration test"
+	sleep_offline = FALSE
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+/world/New()
+	..()
+	TgsNew(minimum_required_security_level = TGS_SECURITY_SAFE)
+	var/datum/tgs_version/host_version = TgsVersion()
+	var/datum/tgs_version/api_version = TgsApiVersion()
+	var/datum/tgs_revision_information/revision = TgsRevision()
+	log << "DMAPI startup |[TgsAvailable()]|[TgsEngine()]|[host_version?.raw_parameter]|[api_version?.raw_parameter]|[TgsInstanceName()]|[TgsSecurityLevel()]|[TgsVisibility()]|[revision?.commit]"
+	TgsInitializationComplete()
+	log << "DMAPI ready"
+
+/world/Topic(T, Addr, Master, Keys)
+	TGS_TOPIC
+	return ..()

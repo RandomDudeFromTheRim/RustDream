@@ -149,7 +149,7 @@ impl<'a> Vm<'a> {
         if target == WORLD && name == "Export" {
             return self.start_http_export(argv, f);
         }
-        if let Some(result) = self.world_builtin(name, target, f) {
+        if let Some(result) = self.world_builtin(name, target, argv, f) {
             return result;
         }
         if let Some(result) = self.datum_builtin_del(name, target, f) {

@@ -1,0 +1,37 @@
+/world
+	name = "HTTP Export parity test"
+	sleep_offline = FALSE
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+var/global/http_export_timer_ran = FALSE
+
+/proc/http_export_value(value)
+	if(isfile(value))
+		return list("file" = file2text(value))
+	return value
+
+/proc/http_export_result(list/response)
+	if(!islist(response))
+		return response
+	var/list/entries = list()
+	for(var/key in response)
+		entries += list(list("key" = key, "value" = http_export_value(response[key])))
+	return list("length" = response.len, "entries" = entries, "status" = response["STATUS"], "content" = http_export_value(response["CONTENT"]))
+
+/world/New()
+	..()
+	sleep(world.tick_lag)
+	var/base = "http://127.0.0.1:[params["http_port"]]"
+	var/list/results = list()
+	for(var/route in list("ok", "empty", "missing", "headers", "many", "invalid", "reset", "redirect", "partial", "collision"))
+		results[route] = http_export_result(Export("[base]/[route]"))
+
+	spawn(world.tick_lag)
+		http_export_timer_ran = TRUE
+		text2file("timer ran", "timer.txt")
+	results["delayed"] = http_export_result(Export("[base]/delayed"))
+	results["timer_ran"] = http_export_timer_ran
+	text2file(json_encode(results), "export.json")
+	del(world)

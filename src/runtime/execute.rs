@@ -1909,7 +1909,7 @@ impl<'a> Vm<'a> {
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
-                        } else if let Some(result) = self.with_operand_roots(stack, || self.world_builtin(name, f.src, f)) {
+                        } else if let Some(result) = self.with_operand_roots(stack, || self.world_builtin(name, f.src, &argv, f)) {
                             out = result?;
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.with_operand_roots(stack, || self.client_builtin(name, f.src, &argv, f, depth)) {
