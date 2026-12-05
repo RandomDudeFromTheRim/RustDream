@@ -11,8 +11,17 @@ fn server(limits: super::super::limits::NetLimits) -> Server {
 }
 
 fn connect(server: &mut Server) -> TcpStream {
+    let before = server.clients.len();
     let peer = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-    server.poll(Duration::ZERO).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.clients.len() == before {
+        server.poll(Duration::ZERO).unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "listener did not accept the test connection"
+        );
+        std::thread::yield_now();
+    }
     peer
 }
 
@@ -33,7 +42,30 @@ fn admission_caps_connections_without_disturbing_existing_links() {
     });
     let _first = connect(&mut server);
     let id = server.clients[0].conn_id;
-    let _second = connect(&mut server);
+    let mut second = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    second.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        server.poll(Duration::ZERO).unwrap();
+        match second.read(&mut [0u8; 1]) {
+            Ok(0) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            result => panic!("unexpected admission response: {result:?}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "excess connection was not rejected"
+        );
+        std::thread::yield_now();
+    }
     assert_eq!(server.clients.len(), 1);
     assert_eq!(server.clients[0].conn_id, id);
 }
@@ -122,6 +154,70 @@ fn configured_receive_buffer_rejects_an_unfinishable_frame() {
     });
     let _peer = active(&mut server);
     server.clients[0].reader.feed(&[0, 0, 0, 0x81, 1, 0]);
+    server.poll(Duration::ZERO).unwrap();
+    assert!(server.clients.is_empty());
+}
+
+#[test]
+fn output_budget_combines_socket_and_deferred_ui_without_dropping_live_frames() {
+    let mut server = server(Default::default());
+    let _peer = active(&mut server);
+    let client = &mut server.clients[0];
+    client.max_out_bytes = 16;
+    client.send_raw_frame(1, vec![1; 4]);
+    client.send(S2C_OUTPUT, &[2; 3]);
+    assert_eq!(client.out.len() + client.pending_ui_bytes, 16);
+    assert!(!client.output_overflow);
+    client.skin_installed();
+    assert_eq!(client.out.len(), 16);
+    assert!(client.pending_ui.is_empty());
+    client.send_raw_frame(1, Vec::new());
+    assert!(client.output_overflow);
+    assert_eq!(client.out.len(), 16);
+    assert_eq!(
+        client.flush().unwrap_err().kind(),
+        io::ErrorKind::ConnectionAborted
+    );
+}
+
+#[test]
+fn output_overflow_ends_only_the_affected_connection() {
+    let mut server = server(Default::default());
+    let _first = active(&mut server);
+    let _second = active(&mut server);
+    let survivor = server.clients[1].conn_id;
+    server.clients[0].max_out_bytes = 4;
+    server.clients[0].send(S2C_KEEPALIVE, &[]);
+    server.poll(Duration::ZERO).unwrap();
+    assert_eq!(server.clients.len(), 1);
+    assert_eq!(server.clients[0].conn_id, survivor);
+}
+
+#[test]
+fn dd_auth_frames_obey_the_same_output_budget() {
+    let mut server = server(Default::default());
+    let _peer = connect(&mut server);
+    let client = &mut server.clients[0];
+    client.max_out_bytes = 8;
+    client
+        .queue_oracle_frame(&Frame::new(1, vec![0; 4]))
+        .unwrap();
+    assert!(
+        client
+            .queue_oracle_frame(&Frame::new(1, Vec::new()))
+            .is_err()
+    );
+    assert_eq!(client.out.len(), 8);
+    assert!(client.output_overflow);
+}
+
+#[test]
+fn excess_resource_declarations_fail_explicitly() {
+    let mut server = server(Default::default());
+    let _peer = active(&mut server);
+    server.clients[0]
+        .reader
+        .feed(&encode_c2s(0, C2S_RESDECLARE, &0u32.to_le_bytes(), 123).unwrap());
     server.poll(Duration::ZERO).unwrap();
     assert!(server.clients.is_empty());
 }

@@ -102,7 +102,6 @@ const WINGET_TIMEOUT: Duration = Duration::from_secs(30);
 const BURST_WAIT: Duration = Duration::from_secs(10);
 /// Skin-dependent UI held back before the skin is installed. A client that
 /// never finishes login must not grow this without bound.
-const PENDING_UI_CAP: usize = 16 * 1024 * 1024;
 
 fn wire_log_enabled() -> bool {
     crate::net::trace("net")
@@ -502,12 +501,13 @@ struct Client {
     reader: C2sFrameReader,
     read_eof: bool,
     out: Vec<u8>,
+    max_out_bytes: usize,
+    output_overflow: bool,
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
     /// browse bodies would be dropped. They are replayed once 0x00af is sent.
     pending_ui: Vec<Vec<u8>>,
     pending_ui_bytes: usize,
-    pending_ui_dropped: usize,
     skin_sent: bool,
     phase: Phase,
     key: Option<u32>,
@@ -687,9 +687,10 @@ impl Client {
             reader: C2sFrameReader::new(),
             read_eof: false,
             out: Vec::new(),
+            max_out_bytes: super::limits::NetLimits::default().max_out_bytes,
+            output_overflow: false,
             pending_ui: Vec::new(),
             pending_ui_bytes: 0,
-            pending_ui_dropped: 0,
             skin_sent: false,
             phase: Phase::Handshake,
             key: None,
@@ -779,26 +780,19 @@ impl Client {
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
         let Some(key) = self.key else { return };
+        let encrypted_len = plain.len().saturating_add(1);
+        let framed_len = encrypted_len.saturating_add(if encrypted_len > 65535 { 10 } else { 4 });
+        if !self.output_room(framed_len) { return; }
         let body = encrypt_body(plain, key);
         if let Some(frame) = encode_frame(typ, &body) {
             if wire_log_enabled() {
                 eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
             }
             if !self.skin_sent && skin_dependent(typ) {
-                if self.pending_ui_bytes + frame.len() > PENDING_UI_CAP {
-                    if self.pending_ui_dropped == 0 {
-                        eprintln!(
-                            "[net] {} pre-skin UI buffer full ({} bytes); dropping frames",
-                            self.addr, self.pending_ui_bytes
-                        );
-                    }
-                    self.pending_ui_dropped += 1;
-                    return;
-                }
                 self.pending_ui_bytes += frame.len();
                 self.pending_ui.push(frame);
             } else {
-                self.out.extend_from_slice(&frame);
+                self.queue_output(&frame);
             }
         }
     }
@@ -810,8 +804,8 @@ impl Client {
         }
         self.skin_sent = true;
         self.pending_ui_bytes = 0;
-        for frame in self.pending_ui.drain(..) {
-            self.out.extend_from_slice(&frame);
+        for frame in std::mem::take(&mut self.pending_ui) {
+            self.queue_output(&frame);
         }
     }
 
@@ -1456,18 +1450,37 @@ impl Client {
             if wire_log_enabled() {
                 eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
             }
-            self.out.extend_from_slice(&frame);
+            self.queue_output(&frame);
         }
     }
 
     fn queue_oracle_frame(&mut self, frame: &Frame) -> Result<(), &'static str> {
         let data = encode_frame(frame.typ, &frame.payload).ok_or("oversized DD auth response")?;
-        self.out.extend_from_slice(&data);
+        if !self.queue_output(&data) { return Err("DD auth output exceeds queue limit"); }
         Ok(())
     }
 
+    fn output_room(&mut self, additional: usize) -> bool {
+        if self.output_overflow { return false; }
+        let queued = self.out.len().saturating_add(self.pending_ui_bytes).saturating_add(additional);
+        if queued > self.max_out_bytes {
+            self.output_overflow = true;
+            eprintln!("[net] connection {} output queue limit exceeded ({queued} > {}); ending link", self.conn_id, self.max_out_bytes);
+            return false;
+        }
+        true
+    }
+
+    fn queue_output(&mut self, bytes: &[u8]) -> bool {
+        if !self.output_room(bytes.len()) { return false; }
+        self.out.extend_from_slice(bytes);
+        true
+    }
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
+        if self.output_overflow {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "output queue limit exceeded"));
+        }
         while !self.out.is_empty() {
             match self.stream.write(&self.out) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
@@ -2285,6 +2298,8 @@ impl Server {
             client.reader = old.reader;
             client.read_eof = old.read_eof;
             client.out = old.out;
+            client.max_out_bytes = old.max_out_bytes;
+            client.output_overflow = old.output_overflow;
             client.display_key = old.display_key;
             client.computer_id = old.computer_id;
             client.member_days = old.member_days;
@@ -2297,6 +2312,10 @@ impl Server {
 
     pub(crate) fn restore_recycled(&mut self, links: RecycledLinks) {
         self.clients = links.clients;
+        for client in &mut self.clients {
+            client.max_out_bytes = self.config.limits.max_out_bytes;
+            client.output_room(0);
+        }
         self.next_conn_id = links.next_conn_id;
     }
 
@@ -4930,7 +4949,8 @@ impl Server {
                     let _ = s.set_nodelay(true);
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
-                    let c = Client::new(s, addr, conn_id);
+                    let mut c = Client::new(s, addr, conn_id);
+                    c.max_out_bytes = self.config.limits.max_out_bytes;
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
                     self.clients.push(c);
                     self.note_connect(conn_id);
@@ -5000,6 +5020,7 @@ impl Server {
                 match item {
                     Ok(Some((seq, frame))) => {
                         had_work = true;
+                        if self.clients[i].output_overflow { closed.push(i); break; }
                         if let Err(error) = self.handle_frame(i, seq, frame) {
                             self.clients[i].log(format!("!! handle error: {error}"));
                             if matches!(self.clients[i].phase, Phase::AwaitingOracleHandshake | Phase::AwaitingCertification | Phase::ConfirmingCertification) {

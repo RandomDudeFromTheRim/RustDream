@@ -10,6 +10,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct NetLimits {
     pub max_connections: usize,
+    pub max_out_bytes: usize,
     pub max_preadmit: usize,
     pub max_preadmit_per_ip: usize,
     pub connects_per_window: usize,
@@ -28,6 +29,7 @@ impl Default for NetLimits {
     fn default() -> Self {
         Self {
             max_connections: 512,
+            max_out_bytes: 8 * 1024 * 1024,
             max_preadmit: 64,
             max_preadmit_per_ip: 16,
             connects_per_window: 32,
@@ -49,6 +51,7 @@ impl NetLimits {
         let mut limits = Self::default();
         for (flag, value) in [
             ("--net-max-connections", &mut limits.max_connections),
+            ("--net-max-out-bytes", &mut limits.max_out_bytes),
             ("--net-max-preadmit", &mut limits.max_preadmit),
             ("--net-max-preadmit-per-ip", &mut limits.max_preadmit_per_ip),
             ("--net-connects-per-window", &mut limits.connects_per_window),
