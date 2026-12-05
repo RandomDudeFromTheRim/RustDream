@@ -4,6 +4,9 @@ Shared tools for the work that kept being redone by hand. Prefer extending one o
 these over writing a one-off script; if a one-off turns out to be needed twice,
 move it here.
 
+Public listener admission, receive-work and outbound-buffer controls are documented
+in [NETWORK-LIMITS.md](NETWORK-LIMITS.md).
+
 ## Tools
 
 | Tool | What it does |

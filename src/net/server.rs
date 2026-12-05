@@ -102,7 +102,6 @@ const WINGET_TIMEOUT: Duration = Duration::from_secs(30);
 const BURST_WAIT: Duration = Duration::from_secs(10);
 /// Skin-dependent UI held back before the skin is installed. A client that
 /// never finishes login must not grow this without bound.
-const PENDING_UI_CAP: usize = 16 * 1024 * 1024;
 
 fn wire_log_enabled() -> bool {
     crate::net::trace("net")
@@ -111,6 +110,13 @@ fn wire_log_enabled() -> bool {
 #[path = "server_lifecycle.rs"]
 mod lifecycle;
 pub use lifecycle::{quit, TopicReply, WORLD_TOPIC};
+
+#[cfg(test)]
+#[path = "parser_fuzz.rs"]
+mod parser_fuzz;
+#[cfg(test)]
+#[path = "admission_tests.rs"]
+mod admission_tests;
 
 fn hex_dump(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 3);
@@ -413,6 +419,7 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     /// Private DreamDaemon listener serving the RustDream auth oracle.
     pub dd_auth: Option<SocketAddr>,
+    pub limits: super::limits::NetLimits,
     /// Server protocol major version reported in the handshake reply.
     pub version: u32,
     /// FormatFlags word in the 0x003b config frame.
@@ -445,6 +452,7 @@ impl Default for ServerConfig {
             #[cfg(test)]
             listen: "127.0.0.1:4000".parse().unwrap(),
             dd_auth: None,
+            limits: Default::default(),
             version: 516,
             world_flags: 0x2100,
             skin: String::new(),
@@ -491,13 +499,15 @@ struct Client {
     stream: TcpStream,
     addr: SocketAddr,
     reader: C2sFrameReader,
+    read_eof: bool,
     out: Vec<u8>,
+    max_out_bytes: usize,
+    output_overflow: bool,
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
     /// browse bodies would be dropped. They are replayed once 0x00af is sent.
     pending_ui: Vec<Vec<u8>>,
     pending_ui_bytes: usize,
-    pending_ui_dropped: usize,
     skin_sent: bool,
     phase: Phase,
     key: Option<u32>,
@@ -675,10 +685,12 @@ impl Client {
             stream,
             addr,
             reader: C2sFrameReader::new(),
+            read_eof: false,
             out: Vec::new(),
+            max_out_bytes: super::limits::NetLimits::default().max_out_bytes,
+            output_overflow: false,
             pending_ui: Vec::new(),
             pending_ui_bytes: 0,
-            pending_ui_dropped: 0,
             skin_sent: false,
             phase: Phase::Handshake,
             key: None,
@@ -768,26 +780,19 @@ impl Client {
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
         let Some(key) = self.key else { return };
+        let encrypted_len = plain.len().saturating_add(1);
+        let framed_len = encrypted_len.saturating_add(if encrypted_len > 65535 { 10 } else { 4 });
+        if !self.output_room(framed_len) { return; }
         let body = encrypt_body(plain, key);
         if let Some(frame) = encode_frame(typ, &body) {
             if wire_log_enabled() {
                 eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
             }
             if !self.skin_sent && skin_dependent(typ) {
-                if self.pending_ui_bytes + frame.len() > PENDING_UI_CAP {
-                    if self.pending_ui_dropped == 0 {
-                        eprintln!(
-                            "[net] {} pre-skin UI buffer full ({} bytes); dropping frames",
-                            self.addr, self.pending_ui_bytes
-                        );
-                    }
-                    self.pending_ui_dropped += 1;
-                    return;
-                }
                 self.pending_ui_bytes += frame.len();
                 self.pending_ui.push(frame);
             } else {
-                self.out.extend_from_slice(&frame);
+                self.queue_output(&frame);
             }
         }
     }
@@ -799,8 +804,8 @@ impl Client {
         }
         self.skin_sent = true;
         self.pending_ui_bytes = 0;
-        for frame in self.pending_ui.drain(..) {
-            self.out.extend_from_slice(&frame);
+        for frame in std::mem::take(&mut self.pending_ui) {
+            self.queue_output(&frame);
         }
     }
 
@@ -1445,18 +1450,37 @@ impl Client {
             if wire_log_enabled() {
                 eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
             }
-            self.out.extend_from_slice(&frame);
+            self.queue_output(&frame);
         }
     }
 
     fn queue_oracle_frame(&mut self, frame: &Frame) -> Result<(), &'static str> {
         let data = encode_frame(frame.typ, &frame.payload).ok_or("oversized DD auth response")?;
-        self.out.extend_from_slice(&data);
+        if !self.queue_output(&data) { return Err("DD auth output exceeds queue limit"); }
         Ok(())
     }
 
+    fn output_room(&mut self, additional: usize) -> bool {
+        if self.output_overflow { return false; }
+        let queued = self.out.len().saturating_add(self.pending_ui_bytes).saturating_add(additional);
+        if queued > self.max_out_bytes {
+            self.output_overflow = true;
+            eprintln!("[net] connection {} output queue limit exceeded ({queued} > {}); ending link", self.conn_id, self.max_out_bytes);
+            return false;
+        }
+        true
+    }
+
+    fn queue_output(&mut self, bytes: &[u8]) -> bool {
+        if !self.output_room(bytes.len()) { return false; }
+        self.out.extend_from_slice(bytes);
+        true
+    }
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
+        if self.output_overflow {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "output queue limit exceeded"));
+        }
         while !self.out.is_empty() {
             match self.stream.write(&self.out) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
@@ -1481,6 +1505,7 @@ const CACHE_SLACK: u16 = 4;
 pub struct Server {
     listener: WorldListener,
     config: Arc<ServerConfig>,
+    admission: super::limits::Admission,
     clients: Vec<Client>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
@@ -2229,7 +2254,9 @@ impl Server {
         for (i, r) in config.resources.iter().enumerate() {
             resource_ordinals.entry(r.id).or_insert(i as u32);
         }
+        let admission = super::limits::Admission::new(config.limits.clone());
         Ok(Self {
+            admission,
             resource_ordinals,
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
@@ -2269,7 +2296,10 @@ impl Server {
             client.key = old.key;
             client.seq = old.seq;
             client.reader = old.reader;
+            client.read_eof = old.read_eof;
             client.out = old.out;
+            client.max_out_bytes = old.max_out_bytes;
+            client.output_overflow = old.output_overflow;
             client.display_key = old.display_key;
             client.computer_id = old.computer_id;
             client.member_days = old.member_days;
@@ -2282,6 +2312,10 @@ impl Server {
 
     pub(crate) fn restore_recycled(&mut self, links: RecycledLinks) {
         self.clients = links.clients;
+        for client in &mut self.clients {
+            client.max_out_bytes = self.config.limits.max_out_bytes;
+            client.output_room(0);
+        }
         self.next_conn_id = links.next_conn_id;
     }
 
@@ -4886,14 +4920,37 @@ impl Server {
     /// One pass: accept new clients, read and handle frames, send keepalives, flush.
     pub fn poll(&mut self, timeout: Duration) -> io::Result<()> {
         let mut had_work = false;
-        loop {
+        let limits = &self.config.limits;
+        for _ in 0..limits.accepts_per_poll {
             match self.listener.accept() {
                 Ok(Some((s, addr))) => {
-                    s.set_nonblocking(true)?;
+                    let ip = super::limits::normalize_ip(addr.ip());
+                    let mut pre = 0;
+                    let mut same_ip = 0;
+                    for client in &self.clients {
+                        if client.phase != Phase::Active {
+                            pre += 1;
+                            same_ip += usize::from(super::limits::normalize_ip(client.addr.ip()) == ip);
+                        }
+                    }
+                    let now = Instant::now();
+                    if let Err(reason) = self.admission.check(ip, self.clients.len(), pre, same_ip, now) {
+                        if let Some(suppressed) = self.admission.log_due(now) {
+                            eprintln!("[net] admission rejected: {reason} ({suppressed} similar messages suppressed)");
+                        }
+                        continue;
+                    }
+                    if let Err(error) = s.set_nonblocking(true) {
+                        if let Some(suppressed) = self.admission.log_due(now) {
+                            eprintln!("[net] accepted socket setup failed: {error} ({suppressed} similar messages suppressed)");
+                        }
+                        continue;
+                    }
                     let _ = s.set_nodelay(true);
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
-                    let c = Client::new(s, addr, conn_id);
+                    let mut c = Client::new(s, addr, conn_id);
+                    c.max_out_bytes = self.config.limits.max_out_bytes;
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
                     self.clients.push(c);
                     self.note_connect(conn_id);
@@ -4901,81 +4958,121 @@ impl Server {
                 }
                 Ok(None) => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(error) => {
+                    if let Some(suppressed) = self.admission.log_due(Instant::now()) {
+                        eprintln!("[net] accept failed; retrying next poll: {error} ({suppressed} similar messages suppressed)");
+                    }
+                    break;
+                }
             }
         }
 
         let mut closed = Vec::new();
-        let mut drop_frames = Vec::new();
-
-        // 1. Read bytes into each client's frame reader. EOF only means no more
-        //    bytes will arrive; frames already buffered must still be handled.
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            let mut buf = [0u8; 65536];
-            loop {
-                match client.stream.read(&mut buf) {
-                    Ok(0) => {
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
+        let buffered = self.clients.iter().fold(0usize, |n, c| n.saturating_add(c.reader.inner.buffered()));
+        let mut global_room = self.config.limits.total_buffer_bytes.saturating_sub(buffered);
+        if global_room == 0 {
+            let incomplete = |client: &Client| {
+                let bytes = &client.reader.inner.buf[client.reader.inner.pos..];
+                let prefix = if client.reader.mode == C2sMode::Sequenced { 2 } else { 0 };
+                match bytes.get(prefix..).map(super::frame::peek_frame_header) {
+                    None | Some(Ok(None)) => true,
+                    Some(Ok(Some((_, header, payload)))) => bytes.len() < prefix + header + payload,
+                    Some(Err(_)) => false,
+                }
+            };
+            // Complete or invalid frames can release capacity through ordinary
+            // dispatch/teardown. Only evict when no buffered holder can progress.
+            if self.clients.iter().filter(|c| c.reader.inner.buffered() != 0).all(incomplete) {
+                let victim = self.clients.iter().enumerate()
+                    .filter(|(_, c)| c.reader.inner.buffered() != 0)
+                    .max_by_key(|(_, c)| (c.phase != Phase::Active, c.reader.inner.buffered(), std::cmp::Reverse(c.conn_id)))
+                    .map(|(i, _)| i);
+                if let Some(i) = victim {
+                    let client = &mut self.clients[i];
+                    global_room = client.reader.inner.buffered();
+                    client.reader = C2sFrameReader::new();
+                    let _ = client.stream.shutdown(std::net::Shutdown::Both);
+                    closed.push(i);
+                    if let Some(suppressed) = self.admission.log_due(Instant::now()) {
+                        eprintln!("[net] ending connection {} to recover receive capacity from incomplete frames ({suppressed} similar messages suppressed)", client.conn_id);
                     }
+                }
+            }
+        }
+        for i in 0..self.clients.len() {
+            if closed.contains(&i) { continue; }
+            let limits = &self.config.limits;
+            let client = &mut self.clients[i];
+            let mut budget = limits.read_bytes_per_poll;
+            let mut buf = [0u8; 65536];
+            while !client.read_eof && budget > 0 {
+                let buffer_limit = if client.phase == Phase::Active || client.phase == Phase::ServerTopic {
+                    limits.buffer_bytes
+                } else {
+                    limits.buffer_bytes.min(limits.preadmit_frame_bytes.saturating_add(12))
+                };
+                let room = buffer_limit.saturating_sub(client.reader.inner.buffered());
+                let take = buf.len().min(budget).min(room).min(global_room);
+                if take == 0 { break; }
+                match client.stream.read(&mut buf[..take]) {
+                    Ok(0) => { client.read_eof = true; break; }
                     Ok(n) => {
                         client.last_input_at = Instant::now();
                         if wire_log_enabled() && client.phase == Phase::Active {
                             eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
                         }
                         client.reader.feed(&buf[..n]);
+                        budget -= n;
+                        global_room -= n;
                         had_work = true;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         client.log(format!("!! read error: {e}"));
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 2. Drain complete frames. Collect them first so the mutable borrow of
-        //    `self.clients` ends before `handle_frame` mutably borrows `self`.
-        let mut frames: Vec<Vec<(u16, Frame)>> = vec![Vec::new(); self.clients.len()];
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            loop {
-                match client.reader.next() {
-                    Ok(Some(item)) => frames[i].push(item),
-                    Ok(None) => break,
-                    Err(e) => {
-                        client.log(format!("!! framing error: {e}"));
-                        drop_frames.push(i);
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        for (i, fs) in frames.into_iter().enumerate() {
-            if drop_frames.contains(&i) {
-                continue;
-            }
-            for (seq, f) in fs {
-                let err = self.handle_frame(i, seq, f);
-                if let Err(e) = err {
-                    self.clients[i].log(format!("!! handle error: {e}"));
-                    if matches!(self.clients[i].phase, Phase::AwaitingOracleHandshake | Phase::AwaitingCertification | Phase::ConfirmingCertification) {
-                        eprintln!("[net] DD auth client exchange failed for connection {} ({e})", self.clients[i].conn_id);
-                    }
-                    if !closed.contains(&i) {
                         closed.push(i);
+                        break;
                     }
-                    break;
                 }
+            }
+
+            // Dispatch before parsing the next frame: the handshake can change
+            // both the stream prefix and the applicable pre-admission bound.
+            for _ in 0..self.config.limits.frames_per_poll {
+                let client = &mut self.clients[i];
+                let max_payload = if client.phase == Phase::Active || client.phase == Phase::ServerTopic {
+                    Some(self.config.limits.buffer_bytes.min(self.config.limits.total_buffer_bytes).saturating_sub(12))
+                } else { Some(self.config.limits.preadmit_frame_bytes.min(self.config.limits.buffer_bytes.min(self.config.limits.total_buffer_bytes).saturating_sub(12))) };
+                client.reader.set_max_payload(max_payload);
+                let before = client.reader.inner.buffered();
+                let item = client.reader.next();
+                global_room = global_room.saturating_add(before - client.reader.inner.buffered());
+                match item {
+                    Ok(Some((seq, frame))) => {
+                        had_work = true;
+                        if self.clients[i].output_overflow { closed.push(i); break; }
+                        if let Err(error) = self.handle_frame(i, seq, frame) {
+                            self.clients[i].log(format!("!! handle error: {error}"));
+                            if matches!(self.clients[i].phase, Phase::AwaitingOracleHandshake | Phase::AwaitingCertification | Phase::ConfirmingCertification) {
+                                eprintln!("[net] DD auth client exchange failed for connection {} ({error})", self.clients[i].conn_id);
+                            }
+                            closed.push(i);
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        if self.clients[i].read_eof { closed.push(i); }
+                        break;
+                    }
+                    Err(error) => {
+                        self.clients[i].log(format!("!! framing error: {error}"));
+                        closed.push(i);
+                        break;
+                    }
+                }
+            }
+            if self.clients[i].read_eof && self.clients[i].reader.inner.buffered() == 0 {
+                closed.push(i);
             }
         }
 
@@ -5967,7 +6064,10 @@ impl Server {
         self.note_input(self.clients[idx].conn_id, typ);
         match typ {
             C2S_RESDECLARE => {
-                let ords = parse_res_declare(body);
+                if body.len() / 4 > self.clients[idx].res_sent {
+                    return Err("resource declaration exceeds announced manifest".into());
+                }
+                let ords = parse_res_declare_bounded(body, self.clients[idx].res_sent);
                 self.answer_declaration(idx, &ords);
             }
             C2S_RESOURCE => {
@@ -6060,23 +6160,14 @@ impl Server {
                         hex_dump(body)
                     );
                 }
-                if let Some(value_end) = body.iter().position(|&b| b == 0) {
-                    let raw = String::from_utf8_lossy(&body[..value_end]);
-                    let value = raw.replace("\\\\", "\\");
-                    let req_id = body
-                        .get(value_end + 1..value_end + 5)
-                        .and_then(le32);
-                    if let Some(req_id) = req_id {
-                        if wire_log_enabled() {
-                            eprintln!(
-                                "[net] winget answer req={req_id} value={value:?}"
-                            );
-                        }
-                        self.winget_sent.retain(|&(id, _)| id != req_id);
-                        self.winget_replies.push((req_id, value));
-                    } else if wire_log_enabled() {
-                        eprintln!("[net] winget answer with unreadable req id");
+                if let Some((req_id, value)) = parse_winget_reply(body) {
+                    if wire_log_enabled() {
+                        eprintln!("[net] winget answer req={req_id} value={value:?}");
                     }
+                    self.winget_sent.retain(|&(id, _)| id != req_id);
+                    self.winget_replies.push((req_id, value));
+                } else if wire_log_enabled() && body.contains(&0) {
+                    eprintln!("[net] winget answer with unreadable req id");
                 }
             }
             C2S_INPUT_EXPAND => {

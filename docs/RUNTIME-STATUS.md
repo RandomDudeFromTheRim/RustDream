@@ -1,5 +1,51 @@
 # Runtime status (START HERE)
 
+## Receive-capacity recovery, 2026-12-05
+
+PR #11 review identified a shared-cap deadlock: incomplete frames could consume
+all receive room, preventing completion and EOF detection. The pressure policy
+now closes one incomplete holder only when all buffered holders are incomplete;
+non-active links are preferred. Regression checks cover recovery for another
+client and non-eviction of complete frames. Release network suite: **232 PASS**.
+
+
+## Fork network hardening extraction, 2026-12-05
+
+The synthetic parser corpus from `voidcrew-engine` `0774984` exposed a real
+upstream UTF-8 slicing panic in byte-oriented client word matching. The helpers
+now use byte slices. Admission tracking, early frame-size checks, per-poll receive
+budgets and bounded outbound queues have been adapted to upstream's server;
+undispatched traffic retains FIFO order, including across EOF. Output overflow
+ends only the affected link instead of silently dropping live UI frames.
+The existing private DD certification bridge remains in use.
+
+Release network tests: **230 PASS, 0 FAIL** (`cargo test --release --locked net::
+-- --test-threads=1`). `cargo build --release --locked` and the final
+`cargo check --release --locked` pass. Hidden stock DreamSeeker signed-account
+checks (`python tests/live/check_reboot.py --certify`) pass on both DD and
+RustDream: two handshakes on one socket, relogin, fresh mob and retained identity.
+The DM differential and OpenDream corpora were not rerun for this network-only batch.
+
+The full-station headless check reached MC at **tick 3309 / 458.842 s**, with
+**3314 ticks** in the final serve summary. It logged **11 events / 3 messages**:
+five profiling warnings, five sendmaps profiling warnings and one blocked-shell
+error. These are the same message classes as the earlier 9-event reference;
+the frequency of profiling warnings differs. Invalid-reagent events: **0**.
+Sampled peak RSS: **2,620,538,880 bytes (2.44 GiB)**; master-ready RSS:
+**2,589,007,872 bytes**. This is functional validation, not a controlled
+performance comparison. No test server or client remains running.
+
+```powershell
+python tools/scripts/machine_slot.py tgboot -- python -B tools/scripts/watch_boot.py --every 20 --max-sec 660 --logs C:/Temp/rustdream-network-port-headless -- --until-mc 6000 --serve 4 --boot-max-rss-mib 4096 --boot-wall-limit 600
+```
+
+[Network policy and remaining protections](NETWORK-LIMITS.md) documents the
+operator caps and their scope. [Fork review](FORK-PORT-REVIEW.md) records why the
+profiler, crash reporter, storage and reclamation modules require separate ports.
+`world.Profile()` remains unimplemented: the fork's timing and reset semantics
+need correction before adoption. Sparse arenas and dynamic string-ID reuse were
+not imported in this batch.
+
 ## Ordinary tile walk_to, 2026-12-04
 
 `walk_to()` now uses a separate rectangle search on each due walker step.

@@ -4174,6 +4174,10 @@ fn run_world(host: &mut ReloadHost) {
                 let Some(mut config) = build_server_config(
                     path, &dmb_map, &args, default_verb_category, login_domain_key,
                 ) else { return };
+                config.limits = match net::limits::NetLimits::from_args(&args) {
+                    Ok(limits) => limits,
+                    Err(error) => { eprintln!("[net] {error}"); return; }
+                };
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
                 net::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
