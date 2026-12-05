@@ -1800,6 +1800,10 @@ impl<'a> Vm<'a> {
         self.new_matrix(f, m)
     }
 
+    pub(crate) fn matrix_field_ids(&self) -> [u32; 6] {
+        *self.matrix_field_ids.get_or_init(|| MATRIX_VARS.map(|name| self.alloc_string(name.to_owned())))
+    }
+
     /// A matrix value's six components, or None for anything that isn't a matrix.
     pub(crate) fn matrix_components(&self, f: &Frame, v: Val) -> Option<[f32; 6]> {
         if !self.is_matrix_value(f, v) {
@@ -1808,8 +1812,7 @@ impl<'a> Vm<'a> {
         let objects = f.objects.borrow();
         let slot = objects.get(v.data as usize)?;
         let mut out = [0.0f32; 6];
-        for (i, name) in MATRIX_VARS.iter().enumerate() {
-            let id = self.alloc_string((*name).to_owned());
+        for (i, id) in self.matrix_field_ids().into_iter().enumerate() {
             out[i] = slot.fields.get(&id).copied()
                 .or_else(|| class_default_value(
                     self.class_defaults.as_slice(),
@@ -1824,7 +1827,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn write_matrix(&self, f: &Frame, v: Val, m: [f32; 6]) {
-        let ids: Vec<u32> = MATRIX_VARS.iter().map(|n| self.alloc_string((*n).to_owned())).collect();
+        let ids = self.matrix_field_ids();
         let mut objects = f.objects.borrow_mut();
         if let Some(slot) = objects.get_mut(v.data as usize) {
             for (i, id) in ids.into_iter().enumerate() {
