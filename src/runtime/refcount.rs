@@ -380,6 +380,18 @@ impl RefCounts {
         value
     }
 
+    fn pending_root_count(&self, roots: &std::collections::HashMap<u64, u32>, k: u64) -> u32 {
+        let mut n = roots.get(&k).copied().unwrap_or(0);
+        // Views can detach without a pending queue mutation. The queue indexes
+        // raw values; use the live reverse ownership map for object queries.
+        if (k >> 32) as u8 == 0x29 && let Some(views) = self.owned_views.get(&(k as u32)) {
+            for &view in views {
+                n += roots.get(&key(Val { tag: 0x28, data: view })).copied().unwrap_or(0);
+            }
+        }
+        n
+    }
+
     pub(crate) fn view_for_owner(&self, owner: u32) -> Option<u32> {
         self.owner_views.get(&owner).copied()
     }
@@ -873,7 +885,7 @@ impl Drop for ActiveFrame<'_> {
     }
 }
 
-fn key(v: Val) -> u64 {
+pub(super) fn key(v: Val) -> u64 {
     (u64::from(v.tag) << 32) | u64::from(v.data)
 }
 
@@ -895,6 +907,11 @@ fn for_each_frame_value(f: &Frame, mut visit: impl FnMut(Val)) {
     }
     visit(f.cache.get());
     visit(f.cache_key.get());
+}
+
+pub(super) fn for_each_pending_frame_value(cont: &Cont, mut visit: impl FnMut(Val)) {
+    for_each_frame_value(&cont.f, &mut visit);
+    for &value in &cont.stack { visit(value); }
 }
 
 /// Native frame slots that are not part of `refcount()`'s answer but still keep
@@ -1209,7 +1226,7 @@ impl<'a> Vm<'a> {
     /// Values held outside the table: world vars, client config sets, active
     /// frames and sleeping tasks.
     fn for_each_root_value(&self, visit: impl FnMut(Val)) -> bool {
-        self.for_each_root_value_filtered(0, None, visit)
+        self.for_each_root_value_filtered(true, visit)
     }
 
     /// A settle query only cares about its target and the current candidate
@@ -1217,8 +1234,7 @@ impl<'a> Vm<'a> {
     /// proc-exit path; scanning every object there made large boots much slower.
     fn for_each_root_value_filtered(
         &self,
-        _wanted: u64,
-        _candidates: Option<&std::collections::HashSet<u64>>,
+        include_pending: bool,
         mut visit: impl FnMut(Val),
     ) -> bool {
         let mut complete = for_each_borrowed_value(&self.world.ref_counts, &mut visit);
@@ -1272,14 +1288,13 @@ impl<'a> Vm<'a> {
                 for_each_frame_value(unsafe { &*frame }, &mut visit);
             }
         });
-        complete &= visit_root_store(&self.pending, |pending| {
-            for task in pending.iter() {
-                for cont in &task.frames {
-                    for_each_frame_value(&cont.f, &mut visit);
-                    for &value in &cont.stack { visit(value); }
+        if include_pending {
+            complete &= visit_root_store(&self.pending, |pending| {
+                for task in pending.iter() {
+                    for cont in &task.frames { for_each_pending_frame_value(cont, &mut visit); }
                 }
-            }
-        });
+            });
+        }
         complete
     }
 
@@ -1612,38 +1627,31 @@ impl<'a> Vm<'a> {
         extra_roots: &[Val],
         count_target: bool,
     ) -> (u32, u32, std::collections::HashSet<u64>, bool) {
-        let wanted = self.refcount_key(target);
+        let counts = self.world.ref_counts.borrow();
+        let wanted = key(counts.owner_value(target));
         let stats = settle_stats();
         let mut direct = 0;
         let mut outer = 0;
         let mut root_hits = std::collections::HashSet::new();
         let mut complete = true;
+        let singleton = candidates.filter(|set| set.len() == 1)
+            .and_then(|set| set.iter().next().copied());
+        let is_candidate = |k| singleton.map_or_else(
+            || candidates.is_some_and(|set| set.contains(&k)), |only| k == only,
+        );
         let direct_start = stats.then(std::time::Instant::now);
+        let mut note = |value: Val| {
+            if !matches!(value.tag, 0x28 | 0x29) { return; }
+            let k = key(counts.owner_value(value));
+            if count_target && k == wanted { direct += 1; }
+            if is_candidate(k) { root_hits.insert(k); }
+        };
         if frame_roots {
-            for_each_direct_value(f, stack, aug, |value| {
-                if count_target && self.refcount_key(value) == wanted {
-                    direct += 1;
-                }
-            });
-            for_each_direct_value(f, stack, aug, |value| {
-                let k = self.refcount_key(value);
-                if candidates.is_some_and(|set| set.contains(&k)) {
-                    root_hits.insert(k);
-                }
-            });
+            for_each_direct_value(f, stack, aug, &mut note);
         } else {
             // A finished frame's locals/args are being released, so they must
             // not defer their own candidates. Values handed back to the caller
             // and every still-live caller frame do own references.
-            let mut note = |value: Val| {
-                let k = self.refcount_key(value);
-                if count_target && k == wanted {
-                    direct += 1;
-                }
-                if candidates.is_some_and(|set| set.contains(&k)) {
-                    root_hits.insert(k);
-                }
-            };
             for &value in extra_roots {
                 note(value);
             }
@@ -1660,12 +1668,21 @@ impl<'a> Vm<'a> {
             QUERY_DIRECT_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let roots_start = stats.then(std::time::Instant::now);
-        complete &= self.for_each_root_value_filtered(wanted, candidates, |value| {
-            if count_target && self.refcount_key(value) == wanted {
-                outer += 1;
-            }
-            if candidates.is_some_and(|set| set.contains(&self.refcount_key(value))) {
-                root_hits.insert(self.refcount_key(value));
+        complete &= self.for_each_root_value_filtered(false, |value| {
+            if !matches!(value.tag, 0x28 | 0x29) { return; }
+            let k = key(counts.owner_value(value));
+            if count_target && k == wanted { outer += 1; }
+            if is_candidate(k) { root_hits.insert(k); }
+        });
+        complete &= visit_root_store(&self.pending, |pending| {
+            if pending.len() == 0 { return; }
+            let roots = pending.ordinary_roots();
+            let multiplicity = |k| counts.pending_root_count(&roots, k);
+            if count_target { outer += multiplicity(wanted); }
+            if let Some(set) = candidates {
+                for &k in set {
+                    if multiplicity(k) != 0 { root_hits.insert(k); }
+                }
             }
         });
         if let Some(start) = roots_start {
@@ -1678,9 +1695,9 @@ impl<'a> Vm<'a> {
         if candidates.is_some() {
             let native_start = stats.then(std::time::Instant::now);
             complete &= self.for_each_native_root_value_filtered(f, frame_roots, candidates, |value| {
-                if candidates.is_some_and(|set| set.contains(&self.refcount_key(value))) {
-                    root_hits.insert(self.refcount_key(value));
-                }
+                if !matches!(value.tag, 0x28 | 0x29) { return; }
+                let k = key(counts.owner_value(value));
+                if is_candidate(k) { root_hits.insert(k); }
             });
             if let Some(start) = native_start {
                 QUERY_NATIVE_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2403,6 +2420,23 @@ mod tests {
         assert_eq!(counts.view_for_owner(7), None);
         assert_eq!(counts.owner_value(view), view);
         assert!(!counts.is_pinned(41));
+    }
+
+    #[test]
+    fn pending_root_index_uses_live_view_ownership_and_multiplicity() {
+        let mut counts = RefCounts::default();
+        let owner = key(Val::object(7));
+        let view = key(Val { tag: 0x28, data: 41 });
+        let other_view = key(Val { tag: 0x28, data: 42 });
+        let roots = std::collections::HashMap::from([(owner, 2), (view, 3), (other_view, 4)]);
+        counts.register_view(41, 7);
+        counts.register_owned_view(42, 7);
+        assert_eq!(counts.pending_root_count(&roots, owner), 9);
+        counts.forget_dead_list(41);
+        assert_eq!(counts.pending_root_count(&roots, owner), 6);
+        assert_eq!(counts.pending_root_count(&roots, view), 3);
+        counts.forget_dead_list(42);
+        assert_eq!(counts.pending_root_count(&roots, owner), 2);
     }
 
     #[test]
