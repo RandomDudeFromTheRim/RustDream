@@ -1,16 +1,24 @@
 //! Wake indexing without changing pending-task insertion order or root visibility.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use super::refcount::{for_each_pending_frame_value, key};
 use super::state::{Cont, TaskState};
 
 const INDEX_AT: usize = 512;
 
-pub(crate) enum TaskQueue {
+pub(crate) struct TaskQueue {
+    queue: Queue,
+    ordinary_roots: RefCell<HashMap<u64, u32>>,
+    roots_current: Cell<bool>,
+}
+
+enum Queue {
     Small(Vec<TaskState>),
     Indexed(Indexed),
 }
 
-pub(crate) struct Indexed {
+struct Indexed {
     tasks: BTreeMap<u64, TaskState>,
     future: BTreeSet<(u64, u64)>,
     ready: BTreeSet<u64>,
@@ -19,39 +27,43 @@ pub(crate) struct Indexed {
 }
 
 impl Default for TaskQueue {
-    fn default() -> Self { Self::Small(Vec::new()) }
+    fn default() -> Self {
+        Self { queue: Queue::Small(Vec::new()), ordinary_roots: RefCell::default(), roots_current: Cell::new(false) }
+    }
 }
 
 impl TaskQueue {
     pub(crate) fn len(&self) -> usize {
-        match self { Self::Small(tasks) => tasks.len(), Self::Indexed(index) => index.tasks.len() }
+        match &self.queue { Queue::Small(tasks) => tasks.len(), Queue::Indexed(index) => index.tasks.len() }
     }
 
     pub(crate) fn iter(&self) -> Iter<'_> {
-        match self {
-            Self::Small(tasks) => Iter::Small(tasks.iter()),
-            Self::Indexed(index) => Iter::Indexed(index.tasks.values()),
+        match &self.queue {
+            Queue::Small(tasks) => Iter::Small(tasks.iter()),
+            Queue::Indexed(index) => Iter::Indexed(index.tasks.values()),
         }
     }
 
     // Only continuation frames may be changed after insertion; wake keys stay valid.
     pub(crate) fn last_frames_mut(&mut self) -> Option<&mut Vec<Cont>> {
-        match self {
-            Self::Small(tasks) => tasks.last_mut().map(|t| &mut t.frames),
-            Self::Indexed(index) => index.tasks.last_entry().map(|e| &mut e.into_mut().frames),
+        self.invalidate_roots();
+        match &mut self.queue {
+            Queue::Small(tasks) => tasks.last_mut().map(|t| &mut t.frames),
+            Queue::Indexed(index) => index.tasks.last_entry().map(|e| &mut e.into_mut().frames),
         }
     }
 
     pub(crate) fn push(&mut self, task: TaskState) {
-        if let Self::Small(tasks) = self {
+        self.invalidate_roots();
+        if let Queue::Small(tasks) = &mut self.queue {
             if tasks.len() < INDEX_AT { tasks.push(task); return; }
             let old = std::mem::take(tasks);
-            *self = Self::Indexed(Indexed {
+            self.queue = Queue::Indexed(Indexed {
                 tasks: BTreeMap::new(), future: BTreeSet::new(), ready: BTreeSet::new(), next: 0, now: None,
             });
             for task in old { self.push(task); }
         }
-        let Self::Indexed(index) = self else { unreachable!() };
+        let Queue::Indexed(index) = &mut self.queue else { unreachable!() };
         let sequence = index.next;
         index.next = sequence.checked_add(1).expect("task sequence exhausted");
         if index.now.is_some_and(|now| task.wake <= now) {
@@ -64,9 +76,10 @@ impl TaskQueue {
 
     /// Positional cancellation, retained for prompt and native-await resolution.
     pub(crate) fn remove(&mut self, position: usize) -> TaskState {
-        let task = match self {
-            Self::Small(tasks) => return tasks.remove(position),
-            Self::Indexed(index) => {
+        self.invalidate_roots();
+        let task = match &mut self.queue {
+            Queue::Small(tasks) => return tasks.remove(position),
+            Queue::Indexed(index) => {
                 let sequence = *index.tasks.keys().nth(position).expect("task index out of bounds");
                 let task = index.tasks.remove(&sequence).unwrap();
                 index.future.remove(&(task.wake, sequence));
@@ -79,9 +92,14 @@ impl TaskQueue {
     }
 
     pub(crate) fn pop_due(&mut self, now: u64) -> Option<TaskState> {
-        let task = match self {
-            Self::Small(tasks) => return tasks.iter().position(|t| t.wake <= now).map(|i| tasks.remove(i)),
-            Self::Indexed(index) => {
+        let task = match &mut self.queue {
+            Queue::Small(tasks) => {
+                let position = tasks.iter().position(|t| t.wake <= now)?;
+                let task = tasks.remove(position);
+                self.invalidate_roots();
+                return Some(task);
+            }
+            Queue::Indexed(index) => {
                 if index.now.is_some_and(|previous| now < previous) {
                     index.ready.clear();
                     index.future = index.tasks.iter().map(|(&id, task)| (task.wake, id)).collect();
@@ -98,12 +116,39 @@ impl TaskQueue {
                 index.ready.pop_first().map(|id| index.tasks.remove(&id).unwrap())
             }
         };
+        if task.is_some() {
+            self.invalidate_roots();
+        }
         self.reset_empty_index();
         task
     }
 
+    fn invalidate_roots(&mut self) {
+        self.roots_current.set(false);
+    }
+
+    /// Cache raw IDs and multiplicities, not canonical owners: an explicitly
+    /// deleted object can invalidate its view without touching this queue.
+    pub(super) fn ordinary_roots(&self) -> Ref<'_, HashMap<u64, u32>> {
+        if !self.roots_current.get() {
+            let mut roots = self.ordinary_roots.borrow_mut();
+            roots.clear();
+            for task in self.iter() {
+                for cont in &task.frames {
+                    for_each_pending_frame_value(cont, |value| {
+                        if matches!(value.tag, 0x28 | 0x29) {
+                            *roots.entry(key(value)).or_insert(0) += 1;
+                        }
+                    });
+                }
+            }
+            self.roots_current.set(true);
+        }
+        self.ordinary_roots.borrow()
+    }
+
     fn reset_empty_index(&mut self) {
-        if matches!(self, Self::Indexed(index) if index.tasks.is_empty()) {
+        if matches!(&self.queue, Queue::Indexed(index) if index.tasks.is_empty()) {
             *self = Self::default();
         }
     }
@@ -158,7 +203,7 @@ mod tests {
             assert_eq!(queue.pop_due(u64::MAX).unwrap().winget, vector.remove(0).winget);
         }
         assert_eq!(queue.len(), 0);
-        assert!(matches!(queue, TaskQueue::Small(_)));
+        assert!(matches!(queue.queue, Queue::Small(_)));
     }
 
     #[test]
@@ -166,7 +211,7 @@ mod tests {
         let mut queue = TaskQueue::default();
         let count = INDEX_AT as u32 + 37;
         for id in 0..count { queue.push(task(u64::from(count - id), id)); }
-        assert!(matches!(queue, TaskQueue::Indexed(_)));
+        assert!(matches!(queue.queue, Queue::Indexed(_)));
         assert_eq!(queue.pop_due(u64::from(count)).unwrap().winget, Some(0));
         assert_eq!(queue.len(), count as usize - 1);
         assert_eq!(queue.iter().next().unwrap().winget, Some(1));
