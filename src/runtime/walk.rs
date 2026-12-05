@@ -7,6 +7,7 @@
 //! VM call.
 
 use super::state::*;
+use std::cell::Cell;
 
 impl<'a> Vm<'a> {
 
@@ -82,6 +83,8 @@ impl<'a> Vm<'a> {
     /// the trace stack: it is not a DM call.
     pub(crate) fn standalone_frame(&self, src: Val, _depth: usize) -> Frame {
         Frame {
+            profile_wall: Cell::new(None),
+            profile_fresh: Cell::new(true),
             detached_spawn: false,
             error_reported: false,
             proc_index: usize::MAX,

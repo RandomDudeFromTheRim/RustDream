@@ -557,6 +557,8 @@ impl<'a> Vm<'a> {
         let mut argv = args;
         argv.resize(argv.len().max(nargs), Val::null());
         let mut f = Frame {
+            profile_wall: Cell::new(None),
+            profile_fresh: Cell::new(true),
             detached_spawn: false,
             error_reported: false,
             proc_index: idx,

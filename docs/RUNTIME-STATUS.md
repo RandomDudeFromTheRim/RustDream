@@ -1028,7 +1028,8 @@ VM:
   default lacks the entries dd.exe lists for verb overrides (`/mob/sub/x()` overriding
   `/mob/verb/x`); verb dispatch matches an override to its base verb (`verbaccess` probe).
 - `world.cpu`/`world.map_cpu` are the last tick period's measured share; dd.exe's
-  averaging is not pinned. `world.Profile()` returns null.
+  averaging is not pinned. `world.Profile()` provides proc and basic SendMaps
+  reports; see [verified coverage and limitations](WORLD-PROFILE.md).
 - A background proc's first loop park in a tick resumes in that tick and later ones wait
   for the next tick. dd.exe parks a background loop once its 50 ms slice is used up, so
   events already due (a `spawn(0)`) run while it spins (`loopbudget` t5); when the parked

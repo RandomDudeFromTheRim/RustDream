@@ -1095,11 +1095,8 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        // `Profile()` drives the built-in profiler. Profiling is not required to
-        // run a world, and returning null is the documented "no data yet"
-        // answer, so a command that only starts or clears profiling is exact.
-        if cname == "Profile" {
-            return Some(Ok(Val::null()));
+        if cname == "Profile" && target == WORLD {
+            return Some(Ok(self.world_profile(f, argv)));
         }
         // The DreamDaemon oracle reports the native result at certification.
         if cname == "IsByondMember" {

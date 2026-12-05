@@ -4,6 +4,9 @@ Compared upstream `f59c855` with the local `voidcrew-engine` checkout at
 `0774984`. These are source-review findings, not claims that the fork's features
 already have upstream parity or measured upstream performance gains.
 
+Follow-up: proc profiling and packed/sparse reference counters are now ported.
+See [implementation, verification and remaining scope](WORLD-PROFILE.md).
+
 ## Network: first extraction
 
 The synthetic deterministic parser corpus is ported without captured account/login

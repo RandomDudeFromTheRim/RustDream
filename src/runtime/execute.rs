@@ -267,6 +267,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
         f.error_reported = false;
+        self.world.dm_profile.enter(f, self.world.dm_profile.overdue(self.world.tick_started.get(), self.world.tick_lag.get()));
         let scratch = ScratchValues::new();
         let _scratch_roots = ScratchRoots::enter(&scratch, &self.world.ref_counts);
         self.open_tries.set(self.open_tries.get() + f.tries.len());
@@ -309,6 +310,7 @@ impl<'a> Vm<'a> {
                 }
                 other => {
                     self.open_tries.set(self.open_tries.get() - f.tries.len());
+                    self.world.dm_profile.leave(f, matches!(&other, Ok(Outcome::Yielded)), self.world.dm_profile.overdue(self.world.tick_started.get(), self.world.tick_lag.get()));
                     if let Some(started) = started {
                         let us = started.elapsed().as_secs_f64() * 1_000_000.0;
                         let child_us = PROF_CHILD_TIME.with(|s| {
@@ -1715,7 +1717,7 @@ impl<'a> Vm<'a> {
                             words: words.to_vec(),
                             pc,
                             stack: stack.clone(),
-                            f: f.clone(),
+                            f: f.profiled_clone(),
                             proc: self.cur_proc.get(),
                             action: ResumeAction::None, hook: None, stat_cycle: None,
                         }],
@@ -1729,8 +1731,9 @@ impl<'a> Vm<'a> {
                     let parent = *words.get(pc).ok_or("missing spawn destination")? as usize;
                     pc += 1;
                     let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
-                    let mut spawned = f.clone();
+                    let mut spawned = f.profiled_clone();
                     spawned.detached_spawn = true;
+                    spawned.profile_wall.set(None);
                     // A spawned body starts its own loop budget, as a new frame does.
                     spawned.loop_slice = LoopSlice::new(
                         self.procs.get(self.cur_proc.get()).is_some_and(ProcInfo::is_background),
@@ -5215,7 +5218,7 @@ impl<'a> Vm<'a> {
                                     words: words.to_vec(),
                                     pc,
                                     stack: stack.clone(),
-                                    f: f.clone(),
+                                    f: f.profiled_clone(),
                                     proc: self.cur_proc.get(),
                                     action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
@@ -5255,7 +5258,7 @@ impl<'a> Vm<'a> {
                                     words: words.to_vec(),
                                     pc,
                                     stack: stack.clone(),
-                                    f: f.clone(),
+                                    f: f.profiled_clone(),
                                     proc: self.cur_proc.get(),
                                     action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
@@ -5304,7 +5307,7 @@ impl<'a> Vm<'a> {
                                 world_export: None,
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
-                                    stack: stack.clone(), f: f.clone(),
+                                    stack: stack.clone(), f: f.profiled_clone(),
                                     proc: self.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX, winget: None,
@@ -5384,7 +5387,7 @@ impl<'a> Vm<'a> {
                                     world_export: None,
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
-                                        stack: stack.clone(), f: f.clone(),
+                                        stack: stack.clone(), f: f.profiled_clone(),
                                         proc: self.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                     }],
                                     wake: u64::MAX, winget: None,
