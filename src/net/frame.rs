@@ -119,9 +119,6 @@ impl FrameReader {
     pub fn set_max_payload(&mut self, max_payload: Option<usize>) {
         self.max_payload = max_payload;
     }
-    pub fn max_payload(&self) -> Option<usize> {
-        self.max_payload
-    }
     pub fn feed(&mut self, chunk: &[u8]) {
         // Compact consumed bytes when the unread tail is small relative to the buffer.
         if self.pos > 0 && self.pos * 2 >= self.buf.len() {
@@ -177,36 +174,9 @@ impl C2sFrameReader {
     pub fn set_max_payload(&mut self, max_payload: Option<usize>) {
         self.inner.set_max_payload(max_payload);
     }
-    pub fn max_payload(&self) -> Option<usize> {
-        self.inner.max_payload()
-    }
     pub fn feed(&mut self, chunk: &[u8]) {
         self.inner.feed(chunk);
     }
-    /// Size of the next socket read for a limited link. Stop at the prefix and
-    /// header, then at the declared end. Dispatching that frame may change both
-    /// the prefix and the payload limit for the next frame on the same stream.
-    pub fn limited_read_size(&self, limit: usize) -> Result<usize, String> {
-        let unread = &self.inner.buf[self.inner.pos..];
-        let prefix = if self.mode == C2sMode::Sequenced { 2 } else { 0 };
-        if unread.len() < prefix + 4 {
-            return Ok(prefix + 4 - unread.len());
-        }
-        let header = &unread[prefix..];
-        let Some((_, hdr, len)) = peek_frame_header(header)? else {
-            return Ok(10 - header.len());
-        };
-        if len > limit {
-            return Err(format!("frame payload {len} exceeds limit {limit}"));
-        }
-        Ok((hdr + len).saturating_sub(header.len()))
-    }
-
-    pub fn header(&self) -> Result<Option<(u16, usize, usize)>, String> {
-        let prefix = if self.mode == C2sMode::Sequenced { 2 } else { 0 };
-        peek_frame_header(self.inner.buf.get(self.inner.pos + prefix..).unwrap_or_default())
-    }
-
     /// Returns `(seq, frame)`; `seq` is 0 for the unsequenced first handshake.
     /// `frame.payload` is still ciphered (under K_login after the handshake).
     pub fn next(&mut self) -> Result<Option<(u16, Frame)>, String> {
@@ -304,22 +274,20 @@ mod tests {
     }
 
     #[test]
-    fn limited_socket_reads_stop_at_header_and_frame_boundaries() {
-        let limit = 4096;
-        for (mode, prefix) in [(C2sMode::Initial, 0), (C2sMode::Sequenced, 2)] {
-            let mut r = C2sFrameReader::new();
-            r.set_mode(mode);
-            r.set_max_payload(Some(limit));
-            assert_eq!(r.limited_read_size(limit).unwrap(), prefix + 4);
-            r.feed(&[0; 2][..prefix]);
-            r.feed(&[0, 0xa0, 0, 6]);
-            assert_eq!(r.limited_read_size(limit).unwrap(), 6);
-            r.feed(&[0, 1, 0, 0, 0x10, 0]);
-            assert_eq!(r.limited_read_size(limit).unwrap(), limit);
-            r.feed(&vec![0; limit]);
-            assert_eq!(r.limited_read_size(limit).unwrap(), 0);
-            assert_eq!(r.next().unwrap().unwrap().1.payload.len(), limit);
-            assert_eq!(r.limited_read_size(limit).unwrap(), prefix + 4);
+    fn declared_limits_reject_headers_before_payloads_and_stay_failed() {
+        for mode in [C2sMode::Initial, C2sMode::Sequenced] {
+            for header in [vec![0, 1, 0x10, 1], vec![0, 0xa0, 0, 6, 0, 1, 0, 0, 0x10, 1]] {
+                let mut reader = C2sFrameReader::new();
+                reader.set_mode(mode);
+                reader.set_max_payload(Some(4096));
+                if mode == C2sMode::Sequenced { reader.feed(&[0, 7]); }
+                reader.feed(&header[..3]);
+                assert!(reader.next().unwrap().is_none());
+                reader.feed(&header[3..]);
+                let error = reader.next().unwrap_err();
+                assert!(error.contains("exceeds limit"));
+                assert_eq!(reader.next().unwrap_err(), error);
+            }
         }
     }
 }
