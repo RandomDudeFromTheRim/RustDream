@@ -3903,7 +3903,18 @@ impl<'a> Vm<'a> {
                     let recv = stack.pop().unwrap_or(Val::null());
                     let mut out = Val::null();
                     let mut found = None;
-                    if name.tag == 0x06 && !self.string_of(name.data).starts_with('/') {
+                    let selector = match name.tag {
+                        0x06 => {
+                            let text = self.string_of(name.data);
+                            if text.is_empty() {
+                                return Err(self.invalid_dynamic_selector(f, recv));
+                            }
+                            Some(text)
+                        }
+                        0x26 => None,
+                        _ => return Err(self.invalid_dynamic_selector(f, recv)),
+                    };
+                    if selector.as_ref().is_some_and(|text| !text.starts_with('/')) {
                         // call(object, "name")(): a virtual call by name on the receiver.
                         out = self.with_operand_roots(stack, || self.invoke(Var::DynamicProc(name.data), argv, f, depth, None, Some(recv)))?;
                         if self.suspended.get() {
@@ -3913,8 +3924,7 @@ impl<'a> Vm<'a> {
                         stack.push(out);
                         continue;
                     }
-                    if name.tag == 0x06 {
-                        let path = self.string_of(name.data);
+                    if let Some(path) = selector {
                         if path.starts_with('/') {
                             found = self.proc_index.get(&path).copied();
                             if found.is_none() {
@@ -4026,7 +4036,7 @@ impl<'a> Vm<'a> {
                             let pid = proc.data as usize;
                             self.with_operand_roots(stack, || self.call_frame(pid, self.bind_arglist(pid, list, f)?, depth + 1, receiver, f))?
                         }
-                        0x06 => {
+                        0x06 if self.truthy(&proc) => {
                             let args = if list.tag == 0x28 {
                                 f.dmlists.borrow().get(list.data as usize).cloned().unwrap_or_default()
                             } else {
@@ -4034,7 +4044,7 @@ impl<'a> Vm<'a> {
                             };
                             self.with_operand_roots(stack, || self.invoke(Var::DynamicProc(proc.data), args, f, depth, Some(list), Some(receiver)))?
                         }
-                        _ => return Err("invalid procedure in call()".into()),
+                        _ => return Err(self.invalid_dynamic_selector(f, receiver)),
                     };
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);

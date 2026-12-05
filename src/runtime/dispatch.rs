@@ -138,6 +138,61 @@ impl<'a> Vm<'a> {
         Some((path, roots))
     }
 
+    /// The empty method name used by the two-operand dynamic call opcodes
+    /// when the selector is neither nonempty text nor a proc reference.
+    pub(super) fn invalid_dynamic_selector(&self, f: &Frame, receiver: Val) -> String {
+        if receiver.tag == 0x06 {
+            // Dynamic text receivers are reserved for the library-call syntax.
+            return "library call must use a constant library name or call_ext()".into();
+        }
+        let prototype = match receiver {
+            LIST_TYPE => Some("/list".to_owned()),
+            Val { tag: 0x59, data } => self.class_paths.get(data as usize)
+                .filter(|path| matches!(path.as_str(), "/alist" | "/vector"))
+                .cloned()
+                .or_else(|| {
+                    if receiver == ALIST_TYPE { Some("/alist".into()) }
+                    else if receiver == VECTOR_TYPE { Some("/vector".into()) }
+                    else { None }
+                }),
+            Val { tag: 0x24, data } => {
+                Some(builtin_type_path(data).map_or_else(|| self.string_of(data), str::to_owned))
+            }
+            Val { tag: 0x08..=0x0b | 0x20 | 0x26 | 0x3f, .. }
+            | Val { tag: 0x3b, data: 0 } => Some(self.render_val(&receiver)),
+            _ => None,
+        };
+        if let Some(path) = prototype {
+            let mut chars = path.chars();
+            let mut label: String = chars.by_ref().take(30).collect();
+            if chars.next().is_some() {
+                label.push_str("...");
+            }
+            return format!("Cannot execute {label} ({path}).().");
+        }
+        let path = match receiver.tag {
+            _ if receiver == WORLD => String::new(),
+            VEC_TAG | super::appearance::APPEARANCE => String::new(),
+            super::icons::PIXELS => "/icon".into(),
+            0x28 if self.lists().is_alist(receiver.data) => "/alist".into(),
+            0x28 => "/list".into(),
+            0x29 => {
+                let builtin = self.builtin_types.borrow();
+                let path = builtin.get(&receiver.data).map(|t| t.path.as_str())
+                    .or_else(|| {
+                        let class = self.dispatch_classes(receiver)?;
+                        self.class_paths.get(class).map(String::as_str)
+                    });
+                match path {
+                    Some("/image" | super::filters::FILTER_PATH) | None => String::new(),
+                    Some(path) => path.to_owned(),
+                }
+            }
+            _ => return format!("Cannot execute {}.().", self.describe_arg(f, receiver)),
+        };
+        format!("undefined proc or verb {path}/().\n")
+    }
+
     /// A call that found no DM proc and no rustyond built-in.
     fn unresolved_call(&self, f: &Frame, target: Val, name: &str, argv: &[Val], depth: usize) -> Result<Val, String> {
         if let Some(result) = self.savefile_datum_builtin(name, target, argv, f, depth) {
