@@ -2701,6 +2701,8 @@ pub(crate) struct Vm<'a> {
     /// Interned string id of the atom `transform` var, whose value is copied on
     /// read like BYOND's built-in matrix-valued vars.
     pub(crate) transform_id: u32,
+    /// Interned component names belong to this VM; a world reload builds new IDs.
+    pub(crate) matrix_field_ids: std::cell::OnceCell<[u32; 6]>,
     /// Open `/savefile` handles and their trees (`savefile_vm.rs`).
     pub(crate) savefiles: RefCell<super::savefile_vm::SavefileStore>,
     /// Per class: the declared vars a savefile's default `Write()` stores, in

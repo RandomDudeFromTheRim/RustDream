@@ -1229,8 +1229,14 @@ impl<'a> Vm<'a> {
             _ => return None,
         };
         let mut fields: HashMap<u32, Val> = HashMap::new();
-        for (name, value) in defaults {
-            fields.insert(self.alloc_string((*name).to_owned()), *value);
+        if path == "/matrix" {
+            for (id, &(_, value)) in self.matrix_field_ids().into_iter().zip(defaults) {
+                fields.insert(id, value);
+            }
+        } else {
+            for (name, value) in defaults {
+                fields.insert(self.alloc_string((*name).to_owned()), *value);
+            }
         }
         // `new /sound(path)` and `sound(path)` take the file first; the second
         // positional argument is `repeat`, matching the DM reference.
@@ -1256,8 +1262,8 @@ impl<'a> Vm<'a> {
                 _ => None,
             };
             if let Some(m) = source {
-                for (name, value) in ["a", "b", "c", "d", "e", "f"].iter().zip(m) {
-                    fields.insert(self.alloc_string((*name).to_owned()), Val::num(value));
+                for (id, value) in self.matrix_field_ids().into_iter().zip(m) {
+                    fields.insert(id, Val::num(value));
                 }
             }
         }
