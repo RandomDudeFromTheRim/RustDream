@@ -153,8 +153,10 @@ pub struct CachedAnimStep {
 #[derive(Default)]
 pub struct AnimCache {
     objects: HashMap<u32, Vec<CachedAnimStep>>,
-    retired: Vec<CachedAnimStep>,
+    retired: Vec<RetiredEndpoints>,
 }
+
+struct RetiredEndpoints { from: u32, to: u32, end: f64 }
 
 impl AnimCache {
     pub fn steps(&self, object: u32) -> Option<&[CachedAnimStep]> {
@@ -175,17 +177,20 @@ impl AnimCache {
 
     /// Keep steps dropped from an object's list alive for as long as their
     /// animation can still run on a client.
-    pub fn retire(&mut self, steps: impl IntoIterator<Item = CachedAnimStep>) {
-        self.retired.extend(steps);
+    pub fn retire(&mut self, steps: impl IntoIterator<Item = CachedAnimStep>, now: f64) {
+        self.retired.extend(steps.into_iter().map(|step| RetiredEndpoints {
+            from: step.step.from, to: step.step.to,
+            end: if step.retain_until < 0.0 { now } else { step.retain_until },
+        }));
     }
 
     /// Release looks whose animations have finished. `world` is passed by the
     /// caller so the allocator can recycle their ids only now.
     pub fn prune(&mut self, world: &mut super::wire::WireWorld, now: f64) {
         self.retired.retain(|step| {
-            if step.retain_until >= 0.0 && step.retain_until + 3.5 < now {
-                world.release_appearance(step.step.from);
-                world.release_appearance(step.step.to);
+            if step.end + 3.5 < now {
+                world.release_appearance(step.from);
+                world.release_appearance(step.to);
                 false
             } else {
                 true
@@ -231,7 +236,7 @@ mod tests {
             continued: false,
             step: wire_step,
             retain_until: 50.0,
-        }]);
+        }], 0.0);
         let allocation = cache.retired.as_ptr();
         let capacity = cache.retired.capacity();
         for _ in 0..1_024 {
@@ -244,6 +249,62 @@ mod tests {
         cache.prune(&mut world, 60.0);
         assert!(!world.appearances.contains_key(&from));
         assert!(!world.appearances.contains_key(&to));
+    }
+
+    #[test]
+    fn retired_infinite_loops_expire_but_active_and_shared_owners_survive() {
+        let mut world = super::super::wire::capture_world_for_tests();
+        let body = vec![0, 0, 0, 0, 0x55];
+        let (from, _, _) = world.intern_appearance(body.clone());
+        let (to, _, _) = world.intern_appearance(vec![0, 0, 0, 0, 0x66]);
+        let (shared, _, _) = world.intern_appearance(body);
+        assert_eq!(shared, from);
+        let mut wire = step(0);
+        wire.from = from;
+        wire.to = to;
+        let mut cache = AnimCache::default();
+        let retired = CachedAnimStep { uid: 1, call_id: 1, continued: false, step: wire, retain_until: -1.0 };
+        let mut active = retired.clone();
+        active.step.from = world.intern_appearance(vec![0, 0, 0, 0, 0x77]).0;
+        active.step.to = world.intern_appearance(vec![0, 0, 0, 0, 0x88]).0;
+        let active_from = active.step.from;
+        let active_to = active.step.to;
+        cache.put(42, vec![active]);
+        cache.retire([retired], 100.0);
+        cache.prune(&mut world, 103.5);
+        assert!(world.appearances.contains_key(&to));
+        cache.prune(&mut world, 104.0);
+        assert!(cache.retired.is_empty());
+        assert!(!world.appearances.contains_key(&to));
+        assert!(world.appearances.contains_key(&shared));
+        cache.prune(&mut world, 1_000_000.0);
+        assert_eq!(cache.steps(42).unwrap().len(), 1);
+        assert!(world.appearances.contains_key(&active_from));
+        assert!(world.appearances.contains_key(&active_to));
+        assert!(world.appearances.contains_key(&shared));
+    }
+
+    #[test]
+    fn repeated_retired_loops_release_endpoint_storage() {
+        let mut world = super::super::wire::capture_world_for_tests();
+        let mut cache = AnimCache::default();
+        for i in 0..1000u32 {
+            let mut body = vec![0; 4];
+            body.extend_from_slice(&i.to_le_bytes());
+            let (id, _, _) = world.intern_appearance(body);
+            // Both endpoint slots own a hold, even when their IDs are equal.
+            let mut body = vec![0; 4];
+            body.extend_from_slice(&i.to_le_bytes());
+            let (same, _, _) = world.intern_appearance(body);
+            assert_eq!(id, same);
+            let mut wire = step(0);
+            wire.from = id;
+            wire.to = id;
+            cache.retire([CachedAnimStep { uid: i as u64, call_id: 1, continued: false, step: wire, retain_until: -1.0 }], i as f64 * 4.0);
+            cache.prune(&mut world, i as f64 * 4.0 + 4.0);
+            assert!(cache.retired.is_empty());
+            assert!(!world.appearances.contains_key(&id));
+        }
     }
 
     /// A reader that follows Fugue's `dec_s2c_00f0_animate.cpp` field by field, so the

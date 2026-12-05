@@ -4551,7 +4551,7 @@ impl Server {
                     added.push(cached);
                 }
             }
-            self.animations.retire(old.into_values());
+            self.animations.retire(old.into_values(), now);
             for id in recycled {
                 self.invalidate_appid(id);
             }
