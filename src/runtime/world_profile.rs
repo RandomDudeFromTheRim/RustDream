@@ -40,9 +40,10 @@ fn cpu_now() -> f64 {
 }
 
 impl WorldProfile {
-    pub(crate) fn overdue(&self, due: Instant) -> bool {
-        self.running.get() && Instant::now() >= due
+    pub(crate) fn overdue(&self, started: Instant, tick_lag: f32) -> bool {
+        self.running.get() && started.elapsed().as_secs_f64() * 10.0 >= f64::from(tick_lag)
     }
+
     pub(crate) fn record_sendmaps(&self, seconds: [f64; 4]) {
         if self.maps_running.get() {
             let mut rows = self.maps.get();

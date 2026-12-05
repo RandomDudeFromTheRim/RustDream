@@ -27,6 +27,14 @@
 	spawn(1)
 		spawn_child()
 
+/proc/over_work(lag)
+	world.tick_lag = lag
+	var/goal = world.tick_usage + 20 / lag
+	var/iterations = 0
+	while(world.tick_usage < goal)
+		iterations++
+	return iterations
+
 /world/New()
 	..()
 	world.Profile(PROFILE_RESTART)
@@ -55,4 +63,12 @@
 	for(var/i = 4; i <= length(maps); i++)
 		nulls += isnull(maps[i])
 	mark("sendmaps clear=[length(maps)] nulls=[nulls == length(maps) - 3]")
+	world.Profile(PROFILE_RESTART)
+	over_work(0.1)
+	row = row_named(world.Profile(PROFILE_STOP, "json"), "/proc/over_work")
+	mark("over short=[row["over"] > 0] whole=[abs(row["over"] - row["self"]) < 0.000001]")
+	world.Profile(PROFILE_RESTART)
+	over_work(10)
+	row = row_named(world.Profile(PROFILE_STOP, "json"), "/proc/over_work")
+	mark("over long=[row["over"] == 0]")
 	text2file("ok", "done.txt")

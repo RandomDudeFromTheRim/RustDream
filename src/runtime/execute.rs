@@ -267,7 +267,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
         f.error_reported = false;
-        self.world.dm_profile.enter(f, self.world.dm_profile.overdue(self.world.tick_deadline.get()));
+        self.world.dm_profile.enter(f, self.world.dm_profile.overdue(self.world.tick_started.get(), self.world.tick_lag.get()));
         let scratch = ScratchValues::new();
         let _scratch_roots = ScratchRoots::enter(&scratch, &self.world.ref_counts);
         self.open_tries.set(self.open_tries.get() + f.tries.len());
@@ -310,7 +310,7 @@ impl<'a> Vm<'a> {
                 }
                 other => {
                     self.open_tries.set(self.open_tries.get() - f.tries.len());
-                    self.world.dm_profile.leave(f, matches!(&other, Ok(Outcome::Yielded)), self.world.dm_profile.overdue(self.world.tick_deadline.get()));
+                    self.world.dm_profile.leave(f, matches!(&other, Ok(Outcome::Yielded)), self.world.dm_profile.overdue(self.world.tick_started.get(), self.world.tick_lag.get()));
                     if let Some(started) = started {
                         let us = started.elapsed().as_secs_f64() * 1_000_000.0;
                         let child_us = PROF_CHILD_TIME.with(|s| {
