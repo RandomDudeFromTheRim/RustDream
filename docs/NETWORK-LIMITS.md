@@ -18,7 +18,10 @@ bridge. Positive integer arguments are required; invalid options are reported.
 | `--net-read-bytes-per-poll` | 262,144 | Socket read work per link/poll |
 | `--net-frames-per-poll` | 64 | Dispatch work per link/poll |
 | `--net-accepts-per-poll` | 64 | Listener accept attempts per poll |
-| `--net-max-out-bytes` | 8,388,608 | Combined queued socket output and deferred UI bytes per link |
+| `--net-max-out-bytes` | 8,388,608 | Combined queued socket output, deferred UI bytes, and unsent pushed whole-file transfer/deferred-offer bytes per link |
+| `--net-max-active-transfers` | 64 | Concurrent active resource/file transfers tracked per link |
+| `--net-transfer-timeout-secs` | 60 | Base idle timeout in seconds for active transfers (plus 4 KiB/s last-packet transit allowance) |
+| `--net-max-ids-per-message` | 4096 | Maximum 4-byte IDs processed per poll, area, appearance, or verb request frame |
 
 Loopback bypasses IP rate/per-IP admission caps by default, while global connection
 and pre-admission caps still apply. `--net-limit-loopback` enables the IP caps for
@@ -36,10 +39,18 @@ Queued live UI frames are not silently dropped to keep an overflowing link alive
 Admission-limit/accept-error messages are aggregated to at most one per minute.
 
 The receive caps count unread data, not allocator-retained vector capacities or
-the entire process heap. Output caps exclude retained resource-transfer payloads.
-Per-tick VM command budgets, transfer expiry/retention budgets and request-specific
-appearance/resource work quotas remain separate follow-up work. These protections
-do not establish complete denial-of-service resistance.
+the entire process heap. Static/dynamic `load_rsc` bundles stream lazily via shared
+`Arc<[u8]>` slices (`BundleStream`) instead of per-connection buffer copies, while
+pushed whole-file transfers charge unsent payload and deferred offer bytes against
+`--net-max-out-bytes` until pulled, expired, or cleared on reboot. Duplicate packet
+pulls are ignored, active transfers beyond `--net-max-active-transfers` refuse extra
+bundle declarations and queue deferred file offers per link, idle active transfers
+expire after `--net-transfer-timeout-secs` plus a 4 KiB/s last-packet transit allowance
+(refreshed while queued output progresses on socket writes), and multi-ID request frames
+(`ref poll`, `area query`, `appearance resend/drop`, `verb request`) truncate beyond
+`--net-max-ids-per-message` with rate-limited diagnostics. Per-tick VM command budgets
+and broader work quotas remain separate follow-up work. These protections do not
+establish complete denial-of-service resistance.
 
 When the shared receive cap is full and every buffered holder has an incomplete
 frame, one holder is closed to recover capacity. Non-active links are preferred,

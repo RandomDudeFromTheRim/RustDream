@@ -1,5 +1,33 @@
 # Runtime status (START HERE)
 
+## json_decode parity, live /list row packing, and transfer hardening, 2026-12-06
+
+Completed native BYOND 516.1667 `json_decode` parity (`a505877`: comment flags,
+`0x01..=0x20` whitespace, 20-level nesting bound, trailing commas, permissive
+unquoted/raw keys and numeric-key formatting, `__number__` strict-mode behavior,
+C99 `0x`/`0X` hex floats, invalid keyword checks, and 30-byte UTF-8 error offsets/snippets)
+verified with `tests/probes_diff/jsondecode/`. Packed live `/list` vector rows
+behind stable list IDs via sparse/direct pages (`ae02fb7`: `src/runtime/list_rows.rs`,
+complementing `AssocRows`, zero row storage for empty or destroyed lists). Hardened
+resource transfers and socket accounting (`2eb141e`: slice-by-4 `res_id`, `crc32fast`,
+zero-copy `BundleStream` preserving resource `kind`, `--net-max-active-transfers` with
+deferred `waiting_offers`, `--net-transfer-timeout-secs` with `write_end` progress
+refresh and 4 KiB/s transit allowance, duplicate-pull suppression,
+`pushed_transfer_bytes` charged against `--net-max-out-bytes`, `--net-max-ids-per-message`
+request truncation, per-frame arrival timestamps in `FrameReader`/`C2sFrameReader`, and
+`out_written`-anchored `PendingLatency` completion).
+
+Validation (release): `cargo build --release` passes with zero warnings; release unit
+tests **414 PASS, 0 FAIL, 4 ignored**; differential suite **2675 PASS, 0 FAIL, 63 N/A**
+(2738 checks, `-ReuseOracle`); OpenDream corpus **476 PASS, 1 NA_ORACLE, 47 SKIP_COMPILE,
+169 SKIP_FLAG** (0 mismatches); hidden stock DreamSeeker `check_reboot.py` passes on both
+`dd` and `rustdream` (`[[22, 21]]` handshake wire lengths). The guarded `/tg/station`
+Runtime Station (`tgstation.low_memory.dmb`) boot reaches MC init at **tick 397 /
+56.896 s** (`master_ready` RSS **1,544,220,672 bytes** (~1.44 GiB), `378,307` live
+list rows vs `1,029,153` list IDs, `ERROR-SITES total=0 distinct=0`, `SERVE: 1 errors
+captured over 398 ticks`, no lingering processes). Full-map station boot was not
+separately re-run in this batch.
+
 ## Retention and immutable-buffer sharing, 2026-12-05
 
 Removed infinite-animation steps now release endpoint holds after the existing
