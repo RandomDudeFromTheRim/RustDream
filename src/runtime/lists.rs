@@ -26,6 +26,13 @@ pub(crate) struct AKey {
     ord: u64,
 }
 
+#[cfg(test)]
+impl AKey {
+    pub(super) fn numeric_for_test(value: u32) -> Self {
+        Self { rank: 0x2A, ord: number_ord(value as f32) }
+    }
+}
+
 /// Most BYOND association maps hold one or two entries (signal tables, component
 /// fields, icon smoothing caches). A `BTreeMap` allocates a whole node for even a
 /// single entry, which dominated the VM's boot-time RSS. Dedicated one- and
@@ -242,7 +249,7 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 /// Borrowed view of the VM's list storage, shared by `Frame` and `Vm`.
 pub(crate) struct Lists<'a> {
     pub(crate) items: &'a RefCell<Vec<Vec<Val>>>,
-    pub(crate) assoc: &'a RefCell<Vec<Assoc>>,
+    pub(crate) assoc: &'a RefCell<AssocRows>,
     pub(crate) alists: &'a RefCell<HashSet<u32>>,
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
     /// a held reference to one reads as null, its procs fail as on null, and
@@ -320,8 +327,7 @@ impl Lists<'_> {
         self.assoc_only.borrow_mut().remove(&id);
         let mut releases = self.items.borrow_mut().get_mut(id as usize)
             .map(std::mem::take).unwrap_or_default();
-        let assoc = self.assoc.borrow_mut().get_mut(id as usize)
-            .map(std::mem::take).unwrap_or_default();
+        let assoc = self.assoc.borrow_mut().take(id as usize).unwrap_or_default();
         if counts {
             // The release stack is LIFO: native tree values go last-to-first,
             // then vector entries last-to-first. Unreleased siblings still own
@@ -342,13 +348,6 @@ impl Lists<'_> {
         if counts { super::refcount::queue_list_releases(releases); }
     }
 
-    fn ensure(&self, id: u32) {
-        let mut assoc = self.assoc.borrow_mut();
-        if assoc.len() <= id as usize {
-            assoc.resize(id as usize + 1, Assoc::default());
-        }
-    }
-
     /// The vector no longer holds exactly the assoc keys; fall back to the
     /// membership scan on the next new assoc key. Also called by the few
     /// callers that still mutate `dmlists` directly.
@@ -367,7 +366,6 @@ impl Lists<'_> {
             lists.push(items);
             (lists.len() - 1) as u32
         };
-        self.ensure(id);
         if alist {
             self.alists.borrow_mut().insert(id);
         } else if assoc_only {
@@ -416,11 +414,10 @@ impl Lists<'_> {
     /// `L[key] = value` for a non-positional key. On a `/list` the key joins the vector
     /// when no copy of it is there.
     pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
-        self.ensure(id);
         let akey = self.key(key);
-        let old_value = self.assoc.borrow().get(id as usize).and_then(|a| a.get(akey));
-        let (assoc_has_key, assoc_len) = self.assoc.borrow().get(id as usize)
-            .map_or((false, 0), |a| (a.contains(akey), a.len()));
+        let (old_value, assoc_len) = self.assoc.borrow().get(id as usize)
+            .map_or((None, 0), |a| (a.get(akey), a.len()));
+        let assoc_has_key = old_value.is_some();
         if !self.is_alist(id) && !assoc_has_key {
             let pure = self.assoc_only.borrow().contains(&id);
             let mut lists = self.items.borrow_mut();
@@ -438,7 +435,7 @@ impl Lists<'_> {
             super::refcount::track_add(key);
         }
         super::refcount::track_replace(old_value, Some(value));
-        self.assoc.borrow_mut()[id as usize].set(akey, key, value);
+        self.assoc.borrow_mut().set(id as usize, akey, key, value);
     }
 
     /// `L[key]`: a number indexes a `/list`'s vector (one-based); anything else, and
@@ -488,13 +485,11 @@ impl Lists<'_> {
         if removed.is_empty() {
             return;
         }
-        let keys: Vec<(AKey, Val)> = removed.iter().map(|&v| (self.key(v), v)).collect();
-        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
-            for (key, _) in keys {
-                if let Some(value) = assoc.get(key) {
-                    super::refcount::track_remove(value);
-                }
-                assoc.remove(key);
+        let keys: Vec<AKey> = removed.iter().map(|&v| self.key(v)).collect();
+        let mut assoc = self.assoc.borrow_mut();
+        for key in keys {
+            if let Some(value) = assoc.remove_key(id as usize, key) {
+                super::refcount::track_remove(value);
             }
         }
     }
@@ -503,9 +498,7 @@ impl Lists<'_> {
     pub(crate) fn remove_key(&self, id: u32, key: Val) -> bool {
         self.dirty(id);
         let akey = self.key(key);
-        let mut assoc = self.assoc.borrow_mut();
-        let Some(assoc) = assoc.get_mut(id as usize) else { return false };
-        let removed = assoc.remove(akey);
+        let removed = self.assoc.borrow_mut().remove_key(id as usize, akey);
         if let Some(value) = removed {
             super::refcount::track_remove(key);
             super::refcount::track_remove(value);
@@ -519,7 +512,6 @@ impl Lists<'_> {
     /// this for `filters["name"]`: the name addresses an entry but is not an item,
     /// so `length()` and `for()` still see only filters.
     pub(crate) fn set_assoc(&self, id: u32, key: Val, value: Val) {
-        self.ensure(id);
         self.dirty(id);
         let akey = self.key(key);
         let old_value = self.assoc.borrow().get(id as usize).and_then(|a| a.get(akey));
@@ -527,7 +519,7 @@ impl Lists<'_> {
             super::refcount::track_add(key);
         }
         super::refcount::track_replace(old_value, Some(value));
-        self.assoc.borrow_mut()[id as usize].set(akey, key, value);
+        self.assoc.borrow_mut().set(id as usize, akey, key, value);
     }
 
     /// Drop every text-keyed association from a list's tree. Used when rebuilding
@@ -654,12 +646,11 @@ impl Lists<'_> {
             }
             items.clear();
         }
-        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
+        if let Some(assoc) = self.assoc.borrow_mut().take(id as usize) {
             for (key, value) in assoc.iter() {
                 if self.is_alist(id) { super::refcount::track_remove(key); }
                 super::refcount::track_remove(value);
             }
-            *assoc = Assoc::default();
         }
     }
 
@@ -691,17 +682,16 @@ impl Lists<'_> {
         if values.is_empty() {
             return;
         }
-        self.ensure(id);
         let mut assoc = self.assoc.borrow_mut();
         for &(key, value) in values {
             if items.iter().any(|item| val_eq(item, &key)) {
                 let akey = self.key(key);
-                let old = assoc[id as usize].get(akey);
+                let old = assoc.get(id as usize).and_then(|tree| tree.get(akey));
                 if old.is_none() && self.is_alist(id) {
                     super::refcount::track_add(key);
                 }
                 super::refcount::track_replace(old, Some(value));
-                assoc[id as usize].set(akey, key, value);
+                assoc.set(id as usize, akey, key, value);
             }
         }
     }
@@ -746,7 +736,7 @@ impl Lists<'_> {
                 super::refcount::track_add(key);
                 super::refcount::track_add(value);
             }
-            self.assoc.borrow_mut()[nid as usize] = tree;
+            self.assoc.borrow_mut().insert_absent(nid as usize, tree);
         } else {
             self.append(nid, &items, &values);
         }
@@ -759,7 +749,7 @@ impl Lists<'_> {
                 super::refcount::track_add(item);
             }
         }
-        for (id, assoc) in self.assoc.borrow().iter().enumerate() {
+        for (id, assoc) in self.assoc.borrow().iter() {
             for (key, value) in assoc.iter() {
                 if self.is_alist(id as u32) { super::refcount::track_add(key); }
                 super::refcount::track_add(value);

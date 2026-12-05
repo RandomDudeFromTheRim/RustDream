@@ -89,7 +89,7 @@ impl Vm<'_> {
                 "live_objects": objects.iter().filter(|o| (o.class_id as usize) < self.class_paths.len()).count(),
                 "object_fields": objects.iter().map(|o| o.fields.len()).sum::<usize>(),
                 "lists": lists.len(), "list_elements": lists.iter().map(Vec::len).sum::<usize>(),
-                "assoc_entries": assoc.iter().map(crate::runtime::Assoc::len).sum::<usize>(),
+                "assoc_entries": assoc.iter().map(|(_, tree)| tree.len()).sum::<usize>(),
                 "interned_string_bytes": self.intern.borrow().keys().map(|s| s.len()).sum::<usize>(),
                 "dynamic_string_bytes": self.dyn_strings.borrow().iter().map(|s| s.len()).sum::<usize>(),
                 "icons": icons, "decoded_icon_bytes": decoded, "dynamic_resource_bytes": resources,
