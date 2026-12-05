@@ -233,7 +233,7 @@ fn frame_string(f: &Frame, id: u32) -> String {
         return s.clone();
     }
     let base = f.strings.len() as u32;
-    f.dyn_strings.borrow().get(id.wrapping_sub(base) as usize).cloned().unwrap_or_default()
+    f.dyn_strings.borrow().get(id.wrapping_sub(base) as usize).map(|s| s.as_str().to_owned()).unwrap_or_default()
 }
 
 /// Bloom's threshold colour text and alpha after a write: a given `alpha`

@@ -331,12 +331,12 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn string_of(&self, id: u32) -> String {
         if let Some(s) = self.strings.get(id as usize) {
-            return s.clone();
+            return s.as_str().to_owned();
         }
         let base = self.strings.len() as u32;
         if id >= base {
             if let Some(s) = self.dyn_strings.borrow().get((id - base) as usize) {
-                return s.clone();
+                return s.as_str().to_owned();
             }
         }
         String::new()
@@ -346,18 +346,15 @@ impl<'a> Vm<'a> {
     /// clones only an `Rc` pointer after the first lookup, so callers can hold the
     /// text across mutations without copying the whole string.
     pub(crate) fn string_rc(&self, id: u32) -> std::rc::Rc<String> {
-        if let Some(text) = self.string_cache.borrow().get(&id) {
-            return text.clone();
+        let base = self.strings.len() as u32;
+        if id >= base {
+            return self.dyn_strings.borrow().get((id - base) as usize)
+                .map(super::shared_text::SharedText::rc).unwrap_or_default();
         }
-        let owned = if let Some(text) = self.strings.get(id as usize) {
-            text.clone()
-        } else {
-            let base = self.strings.len() as u32;
-            self.dyn_strings.borrow().get(id.wrapping_sub(base) as usize)
-                .cloned()
-                .unwrap_or_default()
-        };
-        let text = std::rc::Rc::new(owned);
+        if let Some(text) = self.string_cache.borrow().get(&id) { return text.clone(); }
+        let spelling = &self.strings[id as usize];
+        let text = self.intern.borrow().get_key_value(spelling).map(|(key, _)| key.rc())
+            .unwrap_or_else(|| std::rc::Rc::new(spelling.clone()));
         self.string_cache.borrow_mut().insert(id, text.clone());
         text
     }
@@ -366,7 +363,7 @@ impl<'a> Vm<'a> {
         let mut map = self.intern.borrow_mut();
         if map.is_empty() {
             for (i, t) in self.strings.iter().enumerate() {
-                map.entry(t.clone()).or_insert(i as u32);
+                map.entry(t.clone().into()).or_insert(i as u32);
             }
         }
         if let Some(&id) = map.get(&s)
@@ -375,11 +372,12 @@ impl<'a> Vm<'a> {
             return id;
         }
         let base = self.strings.len() as u32;
+        let shared = map.get_key_value(&s).map(|(key, _)| key.clone()).unwrap_or_else(|| s.into());
         let mut d = self.dyn_strings.borrow_mut();
-        d.push(s.clone());
+        d.push(shared.clone());
         let id = base + (d.len() as u32 - 1);
         drop(d);
-        map.insert(s, id);
+        map.insert(shared, id);
         id
     }
 

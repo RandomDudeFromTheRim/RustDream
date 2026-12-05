@@ -568,8 +568,8 @@ pub(crate) struct Frame {
     /// read must return a non-list sentinel, not the first element.
     pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
     pub(crate) strings: Rc<Vec<String>>,
-    pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
-    pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
+    pub(crate) dyn_strings: Rc<RefCell<Vec<super::shared_text::SharedText>>>,
+    pub(crate) intern: Rc<RefCell<HashMap<super::shared_text::SharedText, u32>>>,
     pub(crate) key_ids: Rc<Vec<u32>>,
     pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) iters: Vec<IterState>,
@@ -750,13 +750,13 @@ pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val>
 
 fn frame_string(f: &Frame, id: u32) -> String {
     if let Some(text) = f.strings.get(id as usize) {
-        return text.clone();
+        return text.as_str().to_owned();
     }
     let base = f.strings.len() as u32;
     if id >= base
         && let Some(text) = f.dyn_strings.borrow().get((id - base) as usize)
     {
-        return text.clone();
+        return text.as_str().to_owned();
     }
     String::new()
 }
@@ -1567,7 +1567,7 @@ pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
     let mut map = f.intern.borrow_mut();
     if map.is_empty() {
         for (i, known) in f.strings.iter().enumerate() {
-            map.entry(known.clone()).or_insert(i as u32);
+            map.entry(known.clone().into()).or_insert(i as u32);
         }
     }
     if let Some(&id) = map.get(&text) {
@@ -1575,10 +1575,11 @@ pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
     }
     let base = f.strings.len() as u32;
     let mut dynamic = f.dyn_strings.borrow_mut();
-    dynamic.push(text.clone());
+    let shared = super::shared_text::SharedText::from(text);
+    dynamic.push(shared.clone());
     let id = base + dynamic.len() as u32 - 1;
     drop(dynamic);
-    map.insert(text, id);
+    map.insert(shared, id);
     id
 }
 
@@ -1594,7 +1595,7 @@ pub(crate) fn identity_values(f: &Frame, val: Val) -> (Val, Val) {
     } else {
         val.data
             .checked_sub(f.strings.len() as u32)
-            .and_then(|i| f.dyn_strings.borrow().get(i as usize).cloned())
+            .and_then(|i| f.dyn_strings.borrow().get(i as usize).map(|s| s.as_str().to_owned()))
             .unwrap_or_default()
     };
     if text.is_empty() {
@@ -2634,8 +2635,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) now: Cell<u64>,
     /// dd.exe's generator (Mersenne Twister, seeded by `rand_seed`).
     pub(crate) rng: RefCell<super::pure::MtRand>,
-    pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
-    pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
+    pub(crate) dyn_strings: Rc<RefCell<Vec<super::shared_text::SharedText>>>,
+    pub(crate) intern: Rc<RefCell<HashMap<super::shared_text::SharedText, u32>>>,
     /// Every DMB string-table id spelling each name (the table has duplicates),
     /// built on first use so name lookups don't scan the whole table.
     pub(crate) static_string_ids: std::cell::OnceCell<HashMap<String, Vec<u32>>>,
