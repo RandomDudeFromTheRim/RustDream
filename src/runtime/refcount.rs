@@ -313,6 +313,8 @@ mod counters;
 pub(crate) struct RefCounts {
     objects: counters::Counters,
     lists: counters::Counters,
+    /// Typed appearance edges do not participate in datum/list collapse.
+    appearance_values: std::collections::HashMap<u32, u32>,
     /// Lists owned by native stores (interned appearances, vis indexes, wire
     /// snapshots) rather than a DM slot. They have no zero-transition to observe,
     /// so they are never collapsed.
@@ -430,6 +432,9 @@ impl RefCounts {
         match value.tag {
             0x29 => { let count = self.objects.increment(value.data); watch_log(value.data, "add", count); }
             0x28 if value.data != u32::MAX => { self.lists.increment(value.data); }
+            super::appearance::APPEARANCE => {
+                *self.appearance_values.entry(value.data).or_default() += 1;
+            }
             _ => {}
         }
     }
@@ -440,6 +445,14 @@ impl RefCounts {
         let (count, present) = match value.tag {
             0x29 => (self.objects.decrement(value.data), (value.data as usize) < self.objects.len()),
             0x28 if value.data != u32::MAX => (self.lists.decrement(value.data), (value.data as usize) < self.lists.len()),
+            super::appearance::APPEARANCE => {
+                if let std::collections::hash_map::Entry::Occupied(mut count) =
+                    self.appearance_values.entry(value.data)
+                {
+                    if *count.get() == 1 { count.remove(); } else { *count.get_mut() -= 1; }
+                }
+                return;
+            }
             _ => return,
         };
         if !present { return; }
@@ -666,7 +679,7 @@ pub(crate) fn queue_list_releases(values: Vec<Val>) {
         let Some(counts) = *active.borrow() else { return };
         // SAFETY: the active world owns this table for the entire VM operation.
         unsafe { &*counts }.borrow_mut().list_releases.extend(values.into_iter()
-            .filter(|value| matches!(value.tag, 0x28 | 0x29)));
+            .filter(|value| matches!(value.tag, 0x28 | 0x29 | super::appearance::APPEARANCE)));
     });
 }
 
@@ -682,7 +695,7 @@ pub(crate) fn record_native_retain(value: Val) {
         // SAFETY: the active world owns this table for the entire VM operation.
         let mut counts = unsafe { &*counts }.borrow_mut();
         let value = counts.owner_value(value);
-        if matches!(value.tag, 0x28 | 0x29) && value != WORLD_CONTENTS {
+        if matches!(value.tag, 0x28 | 0x29 | super::appearance::APPEARANCE) && value != WORLD_CONTENTS {
             *counts.retained_native_values.entry((value.tag, value.data)).or_default() += 1;
         }
     });
@@ -1542,6 +1555,21 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+    }
+
+    /// Includes temporary values outside the maintained heap counts. A busy
+    /// store cannot prove absence and preserves the previous lookup behavior.
+    pub(super) fn has_appearance_value(&self, f: &Frame, stack: &[Val], target: Val) -> bool {
+        let Ok(counts) = self.world.ref_counts.try_borrow() else { return true };
+        if counts.appearance_values.contains_key(&target.data) { return true; }
+        drop(counts);
+        let mut found = false;
+        let mut test = |value| { found |= value == target; };
+        for_each_direct_value(f, stack, Val::null(), &mut test);
+        let ordinary_complete = self.for_each_root_value(&mut test);
+        // Caller operand prefixes and parked operand stacks are not in locals.
+        let native_complete = self.for_each_native_root_value(f, true, &mut test);
+        found || !ordinary_complete || !native_complete
     }
 
     /// Native owners that `refcount()` deliberately does not report, but that

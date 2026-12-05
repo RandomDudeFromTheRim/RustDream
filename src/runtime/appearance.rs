@@ -292,6 +292,10 @@ pub(crate) struct VarIds {
 pub(crate) struct AppearanceStore {
     pub(crate) entries: Vec<Fields>,
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
+    /// Native atoms/images retain the last committed appearance until replaced.
+    owner_snapshots: HashMap<u32, u32>,
+    snapshot_holds: HashMap<u32, usize>,
+    prototype_snapshots: HashSet<u32>,
     /// `overlays` / `underlays` list id -> (owner object, is underlays).
     special: HashMap<u32, (u32, bool)>,
     ids: Option<Rc<VarIds>>,
@@ -302,6 +306,21 @@ pub(crate) struct AppearanceStore {
 }
 
 impl AppearanceStore {
+    fn set_snapshot(&mut self, owner: u32, appearance: u32) {
+        if self.owner_snapshots.get(&owner) == Some(&appearance) { return; }
+        self.forget_snapshot(owner);
+        self.owner_snapshots.insert(owner, appearance);
+        *self.snapshot_holds.entry(appearance).or_default() += 1;
+    }
+
+    pub(super) fn forget_snapshot(&mut self, owner: u32) {
+        if let Some(id) = self.owner_snapshots.remove(&owner)
+            && let std::collections::hash_map::Entry::Occupied(mut count) = self.snapshot_holds.entry(id)
+        {
+            if *count.get() == 1 { count.remove(); } else { *count.get_mut() -= 1; }
+        }
+    }
+
     /// Values owned by interned appearances. DD appearance records hold counted
     /// `Value`s; these are native roots/counters for the refcount table.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
@@ -622,8 +641,10 @@ impl<'a> Vm<'a> {
         }
         let bits = self.appearance_bits(owner);
         let value = self.intern_appearance(f, fields, bits);
-        if object.is_some() {
-            self.appearances.borrow_mut().converting.pop();
+        if let Some(owner) = object {
+            let mut store = self.appearances.borrow_mut();
+            store.converting.pop();
+            store.set_snapshot(owner, value.data);
         }
         value
     }
@@ -640,7 +661,58 @@ impl<'a> Vm<'a> {
         let bits = AppearanceBits::from_word(
             self.class_flags_rc.get(class as usize).copied().unwrap_or(0),
         );
-        self.intern_appearance(f, fields, bits)
+        let value = self.intern_appearance(f, fields, bits);
+        self.appearances.borrow_mut().prototype_snapshots.insert(value.data);
+        value
+    }
+
+    /// Native ref liveness is separate from cached snapshot bytes. Never free
+    /// the cache here: the renderer uses stable snapshot IDs across publishes.
+    pub(super) fn appearance_ref_is_live(&self, f: &Frame, stack: &[Val], target: Val) -> bool {
+        let Ok(store) = self.appearances.try_borrow() else { return true };
+        let Some(fields) = store.entries.get(target.data as usize) else { return false };
+        if store.snapshot_holds.contains_key(&target.data)
+            || store.prototype_snapshots.contains(&target.data)
+            || self.has_appearance_value(f, stack, target)
+        {
+            return true;
+        }
+
+        // An atom whose snapshot has not yet been read by DM can still hold an
+        // equal native appearance. Rule it out using the unevaluated scalar
+        // fields, without calling setters, freezing lists or loading resources.
+        let Some(ids) = &store.ids else { return true };
+        let Ok(objects) = self.objects.try_borrow() else { return true };
+        let tags = self.class_tags_rc.as_slice();
+        let matches_field = |slot: &ObjSlot, id| {
+            let expected = fields.get(&id).copied();
+            let actual = object_field_from(slot, id, &self.class_defaults, tags)
+                .filter(|&value| !self.is_default_value(ids, id, value));
+            // Lists, matrices and dynamic icons can be canonicalized by
+            // snapshot creation. Uncertainty is not evidence of death.
+            let complex = |v: Option<Val>| v.is_some_and(|v| matches!(v.tag, 0x28 | 0x29));
+            let dynamic_icon = id == ids.icon
+                && actual.is_some_and(|v| v.tag == super::icons::PIXELS);
+            dynamic_icon || complex(actual) || complex(expected) || actual == expected
+        };
+        // Most references resolve above without inspecting the object table.
+        // Defer this fallback if the table exceeds the scan budget.
+        const UNOBSERVED_SCAN_LIMIT: usize = 262_144;
+        if objects.len() > UNOBSERVED_SCAN_LIMIT { return true; }
+        for (i, slot) in objects.iter().enumerate() {
+            if slot.class_id == DELETED_CLASS || store.owner_snapshots.contains_key(&(i as u32)) {
+                continue;
+            }
+            if (matches!(tags.get(slot.class_id as usize), Some(0x08..=0x0b))
+                || self.is_image_family(slot.class_id))
+                && matches_field(slot, self.name_id)
+                && matches_field(slot, ids.icon_state)
+                && ids.base.iter().chain(&ids.extra).all(|&id| matches_field(slot, id))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// `x.appearance = value`.
