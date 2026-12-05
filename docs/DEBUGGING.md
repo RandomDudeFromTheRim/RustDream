@@ -90,6 +90,7 @@ Set to any value to enable unless noted.
 | `RUSTYOND_PROFILE_PROCS` | Like `RUSTYOND_PROFILE` but skips the per-opcode timer: proc/action timing only, lower overhead. |
 | `RUSTYOND_PROFILE_OPS` | Adds the per-opcode timer when `RUSTYOND_PROFILE_PROCS` is set. |
 | `RUSTYOND_CAPTURE_FLAG` | [Live round profiler](PROFILER.md) with sampled DM call trees, serve timings, optional game-flow trace, and a local HTML report. |
+| `RUSTYOND_SLOW_TICK_MS` | Positive millisecond threshold (disabled by default). Logs one `[slow-tick]` JSON row per slow active tick in live serving, `--until-mc`, or headless `--serve N`. `active_us` and `stages_us` measure synchronous work only, not socket waits or activity between ticks. Use `RUSTYOND_PROFILE_PROCS` separately if a slow VM stage needs proc-level attribution. |
 | `RUSTYOND_MEM_LOG` | Initial and 15-second `[mem]` / `[mem-detail]` samples: live/dead IDs, reserved tables, list payloads, strings, unique pixels, caches, refcount queues and RSS/private bytes. Header estimates exclude some container/allocator overhead. |
 | `RUSTYOND_ICON_CACHE_MIB` | Estimated decoded-icon LRU retention budget in MiB (default 64; 0 disables strong retention). Live values and stable resource bytes are separate owners. |
 | `RUSTYOND_REFCOUNT_COLLAPSE` | Large-world reclamation is enabled by default. `0` is a diagnostic opt-out above 200,000 slots; maintained counts still update. `1` explicitly enables it and permits bounded collapse tracing. |
