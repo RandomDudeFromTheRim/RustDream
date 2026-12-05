@@ -279,6 +279,7 @@ impl Vm<'_> {
             return None;
         }
         match name {
+            "Profile" => Some(Ok(self.world_profile(f, argv))),
             "OpenPort" => Some(Ok(self.open_world_port(argv.first().copied().unwrap_or(Val::null())))),
             // Default action: shut the world down.
             "Del" => {

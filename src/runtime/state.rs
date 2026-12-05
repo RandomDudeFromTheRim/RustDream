@@ -149,6 +149,7 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
+    pub(crate) dm_profile: super::world_profile::WorldProfile,
     pub(crate) path_budget: RefCell<super::path_search::Budget>,
     pub(crate) walkers: RefCell<super::auto_walk::Walkers>,
     pub(crate) grid: RefCell<MapGrid>,
@@ -537,6 +538,8 @@ pub(crate) struct Vector {
 
 #[derive(Clone)]
 pub(crate) struct Frame {
+    pub(crate) profile_wall: Cell<Option<Instant>>,
+    pub(crate) profile_fresh: Cell<bool>,
     pub(crate) detached_spawn: bool,
     /// Per-invocation marker: the uncaught error was delivered before root cleanup.
     pub(crate) error_reported: bool,

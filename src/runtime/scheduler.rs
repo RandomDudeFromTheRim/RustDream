@@ -399,7 +399,7 @@ impl<'a> Vm<'a> {
             words: words.to_vec(),
             pc,
             stack: stack.to_vec(),
-            f: f.clone(),
+            f: f.profiled_clone(),
             proc: self.cur_proc.get(),
             action,
             hook: None,

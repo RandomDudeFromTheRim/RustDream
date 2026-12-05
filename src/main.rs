@@ -3817,6 +3817,7 @@ fn run_world(host: &mut ReloadHost) {
         world_fields.insert(view_id, v);
     }
     let world = Rc::new(WorldState {
+        dm_profile: Default::default(),
         path_budget: Default::default(),
         walkers: Default::default(),
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
@@ -4377,13 +4378,17 @@ fn run_world(host: &mut ReloadHost) {
                         // map sync. The late vis 0xd8 stays after object frames,
                         // inside flush_map_mutations.
                         refresh_client_huds(&vm, &mut server, &wire_resources);
+                        let housekeeping_elapsed = map_started.elapsed();
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
-                        map_busy += map_started.elapsed();
+                        let map_elapsed = map_started.elapsed();
+                        map_busy += map_elapsed;
                         if serve_timing_enabled() && map_started.elapsed().as_millis() >= 100 {
                             eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_started.elapsed().as_micros());
                         }
+                        let cleanup_started = std::time::Instant::now();
                         flush_outbound(&mut server, &vm);
+                        vm.world.dm_profile.record_sendmaps([map_started.elapsed().as_secs_f64(), housekeeping_elapsed.as_secs_f64(), map_elapsed.saturating_sub(housekeeping_elapsed).as_secs_f64(), cleanup_started.elapsed().as_secs_f64()]);
                         flush_verb_updates(&mut server, &vm);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on

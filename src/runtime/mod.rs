@@ -8,6 +8,7 @@ mod appearance;
 mod arith;
 mod builtin_vars;
 mod builtins;
+mod world_profile;
 pub(crate) mod byondapi;
 mod client;
 mod client_images;
