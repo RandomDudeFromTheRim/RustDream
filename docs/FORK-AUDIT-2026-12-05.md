@@ -1,5 +1,7 @@
 # Remaining fork opportunities, 2026-12-05
 
+Follow-up: [retired animations, shared continuation code and dynamic string buffers](RETENTION-FIXES.md) now have implementation/regression coverage. The audit below records the original findings; dense arenas, value reclamation and transfer budgets remain open.
+
 Source audit of upstream `a61fe09` against local `voidcrew-engine` `cf148af`.
 No server, performance benchmark or new oracle was run for this audit. Findings
 below distinguish code-proven retention/copying from fixes still needing parity

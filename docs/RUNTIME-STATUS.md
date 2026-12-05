@@ -1,5 +1,24 @@
 # Runtime status (START HERE)
 
+## Retention and immutable-buffer sharing, 2026-12-05
+
+Removed infinite-animation steps now release endpoint holds after the existing
+3.5-world-time-unit removal grace; active infinite steps remain retained.
+Suspended frames share owned frozen bytecode snapshots through a weak compiled-code
+index. Dynamic string pools, intern keys and borrowed text share immutable buffers
+without changing public IDs or raw-byte acceptance. See [retention fixes](RETENTION-FIXES.md).
+
+Validation: release units **394 PASS, 4 ignored**; focused animation tests **9 PASS**;
+final release build passes; differential **2654 PASS, 0 FAIL, 63 N/A** (2717 checks).
+Hidden stock DreamSeeker animation comparisons pass on DD and RustDream.
+The guarded full-station boot reaches MC at **tick 2327 / 334.099 s**, exits normally
+after **2332 ticks**, and reports one blocked-shell error, zero reagent errors.
+Sampled peak RSS: **2,728,816,640 bytes (2.54 GiB)**; master-ready RSS:
+**2,515,697,664 bytes**. This is functional validation, not a controlled performance
+comparison or evidence of an hours-long memory plateau. No test server remains.
+Dense historical storage, unique string/appearance reclamation and resource-transfer
+byte/work budgeting remain open.
+
 ## Receive-capacity recovery, 2026-12-05
 
 PR #11 review identified a shared-cap deadlock: incomplete frames could consume
