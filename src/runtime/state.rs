@@ -16,7 +16,7 @@ pub(crate) struct Val {
     pub(crate) data: u32,
 }
 
-pub(crate) use super::lists::Assoc;
+pub(crate) use super::assoc_rows::AssocRows;
 
 pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
 pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
@@ -562,7 +562,7 @@ pub(crate) struct Frame {
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
-    pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
+    pub(crate) assoc: Rc<RefCell<AssocRows>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
@@ -970,12 +970,6 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         id
     };
     super::refcount::candidate(Val { tag: 0x28, data: id });
-    {
-        let mut assoc = f.assoc.borrow_mut();
-        while assoc.len() <= id as usize {
-            assoc.push(Assoc::default());
-        }
-    }
     f.vars_proxies.borrow_mut().insert(id, proxy);
     let list = Val { tag: 0x28, data: id };
     match proxy {
@@ -2575,7 +2569,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
     pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
-    pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
+    pub(crate) assoc: Rc<RefCell<AssocRows>>,
     pub(crate) strings: &'a [String],
     pub(crate) strings_rc: Rc<Vec<String>>,
     pub(crate) key_ids: Rc<Vec<u32>>,
@@ -3023,11 +3017,6 @@ impl Frame {
             (ls.len() - 1) as u32
         };
         super::refcount::candidate(Val { tag: 0x28, data: id });
-        let mut a = self.assoc.borrow_mut();
-        if a.len() <= id as usize {
-            a.resize(id as usize + 1, Assoc::default());
-        }
-        drop(a);
         if assoc_only {
             self.world.assoc_only.borrow_mut().insert(id);
         }

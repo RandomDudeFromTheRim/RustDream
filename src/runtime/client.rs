@@ -121,7 +121,6 @@ impl<'a> Vm<'a> {
                     super::refcount::track_add(item);
                 }
                 lists.push(items);
-                self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
             super::refcount::candidate(Val { tag: 0x28, data: id });
@@ -135,7 +134,6 @@ impl<'a> Vm<'a> {
                 let mut lists = self.dmlists.borrow_mut();
                 let id = lists.len() as u32;
                 lists.push(Vec::new());
-                self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
                 id
             };
             super::refcount::candidate(Val { tag: 0x28, data: id });

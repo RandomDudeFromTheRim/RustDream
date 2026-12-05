@@ -28,6 +28,7 @@ mod initializers;
 mod json;
 mod lifecycle;
 mod lists;
+mod assoc_rows;
 mod movement;
 mod native;
 mod proc_refs;
@@ -53,7 +54,8 @@ mod walk;
 
 pub(crate) use task_queue::TaskQueue;
 pub(crate) use state::*;
-pub(crate) use lists::{Assoc, Lists};
+pub(crate) use assoc_rows::AssocRows;
+pub(crate) use lists::Lists;
 pub(crate) use lifecycle::BanVerdict;
 pub(crate) use execute::{local_utc_offset_hours, params_decode};
 pub(crate) use text::ckey;

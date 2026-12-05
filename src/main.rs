@@ -2523,7 +2523,7 @@ fn run_world(host: &mut ReloadHost) {
     let objects: Rc<RefCell<Vec<ObjSlot>>> = Rc::new(RefCell::new(Vec::new()));
     let mut next_created = 1u32;
     let lists_h: Rc<RefCell<Vec<Vec<Val>>>> = Rc::new(RefCell::new(Vec::new()));
-    let assoc_h: Rc<RefCell<Vec<Assoc>>> = Rc::new(RefCell::new(Vec::new()));
+    let assoc_h: Rc<RefCell<AssocRows>> = Rc::new(RefCell::default());
     let class_paths: Vec<String> = layout
         .as_ref()
         .map(|l| {
@@ -2979,7 +2979,6 @@ fn run_world(host: &mut ReloadHost) {
                         let mut lists = lists_h.borrow_mut();
                         let id = lists.len() as u32;
                         lists.push(m.iter().map(|&v| Val::num(v)).collect());
-                        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
                         id
                     };
                     map.insert(color_id, Val { tag: 0x28, data: list_id });
@@ -3094,7 +3093,6 @@ fn run_world(host: &mut ReloadHost) {
                         let mut lists = lists_h.borrow_mut();
                         let id = lists.len() as u32;
                         lists.push(procs);
-                        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
                         id
                     };
                     map.insert(verbs_id, Val { tag: 0x28, data: list_id });
@@ -3724,7 +3722,6 @@ fn run_world(host: &mut ReloadHost) {
     let world_params = {
         let mut lists = lists_h.borrow_mut();
         lists.push(Vec::new());
-        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
         Val { tag: 0x28, data: (lists.len() - 1) as u32 }
     };
     // The DMB stores `world.mob` as an index into its mobtype table immediately

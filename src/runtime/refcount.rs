@@ -2569,7 +2569,7 @@ mod tests {
         }
         let _restore = Restore(ACTIVE_COUNTS.with(|active| active.replace(Some(&counts))));
         let items = RefCell::new(Vec::new());
-        let assoc = RefCell::new(Vec::new());
+        let assoc = RefCell::new(AssocRows::default());
         let alists = RefCell::new(std::collections::HashSet::new());
         let dead = RefCell::new(Vec::new());
         let assoc_only = RefCell::new(std::collections::HashSet::new());
