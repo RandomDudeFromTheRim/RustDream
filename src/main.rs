@@ -7,6 +7,8 @@ mod commands;
 mod latency;
 mod input_trace;
 mod profiler;
+mod slow_tick;
+use slow_tick::{Stage as TickStage, Tick as TickTiming};
 mod lifecycle;
 mod format;
 mod net;
@@ -4273,6 +4275,7 @@ fn run_world(host: &mut ReloadHost) {
                 let mut commands = commands::CommandQueue::default();
                 commands.enable_timing(serve_timing_enabled());
                 let mut capture = profiler::Control::from_env(vm.proc_paths);
+                let slow_tick_threshold = slow_tick::threshold();
                 let mut previous_poll = std::time::Instant::now();
                 // VM and map-send time since the current tick began, for
                 // `world.cpu` and `world.map_cpu`.
@@ -4348,15 +4351,18 @@ fn run_world(host: &mut ReloadHost) {
                         busy = std::time::Duration::ZERO;
                         map_busy = std::time::Duration::ZERO;
                         last_tick = std::time::Instant::now();
+                        let mut timing = TickTiming::start(slow_tick_threshold);
                         let animation_clock_gap = f64::from(vm.world.tick_lag.get());
                         vm.advance_tick();
                         if profiler::active() {
                             profiler::set_tick(vm.now.get());
                         }
                         let _tick_work = profiler::stage("tick work");
+                        TickTiming::mark(&mut timing, TickStage::Advance);
                         commands.new_tick();
                         let vm_started = serve_timing_enabled().then(std::time::Instant::now);
                         vm.drain();
+                        TickTiming::mark(&mut timing, TickStage::Sleepers);
                         // DD clears its remembered animate target after due
                         // sleepers have resumed, then again after link commands.
                         clear_last_target();
@@ -4367,6 +4373,7 @@ fn run_world(host: &mut ReloadHost) {
                         let ready = commands.take_ready();
                         run_commands(&vm, &mut server, &wire_resources, ready);
                         clear_last_target();
+                        TickTiming::mark(&mut timing, TickStage::Commands);
                         let world_work = profiler::stage("world tick and client Stat");
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
@@ -4377,7 +4384,9 @@ fn run_world(host: &mut ReloadHost) {
                         if let Some(started) = vm_started && started.elapsed().as_millis() >= 100 {
                             eprintln!("[serve-stage] tick={} vm_us={}", vm.now.get(), started.elapsed().as_micros());
                         }
+                        TickTiming::mark(&mut timing, TickStage::World);
                         vm.log_memory("serve-tick");
+                        TickTiming::mark(&mut timing, TickStage::MemoryLog);
                         let map_started = std::time::Instant::now();
                         // DD sends the early client.screen/HUD 0x76 refresh before
                         // map sync. The late vis 0xd8 stays after object frames,
@@ -4391,10 +4400,12 @@ fn run_world(host: &mut ReloadHost) {
                         if serve_timing_enabled() && map_started.elapsed().as_millis() >= 100 {
                             eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_started.elapsed().as_micros());
                         }
+                        TickTiming::mark(&mut timing, TickStage::Map);
                         let cleanup_started = std::time::Instant::now();
                         flush_outbound(&mut server, &vm);
                         vm.world.dm_profile.record_sendmaps([map_started.elapsed().as_secs_f64(), housekeeping_elapsed.as_secs_f64(), map_elapsed.saturating_sub(housekeeping_elapsed).as_secs_f64(), cleanup_started.elapsed().as_secs_f64()]);
                         flush_verb_updates(&mut server, &vm);
+                        TickTiming::mark(&mut timing, TickStage::Outbound);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on
                         // every assignment, so keep the scene and existing DS
@@ -4406,6 +4417,10 @@ fn run_world(host: &mut ReloadHost) {
                         // Preserve the accumulated/saved gap from tick entry even
                         // when DM changed tick_lag during this pass.
                         vm.world.animation_clock_gap.set(animation_clock_gap);
+                        TickTiming::mark(&mut timing, TickStage::Bookkeeping);
+                        if let Some(timing) = timing {
+                            timing.finish("serve", vm.now.get());
+                        }
                     }
                     // A dropped connection runs the DMB's `/client/Del` and the
                     // built-in detach, which calls `mob.Logout()` and leaves the
@@ -4576,10 +4591,15 @@ fn run_world(host: &mut ReloadHost) {
             }
             if serve_ticks > 0 || mc_deadline.is_some() {
                 vm.serve = true;
+                let slow_tick_threshold = slow_tick::threshold();
                 if let Some(limit) = mc_deadline {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
+                        let mut timing = TickTiming::start(slow_tick_threshold);
+                        let measured_tick = timing.as_ref().map(|_| vm.now.get());
                         vm.drain();
+                        TickTiming::mark(&mut timing, TickStage::Sleepers);
                         vm.world_tick();
+                        TickTiming::mark(&mut timing, TickStage::World);
                         if vm.reboot_pending() && vm.shutdown_ready() {
                             host.listener = world_listener.clone();
                             host.reboot = true;
@@ -4587,7 +4607,12 @@ fn run_world(host: &mut ReloadHost) {
                             return;
                         }
                         vm.advance_tick();
+                        TickTiming::mark(&mut timing, TickStage::Advance);
                         vm.log_memory("boot-tick");
+                        TickTiming::mark(&mut timing, TickStage::MemoryLog);
+                        if let (Some(timing), Some(tick)) = (timing, measured_tick) {
+                            timing.finish("boot", tick);
+                        }
                     }
                     if let Some(tick) = vm.master_completed.get() {
                         vm.boot_progress("master_ready", true, None);
@@ -4600,8 +4625,12 @@ fn run_world(host: &mut ReloadHost) {
                 }
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
+                        let mut timing = TickTiming::start(slow_tick_threshold);
+                        let measured_tick = timing.as_ref().map(|_| vm.now.get());
                         vm.drain();
+                        TickTiming::mark(&mut timing, TickStage::Sleepers);
                         vm.world_tick();
+                        TickTiming::mark(&mut timing, TickStage::World);
                         if vm.reboot_pending() && vm.shutdown_ready() {
                             host.listener = world_listener.clone();
                             host.reboot = true;
@@ -4609,6 +4638,10 @@ fn run_world(host: &mut ReloadHost) {
                             return;
                         }
                         vm.advance_tick();
+                        TickTiming::mark(&mut timing, TickStage::Advance);
+                        if let (Some(timing), Some(tick)) = (timing, measured_tick) {
+                            timing.finish("headless", tick);
+                        }
                     }
                 }
                 let round_result = headless_round.map(|timeout| {
