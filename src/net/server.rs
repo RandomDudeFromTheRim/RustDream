@@ -112,6 +112,10 @@ fn wire_log_enabled() -> bool {
 mod lifecycle;
 pub use lifecycle::{quit, TopicReply, WORLD_TOPIC};
 
+#[cfg(test)]
+#[path = "parser_fuzz.rs"]
+mod parser_fuzz;
+
 fn hex_dump(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 3);
     for x in b {
@@ -6060,23 +6064,14 @@ impl Server {
                         hex_dump(body)
                     );
                 }
-                if let Some(value_end) = body.iter().position(|&b| b == 0) {
-                    let raw = String::from_utf8_lossy(&body[..value_end]);
-                    let value = raw.replace("\\\\", "\\");
-                    let req_id = body
-                        .get(value_end + 1..value_end + 5)
-                        .and_then(le32);
-                    if let Some(req_id) = req_id {
-                        if wire_log_enabled() {
-                            eprintln!(
-                                "[net] winget answer req={req_id} value={value:?}"
-                            );
-                        }
-                        self.winget_sent.retain(|&(id, _)| id != req_id);
-                        self.winget_replies.push((req_id, value));
-                    } else if wire_log_enabled() {
-                        eprintln!("[net] winget answer with unreadable req id");
+                if let Some((req_id, value)) = parse_winget_reply(body) {
+                    if wire_log_enabled() {
+                        eprintln!("[net] winget answer req={req_id} value={value:?}");
                     }
+                    self.winget_sent.retain(|&(id, _)| id != req_id);
+                    self.winget_replies.push((req_id, value));
+                } else if wire_log_enabled() && body.contains(&0) {
+                    eprintln!("[net] winget answer with unreadable req id");
                 }
             }
             C2S_INPUT_EXPAND => {

@@ -1039,6 +1039,15 @@ pub fn parse_winget(body: &[u8]) -> Option<WingetRequest> {
     Some(WingetRequest { control, prop, req_id, flag })
 }
 
+/// c2s 0x00a9: `[value\0][reqid u32 LE]`, with doubled backslashes.
+pub fn parse_winget_reply(body: &[u8]) -> Option<(u32, String)> {
+    let value_end = body.iter().position(|&b| b == 0)?;
+    let raw = String::from_utf8_lossy(&body[..value_end]);
+    let value = raw.replace("\\\\", "\\");
+    let req_id = body.get(value_end + 1..value_end + 5).and_then(le32)?;
+    Some((req_id, value))
+}
+
 /// A decoded `input()`/`alert()` answer. `Choice` is the `(kind, value)` pair
 /// the server handed back in `0x0039` for an `in <list>` pick.
 #[derive(Clone, Debug, PartialEq)]
