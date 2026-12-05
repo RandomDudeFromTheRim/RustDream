@@ -83,6 +83,7 @@ impl<'a> Vm<'a> {
     /// the trace stack: it is not a DM call.
     pub(crate) fn standalone_frame(&self, src: Val, _depth: usize) -> Frame {
         Frame {
+            code_snapshot: std::cell::RefCell::new(None),
             profile_wall: Cell::new(None),
             profile_fresh: Cell::new(true),
             detached_spawn: false,

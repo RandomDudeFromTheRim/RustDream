@@ -485,7 +485,7 @@ impl<'a> Vm<'a> {
             let mut map = self.intern.borrow_mut();
             if map.is_empty() {
                 for (i, t) in self.strings.iter().enumerate() {
-                    map.entry(t.clone()).or_insert(i as u32);
+                    map.entry(t.clone().into()).or_insert(i as u32);
                 }
             }
             if let Some(&id) = map.get(s) {
@@ -851,7 +851,7 @@ impl<'a> Vm<'a> {
         self.pending.borrow_mut().push(TaskState {
             world_export: None,
             frames: vec![Cont {
-                words: words.to_vec(),
+                words: self.capture_code(f, words),
                 pc,
                 stack: saved,
                 f: f.clone(),

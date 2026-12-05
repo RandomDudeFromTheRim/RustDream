@@ -3819,6 +3819,7 @@ fn run_world(host: &mut ReloadHost) {
         world_fields.insert(view_id, v);
     }
     let world = Rc::new(WorldState {
+        code_snapshots: Default::default(),
         dm_profile: Default::default(),
         path_budget: Default::default(),
         walkers: Default::default(),

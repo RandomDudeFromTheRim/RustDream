@@ -8,6 +8,8 @@ mod appearance;
 mod arith;
 mod builtin_vars;
 mod builtins;
+mod shared_code;
+mod shared_text;
 mod world_profile;
 mod id_pages;
 pub(crate) mod byondapi;

@@ -612,6 +612,7 @@ impl<'a> Vm<'a> {
         let mut argv = args;
         argv.resize(argv.len().max(nargs), Val::null());
         let mut f = Frame {
+            code_snapshot: std::cell::RefCell::new(None),
             profile_wall: Cell::new(None),
             profile_fresh: Cell::new(true),
             detached_spawn: false,
