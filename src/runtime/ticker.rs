@@ -139,7 +139,7 @@ impl<'a> Vm<'a> {
         self.pending.borrow_mut().push(TaskState {
             world_export: None,
             frames: vec![Cont {
-                words: words.to_vec(),
+                words: self.capture_code(f, words),
                 pc: resume_pc,
                 stack: stack.to_vec(),
                 f: f.clone(),

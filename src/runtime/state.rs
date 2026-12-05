@@ -149,6 +149,7 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
+    pub(crate) code_snapshots: super::shared_code::CodeSnapshots,
     pub(crate) dm_profile: super::world_profile::WorldProfile,
     pub(crate) path_budget: RefCell<super::path_search::Budget>,
     pub(crate) walkers: RefCell<super::auto_walk::Walkers>,
@@ -538,6 +539,7 @@ pub(crate) struct Vector {
 
 #[derive(Clone)]
 pub(crate) struct Frame {
+    pub(crate) code_snapshot: RefCell<Option<Rc<Vec<u32>>>>,
     pub(crate) profile_wall: Cell<Option<Instant>>,
     pub(crate) profile_fresh: Cell<bool>,
     pub(crate) detached_spawn: bool,
@@ -2426,7 +2428,7 @@ pub(crate) enum ResumeAction {
 /// One suspended frame of a call chain. `frames[0]` is the innermost (deepest) frame.
 #[derive(Clone)]
 pub(crate) struct Cont {
-    pub(crate) words: Vec<u32>,
+    pub(crate) words: Rc<Vec<u32>>,
     pub(crate) pc: usize,
     pub(crate) stack: Vec<Val>,
     pub(crate) f: Frame,

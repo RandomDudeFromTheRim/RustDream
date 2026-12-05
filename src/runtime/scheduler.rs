@@ -396,7 +396,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
         let cont = Cont {
-            words: words.to_vec(),
+            words: self.capture_code(f, words),
             pc,
             stack: stack.to_vec(),
             f: f.profiled_clone(),

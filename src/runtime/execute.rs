@@ -1714,7 +1714,7 @@ impl<'a> Vm<'a> {
                     self.pending.borrow_mut().push(TaskState {
                         world_export: None,
                         frames: vec![Cont {
-                            words: words.to_vec(),
+                            words: self.capture_code(f, words),
                             pc,
                             stack: stack.clone(),
                             f: f.profiled_clone(),
@@ -1760,7 +1760,7 @@ impl<'a> Vm<'a> {
                         self.pending.borrow_mut().push(TaskState {
                             world_export: None,
                             frames: vec![Cont {
-                                words: words.to_vec(),
+                                words: self.capture_code(&spawned, words),
                                 pc,
                                 stack: Vec::new(),
                                 f: spawned,
@@ -5227,7 +5227,7 @@ impl<'a> Vm<'a> {
                             self.pending.borrow_mut().push(TaskState {
                                 world_export: None,
                                 frames: vec![Cont {
-                                    words: words.to_vec(),
+                                    words: self.capture_code(f, words),
                                     pc,
                                     stack: stack.clone(),
                                     f: f.profiled_clone(),
@@ -5267,7 +5267,7 @@ impl<'a> Vm<'a> {
                             self.pending.borrow_mut().push(TaskState {
                                 world_export: None,
                                 frames: vec![Cont {
-                                    words: words.to_vec(),
+                                    words: self.capture_code(f, words),
                                     pc,
                                     stack: stack.clone(),
                                     f: f.profiled_clone(),
@@ -5318,7 +5318,7 @@ impl<'a> Vm<'a> {
                             self.pending.borrow_mut().push(TaskState {
                                 world_export: None,
                                 frames: vec![Cont {
-                                    words: words.to_vec(), pc,
+                                    words: self.capture_code(f, words), pc,
                                     stack: stack.clone(), f: f.profiled_clone(),
                                     proc: self.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
@@ -5398,7 +5398,7 @@ impl<'a> Vm<'a> {
                                 self.pending.borrow_mut().push(TaskState {
                                     world_export: None,
                                     frames: vec![Cont {
-                                        words: words.to_vec(), pc,
+                                        words: self.capture_code(f, words), pc,
                                         stack: stack.clone(), f: f.profiled_clone(),
                                         proc: self.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                     }],
