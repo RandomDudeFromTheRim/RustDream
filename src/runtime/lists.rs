@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::state::*;
+use super::{list_rows::ListRows, state::*};
 
 /// A value's position in BYOND's tree order. Two keys are the same key exactly when
 /// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).
@@ -248,7 +248,7 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 
 /// Borrowed view of the VM's list storage, shared by `Frame` and `Vm`.
 pub(crate) struct Lists<'a> {
-    pub(crate) items: &'a RefCell<Vec<Vec<Val>>>,
+    pub(crate) items: &'a RefCell<ListRows>,
     pub(crate) assoc: &'a RefCell<AssocRows>,
     pub(crate) alists: &'a RefCell<HashSet<u32>>,
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
@@ -325,8 +325,7 @@ impl Lists<'_> {
         if self.is_dead(id) { return; }
         super::filters::forget_cached_list(id);
         self.assoc_only.borrow_mut().remove(&id);
-        let mut releases = self.items.borrow_mut().get_mut(id as usize)
-            .map(std::mem::take).unwrap_or_default();
+        let mut releases = self.items.borrow_mut().take(id as usize).unwrap_or_default();
         let assoc = self.assoc.borrow_mut().take(id as usize).unwrap_or_default();
         if counts {
             // The release stack is LIFO: native tree values go last-to-first,
@@ -363,8 +362,7 @@ impl Lists<'_> {
             for &item in &items {
                 super::refcount::track_add(item);
             }
-            lists.push(items);
-            (lists.len() - 1) as u32
+            lists.push(items) as u32
         };
         if alist {
             self.alists.borrow_mut().insert(id);
@@ -640,11 +638,10 @@ impl Lists<'_> {
     /// Empty a `/list` or `/alist`, items and values alike (`L.len = 0`).
     pub(crate) fn clear(&self, id: u32) {
         self.dirty(id);
-        if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
-            for &item in items.iter() {
+        if let Some(items) = self.items.borrow_mut().take(id as usize) {
+            for &item in &items {
                 super::refcount::track_remove(item);
             }
-            items.clear();
         }
         if let Some(assoc) = self.assoc.borrow_mut().take(id as usize) {
             for (key, value) in assoc.iter() {
@@ -744,7 +741,7 @@ impl Lists<'_> {
     }
     /// Register every stored list value in the counter table.
     pub(crate) fn track_all(&self) {
-        for items in self.items.borrow().iter() {
+        for items in self.items.borrow().iter_allocated() {
             for &item in items {
                 super::refcount::track_add(item);
             }

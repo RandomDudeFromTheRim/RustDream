@@ -2522,7 +2522,7 @@ fn run_world(host: &mut ReloadHost) {
     let mut global_var_entries = Vec::new();
     let objects: Rc<RefCell<Vec<ObjSlot>>> = Rc::new(RefCell::new(Vec::new()));
     let mut next_created = 1u32;
-    let lists_h: Rc<RefCell<Vec<Vec<Val>>>> = Rc::new(RefCell::new(Vec::new()));
+    let lists_h: Rc<RefCell<runtime::ListRows>> = Rc::new(RefCell::new(runtime::ListRows::default()));
     let assoc_h: Rc<RefCell<AssocRows>> = Rc::new(RefCell::default());
     let class_paths: Vec<String> = layout
         .as_ref()
@@ -2975,12 +2975,10 @@ fn run_world(host: &mut ReloadHost) {
                 }
                 // A compiled colour matrix reads as its 20-number list.
                 if let (Some(m), true) = (c.color_matrix, color_id != 0xFFFF) {
-                    let list_id = {
-                        let mut lists = lists_h.borrow_mut();
-                        let id = lists.len() as u32;
-                        lists.push(m.iter().map(|&v| Val::num(v)).collect());
-                        id
-                    };
+                    let list_id = lists_h
+                        .borrow_mut()
+                        .push(m.iter().map(|&v| Val::num(v)).collect())
+                        as u32;
                     map.insert(color_id, Val { tag: 0x28, data: list_id });
                 }
                 let f = c.flags64();
@@ -3089,12 +3087,7 @@ fn run_world(host: &mut ReloadHost) {
                     }
                 }
                 if !procs.is_empty() {
-                    let list_id = {
-                        let mut lists = lists_h.borrow_mut();
-                        let id = lists.len() as u32;
-                        lists.push(procs);
-                        id
-                    };
+                    let list_id = lists_h.borrow_mut().push(procs) as u32;
                     map.insert(verbs_id, Val { tag: 0x28, data: list_id });
                 }
             }
@@ -3720,9 +3713,8 @@ fn run_world(host: &mut ReloadHost) {
     let map_format = layout.as_ref().map_or(0, |l| l.map_format);
     // world.params is always a list in dd.exe (empty without launch parameters).
     let world_params = {
-        let mut lists = lists_h.borrow_mut();
-        lists.push(Vec::new());
-        Val { tag: 0x28, data: (lists.len() - 1) as u32 }
+        let id = lists_h.borrow_mut().push(Vec::new()) as u32;
+        Val { tag: 0x28, data: id }
     };
     // The DMB stores `world.mob` as an index into its mobtype table immediately
     // before the world header. TG's DMB leaves no populated world field for it,

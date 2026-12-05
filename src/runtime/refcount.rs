@@ -1533,7 +1533,7 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        for (id, items) in lists.iter().enumerate() {
+        for (id, items) in lists.iter_entries() {
             for (index, value) in items.iter().enumerate() {
                 if value.tag == target.tag && value.data == target.data {
                     eprintln!(
@@ -1544,14 +1544,14 @@ impl<'a> Vm<'a> {
                     );
                 }
             }
-            if let Some(tree) = assoc.get(id) {
-                for (key, value) in tree.iter() {
-                    if key.tag == target.tag && key.data == target.data {
-                        eprintln!("[refcount-holder] list id={id} count={} assoc-key", counts.list(id as u32));
-                    }
-                    if value.tag == target.tag && value.data == target.data {
-                        eprintln!("[refcount-holder] list id={id} count={} assoc-value", counts.list(id as u32));
-                    }
+        }
+        for (id, tree) in assoc.iter() {
+            for (key, value) in tree.iter() {
+                if key.tag == target.tag && key.data == target.data {
+                    eprintln!("[refcount-holder] list id={id} count={} assoc-key", counts.list(id as u32));
+                }
+                if value.tag == target.tag && value.data == target.data {
+                    eprintln!("[refcount-holder] list id={id} count={} assoc-value", counts.list(id as u32));
                 }
             }
         }
@@ -2596,7 +2596,7 @@ mod tests {
             fn drop(&mut self) { ACTIVE_COUNTS.with(|active| *active.borrow_mut() = self.0); }
         }
         let _restore = Restore(ACTIVE_COUNTS.with(|active| active.replace(Some(&counts))));
-        let items = RefCell::new(Vec::new());
+        let items = RefCell::new(super::super::ListRows::default());
         let assoc = RefCell::new(AssocRows::default());
         let alists = RefCell::new(std::collections::HashSet::new());
         let dead = RefCell::new(Vec::new());
@@ -2616,7 +2616,8 @@ mod tests {
             assert!(counts.borrow().is_pinned(survivor));
             assert!(counts.borrow().pinned.capacity() <= 1024);
             assert_eq!(items.borrow().len(), 1 + (batch + 1) * 10_000);
-            assert!(items.borrow().iter().skip(1).all(|list| list.capacity() == 0));
+            assert_eq!(items.borrow().live_rows(), 1);
+            assert!((1..items.borrow().len()).all(|id| items.borrow().get(id).unwrap().is_empty()));
         }
         assert_eq!(lists.items(survivor)[0].as_f32(), 42.0);
     }

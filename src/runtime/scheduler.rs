@@ -624,18 +624,19 @@ impl<'a> Vm<'a> {
                 let (allocated, unused) = object.fields.heap_storage_bytes();
                 (fields + object.fields.len(), heap + allocated, spare + unused)
             });
-        let (lists, list_items, list_bytes, dead_lists) = {
+        let (lists, list_live_rows, list_items, list_header_bytes, list_bytes, dead_lists) = {
             let lists = self.dmlists.borrow();
             let dead = self.world.dead_lists.borrow();
-            let mut items = 0;
-            let mut bytes = lists.capacity() * size_of::<Vec<Val>>();
-            let mut killed = 0;
-            for (id, list) in lists.iter().enumerate() {
-                items += list.len();
-                bytes += list.capacity() * size_of::<Val>();
-                killed += usize::from(dead.get(id / 64).is_some_and(|word| word >> (id % 64) & 1 != 0));
-            }
-            (lists.len(), items, bytes, killed)
+            let items = lists.iter_allocated().map(Vec::len).sum::<usize>();
+            let killed = dead.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+            (
+                lists.len(),
+                lists.live_rows(),
+                items,
+                lists.header_bytes(),
+                lists.storage_bytes(),
+                killed,
+            )
         };
         let assoc = self.assoc.borrow().len();
         let dyn_strings = self.dyn_strings.borrow().len();
@@ -681,7 +682,8 @@ impl<'a> Vm<'a> {
             "object_slots": objects, "live_objects": objects - dead_objects, "dead_objects": dead_objects,
             "object_table_bytes": self.objects.borrow().capacity() * size_of::<ObjSlot>(),
             "object_field_heap_bytes": field_heap, "object_field_spare_bytes": field_spare,
-            "list_slots": lists, "dead_lists": dead_lists, "list_storage_bytes": list_bytes,
+            "list_slots": lists, "list_live_rows": list_live_rows, "dead_lists": dead_lists,
+            "list_header_bytes": list_header_bytes, "list_storage_bytes": list_bytes,
             "assoc_entries": self.assoc.borrow().iter().map(|(_, tree)| tree.len()).sum::<usize>(),
             "assoc_header_bytes": self.assoc.borrow().header_bytes(),
             "dynamic_string_bytes": self.dyn_strings.borrow().iter().map(|s| s.capacity()).sum::<usize>(),

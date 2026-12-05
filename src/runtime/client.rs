@@ -116,12 +116,10 @@ impl<'a> Vm<'a> {
             let items = self.dmlists.borrow().get(verbs.data as usize).cloned().unwrap_or_default();
             let id = {
                 let mut lists = self.dmlists.borrow_mut();
-                let id = lists.len() as u32;
                 for &item in &items {
                     super::refcount::track_add(item);
                 }
-                lists.push(items);
-                id
+                lists.push(items) as u32
             };
             super::refcount::candidate(Val { tag: 0x28, data: id });
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
@@ -130,12 +128,7 @@ impl<'a> Vm<'a> {
             if self.field_by_name(client, name).is_some_and(|v| v.tag != 0x00) {
                 continue;
             }
-            let id = {
-                let mut lists = self.dmlists.borrow_mut();
-                let id = lists.len() as u32;
-                lists.push(Vec::new());
-                id
-            };
+            let id = self.dmlists.borrow_mut().push(Vec::new()) as u32;
             super::refcount::candidate(Val { tag: 0x28, data: id });
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
         }

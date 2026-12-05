@@ -561,7 +561,7 @@ pub(crate) struct Frame {
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
-    pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
+    pub(crate) dmlists: Rc<RefCell<super::ListRows>>,
     pub(crate) assoc: Rc<RefCell<AssocRows>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
@@ -963,12 +963,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
             }
         }
     }
-    let id = {
-        let mut lists = f.dmlists.borrow_mut();
-        let id = lists.len() as u32;
-        lists.push(keys);
-        id
-    };
+    let id = f.dmlists.borrow_mut().push(keys) as u32;
     super::refcount::candidate(Val { tag: 0x28, data: id });
     f.vars_proxies.borrow_mut().insert(id, proxy);
     let list = Val { tag: 0x28, data: id };
@@ -1783,11 +1778,12 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 let old = f.dmlists.borrow().get(id as usize).and_then(|args| args.get(n)).copied();
                 super::refcount::track_replace(old, Some(val));
                 let mut lists = f.dmlists.borrow_mut();
-                let args = &mut lists[id as usize];
-                if n >= args.len() {
-                    args.resize(n + 1, Val::null());
+                if let Some(args) = lists.get_mut(id as usize) {
+                    if n >= args.len() {
+                        args.resize(n + 1, Val::null());
+                    }
+                    args[n] = val;
                 }
-                args[n] = val;
             } else if n < f.args.len() {
                 let old = f.args[n];
                 super::refcount::candidate(old);
@@ -2568,7 +2564,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
-    pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
+    pub(crate) dmlists: Rc<RefCell<super::ListRows>>,
     pub(crate) assoc: Rc<RefCell<AssocRows>>,
     pub(crate) strings: &'a [String],
     pub(crate) strings_rc: Rc<Vec<String>>,
@@ -3013,8 +3009,7 @@ impl Frame {
             for &item in &items {
                 super::refcount::track_add(item);
             }
-            ls.push(items);
-            (ls.len() - 1) as u32
+            ls.push(items) as u32
         };
         super::refcount::candidate(Val { tag: 0x28, data: id });
         if assoc_only {

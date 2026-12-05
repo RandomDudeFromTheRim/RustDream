@@ -1579,7 +1579,9 @@ impl<'a> Vm<'a> {
                 let b = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0) as usize;
                 f.lists().dirty(id);
                 let mut ls = f.dmlists.borrow_mut();
-                let list = &mut ls[id as usize];
+                let Some(list) = ls.get_mut(id as usize) else {
+                    return Err("list index out of bounds".into());
+                };
                 if a < 1 || b < 1 || a > list.len() || b > list.len() {
                     return Err("list index out of bounds".into());
                 }
