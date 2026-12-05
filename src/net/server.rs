@@ -41,6 +41,62 @@ const RES_CHUNK: usize = 512 * 1024;
 /// 101e4d00, 101d5b40). The client re-evaluates the cached appearances without
 /// a movement or a full viewport resend.
 const EMPTY_TABLE_BODY: [u8; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+// Small batches are faster with the short-circuiting linear scan.
+const INDEX_IMAGE_UPDATES_AT: usize = 32;
+type ImageUpdateFrames = HashMap<u64, Vec<(u64, WireImage)>>;
+type ImageSlots = HashMap<u32, Vec<(u64, usize)>>;
+
+/// Index only images updated in this batch. The held vectors keep their length
+/// and order while snapshots are recorded; only the records at these slots change.
+fn animate_image_slots(
+    held: &HashMap<u64, super::images::Held>,
+    images: impl Iterator<Item = u32>,
+) -> ImageSlots {
+    let mut slots: ImageSlots = images.map(|image| (image, Vec::new())).collect();
+    if slots.is_empty() {
+        return slots;
+    }
+    for (&conn, held) in held {
+        for (index, image) in held.images.iter().enumerate() {
+            if let Some(owners) = slots.get_mut(&image.object) {
+                // Preserve the old first-match lookup, even for a duplicate.
+                if owners.last().is_none_or(|&(owner, _)| owner != conn) {
+                    owners.push((conn, index));
+                }
+            }
+        }
+    }
+    slots
+}
+
+fn apply_animate_image_update(
+    held: &mut HashMap<u64, super::images::Held>,
+    slots: Option<&ImageSlots>,
+    call_id: u64,
+    record: WireImage,
+    frames: &mut ImageUpdateFrames,
+) {
+    let mut update = |conn, slot: &mut WireImage| {
+        *slot = record.clone();
+        frames.entry(call_id).or_default().push((conn, record.clone()));
+    };
+    if let Some(slots) = slots {
+        if let Some(owners) = slots.get(&record.object) {
+            for &(conn, index) in owners {
+                let slot = &mut held.get_mut(&conn).expect("indexed image connection").images[index];
+                debug_assert_eq!(slot.object, record.object);
+                update(conn, slot);
+            }
+        }
+    } else {
+        for (&conn, held) in held {
+            if let Some(slot) = held.images.iter_mut().find(|image| image.object == record.object) {
+                update(conn, slot);
+            }
+        }
+    }
+}
+
 /// One `0x00f0` to send: the steps recorded by one animate() call, or the whole
 /// list when a client starts holding an animated object. `continued` is DD's
 /// `is_chain`, so a continued call writes chain byte 0.
@@ -3179,6 +3235,7 @@ impl Server {
             .filter_map(|c| c.vm_client.map(|client| (client, c.conn_id)))
             .collect();
         let mut dirty = HashSet::new();
+        let mut updated = Vec::new();
         for event in plain.iter().chain(animate.iter()) {
             match event {
                 ImageEvent::Add { client, .. } | ImageEvent::Remove { client, .. } => {
@@ -3187,10 +3244,24 @@ impl Server {
                     }
                 }
                 ImageEvent::Update { image, .. } => {
-                    for (conn, held) in &self.images.held {
-                        if held.images.iter().any(|wire| wire.object == *image) {
-                            dirty.insert(*conn);
-                        }
+                    updated.push(*image);
+                }
+            }
+        }
+        // This runs before plain image events are replayed. Do not use the
+        // post-replay slot index, which might see different memberships.
+        if updated.len() >= INDEX_IMAGE_UPDATES_AT {
+            let updated: HashSet<_> = updated.into_iter().collect();
+            for (&conn, held) in &self.images.held {
+                if !dirty.contains(&conn) && held.images.iter().any(|wire| updated.contains(&wire.object)) {
+                    dirty.insert(conn);
+                }
+            }
+        } else {
+            for image in updated {
+                for (&conn, held) in &self.images.held {
+                    if held.images.iter().any(|wire| wire.object == image) {
+                        dirty.insert(conn);
                     }
                 }
             }
@@ -3221,21 +3292,24 @@ impl Server {
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         events: Vec<crate::runtime::ImageEvent>,
-    ) -> HashMap<u64, Vec<(u64, super::images::WireImage)>> {
+    ) -> ImageUpdateFrames {
         use crate::runtime::ImageEvent;
         let mut frames = HashMap::new();
         let Some(world) = self.world.as_mut() else { return frames };
+        let slots = (events.len() >= INDEX_IMAGE_UPDATES_AT).then(|| animate_image_slots(
+            &self.images.held,
+            events.iter().filter_map(|event| match event {
+                ImageEvent::Update { image, .. } => Some(*image),
+                _ => None,
+            }),
+        ));
         let mut recycled = Vec::new();
         for event in events {
             let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
             let Some(record) = self.images.record_update(
                 vm, resources, world, image, &fields, &mut recycled,
             ) else { continue };
-            for (conn, held) in self.images.held.iter_mut() {
-                let Some(slot) = held.images.iter_mut().find(|i| i.object == image) else { continue };
-                *slot = record.clone();
-                frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
-            }
+            apply_animate_image_update(&mut self.images.held, slots.as_ref(), call_id, record, &mut frames);
         }
         for appid in recycled {
             self.invalidate_appid(appid);
@@ -6515,6 +6589,49 @@ mod tests {
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
                 Err(e) => panic!("handshake read failed: {e}"),
             }
+        }
+    }
+
+    #[test]
+    fn indexed_animate_image_updates_match_the_direct_scan() {
+        fn image(object: u32, appid: u32) -> WireImage {
+            WireImage {
+                object, image_id: object + 100, appid, loc_kind: 1, loc_id: 2,
+                vis: vec![(3, appid)],
+            }
+        }
+        let originals = [
+            (17, vec![image(8, 1), image(5, 2), image(5, 3)]),
+            (42, vec![image(5, 4), image(12, 5)]),
+            (80, vec![image(11, 6)]),
+        ];
+        let writes = [(3, 5, 51), (3, 8, 52), (4, 5, 53), (4, 99, 54), (5, 12, 55)];
+        let mut held = HashMap::new();
+        for (conn, images) in &originals {
+            held.entry(*conn).or_insert_with(super::super::images::Held::default).images = images.clone();
+        }
+        let mut direct = HashMap::new();
+        for (call, object, appid) in writes {
+            apply_animate_image_update(&mut held, None, call, image(object, appid), &mut direct);
+        }
+        let expected: HashMap<_, _> = held.iter()
+            .map(|(&conn, state)| (conn, state.images.clone())).collect();
+        for (conn, images) in originals {
+            held.get_mut(&conn).unwrap().images = images;
+        }
+
+        let slots = animate_image_slots(&held, writes.iter().map(|&(_, object, _)| object));
+        let mut indexed = HashMap::new();
+        for (call, object, appid) in writes {
+            apply_animate_image_update(&mut held, Some(&slots), call, image(object, appid), &mut indexed);
+        }
+        assert_eq!(indexed, direct);
+        assert_eq!(indexed[&3].len(), 3); // Two holders of image 5, one of image 8.
+        assert_eq!(indexed[&4].len(), 2); // Image 99 is never sent.
+        assert_eq!(indexed[&3][0].1.appid, 51); // The earlier look survives in its own frame.
+        assert_eq!(held[&17].images[2].appid, 3); // The duplicate slot is untouched.
+        for (conn, images) in expected {
+            assert_eq!(held[&conn].images, images);
         }
     }
 
