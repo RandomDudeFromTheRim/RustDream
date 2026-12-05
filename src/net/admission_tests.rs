@@ -1,6 +1,56 @@
 use super::*;
 use crate::net::frame::encode_c2s;
 
+#[test]
+fn incomplete_frame_pressure_releases_capacity_for_other_clients() {
+    let mut server = server(super::super::limits::NetLimits {
+        total_buffer_bytes: 96,
+        ..Default::default()
+    });
+    let mut peers = Vec::new();
+    for _ in 0..4 {
+        peers.push(active(&mut server));
+    }
+    for client in &mut server.clients[..3] {
+        client.phase = Phase::ServerTopic;
+        let mut partial = vec![0, 0, 0, 0xa0, 0, 6, 0, 0x81, 0, 0, 0, 80];
+        partial.resize(32, 0);
+        client.reader.feed(&partial);
+    }
+    peers[3]
+        .write_all(&encode_c2s(0, C2S_TOPIC, b"ok", 123).unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.topics.is_empty() {
+        server.poll(Duration::ZERO).unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "receive capacity did not recover"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(server.clients.len(), 3);
+    assert_eq!(server.topics[0].href, "ok");
+}
+
+#[test]
+fn full_receive_budget_with_complete_frames_does_not_evict_links() {
+    let mut server = server(super::super::limits::NetLimits {
+        total_buffer_bytes: 16,
+        ..Default::default()
+    });
+    let _a = active(&mut server);
+    let _b = active(&mut server);
+    for client in &mut server.clients {
+        let packet = encode_c2s(0, C2S_TOPIC, b"a", 123).unwrap();
+        assert_eq!(packet.len(), 8);
+        client.reader.feed(&packet);
+    }
+    server.poll(Duration::ZERO).unwrap();
+    assert_eq!(server.clients.len(), 2);
+    assert_eq!(server.topics.len(), 2);
+}
+
 fn server(limits: super::super::limits::NetLimits) -> Server {
     Server::bind(ServerConfig {
         listen: "127.0.0.1:0".parse().unwrap(),

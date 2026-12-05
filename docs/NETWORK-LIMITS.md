@@ -40,3 +40,9 @@ the entire process heap. Output caps exclude retained resource-transfer payloads
 Per-tick VM command budgets, transfer expiry/retention budgets and request-specific
 appearance/resource work quotas remain separate follow-up work. These protections
 do not establish complete denial-of-service resistance.
+
+When the shared receive cap is full and every buffered holder has an incomplete
+frame, one holder is closed to recover capacity. Non-active links are preferred,
+then the largest buffer and oldest connection. Complete/invalid frames instead
+progress through ordinary dispatch/teardown. This also breaks pressure deadlocks
+that would otherwise prevent reading EOF. Recovery diagnostics are rate-limited.

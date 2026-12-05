@@ -4970,7 +4970,37 @@ impl Server {
         let mut closed = Vec::new();
         let buffered = self.clients.iter().fold(0usize, |n, c| n.saturating_add(c.reader.inner.buffered()));
         let mut global_room = self.config.limits.total_buffer_bytes.saturating_sub(buffered);
+        if global_room == 0 {
+            let incomplete = |client: &Client| {
+                let bytes = &client.reader.inner.buf[client.reader.inner.pos..];
+                let prefix = if client.reader.mode == C2sMode::Sequenced { 2 } else { 0 };
+                match bytes.get(prefix..).map(super::frame::peek_frame_header) {
+                    None | Some(Ok(None)) => true,
+                    Some(Ok(Some((_, header, payload)))) => bytes.len() < prefix + header + payload,
+                    Some(Err(_)) => false,
+                }
+            };
+            // Complete or invalid frames can release capacity through ordinary
+            // dispatch/teardown. Only evict when no buffered holder can progress.
+            if self.clients.iter().filter(|c| c.reader.inner.buffered() != 0).all(incomplete) {
+                let victim = self.clients.iter().enumerate()
+                    .filter(|(_, c)| c.reader.inner.buffered() != 0)
+                    .max_by_key(|(_, c)| (c.phase != Phase::Active, c.reader.inner.buffered(), std::cmp::Reverse(c.conn_id)))
+                    .map(|(i, _)| i);
+                if let Some(i) = victim {
+                    let client = &mut self.clients[i];
+                    global_room = client.reader.inner.buffered();
+                    client.reader = C2sFrameReader::new();
+                    let _ = client.stream.shutdown(std::net::Shutdown::Both);
+                    closed.push(i);
+                    if let Some(suppressed) = self.admission.log_due(Instant::now()) {
+                        eprintln!("[net] ending connection {} to recover receive capacity from incomplete frames ({suppressed} similar messages suppressed)", client.conn_id);
+                    }
+                }
+            }
+        }
         for i in 0..self.clients.len() {
+            if closed.contains(&i) { continue; }
             let limits = &self.config.limits;
             let client = &mut self.clients[i];
             let mut budget = limits.read_bytes_per_poll;

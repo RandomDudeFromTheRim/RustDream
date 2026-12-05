@@ -1,5 +1,14 @@
 # Runtime status (START HERE)
 
+## Receive-capacity recovery, 2026-12-05
+
+PR #11 review identified a shared-cap deadlock: incomplete frames could consume
+all receive room, preventing completion and EOF detection. The pressure policy
+now closes one incomplete holder only when all buffered holders are incomplete;
+non-active links are preferred. Regression checks cover recovery for another
+client and non-eviction of complete frames. Release network suite: **232 PASS**.
+
+
 ## Fork network hardening extraction, 2026-12-05
 
 The synthetic parser corpus from `voidcrew-engine` `0774984` exposed a real
