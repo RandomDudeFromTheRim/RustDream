@@ -121,7 +121,7 @@ fn load_server_resources(
     let mut seen: HashSet<u32> = HashSet::new();
     let mut push = |id: u32, kind: u8, name: String, data: Vec<u8>| {
         if seen.insert(id) {
-            out.push(net::server::ResourceFile { id, kind, name, data: data.into() });
+            out.push(net::server::ResourceFile::with_id_kind(id, kind, name, data));
         }
     };
     let mut push_key = |key: (u32, u8)| {

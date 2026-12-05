@@ -1,5 +1,8 @@
 //! Wire framing (see Fugue net/frame.cpp).
 
+use std::collections::VecDeque;
+use std::time::Instant;
+
 use super::bytes::{be16, be32, Writer};
 
 pub const K_EXT_TYPE: u16 = 0x00a0;
@@ -111,6 +114,9 @@ pub struct FrameReader {
     /// Optional cap on a frame's declared payload length. Checked against the
     /// header before buffering or waiting for the body.
     pub max_payload: Option<usize>,
+    fed_bytes: u64,
+    consumed_bytes: u64,
+    arrivals: VecDeque<(u64, Instant)>,
 }
 
 impl FrameReader {
@@ -121,24 +127,53 @@ impl FrameReader {
         self.max_payload = max_payload;
     }
     pub fn feed(&mut self, chunk: &[u8]) {
+        self.feed_at(chunk, Instant::now());
+    }
+    pub fn feed_at(&mut self, chunk: &[u8], at: Instant) {
         // Compact consumed bytes when the unread tail is small relative to the buffer.
         if self.pos > 0 && self.pos * 2 >= self.buf.len() {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
         self.buf.extend_from_slice(chunk);
+        if !chunk.is_empty() {
+            self.fed_bytes = self.fed_bytes.saturating_add(chunk.len() as u64);
+            if let Some((upto, prev)) = self.arrivals.back_mut()
+                && *prev == at
+            {
+                *upto = self.fed_bytes;
+            } else {
+                self.arrivals.push_back((self.fed_bytes, at));
+            }
+        }
+    }
+    fn take_arrival(&mut self, used: usize) -> Instant {
+        let end = self.consumed_bytes.saturating_add(used as u64);
+        self.consumed_bytes = end;
+        while self.arrivals.front().is_some_and(|&(upto, _)| upto < end) {
+            self.arrivals.pop_front();
+        }
+        let at = self.arrivals.front().map_or_else(Instant::now, |&(_, at)| at);
+        if self.arrivals.front().is_some_and(|&(upto, _)| upto == end) {
+            self.arrivals.pop_front();
+        }
+        at
     }
     pub fn buffered(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
     pub fn next(&mut self) -> Result<Option<Frame>, String> {
+        Ok(self.next_with_time()?.map(|(f, _)| f))
+    }
+    pub fn next_with_time(&mut self) -> Result<Option<(Frame, Instant)>, String> {
         if self.error.is_some() {
             return Err(self.error.clone().unwrap_or_default());
         }
         match parse_frame_with_limit(&self.buf[self.pos..], self.max_payload) {
             Ok(Some((f, used))) => {
                 self.pos += used;
-                Ok(Some(f))
+                let at = self.take_arrival(used);
+                Ok(Some((f, at)))
             }
             Ok(None) => Ok(None),
             Err(e) => {
@@ -175,14 +210,24 @@ impl C2sFrameReader {
     pub fn set_max_payload(&mut self, max_payload: Option<usize>) {
         self.inner.set_max_payload(max_payload);
     }
+    #[cfg(test)]
     pub fn feed(&mut self, chunk: &[u8]) {
         self.inner.feed(chunk);
     }
+    pub fn feed_at(&mut self, chunk: &[u8], at: Instant) {
+        self.inner.feed_at(chunk, at);
+    }
     /// Returns `(seq, frame)`; `seq` is 0 for the unsequenced first handshake.
     /// `frame.payload` is still ciphered (under K_login after the handshake).
+    #[cfg(test)]
     pub fn next(&mut self) -> Result<Option<(u16, Frame)>, String> {
+        Ok(self.next_with_time()?.map(|(seq, f, _)| (seq, f)))
+    }
+    /// Returns `(seq, frame, arrived_at)`, where `arrived_at` is the timestamp
+    /// of the socket chunk that completed `frame`.
+    pub fn next_with_time(&mut self) -> Result<Option<(u16, Frame, Instant)>, String> {
         if self.mode == C2sMode::Initial {
-            return Ok(self.inner.next()?.map(|f| (0u16, f)));
+            return Ok(self.inner.next_with_time()?.map(|(f, at)| (0u16, f, at)));
         }
         if self.inner.error.is_some() {
             return Err(self.inner.error.clone().unwrap_or_default());
@@ -195,7 +240,8 @@ impl C2sFrameReader {
         match parse_frame_with_limit(&self.inner.buf[start + 2..], self.inner.max_payload) {
             Ok(Some((f, used))) => {
                 self.inner.pos = start + 2 + used;
-                Ok(Some((seq, f)))
+                let at = self.inner.take_arrival(2 + used);
+                Ok(Some((seq, f, at)))
             }
             Ok(None) => Ok(None),
             Err(e) => {
@@ -290,5 +336,26 @@ mod tests {
                 assert_eq!(reader.next().unwrap_err(), error);
             }
         }
+    }
+
+    #[test]
+    fn buffered_frames_retain_distinct_arrival_timestamps() {
+        let mut reader = C2sFrameReader::new();
+        reader.set_mode(C2sMode::Sequenced);
+        let f1 = encode_c2s(1, 0x0016, b"one", 0).unwrap();
+        let f2 = encode_c2s(2, 0x0016, b"two", 0).unwrap();
+        let t1 = Instant::now();
+        let t2 = t1 + std::time::Duration::from_millis(50);
+        reader.feed_at(&f1, t1);
+        reader.feed_at(&f2[..3], t1);
+        reader.feed_at(&f2[3..], t2);
+
+        let (s1, _, at1) = reader.next_with_time().unwrap().unwrap();
+        let (s2, _, at2) = reader.next_with_time().unwrap().unwrap();
+        assert_eq!(s1, 1);
+        assert_eq!(s2, 2);
+        assert_eq!(at1, t1);
+        assert_eq!(at2, t2);
+        assert!(reader.next_with_time().unwrap().is_none());
     }
 }

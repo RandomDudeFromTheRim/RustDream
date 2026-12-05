@@ -2,7 +2,7 @@
 //! client socket (all non-blocking), so no locks are needed and the VM on the
 //! main thread can drive it between polls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 #[cfg(test)]
@@ -21,7 +21,9 @@ use super::handshake::{login_key, make_reply_plain, Handshake, nonce_for_key, se
 use super::images::WireImage;
 use super::listener::WorldListener;
 use super::messages::*;
-use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bundle, BundleFile};
+use super::resource::{make_bundle_offer, make_data, BundleStream, SharedBundleFile};
+#[cfg(test)]
+use super::resource::{build_bundle, BundleFile};
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
@@ -352,12 +354,26 @@ pub struct ResourceFile {
     pub kind: u8,
     /// Shared: a run-time icon's bytes are the icon store's own.
     pub data: Arc<[u8]>,
+    pub data_crc: u32,
 }
 
 impl ResourceFile {
     pub fn new(name: &str, data: impl Into<Arc<[u8]>>) -> Self {
         let data = data.into();
-        Self { id: super::resource::res_id(&data), name: name.into(), kind: 0, data }
+        let id = super::resource::res_id(&data);
+        let data_crc = crc32fast::hash(&data);
+        Self { id, name: name.into(), kind: 0, data, data_crc }
+    }
+
+    pub fn with_id_kind(
+        id: u32,
+        kind: u8,
+        name: impl Into<String>,
+        data: impl Into<Arc<[u8]>>,
+    ) -> Self {
+        let data = data.into();
+        let data_crc = crc32fast::hash(&data);
+        Self { id, name: name.into(), kind, data, data_crc }
     }
 }
 
@@ -542,12 +558,90 @@ enum Phase {
     Active,
 }
 
+enum TransferPayload {
+    Owned(Arc<[u8]>),
+    Bundle(BundleStream),
+}
+
+impl TransferPayload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.len(),
+            Self::Bundle(bundle) => bundle.compressed_len(),
+        }
+    }
+
+    fn slice(&self, start: usize, end: usize) -> Vec<u8> {
+        match self {
+            Self::Owned(bytes) => bytes[start..end].to_vec(),
+            Self::Bundle(bundle) => bundle.read_range(start, end),
+        }
+    }
+}
+
 struct Transfer {
     total: u32,
-    payload: Vec<u8>,
+    payload: TransferPayload,
     /// Bytes per data packet: `RES_CHUNK` for load_rsc bundles,
     /// `FILE_PACKET` for whole-file pushes.
     chunk: usize,
+    /// Unsent bytes of pushed files (`Owned`), charged against
+    /// `Client::pushed_transfer_bytes` until pulled or expired.
+    held_file_bytes: usize,
+    /// Output stream offset after the latest queued offer or data packet.
+    write_end: u64,
+    /// Payload size of the most recently queued data packet (0 for unpulled offers).
+    last_packet_len: usize,
+    /// Bit `(pkt - 1)` is set once data packet `pkt` (`1..total`) has been dispatched.
+    sent_packets: Vec<u64>,
+    sent_count: u32,
+    last_activity: Instant,
+}
+
+impl Transfer {
+    fn new(
+        total: u32,
+        payload: TransferPayload,
+        chunk: usize,
+        held_file_bytes: usize,
+        now: Instant,
+    ) -> Self {
+        let data_packets = total.saturating_sub(1) as usize;
+        let words = data_packets.div_ceil(64);
+        Self {
+            total,
+            payload,
+            chunk,
+            held_file_bytes,
+            write_end: 0,
+            last_packet_len: 0,
+            sent_packets: vec![0u64; words],
+            sent_count: 0,
+            last_activity: now,
+        }
+    }
+
+    fn new_bundle(total: u32, bundle: BundleStream, now: Instant) -> Self {
+        Self::new(total, TransferPayload::Bundle(bundle), RES_CHUNK, 0, now)
+    }
+
+    fn new_file(total: u32, data: Arc<[u8]>, now: Instant) -> Self {
+        let held = data.len();
+        Self::new(total, TransferPayload::Owned(data), FILE_PACKET, held, now)
+    }
+
+    fn mark_packet_sent(&mut self, pkt: u32) -> bool {
+        let Some(idx) = pkt.checked_sub(1) else { return false };
+        let idx = idx as usize;
+        let Some(slot) = self.sent_packets.get_mut(idx / 64) else { return false };
+        let bit = 1u64 << (idx % 64);
+        if (*slot & bit) != 0 {
+            return false;
+        }
+        *slot |= bit;
+        self.sent_count = self.sent_count.saturating_add(1);
+        true
+    }
 }
 
 struct Client {
@@ -557,6 +651,7 @@ struct Client {
     reader: C2sFrameReader,
     read_eof: bool,
     out: Vec<u8>,
+    out_written: u64,
     max_out_bytes: usize,
     output_overflow: bool,
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
@@ -579,6 +674,9 @@ struct Client {
     /// this connection as incremental `0x000e` frames.
     res_listed: bool,
     transfers: HashMap<u32, Transfer>,
+    /// File push offers waiting for an active transfer slot: `(res_id, offer, transfer)`.
+    waiting_offers: VecDeque<(u32, Vec<u8>, Transfer)>,
+    pushed_transfer_bytes: usize,
     sent_refresh: bool,
     /// The world's initial `0x0037` has gone out. This can precede the world
     /// burst: a sleeping `/client/New` may set `client.fps` before its mob is
@@ -743,7 +841,8 @@ impl Client {
             reader: C2sFrameReader::new(),
             read_eof: false,
             out: Vec::new(),
-            max_out_bytes: super::limits::NetLimits::default().max_out_bytes,
+            out_written: 0,
+            max_out_bytes: crate::net::limits::NetLimits::default().max_out_bytes,
             output_overflow: false,
             pending_ui: Vec::new(),
             pending_ui_bytes: 0,
@@ -756,6 +855,8 @@ impl Client {
             res_sent: 0,
             res_listed: false,
             transfers: HashMap::new(),
+            waiting_offers: VecDeque::new(),
+            pushed_transfer_bytes: 0,
             sent_refresh: false,
             timing_sent: false,
             vm_bound: false,
@@ -1518,13 +1619,80 @@ impl Client {
 
     fn output_room(&mut self, additional: usize) -> bool {
         if self.output_overflow { return false; }
-        let queued = self.out.len().saturating_add(self.pending_ui_bytes).saturating_add(additional);
+        let queued = self
+            .out
+            .len()
+            .saturating_add(self.pending_ui_bytes)
+            .saturating_add(self.pushed_transfer_bytes)
+            .saturating_add(additional);
         if queued > self.max_out_bytes {
             self.output_overflow = true;
             eprintln!("[net] connection {} output queue limit exceeded ({queued} > {}); ending link", self.conn_id, self.max_out_bytes);
             return false;
         }
         true
+    }
+
+    fn out_queued_end(&self) -> u64 {
+        self.out_written.saturating_add(self.out.len() as u64)
+    }
+
+    fn release_transfer_bytes(&mut self, bytes: usize) {
+        self.pushed_transfer_bytes = self.pushed_transfer_bytes.saturating_sub(bytes);
+    }
+
+    fn insert_transfer(&mut self, rid: u32, mut transfer: Transfer) {
+        transfer.write_end = self.out_queued_end();
+        self.pushed_transfer_bytes = self
+            .pushed_transfer_bytes
+            .saturating_add(transfer.held_file_bytes);
+        if let Some(old) = self.transfers.insert(rid, transfer) {
+            self.release_transfer_bytes(old.held_file_bytes);
+        }
+    }
+
+    fn resume_offers(&mut self, max_active: usize) {
+        while self.transfers.len() < max_active {
+            let Some((rid, offer, mut transfer)) = self.waiting_offers.pop_front() else {
+                break;
+            };
+            self.release_transfer_bytes(offer.len());
+            self.send(S2C_RESOURCE, &offer);
+            if self.output_overflow {
+                self.release_transfer_bytes(transfer.held_file_bytes);
+                break;
+            }
+            transfer.write_end = self.out_queued_end();
+            transfer.last_activity = Instant::now();
+            // `transfer.held_file_bytes` was already accounted when deferred.
+            if let Some(old) = self.transfers.insert(rid, transfer) {
+                self.release_transfer_bytes(old.held_file_bytes);
+            }
+        }
+    }
+
+    fn expire_transfers(&mut self, now: Instant, timeout: Duration) -> usize {
+        if self.transfers.is_empty() {
+            return 0;
+        }
+        let mut expired = 0usize;
+        let mut freed = 0usize;
+        self.transfers.retain(|_, t| {
+            // Give slow links a 4 KiB/s transit allowance for the last dispatched
+            // packet on top of the idle timeout; unpulled offers use `timeout`.
+            let transit = Duration::from_secs(t.last_packet_len.div_ceil(4096) as u64);
+            if now.saturating_duration_since(t.last_activity) >= timeout.saturating_add(transit) {
+                expired += 1;
+                freed = freed.saturating_add(t.held_file_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        if freed > 0 {
+            self.release_transfer_bytes(freed);
+        }
+        expired
     }
 
     fn queue_output(&mut self, bytes: &[u8]) -> bool {
@@ -1537,15 +1705,23 @@ impl Client {
         if self.output_overflow {
             return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "output queue limit exceeded"));
         }
+        let before = self.out_written;
         while !self.out.is_empty() {
             match self.stream.write(&self.out) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
                 Ok(n) => {
                     self.out.drain(..n);
+                    self.out_written = self.out_written.saturating_add(n as u64);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
+            }
+        }
+        if self.out_written > before {
+            let now = Instant::now();
+            for t in self.transfers.values_mut().filter(|t| t.write_end > before) {
+                t.last_activity = now;
             }
         }
         Ok(())
@@ -1557,6 +1733,13 @@ impl Client {
 /// window's half-size `(view + 2)/2`, which is 4 for any view (byond-re
 /// ServerResizeClientMap 101caec0, 101e3f60).
 const CACHE_SLACK: u16 = 4;
+
+struct PendingLatency {
+    received: Instant,
+    kind: &'static str,
+    trace: Option<crate::input_trace::CommandTrace>,
+    target_written: Option<u64>,
+}
 
 pub struct Server {
     listener: WorldListener,
@@ -1634,7 +1817,7 @@ pub struct Server {
     vis_objects: HashMap<u32, WireObject>,
     vis_dirty: HashSet<u32>,
     /// Dispatched commands whose response flush has not happened yet.
-    pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
+    pending_latency: HashMap<u64, Vec<PendingLatency>>,
 }
 
 /// Connections survive reload; all world-scoped wire state is discarded.
@@ -2341,6 +2524,8 @@ impl Server {
         for client in &mut self.clients {
             client.send(0x001e, &[]);
             client.transfers.clear();
+            client.waiting_offers.clear();
+            client.pushed_transfer_bytes = 0;
         }
     }
 
@@ -2354,6 +2539,7 @@ impl Server {
             client.reader = old.reader;
             client.read_eof = old.read_eof;
             client.out = old.out;
+            client.out_written = old.out_written;
             client.max_out_bytes = old.max_out_bytes;
             client.output_overflow = old.output_overflow;
             client.display_key = old.display_key;
@@ -2563,7 +2749,55 @@ impl Server {
         kind: &'static str,
         trace: Option<crate::input_trace::CommandTrace>,
     ) {
-        self.pending_latency.entry(connection).or_default().push((received, kind, trace));
+        self.pending_latency.entry(connection).or_default().push(PendingLatency {
+            received,
+            kind,
+            trace,
+            target_written: None,
+        });
+    }
+
+    fn anchor_pending_latency(&mut self) {
+        if self.pending_latency.is_empty() {
+            return;
+        }
+        for client in &self.clients {
+            if let Some(entries) = self.pending_latency.get_mut(&client.conn_id) {
+                let end = client.out_queued_end();
+                for entry in entries {
+                    entry.target_written.get_or_insert(end);
+                }
+            }
+        }
+    }
+
+    fn complete_pending_latency(&mut self) {
+        if self.pending_latency.is_empty() {
+            return;
+        }
+        let written_by_conn: HashMap<u64, u64> = self
+            .clients
+            .iter()
+            .map(|c| (c.conn_id, c.out_written))
+            .collect();
+        self.pending_latency.retain(|conn_id, entries| {
+            let Some(&written) = written_by_conn.get(conn_id) else {
+                return false;
+            };
+            let mut remaining = Vec::new();
+            for entry in entries.drain(..) {
+                if entry.target_written.is_some_and(|target| written >= target) {
+                    crate::latency::record(entry.kind, entry.received.elapsed());
+                    if let Some(trace) = entry.trace {
+                        trace.record("flush_boundary", None, 0, None, None);
+                    }
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            *entries = remaining;
+            !entries.is_empty()
+        });
     }
 
     /// Verbs and arrow-key steps decoded since the previous poll, in the
@@ -4742,7 +4976,11 @@ impl Server {
     /// data packets as the client pulls them, like DD's FileSender.
     pub fn send_file(&mut self, targets: &[u32], res_id: u32, file_type: u8, name: &str, params: &str, data: Vec<u8>) {
         let offer = file_offer(res_id, data.len(), file_type, name, params);
+        let offer_framed = offer.len().saturating_add(if offer.len() + 1 > 65535 { 11 } else { 5 });
         let total = file_packet_count(data.len());
+        let data: Arc<[u8]> = data.into();
+        let max_active = self.config.limits.max_active_transfers;
+        let now = Instant::now();
         for c in &mut self.clients {
             if c.phase != Phase::Active {
                 continue;
@@ -4750,8 +4988,27 @@ impl Server {
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 continue;
             }
-            c.send(S2C_RESOURCE, &offer);
-            c.transfers.insert(res_id, Transfer { total, payload: data.clone(), chunk: FILE_PACKET });
+            let held_bytes = if total > 1 { data.len() } else { 0 };
+            if !c.output_room(offer_framed.saturating_add(held_bytes)) {
+                continue;
+            }
+            if total <= 1 {
+                c.send(S2C_RESOURCE, &offer);
+                continue;
+            }
+            let transfer = Transfer::new_file(total, Arc::clone(&data), now);
+            if c.transfers.len() < max_active || c.transfers.contains_key(&res_id) {
+                c.send(S2C_RESOURCE, &offer);
+                if !c.output_overflow {
+                    c.insert_transfer(res_id, transfer);
+                }
+            } else {
+                c.pushed_transfer_bytes = c
+                    .pushed_transfer_bytes
+                    .saturating_add(held_bytes)
+                    .saturating_add(offer.len());
+                c.waiting_offers.push_back((res_id, offer.clone(), transfer));
+            }
         }
     }
 
@@ -5091,11 +5348,12 @@ impl Server {
                 match client.stream.read(&mut buf[..take]) {
                     Ok(0) => { client.read_eof = true; break; }
                     Ok(n) => {
-                        client.last_input_at = Instant::now();
+                        let received_at = Instant::now();
+                        client.last_input_at = received_at;
                         if wire_log_enabled() && client.phase == Phase::Active {
                             eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
                         }
-                        client.reader.feed(&buf[..n]);
+                        client.reader.feed_at(&buf[..n], received_at);
                         budget -= n;
                         global_room -= n;
                         had_work = true;
@@ -5119,11 +5377,12 @@ impl Server {
                 } else { Some(self.config.limits.preadmit_frame_bytes.min(self.config.limits.buffer_bytes.min(self.config.limits.total_buffer_bytes).saturating_sub(12))) };
                 client.reader.set_max_payload(max_payload);
                 let before = client.reader.inner.buffered();
-                let item = client.reader.next();
+                let item = client.reader.next_with_time();
                 global_room = global_room.saturating_add(before - client.reader.inner.buffered());
                 match item {
-                    Ok(Some((seq, frame))) => {
+                    Ok(Some((seq, frame, arrived_at))) => {
                         had_work = true;
+                        self.clients[i].last_input_at = arrived_at;
                         if self.clients[i].output_overflow { closed.push(i); break; }
                         if let Err(error) = self.handle_frame(i, seq, frame) {
                             self.clients[i].log(format!("!! handle error: {error}"));
@@ -5209,6 +5468,31 @@ impl Server {
             self.send_world_burst(i);
         }
 
+        // 2d. Sweep idle resource transfers and promote deferred file offers so
+        //     any new offer flushes immediately below.
+        let max_active_transfers = self.config.limits.max_active_transfers;
+        let transfer_timeout = self.config.limits.transfer_timeout;
+        let mut expired_transfers = 0usize;
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            if closed.contains(&i) {
+                continue;
+            }
+            let expired = client.expire_transfers(now, transfer_timeout);
+            if expired > 0 {
+                expired_transfers += expired;
+                client.resume_offers(max_active_transfers);
+            }
+        }
+        if expired_transfers > 0 {
+            if let Some(suppressed) = self.admission.log_due(now) {
+                eprintln!(
+                    "[net] expired {expired_transfers} idle transfer(s) after {transfer_timeout:?} ({suppressed} similar messages suppressed)"
+                );
+            }
+        }
+
+        self.anchor_pending_latency();
+
         // 3. Keepalives and writes. A client that reached EOF may still have
         //    queued replies (for example the handshake answer); flush those too.
         let has_world = self.world.is_some();
@@ -5250,18 +5534,12 @@ impl Server {
             }
             self.lifecycle.last_input.remove(&c.conn_id);
             self.lifecycle.held.remove(&c.conn_id);
+            self.pending_latency.remove(&c.conn_id);
             self.fail_world_import(c.conn_id);
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
         }
 
-        if !self.pending_latency.is_empty() {
-            for (_, entries) in self.pending_latency.drain() {
-                for (received, kind, trace) in entries {
-                    crate::latency::record(kind, received.elapsed());
-                    if let Some(trace) = trace { trace.record("flush_boundary", None, 0, None, None); }
-                }
-            }
-        }
+        self.complete_pending_latency();
         crate::latency::maybe_report();
 
         if !had_work {
@@ -6062,7 +6340,24 @@ impl Server {
     /// for obj ids; Fugue `model/resync.h`): each id still in the scene gets
     /// its binding (`0x0009` / `0x0024`), the rest one "gone" frame
     /// (`0x006e` / `0x006f`) so the client frees them.
+    fn bounded_id_bytes<'a>(&mut self, idx: usize, what: &'static str, body: &'a [u8]) -> &'a [u8] {
+        let max_ids = self.config.limits.max_ids_per_message;
+        let count = body.len() / 4;
+        if count > max_ids {
+            if let Some(suppressed) = self.admission.log_due(Instant::now()) {
+                let addr = self.clients[idx].addr;
+                eprintln!(
+                    "[net] {addr} {what} carried {count} ids (limit {max_ids}); truncating ({suppressed} similar messages suppressed)"
+                );
+            }
+            &body[..max_ids.saturating_mul(4).min(body.len())]
+        } else {
+            body
+        }
+    }
+
     fn answer_poll(&mut self, idx: usize, table: Table, body: &[u8]) {
+        let body = self.bounded_id_bytes(idx, "ref poll", body);
         let Some(world) = self.world.as_ref() else { return };
         let c = &mut self.clients[idx];
         let mut gone = Vec::new();
@@ -6101,6 +6396,7 @@ impl Server {
     /// appearance (when not yet sent) and `0x0086 [area][appid]`; an unknown
     /// one `0x0087 [area]`.
     fn answer_area_query(&mut self, idx: usize, body: &[u8]) {
+        let body = self.bounded_id_bytes(idx, "area query", body);
         let world = self.world.as_ref();
         let c = &mut self.clients[idx];
         for id in body.chunks_exact(4).filter_map(le32) {
@@ -6120,6 +6416,7 @@ impl Server {
     /// c2s `0x000c` / `0x0023`: the client lacks these appearances; DD resends
     /// each one even if it was sent before.
     fn resend_appearances(&mut self, idx: usize, body: &[u8]) {
+        let body = self.bounded_id_bytes(idx, "appearance request", body);
         let Some(world) = self.world.as_ref() else { return };
         let c = &mut self.clients[idx];
         for appid in body.chunks_exact(4).filter_map(le32) {
@@ -6150,6 +6447,7 @@ impl Server {
                 }
             }
             C2S_VERB_REQUEST => {
+                let body = self.bounded_id_bytes(idx, "verb request", body);
                 let requested: Vec<u16> = body.chunks_exact(4)
                     .filter_map(le32)
                     .filter_map(|id| u16::try_from(id).ok())
@@ -6181,6 +6479,7 @@ impl Server {
             }
             C2S_APPEARANCE_DROPPED => {
                 // The client freed these; resend each the next time it is named.
+                let body = self.bounded_id_bytes(idx, "appearance drop", body);
                 let c = &mut self.clients[idx];
                 for appid in body.chunks_exact(4).filter_map(le32) {
                     c.sent_appids.remove(&appid);
@@ -6499,52 +6798,90 @@ impl Server {
         if ords.is_empty() {
             return;
         }
+        let max_active = self.config.limits.max_active_transfers;
+        if self.clients[idx].transfers.len() >= max_active {
+            if let Some(suppressed) = self.admission.log_due(Instant::now()) {
+                let addr = self.clients[idx].addr;
+                eprintln!(
+                    "[net] {addr} active transfer limit ({max_active}) reached; ignoring resource declaration ({suppressed} similar messages suppressed)"
+                );
+            }
+            return;
+        }
         let static_count = self.config.resources.len();
-        let files: Vec<BundleFile> = ords
+        let files: Vec<SharedBundleFile> = ords
             .iter()
             .filter_map(|&ord| {
                 self.config.resources.get(ord as usize)
                     .or_else(|| self.dynamic_resources.get(ord as usize - static_count))
             })
-            .map(|r| BundleFile { id: r.id, name: r.name.clone(), data: r.data.to_vec() })
+            .map(|r| SharedBundleFile {
+                id: r.id,
+                kind: r.kind,
+                name: r.name.clone(),
+                data: Arc::clone(&r.data),
+                data_crc: r.data_crc,
+            })
             .collect();
         if files.is_empty() {
             return;
         }
-        let payload = build_bundle(&files);
-        let total = 1 + ((payload.len() + RES_CHUNK - 1) / RES_CHUNK) as u32;
         let rid = files[0].id;
+        let bundle = BundleStream::new(files);
+        let plain_len = bundle.plain_len();
+        let compressed_len = bundle.compressed_len();
+        let total = 1 + compressed_len.div_ceil(RES_CHUNK) as u32;
+        let now = Instant::now();
         let c = &mut self.clients[idx];
         c.send(
             S2C_RESOURCE,
-            &make_bundle_offer(
-                rid,
-                total,
-                bundle_plain_size(&files) as u32,
-                payload.len() as u32,
-            ),
+            &make_bundle_offer(rid, total, plain_len as u32, compressed_len as u32),
         );
-        c.transfers.insert(rid, Transfer { total, payload, chunk: RES_CHUNK });
+        if !c.output_overflow {
+            c.insert_transfer(rid, Transfer::new_bundle(total, bundle, now));
+        }
     }
 
     fn answer_pull(&mut self, idx: usize, pull: &ResourcePull) {
+        let max_active = self.config.limits.max_active_transfers;
         let c = &mut self.clients[idx];
-        let Some(t) = c.transfers.get(&pull.rid) else { return };
-        let total = t.total;
-        let payload_len = t.payload.len();
-        if pull.next_pkt == 0 || pull.next_pkt >= total {
-            return;
-        }
         let pkt = pull.next_pkt;
-        let off = ((pkt - 1) as usize) * t.chunk;
-        let end = (off + t.chunk).min(payload_len);
-        if off >= payload_len {
-            return;
-        }
-        let body = make_data(pull.rid, pkt, total, off as u32, &t.payload[off..end]);
+        let (total, off, payload_chunk, release_held) = {
+            let Some(t) = c.transfers.get_mut(&pull.rid) else { return };
+            let total = t.total;
+            let payload_len = t.payload.len();
+            if pkt == 0 || pkt >= total {
+                return;
+            }
+            let off = ((pkt - 1) as usize) * t.chunk;
+            let end = (off + t.chunk).min(payload_len);
+            if off >= payload_len || !t.mark_packet_sent(pkt) {
+                return;
+            }
+            let chunk = t.payload.slice(off, end);
+            let release = chunk.len().min(t.held_file_bytes);
+            t.held_file_bytes -= release;
+            t.last_packet_len = chunk.len();
+            t.last_activity = Instant::now();
+            (total, off, chunk, release)
+        };
+        // Release the pulled slice from the pinned-file charge before queueing
+        // `body` so moving bytes into `out` never double-counts against `max_out_bytes`.
+        c.release_transfer_bytes(release_held);
+        let body = make_data(pull.rid, pkt, total, off as u32, &payload_chunk);
         c.send(S2C_RESOURCE, &body);
-        if pkt + 1 >= total {
-            c.transfers.remove(&pull.rid);
+        let write_end = c.out_queued_end();
+        let done = if let Some(t) = c.transfers.get_mut(&pull.rid) {
+            t.write_end = write_end;
+            t.sent_count >= total.saturating_sub(1)
+        } else {
+            false
+        };
+        if done {
+            if let Some(removed) = c.transfers.remove(&pull.rid) {
+                c.release_transfer_bytes(removed.held_file_bytes);
+            }
+            c.resume_offers(max_active);
         }
     }
 
@@ -7103,6 +7440,7 @@ mod tests {
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
         let mut server = Server::bind(config).unwrap();
         let (mut client, _peer) = loopback_client();
+        client.stream.set_nonblocking(true).unwrap();
         client.phase = Phase::Active;
         client.key = Some(123);
         server.clients.push(client);
@@ -8840,6 +9178,7 @@ mod tests {
 
         let expected = build_bundle(&[BundleFile {
             id: res.id,
+            kind: res.kind,
             name: res.name.clone(),
             data: data.clone(),
         }]);
@@ -8907,6 +9246,7 @@ mod tests {
             reassembled,
             build_bundle(&[BundleFile {
                 id: file.id,
+                kind: file.kind,
                 name: file.name.clone(),
                 data: dynamic_data,
             }])
@@ -8933,5 +9273,271 @@ mod tests {
         let named = recv_frame(&mut stream, &mut reader);
         assert_eq!(named.typ, S2C_BROWSE_RSC);
         assert_eq!(le32(&decrypt_body(&named.payload, key).unwrap()[..4]), Some(later_ordinal));
+    }
+
+    #[test]
+    fn bundle_stream_preserves_kind_and_shares_resource_backing() {
+        let data = vec![0x5au8; 4096];
+        let res = ResourceFile::with_id_kind(0x1122_3344, 3, "sprites.dmi", data.clone());
+        let expected_ptr = res.data.as_ptr();
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: vec![res.clone()],
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        client.read_until(S2C_CLIENT_READY);
+
+        client.send(&mut server, C2S_RESDECLARE, &0u32.to_le_bytes());
+        let transfer = server.clients[0].transfers.get(&res.id).expect("active bundle transfer");
+        match &transfer.payload {
+            TransferPayload::Bundle(stream) => assert_eq!(stream.file_ptrs(), vec![expected_ptr]),
+            TransferPayload::Owned(_) => panic!("expected BundleStream transfer"),
+        }
+
+        let offer = recv_frame(&mut client.stream, &mut client.reader);
+        assert_eq!(offer.typ, S2C_RESOURCE);
+        let offer_body = decrypt_body(&offer.payload, client.key).unwrap();
+        let total = le32(&offer_body[12..16]).unwrap();
+        assert!(total > 1);
+        let mut reassembled = Vec::new();
+        for pkt in 1..total {
+            client.send(&mut server, C2S_RESOURCE, &make_pull(res.id, pkt));
+            let frame = recv_frame(&mut client.stream, &mut client.reader);
+            let body = decrypt_body(&frame.payload, client.key).unwrap();
+            reassembled.extend_from_slice(&body[20..]);
+        }
+        let expected = build_bundle(&[BundleFile {
+            id: res.id,
+            kind: 3,
+            name: res.name,
+            data,
+        }]);
+        assert_eq!(reassembled, expected);
+    }
+
+    #[test]
+    fn duplicate_packet_pull_is_ignored_and_completion_promotes_waiting_offer() {
+        let mut limits = crate::net::limits::NetLimits::default();
+        limits.max_active_transfers = 1;
+        let manifest = ResourceFile::new("manifest.txt", vec![0x33u8; 128]);
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits,
+            resources: vec![manifest],
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        client.read_until(S2C_CLIENT_READY);
+
+        let rid_a = 0xaaaa_0001u32;
+        let rid_b = 0xbbbb_0002u32;
+        let data_a = vec![0x11u8; FILE_PACKET + 64];
+        let data_b = vec![0x22u8; 100];
+        let offer_b_len = file_offer(rid_b, data_b.len(), 0, "b.bin", "").len();
+        server.send_file(&[], rid_a, 0, "a.bin", "", data_a.clone());
+        server.send_file(&[], rid_b, 0, "b.bin", "", data_b.clone());
+        assert_eq!(server.clients[0].transfers.len(), 1);
+        assert_eq!(server.clients[0].waiting_offers.len(), 1);
+        assert_eq!(server.clients[0].pushed_transfer_bytes, data_a.len() + data_b.len() + offer_b_len);
+
+        server.poll(Duration::ZERO).unwrap();
+        let offer_a = recv_frame(&mut client.stream, &mut client.reader);
+        assert_eq!(offer_a.typ, S2C_RESOURCE);
+        assert_eq!(le32(&decrypt_body(&offer_a.payload, client.key).unwrap()[..4]), Some(rid_a));
+
+        // A bundle declaration while the single transfer slot is full is refused.
+        client.send(&mut server, C2S_RESDECLARE, &0u32.to_le_bytes());
+        assert_eq!(server.clients[0].transfers.len(), 1);
+        assert!(client.nothing_pending());
+
+        // Pull packet 1 of A, then repeat it: duplicate pull must not send again.
+        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_a, 1));
+        let pkt1 = recv_frame(&mut client.stream, &mut client.reader);
+        let body1 = decrypt_body(&pkt1.payload, client.key).unwrap();
+        assert_eq!(&body1[20..], &data_a[..FILE_PACKET]);
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 64 + data_b.len() + offer_b_len);
+        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_a, 1));
+        assert!(client.nothing_pending());
+
+        // Completing A promotes waiting offer B.
+        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_a, 2));
+        let pkt2 = recv_frame(&mut client.stream, &mut client.reader);
+        let body2 = decrypt_body(&pkt2.payload, client.key).unwrap();
+        assert_eq!(&body2[20..], &data_a[FILE_PACKET..]);
+        let offer_b = recv_frame(&mut client.stream, &mut client.reader);
+        let offer_b_body = decrypt_body(&offer_b.payload, client.key).unwrap();
+        assert_eq!(le32(&offer_b_body[..4]), Some(rid_b));
+        assert!(server.clients[0].waiting_offers.is_empty());
+        assert_eq!(server.clients[0].pushed_transfer_bytes, data_b.len());
+
+        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_b, 1));
+        let pkt_b = recv_frame(&mut client.stream, &mut client.reader);
+        assert_eq!(&decrypt_body(&pkt_b.payload, client.key).unwrap()[20..], &data_b[..]);
+        assert!(server.clients[0].transfers.is_empty());
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 0);
+    }
+
+    #[test]
+    fn expire_transfers_releases_pushed_bytes_and_honors_transit_allowance() {
+        let (mut client, _peer) = loopback_client();
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(50);
+        client.insert_transfer(1, Transfer::new_file(2, vec![0xaa; 200].into(), t0));
+        assert_eq!(client.pushed_transfer_bytes, 200);
+        assert_eq!(client.expire_transfers(t0 + Duration::from_millis(40), timeout), 0);
+        assert_eq!(client.expire_transfers(t0 + timeout, timeout), 1);
+        assert_eq!(client.pushed_transfer_bytes, 0);
+
+        let mut with_transit = Transfer::new_file(3, vec![0xbb; 512].into(), t0);
+        with_transit.last_packet_len = 8192; // 2s transit allowance at 4 KiB/s
+        client.insert_transfer(2, with_transit);
+        assert_eq!(client.expire_transfers(t0 + timeout + Duration::from_secs(1), timeout), 0);
+        assert_eq!(client.pushed_transfer_bytes, 512);
+        assert_eq!(client.expire_transfers(t0 + timeout + Duration::from_secs(2), timeout), 1);
+        assert_eq!(client.pushed_transfer_bytes, 0);
+
+        let mut limits = crate::net::limits::NetLimits::default();
+        limits.max_active_transfers = 1;
+        limits.transfer_timeout = Duration::from_millis(30);
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut mock = MockClient::login(&mut server, addr);
+        mock.read_until(S2C_STAT_PANEL);
+
+        server.send_file(&[], 0x101, 0, "stale.bin", "", vec![0x01; 100]);
+        server.send_file(&[], 0x102, 0, "next.bin", "", vec![0x02; 80]);
+        server.poll(Duration::ZERO).unwrap();
+        let first = recv_frame(&mut mock.stream, &mut mock.reader);
+        assert_eq!(le32(&decrypt_body(&first.payload, mock.key).unwrap()[..4]), Some(0x101));
+
+        std::thread::sleep(Duration::from_millis(45));
+        server.poll(Duration::ZERO).unwrap();
+        let second = recv_frame(&mut mock.stream, &mut mock.reader);
+        assert_eq!(le32(&decrypt_body(&second.payload, mock.key).unwrap()[..4]), Some(0x102));
+        assert!(!server.clients[0].transfers.contains_key(&0x101));
+        assert!(server.clients[0].transfers.contains_key(&0x102));
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 80);
+    }
+
+    #[test]
+    fn send_file_overflows_max_out_bytes_when_queue_cap_exceeded() {
+        let mut limits = crate::net::limits::NetLimits::default();
+        limits.max_out_bytes = 256;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut client, _peer) = loopback_client();
+        client.stream.set_nonblocking(true).unwrap();
+        client.phase = Phase::Active;
+        client.key = Some(123);
+        client.max_out_bytes = 256;
+        server.clients.push(client);
+
+        server.send_file(&[], 0x4242, 0, "huge.bin", "", vec![0x77; 512]);
+        assert!(server.clients[0].output_overflow);
+        assert!(server.clients[0].transfers.is_empty());
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.clients.is_empty());
+    }
+
+    #[test]
+    fn oversized_id_requests_are_capped_by_max_ids_per_message() {
+        let mut limits = crate::net::limits::NetLimits::default();
+        limits.max_ids_per_message = 2;
+        let mut verb_definitions = HashMap::new();
+        for id in 1u16..=5 {
+            verb_definitions.insert(id, id.to_le_bytes().to_vec());
+        }
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits,
+            verb_definitions,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        client.read_until(S2C_CLIENT_READY);
+
+        let mut ids = Vec::new();
+        for id in 1u32..=5 {
+            ids.extend_from_slice(&id.to_le_bytes());
+        }
+        client.send(&mut server, C2S_VERB_REQUEST, &ids);
+        client.send(&mut server, C2S_KEEPALIVE, &[]);
+        let verb_replies = client.read_until(S2C_KEEPALIVE);
+        let sent_verbs: Vec<&[u8]> = verb_replies
+            .iter()
+            .filter(|(typ, _)| *typ == 0x0011)
+            .map(|(_, body)| body.as_slice())
+            .collect();
+        assert_eq!(sent_verbs, vec![&1u16.to_le_bytes()[..], &2u16.to_le_bytes()[..]]);
+
+        for appid in 10u32..=14 {
+            server.clients[0].sent_appids.insert(appid);
+        }
+        let mut drop_ids = Vec::new();
+        for appid in 10u32..=14 {
+            drop_ids.extend_from_slice(&appid.to_le_bytes());
+        }
+        client.send(&mut server, C2S_APPEARANCE_DROPPED, &drop_ids);
+        assert!(!server.clients[0].sent_appids.contains(&10));
+        assert!(!server.clients[0].sent_appids.contains(&11));
+        for retained in 12u32..=14 {
+            assert!(server.clients[0].sent_appids.contains(&retained));
+        }
+
+        client.send(&mut server, C2S_AREA_QUERY, &drop_ids);
+        client.send(&mut server, C2S_KEEPALIVE, &[]);
+        let area_replies = client.read_until(S2C_KEEPALIVE);
+        let gone: Vec<Option<u32>> = area_replies
+            .iter()
+            .filter(|(typ, _)| *typ == S2C_AREA_GONE)
+            .map(|(_, body)| le32(body))
+            .collect();
+        assert_eq!(gone, vec![Some(10), Some(11)]);
+    }
+
+    #[test]
+    fn pending_latency_waits_for_partial_write_until_out_written_reaches_target() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let (mut client, _peer) = loopback_client();
+        client.stream.set_nonblocking(true).unwrap();
+        let conn_id = client.conn_id;
+        client.out = vec![1; 100];
+        client.out_written = 50;
+        server.clients.push(client);
+
+        server.note_command_dispatched(conn_id, Instant::now(), "move", None);
+        server.anchor_pending_latency();
+        assert_eq!(server.pending_latency[&conn_id][0].target_written, Some(150));
+
+        server.clients[0].out_written = 100;
+        server.complete_pending_latency();
+        assert_eq!(server.pending_latency.get(&conn_id).map(Vec::len), Some(1));
+
+        server.clients[0].out_written = 150;
+        server.complete_pending_latency();
+        assert!(server.pending_latency.is_empty());
+
+        server.note_command_dispatched(conn_id, Instant::now(), "verb", None);
+        server.clients[0].output_overflow = true;
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.clients.is_empty());
+        assert!(server.pending_latency.is_empty());
     }
 }

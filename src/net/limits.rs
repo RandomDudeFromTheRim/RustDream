@@ -22,6 +22,9 @@ pub struct NetLimits {
     pub read_bytes_per_poll: usize,
     pub frames_per_poll: usize,
     pub accepts_per_poll: usize,
+    pub max_active_transfers: usize,
+    pub transfer_timeout: Duration,
+    pub max_ids_per_message: usize,
     pub limit_loopback: bool,
 }
 
@@ -41,6 +44,9 @@ impl Default for NetLimits {
             read_bytes_per_poll: 256 * 1024,
             frames_per_poll: 64,
             accepts_per_poll: 64,
+            max_active_transfers: 64,
+            transfer_timeout: Duration::from_secs(60),
+            max_ids_per_message: 4096,
             limit_loopback: false,
         }
     }
@@ -65,6 +71,8 @@ impl NetLimits {
             ("--net-read-bytes-per-poll", &mut limits.read_bytes_per_poll),
             ("--net-frames-per-poll", &mut limits.frames_per_poll),
             ("--net-accepts-per-poll", &mut limits.accepts_per_poll),
+            ("--net-max-active-transfers", &mut limits.max_active_transfers),
+            ("--net-max-ids-per-message", &mut limits.max_ids_per_message),
         ] {
             if let Some(at) = args.iter().position(|arg| arg == flag) {
                 *value = args
@@ -74,16 +82,18 @@ impl NetLimits {
                     .ok_or_else(|| format!("{flag} requires a positive integer"))?;
             }
         }
-        if let Some(at) = args
-            .iter()
-            .position(|arg| arg == "--net-connect-window-seconds")
-        {
-            let seconds = args
-                .get(at + 1)
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&v| v > 0)
-                .ok_or("--net-connect-window-seconds requires a positive integer")?;
-            limits.connect_window = Duration::from_secs(seconds);
+        for (flag, target) in [
+            ("--net-connect-window-seconds", &mut limits.connect_window),
+            ("--net-transfer-timeout-secs", &mut limits.transfer_timeout),
+        ] {
+            if let Some(at) = args.iter().position(|arg| arg == flag) {
+                let seconds = args
+                    .get(at + 1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("{flag} requires a positive integer"))?;
+                *target = Duration::from_secs(seconds);
+            }
         }
         if limits.buffer_bytes <= 12 || limits.total_buffer_bytes <= 12 {
             return Err("receive buffer limits must exceed the 12-byte frame prefix/header".into());
@@ -256,11 +266,33 @@ mod tests {
             vec!["--net-max-connections"],
             vec!["--net-max-connections", "0"],
             vec!["--net-frames-per-poll", "--auto"],
+            vec!["--net-max-active-transfers", "0"],
+            vec!["--net-transfer-timeout-secs", "0"],
+            vec!["--net-max-ids-per-message"],
         ] {
             assert!(
                 NetLimits::from_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn transfer_and_id_limits_parse_cli_flags() {
+        let args: Vec<String> = [
+            "--net-max-active-transfers",
+            "12",
+            "--net-transfer-timeout-secs",
+            "15",
+            "--net-max-ids-per-message",
+            "1024",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let limits = NetLimits::from_args(&args).unwrap();
+        assert_eq!(limits.max_active_transfers, 12);
+        assert_eq!(limits.transfer_timeout, Duration::from_secs(15));
+        assert_eq!(limits.max_ids_per_message, 1024);
     }
 }
