@@ -308,10 +308,11 @@ fn watch_log(id: u32, action: &str, count: u32) {
 /// object fields, list vectors and assoc keys/values, contents membership,
 /// globals and frame slots. `refcount()` reads this table; it never walks the
 /// heap.
+mod counters;
 #[derive(Default)]
 pub(crate) struct RefCounts {
-    objects: Vec<u32>,
-    lists: Vec<u32>,
+    objects: counters::Counters,
+    lists: counters::Counters,
     /// Lists owned by native stores (interned appearances, vis indexes, wire
     /// snapshots) rather than a DM slot. They have no zero-transition to observe,
     /// so they are never collapsed.
@@ -411,32 +412,12 @@ impl RefCounts {
     pub(crate) fn take_builtin_views(&mut self, owner: u32) -> Vec<(u32, u32)> {
         self.builtin_views.remove(&owner).unwrap_or_default()
     }
-    fn grow_objects(&mut self, id: u32) {
-        if self.objects.len() <= id as usize {
-            self.objects.resize(id as usize + 1, 0);
-        }
-    }
-
-    fn grow_lists(&mut self, id: u32) {
-        if self.lists.len() <= id as usize {
-            self.lists.resize(id as usize + 1, 0);
-        }
-    }
-
     pub(crate) fn add(&mut self, value: Val) {
         let owner = self.owner_value(value);
         if owner != value { self.add(owner); }
         match value.tag {
-            0x29 => {
-                self.grow_objects(value.data);
-                self.objects[value.data as usize] =
-                    self.objects[value.data as usize].saturating_add(1);
-                watch_log(value.data, "add", self.objects[value.data as usize]);
-            }
-            0x28 if value.data != u32::MAX => {
-                self.grow_lists(value.data);
-                self.lists[value.data as usize] = self.lists[value.data as usize].saturating_add(1);
-            }
+            0x29 => { let count = self.objects.increment(value.data); watch_log(value.data, "add", count); }
+            0x28 if value.data != u32::MAX => { self.lists.increment(value.data); }
             _ => {}
         }
     }
@@ -444,41 +425,22 @@ impl RefCounts {
     pub(crate) fn remove(&mut self, value: Val) {
         let owner = self.owner_value(value);
         if owner != value { self.remove(owner); }
-        match value.tag {
-            0x29 => {
-                if let Some(count) = self.objects.get_mut(value.data as usize) {
-                    if *count == 0 && track_debug() && UNDERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                        eprintln!("[refcount-underflow] object id={} (already zero)", value.data);
-                    }
-                    *count = count.saturating_sub(1);
-                    watch_log(value.data, "remove", *count);
-                    if *count == 0 {
-                        self.queue(0x29, value.data, current_frame());
-                    }
-                }
-            }
-            0x28 if value.data != u32::MAX => {
-                if let Some(count) = self.lists.get_mut(value.data as usize) {
-                    if *count == 0 && track_debug() && UNDERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                        eprintln!("[refcount-underflow] list id={} (already zero)", value.data);
-                    }
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.queue(0x28, value.data, current_frame());
-                    }
-                }
-            }
-            _ => {}
+        let (count, present) = match value.tag {
+            0x29 => (self.objects.decrement(value.data), (value.data as usize) < self.objects.len()),
+            0x28 if value.data != u32::MAX => (self.lists.decrement(value.data), (value.data as usize) < self.lists.len()),
+            _ => return,
+        };
+        if !present { return; }
+        if count.is_none() && track_debug() && UNDERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+            eprintln!("[refcount-underflow] {} id={} (already zero)", if value.tag == 0x29 { "object" } else { "list" }, value.data);
         }
+        let count = count.unwrap_or(0);
+        if value.tag == 0x29 { watch_log(value.data, "remove", count); }
+        if count == 0 { self.queue(value.tag, value.data, current_frame()); }
     }
 
-    pub(crate) fn object(&self, id: u32) -> u32 {
-        self.objects.get(id as usize).copied().unwrap_or(0)
-    }
-
-    pub(crate) fn list(&self, id: u32) -> u32 {
-        self.lists.get(id as usize).copied().unwrap_or(0)
-    }
+    pub(crate) fn object(&self, id: u32) -> u32 { self.objects.get(id) }
+    pub(crate) fn list(&self, id: u32) -> u32 { self.lists.get(id) }
 
     fn queue(&mut self, tag: u8, id: u32, origin: usize) {
         let value = self.owner_value(Val { tag, data: id });
@@ -518,7 +480,7 @@ impl RefCounts {
     pub(crate) fn memory_stats(&self) -> serde_json::Value {
         serde_json::json!({
             "object_slots": self.objects.len(), "list_slots": self.lists.len(),
-            "counter_bytes": (self.objects.capacity() + self.lists.capacity()) * size_of::<u32>(),
+            "counter_bytes": self.objects.storage_bytes() + self.lists.storage_bytes(),
             "queued": self.zero.len(), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>(),
             "pinned_lists": self.pinned.len(), "keyed_mobs": self.keyed_mobs.len(),
