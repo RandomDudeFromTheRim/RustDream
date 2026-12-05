@@ -15,8 +15,9 @@ fork's `real=total` or `over=0` approximations.
 - Self time sums exclusive execution intervals; total includes child execution
   within each execution segment. Real time is credited on completion and includes
   suspended wall time. A spawned body's wall interval starts when it executes.
-- Overrun credits the whole exclusive interval when the world tick is overdue at
-  that interval's endpoint. It is not `total - self` and is not always zero.
+- Overrun uses actual tick entry and the current `tick_lag`, so an in-proc lag
+  change affects the same tick. It credits the whole exclusive interval when
+  overdue at that interval's endpoint. It is not `total - self` and is not always zero.
 - Procedure rows appear in compiled-proc index order, excluding zero-call rows.
   Average divides all four times, leaving calls unchanged. Times are seconds.
 - With fewer than three arguments, argument two is format. With three arguments,
@@ -61,8 +62,9 @@ python tests/tools/check_world_profile.py
 The differential fixture covers controls, reports, argument dispatch, case handling,
 byte-command conversion and average. The realtime fixture compiles its own world
 and runs both DD and the release runtime on private loopback listeners. It compares
-two-sleep accounting, spawn counts, format overloads, SendMaps rows and clear null
-slots; it stops its processes and removes its temporary files.
+two-sleep accounting, spawn counts, format overloads, dynamic-lag overruns,
+SendMaps rows and clear null slots; it stops its processes and removes its
+temporary files.
 
 ## Packed reference counters
 
