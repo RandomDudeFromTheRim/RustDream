@@ -22,6 +22,7 @@ mod dd_auth;
 pub mod frame;
 pub mod handshake;
 pub mod ids;
+pub mod limits;
 pub mod images;
 pub(crate) mod listener;
 pub mod messages;

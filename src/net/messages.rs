@@ -986,7 +986,11 @@ pub fn input_choice_text(choice: &str) -> String {
 
 /// c2s 0x003c: concatenated declaration ordinals (u32 LE).
 pub fn parse_res_declare(body: &[u8]) -> Vec<u32> {
-    body.chunks_exact(4).filter_map(le32).collect()
+    parse_res_declare_bounded(body, usize::MAX)
+}
+
+pub fn parse_res_declare_bounded(body: &[u8], max_entries: usize) -> Vec<u32> {
+    body.chunks_exact(4).take(max_entries).filter_map(le32).collect()
 }
 
 #[derive(Clone, Debug)]
