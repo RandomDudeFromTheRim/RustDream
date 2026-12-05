@@ -3398,8 +3398,10 @@ impl<'a> Vm<'a> {
                                     return Ok(());
                                 }
                                 let handled = match proxy {
-                                    VarProxy::Obj(owner) => self
-                                        .assign_player_field(f, owner, idx.data, value, depth)?,
+                                    VarProxy::Obj(owner) => {
+                                        (self.is_matrix_alpha_field(idx.data) && self.apply_matrix_alpha(f, owner, value))
+                                            || self.assign_player_field(f, owner, idx.data, value, depth)?
+                                    }
                                     VarProxy::World | VarProxy::Global => false,
                                 };
                                 // `A.vars["icon"] = I` keeps a cache file of I,
@@ -6575,6 +6577,13 @@ impl<'a> Vm<'a> {
         } else {
             value
         };
+        if let Var::Field(id) = var
+            && self.is_matrix_alpha_field(id)
+            && let Some(owner) = field_target(f)
+            && self.apply_matrix_alpha(f, owner as u32, value)
+        {
+            return Ok(());
+        }
         // An image a client shows sends 0x0035 when a visual var changes.
         let image_write = self.image_write_watch(f, &var);
         self.assign_resolved(f, var, value, depth)?;
@@ -6775,7 +6784,10 @@ impl<'a> Vm<'a> {
                 && let Some(VarProxy::Obj(owner)) = proxy
             {
                 let key = f.cache_key.get();
-                if key.tag == 0x06 && self.assign_player_field(f, owner, key.data, value, depth)? {
+                if key.tag == 0x06
+                    && ((self.is_matrix_alpha_field(key.data) && self.apply_matrix_alpha(f, owner, value))
+                        || self.assign_player_field(f, owner, key.data, value, depth)?)
+                {
                     return Ok(());
                 }
             }

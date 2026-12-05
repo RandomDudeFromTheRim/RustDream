@@ -1336,6 +1336,62 @@ impl<'a> Vm<'a> {
         })
     }
 
+    pub(crate) fn is_matrix_alpha_field(&self, id: u32) -> bool {
+        self.strings.get(id as usize).map_or_else(
+            || self.intern.borrow().get("alpha") == Some(&id),
+            |name| name == "alpha",
+        )
+    }
+
+    /// On 516.1667 a standalone alpha write goes into an existing numeric
+    /// colour matrix, leaving the separate alpha byte (and the input list)
+    /// alone. Rewrite to a normal color field write so map and image updates
+    /// and animate() snapshots all see the same new appearance.
+    pub(crate) fn apply_matrix_alpha(&self, f: &mut Frame, owner: u32, value: Val) -> bool {
+        use crate::net::appearance::{ColorValue, MatrixEntry, color_matrix};
+
+        // Multi-var and relative animate() calls use another native setter.
+        // Leave those, and mutable appearances, to separate parity work.
+        if super::animate::in_appearance_write()
+            || !(matches!(object_tag(f, owner), 0x08..=0x0B) || self.is_image_object(owner))
+        {
+            return false;
+        }
+        let color = {
+            let objects = f.objects.borrow();
+            let Some(slot) = objects.get(owner as usize) else { return false };
+            self.string_ids("color").into_iter()
+                .find_map(|id| object_field(f, slot, id).map(|value| (id, value)))
+        };
+        let Some((id, color)) = color.filter(|&(_, v)| v.tag == 0x28) else { return false };
+        let Some(mut matrix) = ({
+            let lists = f.dmlists.borrow();
+            lists.get(color.data as usize).and_then(|values| {
+                if !matches!(values.len(), 12 | 16 | 20) || values.iter().any(|v| v.tag != 0x2a) {
+                    return None;
+                }
+                let entries: Vec<_> = values.iter().map(|v| MatrixEntry::Num(v.as_f32())).collect();
+                match color_matrix(&entries, [255; 4]) {
+                    Some(ColorValue::Matrix(matrix)) => Some(matrix),
+                    _ => None,
+                }
+            })
+        }) else { return false };
+        let alpha = if value.tag == 0x2a { value.as_f32() as u8 } else { 0 };
+        matrix[15] = f32::from(alpha) / 255.0;
+        let list = Val { tag: 0x28, data: f.lists().create(matrix.map(Val::num).into(), false) };
+        let previous = f.cache.get();
+        f.set_cache(Val::object(owner));
+        let target = Var::Field(id);
+        let watched = self.image_write_watch(f, &target);
+        set_var(f, target, list);
+        if let Some(write) = watched {
+            self.image_write_done(f, write);
+        }
+        f.set_cache(previous);
+        true
+    }
+
     /// Whether `v` is something with an appearance var: an atom or an image-family object.
     pub(crate) fn has_appearance_var(&self, f: &Frame, v: Val) -> bool {
         v.tag == 0x29 && f.objects.borrow().get(v.data as usize).is_some_and(|o| {
