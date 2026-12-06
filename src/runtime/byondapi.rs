@@ -2352,8 +2352,14 @@ mod tests {
         let soname = CString::new("libbyond.so").unwrap();
         let handle = unsafe { dlopen(soname.as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
         assert!(!handle.is_null(), "libbyond.so must be registered by DT_SONAME");
-        let sym = CString::new("Byond_GetDMBVersion").unwrap();
+        let sym = CString::new("Byond_GetVersion").unwrap();
         let fptr = unsafe { dlsym(handle, sym.as_ptr()) };
-        assert!(!fptr.is_null(), "Byond_GetDMBVersion must resolve via libbyond.so");
+        assert!(!fptr.is_null(), "Byond_GetVersion must resolve via libbyond.so");
+        let get_ver: unsafe extern "C" fn(*mut u32, *mut u32) = unsafe { std::mem::transmute(fptr) };
+        let (mut major, mut build) = (0u32, 0u32);
+        unsafe { get_ver(&mut major, &mut build) };
+        assert_eq!((major, build), (516, 1667));
+        let global_ptr = unsafe { dlsym(std::ptr::null_mut(), sym.as_ptr()) };
+        assert!(!global_ptr.is_null(), "Byond_GetVersion must be visible in RTLD_DEFAULT");
     }
 }

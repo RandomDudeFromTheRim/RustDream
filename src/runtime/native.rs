@@ -93,7 +93,7 @@ pub(crate) fn candidate_names(library: &str) -> Vec<String> {
     };
     push_pair("");
     #[cfg(not(windows))]
-    if !stem.starts_with("lib") {
+    if !stem.starts_with("lib") && ext == NATIVE_EXT {
         push_pair("lib");
     }
     out
@@ -306,10 +306,29 @@ mod tests {
 
     #[test]
     fn maps_32bit_names_to_64bit_first() {
-        assert_eq!(candidate_names("rust_g"), vec![format!("rust_g64{}", super::NATIVE_EXT), format!("rust_g{}", super::NATIVE_EXT)]);
+        #[cfg(windows)]
+        {
+            assert_eq!(candidate_names("rust_g"), vec!["rust_g64.dll", "rust_g.dll"]);
+            assert_eq!(candidate_names("lib/dir.v2/thing"), vec!["lib/dir.v2/thing64.dll", "lib/dir.v2/thing.dll"]);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                candidate_names("rust_g"),
+                vec!["rust_g64.so", "rust_g.so", "librust_g64.so", "librust_g.so"]
+            );
+            assert_eq!(
+                candidate_names("lib/dir.v2/thing"),
+                vec![
+                    "lib/dir.v2/thing64.so",
+                    "lib/dir.v2/thing.so",
+                    "lib/dir.v2/libthing64.so",
+                    "lib/dir.v2/libthing.so",
+                ]
+            );
+        }
         assert_eq!(candidate_names("rust_g.dll"), vec!["rust_g64.dll", "rust_g.dll"]);
         assert_eq!(candidate_names("./librust_g.so"), vec!["./librust_g64.so", "./librust_g.so"]);
         assert_eq!(candidate_names("rust_g64.dll"), vec!["rust_g64.dll"]);
-        assert_eq!(candidate_names("lib/dir.v2/thing"), vec![format!("lib/dir.v2/thing64{}", super::NATIVE_EXT), format!("lib/dir.v2/thing{}", super::NATIVE_EXT)]);
     }
 }
