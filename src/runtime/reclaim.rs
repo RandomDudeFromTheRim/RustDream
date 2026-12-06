@@ -12,7 +12,7 @@
 //! rows and compact sparse pages within a per-tick microsecond budget.
 //!
 //! Environment switches:
-//! - `RUSTYOND_STRING_RECLAIM=on|off` (default `on`)
+//! - `RUSTYOND_STRING_RECLAIM=on|off` (default `off`: the mark scan walks the whole heap and does not yet root every Rust-side holder)
 //! - `RUSTYOND_VALUE_GC=off|observe|guard` (default `off`; `guard` reports
 //!   `[value-gc]` diagnostics and never reissues freed IDs)
 //! - `RUSTYOND_VALUE_GC_INTERVAL=<ticks>` (default `200`, or `1` with
@@ -52,8 +52,8 @@ pub(crate) fn mode() -> Mode {
 pub(crate) fn string_reclaim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("RUSTYOND_STRING_RECLAIM").as_deref() {
-        Ok("on") | Err(_) => true,
-        Ok("off") => false,
+        Ok("on") => true,
+        Ok("off") | Err(_) => false,
         Ok(other) => panic!("invalid RUSTYOND_STRING_RECLAIM={other} (off, on)"),
     })
 }

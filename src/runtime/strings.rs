@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn generated_text_preserves_spelling_id_and_static_precedence() {
         let dmb = vec!["[0x1]".into(), "[0x1]".into()];
-        let mut pool = StringPool::default();
+        let mut pool = StringPool::default().with_reclaim(true);
         for (text, computed) in [
             ("[0x7fffffff]", true), ("[0xffffffff]", true), ("0", true), ("-2147483648", true),
             ("#0012ab", true), ("#000000ff", true), ("-0", false), ("+1", false),
