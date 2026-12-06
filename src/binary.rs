@@ -6,6 +6,7 @@ pub(crate) struct Header {
     pub(crate) lhs: u32,
     pub(crate) rhs: u32,
     pub(crate) flags: u32,
+    pub(crate) flags2: u32,
     pub(crate) large: bool,
     pub(crate) base: usize,
 }
@@ -115,6 +116,10 @@ pub(crate) fn try_parse_header(data: &[u8]) -> Result<Header, String> {
     }
     let flags = data.get(eol + 1..eol + 5).ok_or_else(|| "corrupt headers in world file".to_string())?;
     h.flags = u32::from_le_bytes(flags.try_into().unwrap());
+    if h.flags & 0x8000_0000 != 0 {
+        let flags2 = data.get(eol + 5..eol + 9).ok_or_else(|| "corrupt headers in world file".to_string())?;
+        h.flags2 = u32::from_le_bytes(flags2.try_into().unwrap());
+    }
     h.large = h.flags & 0x4000_0000 != 0;
     Ok(h)
 }

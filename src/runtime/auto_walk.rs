@@ -20,6 +20,7 @@ struct Walker {
     identity: u64,
     interval: u16,
     due: u64,
+    speed: f32,
 }
 
 #[derive(Default)]
@@ -42,7 +43,7 @@ impl Walkers {
         }
     }
 
-    fn set(&mut self, mover: Val, mode: WalkMode, argument: Val, interval: u16, now: u64) {
+    fn set(&mut self, mover: Val, mode: WalkMode, argument: Val, interval: u16, speed: f32, now: u64) {
         if matches!(mode, WalkMode::Direction(0)) {
             self.remove(mover.data);
             return;
@@ -54,11 +55,11 @@ impl Walkers {
             let next = if elapsed < interval { interval - elapsed } else { interval };
             super::refcount::track_add(argument);
             super::refcount::track_remove(old.argument);
-            *old = Walker { mover, mode, argument, identity: old.identity, interval, due: now + u64::from(next.max(1)) };
+            *old = Walker { mover, mode, argument, identity: old.identity, interval, due: now + u64::from(next.max(1)), speed };
             return;
         }
         self.next_identity = self.next_identity.wrapping_add(1);
-        let walker = Walker { mover, mode, argument, identity: self.next_identity, interval, due: now + u64::from(interval.max(1)) };
+        let walker = Walker { mover, mode, argument, identity: self.next_identity, interval, due: now + u64::from(interval.max(1)), speed };
         let slot = if let Some(slot) = self.free.pop() {
             self.slots[slot] = Some(walker);
             slot
@@ -80,22 +81,22 @@ impl Walkers {
 }
 
 impl<'a> Vm<'a> {
-    pub(crate) fn start_directional_walk(&self, f: &Frame, mover: Val, direction: Val, lag: Val) {
+    pub(crate) fn start_directional_walk(&self, f: &Frame, mover: Val, direction: Val, lag: Val, speed: f32) {
         if mover.tag != 0x29 || !matches!(object_tag(f, mover.data), 0x08 | 0x09) {
             return;
         }
         let interval = (lag.as_f32() * self.world.tick_lag.get().recip()) as u16;
-        self.world.walkers.borrow_mut().set(mover, WalkMode::Direction(direction.as_f32() as i32), Val::null(), interval, self.now.get());
+        self.world.walkers.borrow_mut().set(mover, WalkMode::Direction(direction.as_f32() as i32), Val::null(), interval, speed, self.now.get());
     }
 
-    pub(crate) fn start_walk_towards(&self, f: &Frame, mover: Val, target: Val, lag: Val) {
+    pub(crate) fn start_walk_towards(&self, f: &Frame, mover: Val, target: Val, lag: Val, speed: f32) {
         if mover.tag != 0x29 || !matches!(object_tag(f, mover.data), 0x08 | 0x09) { return; }
         let target = if target.tag == 0x29 && matches!(object_tag(f, target.data), 0x08..=0x0b) { target } else { Val::null() };
         let interval = (lag.as_f32() * self.world.tick_lag.get().recip()) as u16;
-        self.world.walkers.borrow_mut().set(mover, WalkMode::Towards, target, interval, self.now.get());
+        self.world.walkers.borrow_mut().set(mover, WalkMode::Towards, target, interval, speed, self.now.get());
     }
 
-    pub(crate) fn start_walk_selection(&self, f: &Frame, mover: Val, target: Val, maximum: Val, lag: Val, random: bool) {
+    pub(crate) fn start_walk_selection(&self, f: &Frame, mover: Val, target: Val, maximum: Val, lag: Val, random: bool, speed: f32) {
         if mover.tag != 0x29 || !matches!(object_tag(f, mover.data), 0x08 | 0x09) { return; }
         let interval = (lag.as_f32() * self.world.tick_lag.get().recip()) as u16;
         let (mode, argument) = if random {
@@ -113,7 +114,7 @@ impl<'a> Vm<'a> {
             let target = if target.tag == 0x29 && matches!(object_tag(f, target.data), 0x08..=0x0b) { target } else { Val::null() };
             (WalkMode::Away(maximum as i16), target)
         };
-        self.world.walkers.borrow_mut().set(mover, mode, argument, interval, self.now.get());
+        self.world.walkers.borrow_mut().set(mover, mode, argument, interval, speed, self.now.get());
     }
 
     fn walker_tile_allows(&self, f: &Frame, mover: Val, turf: u32) -> bool {
@@ -167,11 +168,11 @@ impl<'a> Vm<'a> {
         }
     }
 
-    pub(crate) fn start_walk_to(&self, f: &Frame, mover: Val, target: Val, minimum: Val, lag: Val) {
+    pub(crate) fn start_walk_to(&self, f: &Frame, mover: Val, target: Val, minimum: Val, lag: Val, speed: f32) {
         if mover.tag != 0x29 || !matches!(object_tag(f, mover.data), 0x08 | 0x09) { return; }
         let target = if target.tag == 0x29 && matches!(object_tag(f, target.data), 0x08..=0x0b) { target } else { Val::null() };
         let interval = (lag.as_f32() * self.world.tick_lag.get().recip()) as u16;
-        self.world.walkers.borrow_mut().set(mover, WalkMode::To(minimum.as_f32() as u16 as i16), target, interval, self.now.get());
+        self.world.walkers.borrow_mut().set(mover, WalkMode::To(minimum.as_f32() as u16 as i16), target, interval, speed, self.now.get());
     }
 
     pub(crate) fn cancel_automatic_walk(&self, mover: u32) {
@@ -245,13 +246,24 @@ impl<'a> Vm<'a> {
                 if matches!(walker.mode, WalkMode::Random) { self.finish_random_walk(slot - 1, walker.identity, false); }
                 continue;
             }
-            let destination = self.step_dir(&frame, walker.mover, direction);
-            if destination.tag == 0 || atom_turf(&frame, walker.mover.data) == Some(destination.data) {
-                if matches!(walker.mode, WalkMode::Random) { self.finish_random_walk(slot - 1, walker.identity, false); }
-                continue;
-            }
+            let args = if is_pixel_mover(&frame, walker.mover.data, false) {
+                let Some(cur_turf) = atom_turf(&frame, walker.mover.data).map(Val::object) else {
+                    if matches!(walker.mode, WalkMode::Random) { self.finish_random_walk(slot - 1, walker.identity, false); }
+                    continue;
+                };
+                match self.move_dir_args(&frame, walker.mover, cur_turf, direction, walker.speed) {
+                    Some(args) => args,
+                    None => continue,
+                }
+            } else {
+                let destination = self.step_dir(&frame, walker.mover, direction);
+                if destination.tag == 0 || atom_turf(&frame, walker.mover.data) == Some(destination.data) {
+                    if matches!(walker.mode, WalkMode::Random) { self.finish_random_walk(slot - 1, walker.identity, false); }
+                    continue;
+                }
+                vec![destination, Val::num(direction as f32)]
+            };
             let suspended = self.suspended.replace(false);
-            let args = vec![destination, Val::num(direction as f32)];
             // This is an engine entry, not a call from a synthetic DM caller:
             // counting that frame's src would inflate refcount() inside Move.
             let result = if let Some(proc) = self.dm_method(walker.mover, "Move") {

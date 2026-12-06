@@ -1,0 +1,3 @@
+#define PROBE "pixelmode"
+#include "pixelmode.dm"
+#include "../_shared/oracle.dm"

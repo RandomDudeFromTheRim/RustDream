@@ -3933,6 +3933,7 @@ fn run_world(host: &mut ReloadHost) {
     let world_port = world_listener.as_ref()
         .and_then(net::listener::WorldListener::local_addr)
         .map_or(0, |address| address.port());
+    let movement_mode = ((h.flags2 >> 2) & 3) as u8;
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
         (id_of("maxx"), Val::num(world_dims.0 as f32)),
@@ -3952,7 +3953,7 @@ fn run_world(host: &mut ReloadHost) {
         (id_of("byond_build"), Val::num(1667.0)),
         (id_of("cpu"), Val::num(0.0)),
         (id_of("map_cpu"), Val::num(0.0)),
-        (id_of("movement_mode"), Val::num(0.0)),
+        (id_of("movement_mode"), Val::num(f32::from(movement_mode))),
         (id_of("visibility"), Val::num(1.0)),
         (id_of("version"), Val::num(0.0)),
         (id_of("sleep_offline"), Val::num(1.0)),
@@ -3998,6 +3999,8 @@ fn run_world(host: &mut ReloadHost) {
         tile_w,
         tile_h,
         map_format,
+        movement_mode,
+        pixel_fields: runtime::PixelFieldIds::from_strings(&strings),
         next_object_creation: Cell::new(next_created),
         filter_epoch: Cell::new(next_filter_epoch()),
         ticker: runtime::TickerWorld {

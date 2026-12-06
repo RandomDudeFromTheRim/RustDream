@@ -1,0 +1,3 @@
+#define PROBE "pixelmove"
+#include "pixelmove.dm"
+#include "../_shared/oracle.dm"

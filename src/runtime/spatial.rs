@@ -358,6 +358,7 @@ impl Vm<'_> {
         self.cancel_automatic_walk(id);
         self.world.ref_counts.borrow_mut().forget_datum_deletion(id);
         let contents_view = self.contents.borrow_mut().forget_direct_view(id);
+        self.contents.borrow_mut().clear_overhangs(id);
         if let Some(view) = contents_view { self.lists().kill(view); }
         let view = self.world.ref_counts.borrow().view_for_owner(id);
         if let Some(view) = view {

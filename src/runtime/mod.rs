@@ -35,6 +35,7 @@ mod lists;
 mod list_rows;
 mod assoc_rows;
 mod movement;
+mod pixel_move;
 mod native;
 mod object_arena;
 mod proc_refs;

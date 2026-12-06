@@ -1209,26 +1209,16 @@ impl<'a> Vm<'a> {
         let Some((tx, ty, tz)) = f.world.grid.borrow().positions.get(&loc).copied() else {
             return vec![Val::object(loc)];
         };
-        let num = |name: &str, default: f32| {
-            let id = self.alloc_string(name.to_owned());
-            f.objects.borrow().get(atom as usize)
-                .and_then(|slot| object_field(f, slot, id))
-                .filter(|v| v.tag == 0x2A)
-                .map_or(default, |v| v.as_f32())
-        };
-        let (tw, th) = (i32::from(f.world.tile_w).max(1), i32::from(f.world.tile_h).max(1));
-        let x0 = (tx - 1) * tw + num("step_x", 0.0) as i32 + num("bound_x", 0.0) as i32;
-        let y0 = (ty - 1) * th + num("step_y", 0.0) as i32 + num("bound_y", 0.0) as i32;
-        let x1 = x0 + (num("bound_width", tw as f32) as i32).max(1) - 1;
-        let y1 = y0 + (num("bound_height", th as f32) as i32).max(1) - 1;
+        let (tw, th) = world_tile_pixels(&f.world);
+        let (sx, sy, _, bx, by, bw, bh) = movable_geometry(f, atom);
         let (maxx, maxy, _) = f.world.grid.borrow().dimensions;
-        let tile = |p: i32, size: i32| p.div_euclid(size) + 1;
-        let mut out = Vec::new();
-        for y in tile(y0, th).max(1)..=tile(y1, th).min(maxy) {
-            for x in tile(x0, tw).max(1)..=tile(x1, tw).min(maxx) {
-                if let Some(turf) = self.turf_at(x, y, tz) {
-                    out.push(Val::object(turf));
-                }
+        let coords = super::pixel_move::covered_turf_coords(
+            tx, ty, sx + bx, sy + by, bw, bh, tw, th, maxx, maxy,
+        );
+        let mut out = Vec::with_capacity(coords.len().max(1));
+        for (x, y) in coords {
+            if let Some(turf) = self.turf_at(x, y, tz) {
+                out.push(Val::object(turf));
             }
         }
         if out.is_empty() {

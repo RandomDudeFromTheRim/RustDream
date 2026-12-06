@@ -148,6 +148,65 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
     now.saturating_duration_since(due) > TIMER_BACKLOG_LATENESS
 }
 
+/// Cached DMB string ids for pixel-movement and bounding-box built-in vars.
+/// `u32::MAX` means the DMB's string table never mentions that var.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PixelFieldIds {
+    pub(crate) step_x: u32,
+    pub(crate) step_y: u32,
+    pub(crate) step_size: u32,
+    pub(crate) bound_x: u32,
+    pub(crate) bound_y: u32,
+    pub(crate) bound_width: u32,
+    pub(crate) bound_height: u32,
+    pub(crate) appearance_flags: u32,
+}
+
+impl Default for PixelFieldIds {
+    fn default() -> Self {
+        Self {
+            step_x: u32::MAX,
+            step_y: u32::MAX,
+            step_size: u32::MAX,
+            bound_x: u32::MAX,
+            bound_y: u32::MAX,
+            bound_width: u32::MAX,
+            bound_height: u32::MAX,
+            appearance_flags: u32::MAX,
+        }
+    }
+}
+
+impl PixelFieldIds {
+    pub(crate) fn from_strings(strings: &[String]) -> Self {
+        let find = |name: &str| strings.iter().position(|s| s == name).map_or(u32::MAX, |i| i as u32);
+        Self {
+            step_x: find("step_x"),
+            step_y: find("step_y"),
+            step_size: find("step_size"),
+            bound_x: find("bound_x"),
+            bound_y: find("bound_y"),
+            bound_width: find("bound_width"),
+            bound_height: find("bound_height"),
+            appearance_flags: find("appearance_flags"),
+        }
+    }
+
+    pub(crate) fn is_step_offset(self, id: u32) -> bool {
+        id != u32::MAX && (id == self.step_x || id == self.step_y)
+    }
+
+    pub(crate) fn is_bounds_field(self, id: u32) -> bool {
+        id != u32::MAX
+            && (id == self.step_x
+                || id == self.step_y
+                || id == self.bound_x
+                || id == self.bound_y
+                || id == self.bound_width
+                || id == self.bound_height)
+    }
+}
+
 pub(crate) struct WorldState {
     pub(crate) code_snapshots: super::shared_code::CodeSnapshots,
     pub(crate) dm_profile: super::world_profile::WorldProfile,
@@ -192,6 +251,11 @@ pub(crate) struct WorldState {
     pub(crate) tile_w: u16,
     pub(crate) tile_h: u16,
     pub(crate) map_format: u16,
+    /// `world.movement_mode` from DMB header `flags2 >> 2 & 3`:
+    /// 0 = `LEGACY_MOVEMENT_MODE`, 1 = `TILE_MOVEMENT_MODE`, 2 = `PIXEL_MOVEMENT_MODE`.
+    pub(crate) movement_mode: u8,
+    /// Cached string ids for `step_*`, `bound_*`, and `appearance_flags`.
+    pub(crate) pixel_fields: PixelFieldIds,
     /// Next creation sequence number for freshly instantiated atoms. DMB map
     /// cells consume the first numbers during load; replacing a turf with
     /// `new /turf/...` allocates a new number even though it reuses the slot.
@@ -843,11 +907,191 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     if previous_data != next_data && matches!(object_tag(f, id), 0x08 | 0x09) {
+        update_atom_overhangs(f, id);
         f.world.note_mutation(MapMutation::Moved {
             id,
             from: previous_data,
             to: next_data,
         });
+    }
+}
+
+/// Tile pixel dimensions `(tw, th)`, falling back to 32x32 if unset.
+pub(crate) fn world_tile_pixels(world: &WorldState) -> (i32, i32) {
+    let (w, h) = (i32::from(world.tile_w), i32::from(world.tile_h));
+    if w > 0 && h > 0 { (w, h) } else { (32, 32) }
+}
+
+/// Whether `atom` is locked to tile movement (`TILE_MOVEMENT_MODE` or `TILE_MOVER`).
+pub(crate) fn is_tile_locked(f: &Frame, atom: u32) -> bool {
+    if f.world.movement_mode == 1 {
+        return true;
+    }
+    let af_id = f.world.pixel_fields.appearance_flags;
+    if af_id == u32::MAX {
+        return false;
+    }
+    f.objects
+        .borrow()
+        .get(atom as usize)
+        .and_then(|slot| object_field(f, slot, af_id))
+        .is_some_and(|v| ((v.as_f32() as u32) & super::pixel_move::TILE_MOVER_FLAG) != 0)
+}
+
+/// Read `(step_x, step_y, step_size, bound_x, bound_y, bound_w, bound_h)` for a movable atom.
+pub(crate) fn movable_geometry(f: &Frame, atom: u32) -> (f32, f32, f32, f32, f32, u16, u16) {
+    let pf = f.world.pixel_fields;
+    let (tw, th) = world_tile_pixels(&f.world);
+    let objects = f.objects.borrow();
+    let Some(slot) = objects.get(atom as usize) else {
+        return (0.0, 0.0, tw as f32, 0.0, 0.0, tw as u16, th as u16);
+    };
+    let read_f32 = |id: u32, default: f32| -> f32 {
+        if id == u32::MAX {
+            return default;
+        }
+        object_field(f, slot, id)
+            .filter(|v| v.tag == 0x2A)
+            .map_or(default, |v| v.as_f32())
+    };
+    let size_val = |id: u32, tile: i32| -> u16 {
+        if id == u32::MAX {
+            return tile.max(0) as u16;
+        }
+        let val = read_f32(id, tile as f32);
+        let explicit = slot.fields.get(&id).is_some();
+        let eff = if val == 32.0 && !explicit && tile != 32 {
+            tile as f32
+        } else {
+            val
+        };
+        eff.clamp(0.0, f32::from(u16::MAX)) as u16
+    };
+    let step_x = read_f32(pf.step_x, 0.0);
+    let step_y = read_f32(pf.step_y, 0.0);
+    let step_size_raw = read_f32(pf.step_size, tw as f32);
+    let step_size_explicit = pf.step_size != u32::MAX && slot.fields.get(&pf.step_size).is_some();
+    let step_size = if step_size_raw == 32.0 && !step_size_explicit && tw != 32 {
+        tw as f32
+    } else {
+        step_size_raw
+    };
+    let bound_x = read_f32(pf.bound_x, 0.0).trunc();
+    let bound_y = read_f32(pf.bound_y, 0.0).trunc();
+    let bound_w = size_val(pf.bound_width, tw);
+    let bound_h = size_val(pf.bound_height, th);
+    (step_x, step_y, step_size, bound_x, bound_y, bound_w, bound_h)
+}
+
+/// BYOND's `IsPixelMover(atom, allow_tile_multiples)`: true when a movable has
+/// nonzero `step_x`/`step_y`/`bound_x`/`bound_y`, `step_size != tile_w`, or
+/// `bound_width`/`bound_height` differing from `(tile_w, tile_h)` (or non-multiples
+/// when `allow_tile_multiples` is true).
+pub(crate) fn is_pixel_mover(f: &Frame, atom: u32, allow_tile_multiples: bool) -> bool {
+    if !matches!(object_tag(f, atom), 0x08 | 0x09) {
+        return false;
+    }
+    let (tw, th) = world_tile_pixels(&f.world);
+    let (sx, sy, step_size, bx, by, bw, bh) = movable_geometry(f, atom);
+    if sx != 0.0 || sy != 0.0 || bx != 0.0 || by != 0.0 || step_size != tw as f32 {
+        return true;
+    }
+    if i32::from(bw) == tw && i32::from(bh) == th {
+        return false;
+    }
+    if allow_tile_multiples && tw > 0 && th > 0 && i32::from(bw) % tw == 0 && i32::from(bh) % th == 0 {
+        return false;
+    }
+    true
+}
+
+/// Synchronize `ContentsIndex`'s overhang spatial map for movable `atom`.
+/// Fast-paths ordinary single-tile atoms with zero heap allocations.
+pub(crate) fn update_atom_overhangs(f: &Frame, atom: u32) {
+    if !matches!(object_tag(f, atom), 0x08 | 0x09) {
+        f.contents.borrow_mut().clear_overhangs(atom);
+        return;
+    }
+    let Some(loc) = object_loc(f, atom).filter(|&l| object_tag(f, l) == 0x0A) else {
+        f.contents.borrow_mut().clear_overhangs(atom);
+        return;
+    };
+    let (tw, th) = world_tile_pixels(&f.world);
+    let (sx, sy, _, bx, by, bw, bh) = movable_geometry(f, atom);
+    let box_x = sx + bx;
+    let box_y = sy + by;
+    if box_x == 0.0 && box_y == 0.0 && i32::from(bw) == tw && i32::from(bh) == th {
+        if f.contents.borrow().atom_has_overhangs(atom) {
+            f.contents.borrow_mut().clear_overhangs(atom);
+        }
+        return;
+    }
+    let (tx, ty, tz, maxx, maxy, coords) = {
+        let grid = f.world.grid.borrow();
+        let Some(&(tx, ty, tz)) = grid.positions.get(&loc) else {
+            drop(grid);
+            f.contents.borrow_mut().clear_overhangs(atom);
+            return;
+        };
+        let (maxx, maxy, _) = grid.dimensions;
+        let coords = super::pixel_move::covered_turf_coords(tx, ty, box_x, box_y, bw, bh, tw, th, maxx, maxy);
+        (tx, ty, tz, maxx, maxy, coords)
+    };
+    let _ = (tx, ty, maxx, maxy);
+    let mut extras = Vec::new();
+    {
+        let grid = f.world.grid.borrow();
+        let (w, h, d) = grid.dimensions;
+        for (x, y) in coords {
+            if x >= 1 && x <= w && y >= 1 && y <= h && tz >= 1 && tz <= d {
+                let idx = ((tz - 1) * h + (y - 1)) * w + (x - 1);
+                if let Some(&turf) = grid.turfs.get(idx as usize).filter(|&&t| t != 0 && t != loc) {
+                    extras.push(turf);
+                }
+            }
+        }
+    }
+    if extras.is_empty() {
+        if f.contents.borrow().atom_has_overhangs(atom) {
+            f.contents.borrow_mut().clear_overhangs(atom);
+        }
+    } else {
+        f.contents.borrow_mut().set_overhangs(atom, extras);
+    }
+}
+
+/// Write `step_x` and `step_y` directly on a movable (snapped via `snap_near_int`),
+/// updating the overhang spatial index and visual journal.
+pub(crate) fn set_step_offset(f: &Frame, atom: u32, new_sx: f32, new_sy: f32) {
+    let sx = super::pixel_move::snap_near_int(new_sx);
+    let sy = super::pixel_move::snap_near_int(new_sy);
+    if is_tile_locked(f, atom) && ((sx != 0.0 && sx.fract() != 0.0) || (sy != 0.0 && sy.fract() != 0.0)) {
+        return;
+    }
+    let pf = f.world.pixel_fields;
+    let sx_id = if pf.step_x != u32::MAX { pf.step_x } else { intern_text(f, "step_x".to_owned()) };
+    let sy_id = if pf.step_y != u32::MAX { pf.step_y } else { intern_text(f, "step_y".to_owned()) };
+    let changed = {
+        let mut objs = f.objects.borrow_mut();
+        if let Some(slot) = objs.get_mut(atom as usize) {
+            let old_x = object_field(f, slot, sx_id).map(|v| v.as_f32()).unwrap_or(0.0);
+            let old_y = object_field(f, slot, sy_id).map(|v| v.as_f32()).unwrap_or(0.0);
+            if old_x != sx || old_y != sy {
+                slot.fields.insert(sx_id, Val::num(sx));
+                slot.fields.insert(sy_id, Val::num(sy));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if changed {
+        update_atom_overhangs(f, atom);
+        if f.world.journal_enabled.get() {
+            f.world.note_mutation(MapMutation::Visual(atom));
+        }
     }
 }
 
@@ -1911,7 +2155,14 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                         val = Val::num(byte);
                     }
                 }
-                let val = coerce_atom_var(f, o, id, val);
+                let mut val = coerce_atom_var(f, o, id, val);
+                if matches!(object_tag(f, o as u32), 0x08 | 0x09) && f.world.pixel_fields.is_step_offset(id) {
+                    let snapped = super::pixel_move::snap_near_int(val.as_f32());
+                    if is_tile_locked(f, o as u32) && snapped != 0.0 && snapped.fract() != 0.0 {
+                        return;
+                    }
+                    val = Val::num(snapped);
+                }
                 if f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
                     // BYOND's tag registry removes only the written object's old
                     // mapping. TG's base Destroy() writes `tag = null` on every
@@ -1932,6 +2183,9 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     slot.fields.insert(id, val);
                 }
                 drop(objs);
+                if matches!(object_tag(f, o as u32), 0x08 | 0x09) && f.world.pixel_fields.is_bounds_field(id) {
+                    update_atom_overhangs(f, o as u32);
+                }
                 if f.world.dir_set.is_dir(id) {
                     note_dir_write(f, o as u32, old, val);
                 }
@@ -2334,6 +2588,10 @@ pub(crate) struct BuiltinType {
 #[derive(Default)]
 pub(crate) struct ContentsIndex {
     members: HashMap<u32, Vec<u32>>,
+    /// Turf -> movables whose bounding box overhangs this turf (`turf != movable.loc`).
+    overhangs: HashMap<u32, Vec<u32>>,
+    /// Movable -> non-primary turfs it currently overhangs (inverse of `overhangs`).
+    atom_overhangs: HashMap<u32, Vec<u32>>,
     area_views: HashMap<u32, u32>,
     view_areas: HashMap<u32, u32>,
     direct_views: HashMap<u32, u32>,
@@ -2372,6 +2630,50 @@ impl ContentsIndex {
 
     pub(crate) fn get(&self, loc: u32) -> &[u32] {
         self.members.get(&loc).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn overhangs_of(&self, turf: u32) -> &[u32] {
+        self.overhangs.get(&turf).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn has_overhangs(&self, turf: u32) -> bool {
+        self.overhangs.get(&turf).is_some_and(|v| !v.is_empty())
+    }
+
+    pub(crate) fn atom_has_overhangs(&self, atom: u32) -> bool {
+        self.atom_overhangs.contains_key(&atom)
+    }
+
+    pub(crate) fn clear_overhangs(&mut self, atom: u32) {
+        let Some(old_turfs) = self.atom_overhangs.remove(&atom) else { return };
+        for turf in old_turfs {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = self.overhangs.entry(turf) {
+                let ids = entry.get_mut();
+                if let Some(pos) = ids.iter().position(|&x| x == atom) {
+                    ids.swap_remove(pos);
+                }
+                if ids.is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_overhangs(&mut self, atom: u32, turfs: Vec<u32>) {
+        if self.atom_overhangs.get(&atom).is_some_and(|cur| *cur == turfs) {
+            return;
+        }
+        self.clear_overhangs(atom);
+        if turfs.is_empty() {
+            return;
+        }
+        for &turf in &turfs {
+            let entry = self.overhangs.entry(turf).or_default();
+            if !entry.contains(&atom) {
+                entry.push(atom);
+            }
+        }
+        self.atom_overhangs.insert(atom, turfs);
     }
 
     pub(crate) fn area_of_view(&self, list: u32) -> Option<u32> {
@@ -3221,6 +3523,8 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         tick_usage_id: u32::MAX, fps_id: u32::MAX, log_id: u32::MAX, maxx_id: u32::MAX,
         maxy_id: u32::MAX, maxz_id: u32::MAX, default_turf: 0, default_area: 0,
         tile_w: 32, tile_h: 32, map_format: 0,
+        movement_mode: 0,
+        pixel_fields: PixelFieldIds::from_strings(&strings),
         next_object_creation: Cell::new(1),
         filter_epoch: Cell::new(1),
         dir_set: super::appearance::DirSet::new(u32::MAX, &class_paths, &class_parents),

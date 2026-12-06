@@ -2722,9 +2722,11 @@ impl<'a> Vm<'a> {
                 // change a tile move.
                 0x86..=0x8f | 0x11e..=0x127 => {
                     let base = if op >= 0x11e { op - 0x11e + 0x86 } else { op };
-                    if op >= 0x11e {
-                        stack.pop();
-                    }
+                    let speed = if op >= 0x11e {
+                        stack.pop().unwrap_or(Val::null()).as_f32().abs()
+                    } else {
+                        0.0
+                    };
                     let is_walk = base >= 0x8b;
                     let lag = if is_walk { stack.pop().unwrap_or(Val::null()) } else { Val::null() };
                     let kind = if is_walk { base - 5 } else { base };
@@ -2739,13 +2741,13 @@ impl<'a> Vm<'a> {
                     self.scratch_replace(f, stack, scratch, usize::from(matches!(kind, 0x87..=0x89)), from);
                     if is_walk {
                         if kind == 0x86 && target.tag != VEC_TAG {
-                            self.start_directional_walk(f, from, target, lag);
+                            self.start_directional_walk(f, from, target, lag, speed);
                         } else if kind == 0x89 {
-                            self.start_walk_towards(f, from, target, lag);
+                            self.start_walk_towards(f, from, target, lag, speed);
                         } else if matches!(kind, 0x88 | 0x8a) {
-                            self.start_walk_selection(f, from, target, extra, lag, kind == 0x8a);
+                            self.start_walk_selection(f, from, target, extra, lag, kind == 0x8a, speed);
                         } else if kind == 0x87 {
-                            self.start_walk_to(f, from, target, extra, lag);
+                            self.start_walk_to(f, from, target, extra, lag, speed);
                         }
                         continue;
                     }
@@ -2753,31 +2755,75 @@ impl<'a> Vm<'a> {
                     if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) {
                         continue;
                     }
-                    let dest = match kind {
-                        0x86 => self.step_dir(f, from, target.as_f32() as i32),
-                        0x87 => self.step_to(f, from, target, extra),
-                        0x88 => self.step_away(f, from, target, extra),
-                        // A zero-length step_towards is a no-op; get_step_towards (0x93)
-                        // still reports the mover's own turf for the same target. A
-                        // turf target is itself a valid destination, which is TG's
-                        // projectile call shape. Density is handled by Move's normal
-                        // Enter/Cross checks, not by a step_towards-specific gate.
-                        0x89 if self.dist_between(f, from, target) <= 0.0 => Val::null(),
-                        0x89 => self.step_towards(f, from, target),
-                        _ => self.step_random(f, from),
+                    // step(Ref, vector): calls Ref.Move(vector) directly.
+                    if kind == 0x86 && target.tag == VEC_TAG {
+                        let moved = self.with_operand_roots(stack, || self.call_hook(from, "Move", vec![target], f, depth))?;
+                        if self.suspended.get() {
+                            self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
+                            return Ok(Outcome::Yielded);
+                        }
+                        f.flag = self.truthy(&moved);
+                        continue;
+                    }
+                    let pixel_mover = is_pixel_mover(f, from.data, false);
+                    let move_args = if pixel_mover {
+                        let cur_turf = atom_turf(f, from.data).map(Val::object).unwrap_or_else(Val::null);
+                        let step_dir = match kind {
+                            0x86 => target.as_f32() as i32,
+                            0x87 => {
+                                let d = self.step_to(f, from, target, extra);
+                                if d.tag == 0x29 { self.dir_between(f, from, d) as i32 } else { 0 }
+                            }
+                            0x88 => {
+                                let d = self.step_away(f, from, target, extra);
+                                if d.tag == 0x29 { self.dir_between(f, from, d) as i32 } else { 0 }
+                            }
+                            0x89 => {
+                                if self.dist_between(f, from, target) <= 0.0 {
+                                    0
+                                } else {
+                                    self.dir_between(f, from, target) as i32
+                                }
+                            }
+                            _ => {
+                                let dirs = [1, 4, 5, 2, 6, 10, 8, 9];
+                                dirs[(self.next_u64() % 8) as usize]
+                            }
+                        };
+                        if step_dir == 0 || cur_turf.tag == 0 {
+                            None
+                        } else {
+                            self.move_dir_args(f, from, cur_turf, step_dir, speed)
+                        }
+                    } else {
+                        let dest = match kind {
+                            0x86 => self.step_dir(f, from, target.as_f32() as i32),
+                            0x87 => self.step_to(f, from, target, extra),
+                            0x88 => self.step_away(f, from, target, extra),
+                            // A zero-length step_towards is a no-op; get_step_towards (0x93)
+                            // still reports the mover's own turf for the same target. A
+                            // turf target is itself a valid destination, which is TG's
+                            // projectile call shape. Density is handled by Move's normal
+                            // Enter/Cross checks, not by a step_towards-specific gate.
+                            0x89 if self.dist_between(f, from, target) <= 0.0 => Val::null(),
+                            0x89 => self.step_towards(f, from, target),
+                            _ => self.step_random(f, from),
+                        };
+                        // A step that resolves to null or the mover's own tile is a no-op:
+                        // dd.exe returns 0 without calling Move.
+                        if dest.tag == 0 || (dest.tag == 0x29 && atom_turf(f, from.data) == Some(dest.data)) {
+                            None
+                        } else {
+                            let dir = if kind == 0x86 { target.as_f32() } else { self.dir_between(f, from, dest) };
+                            Some(vec![dest, Val::num(dir)])
+                        }
                     };
-                    if dest.tag == 0 {
+                    let Some(args) = move_args else {
                         continue;
-                    }
-                    // A step that resolves to the mover's own tile is a no-op:
-                    // dd.exe returns 0 without calling Move.
-                    if dest.tag == 0x29 && atom_turf(f, from.data) == Some(dest.data) {
-                        continue;
-                    }
-                    let dir = if kind == 0x86 { target.as_f32() } else { self.dir_between(f, from, dest) };
+                    };
                     // Moves go through the Move proc, so overrides and the built-in
                     // Enter/Exit/Cross checks all run (checked against dd.exe).
-                    let moved = self.with_operand_roots(stack, || self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth))?;
+                    let moved = self.with_operand_roots(stack, || self.call_hook(from, "Move", args, f, depth))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
                         return Ok(Outcome::Yielded);
@@ -5964,6 +6010,7 @@ impl<'a> Vm<'a> {
         let (tx0, tx1) = (query.x0.div_euclid(sx), (query.x1 - 1).div_euclid(sx) + 2);
         let (ty0, ty1) = (query.y0.div_euclid(sy), (query.y1 - 1).div_euclid(sy) + 2);
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let Some(turf) = self.turf_at(tx, ty, z) else { continue };
@@ -5971,9 +6018,12 @@ impl<'a> Vm<'a> {
                 if turf_box.overlaps(&query) && Some(turf) != skip {
                     out.push(Val::object(turf));
                 }
-                let members: Vec<u32> = f.contents.borrow().get(turf).to_vec();
-                for item in members {
-                    if Some(item) == skip || !matches!(object_tag(f, item), 0x08 | 0x09) {
+                let (members, overhangs): (Vec<u32>, Vec<u32>) = {
+                    let contents = f.contents.borrow();
+                    (contents.get(turf).to_vec(), contents.overhangs_of(turf).to_vec())
+                };
+                for item in members.into_iter().chain(overhangs) {
+                    if Some(item) == skip || !matches!(object_tag(f, item), 0x08 | 0x09) || !seen.insert(item) {
                         continue;
                     }
                     if self.pixel_box(f, Val::object(item)).is_some_and(|(b, _)| b.overlaps(&query)) {
@@ -6971,6 +7021,7 @@ impl<'a> Vm<'a> {
         "appearance", "transform", "icon", "overlays", "underlays", "verbs", "filters",
         "vis_flags", "vis_contents", "vis_locs", "group", "locs", "key", "ckey", "tag",
         "dir", "loc", "fps", "tick_lag", "color",
+        "step_x", "step_y", "bound_x", "bound_y", "bound_width", "bound_height",
     ];
 
     fn plain_class_fields(&self) -> &Vec<std::collections::HashSet<u32>> {
