@@ -22,6 +22,12 @@ bridge. Positive integer arguments are required; invalid options are reported.
 | `--net-max-active-transfers` | 64 | Concurrent active resource/file transfers tracked per link |
 | `--net-transfer-timeout-secs` | 60 | Base idle timeout in seconds for active transfers (plus 4 KiB/s last-packet transit allowance) |
 | `--net-max-ids-per-message` | 4096 | Maximum 4-byte IDs processed per poll, area, appearance, or verb request frame |
+| `--net-topics-per-tick` | 32 | `Topic()` requests (`0x0024`) admitted per link per tick |
+| `--net-mouse-per-tick` | 64 | Mouse input events (`0x0002` subtypes 3..=8) admitted per link per tick |
+| `--net-list-requests-per-tick` | 16 | Prompt/verb list expand/resolve and verb-definition requests per link per tick |
+| `--net-world-args-per-tick` | 1 | `in world` expand/resolve (`0x007c`, plain `0x002d`) requests per link per tick |
+| `--net-stat-tabs-per-tick` | 4 | Stat-panel tab selections (`0x006b`) admitted per link per tick |
+| `--net-commands-per-tick` | 64 | Movement and verb commands (`0x0002` subtypes 0/2) admitted per link per tick |
 
 Loopback bypasses IP rate/per-IP admission caps by default, while global connection
 and pre-admission caps still apply. `--net-limit-loopback` enables the IP caps for
@@ -48,9 +54,14 @@ bundle declarations and queue deferred file offers per link, idle active transfe
 expire after `--net-transfer-timeout-secs` plus a 4 KiB/s last-packet transit allowance
 (refreshed while queued output progresses on socket writes), and multi-ID request frames
 (`ref poll`, `area query`, `appearance resend/drop`, `verb request`) truncate beyond
-`--net-max-ids-per-message` with rate-limited diagnostics. Per-tick VM command budgets
-and broader work quotas remain separate follow-up work. These protections do not
-establish complete denial-of-service resistance.
+`--net-max-ids-per-message` with rate-limited diagnostics. Per-link per-tick VM command
+work budgets hold at most one excess frame at the head of the link (`Intake`) while leaving
+later input untouched in the frame reader and TCP receive buffer until the next tick;
+`advance_tick_after_poll` carries over events admitted during the poll that started a tick
+so bursts straddling a tick boundary cannot admit double the budget, EOF does not drop
+buffered budgeted frames, and `in world` expand/resolve verifies verb ownership and reuses
+a per-tick lazy world-atom name cache. These protections do not establish complete
+denial-of-service resistance.
 
 When the shared receive cap is full and every buffered holder has an incomplete
 frame, one holder is closed to recover capacity. Non-active links are preferred,

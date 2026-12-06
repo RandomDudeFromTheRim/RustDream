@@ -1229,37 +1229,194 @@ fn dispatch_verb_list_requests(
     }
 }
 
+const WORLD_ARG_ATOM_MASK: u32 = runtime::ticker::arg_type::MOB
+    | runtime::ticker::arg_type::OBJ
+    | runtime::ticker::arg_type::TURF
+    | runtime::ticker::arg_type::AREA;
+
+fn verb_val_type_bit(vm: &Vm<'_>, value: Val) -> u32 {
+    use runtime::ticker::arg_type;
+    match value.tag {
+        0x00 => arg_type::NULL,
+        0x06 => arg_type::TEXT | arg_type::MESSAGE,
+        0x2A => arg_type::NUM,
+        0x29 => {
+            let class = vm.objects.borrow().get(value.data as usize).map(|slot| slot.class_id);
+            class
+                .and_then(|class| vm.class_paths.get(class as usize))
+                .map_or(0, |path| match class_type_tag(path) {
+                    0x08 => arg_type::MOB,
+                    0x09 => arg_type::OBJ,
+                    0x0A => arg_type::TURF,
+                    0x0B => arg_type::AREA,
+                    _ => 0,
+                })
+        }
+        _ => 0,
+    }
+}
+
+fn verb_type_mask_accepts_bit(mask: u32, bit: u32) -> bool {
+    if mask == 0 || mask & runtime::ticker::arg_type::ANYTHING != 0 {
+        return true;
+    }
+    bit != 0 && mask & bit != 0
+}
+
+fn proc_world_arg_mask(vm: &Vm<'_>, proc_id: usize) -> u32 {
+    let Some(info) = vm.procs.get(proc_id) else {
+        return 0;
+    };
+    let Some(args) = vm.lists.get(info.args) else {
+        return 0;
+    };
+    let mut allowed = 0u32;
+    for arg in args.chunks_exact(4) {
+        let clause_kind = (arg[1] & 0xff) as u8;
+        if clause_kind != runtime::ticker::src_kind::WORLD {
+            continue;
+        }
+        let mask = arg[0];
+        if mask == 0 || (mask & runtime::ticker::arg_type::ANYTHING) != 0 {
+            allowed |= WORLD_ARG_ATOM_MASK;
+        } else {
+            allowed |= mask & WORLD_ARG_ATOM_MASK;
+        }
+    }
+    allowed
+}
+
+/// Check that `client_id` actually has access to a verb taking an `in world`
+/// argument matching `type_mask` before scanning the world atom table.
+fn client_has_world_arg_verb(
+    vm: &Vm<'_>,
+    server: &net::server::Server,
+    connection: u64,
+    client_id: u32,
+    type_mask: u32,
+) -> bool {
+    let required = if type_mask == 0 || (type_mask & runtime::ticker::arg_type::ANYTHING) != 0 {
+        WORLD_ARG_ATOM_MASK
+    } else {
+        type_mask & WORLD_ARG_ATOM_MASK
+    };
+    if required == 0 {
+        return false;
+    }
+    let client = Val::object(client_id);
+    let mob = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29).unwrap_or(Val::null());
+    let mut allowed = 0u32;
+    let mut check = |id: u32| {
+        let object = Val::object(id);
+        let Some(list) = vm.field_by_name(object, "verbs").filter(|v| v.tag == 0x28) else {
+            return false;
+        };
+        let candidates: Vec<(usize, u32)> = vm
+            .lists()
+            .items(list.data)
+            .into_iter()
+            .filter(|v| v.tag == 0x26)
+            .filter_map(|v| {
+                let proc = v.data as usize;
+                let mask = proc_world_arg_mask(vm, proc);
+                (mask & required & !allowed != 0).then_some((proc, mask))
+            })
+            .collect();
+        for (proc, mask) in candidates {
+            if let Ok(src) = vm.resolve_verb_src(proc, object, client, mob)
+                && let Some(current) = vm.verb_to_run(src, proc)
+            {
+                allowed |= mask & proc_world_arg_mask(vm, current);
+                if required & !allowed == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if check(client_id) {
+        return true;
+    }
+    if mob.tag != 0x29 {
+        return false;
+    }
+    if check(mob.data) {
+        return true;
+    }
+    if vm.contents.borrow().get(mob.data).iter().copied().any(&mut check) {
+        return true;
+    }
+    server.any_map_verb_source(connection, vm, check)
+}
+
+/// Per-tick cache for `in world` expand/resolve (`0x007c` / plain `0x002d`).
+#[derive(Default)]
+struct WorldArgCache {
+    tick: Option<u64>,
+    entries: Option<Vec<(Val, u32, Option<String>)>>,
+}
+
+impl WorldArgCache {
+    fn sync_tick(&mut self, tick: u64) {
+        if self.tick != Some(tick) {
+            self.tick = Some(tick);
+            self.entries = None;
+        }
+    }
+
+    fn ensure_entries(&mut self, vm: &Vm<'_>) -> &mut Vec<(Val, u32, Option<String>)> {
+        if self.entries.is_none() {
+            let entries = world_arg_atoms(vm)
+                .into_iter()
+                .map(|value| (value, verb_val_type_bit(vm, value), None))
+                .collect();
+            self.entries = Some(entries);
+        }
+        self.entries.as_mut().unwrap()
+    }
+}
+
 /// Answer c2s 0x007c with the world atoms whose names contain the typed text,
 /// and c2s 0x002d plain names with the world atom DD's `Verb_MatchNameInList`
 /// would choose. Unlike 0x003f, neither goes through a DMB argproc: the `in
 /// world` descriptor's high filter byte has no argproc entry.
 fn dispatch_world_arg_requests(
     vm: &Vm<'_>,
-    expands: Vec<net::server::WorldArgInvocation>,
-    resolves: Vec<net::server::WorldArgInvocation>,
+    requests: Vec<net::server::WorldArgInvocation>,
     server: &mut net::server::Server,
+    cache: &mut WorldArgCache,
 ) {
     use net::messages::{
         contains_full_word, input_choices, input_resolved, verb_choice_text, words_equal,
         S2C_INPUT_CHOICES, S2C_INPUT_RESOLVED,
     };
-    if expands.is_empty() && resolves.is_empty() {
+    if requests.is_empty() {
         return;
     }
-    let atoms = world_arg_atoms(vm);
-    for (invocation, resolving) in expands.into_iter().map(|i| (i, false))
-        .chain(resolves.into_iter().map(|i| (i, true)))
-    {
-        let named: Vec<(Val, String)> = atoms.iter().copied()
-            .filter(|&value| verb_type_mask_accepts(vm, invocation.type_mask, value))
-            .map(|value| (value, verb_choice_name(vm, value)))
-            .collect();
-        if resolving {
-            let found = named.iter()
-                .find(|(_, name)| words_equal(&invocation.text, name))
-                .map(|(value, _)| *value);
-            // DD's `0x0039` reply sends the matched DM value through
-            // `NetRef_EncodeTypeId`, not a client-held table ref.
+    cache.sync_tick(vm.now.get());
+    for invocation in requests {
+        let Some(client_id) = server.vm_client_for(invocation.connection) else {
+            continue;
+        };
+        if !client_has_world_arg_verb(vm, server, invocation.connection, client_id, invocation.type_mask) {
+            continue;
+        }
+        let entries = cache.ensure_entries(vm);
+        if invocation.resolving {
+            let mut found = None;
+            for (value, bit, cached_name) in entries.iter_mut() {
+                if !verb_type_mask_accepts_bit(invocation.type_mask, *bit) {
+                    continue;
+                }
+                let name = cached_name.get_or_insert_with(|| verb_choice_name(vm, *value));
+                if words_equal(&invocation.text, name)
+                    && vm.objects.borrow().get(value.data as usize).is_some()
+                    && words_equal(&invocation.text, &verb_choice_name(vm, *value))
+                {
+                    found = Some(*value);
+                    break;
+                }
+            }
             let (kind, value) = found.map_or((0, 0xffff), |value| dm_wire_ref(vm, value));
             if net::trace("ui") {
                 eprintln!(
@@ -1275,9 +1432,13 @@ fn dispatch_world_arg_requests(
         } else {
             let mut seen = std::collections::HashSet::new();
             let mut choices = Vec::new();
-            for (_, name) in named {
-                if seen.insert(name.clone()) && contains_full_word(&invocation.text, &name) {
-                    choices.push(verb_choice_text(&name));
+            for (value, bit, cached_name) in entries.iter_mut() {
+                if !verb_type_mask_accepts_bit(invocation.type_mask, *bit) {
+                    continue;
+                }
+                let name = cached_name.get_or_insert_with(|| verb_choice_name(vm, *value));
+                if seen.insert(name.clone()) && contains_full_word(&invocation.text, name) {
+                    choices.push(verb_choice_text(name));
                 }
             }
             if net::trace("ui") {
@@ -4271,6 +4432,7 @@ fn run_world(host: &mut ReloadHost) {
                 let mut busy = std::time::Duration::ZERO;
                 let mut map_busy = std::time::Duration::ZERO;
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
+                let mut world_arg_cache = WorldArgCache::default();
                 let mut last_tick = std::time::Instant::now();
                 loop {
                     if let Some(capture) = &mut capture {
@@ -4301,6 +4463,7 @@ fn run_world(host: &mut ReloadHost) {
                         }
                         previous_poll = std::time::Instant::now();
                     }
+                    server.set_command_room(&commands);
                     let network_poll = profiler::stage("network poll (includes wait)");
                     let poll_result = server.poll(wait);
                     drop(network_poll);
@@ -4349,6 +4512,8 @@ fn run_world(host: &mut ReloadHost) {
                         let _tick_work = profiler::stage("tick work");
                         TickTiming::mark(&mut timing, TickStage::Advance);
                         commands.new_tick();
+                        server.advance_tick_after_poll();
+                        world_arg_cache.sync_tick(vm.now.get());
                         let vm_started = serve_timing_enabled().then(std::time::Instant::now);
                         vm.drain();
                         TickTiming::mark(&mut timing, TickStage::Sleepers);
@@ -4414,6 +4579,10 @@ fn run_world(host: &mut ReloadHost) {
                     // A dropped connection runs the DMB's `/client/Del` and the
                     // built-in detach, which calls `mob.Logout()` and leaves the
                     // mob's key in place for a later reconnect.
+                    for conn in server.take_closed_connections() {
+                        hover_state.remove(&conn);
+                        commands.remove_connection(conn);
+                    }
                     let gone = server.take_closed_clients();
                     if !gone.is_empty() {
                         for client in gone {
@@ -4503,13 +4672,10 @@ fn run_world(host: &mut ReloadHost) {
                     // VM tick and send the answer to the connection that asked.
                     let expands = server.take_verb_expands();
                     let resolves = server.take_verb_resolves();
-                    let world_expands = server.take_world_arg_expands();
-                    let world_resolves = server.take_world_arg_resolves();
-                    if !expands.is_empty() || !resolves.is_empty()
-                        || !world_expands.is_empty() || !world_resolves.is_empty()
-                    {
+                    let world_args = server.take_world_args();
+                    if !expands.is_empty() || !resolves.is_empty() || !world_args.is_empty() {
                         dispatch_verb_list_requests(&vm, expands, resolves, &mut server);
-                        dispatch_world_arg_requests(&vm, world_expands, world_resolves, &mut server);
+                        dispatch_world_arg_requests(&vm, world_args, &mut server, &mut world_arg_cache);
                         vm.drain();
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);

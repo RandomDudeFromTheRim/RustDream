@@ -79,6 +79,18 @@ impl CommandQueue {
         true
     }
 
+    /// Open backlog slots remaining for `conn`.
+    pub(crate) fn remaining(&self, conn: u64) -> usize {
+        let queued = self.queues.iter().find(|(c, _)| *c == conn).map_or(0, |(_, q)| q.len());
+        MAX_BACKLOG.saturating_sub(queued)
+    }
+
+    /// Drop queued commands and tick state for a disconnected link.
+    pub(crate) fn remove_connection(&mut self, conn: u64) {
+        self.queues.retain(|(c, _)| *c != conn);
+        self.used.remove(&conn);
+    }
+
     /// A new tick: every client gets one regular command again.
     pub(crate) fn new_tick(&mut self) {
         self.used.clear();
@@ -191,7 +203,12 @@ mod tests {
         // Another client's queue is separate.
         assert!(q.push(step(2, 1), false));
         // Running one frees a slot.
+        assert_eq!(q.remaining(1), 0);
+        assert_eq!(q.remaining(2), MAX_BACKLOG - 1);
         assert_eq!(q.take_ready().len(), 2);
+        assert_eq!(q.remaining(1), 1);
         assert!(q.push(step(1, 4), false));
+        q.remove_connection(1);
+        assert_eq!(q.remaining(1), MAX_BACKLOG);
     }
 }

@@ -165,6 +165,8 @@ fn wire_log_enabled() -> bool {
     crate::net::trace("net")
 }
 
+#[path = "server_intake.rs"]
+mod intake;
 #[path = "server_lifecycle.rs"]
 mod lifecycle;
 pub use lifecycle::{quit, TopicReply, WORLD_TOPIC};
@@ -412,6 +414,7 @@ pub struct WorldArgInvocation {
     pub connection: u64,
     pub type_mask: u32,
     pub text: String,
+    pub resolving: bool,
 }
 
 /// A decoded c2s mouse command waiting for the VM's `/client` mouse proc.
@@ -650,6 +653,7 @@ struct Client {
     addr: SocketAddr,
     reader: C2sFrameReader,
     read_eof: bool,
+    intake: intake::Intake,
     out: Vec<u8>,
     out_written: u64,
     max_out_bytes: usize,
@@ -840,6 +844,7 @@ impl Client {
             addr,
             reader: C2sFrameReader::new(),
             read_eof: false,
+            intake: intake::Intake::default(),
             out: Vec::new(),
             out_written: 0,
             max_out_bytes: crate::net::limits::NetLimits::default().max_out_bytes,
@@ -1755,9 +1760,8 @@ pub struct Server {
     verb_expands: Vec<VerbListInvocation>,
     verb_resolves: Vec<VerbListInvocation>,
     /// `in world` expansions (c2s 0x007c) and plain-name resolves (c2s
-    /// 0x002d), both built from the VM's world atoms on a tick.
-    world_arg_expands: Vec<WorldArgInvocation>,
-    world_arg_resolves: Vec<WorldArgInvocation>,
+    /// 0x002d), in arrival order, both built from the VM's world atoms on a tick.
+    world_args: Vec<WorldArgInvocation>,
     /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
     moves: Vec<MoveIntent>,
     /// Arrival order of `moves` and `verbs` (true: the next verb), so the
@@ -1803,6 +1807,9 @@ pub struct Server {
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
+    /// Connection ids that disconnected since the previous poll (including links
+    /// without a bound VM client), so command queues and hover state never leak.
+    closed_connections: Vec<u64>,
     /// Login gate, input ticks and world Topic queue (`server_lifecycle.rs`).
     lifecycle: lifecycle::LinkGate,
     /// The animate() step lists clients were last sent, with their appearance ids.
@@ -2499,7 +2506,7 @@ impl Server {
             resource_ordinals,
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
-            world_arg_expands: Vec::new(), world_arg_resolves: Vec::new(),
+            world_args: Vec::new(),
             moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
@@ -2510,6 +2517,7 @@ impl Server {
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
+            closed_connections: Vec::new(),
             lifecycle: lifecycle::LinkGate::default(),
             vis: VisState::default(),
             vis_scanned: false,
@@ -2829,14 +2837,56 @@ impl Server {
         std::mem::take(&mut self.verb_resolves)
     }
 
-    /// `in world` expansion requests (c2s 0x007c) since the previous poll.
-    pub fn take_world_arg_expands(&mut self) -> Vec<WorldArgInvocation> {
-        std::mem::take(&mut self.world_arg_expands)
+    /// `in world` expansion (c2s 0x007c) and plain-name resolve (c2s 0x002d)
+    /// requests since the previous poll, in arrival order.
+    pub fn take_world_args(&mut self) -> Vec<WorldArgInvocation> {
+        std::mem::take(&mut self.world_args)
     }
 
-    /// Plain-name `in world` resolves (c2s 0x002d) since the previous poll.
-    pub fn take_world_arg_resolves(&mut self) -> Vec<WorldArgInvocation> {
-        std::mem::take(&mut self.world_arg_resolves)
+    /// Disconnected connection ids since the previous poll.
+    pub fn take_closed_connections(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.closed_connections)
+    }
+
+    /// Check whether any map/HUD/turf/area atom currently visible to `connection`
+    /// satisfies `check` (used to validate `in world` verb ownership).
+    pub(crate) fn any_map_verb_source(
+        &self,
+        connection: u64,
+        vm: &Vm<'_>,
+        mut check: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let Some(c) = self.clients.iter().find(|c| c.conn_id == connection) else {
+            return false;
+        };
+        if c.held_by_object
+            .keys()
+            .copied()
+            .chain(c.hud.as_ref().into_iter().flat_map(|h| h.placements.iter().map(|p| p.object_id)))
+            .any(&mut check)
+        {
+            return true;
+        }
+        let Some((ox, oy, z, w, h)) = c.cache else {
+            return false;
+        };
+        let mut areas = HashSet::new();
+        for y in i32::from(oy)..i32::from(oy) + i32::from(h) {
+            for x in i32::from(ox)..i32::from(ox) + i32::from(w) {
+                if let Some(turf) = vm.turf_at(x + 1, y + 1, i32::from(z) + 1) {
+                    if check(turf) {
+                        return true;
+                    }
+                    if let Some(area) = vm.field_by_name(Val::object(turf), "loc").filter(|v| v.tag == 0x29)
+                        && areas.insert(area.data)
+                        && check(area.data)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Mouse commands decoded since the previous poll, for the main thread.
@@ -5324,11 +5374,22 @@ impl Server {
         }
         for i in 0..self.clients.len() {
             if closed.contains(&i) { continue; }
+            self.clients[i].intake.begin_poll();
+            if self.clients[i].intake.blocked() {
+                if let Err(error) = self.service_pending(i) {
+                    self.clients[i].log(format!("!! handle error: {error}"));
+                    closed.push(i);
+                    continue;
+                }
+                if !self.clients[i].intake.blocked() {
+                    had_work = true;
+                }
+            }
             let limits = &self.config.limits;
             let client = &mut self.clients[i];
             let mut budget = limits.read_bytes_per_poll;
             let mut buf = [0u8; 65536];
-            while !client.read_eof && budget > 0 {
+            while !client.read_eof && !client.intake.blocked() && budget > 0 {
                 let buffer_limit = if client.phase == Phase::Active || client.phase == Phase::ServerTopic {
                     limits.buffer_bytes
                 } else {
@@ -5363,6 +5424,9 @@ impl Server {
             // Dispatch before parsing the next frame: the handshake can change
             // both the stream prefix and the applicable pre-admission bound.
             for _ in 0..self.config.limits.frames_per_poll {
+                if self.clients[i].intake.blocked() {
+                    break;
+                }
                 let client = &mut self.clients[i];
                 let max_payload = if client.phase == Phase::Active || client.phase == Phase::ServerTopic {
                     Some(self.config.limits.buffer_bytes.min(self.config.limits.total_buffer_bytes).saturating_sub(12))
@@ -5386,7 +5450,9 @@ impl Server {
                         }
                     }
                     Ok(None) => {
-                        if self.clients[i].read_eof { closed.push(i); }
+                        if self.clients[i].read_eof && !self.clients[i].intake.blocked() {
+                            closed.push(i);
+                        }
                         break;
                     }
                     Err(error) => {
@@ -5396,7 +5462,10 @@ impl Server {
                     }
                 }
             }
-            if self.clients[i].read_eof && self.clients[i].reader.inner.buffered() == 0 {
+            if self.clients[i].read_eof
+                && self.clients[i].reader.inner.buffered() == 0
+                && !self.clients[i].intake.blocked()
+            {
                 closed.push(i);
             }
         }
@@ -5524,6 +5593,7 @@ impl Server {
             if let Some(object) = c.vm_client {
                 self.closed_clients.push(object);
             }
+            self.closed_connections.push(c.conn_id);
             self.lifecycle.last_input.remove(&c.conn_id);
             self.lifecycle.held.remove(&c.conn_id);
             self.pending_latency.remove(&c.conn_id);
@@ -5621,7 +5691,7 @@ impl Server {
             return Ok(());
         }
 
-        self.on_command(idx, typ, &plain)
+        self.receive_command(idx, typ, plain)
     }
 
     /// c2s `0x00bf`, a hub/host connection test, valid on a link in any
@@ -6561,10 +6631,11 @@ impl Server {
                         // The world-atom popup DD builds for 0x007c sends a
                         // plain name, without a `.0x` suffix. Find that atom
                         // among the world atoms on the next VM tick.
-                        self.world_arg_resolves.push(WorldArgInvocation {
+                        self.world_args.push(WorldArgInvocation {
                             connection: self.clients[idx].conn_id,
                             type_mask: mask,
                             text,
+                            resolving: true,
                         });
                     }
                 }
@@ -6576,10 +6647,11 @@ impl Server {
                     self.clients[idx].log(format!(
                         "world arg expand mask={type_mask:#x} text={text:?}"
                     ));
-                    self.world_arg_expands.push(WorldArgInvocation {
+                    self.world_args.push(WorldArgInvocation {
                         connection: self.clients[idx].conn_id,
                         type_mask,
                         text,
+                        resolving: false,
                     });
                 }
             }
@@ -7898,7 +7970,7 @@ mod tests {
     }
 
     pub(super) struct MockClient {
-        stream: TcpStream,
+        pub(super) stream: TcpStream,
         reader: FrameReader,
         key: u32,
         seq: u16,
@@ -7928,9 +8000,13 @@ mod tests {
             client
         }
 
-        fn send(&mut self, server: &mut Server, typ: u16, body: &[u8]) {
+        pub(super) fn send_raw(&mut self, typ: u16, body: &[u8]) {
             self.stream.write_all(&encode_c2s(self.seq, typ, body, self.key).unwrap()).unwrap();
             self.seq += 1;
+        }
+
+        pub(super) fn send(&mut self, server: &mut Server, typ: u16, body: &[u8]) {
+            self.send_raw(typ, body);
             server.poll(Duration::ZERO).unwrap();
         }
 
@@ -9043,28 +9119,32 @@ mod tests {
         body.extend_from_slice(b"Assistant");
         client.send(&mut server, C2S_WORLD_ARG_EXPAND, &body);
         server.poll(Duration::from_millis(50)).unwrap();
-        let expands = server.take_world_arg_expands();
+        let expands = server.take_world_args();
         assert_eq!(expands.len(), 1);
         assert_eq!(expands[0].connection, connection);
         assert_eq!(expands[0].type_mask, 1);
         assert_eq!(expands[0].text, "Assistant");
-        assert!(server.take_world_arg_resolves().is_empty());
+        assert!(!expands[0].resolving);
 
+        // A second world-arg request in the same tick waits until the next tick.
         body.push(0);
         client.send(&mut server, C2S_ATOM_ARG_RESOLVE, &body);
         server.poll(Duration::from_millis(50)).unwrap();
-        let resolves = server.take_world_arg_resolves();
+        assert!(server.take_world_args().is_empty());
+        server.new_tick();
+        server.poll(Duration::from_millis(50)).unwrap();
+        let resolves = server.take_world_args();
         assert_eq!(resolves.len(), 1);
         assert_eq!(resolves[0].connection, connection);
         assert_eq!(resolves[0].type_mask, 1);
         assert_eq!(resolves[0].text, "Assistant");
-        assert!(server.take_world_arg_expands().is_empty());
+        assert!(resolves[0].resolving);
 
-        // A `.0x` ref still takes DD's immediate reply path.
+        // A `.0x` ref uses the list budget and still takes DD's immediate reply path.
         let mut ref_body = 0x0001u32.to_le_bytes().to_vec();
         ref_body.extend_from_slice(b"Assistant.0x3000123\0");
         client.send(&mut server, C2S_ATOM_ARG_RESOLVE, &ref_body);
-        assert!(server.take_world_arg_resolves().is_empty());
+        assert!(server.take_world_args().is_empty());
         server.poll(Duration::from_millis(50)).unwrap();
         let frames = client.read_until(S2C_INPUT_RESOLVED);
         assert_eq!(frames.last().unwrap().1, input_resolved(2, 0x123));

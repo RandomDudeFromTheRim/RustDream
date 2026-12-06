@@ -25,6 +25,12 @@ pub struct NetLimits {
     pub max_active_transfers: usize,
     pub transfer_timeout: Duration,
     pub max_ids_per_message: usize,
+    pub topics_per_tick: u32,
+    pub mouse_per_tick: u32,
+    pub list_requests_per_tick: u32,
+    pub world_args_per_tick: u32,
+    pub stat_tabs_per_tick: u32,
+    pub commands_per_tick: u32,
     pub limit_loopback: bool,
 }
 
@@ -47,6 +53,12 @@ impl Default for NetLimits {
             max_active_transfers: 64,
             transfer_timeout: Duration::from_secs(60),
             max_ids_per_message: 4096,
+            topics_per_tick: 32,
+            mouse_per_tick: 64,
+            list_requests_per_tick: 16,
+            world_args_per_tick: 1,
+            stat_tabs_per_tick: 4,
+            commands_per_tick: 64,
             limit_loopback: false,
         }
     }
@@ -73,6 +85,22 @@ impl NetLimits {
             ("--net-accepts-per-poll", &mut limits.accepts_per_poll),
             ("--net-max-active-transfers", &mut limits.max_active_transfers),
             ("--net-max-ids-per-message", &mut limits.max_ids_per_message),
+        ] {
+            if let Some(at) = args.iter().position(|arg| arg == flag) {
+                *value = args
+                    .get(at + 1)
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("{flag} requires a positive integer"))?;
+            }
+        }
+        for (flag, value) in [
+            ("--net-topics-per-tick", &mut limits.topics_per_tick),
+            ("--net-mouse-per-tick", &mut limits.mouse_per_tick),
+            ("--net-list-requests-per-tick", &mut limits.list_requests_per_tick),
+            ("--net-world-args-per-tick", &mut limits.world_args_per_tick),
+            ("--net-stat-tabs-per-tick", &mut limits.stat_tabs_per_tick),
+            ("--net-commands-per-tick", &mut limits.commands_per_tick),
         ] {
             if let Some(at) = args.iter().position(|arg| arg == flag) {
                 *value = args
@@ -286,6 +314,18 @@ mod tests {
             "15",
             "--net-max-ids-per-message",
             "1024",
+            "--net-topics-per-tick",
+            "8",
+            "--net-mouse-per-tick",
+            "12",
+            "--net-list-requests-per-tick",
+            "6",
+            "--net-world-args-per-tick",
+            "2",
+            "--net-stat-tabs-per-tick",
+            "3",
+            "--net-commands-per-tick",
+            "16",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -294,5 +334,11 @@ mod tests {
         assert_eq!(limits.max_active_transfers, 12);
         assert_eq!(limits.transfer_timeout, Duration::from_secs(15));
         assert_eq!(limits.max_ids_per_message, 1024);
+        assert_eq!(limits.topics_per_tick, 8);
+        assert_eq!(limits.mouse_per_tick, 12);
+        assert_eq!(limits.list_requests_per_tick, 6);
+        assert_eq!(limits.world_args_per_tick, 2);
+        assert_eq!(limits.stat_tabs_per_tick, 3);
+        assert_eq!(limits.commands_per_tick, 16);
     }
 }
