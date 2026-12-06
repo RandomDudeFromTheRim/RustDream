@@ -540,7 +540,7 @@ pub(crate) struct Vector {
 
 #[derive(Clone)]
 pub(crate) struct Frame {
-    pub(crate) code_snapshot: RefCell<Option<Rc<Vec<u32>>>>,
+    pub(crate) code_snapshot: RefCell<Option<Rc<[u32]>>>,
     pub(crate) profile_wall: Cell<Option<Instant>>,
     pub(crate) profile_fresh: Cell<bool>,
     pub(crate) detached_spawn: bool,
@@ -1091,6 +1091,36 @@ pub(crate) fn atom_turf(f: &Frame, id: u32) -> Option<u32> {
 }
 
 /// Coordinates exposed by atom.x/y/z. Nested movables read zero in these fields.
+pub(crate) fn atom_contents(f: &Frame, owner: u32, tag: u8) -> Val {
+    if tag == 0x0b {
+        let list = f.contents.borrow().area_views.get(&owner).copied();
+        let id = list.unwrap_or_else(|| {
+            let id = f.push_list(Vec::new());
+            let mut contents = f.contents.borrow_mut();
+            contents.area_views.insert(owner, id);
+            contents.view_areas.insert(id, owner);
+            super::refcount::pin_list(id);
+            id
+        });
+        return Val { tag: 0x28, data: id };
+    }
+    let cached = f.contents.borrow().direct_views.get(&owner).copied();
+    let list = cached.unwrap_or_else(|| {
+        let list = f.push_list(Vec::new());
+        let mut contents = f.contents.borrow_mut();
+        contents.direct_views.insert(owner, list);
+        contents.view_direct.insert(list, owner);
+        drop(contents);
+        if matches!(tag, 0x08 | 0x09) {
+            f.world.ref_counts.borrow_mut().register_owned_view(list, owner);
+        } else {
+            super::refcount::pin_list(list);
+        }
+        list
+    });
+    Val { tag: 0x28, data: list }
+}
+
 pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
     let tag = object_tag(f, id);
     if tag == 0x0B {
@@ -1389,43 +1419,11 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
                 }
                 return f.world.get(*id);
             }
-            if *id == f.contents_id && let Some(receiver) = field_target(f)
-                && object_tag(f, receiver as u32) == 0x0b
-            {
-                let area = receiver as u32;
-                let list = f.contents.borrow().area_views.get(&area).copied();
-                let id = list.unwrap_or_else(|| {
-                    let id = f.push_list(Vec::new());
-                    let mut contents = f.contents.borrow_mut();
-                    contents.area_views.insert(area, id);
-                    contents.view_areas.insert(id, area);
-                    // The view lives in the contents index, not in a DM slot;
-                    // without a pin its creation candidate would collapse it.
-                    super::refcount::pin_list(id);
-                    id
-                });
-                return Val { tag: 0x28, data: id };
-            }
-            // Contents are live owner-specific views, including when empty.
-            if *id == f.contents_id && let Some(receiver) = field_target(f)
-                && matches!(object_tag(f, receiver as u32), 0x08 | 0x09 | 0x0A)
-            {
-                let owner = receiver as u32;
-                let cached = f.contents.borrow().direct_views.get(&owner).copied();
-                let list = cached.unwrap_or_else(|| {
-                    let list = f.push_list(Vec::new());
-                    let mut contents = f.contents.borrow_mut();
-                    contents.direct_views.insert(owner, list);
-                    contents.view_direct.insert(list, owner);
-                    drop(contents);
-                    if matches!(object_tag(f, owner), 0x08 | 0x09) {
-                        f.world.ref_counts.borrow_mut().register_owned_view(list, owner);
-                    } else {
-                        super::refcount::pin_list(list);
-                    }
-                    list
-                });
-                return Val { tag: 0x28, data: list };
+            if *id == f.contents_id && let Some(receiver) = field_target(f) {
+                let tag = object_tag(f, receiver as u32);
+                if matches!(tag, 0x08..=0x0b) {
+                    return atom_contents(f, receiver as u32, tag);
+                }
             }
             // `.len` is the built-in length var of a list (real BYOND: 516 accepts
             // `L.len` reads and `L.len = n` resizes the list).
@@ -1679,7 +1677,18 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
 /// What an atom's built-in var stores for a written value (dd.exe,
 /// tests/probes_diff/builtinwrites T8/T10): the flag vars keep one bit, and the
 /// text vars keep only text.
-fn coerce_atom_var(f: &Frame, owner: usize, id: u32, val: Val) -> Val {
+pub(crate) fn is_coerced_atom_var(name: &str) -> bool {
+    matches!(
+        name,
+        "alpha" | "pixel_x" | "pixel_y" | "pixel_z" | "pixel_w"
+            | "maptext_x" | "maptext_y" | "maptext_width" | "maptext_height"
+            | "invisibility" | "infra_luminosity" | "luminosity"
+            | "density" | "opacity" | "override" | "mouse_drop_zone"
+            | "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext"
+    )
+}
+
+pub(crate) fn coerce_atom_var(f: &Frame, owner: usize, id: u32, val: Val) -> Val {
     let Some(name) = f.strings.get(id as usize).map(String::as_str) else { return val };
     let is_atom = f.objects.borrow().get(owner)
         .is_some_and(|slot| matches!(f.class_tags.get(slot.class_id as usize), Some(0x08..=0x0B)));
@@ -1723,11 +1732,7 @@ fn coerce_atom_var(f: &Frame, owner: usize, id: u32, val: Val) -> Val {
 }
 
 /// Var ids that can change an atom's `0x0026` appearance or its map placement.
-fn is_visual_field(f: &Frame, id: u32) -> bool {
-    let Some(name) = f.strings.get(id as usize).map(String::as_str) else {
-        return false;
-    };
-    // Every appearance field the wire encodes (MakeProtoObjAppearance/SetAnimVar).
+pub(crate) fn is_visual_field_name(name: &str) -> bool {
     matches!(
         name,
         "name" | "icon" | "icon_state" | "dir" | "layer" | "color" | "alpha"
@@ -1739,6 +1744,10 @@ fn is_visual_field(f: &Frame, id: u32) -> bool {
             | "mouse_drag_pointer" | "mouse_drop_pointer" | "icon_w" | "icon_z" | "vis_flags"
             | "infra_luminosity" | "screen_loc" | "filters" | "overlays" | "underlays"
     )
+}
+
+fn is_visual_field(f: &Frame, id: u32) -> bool {
+    f.strings.get(id as usize).is_some_and(|name| is_visual_field_name(name))
 }
 
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
@@ -2052,6 +2061,75 @@ impl Fields {
                 entries.binary_search_by_key(id, |(key, _)| *key).ok().map(|i| &entries[i].1)
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn get_hint(&self, id: u32, hint: &Cell<usize>) -> Option<Val> {
+        let pos = hint.get();
+        match self {
+            Fields::Inline { ids, values, len, .. } => {
+                let used = *len as usize;
+                if pos < used && ids[pos] == id {
+                    return Some(values[pos]);
+                }
+                Self::inline_pos(ids, used, id).ok().map(|i| {
+                    hint.set(i);
+                    values[i]
+                })
+            }
+            Fields::Dense { entries, .. } => {
+                if let Some(&(k, v)) = entries.get(pos)
+                    && k == id
+                {
+                    return Some(v);
+                }
+                entries.binary_search_by_key(&id, |(key, _)| *key).ok().map(|i| {
+                    hint.set(i);
+                    entries[i].1
+                })
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_hint(&mut self, id: u32, value: Val, hint: &Cell<usize>) -> Option<Val> {
+        let pos = hint.get();
+        match self {
+            Fields::Inline { owner, ids, values, len } => {
+                if pos < *len as usize && ids[pos] == id {
+                    let old = std::mem::replace(&mut values[pos], value);
+                    if *owner != u32::MAX {
+                        super::refcount::track_field_replace(*owner, id, Some(old), Some(value));
+                    }
+                    return Some(old);
+                }
+            }
+            Fields::Dense { owner, entries } => {
+                if let Some(entry) = entries.get_mut(pos)
+                    && entry.0 == id
+                {
+                    let old = std::mem::replace(&mut entry.1, value);
+                    if *owner != u32::MAX {
+                        super::refcount::track_field_replace(*owner, id, Some(old), Some(value));
+                    }
+                    return Some(old);
+                }
+            }
+        }
+        let old = self.insert(id, value);
+        match self {
+            Fields::Inline { ids, len, .. } => {
+                if let Ok(i) = Self::inline_pos(ids, *len as usize, id) {
+                    hint.set(i);
+                }
+            }
+            Fields::Dense { entries, .. } => {
+                if let Ok(i) = entries.binary_search_by_key(&id, |(key, _)| *key) {
+                    hint.set(i);
+                }
+            }
+        }
+        old
     }
 
     pub(crate) fn owner(&self) -> u32 {
@@ -2402,7 +2480,7 @@ pub(crate) enum ResumeAction {
 /// One suspended frame of a call chain. `frames[0]` is the innermost (deepest) frame.
 #[derive(Clone)]
 pub(crate) struct Cont {
-    pub(crate) words: Rc<Vec<u32>>,
+    pub(crate) words: super::shared_code::CodeRef,
     pub(crate) pc: usize,
     pub(crate) stack: Vec<Val>,
     pub(crate) f: Frame,
@@ -2713,6 +2791,8 @@ pub(crate) struct Vm<'a> {
     /// Declared field ids that have no special read/write behaviour, per class.
     /// Built lazily from `class_var_order` and `class_defaults`.
     pub(crate) plain_class_fields: std::cell::OnceCell<Vec<std::collections::HashSet<u32>>>,
+    pub(crate) predecode: super::predecode::Predecode,
+    pub(crate) field_sites: super::field_sites::Procedures,
     pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
     pub(crate) world_var_ids: Rc<Vec<u32>>,
     pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
@@ -3224,6 +3304,8 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         genesis_seen: Cell::new(false), loc_id_spatial: u32::MAX, vars_id: u32::MAX,
         class_var_order: Rc::new(vec![Vec::new()]),
         plain_class_fields: std::cell::OnceCell::new(),
+        predecode: Default::default(),
+        field_sites: Default::default(),
         builtin_var_ids: Rc::new(HashMap::new()), world_var_ids: Rc::new(Vec::new()),
         vars_proxies: Rc::new(RefCell::new(HashMap::new())),
         alist_ids: Rc::new(RefCell::new(std::collections::HashSet::new())),

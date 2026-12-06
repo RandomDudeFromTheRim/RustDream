@@ -813,6 +813,10 @@ impl<'a> Vm<'a> {
         // (0x13f) decodes and reads it again when the assignment is used as a value
         // (`y = max(x += 5, 0)`), as dd.exe re-evaluates the previous instruction's operand.
         let mut last_aug_operand: Option<usize> = None;
+        let fast = !capture && !self.debug.profile_ops && !self.debug.mi;
+        let cur_proc = self.cur_proc.get();
+        let predecoded = fast.then(|| self.predecode.instructions(self, cur_proc, words)).flatten();
+        let field_sites = fast.then(|| self.field_sites.get(self, cur_proc, words)).flatten();
         while pc < words.len() {
             budget += 1;
             if capture && budget % 128 == 0 {
@@ -1935,10 +1939,18 @@ impl<'a> Vm<'a> {
                     stack.push(out);
                 }
                 0x30 => {
-                    let argc = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    let pid = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
+                    let (argc, pid) = if let Some(code) = predecoded
+                        && let super::predecode::Operands::GlobalCall { argc, proc } = code[here].operands
+                    {
+                        pc = code[here].next as usize;
+                        (argc as usize, proc as usize)
+                    } else {
+                        let argc = *words.get(pc).unwrap_or(&0) as usize;
+                        pc += 1;
+                        let pid = *words.get(pc).unwrap_or(&0) as usize;
+                        pc += 1;
+                        (argc, pid)
+                    };
                     let mut argv: Vec<Val> = Vec::with_capacity(argc);
                     for _ in 0..argc {
                         argv.push(stack.pop().unwrap_or(Val::null()));
@@ -1952,6 +1964,41 @@ impl<'a> Vm<'a> {
                     stack.push(r);
                 }
                 0x33 => {
+                    if let Some(sites) = field_sites
+                        && let Some(site) = sites.at(words, here)
+                    {
+                        pc = site.next;
+                        let v = site.read(self, f, stack, scratch)?;
+                        stack.push(v);
+                        scratch.take(0);
+                        continue;
+                    }
+                    if let Some(code) = predecoded {
+                        match code[here].operands {
+                            super::predecode::Operands::Variable(slot) => {
+                                pc = code[here].next as usize;
+                                let v = slot.read(self, f)?;
+                                self.scratch_replace(f, stack, scratch, 0, v);
+                                stack.push(v);
+                                scratch.take(0);
+                                continue;
+                            }
+                            super::predecode::Operands::Member(base, field) => {
+                                pc = code[here].next as usize;
+                                let receiver = base.read(self, f)?;
+                                self.scratch_replace(f, stack, scratch, 0, receiver);
+                                scratch.take(0);
+                                let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                                self.replace_cache(f, receiver);
+                                drop(roots);
+                                let v = self.read_scratch_target(f, stack, scratch, &Var::Field(field))?;
+                                stack.push(v);
+                                scratch.take(0);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     let var = decode_var(words, &mut pc);
                     let v = self.read_scratch_target(f, stack, scratch, &var)?;
                     stack.push(v);
@@ -1959,6 +2006,58 @@ impl<'a> Vm<'a> {
                 }
                 0x34 | 0x35 => {
                     last_aug_operand = Some(pc);
+                    if let Some(sites) = field_sites
+                        && let Some(site) = sites.at(words, here)
+                    {
+                        pc = site.next;
+                        let v = stack.pop().unwrap_or(Val::null());
+                        let values = [v];
+                        let expression = (op == 0x35).then(|| BorrowedValueRoots::stack(&values, &self.world.ref_counts));
+                        self.scratch_replace(f, stack, scratch, 0, v);
+                        let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                        site.write(self, f, stack, scratch, v, depth)?;
+                        drop(roots);
+                        if op == 0x35 {
+                            stack.push(v);
+                        }
+                        drop(expression);
+                        continue;
+                    }
+                    if let Some(code) = predecoded
+                        && let super::predecode::Operands::Variable(slot) = code[here].operands
+                    {
+                        pc = code[here].next as usize;
+                        let v = stack.pop().unwrap_or(Val::null());
+                        // Fast non-refcounted local assignment.
+                        if let super::predecode::Slot::Local(idx) = slot
+                            && !matches!(v.tag, 0x28 | 0x29)
+                            && let Some(cell) = f.locals.get_mut(idx as usize)
+                            && !matches!(cell.tag, 0x28 | 0x29)
+                        {
+                            *cell = v;
+                            self.scratch_replace(f, stack, scratch, 0, v);
+                            scratch.take(0);
+                            if op == 0x35 {
+                                stack.push(v);
+                            }
+                            continue;
+                        }
+                        let values = [v];
+                        let expression = (op == 0x35).then(|| BorrowedValueRoots::stack(&values, &self.world.ref_counts));
+                        self.scratch_replace(f, stack, scratch, 0, v);
+                        let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                        let var = slot.var();
+                        let old_cache = f.cache.get();
+                        let cache_write = matches!(var, Var::Cache);
+                        self.assign_scratch(f, scratch, var, v, depth)?;
+                        if cache_write { self.settle_cache_release(f, old_cache, f.cache.get()); }
+                        drop(roots);
+                        if op == 0x35 {
+                            stack.push(v);
+                        }
+                        drop(expression);
+                        continue;
+                    }
                     let var = decode_var(words, &mut pc);
                     let v = stack.pop().unwrap_or(Val::null());
                     let values = [v];
@@ -2723,6 +2822,13 @@ impl<'a> Vm<'a> {
                     stack.push(self.steps_to(f, from, target, min));
                 }
                 0x50 => {
+                    if let Some(code) = predecoded
+                        && let super::predecode::Operands::Constant(v) = code[here].operands
+                    {
+                        pc = code[here].next as usize;
+                        stack.push(v);
+                        continue;
+                    }
                     let v = *words.get(pc).unwrap_or(&0) as i32;
                     pc += 1;
                     stack.push(Val::num(v as f32));
@@ -2919,6 +3025,13 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
                 }
                 0x60 => {
+                    if let Some(code) = predecoded
+                        && let super::predecode::Operands::Constant(v) = code[here].operands
+                    {
+                        pc = code[here].next as usize;
+                        stack.push(v);
+                        continue;
+                    }
                     let mut v = decode_value_val(words, &mut pc);
                     if v.tag == 0x29 { v.tag = PROTOTYPE_TAG; }
                     if v.tag == 0x08 {
@@ -6430,13 +6543,13 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn replace_cache(&self, f: &Frame, value: Val) {
+    pub(super) fn replace_cache(&self, f: &Frame, value: Val) {
         let old = f.cache.get();
         f.set_cache(value);
         self.settle_cache_release(f, old, value);
     }
 
-    fn scratch_replace(&self, f: &Frame, stack: &[Val], scratch: &ScratchValues, slot: usize, value: Val) {
+    pub(super) fn scratch_replace(&self, f: &Frame, stack: &[Val], scratch: &ScratchValues, slot: usize, value: Val) {
         let old = scratch.replace(slot, value);
         if self.debug.scratch {
             let path = self.proc_paths.get(self.cur_proc.get()).map_or("?", String::as_str);
@@ -6467,7 +6580,7 @@ impl<'a> Vm<'a> {
     }
 
     /// Resolution writes A; a chained receiver transfers A to the frame cache.
-    fn read_scratch_target(&self, f: &Frame, stack: &[Val], scratch: &ScratchValues, var: &Var) -> Result<Val, String> {
+    pub(super) fn read_scratch_target(&self, f: &Frame, stack: &[Val], scratch: &ScratchValues, var: &Var) -> Result<Val, String> {
         if let Var::SetCache(base, member) = var {
             let receiver = self.read_scratch_target(f, stack, scratch, base)?;
             scratch.take(0);
@@ -6532,7 +6645,7 @@ impl<'a> Vm<'a> {
         self.discard_value(f, stack, container);
     }
 
-    fn assign_scratch(&self, f: &mut Frame, scratch: &ScratchValues, var: Var, value: Val, depth: usize) -> Result<(), String> {
+    pub(super) fn assign_scratch(&self, f: &mut Frame, scratch: &ScratchValues, var: Var, value: Val, depth: usize) -> Result<(), String> {
         self.scratch_replace(f, &[], scratch, 0, value);
         let transfer = matches!(var, Var::Usr | Var::Src | Var::Dot | Var::Cache | Var::CacheKey
             | Var::Arg(_) | Var::Local(_) | Var::Global(_));
@@ -6884,7 +6997,7 @@ impl<'a> Vm<'a> {
         })
     }
 
-    fn is_plain_field(&self, class_id: u32, field: u32) -> bool {
+    pub(super) fn is_plain_field(&self, class_id: u32, field: u32) -> bool {
         self.plain_class_fields().get(class_id as usize).is_some_and(|ids| ids.contains(&field))
     }
 

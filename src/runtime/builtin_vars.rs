@@ -19,7 +19,7 @@ use super::appearance::APPEARANCE;
 use super::state::*;
 
 /// Every var name some rule below (or `readonly_write_error`) applies to.
-fn is_rule_var(name: &str) -> bool {
+pub(super) fn is_rule_var(name: &str) -> bool {
     matches!(
         name,
         "contents" | "domain" | "cpu" | "turf" | "area" | "realtime" | "loop_checks" | "port"
@@ -223,7 +223,7 @@ impl Vm<'_> {
 
     /// `A.contents = value`: everything in value moves into A, everything else in
     /// A moves to null.
-    fn replace_contents(&self, f: &Frame, owner: u32, value: Val) -> Result<(), String> {
+    pub(super) fn replace_contents(&self, f: &Frame, owner: u32, value: Val) -> Result<(), String> {
         let wanted: Vec<Val> = match value.tag {
             0x28 => f.list_items(value.data),
             0x00 => Vec::new(),

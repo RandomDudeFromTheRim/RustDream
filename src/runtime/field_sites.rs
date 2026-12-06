@@ -1,0 +1,430 @@
+//! Monomorphic per-PC field-site caches for compiled DMB procedures.
+//!
+//! Each `0x33` (GetVar) / `0x34` (SetVar) / `0x35` (SetVarExpr) site whose
+//! operand accesses a field caches:
+//! - the decoded receiver path without allocating `Box<Var>` on every hit,
+//! - the resolved access plan keyed by receiver `class_id`,
+//! - a slot-position hint into `Fields::Inline` / `Fields::Dense` for O(1)
+//!   reads and overwrites.
+//!
+//! Synchronous reference counting (`ScratchValues`, `BorrowedValueRoots`,
+//! `replace_cache`, `settle_zero_queue_in_frame`), atom coercion, visual
+//! journaling, and dead-list nullification are preserved identically to the
+//! uncached path.
+
+use std::cell::{Cell, OnceCell};
+
+use crate::bytecode::{AM_SET_CACHE, is_access_modifier};
+use super::predecode::{Slot, live_val};
+use super::refcount::{BorrowedValueRoots, ScratchValues};
+use super::state::{
+    DELETED_CLASS, Frame, MapMutation, Val, Var, Vm, atom_contents, atom_coords,
+    class_default_value, coerce_atom_var, decode_var, is_coerced_atom_var, is_visual_field_name,
+    set_loc,
+};
+
+pub(crate) struct Procedures {
+    enabled: bool,
+    rows: OnceCell<Vec<OnceCell<Box<FieldSites>>>>,
+}
+
+impl Default for Procedures {
+    fn default() -> Self {
+        let enabled = !matches!(
+            std::env::var("RUSTYOND_FIELD_SITES").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        );
+        Self { enabled, rows: OnceCell::new() }
+    }
+}
+
+/// Sparse PC index: 1 bitmap word + 1 base offset per 64 bytecode words.
+pub(super) struct FieldSites {
+    pages: Vec<(u64, usize)>,
+    sites: Vec<OnceCell<Option<FieldSite>>>,
+}
+
+pub(super) struct FieldSite {
+    pub(super) next: usize,
+    receiver: Receiver,
+    field: u32,
+    plan: Cell<Option<(u32, Access)>>,
+    position: Cell<usize>,
+}
+
+enum Receiver {
+    Implicit,
+    Slot(Slot),
+    Chain(Box<[Var]>),
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    Ordinary {
+        default: Option<Val>,
+        writable: bool,
+        is_atom: bool,
+        coerced: bool,
+        visual: bool,
+    },
+    Coordinate { axis: u8 },
+    Contents(u8),
+    Location(u8),
+    Type,
+    Generic,
+}
+
+impl Procedures {
+    pub(super) fn get(&self, vm: &Vm<'_>, index: usize, words: &[u32]) -> Option<&FieldSites> {
+        if !self.enabled {
+            return None;
+        }
+        let original = vm.lists.get(vm.procs.get(index)?.code)?;
+        if !std::ptr::eq(original.as_slice(), words) {
+            return None;
+        }
+        let rows = self
+            .rows
+            .get_or_init(|| (0..vm.procs.len()).map(|_| OnceCell::new()).collect());
+        let sites = rows[index].get_or_init(|| Box::new(FieldSites::new(words)));
+        (!sites.sites.is_empty()).then_some(sites)
+    }
+}
+
+impl FieldSites {
+    fn new(words: &[u32]) -> Self {
+        let mut sites = Vec::new();
+        let mut pages = Vec::with_capacity(words.len().div_ceil(64));
+        for (page, chunk) in words.chunks(64).enumerate() {
+            let start = sites.len();
+            let mut bits = 0u64;
+            for (bit, &op) in chunk.iter().enumerate() {
+                if matches!(op, 0x33..=0x35)
+                    && words
+                        .get(page * 64 + bit + 1)
+                        .is_some_and(|&v| v == AM_SET_CACHE || !is_access_modifier(v))
+                {
+                    bits |= 1u64 << bit;
+                    sites.push(OnceCell::new());
+                }
+            }
+            pages.push((bits, start));
+        }
+        if sites.is_empty() {
+            pages = Vec::new();
+        }
+        Self { pages, sites }
+    }
+
+    #[inline]
+    pub(super) fn at(&self, words: &[u32], pc: usize) -> Option<&FieldSite> {
+        let (bits, start) = *self.pages.get(pc / 64)?;
+        let bit = 1u64 << (pc % 64);
+        if bits & bit == 0 {
+            return None;
+        }
+        let entry = &self.sites[start + (bits & (bit - 1)).count_ones() as usize];
+        entry.get_or_init(|| FieldSite::decode(words, pc + 1)).as_ref()
+    }
+}
+
+impl FieldSite {
+    fn decode(words: &[u32], mut pc: usize) -> Option<Self> {
+        let receiver = if *words.get(pc)? != AM_SET_CACHE {
+            Receiver::Implicit
+        } else {
+            let mut next = pc + 1;
+            if let Some(slot) = Slot::decode(words, &mut next)
+                && words.get(next).is_some_and(|&v| !is_access_modifier(v))
+            {
+                pc = next;
+                Receiver::Slot(slot)
+            } else {
+                let mut chain = Vec::new();
+                while words.get(pc) == Some(&AM_SET_CACHE) {
+                    pc += 1;
+                    chain.push(decode_var(words, &mut pc));
+                }
+                Receiver::Chain(chain.into_boxed_slice())
+            }
+        };
+        let field = *words.get(pc)?;
+        if is_access_modifier(field) {
+            return None;
+        }
+        Some(Self {
+            next: pc + 1,
+            receiver,
+            field: field & !0x1000_0000,
+            plan: Cell::new(None),
+            position: Cell::new(0),
+        })
+    }
+
+    fn eval_receiver(
+        &self,
+        vm: &Vm<'_>,
+        f: &Frame,
+        stack: &[Val],
+        scratch: &ScratchValues,
+    ) -> Result<Val, String> {
+        match &self.receiver {
+            Receiver::Implicit => Ok(f.cache.get()),
+            Receiver::Slot(base) => {
+                let receiver = base.read(vm, f)?;
+                vm.scratch_replace(f, stack, scratch, 0, receiver);
+                scratch.take(0);
+                let roots = (!stack.is_empty())
+                    .then(|| BorrowedValueRoots::stack(stack, &vm.world.ref_counts));
+                vm.replace_cache(f, receiver);
+                drop(roots);
+                Ok(receiver)
+            }
+            Receiver::Chain(path) => {
+                for var in path {
+                    let receiver = vm.read_scratch_target(f, stack, scratch, var)?;
+                    scratch.take(0);
+                    let roots = (!stack.is_empty())
+                        .then(|| BorrowedValueRoots::stack(stack, &vm.world.ref_counts));
+                    vm.replace_cache(f, receiver);
+                    drop(roots);
+                }
+                Ok(f.cache.get())
+            }
+        }
+    }
+
+    fn class_access(&self, vm: &Vm<'_>, receiver: Val, class: u32) -> Option<Access> {
+        if class == DELETED_CLASS {
+            return None;
+        }
+        let access = match self.plan.get() {
+            Some((last, access)) if last == class => access,
+            _ => {
+                let access = self.resolve(vm, class);
+                self.plan.set(Some((class, access)));
+                self.position.set(0);
+                access
+            }
+        };
+        // Dynamic native datums (filters, savefiles) can share their class ID with /datum.
+        if vm.class_tags_rc.get(class as usize) == Some(&0x20)
+            && (vm.is_filter(receiver) || vm.is_savefile(receiver))
+        {
+            return None;
+        }
+        Some(access)
+    }
+
+    fn resolve(&self, vm: &Vm<'_>, class: u32) -> Access {
+        let tag = vm.class_tags_rc.get(class as usize).copied().unwrap_or(0);
+        let atom = matches!(tag, 0x08..=0x0b);
+        if (!atom && tag != 0x20) || vm.class_is_client(class) || vm.is_image_family(class) {
+            return Access::Generic;
+        }
+        let id = self.field;
+        if atom {
+            if id == vm.x_id {
+                return Access::Coordinate { axis: 0 };
+            }
+            if id == vm.y_id {
+                return Access::Coordinate { axis: 1 };
+            }
+            if id == vm.z_id {
+                return Access::Coordinate { axis: 2 };
+            }
+            if id == vm.contents_id {
+                return Access::Contents(tag);
+            }
+            if id == vm.loc_id_spatial {
+                return Access::Location(tag);
+            }
+            if id == vm.type_field {
+                return Access::Type;
+            }
+        }
+        if !vm.is_plain_field(class, id) {
+            return Access::Generic;
+        }
+        let name = vm.strings.get(id as usize).map(String::as_str);
+        let writable = id != vm.client_field
+            && !vm.is_matrix_alpha_field(id)
+            && name.is_none_or(|s| !super::builtin_vars::is_rule_var(s));
+        let coerced = atom && name.is_some_and(is_coerced_atom_var);
+        let visual = atom && name.is_some_and(is_visual_field_name);
+        Access::Ordinary {
+            default: class_default_value(&vm.class_defaults, &vm.class_tags_rc, class, id),
+            writable,
+            is_atom: atom,
+            coerced,
+            visual,
+        }
+    }
+
+    pub(super) fn read(
+        &self,
+        vm: &Vm<'_>,
+        f: &Frame,
+        stack: &[Val],
+        scratch: &ScratchValues,
+    ) -> Result<Val, String> {
+        let receiver = self.eval_receiver(vm, f, stack, scratch)?;
+        let var = Var::Field(self.field);
+        let resolved = if receiver.tag == 0x29 {
+            let objects = f.objects.borrow();
+            objects.get(receiver.data as usize).and_then(|slot| {
+                let access = self.class_access(vm, receiver, slot.class_id)?;
+                let value = match access {
+                    Access::Ordinary { default, .. } => {
+                        Some(slot.fields.get_hint(self.field, &self.position).or(default).unwrap_or_else(Val::null))
+                    }
+                    Access::Location(_) | Access::Type => {
+                        slot.fields.get_hint(self.field, &self.position).filter(|v| v.tag != 0)
+                    }
+                    _ => None,
+                };
+                Some((access, value))
+            })
+        } else {
+            None
+        };
+        let Some((access, cached_val)) = resolved else {
+            return vm.read_scratch_target(f, stack, scratch, &var);
+        };
+        let out = match access {
+            Access::Ordinary { .. } => cached_val.unwrap_or_else(Val::null),
+            Access::Coordinate { axis } => {
+                let (x, y, z) = atom_coords(f, receiver.data).unwrap_or_default();
+                Val::num([x, y, z][axis as usize] as f32)
+            }
+            Access::Contents(tag) => atom_contents(f, receiver.data, tag),
+            Access::Location(_) | Access::Type => match cached_val {
+                Some(v) => v,
+                None => return vm.read_scratch_target(f, stack, scratch, &var),
+            },
+            Access::Generic => return vm.read_scratch_target(f, stack, scratch, &var),
+        };
+        let out = live_val(f, out);
+        vm.scratch_replace(f, stack, scratch, 0, out);
+        Ok(out)
+    }
+
+    pub(super) fn write(
+        &self,
+        vm: &Vm<'_>,
+        f: &mut Frame,
+        stack: &[Val],
+        scratch: &ScratchValues,
+        value: Val,
+        depth: usize,
+    ) -> Result<(), String> {
+        let receiver = if matches!(self.receiver, Receiver::Implicit) {
+            f.cache.get()
+        } else {
+            let assigned = [scratch.take(0)];
+            let temporary = BorrowedValueRoots::stack(&assigned, &vm.world.ref_counts);
+            let receiver = self.eval_receiver(vm, f, &[], scratch)?;
+            vm.scratch_replace(f, &[], scratch, 0, assigned[0]);
+            drop(temporary);
+            receiver
+        };
+        let _ = stack;
+        if !matches!(self.receiver, Receiver::Implicit) && matches!(receiver.tag, 0x00 | 0x06 | 0x2a) {
+            return Err(format!(
+                "Cannot modify {}.{}.",
+                vm.describe_arg(f, receiver),
+                vm.string_of(self.field)
+            ));
+        }
+        let var = Var::Field(self.field);
+        let resolved = if receiver.tag == 0x29 {
+            let objects = f.objects.borrow();
+            objects
+                .get(receiver.data as usize)
+                .and_then(|slot| self.class_access(vm, receiver, slot.class_id))
+        } else {
+            None
+        };
+        let Some(access) = resolved else {
+            return vm.assign_scratch(f, scratch, var, value, depth);
+        };
+        match access {
+            Access::Ordinary { writable: true, is_atom, coerced, visual, .. } => {
+                vm.scratch_replace(f, &[], scratch, 0, value);
+                let val = if is_atom && coerced {
+                    coerce_atom_var(f, receiver.data as usize, self.field, value)
+                } else {
+                    value
+                };
+                if let Some(slot) = f.objects.borrow_mut().get_mut(receiver.data as usize) {
+                    slot.fields.insert_hint(self.field, val, &self.position);
+                }
+                if visual && f.world.journal_enabled.get() {
+                    f.world.note_mutation(MapMutation::Visual(receiver.data));
+                }
+                vm.settle_zero_queue_in_frame(f, &[], Val::null());
+                Ok(())
+            }
+            Access::Location(0x08 | 0x09) => {
+                vm.scratch_replace(f, &[], scratch, 0, value);
+                set_loc(f, receiver.data, value);
+                vm.settle_zero_queue_in_frame(f, &[], Val::null());
+                Ok(())
+            }
+            Access::Contents(0x08..=0x0a) => {
+                vm.scratch_replace(f, &[], scratch, 0, value);
+                vm.replace_contents(f, receiver.data, value)?;
+                vm.settle_zero_queue_in_frame(f, &[], Val::null());
+                Ok(())
+            }
+            _ => vm.assign_scratch(f, scratch, var, value, depth),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::AM_SRC;
+    use crate::runtime::with_test_vm;
+
+    #[test]
+    fn field_site_caches_plain_reads_writes_and_updates_position_hint() {
+        with_test_vm(|vm| {
+            let field_a = vm.alloc_name("hp");
+            let field_b = vm.alloc_name("armor");
+            vm.plain_class_fields.set(vec![[field_a, field_b].into_iter().collect()]).ok();
+            let obj1 = vm.objects.borrow_mut().push(super::super::state::ObjSlot {
+                class_id: 0,
+                fields: vec![(field_a, Val::num(10.0))].into(),
+                created: 1,
+            });
+            let obj2 = vm.objects.borrow_mut().push(super::super::state::ObjSlot {
+                class_id: 0,
+                fields: vec![(0, Val::num(1.0)), (1, Val::num(2.0)), (field_a, Val::num(20.0)), (field_b, Val::num(5.0))].into(),
+                created: 2,
+            });
+            let mut frame = vm.standalone_frame(Val::object(obj1), 0);
+            let scratch = ScratchValues::new();
+            let mut words = vec![0; 63];
+            words.extend([0x33, AM_SET_CACHE, AM_SRC, field_a, 0x35, AM_SET_CACHE, AM_SRC, field_a]);
+            let sites = FieldSites::new(&words);
+            let read = sites.at(&words, 63).expect("read site");
+            let write = sites.at(&words, 67).expect("write site");
+            assert!(sites.at(&words, 64).is_none());
+
+            assert_eq!(read.read(vm, &frame, &[], &scratch), Ok(Val::num(10.0)));
+            frame.src = Val::object(obj2);
+            assert_eq!(read.read(vm, &frame, &[], &scratch), Ok(Val::num(20.0)));
+            write.write(vm, &mut frame, &[], &scratch, Val::num(99.0), 0).unwrap();
+            assert_eq!(read.read(vm, &frame, &[], &scratch), Ok(Val::num(99.0)));
+
+            // Null receiver returns the exact runtime error.
+            frame.src = Val::null();
+            assert_eq!(
+                write.write(vm, &mut frame, &[], &scratch, Val::num(1.0), 0),
+                Err("Cannot modify null.hp.".into())
+            );
+        });
+    }
+}

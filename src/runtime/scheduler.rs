@@ -485,7 +485,8 @@ impl<'a> Vm<'a> {
                 }).collect();
                 let _operand_roots = (!operand_values.is_empty()).then(||
                     self.world.native_root_scopes.hold(&self.world.ref_counts, operand_values));
-                self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true)
+                let words_ref = c.words.clone();
+                self.exec_slice(words_ref.slice(self.lists), &mut c.f, 0, &mut c.stack, c.pc, true)
             };
             drop(parents);
             self.open_tries.set(saved_tries);
