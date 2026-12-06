@@ -640,6 +640,18 @@ pub(crate) fn activate(counts: &RefCell<RefCounts>) {
     ACTIVE_COUNTS.with(|active| *active.borrow_mut() = Some(counts as *const _));
 }
 
+/// Clear `ACTIVE_COUNTS` if it still points to `counts` (called when `WorldState` drops,
+/// e.g. across in-process `world.Reboot()` or unit-test teardown).
+pub(crate) fn deactivate_if(counts: &RefCell<RefCounts>) {
+    let target = counts as *const _;
+    ACTIVE_COUNTS.with(|active| {
+        let mut slot = active.borrow_mut();
+        if *slot == Some(target) {
+            *slot = None;
+        }
+    });
+}
+
 pub(crate) fn track_replace(old: Option<Val>, new: Option<Val>) {
     track_replace_at(None, old, new);
 }
@@ -2549,6 +2561,22 @@ mod tests {
         assert!(counts.borrow().view_owners.is_empty());
         assert!(counts.borrow().owned_views.is_empty());
         assert!(counts.borrow().pinned.is_empty());
+        ACTIVE_COUNTS.with(|active| { active.replace(previous); });
+    }
+
+    #[test]
+    fn deactivate_if_clears_matching_active_counts_without_clobbering_other_worlds() {
+        let previous = ACTIVE_COUNTS.with(|active| active.replace(None));
+        let first = RefCell::new(RefCounts::default());
+        let second = RefCell::new(RefCounts::default());
+        activate(&first);
+        deactivate_if(&second);
+        assert_eq!(ACTIVE_COUNTS.with(|active| *active.borrow()), Some(&first as *const _));
+        deactivate_if(&first);
+        assert_eq!(ACTIVE_COUNTS.with(|active| *active.borrow()), None);
+        // Tracking after deactivation is a safe no-op.
+        track_add(Val::object(1));
+        candidate(Val::object(1));
         ACTIVE_COUNTS.with(|active| { active.replace(previous); });
     }
 

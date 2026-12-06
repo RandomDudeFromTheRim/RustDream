@@ -286,6 +286,12 @@ pub(crate) struct WorldState {
     pub(crate) ticker: TickerWorld,
 }
 
+impl Drop for WorldState {
+    fn drop(&mut self) {
+        super::refcount::deactivate_if(&self.ref_counts);
+    }
+}
+
 /// The tick loop's world state. `Default` is a world with dd.exe's loop
 /// checks on and no `cpu`/`map_cpu` var ids.
 pub(crate) struct TickerWorld {
