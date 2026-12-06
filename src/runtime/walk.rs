@@ -78,6 +78,26 @@ impl<'a> Vm<'a> {
         target.map_or_else(Val::null, Val::object)
     }
 
+    /// Register initial collision overhangs for pre-placed map movables after boot.
+    pub(crate) fn rebuild_initial_overhangs(&self) {
+        let movables: Vec<u32> = self
+            .objects
+            .borrow()
+            .entries()
+            .filter_map(|(id, slot)| {
+                matches!(self.class_tags_rc.get(slot.class_id as usize), Some(0x08 | 0x09))
+                    .then_some(id as u32)
+            })
+            .collect();
+        if movables.is_empty() {
+            return;
+        }
+        let frame = self.standalone_frame(Val::null(), 0);
+        for id in movables {
+            update_atom_overhangs(&frame, id);
+        }
+    }
+
     /// A frame tied to the world but with no active proc, for built-ins that need
     /// the VM's shared maps (`step_dir`, `call_hook`, movement). Not pushed on
     /// the trace stack: it is not a DM call.

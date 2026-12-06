@@ -4251,6 +4251,7 @@ fn run_world(host: &mut ReloadHost) {
             err_log: RefCell::new(Vec::new()),
         };
         vm.rebuild_ref_counts();
+        vm.rebuild_initial_overhangs();
         intern_world_text(&vm, &world_text_fields);
         vm.world.set(id_of("params"), vm.params2list(&launch::world_params(&args)));
         vm.lenient = lenient;
@@ -5051,6 +5052,7 @@ fn run_world(host: &mut ReloadHost) {
             err_log: RefCell::new(Vec::new()),
         };
         vm.rebuild_ref_counts();
+        vm.rebuild_initial_overhangs();
         intern_world_text(&vm, &world_text_fields);
         vm.world.set(id_of("params"), vm.params2list(&launch::world_params(&args)));
         if exec_idx == usize::MAX && !boot {

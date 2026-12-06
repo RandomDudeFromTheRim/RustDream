@@ -269,3 +269,37 @@
 	del(M)
 	pm_clear(7, 8)
 	return "[r1]:[p1]|[r2]:[p2]|[b]"
+
+// Helper called >20 times so predecoding + field-site caches are hot when mutating bounds/step vars.
+/proc/pm_set_bounds(obj/pm_box/B, bw, bh, sx, sy)
+	B.bound_width = bw
+	B.bound_height = bh
+	B.step_x = sx
+	B.step_y = sy
+
+// T13: Hot field-site writes to bound_width, bound_height, step_x, step_y keep collision overhangs current
+/proc/t13()
+	var/obj/pm_box/B = new(locate(3, 3, 1))
+	var/obj/pm_mover/Tile = new(locate(4, 4, 1))
+	// Warm up pm_set_bounds past HOT=16 so predecoding and field_sites are active.
+	for(var/i = 1 to 20)
+		pm_set_bounds(B, 32, 32, 0, 0)
+	// Grow bound_width to 64 -> overhangs (4, 3); Tile stepping into (4, 3) must collide.
+	pm_set_bounds(B, 64, 32, 0, 0)
+	var/r_grow = Tile.Move(locate(4, 3, 1), SOUTH)
+	// Shrink back to 32 -> clears overhang; Tile stepping into (4, 3) must now succeed.
+	pm_set_bounds(B, 32, 32, 0, 0)
+	var/r_shrink = Tile.Move(locate(4, 3, 1), SOUTH)
+	Tile.loc = locate(4, 4, 1)
+	// Offset step_x to 16 -> overhangs (4, 3) again; Tile must collide.
+	pm_set_bounds(B, 32, 32, 16, 0)
+	var/r_step = Tile.Move(locate(4, 3, 1), SOUTH)
+	// Offset bound_height to 64 with step_x=0 -> overhangs (3, 4); Tile moving west into (3, 4) must collide.
+	pm_set_bounds(B, 32, 64, 0, 0)
+	var/r_tall = Tile.Move(locate(3, 4, 1), WEST)
+	// Dynamic .vars write shrinking bound_height back to 32 -> clears (3, 4) overhang.
+	B.vars["bound_height"] = 32
+	var/r_vars = Tile.Move(locate(3, 4, 1), WEST)
+	del(Tile)
+	del(B)
+	return "grow=[r_grow]|shrink=[r_shrink]|step=[r_step]|tall=[r_tall]|vars=[r_vars]"

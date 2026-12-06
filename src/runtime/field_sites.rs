@@ -246,7 +246,20 @@ impl FieldSite {
         if !vm.is_plain_field(class, id) {
             return Access::Generic;
         }
-        let name = vm.strings.get(id as usize).map(String::as_str);
+        let dyn_name;
+        let name = match vm.strings.get(id as usize) {
+            Some(s) => Some(s.as_str()),
+            None => {
+                dyn_name = vm.string_of(id);
+                (!dyn_name.is_empty()).then_some(dyn_name.as_str())
+            }
+        };
+        if atom
+            && (vm.world.pixel_fields.is_bounds_field(id)
+                || name.is_some_and(super::state::is_bounds_field_name))
+        {
+            return Access::Generic;
+        }
         let writable = id != vm.client_field
             && !vm.is_matrix_alpha_field(id)
             && name.is_none_or(|s| !super::builtin_vars::is_rule_var(s));
@@ -425,6 +438,97 @@ mod tests {
                 write.write(vm, &mut frame, &[], &scratch, Val::num(1.0), 0),
                 Err("Cannot modify null.hp.".into())
             );
+        });
+    }
+
+    #[test]
+    fn bounds_fields_never_bypass_overhang_updates_even_if_marked_plain() {
+        with_test_vm(|vm| {
+            let pf = vm.world.pixel_fields;
+            let bounds = [
+                pf.bound_width,
+                pf.bound_height,
+                pf.bound_x,
+                pf.bound_y,
+                pf.step_x,
+                pf.step_y,
+            ];
+            assert!(bounds.iter().all(|&id| id != u32::MAX));
+            // Intentionally mark all 6 bounds/step fields as "plain" on both
+            // class 0 (/datum) and class 1 (/obj) to prove FieldSite::resolve()
+            // independently refuses direct writes for atom bounds fields.
+            let plain: std::collections::HashSet<u32> = bounds.into_iter().collect();
+            vm.plain_class_fields.set(vec![plain.clone(), plain]).ok();
+
+            // Populate a 3x3 turf grid (class 2 = /turf) and place a movable
+            // /obj (class 1) on (1, 1, 1).
+            let mut turfs = Vec::with_capacity(9);
+            let mut positions = std::collections::HashMap::new();
+            for y in 1..=3 {
+                for x in 1..=3 {
+                    let tid = vm.objects.borrow_mut().push(super::super::state::ObjSlot {
+                        class_id: 2,
+                        fields: Default::default(),
+                        created: 1,
+                    });
+                    turfs.push(tid);
+                    positions.insert(tid, (x, y, 1));
+                }
+            }
+            let turf_1_1 = turfs[0];
+            let turf_2_1 = turfs[1];
+            let turf_1_2 = turfs[3];
+            *vm.world.grid.borrow_mut() = super::super::state::MapGrid {
+                dimensions: (3, 3, 1),
+                turfs,
+                positions,
+            };
+            let movable = vm.objects.borrow_mut().push(super::super::state::ObjSlot {
+                class_id: 1,
+                fields: Default::default(),
+                created: 2,
+            });
+            let mut frame = vm.standalone_frame(Val::object(movable), 0);
+            set_loc(&frame, movable, Val::object(turf_1_1));
+
+            let mut words = vec![0; 63];
+            for &id in &bounds {
+                words.extend([0x35, AM_SET_CACHE, AM_SRC, id]);
+            }
+            let sites = FieldSites::new(&words);
+            let field_sites: Vec<_> = (0..bounds.len())
+                .map(|i| sites.at(&words, 63 + i * 4).expect("bounds write site"))
+                .collect();
+
+            // Non-atom /datum (class 0) keeps Ordinary access; /obj (class 1) must fall back to Generic.
+            for site in &field_sites {
+                assert!(matches!(site.resolve(vm, 0), Access::Ordinary { .. }));
+                assert!(matches!(site.resolve(vm, 1), Access::Generic));
+            }
+
+            let scratch = ScratchValues::new();
+            let bw_site = field_sites[0];
+            let bh_site = field_sites[1];
+            let sx_site = field_sites[4];
+
+            // Growing bound_width via FieldSite::write must register overhang on (2, 1).
+            bw_site.write(vm, &mut frame, &[], &scratch, Val::num(64.0), 0).unwrap();
+            assert_eq!(vm.contents.borrow().overhangs_of(turf_2_1), &[movable]);
+            assert!(vm.contents.borrow().overhangs_of(turf_1_2).is_empty());
+
+            // Shrinking bound_width back to 32 must clear the overhang.
+            bw_site.write(vm, &mut frame, &[], &scratch, Val::num(32.0), 0).unwrap();
+            assert!(vm.contents.borrow().overhangs_of(turf_2_1).is_empty());
+
+            // Offsetting step_x must register overhang on (2, 1).
+            sx_site.write(vm, &mut frame, &[], &scratch, Val::num(16.0), 0).unwrap();
+            assert_eq!(vm.contents.borrow().overhangs_of(turf_2_1), &[movable]);
+
+            // Resetting step_x and growing bound_height must move the overhang to (1, 2).
+            sx_site.write(vm, &mut frame, &[], &scratch, Val::num(0.0), 0).unwrap();
+            bh_site.write(vm, &mut frame, &[], &scratch, Val::num(64.0), 0).unwrap();
+            assert!(vm.contents.borrow().overhangs_of(turf_2_1).is_empty());
+            assert_eq!(vm.contents.borrow().overhangs_of(turf_1_2), &[movable]);
         });
     }
 }

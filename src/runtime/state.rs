@@ -177,6 +177,17 @@ impl Default for PixelFieldIds {
     }
 }
 
+pub(crate) fn is_step_offset_name(name: &str) -> bool {
+    matches!(name, "step_x" | "step_y")
+}
+
+pub(crate) fn is_bounds_field_name(name: &str) -> bool {
+    matches!(
+        name,
+        "step_x" | "step_y" | "bound_x" | "bound_y" | "bound_width" | "bound_height"
+    )
+}
+
 impl PixelFieldIds {
     pub(crate) fn from_strings(strings: &[String]) -> Self {
         let find = |name: &str| strings.iter().position(|s| s == name).map_or(u32::MAX, |i| i as u32);
@@ -2162,7 +2173,11 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     }
                 }
                 let mut val = coerce_atom_var(f, o, id, val);
-                if matches!(object_tag(f, o as u32), 0x08 | 0x09) && f.world.pixel_fields.is_step_offset(id) {
+                let is_movable = matches!(object_tag(f, o as u32), 0x08 | 0x09);
+                let is_step_field = is_movable
+                    && (f.world.pixel_fields.is_step_offset(id)
+                        || (id as usize >= f.strings.len() && is_step_offset_name(&frame_string(f, id))));
+                if is_step_field {
                     let snapped = super::pixel_move::snap_near_int(val.as_f32());
                     if is_tile_locked(f, o as u32) && snapped != 0.0 && snapped.fract() != 0.0 {
                         return;
@@ -2189,7 +2204,10 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     slot.fields.insert(id, val);
                 }
                 drop(objs);
-                if matches!(object_tag(f, o as u32), 0x08 | 0x09) && f.world.pixel_fields.is_bounds_field(id) {
+                if is_movable
+                    && (f.world.pixel_fields.is_bounds_field(id)
+                        || (id as usize >= f.strings.len() && is_bounds_field_name(&frame_string(f, id))))
+                {
                     update_atom_overhangs(f, o as u32);
                 }
                 if f.world.dir_set.is_dir(id) {
@@ -3491,16 +3509,20 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
-    let strings: Vec<String> = vec![String::new(), "len".into(), "name".into(), "type".into(), "transform".into()];
+    let strings: Vec<String> = vec![
+        String::new(), "len".into(), "name".into(), "type".into(), "transform".into(),
+        "loc".into(), "step_x".into(), "step_y".into(), "bound_x".into(), "bound_y".into(),
+        "bound_width".into(), "bound_height".into(),
+    ];
     let string_raw: Vec<Vec<u8>> = strings.iter().map(|s| s.as_bytes().to_vec()).collect();
-    let class_paths: Vec<String> = vec!["/datum".into()];
-    let class_obj_names: Vec<String> = vec!["datum".into()];
-    let class_parents: Vec<u32> = vec![0xFFFF];
+    let class_paths: Vec<String> = vec!["/datum".into(), "/obj".into(), "/turf".into()];
+    let class_obj_names: Vec<String> = vec!["datum".into(), "obj".into(), "turf".into()];
+    let class_parents: Vec<u32> = vec![0xFFFF, 0, 0];
     let proc_class: Vec<u32> = Vec::new();
     let proc_suffix: Vec<String> = Vec::new();
     let proc_index: HashMap<String, usize> = HashMap::new();
     let previous_proc: Vec<Option<usize>> = Vec::new();
-    let type_order: Vec<usize> = vec![0];
+    let type_order: Vec<usize> = vec![0, 1, 2];
     let proc_paths: Vec<String> = Vec::new();
     let lists: Vec<Vec<u32>> = Vec::new();
     let procs: Vec<ProcInfo> = Vec::new();
@@ -3556,7 +3578,7 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         icon_field: u32::MAX, name_id: 2, boot_audit: None, var_names: &var_names,
         world: world.clone(), world_listener: None, large_ids: false,
         mob_classes: &mob_classes, instance_prototypes: Vec::new(),
-        mob_vision: Rc::new(vec![None]), lists: &lists, procs: &procs, argprocs: &argprocs,
+        mob_vision: Rc::new(vec![None; 3]), lists: &lists, procs: &procs, argprocs: &argprocs,
         proc_refs: RefCell::new(Vec::new()), len_id: 1,
         globals: Rc::new(RefCell::new(Vec::new())),
         global_vars: Rc::new(GlobalVars::default()),
@@ -3571,9 +3593,9 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         method_index: std::cell::OnceCell::new(), previous_proc: &previous_proc,
         type_order: &type_order, type_descendants: RefCell::new(HashMap::new()),
         proc_paths: &proc_paths,
-        class_defaults: Rc::new(vec![Vec::new()]),
-        class_list_defaults: Rc::new(vec![Vec::new()]),
-        dmb_defaults: Rc::new(vec![Vec::new()]),
+        class_defaults: Rc::new(vec![Vec::new(); 3]),
+        class_list_defaults: Rc::new(vec![Vec::new(); 3]),
+        dmb_defaults: Rc::new(vec![Vec::new(); 3]),
         pending: RefCell::new(super::task_queue::TaskQueue::default()),
         world_exports: RefCell::new(Default::default()),
         wire_field_ids: RefCell::new(HashMap::new()),
@@ -3603,16 +3625,16 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         shared_transform: Cell::new(u32::MAX), shared_transform_end: 0, transform_id: 4,
         matrix_field_ids: std::cell::OnceCell::new(),
         savefiles: RefCell::new(super::savefile_vm::SavefileStore::new(516)),
-        class_saved_vars: Rc::new(vec![Vec::new()]),
+        class_saved_vars: Rc::new(vec![Vec::new(); 3]),
         last_savefile_slot: RefCell::new(None), config_sets: RefCell::new(HashMap::new()),
         lifecycle: Default::default(), class_inits: Vec::new(), class_init_overrides: Vec::new(),
         class_init_programs: RefCell::new(HashMap::new()),
         parents_rc: Rc::new(class_parents.clone()),
-        class_flags_rc: Rc::new(vec![0]), class_tags_rc: Rc::new(vec![0x20]),
+        class_flags_rc: Rc::new(vec![0; 3]), class_tags_rc: Rc::new(vec![0x20, 0x09, 0x0A]),
         parent_type_id: u32::MAX, contents_id: u32::MAX, x_id: u32::MAX, y_id: u32::MAX,
         z_id: u32::MAX, size_id: u32::MAX, vectors: Rc::new(RefCell::new(Vec::new())),
-        genesis_seen: Cell::new(false), loc_id_spatial: u32::MAX, vars_id: u32::MAX,
-        class_var_order: Rc::new(vec![Vec::new()]),
+        genesis_seen: Cell::new(false), loc_id_spatial: 5, vars_id: u32::MAX,
+        class_var_order: Rc::new(vec![Vec::new(); 3]),
         plain_class_fields: std::cell::OnceCell::new(),
         predecode: Default::default(),
         field_sites: Default::default(),
