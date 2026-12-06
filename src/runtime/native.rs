@@ -85,10 +85,17 @@ pub(crate) fn candidate_names(library: &str) -> Vec<String> {
         _ => (file, NATIVE_EXT),
     };
     let mut out = Vec::new();
-    if !stem.ends_with("64") {
-        out.push(format!("{dir}{stem}64{ext}"));
+    let mut push_pair = |prefix: &str| {
+        if !stem.ends_with("64") {
+            out.push(format!("{dir}{prefix}{stem}64{ext}"));
+        }
+        out.push(format!("{dir}{prefix}{stem}{ext}"));
+    };
+    push_pair("");
+    #[cfg(not(windows))]
+    if !stem.starts_with("lib") {
+        push_pair("lib");
     }
-    out.push(format!("{dir}{stem}{ext}"));
     out
 }
 
@@ -116,6 +123,14 @@ fn load(base_dir: &str, library: &str) -> Result<Library, Vec<String>> {
         // system loader search its usual paths for a bare name.
         let local = Path::new(base_dir).join(&name);
         let attempts: Vec<PathBuf> = if local.exists() {
+            // POSIX dlopen treats a bare filename without `/` as a system search path
+            // and ignores the current working directory. Prefix `./` so a local file loads.
+            #[cfg(unix)]
+            let local = if local.components().count() == 1 {
+                Path::new(".").join(local)
+            } else {
+                local
+            };
             vec![local]
         } else if !name.contains(['/', '\\']) {
             vec![PathBuf::from(&name)]

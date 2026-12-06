@@ -1735,6 +1735,226 @@ mod shim {
         (img, data_rva)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum ElfArch {
+        X86_64,
+        Aarch64,
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) const SLOTS_SYMBOL: &str = "__rustyond_byondapi_slots";
+
+    /// Standard SysV ELF symbol hash (System V ABI, Chapter 5).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn elf_hash(name: &[u8]) -> u32 {
+        let mut h = 0u32;
+        for &b in name {
+            h = (h << 4).wrapping_add(u32::from(b));
+            let g = h & 0xf000_0000;
+            if g != 0 {
+                h ^= g >> 24;
+            }
+            h &= !g;
+        }
+        h
+    }
+
+    /// Build a zero-relocation ELF64 `ET_DYN` shared object (`DT_SONAME = "libbyond.so"`)
+    /// containing W^X RX/RW segments, `PT_GNU_STACK`, SysV `.hash`, `.dynsym`, `.dynstr`,
+    /// `.dynamic`, PIC jump stubs for every export, and a writable slot table exported as
+    /// `__rustyond_byondapi_slots`.
+    ///
+    /// Returns `(elf_bytes, slots_vaddr)`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn build_elf64(names: &[&str], arch: ElfArch) -> (Vec<u8>, u64) {
+        const PAGE_ALIGN: u64 = 0x10000;
+        const EHDR_SIZE: u64 = 64;
+        const PHDR_SIZE: u64 = 56;
+        const PHDR_COUNT: u64 = 4;
+        const SYM_SIZE: u64 = 24;
+        const DYN_SIZE: u64 = 16;
+        const DYN_ENTRIES: u64 = 7;
+
+        let stub_size: u64 = match arch {
+            ElfArch::X86_64 => 8,
+            ElfArch::Aarch64 => 16,
+        };
+        let e_machine: u16 = match arch {
+            ElfArch::X86_64 => 62,  // EM_X86_64
+            ElfArch::Aarch64 => 183, // EM_AARCH64
+        };
+        let align_up = |v: u64, a: u64| v.div_ceil(a) * a;
+
+        // 1. Build .dynstr: NUL, soname, slots symbol, then every export name.
+        let mut dynstr = Vec::new();
+        dynstr.push(0);
+        let soname_off = dynstr.len() as u64;
+        dynstr.extend_from_slice(b"libbyond.so\0");
+        let slots_name_off = dynstr.len() as u64;
+        dynstr.extend_from_slice(SLOTS_SYMBOL.as_bytes());
+        dynstr.push(0);
+        let mut name_offs = Vec::with_capacity(names.len());
+        for &name in names {
+            name_offs.push(dynstr.len() as u32);
+            dynstr.extend_from_slice(name.as_bytes());
+            dynstr.push(0);
+        }
+
+        // 2. Layout RX segment (segment 0 at offset/vaddr 0).
+        let dynstr_vaddr = EHDR_SIZE + PHDR_SIZE * PHDR_COUNT;
+        let dynsym_vaddr = align_up(dynstr_vaddr + dynstr.len() as u64, 8);
+        let nsyms = 2 + names.len(); // 0: UNDEF, 1: slots symbol, 2..: exports
+        let hash_vaddr = align_up(dynsym_vaddr + (nsyms as u64) * SYM_SIZE, 4);
+        let nbucket = nsyms.next_power_of_two().max(64);
+        let hash_len = (2 + nbucket + nsyms) as u64 * 4;
+        let stubs_vaddr = align_up(hash_vaddr + hash_len, 16);
+        let stubs_len = (names.len() as u64) * stub_size;
+        let rx_end = stubs_vaddr + stubs_len;
+        assert!(rx_end <= PAGE_ALIGN, "ELF64 RX segment exceeds 64 KiB page boundary");
+
+        // 3. Layout RW segment (segment 1 at offset/vaddr PAGE_ALIGN).
+        let data_vaddr = PAGE_ALIGN;
+        let dyn_vaddr = data_vaddr;
+        let dyn_len = DYN_ENTRIES * DYN_SIZE;
+        let slots_vaddr = align_up(dyn_vaddr + dyn_len, 8);
+        let slots_len = (names.len() as u64) * 8;
+        let rw_len = (slots_vaddr - data_vaddr) + slots_len;
+
+        let mut img = vec![0u8; (data_vaddr + rw_len) as usize];
+        let put16 = |buf: &mut [u8], at: usize, v: u16| buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |buf: &mut [u8], at: usize, v: u32| buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |buf: &mut [u8], at: usize, v: u64| buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Elf64_Ehdr
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[7] = 0; // ELFOSABI_NONE
+        put16(&mut img, 16, 3); // ET_DYN
+        put16(&mut img, 18, e_machine);
+        put32(&mut img, 20, 1); // EV_CURRENT
+        put64(&mut img, 32, EHDR_SIZE); // e_phoff
+        put16(&mut img, 52, EHDR_SIZE as u16); // e_ehsize
+        put16(&mut img, 54, PHDR_SIZE as u16); // e_phentsize
+        put16(&mut img, 56, PHDR_COUNT as u16); // e_phnum
+
+        // Elf64_Phdr helper
+        let write_phdr = |buf: &mut [u8], idx: usize, p_type: u32, p_flags: u32, off: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64| {
+            let at = EHDR_SIZE as usize + idx * PHDR_SIZE as usize;
+            put32(buf, at, p_type);
+            put32(buf, at + 4, p_flags);
+            put64(buf, at + 8, off);
+            put64(buf, at + 16, vaddr);
+            put64(buf, at + 24, vaddr);
+            put64(buf, at + 32, filesz);
+            put64(buf, at + 40, memsz);
+            put64(buf, at + 48, align);
+        };
+        // [0] PT_LOAD RX
+        write_phdr(&mut img, 0, 1, 5, 0, 0, rx_end, rx_end, PAGE_ALIGN);
+        // [1] PT_LOAD RW
+        write_phdr(&mut img, 1, 1, 6, data_vaddr, data_vaddr, rw_len, rw_len, PAGE_ALIGN);
+        // [2] PT_DYNAMIC
+        write_phdr(&mut img, 2, 2, 6, dyn_vaddr, dyn_vaddr, dyn_len, dyn_len, 8);
+        // [3] PT_GNU_STACK (non-executable)
+        write_phdr(&mut img, 3, 0x6474_e551, 6, 0, 0, 0, 0, 16);
+
+        // .dynstr
+        img[dynstr_vaddr as usize..dynstr_vaddr as usize + dynstr.len()].copy_from_slice(&dynstr);
+
+        // .dynsym
+        let write_sym = |buf: &mut [u8], idx: usize, st_name: u32, st_info: u8, st_shndx: u16, st_value: u64, st_size: u64| {
+            let at = dynsym_vaddr as usize + idx * SYM_SIZE as usize;
+            put32(buf, at, st_name);
+            buf[at + 4] = st_info;
+            buf[at + 5] = 0; // STV_DEFAULT
+            put16(buf, at + 6, st_shndx);
+            put64(buf, at + 8, st_value);
+            put64(buf, at + 16, st_size);
+        };
+        // sym[0] = STN_UNDEF (already zero)
+        // sym[1] = __rustyond_byondapi_slots (STB_GLOBAL | STT_OBJECT = 0x11)
+        write_sym(&mut img, 1, slots_name_off as u32, 0x11, 1, slots_vaddr, slots_len);
+        // sym[2..] = exported functions (STB_GLOBAL | STT_FUNC = 0x12)
+        for (i, &name_off) in name_offs.iter().enumerate() {
+            let stub_vaddr = stubs_vaddr + (i as u64) * stub_size;
+            write_sym(&mut img, 2 + i, name_off, 0x12, 1, stub_vaddr, stub_size);
+        }
+
+        // SysV .hash
+        let mut buckets = vec![0u32; nbucket];
+        let mut chains = vec![0u32; nsyms];
+        let mut insert_hash = |sym_idx: usize, sym_name: &[u8]| {
+            let b = (elf_hash(sym_name) as usize) % nbucket;
+            chains[sym_idx] = buckets[b];
+            buckets[b] = sym_idx as u32;
+        };
+        insert_hash(1, SLOTS_SYMBOL.as_bytes());
+        for (i, &name) in names.iter().enumerate() {
+            insert_hash(2 + i, name.as_bytes());
+        }
+        let h = hash_vaddr as usize;
+        put32(&mut img, h, nbucket as u32);
+        put32(&mut img, h + 4, nsyms as u32);
+        for (i, &b) in buckets.iter().enumerate() {
+            put32(&mut img, h + 8 + 4 * i, b);
+        }
+        for (i, &c) in chains.iter().enumerate() {
+            put32(&mut img, h + 8 + 4 * (nbucket + i), c);
+        }
+
+        // Zero-relocation PIC jump stubs.
+        for i in 0..names.len() {
+            let stub_vaddr = stubs_vaddr + (i as u64) * stub_size;
+            let slot_vaddr = slots_vaddr + (i as u64) * 8;
+            let at = stub_vaddr as usize;
+            match arch {
+                ElfArch::X86_64 => {
+                    let disp = (slot_vaddr as i64 - (stub_vaddr as i64 + 6)) as i32;
+                    img[at] = 0xFF;
+                    img[at + 1] = 0x25;
+                    img[at + 2..at + 6].copy_from_slice(&disp.to_le_bytes());
+                    img[at + 6] = 0xCC;
+                    img[at + 7] = 0xCC;
+                }
+                ElfArch::Aarch64 => {
+                    let page_delta = ((slot_vaddr >> 12) as i64) - ((stub_vaddr >> 12) as i64);
+                    let immlo = ((page_delta as u32) & 0x3) << 29;
+                    let immhi = (((page_delta as u32) >> 2) & 0x7_ffff) << 5;
+                    let adrp = 0x9000_0010u32 | immlo | immhi;
+                    let imm12 = (((slot_vaddr & 0xfff) >> 3) as u32) & 0xfff;
+                    let ldr = 0xF940_0210u32 | (imm12 << 10);
+                    let br = 0xD61F_0200u32;
+                    let brk = 0xD420_0000u32;
+                    put32(&mut img, at, adrp);
+                    put32(&mut img, at + 4, ldr);
+                    put32(&mut img, at + 8, br);
+                    put32(&mut img, at + 12, brk);
+                }
+            }
+        }
+
+        // .dynamic (in RW segment)
+        let dyn_entries: [(u64, u64); DYN_ENTRIES as usize] = [
+            (14, soname_off),          // DT_SONAME
+            (4, hash_vaddr),           // DT_HASH
+            (5, dynstr_vaddr),         // DT_STRTAB
+            (6, dynsym_vaddr),         // DT_SYMTAB
+            (10, dynstr.len() as u64), // DT_STRSZ
+            (11, SYM_SIZE),            // DT_SYMENT
+            (0, 0),                    // DT_NULL
+        ];
+        for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+            let at = dyn_vaddr as usize + i * DYN_SIZE as usize;
+            put64(&mut img, at, tag);
+            put64(&mut img, at + 8, val);
+        }
+
+        (img, slots_vaddr)
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     fn load() -> Result<(), String> {
         use std::os::windows::ffi::OsStrExt;
@@ -1794,9 +2014,136 @@ mod shim {
         Ok(())
     }
 
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn load() -> Result<(), String> {
-        Err("[rustyond] byondapi is only implemented for 64-bit Windows so far".into())
+        use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        const RTLD_NOW: c_int = 2;
+        const RTLD_GLOBAL: c_int = 0x100;
+        const MFD_CLOEXEC: u32 = 1;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_MEMFD_CREATE: c_long = 319;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_MEMFD_CREATE: c_long = 279;
+
+        #[link(name = "dl")]
+        unsafe extern "C" {
+            fn dlopen(file: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+            fn dlerror() -> *const c_char;
+        }
+        unsafe extern "C" {
+            fn syscall(number: c_long, ...) -> c_long;
+            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            fn close(fd: c_int) -> c_int;
+        }
+
+        let arch = if cfg!(target_arch = "x86_64") {
+            ElfArch::X86_64
+        } else {
+            ElfArch::Aarch64
+        };
+        let exports = super::exports();
+        let names: Vec<&str> = exports.iter().map(|(n, _)| *n).collect();
+        let (image, _slots_vaddr) = build_elf64(&names, arch);
+
+        let dl_err = || -> String {
+            // SAFETY: dlerror returns a thread-local C string or null.
+            let msg = unsafe { dlerror() };
+            if msg.is_null() {
+                "unknown dlopen/dlsym error".into()
+            } else {
+                unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned()
+            }
+        };
+
+        // Preferred path: anonymous memfd_create + dlopen("/proc/self/fd/<fd>").
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        let memfd_name = CString::new("libbyond.so").unwrap();
+        // SAFETY: valid syscall arguments for memfd_create(name, MFD_CLOEXEC).
+        let fd = unsafe { syscall(SYS_MEMFD_CREATE, memfd_name.as_ptr(), MFD_CLOEXEC) } as c_int;
+        if fd >= 0 {
+            let mut written = 0usize;
+            let mut ok = true;
+            while written < image.len() {
+                // SAFETY: slice bounds are valid; fd is an open memfd.
+                let n = unsafe {
+                    write(fd, image.as_ptr().add(written) as *const c_void, image.len() - written)
+                };
+                if n <= 0 {
+                    ok = false;
+                    break;
+                }
+                written += n as usize;
+            }
+            if ok {
+                let proc_path = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+                // SAFETY: proc_path is a NUL-terminated path to our valid ELF64 image.
+                handle = unsafe { dlopen(proc_path.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+            }
+            // SAFETY: close our memfd descriptor (mappings stay alive in the loader).
+            unsafe { close(fd) };
+        }
+
+        // Fallback path when memfd_create or /proc/self/fd is unavailable (e.g. restricted container).
+        if handle.is_null() {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for b in &image {
+                hash = (hash ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+            }
+            let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(std::env::temp_dir);
+            let dir = base_dir.join(format!("rustyond-byondapi-{hash:016x}"));
+            let path = dir.join("libbyond.so");
+            if std::fs::read(&path).ok().as_deref() != Some(&image[..]) {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("[rustyond] byondapi: cannot create {}: {e}", dir.display()))?;
+                let tmp = dir.join(format!("libbyond.{}.tmp", std::process::id()));
+                std::fs::write(&tmp, &image)
+                    .map_err(|e| format!("[rustyond] byondapi: cannot write {}: {e}", tmp.display()))?;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            let c_path = CString::new(path.as_os_str().as_bytes())
+                .map_err(|e| format!("[rustyond] byondapi: invalid path: {e}"))?;
+            // SAFETY: c_path is a NUL-terminated path to our ELF64 image.
+            handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+            if handle.is_null() {
+                return Err(format!(
+                    "[rustyond] byondapi: cannot load {}: {}",
+                    path.display(),
+                    dl_err()
+                ));
+            }
+        }
+
+        let slots_sym = CString::new(SLOTS_SYMBOL).unwrap();
+        // SAFETY: handle is a valid dlopen handle; slots_sym is NUL-terminated.
+        let slots = unsafe { dlsym(handle, slots_sym.as_ptr()) } as *mut *const ();
+        if slots.is_null() {
+            return Err(format!("[rustyond] byondapi: cannot locate {SLOTS_SYMBOL}: {}", dl_err()));
+        }
+        for (i, (_, f)) in exports.iter().enumerate() {
+            // SAFETY: slots points to the writable slot table of `exports.len()` entries laid out by build_elf64().
+            unsafe {
+                slots.add(i).write_volatile(*f);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
+    fn load() -> Result<(), String> {
+        Err("[rustyond] byondapi is only implemented for 64-bit Windows (x86_64) and Linux (x86_64, aarch64)".into())
     }
 }
 
@@ -1873,5 +2220,140 @@ mod tests {
             assert_eq!((stub_rva as i64 + 6 + disp as i64) as u32, slots + 8 * ord as u32);
             prev = name;
         }
+    }
+
+    #[test]
+    fn elf64_shim_images_export_every_symbol_and_valid_stubs_for_x86_64_and_aarch64() {
+        let exports = exports();
+        let names: Vec<&str> = exports.iter().map(|(n, _)| *n).collect();
+        for (arch, expected_machine, stub_size) in [
+            (shim::ElfArch::X86_64, 62u16, 8u64),
+            (shim::ElfArch::Aarch64, 183u16, 16u64),
+        ] {
+            let (img, slots_vaddr) = shim::build_elf64(&names, arch);
+            let rd16 = |at: usize| u16::from_le_bytes(img[at..at + 2].try_into().unwrap());
+            let rd32 = |at: usize| u32::from_le_bytes(img[at..at + 4].try_into().unwrap());
+            let rd64 = |at: usize| u64::from_le_bytes(img[at..at + 8].try_into().unwrap());
+
+            assert_eq!(&img[0..4], b"\x7fELF");
+            assert_eq!(img[4], 2); // ELFCLASS64
+            assert_eq!(img[5], 1); // ELFDATA2LSB
+            assert_eq!(rd16(16), 3); // ET_DYN
+            assert_eq!(rd16(18), expected_machine);
+            assert_eq!(rd16(56), 4); // 4 program headers
+
+            // Verify PT_LOAD RX, PT_LOAD RW, PT_DYNAMIC, PT_GNU_STACK (non-exec).
+            let ph = |i: usize| 64 + i * 56;
+            assert_eq!((rd32(ph(0)), rd32(ph(0) + 4)), (1, 5)); // PT_LOAD PF_R|PF_X
+            assert_eq!((rd32(ph(1)), rd32(ph(1) + 4)), (1, 6)); // PT_LOAD PF_R|PF_W
+            assert_eq!(rd32(ph(2)), 2); // PT_DYNAMIC
+            assert_eq!((rd32(ph(3)), rd32(ph(3) + 4)), (0x6474_e551, 6)); // PT_GNU_STACK RW (no X)
+
+            // Parse .dynamic entries.
+            let dyn_off = rd64(ph(2) + 8) as usize;
+            let mut dt_soname = None;
+            let mut dt_hash = None;
+            let mut dt_strtab = None;
+            let mut dt_symtab = None;
+            for i in 0..16 {
+                let tag = rd64(dyn_off + i * 16);
+                let val = rd64(dyn_off + i * 16 + 8);
+                match tag {
+                    0 => break,
+                    14 => dt_soname = Some(val as usize),
+                    4 => dt_hash = Some(val as usize),
+                    5 => dt_strtab = Some(val as usize),
+                    6 => dt_symtab = Some(val as usize),
+                    _ => {}
+                }
+            }
+            let strtab = dt_strtab.expect("DT_STRTAB");
+            let symtab = dt_symtab.expect("DT_SYMTAB");
+            let hashtab = dt_hash.expect("DT_HASH");
+            let read_cstr = |off: usize| -> &str {
+                let start = strtab + off;
+                let end = img[start..].iter().position(|&b| b == 0).unwrap();
+                std::str::from_utf8(&img[start..start + end]).unwrap()
+            };
+            assert_eq!(read_cstr(dt_soname.expect("DT_SONAME")), "libbyond.so");
+
+            // Lookup helper using the generated SysV hash table.
+            let nbucket = rd32(hashtab) as usize;
+            let nchain = rd32(hashtab + 4) as usize;
+            assert_eq!(nchain, names.len() + 2);
+            let lookup = |wanted: &str| -> (u8, u64, u64) {
+                let b = (shim::elf_hash(wanted.as_bytes()) as usize) % nbucket;
+                let mut idx = rd32(hashtab + 8 + 4 * b) as usize;
+                let mut steps = 0;
+                while idx != 0 {
+                    steps += 1;
+                    assert!(steps <= nchain, "cycle in SysV hash chain");
+                    let sym = symtab + idx * 24;
+                    let name_off = rd32(sym) as usize;
+                    if read_cstr(name_off) == wanted {
+                        return (img[sym + 4], rd64(sym + 8), rd64(sym + 16));
+                    }
+                    idx = rd32(hashtab + 8 + 4 * (nbucket + idx)) as usize;
+                }
+                panic!("symbol {wanted:?} missing from SysV hash table");
+            };
+
+            let (slots_info, slots_val, slots_sz) = lookup(shim::SLOTS_SYMBOL);
+            assert_eq!(slots_info, 0x11); // STB_GLOBAL | STT_OBJECT
+            assert_eq!(slots_val, slots_vaddr);
+            assert_eq!(slots_sz, (names.len() as u64) * 8);
+
+            for (i, &name) in names.iter().enumerate() {
+                let (info, stub_vaddr, sz) = lookup(name);
+                assert_eq!(info, 0x12, "export {name} must be STB_GLOBAL|STT_FUNC");
+                assert_eq!(sz, stub_size);
+                let expected_slot = slots_vaddr + (i as u64) * 8;
+                let st = stub_vaddr as usize;
+                match arch {
+                    shim::ElfArch::X86_64 => {
+                        assert_eq!(&img[st..st + 2], &[0xFF, 0x25]);
+                        let disp = i32::from_le_bytes(img[st + 2..st + 6].try_into().unwrap());
+                        assert_eq!((stub_vaddr as i64 + 6 + disp as i64) as u64, expected_slot);
+                    }
+                    shim::ElfArch::Aarch64 => {
+                        let adrp = rd32(st);
+                        let ldr = rd32(st + 4);
+                        let br = rd32(st + 8);
+                        let brk = rd32(st + 12);
+                        assert_eq!(adrp & 0x9f00_001f, 0x9000_0010);
+                        let immlo = ((adrp >> 29) & 0x3) as i64;
+                        let immhi = (((adrp >> 5) & 0x7_ffff) as i64) << 2;
+                        let raw_delta = immlo | immhi;
+                        let page_delta = if raw_delta & (1 << 20) != 0 { raw_delta | !((1 << 21) - 1) } else { raw_delta };
+                        let page = (((stub_vaddr >> 12) as i64 + page_delta) << 12) as u64;
+                        assert_eq!(ldr & 0xffc0_03ff, 0xF940_0210);
+                        let off = u64::from((ldr >> 10) & 0xfff) * 8;
+                        assert_eq!(page + off, expected_slot);
+                        assert_eq!(br, 0xD61F_0200);
+                        assert_eq!(brk, 0xD420_0000);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn linux_shim_loads_and_publishes_libbyond_globally() {
+        use std::ffi::{CString, c_char, c_int, c_void};
+        const RTLD_LAZY: c_int = 1;
+        const RTLD_NOLOAD: c_int = 4;
+        #[link(name = "dl")]
+        unsafe extern "C" {
+            fn dlopen(file: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        shim::ensure().expect("linux byondapi shim load");
+        let soname = CString::new("libbyond.so").unwrap();
+        let handle = unsafe { dlopen(soname.as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
+        assert!(!handle.is_null(), "libbyond.so must be registered by DT_SONAME");
+        let sym = CString::new("Byond_GetDMBVersion").unwrap();
+        let fptr = unsafe { dlsym(handle, sym.as_ptr()) };
+        assert!(!fptr.is_null(), "Byond_GetDMBVersion must resolve via libbyond.so");
     }
 }

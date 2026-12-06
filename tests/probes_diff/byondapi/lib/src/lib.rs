@@ -34,8 +34,8 @@ pub struct PixLoc {
 
 type Callback = extern "C" fn(*mut c_void) -> V;
 
-#[cfg_attr(target_arch = "x86", link(name = "byondcore", kind = "raw-dylib", import_name_type = "undecorated"))]
-#[cfg_attr(not(target_arch = "x86"), link(name = "byondcore", kind = "raw-dylib"))]
+#[cfg_attr(all(windows, target_arch = "x86"), link(name = "byondcore", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(all(windows, not(target_arch = "x86")), link(name = "byondcore", kind = "raw-dylib"))]
 unsafe extern "C" {
     fn Byond_LastError() -> *const c_char;
     fn Byond_GetVersion(version: *mut u32, build: *mut u32);
