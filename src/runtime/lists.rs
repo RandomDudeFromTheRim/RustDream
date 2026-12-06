@@ -19,10 +19,10 @@ use std::hash::{BuildHasher, Hasher};
 
 use super::{id_pages::IdBits, list_rows::ListRows, state::*, textref::LentIds};
 
-/// Tiny 2-instruction multiplicative hasher for `AKey` (zero SipHash overhead
-/// on `/list` association tables).
+/// Tiny 2-instruction multiplicative hasher for integer/key maps (zero SipHash
+/// overhead on `/list` associations and refcount root indexes).
 #[derive(Default, Clone, Copy)]
-struct FastKeyHasher(u64);
+pub(crate) struct FastKeyHasher(u64);
 
 impl Hasher for FastKeyHasher {
     #[inline]
@@ -40,8 +40,18 @@ impl Hasher for FastKeyHasher {
     }
 
     #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 
     #[inline]
@@ -52,7 +62,7 @@ impl Hasher for FastKeyHasher {
 }
 
 #[derive(Default, Clone, Copy, Debug)]
-struct FastBuildHasher;
+pub(crate) struct FastBuildHasher;
 
 impl BuildHasher for FastBuildHasher {
     type Hasher = FastKeyHasher;
@@ -62,7 +72,9 @@ impl BuildHasher for FastBuildHasher {
     }
 }
 
-type FastAssocMap = HashMap<AKey, (Val, Val), FastBuildHasher>;
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastHashSet<K> = HashSet<K, FastBuildHasher>;
+type FastAssocMap = FastHashMap<AKey, (Val, Val)>;
 
 /// A value's position in BYOND's tree order. Two keys are the same key exactly when
 /// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).

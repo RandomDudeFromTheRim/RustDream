@@ -712,6 +712,7 @@ impl<'a> Vm<'a> {
 
     /// Remove and return every queued client message (net loop side).
     pub(crate) fn take_outbound(&self) -> Vec<Outbound> {
+        self.world.outbound_input_prompts.set(0);
         std::mem::take(&mut *self.outbound.borrow_mut())
     }
 

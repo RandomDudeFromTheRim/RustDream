@@ -3062,9 +3062,7 @@ impl<'a> Vm<'a> {
                     if !more
                         && let Some(it) = f.iters.pop()
                     {
-                        for &value in it.items.iter() {
-                            super::refcount::candidate(value);
-                        }
+                        self.release_iter_roots(f, stack, &it.items);
                     }
                     f.flag = more;
                     if kind20 {
@@ -3086,17 +3084,14 @@ impl<'a> Vm<'a> {
                 }
                 0x55 => {
                     if let Some(it) = f.iters.pop() {
-                        for &value in it.items.iter() {
-                            super::refcount::candidate(value);
-                        }
+                        self.release_iter_roots(f, stack, &it.items);
                     }
                     match f.saved_iters.pop() {
                         Some(it) => f.iters.push(it),
                         None => {
-                            for it in f.iters.drain(..) {
-                                for &value in it.items.iter() {
-                                    super::refcount::candidate(value);
-                                }
+                            let drained: Vec<_> = f.iters.drain(..).collect();
+                            for it in drained {
+                                self.release_iter_roots(f, stack, &it.items);
                             }
                             return Err("bad loop operation".into());
                         }
@@ -5749,6 +5744,7 @@ impl<'a> Vm<'a> {
                             Some(client) => {
                                 let id = self.winget_next.get() + 1;
                                 self.winget_next.set(id);
+                                self.world.outbound_input_prompts.set(self.world.outbound_input_prompts.get() + 1);
                                 self.outbound.borrow_mut().push(Outbound::InputPrompt {
                                     client, id,
                                     title: self.wire_text(title),

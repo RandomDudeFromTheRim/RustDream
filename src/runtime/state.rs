@@ -245,6 +245,9 @@ pub(crate) struct WorldState {
     pub(crate) log: Cell<Val>,
     pub(crate) fields: HashMap<u32, Val>,
     pub(crate) dynamic_fields: RefCell<HashMap<u32, Val>>,
+    /// Number of `Outbound::InputPrompt` messages currently queued in `Vm::outbound`,
+    /// so refcount root scans skip walking thousands of non-prompt outbound messages.
+    pub(crate) outbound_input_prompts: Cell<usize>,
     pub(crate) time_id: u32,
     pub(crate) timeofday_id: u32,
     pub(crate) realtime_id: u32,
@@ -3649,6 +3652,7 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         log: Cell::new(Val::null()),
         fields: HashMap::new(),
         dynamic_fields: RefCell::new(HashMap::new()),
+        outbound_input_prompts: Cell::new(0),
         time_id: u32::MAX, timeofday_id: u32::MAX, realtime_id: u32::MAX, tick_lag_id: u32::MAX,
         tick_usage_id: u32::MAX, fps_id: u32::MAX, log_id: u32::MAX, maxx_id: u32::MAX,
         maxy_id: u32::MAX, maxz_id: u32::MAX, default_turf: 0, default_area: 0,

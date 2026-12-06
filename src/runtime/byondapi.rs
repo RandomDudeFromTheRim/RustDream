@@ -187,6 +187,12 @@ pub(crate) fn is_idle() -> bool {
     CTX.try_with(|c| c.try_borrow().is_ok_and(|v| v.is_empty())).unwrap_or(false)
 }
 
+pub(crate) fn held_counts() -> (usize, usize) {
+    let p = PERSISTENT.try_with(|h| h.try_borrow().map_or(0, |m| m.len())).unwrap_or(0);
+    let t = TEMPORARY.try_with(|h| h.try_borrow().map_or(0, |m| m.len())).unwrap_or(0);
+    (p, t)
+}
+
 /// Every value a native Byondapi caller still holds. These are reported by
 /// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
 /// `native_root_holds` uses them to keep a candidate from being collapsed.
@@ -232,6 +238,58 @@ pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) -> bool {
     };
     let persistent_complete = visit_table(&PERSISTENT);
     let temporary_complete = visit_table(&TEMPORARY);
+    contexts_complete && awaits_complete && persistent_complete && temporary_complete
+}
+
+pub(crate) enum NativeHeld<'a> {
+    Value(Val),
+    Map(&'a HashMap<(u8, u32), u32>),
+}
+
+/// Candidate-oriented variant of `for_each_native_value` that lets settle scans
+/// probe `PERSISTENT`/`TEMPORARY` maps in O(candidates) instead of walking
+/// every held reference multiplied by its hold count.
+pub(crate) fn for_each_native_value_matching(
+    mut visit: impl FnMut(NativeHeld<'_>),
+) -> bool {
+    let contexts_complete = CTX.try_with(|contexts| {
+        if let Ok(contexts) = contexts.try_borrow() {
+            for cx in contexts.iter() {
+                for &value in &cx.args {
+                    visit(NativeHeld::Value(value));
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }).unwrap_or(false);
+    let awaits_complete = AWAITS.try_with(|awaits| {
+        if let Ok(awaits) = awaits.try_borrow() {
+            for slot in awaits.values() {
+                if let Some(value) = slot.result {
+                    visit(NativeHeld::Value(value));
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }).unwrap_or(false);
+    let mut check_table = |table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>| {
+        table.try_with(|held| {
+            if let Ok(held) = held.try_borrow() {
+                if !held.is_empty() {
+                    visit(NativeHeld::Map(&held));
+                }
+                true
+            } else {
+                false
+            }
+        }).unwrap_or(false)
+    };
+    let persistent_complete = check_table(&PERSISTENT);
+    let temporary_complete = check_table(&TEMPORARY);
     contexts_complete && awaits_complete && persistent_complete && temporary_complete
 }
 

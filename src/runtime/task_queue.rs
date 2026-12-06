@@ -1,16 +1,31 @@
 //! Wake indexing without changing pending-task insertion order or root visibility.
 
-use std::cell::{Cell, Ref, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use super::refcount::{for_each_pending_frame_value, key};
-use super::state::{Cont, TaskState};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use super::lists::{FastHashMap, FastHashSet};
+use super::refcount::{IteratorRoots, for_each_pending_frame_value, key};
+use super::state::{Cont, ResumeAction, TaskState, Val};
 
 const INDEX_AT: usize = 512;
 
+/// Cached native root index across all parked tasks in `TaskQueue`, invalidated
+/// whenever tasks are pushed, popped, removed, or have frames mutated.
+#[derive(Default)]
+pub(super) struct PendingNativeRoots {
+    /// Raw keys (`0x28 | 0x29`) from `args_list`, `PushConst`, `prompt.choices`,
+    /// and small iterators (`len <= 16`).
+    pub(super) direct: FastHashSet<u64>,
+    /// Shared large iterators (`len > 16`) across all parked tasks.
+    pub(super) iterators: Vec<(Rc<Vec<Val>>, Rc<OnceCell<IteratorRoots>>)>,
+}
+
 pub(crate) struct TaskQueue {
     queue: Queue,
-    ordinary_roots: RefCell<HashMap<u64, u32>>,
+    ordinary_roots: RefCell<FastHashMap<u64, u32>>,
     roots_current: Cell<bool>,
+    native_roots: RefCell<PendingNativeRoots>,
+    native_roots_current: Cell<bool>,
 }
 
 enum Queue {
@@ -28,7 +43,13 @@ struct Indexed {
 
 impl Default for TaskQueue {
     fn default() -> Self {
-        Self { queue: Queue::Small(Vec::new()), ordinary_roots: RefCell::default(), roots_current: Cell::new(false) }
+        Self {
+            queue: Queue::Small(Vec::new()),
+            ordinary_roots: RefCell::default(),
+            roots_current: Cell::new(false),
+            native_roots: RefCell::default(),
+            native_roots_current: Cell::new(false),
+        }
     }
 }
 
@@ -125,11 +146,15 @@ impl TaskQueue {
 
     fn invalidate_roots(&mut self) {
         self.roots_current.set(false);
+        self.native_roots_current.set(false);
+        // Drop cached `Rc<Vec<Val>>` iterator clones immediately so popped
+        // tasks observe an accurate `Rc::strong_count` on iterator release.
+        self.native_roots.borrow_mut().iterators.clear();
     }
 
     /// Cache raw IDs and multiplicities, not canonical owners: an explicitly
     /// deleted object can invalidate its view without touching this queue.
-    pub(super) fn ordinary_roots(&self) -> Ref<'_, HashMap<u64, u32>> {
+    pub(super) fn ordinary_roots(&self) -> Ref<'_, FastHashMap<u64, u32>> {
         if !self.roots_current.get() {
             let mut roots = self.ordinary_roots.borrow_mut();
             roots.clear();
@@ -145,6 +170,46 @@ impl TaskQueue {
             self.roots_current.set(true);
         }
         self.ordinary_roots.borrow()
+    }
+
+    pub(super) fn native_roots(&self) -> Ref<'_, PendingNativeRoots> {
+        if !self.native_roots_current.get() {
+            let mut roots = self.native_roots.borrow_mut();
+            roots.direct.clear();
+            roots.iterators.clear();
+            for task in self.iter() {
+                for cont in &task.frames {
+                    if let Some(id) = cont.f.args_list.get() {
+                        roots.direct.insert(key(Val { tag: 0x28, data: id }));
+                    }
+                    if let ResumeAction::PushConst(value) = cont.action
+                        && matches!(value.tag, 0x28 | 0x29)
+                    {
+                        roots.direct.insert(key(value));
+                    }
+                    for iter in cont.f.iters.iter().chain(cont.f.saved_iters.iter()) {
+                        if iter.items.len() <= 16 {
+                            for &value in iter.items.iter() {
+                                if matches!(value.tag, 0x28 | 0x29) {
+                                    roots.direct.insert(key(value));
+                                }
+                            }
+                        } else if !roots.iterators.iter().any(|(_, idx)| Rc::ptr_eq(idx, &iter.root_index)) {
+                            roots.iterators.push((Rc::clone(&iter.items), Rc::clone(&iter.root_index)));
+                        }
+                    }
+                }
+                if let Some(prompt) = &task.prompt {
+                    for &value in &prompt.choices {
+                        if matches!(value.tag, 0x28 | 0x29) {
+                            roots.direct.insert(key(value));
+                        }
+                    }
+                }
+            }
+            self.native_roots_current.set(true);
+        }
+        self.native_roots.borrow()
     }
 
     fn reset_empty_index(&mut self) {

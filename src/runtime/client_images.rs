@@ -21,6 +21,8 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use super::lists::FastHashMap;
+use super::refcount::key as refcount_key;
 use super::state::*;
 
 /// One change dd.exe sends to a client, in the order the VM made them.
@@ -63,11 +65,51 @@ pub(crate) struct ClientImages {
     by_list: HashMap<u32, u32>,
     by_client: HashMap<u32, u32>,
     events: Vec<ImageEvent>,
+    /// Multiplicity of raw `0x28 | 0x29` keys currently held by `events`,
+    /// allowing O(candidates) root checks instead of scanning every snapshot.
+    event_roots: FastHashMap<u64, u32>,
     visual_vars: HashMap<u32, bool>,
     loc_var: Option<u32>,
 }
 
 impl ClientImages {
+    #[inline]
+    pub(crate) fn has_no_clients(&self) -> bool {
+        self.by_client.is_empty()
+    }
+
+    pub(crate) fn events_len(&self) -> usize {
+        self.events.len()
+    }
+
+    #[inline]
+    pub(crate) fn event_roots(&self) -> &FastHashMap<u64, u32> {
+        &self.event_roots
+    }
+
+    fn track_event_add(&mut self, event: &ImageEvent) {
+        event.for_each_value(|value| {
+            if matches!(value.tag, 0x28 | 0x29) {
+                *self.event_roots.entry(refcount_key(value)).or_insert(0) += 1;
+            }
+        });
+    }
+
+    fn track_event_remove(&mut self, event: &ImageEvent) {
+        event.for_each_value(|value| {
+            if matches!(value.tag, 0x28 | 0x29)
+                && let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.event_roots.entry(refcount_key(value))
+            {
+                if *entry.get() <= 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
+                }
+            }
+        });
+    }
+
     /// Every value held by queued looks. Called through `try_borrow` so a nested
     /// `refcount()` during an image write cannot panic on this RefCell.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
@@ -131,14 +173,19 @@ impl<'a> Vm<'a> {
         if let Some(list) = images.by_client.remove(&client) {
             images.by_list.remove(&list);
         }
+        let mut removed_events = Vec::new();
         images.events.retain(|event| {
             let gone = matches!(event,
                 ImageEvent::Add { client: c, .. } | ImageEvent::Remove { client: c, .. } if *c == client);
             if gone {
                 event.for_each_value(super::refcount::candidate);
+                removed_events.push(event.clone());
             }
             !gone
         });
+        for event in &removed_events {
+            images.track_event_remove(event);
+        }
     }
 
     /// The client owning `list` when it is a client's `images` list.
@@ -166,27 +213,33 @@ impl<'a> Vm<'a> {
     }
 
     fn take_image_events_where(&self, keep: impl Fn(&ImageEvent) -> bool) -> Vec<ImageEvent> {
-        let events = std::mem::take(&mut self.client_images.borrow_mut().events);
+        let mut images = self.client_images.borrow_mut();
+        let events = std::mem::take(&mut images.events);
+        images.event_roots.clear();
         let mut kept = Vec::new();
-        let mut deferred = Vec::new();
         for event in events {
             if keep(&event) {
                 kept.push(event);
             } else {
-                deferred.push(event);
+                images.track_event_add(&event);
+                images.events.push(event);
             }
         }
-        self.client_images.borrow_mut().events.extend(deferred);
         kept
     }
 
     pub(crate) fn push_image_event(&self, event: ImageEvent) {
-        self.client_images.borrow_mut().events.push(event);
+        let mut images = self.client_images.borrow_mut();
+        images.track_event_add(&event);
+        images.events.push(event);
     }
 
     /// Record the look an image write left behind. animate() uses this once per
     /// call instead of letting each var write push its own mid-call snapshot.
     pub(crate) fn record_image_update(&self, image: u32, fields: Fields, call_id: u64) {
+        if self.client_images.borrow().by_client.is_empty() {
+            return;
+        }
         // An animate() write belongs to the call's order; an ordinary write gets
         // the next order when the VM performs it.
         let order = if call_id == 0 { next_vm_order() } else { call_id };

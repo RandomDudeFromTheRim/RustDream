@@ -3983,6 +3983,7 @@ fn run_world(host: &mut ReloadHost) {
         log: Cell::new(CONSOLE_LOG),
         dynamic_fields: RefCell::new(HashMap::new()),
         fields: world_fields,
+        outbound_input_prompts: Cell::new(0),
         time_id: id_of("time"),
         timeofday_id: id_of("timeofday"),
         realtime_id: id_of("realtime"),

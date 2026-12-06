@@ -14,6 +14,9 @@ use std::collections::HashMap;
 
 pub(crate) struct RegexStore {
     states: RefCell<HashMap<u32, RegexState>>,
+    /// Subset of `states` with an active global `cursor`, so refcount scans do
+    /// not walk every compiled regex in the world.
+    active_cursors: RefCell<HashMap<u32, Val>>,
     fields: [Option<u32>; 7],
 }
 
@@ -27,6 +30,7 @@ impl RegexStore {
     pub(crate) fn new(strings: &[String]) -> Self {
         Self {
             states: RefCell::new(HashMap::new()),
+            active_cursors: RefCell::new(HashMap::new()),
             fields: ["name", "match", "group", "index", "next", "text", "flags"]
                 .map(|name| strings.iter().position(|s| s == name).map(|id| id as u32)),
         }
@@ -36,22 +40,27 @@ impl RegexStore {
         value.tag == 0x29 && self.states.borrow().contains_key(&value.data)
     }
 
+    pub(crate) fn state_count(&self) -> usize {
+        self.active_cursors.try_borrow().map_or(0, |s| s.len())
+    }
+
     /// Cursor values kept outside the object heap. `try_borrow` keeps a nested
     /// `refcount()` from panicking when a caller is already updating this store.
     pub(crate) fn try_for_each_value(&self, mut visit: impl FnMut(Val)) -> bool {
-        if let Ok(states) = self.states.try_borrow() {
-            for state in states.values() {
-                if let Some((value, _)) = state.cursor {
-                    visit(value);
-                }
-            }
-            true
-        } else {
-            false
+        let Ok(_states) = self.states.try_borrow() else {
+            return false;
+        };
+        let Ok(cursors) = self.active_cursors.try_borrow() else {
+            return false;
+        };
+        for &value in cursors.values() {
+            visit(value);
         }
+        true
     }
 
     pub(crate) fn remove(&self, id: u32) {
+        self.active_cursors.borrow_mut().remove(&id);
         if let Some(state) = self.states.borrow_mut().remove(&id)
             && let Some((value, _)) = state.cursor
         {
@@ -117,7 +126,7 @@ impl Vm<'_> {
             Some(src) if src.tag == 0x29 => src,
             Some(_) => return Err("invalid regex receiver".into()),
             None => {
-                if !self.class_paths.iter().any(|p| p == "/regex") {
+                if self.lookup_class("/regex").is_none() {
                     return Err("missing /regex class".into());
                 }
                 // The same class and `type` setup as every other built-in datum.
@@ -133,6 +142,7 @@ impl Vm<'_> {
                 Val::object(id)
             }
         };
+        self.regex_store.active_cursors.borrow_mut().remove(&obj.data);
         self.regex_store.states.borrow_mut().insert(
             obj.data,
             RegexState {
@@ -191,6 +201,7 @@ impl Vm<'_> {
         };
         let Some(captures) = captures else {
             if let Some((value, _)) = state.cursor.take() {
+                self.regex_store.active_cursors.borrow_mut().remove(&subject.data);
                 crate::runtime::refcount::candidate(value);
             }
             self.regex_store.set(f, subject, NEXT, Val::null());
@@ -245,6 +256,11 @@ impl Vm<'_> {
             Val::null()
         };
         let cursor = state.global.then_some((hay, next));
+        if let Some((v, _)) = cursor {
+            self.regex_store.active_cursors.borrow_mut().insert(subject.data, v);
+        } else {
+            self.regex_store.active_cursors.borrow_mut().remove(&subject.data);
+        }
         if let Some((old, _)) = std::mem::replace(&mut state.cursor, cursor) {
             crate::runtime::refcount::candidate(old);
         }

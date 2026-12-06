@@ -623,6 +623,7 @@ impl Vm<'_> {
         // of its vars have taken their final values. Deferred per-var writes in
         // image_write_done are skipped while ANIMATE_WRITE is set.
         if target.write == target.owner
+            && !self.client_images.borrow().has_no_clients()
             && self.is_image_object(target.owner)
             && !from.entries().eq(to.entries())
         {
