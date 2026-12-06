@@ -286,7 +286,13 @@ impl Vm<'_> {
     pub(crate) fn ref_target(&self, type_id: u8, slot: u32) -> Val {
         match type_id {
             0x06 => {
-                if (slot as usize) < self.strings.len() + self.dyn_strings.borrow().len() {
+                let base = self.strings.len();
+                let live = (slot as usize) < base || {
+                    let pool = self.dyn_strings.borrow();
+                    let idx = slot as usize - base;
+                    idx < pool.len() && !pool.is_free(idx)
+                };
+                if live {
                     Val { tag: 0x06, data: slot }
                 } else {
                     Val::null()

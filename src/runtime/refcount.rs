@@ -602,6 +602,11 @@ fn current_frame() -> usize {
     CURRENT_FRAME.with(|frame| frame.get())
 }
 
+pub(crate) fn is_quiet() -> bool {
+    CURRENT_FRAME.with(|frame| frame.get() == 0)
+        && ACTIVE.with(|active| active.try_borrow().is_ok_and(|v| v.is_empty()))
+}
+
 /// Whether `frame` is still on the call stack as a caller. Candidates owned by
 /// such a frame stay queued: its operand stack is invisible to a nested safe
 /// point and may still hold the value.
@@ -1325,6 +1330,40 @@ impl<'a> Vm<'a> {
             counts.for_each_detached_value(&mut visit);
         }) && complete;
         self.for_each_root_value(&mut visit) && complete && walkers_complete
+    }
+
+    /// Every root value outside objects/lists/appearances at a quiescent tick boundary.
+    pub(crate) fn for_each_quiescent_root_value(&self, mut visit: impl FnMut(Val)) -> bool {
+        let mut complete = self.for_each_audit_root_value(&mut visit);
+        if let Ok(pending) = self.pending.try_borrow() {
+            for task in pending.iter() {
+                for cont in &task.frames {
+                    for_each_frame_native_value(&cont.f, &mut visit);
+                    if let ResumeAction::PushConst(value) = cont.action {
+                        visit(value);
+                    }
+                }
+                if let Some(prompt) = &task.prompt {
+                    for &value in &prompt.choices {
+                        visit(value);
+                    }
+                }
+            }
+        } else {
+            complete = false;
+        }
+        if let Some(value) = self.pending_throw.get() { visit(value); }
+        if let Some(value) = self.move_obstacle.get() { visit(value); }
+        complete &= self.regex_store.try_for_each_value(&mut visit);
+        if let Ok(savefiles) = self.savefiles.try_borrow() {
+            savefiles.for_each_operation_value(&mut visit);
+        } else {
+            complete = false;
+        }
+        complete &= super::byondapi::for_each_native_value(&mut visit);
+        complete &= self.world.native_root_scopes.for_each_value(&mut visit);
+        complete &= self.lifecycle.for_each_hook_value(&mut visit);
+        complete
     }
 
     pub(super) fn sweep_export_files(&self) {

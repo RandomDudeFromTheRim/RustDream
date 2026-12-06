@@ -140,6 +140,10 @@ pub(crate) struct SavefileStore {
 impl SavefileStore {
     /// Alias tables belong to the current serialization operation, not a DM
     /// slot. They protect referenced containers only until the outer op ends.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.ops.is_empty()
+    }
+
     pub(crate) fn for_each_operation_value(&self, mut visit: impl FnMut(Val)) {
         for op in self.ops.values() {
             op.for_each_value(&mut visit);

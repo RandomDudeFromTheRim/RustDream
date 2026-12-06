@@ -732,9 +732,14 @@ fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
         .map(|(i, _)| i as u32)
         .collect();
     let base = vm.strings.len() as u32;
-    ids.extend(vm.dyn_strings.borrow().iter().enumerate()
-        .filter(|(_, text)| text.as_str() == name)
-        .map(|(i, _)| base + i as u32));
+    let dynamic = vm.dyn_strings.borrow().matching_dynamic_ids(base, name);
+    if !dynamic.is_empty() {
+        let mut pool = vm.dyn_strings.borrow_mut();
+        for &id in &dynamic {
+            pool.pin(vm.strings, id);
+        }
+        ids.extend(dynamic);
+    }
     vm.wire_field_ids.borrow_mut().insert(name.to_owned(), ids.clone());
     ids
 }
@@ -2815,16 +2820,7 @@ fn appearance_value_body(
     let v = &mut record.vars;
     v.invisibility = num("invisibility").map_or(0, |n| clamp_i8(n) as u8);
     v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"].map(|n| num(n).map_or(0, clamp_i16));
-    let transform = Some(appearance_var(vm, value, "transform")).filter(|m| m.tag == 0x29).map(|m| {
-        let mut out = IDENTITY_TRANSFORM;
-        for (slot, cell) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
-            if let Some(n) = number_any(vm, m.data, cell) {
-                *slot = n;
-            }
-        }
-        out
-    });
-    v.transform = transform.filter(|m| *m != IDENTITY_TRANSFORM);
+    v.transform = vm.appearance_transform(value).filter(|m| *m != IDENTITY_TRANSFORM);
     let alpha = num("alpha").map(|a| a.clamp(0.0, 255.0) as u8);
     let mut rgba = [255u8; 4];
     if let Some((rgb, color_alpha)) = crate::runtime::colors::parse(&text("color")) {

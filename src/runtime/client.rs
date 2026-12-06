@@ -955,19 +955,13 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {
-        let index = self.static_string_ids.get_or_init(|| {
-            let mut index: HashMap<String, Vec<u32>> = HashMap::new();
-            for (i, text) in self.strings.iter().enumerate() {
-                index.entry(text.clone()).or_default().push(i as u32);
-            }
-            index
-        });
-        let mut out = index.get(name).cloned().unwrap_or_default();
+        let index = self.static_string_ids.get_or_init(|| super::strings::StaticNames::new(self.strings));
+        let mut out = index.get(self.strings, name);
         // Runtime strings are interned (`alloc_string`), so a name has at most
-        // one dynamic id, and only when the DMB table doesn't spell it.
+        // one dynamic id when the DMB table doesn't spell it.
         let base = self.strings.len() as u32;
         if out.is_empty()
-            && let Some(&id) = self.intern.borrow().get(name)
+            && let Some(id) = self.dyn_strings.borrow_mut().find(self.strings, name)
             && id >= base
         {
             out.push(id);

@@ -377,6 +377,8 @@ impl<'a> Vm<'a> {
             (f64::from(self.world.tick_lag.get()) / 10.0).max(0.001),
         ));
         super::byondapi::end_tick();
+        self.value_sweep_step();
+        self.value_scan_if_due();
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
         self.maybe_dump_proc_profile();
     }
@@ -637,7 +639,7 @@ impl<'a> Vm<'a> {
             )
         };
         let assoc = self.assoc.borrow().len();
-        let dyn_strings = self.dyn_strings.borrow().len();
+        let dyn_strings = self.dyn_strings.borrow().live_count();
         let (pending, pending_frames, pending_stack) = {
             let p = self.pending.borrow();
             (
@@ -690,8 +692,9 @@ impl<'a> Vm<'a> {
             "list_header_bytes": list_header_bytes, "list_storage_bytes": list_bytes,
             "assoc_entries": self.assoc.borrow().iter().map(|(_, tree)| tree.len()).sum::<usize>(),
             "assoc_header_bytes": self.assoc.borrow().header_bytes(),
-            "dynamic_string_bytes": self.dyn_strings.borrow().iter().map(|s| s.capacity()).sum::<usize>(),
-            "intern_key_bytes": self.intern.borrow().iter().filter(|(_, id)| **id < self.strings.len() as u32).map(|(s, _)| s.capacity()).sum::<usize>(),
+            "dynamic_string_bytes": self.dyn_strings.borrow().buffer_bytes(),
+            "strings": self.dyn_strings.borrow().memory(),
+            "string_reclaim": self.dyn_strings.borrow().reclaim_stats(),
             "icon_slots": icon_slots, "unique_pixel_bytes": pixel_bytes, "dynamic_resource_bytes": resource_bytes,
             "decoded_cache_entries": cache_entries, "decoded_cache_bytes": cache_bytes,
             "decoded_cache_limit": cache_limit, "decoded_base_weak_entries": weak_entries,

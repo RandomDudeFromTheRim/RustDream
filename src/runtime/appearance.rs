@@ -46,6 +46,8 @@ use std::rc::Rc;
 
 /// Value tag for an immutable appearance (index into `Vm::appearances`).
 pub(crate) const APPEARANCE: u8 = 0x3A;
+/// Private field value in an interned appearance. DM reads materialize an independent matrix.
+pub(crate) const FROZEN_TRANSFORM: u8 = 0xFC;
 
 const FLOAT_LAYER: f32 = -1.0;
 const FLOAT_PLANE: f32 = -32767.0;
@@ -297,6 +299,8 @@ pub(crate) struct VarIds {
 #[derive(Default)]
 pub(crate) struct AppearanceStore {
     pub(crate) entries: Vec<Fields>,
+    transforms: Vec<[f32; 6]>,
+    transform_ids: HashMap<[u32; 6], u32>,
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
     /// Native atoms/images retain the last committed appearance until replaced.
     owner_snapshots: HashMap<u32, u32>,
@@ -312,6 +316,16 @@ pub(crate) struct AppearanceStore {
 }
 
 impl AppearanceStore {
+    fn freeze_transform(&mut self, components: [f32; 6]) -> Val {
+        let bits = components.map(f32::to_bits);
+        let slot = self.transform_ids.entry(bits).or_insert_with(|| {
+            let next = self.transforms.len() as u32;
+            self.transforms.push(components);
+            next
+        });
+        Val { tag: FROZEN_TRANSFORM, data: *slot }
+    }
+
     fn set_snapshot(&mut self, owner: u32, appearance: u32) {
         if self.owner_snapshots.get(&owner) == Some(&appearance) { return; }
         self.forget_snapshot(owner);
@@ -350,7 +364,7 @@ impl<'a> Vm<'a> {
         if let Some(ids) = self.appearances.borrow().ids.clone() {
             return ids;
         }
-        let id = |n: &str| self.alloc_string(n.to_owned());
+        let id = |n: &str| self.alloc_name(n);
         let defaults = NUM_DEFAULTS.iter().map(|(n, v)| (id(n), Val::num(*v)))
             .chain([(id("gender"), Val { tag: 0x06, data: id("neuter") })])
             .collect();
@@ -586,16 +600,21 @@ impl<'a> Vm<'a> {
                 stored.push((id, v));
                 continue;
             }
-            if id == ids.transform && v.tag == 0x29
-                && let Some(m) = self.matrix_components(f, v)
+            if id == ids.transform
+                && let Some(m) = if v.tag == FROZEN_TRANSFORM {
+                    self.appearances.borrow().transforms.get(v.data as usize).copied()
+                } else if v.tag == 0x29 {
+                    self.matrix_components(f, v)
+                } else {
+                    None
+                }
             {
                 if m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
                     continue;
                 }
                 key.push((id, 0x29, 6));
                 key.extend(m.iter().map(|c| (u32::MAX, 0x2A, c.to_bits())));
-                // The appearance keeps its own matrix: editing `v` later must
-                // not change it.
+                // Store the deduplicated components independently of any DM matrix object.
                 matrices.push((stored.len(), m));
                 stored.push((id, v));
                 continue;
@@ -620,12 +639,10 @@ impl<'a> Vm<'a> {
         for (at, items) in frozen {
             stored[at].1 = Val { tag: 0x28, data: self.lists().create(items, false) };
         }
-        for (at, m) in matrices {
-            if let Some(copy) = self.new_matrix(f, m) {
-                stored[at].1 = copy;
-            }
-        }
         let mut store = self.appearances.borrow_mut();
+        for (at, m) in matrices {
+            stored[at].1 = store.freeze_transform(m);
+        }
         let id = store.entries.len() as u32;
         for &(_, value) in &stored {
             super::refcount::track_add(value);
@@ -696,7 +713,7 @@ impl<'a> Vm<'a> {
                 .filter(|&value| !self.is_default_value(ids, id, value));
             // Lists, matrices and dynamic icons can be canonicalized by
             // snapshot creation. Uncertainty is not evidence of death.
-            let complex = |v: Option<Val>| v.is_some_and(|v| matches!(v.tag, 0x28 | 0x29));
+            let complex = |v: Option<Val>| v.is_some_and(|v| matches!(v.tag, 0x28 | 0x29 | FROZEN_TRANSFORM));
             let dynamic_icon = id == ids.icon
                 && actual.is_some_and(|v| v.tag == super::icons::PIXELS);
             dynamic_icon || complex(actual) || complex(expected) || actual == expected
@@ -729,6 +746,12 @@ impl<'a> Vm<'a> {
         }
     }
 
+    pub(crate) fn appearance_transform(&self, value: Val) -> Option<[f32; 6]> {
+        let store = self.appearances.borrow();
+        let field = store.entries.get(value.data as usize)?.get(&self.transform_id)?;
+        (field.tag == FROZEN_TRANSFORM).then(|| store.transforms[field.data as usize])
+    }
+
     /// A var read on an appearance value. A list var gives a fresh copy, so the
     /// interned appearance cannot be edited through it.
     pub(crate) fn appearance_field(&self, value: Val, id: u32) -> Val {
@@ -736,6 +759,10 @@ impl<'a> Vm<'a> {
         let own = self.appearances.borrow().entries.get(value.data as usize)
             .and_then(|m| m.get(&id).copied());
         match own {
+            Some(v) if v.tag == FROZEN_TRANSFORM => {
+                let m = self.appearances.borrow().transforms[v.data as usize];
+                self.new_matrix(&self.standalone_frame(WORLD, 0), m).unwrap_or_else(Val::null)
+            }
             Some(v) if v.tag == 0x28 => Val { tag: 0x28, data: self.lists().copy(v.data, None) },
             Some(v) => v,
             None if ids.lists.contains(&id) => Val { tag: 0x28, data: self.lists().create(Vec::new(), false) },
@@ -747,6 +774,11 @@ impl<'a> Vm<'a> {
     /// is mutable, so the caller gets its own copy; the omitted default transform
     /// becomes a fresh identity matrix (dd.exe, imagevars T11/T15).
     pub(crate) fn appearance_field_owned(&self, f: &Frame, value: Val, id: u32) -> Val {
+        if id == self.transform_id
+            && let Some(m) = self.appearance_transform(value)
+        {
+            return self.new_matrix(f, m).unwrap_or_else(Val::null);
+        }
         let v = self.appearance_field(value, id);
         if id == self.transform_id {
             return self.copy_matrix_value(f, v).unwrap_or(v);
@@ -756,7 +788,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn appearance_id(&self) -> u32 {
         if self.appearance_var.get() == u32::MAX {
-            self.appearance_var.set(self.alloc_string("appearance".to_owned()));
+            self.appearance_var.set(self.alloc_name("appearance"));
         }
         self.appearance_var.get()
     }
@@ -766,7 +798,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn special_list_ids(&self) -> [u32; 8] {
         self.overlay_vars.get().unwrap_or_else(|| {
             let ids = ["overlays", "underlays", "verbs", "filters", "vis_contents", "vis_locs", "group", "locs"]
-                .map(|name| self.alloc_string(name.to_owned()));
+                .map(|name| self.alloc_name(name));
             self.overlay_vars.set(Some(ids));
             ids
         })
@@ -1413,7 +1445,11 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn is_matrix_alpha_field(&self, id: u32) -> bool {
         self.strings.get(id as usize).map_or_else(
-            || self.intern.borrow().get("alpha") == Some(&id),
+            || {
+                (id as usize)
+                    .checked_sub(self.strings.len())
+                    .is_some_and(|i| self.dyn_strings.borrow().get(i).as_deref() == Some("alpha"))
+            },
             |name| name == "alpha",
         )
     }

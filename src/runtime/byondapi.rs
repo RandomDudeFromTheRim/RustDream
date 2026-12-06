@@ -183,6 +183,10 @@ fn queue(job: Job) {
     }
 }
 
+pub(crate) fn is_idle() -> bool {
+    CTX.try_with(|c| c.try_borrow().is_ok_and(|v| v.is_empty())).unwrap_or(false)
+}
+
 /// Every value a native Byondapi caller still holds. These are reported by
 /// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
 /// `native_root_holds` uses them to keep a candidate from being collapsed.
@@ -481,18 +485,10 @@ impl<'a> Vm<'a> {
     }
 
     fn find_string_id(&self, s: &str) -> Option<u32> {
-        {
-            let mut map = self.intern.borrow_mut();
-            if map.is_empty() {
-                for (i, t) in self.strings.iter().enumerate() {
-                    map.entry(t.clone().into()).or_insert(i as u32);
-                }
-            }
-            if let Some(&id) = map.get(s) {
-                return Some(id);
-            }
-        }
-        None
+        let mut pool = self.dyn_strings.borrow_mut();
+        let id = pool.find(self.strings, s)?;
+        pool.pin(self.strings, id);
+        Some(id)
     }
 
     /// Byond_ToString: dd.exe prints integers up to 2^24 in full (1e7 is "10000000")
@@ -1058,7 +1054,7 @@ unsafe extern "C" fn value_set_num(v: *mut CByondValue, f: f32) {
 unsafe extern "C" fn value_set_str(v: *mut CByondValue, s: *const c_char) {
     let text = unsafe { text_arg(s) };
     let out = api(move |vm, cx| {
-        let id = vm.alloc_string(text);
+        let id = vm.alloc_pinned_string(text);
         let _ = cx;
         Ok(CByondValue { ty: 0x06, junk: [0; 3], data: id })
     });
@@ -1133,7 +1129,7 @@ unsafe extern "C" fn byond_get_str_id(s: *const c_char) -> u32 {
 
 unsafe extern "C" fn byond_add_get_str_id(s: *const c_char) -> u32 {
     let text = unsafe { text_arg(s) };
-    api(move |vm, _| Ok(vm.alloc_string(text))).unwrap_or(NONE)
+    api(move |vm, _| Ok(vm.alloc_pinned_string(text))).unwrap_or(NONE)
 }
 
 unsafe extern "C" fn byond_read_var(loc: *const CByondValue, name: *const c_char, out: *mut CByondValue) -> bool {

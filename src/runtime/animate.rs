@@ -147,6 +147,35 @@ pub(crate) fn for_each_value(mut visit: impl FnMut(Val)) -> bool {
     }).unwrap_or(false)
 }
 
+/// Visit every field value, field name, and step tag string ID held by queued animations.
+pub(crate) fn for_each_entry(mut visit: impl FnMut(Val)) -> bool {
+    REGISTRY.try_with(|registry| {
+        let Ok(registry) = registry.try_borrow() else { return false };
+        for anim in registry.objects.values() {
+            for step in &anim.steps {
+                if let Some(tag) = step.tag.checked_sub(1) {
+                    visit(Val { tag: 0x06, data: tag });
+                }
+                for snapshot in step.from.iter().chain(step.to.iter()) {
+                    for (k, v) in snapshot.entries() {
+                        visit(Val { tag: 0x06, data: k });
+                        visit(v);
+                    }
+                }
+                for snapshot in step.from_filters.iter().chain(step.to_filters.iter()) {
+                    for (_, fields) in snapshot.iter() {
+                        for (k, v) in fields.entries() {
+                            visit(Val { tag: 0x06, data: k });
+                            visit(v);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }).unwrap_or(false)
+}
+
 fn release_step(step: &AnimStep) {
     for_each_step_value(step, crate::runtime::refcount::track_remove);
 }

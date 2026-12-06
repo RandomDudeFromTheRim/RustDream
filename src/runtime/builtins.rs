@@ -336,49 +336,40 @@ impl<'a> Vm<'a> {
         let base = self.strings.len() as u32;
         if id >= base {
             if let Some(s) = self.dyn_strings.borrow().get((id - base) as usize) {
-                return s.as_str().to_owned();
+                return s.into_owned();
             }
         }
         String::new()
     }
 
-    /// A stable ref-counted view of an interned string. Unlike `string_of`, this
-    /// clones only an `Rc` pointer after the first lookup, so callers can hold the
-    /// text across mutations without copying the whole string.
+    /// A ref-counted view of an interned string with a 1-slot cache (cleared
+    /// when strings are swept so freed IDs never return stale text).
     pub(crate) fn string_rc(&self, id: u32) -> std::rc::Rc<String> {
-        let base = self.strings.len() as u32;
-        if id >= base {
-            return self.dyn_strings.borrow().get((id - base) as usize)
-                .map(super::shared_text::SharedText::rc).unwrap_or_default();
+        if let Some((cached, text)) = self.string_cache.borrow().as_ref()
+            && *cached == id
+        {
+            return text.clone();
         }
-        if let Some(text) = self.string_cache.borrow().get(&id) { return text.clone(); }
-        let spelling = &self.strings[id as usize];
-        let text = self.intern.borrow().get_key_value(spelling).map(|(key, _)| key.rc())
-            .unwrap_or_else(|| std::rc::Rc::new(spelling.clone()));
-        self.string_cache.borrow_mut().insert(id, text.clone());
+        let text = std::rc::Rc::new(self.string_of(id));
+        self.string_cache.replace(Some((id, text.clone())));
         text
     }
 
     pub(crate) fn alloc_string(&self, s: String) -> u32 {
-        let mut map = self.intern.borrow_mut();
-        if map.is_empty() {
-            for (i, t) in self.strings.iter().enumerate() {
-                map.entry(t.clone().into()).or_insert(i as u32);
-            }
-        }
-        if let Some(&id) = map.get(&s)
-            && self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, &s))
-        {
-            return id;
-        }
-        let base = self.strings.len() as u32;
-        let shared = map.get_key_value(&s).map(|(key, _)| key.clone()).unwrap_or_else(|| s.into());
-        let mut d = self.dyn_strings.borrow_mut();
-        d.push(shared.clone());
-        let id = base + (d.len() as u32 - 1);
-        drop(d);
-        map.insert(shared, id);
-        id
+        self.dyn_strings.borrow_mut().intern(self.strings, s, false, |id, text| {
+            self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, text))
+        })
+    }
+
+    /// Intern a structural or native-held string ID that must never be reclaimed.
+    pub(crate) fn alloc_name(&self, name: &str) -> u32 {
+        self.alloc_pinned_string(name.to_owned())
+    }
+
+    pub(crate) fn alloc_pinned_string(&self, s: String) -> u32 {
+        self.dyn_strings.borrow_mut().intern(self.strings, s, true, |id, text| {
+            self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, text))
+        })
     }
 
     pub(crate) fn resolve_path(&self, rel: &str) -> std::path::PathBuf {

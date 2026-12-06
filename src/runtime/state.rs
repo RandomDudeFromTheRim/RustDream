@@ -524,6 +524,7 @@ pub(crate) const LIST_TYPE: Val = Val { tag: 0x28, data: 0 };
 pub(crate) const ALIST_TYPE: Val = Val { tag: 0x59, data: 10 };
 pub(crate) const VECTOR_TYPE: Val = Val { tag: 0x59, data: 12 };
 
+#[derive(Default)]
 pub(crate) struct GlobalVars {
     pub(crate) entries: Vec<(u32, usize, u32)>,
     pub(crate) list: Cell<Option<u32>>,
@@ -568,8 +569,7 @@ pub(crate) struct Frame {
     /// read must return a non-list sentinel, not the first element.
     pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
     pub(crate) strings: Rc<Vec<String>>,
-    pub(crate) dyn_strings: Rc<RefCell<Vec<super::shared_text::SharedText>>>,
-    pub(crate) intern: Rc<RefCell<HashMap<super::shared_text::SharedText, u32>>>,
+    pub(crate) dyn_strings: Rc<RefCell<super::strings::StringPool>>,
     pub(crate) key_ids: Rc<Vec<u32>>,
     pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) iters: Vec<IterState>,
@@ -756,7 +756,7 @@ fn frame_string(f: &Frame, id: u32) -> String {
     if id >= base
         && let Some(text) = f.dyn_strings.borrow().get((id - base) as usize)
     {
-        return text.as_str().to_owned();
+        return text.into_owned();
     }
     String::new()
 }
@@ -1554,23 +1554,7 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
 }
 
 pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
-    let mut map = f.intern.borrow_mut();
-    if map.is_empty() {
-        for (i, known) in f.strings.iter().enumerate() {
-            map.entry(known.clone().into()).or_insert(i as u32);
-        }
-    }
-    if let Some(&id) = map.get(&text) {
-        return id;
-    }
-    let base = f.strings.len() as u32;
-    let mut dynamic = f.dyn_strings.borrow_mut();
-    let shared = super::shared_text::SharedText::from(text);
-    dynamic.push(shared.clone());
-    let id = base + dynamic.len() as u32 - 1;
-    drop(dynamic);
-    map.insert(shared, id);
-    id
+    f.dyn_strings.borrow_mut().intern(&f.strings, text, false, |_, _| true)
 }
 
 /// The two values stored by BYOND's linked `mob.key`/`mob.ckey` vars. Both
@@ -1580,14 +1564,7 @@ pub(crate) fn identity_values(f: &Frame, val: Val) -> (Val, Val) {
     if val.tag != 0x06 {
         return (Val::null(), Val::null());
     }
-    let text = if let Some(text) = f.strings.get(val.data as usize) {
-        text.clone()
-    } else {
-        val.data
-            .checked_sub(f.strings.len() as u32)
-            .and_then(|i| f.dyn_strings.borrow().get(i as usize).map(|s| s.as_str().to_owned()))
-            .unwrap_or_default()
-    };
+    let text = frame_string(f, val.data);
     if text.is_empty() {
         return (Val::null(), Val::null());
     }
@@ -2631,16 +2608,16 @@ pub(crate) struct Vm<'a> {
     pub(crate) now: Cell<u64>,
     /// dd.exe's generator (Mersenne Twister, seeded by `rand_seed`).
     pub(crate) rng: RefCell<super::pure::MtRand>,
-    pub(crate) dyn_strings: Rc<RefCell<Vec<super::shared_text::SharedText>>>,
-    pub(crate) intern: Rc<RefCell<HashMap<super::shared_text::SharedText, u32>>>,
+    pub(crate) dyn_strings: Rc<RefCell<super::strings::StringPool>>,
     /// Every DMB string-table id spelling each name (the table has duplicates),
-    /// built on first use so name lookups don't scan the whole table.
-    pub(crate) static_string_ids: std::cell::OnceCell<HashMap<String, Vec<u32>>>,
+    /// built on first use without duplicating static DMB spellings on the heap.
+    pub(crate) static_string_ids: std::cell::OnceCell<super::strings::StaticNames>,
     pub(crate) tag_class_defaults: std::cell::OnceCell<(usize, Vec<Option<Val>>)>,
-    /// Stable reference-counted views of interned strings. Hot builtins such as
-    /// `/regex/proc/Find` used to clone the entire subject on every call; TG's
-    /// map parser calls it hundreds of times per tick with the same 190 KiB text.
-    pub(crate) string_cache: RefCell<HashMap<u32, Rc<String>>>,
+    /// Single-slot ref-counted view of the most recently read interned string.
+    /// Hot builtins such as `/regex/proc/Find` reuse it on repeated calls and
+    /// string sweeps clear it so released IDs never return stale text.
+    pub(crate) string_cache: RefCell<Option<(u32, Rc<String>)>>,
+    pub(crate) value_scan: RefCell<super::reclaim::ScanState>,
     pub(crate) base_dir: String,
     pub(crate) cur_proc: Cell<usize>,
     pub(crate) call_stack: RefCell<Vec<usize>>,
@@ -3122,5 +3099,138 @@ mod tests {
         assert_eq!([th(0), th(1), th(2), th(3), th(4), th(11), th(12), th(13), th(21), th(-1)],
             ["0th", "1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "-1th"]);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
+    let strings: Vec<String> = vec![String::new(), "len".into(), "name".into(), "type".into(), "transform".into()];
+    let string_raw: Vec<Vec<u8>> = strings.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let class_paths: Vec<String> = vec!["/datum".into()];
+    let class_obj_names: Vec<String> = vec!["datum".into()];
+    let class_parents: Vec<u32> = vec![0xFFFF];
+    let proc_class: Vec<u32> = Vec::new();
+    let proc_suffix: Vec<String> = Vec::new();
+    let proc_index: HashMap<String, usize> = HashMap::new();
+    let previous_proc: Vec<Option<usize>> = Vec::new();
+    let type_order: Vec<usize> = vec![0];
+    let proc_paths: Vec<String> = Vec::new();
+    let lists: Vec<Vec<u32>> = Vec::new();
+    let procs: Vec<ProcInfo> = Vec::new();
+    let argprocs: Vec<u32> = Vec::new();
+    let var_names: Vec<u32> = Vec::new();
+    let mob_classes: Vec<u32> = Vec::new();
+    let dmb: Vec<u8> = Vec::new();
+    let world = Rc::new(WorldState {
+        code_snapshots: Default::default(),
+        dm_profile: Default::default(),
+        path_budget: Default::default(),
+        walkers: Default::default(),
+        grid: RefCell::new(MapGrid { dimensions: (1, 1, 1), turfs: Vec::new(), positions: HashMap::new() }),
+        mutations: RefCell::new(Vec::new()),
+        mutation_index: RefCell::new(HashMap::new()),
+        journal_enabled: Cell::new(false),
+        time: Cell::new(0.0),
+        animation_clock_gap: Cell::new(0.0),
+        tick_lag: Cell::new(1.0),
+        tick_started: Cell::new(Instant::now()),
+        tick_deadline: Cell::new(Instant::now()),
+        log: Cell::new(Val::null()),
+        fields: HashMap::new(),
+        dynamic_fields: RefCell::new(HashMap::new()),
+        time_id: u32::MAX, timeofday_id: u32::MAX, realtime_id: u32::MAX, tick_lag_id: u32::MAX,
+        tick_usage_id: u32::MAX, fps_id: u32::MAX, log_id: u32::MAX, maxx_id: u32::MAX,
+        maxy_id: u32::MAX, maxz_id: u32::MAX, default_turf: 0, default_area: 0,
+        tile_w: 32, tile_h: 32, map_format: 0,
+        next_object_creation: Cell::new(1),
+        filter_epoch: Cell::new(1),
+        dir_set: super::appearance::DirSet::new(u32::MAX, &class_paths, &class_parents),
+        dead_lists: RefCell::new(super::id_pages::IdBits::for_heap()),
+        assoc_only: RefCell::new(super::id_pages::IdBits::for_heap()),
+        lent_ids: Default::default(),
+        tag_ids: std::cell::OnceCell::new(),
+        tag_cache: RefCell::new(HashMap::new()),
+        ref_counts: RefCell::new(Default::default()),
+        native_root_scopes: Default::default(),
+        ticker: Default::default(),
+    });
+    let vm = Vm {
+        regex_store: super::regex::RegexStore::new(&strings),
+        database_store: Default::default(),
+        boot_progress: None,
+        icon_store: super::icons::IconStore {
+            archive: std::path::PathBuf::new(),
+            dmb: &dmb, large: false, resources: Default::default(), dynamic: Default::default(),
+            resource_meta: Default::default(), icons: Default::default(), decoded: Default::default(),
+            appearance: Default::default(),
+        },
+        icon_field: u32::MAX, name_id: 2, boot_audit: None, var_names: &var_names,
+        world: world.clone(), world_listener: None, large_ids: false,
+        mob_classes: &mob_classes, instance_prototypes: Vec::new(),
+        mob_vision: Rc::new(vec![None]), lists: &lists, procs: &procs, argprocs: &argprocs,
+        proc_refs: RefCell::new(Vec::new()), len_id: 1,
+        globals: Rc::new(RefCell::new(Vec::new())),
+        global_vars: Rc::new(GlobalVars::default()),
+        objects: Rc::new(RefCell::new(super::object_arena::ObjectArena::default())),
+        dmlists: Rc::new(RefCell::new(super::ListRows::default())),
+        assoc: Rc::new(RefCell::new(AssocRows::default())),
+        strings: &strings, strings_rc: Rc::new(strings.clone()),
+        key_ids: Rc::new(Vec::new()), ckey_ids: Rc::new(Vec::new()),
+        string_raw: &string_raw, class_paths: &class_paths, class_obj_names: &class_obj_names,
+        class_index: RefCell::new(HashMap::new()), class_parents: &class_parents,
+        proc_class: &proc_class, proc_suffix: &proc_suffix, proc_index: &proc_index,
+        method_index: std::cell::OnceCell::new(), previous_proc: &previous_proc,
+        type_order: &type_order, type_descendants: RefCell::new(HashMap::new()),
+        proc_paths: &proc_paths,
+        class_defaults: Rc::new(vec![Vec::new()]),
+        class_list_defaults: Rc::new(vec![Vec::new()]),
+        dmb_defaults: Rc::new(vec![Vec::new()]),
+        pending: RefCell::new(super::task_queue::TaskQueue::default()),
+        world_exports: RefCell::new(Default::default()),
+        wire_field_ids: RefCell::new(HashMap::new()),
+        outbound: RefCell::new(Vec::new()), stat: Default::default(),
+        verb_updates: RefCell::new(Vec::new()), verb_list_owners: RefCell::new(HashMap::new()),
+        client_images: RefCell::new(Default::default()), winget_next: Cell::new(0),
+        client_field: u32::MAX, mob_ids: Rc::new(Vec::new()),
+        vm_clients: RefCell::new(Vec::new()), client_member_days: RefCell::new(HashMap::new()),
+        now: Cell::new(0), rng: RefCell::new(super::pure::MtRand::new(5489)),
+        dyn_strings: Rc::new(RefCell::new(super::strings::StringPool::default().with_reclaim(true))),
+        static_string_ids: std::cell::OnceCell::new(),
+        tag_class_defaults: std::cell::OnceCell::new(),
+        string_cache: RefCell::new(None),
+        value_scan: RefCell::new(Default::default()),
+        base_dir: String::new(), cur_proc: Cell::new(usize::MAX),
+        call_stack: RefCell::new(Vec::new()), debug: DebugFlags::default(),
+        lenient: false, serve: false, gv_newop_seen: Cell::new(0),
+        suspended: Cell::new(false), sleep_seen: Cell::new(0), crash_seen: Cell::new(0),
+        open_tries: Cell::new(0), pending_throw: Cell::new(None),
+        in_error_handler: Cell::new(false), move_obstacle: Cell::new(None),
+        trace: RefCell::new(Vec::new()), error_origin: RefCell::new(None),
+        error_sites: RefCell::new(Default::default()), error_sites_enabled: false,
+        appearances: RefCell::new(Default::default()), appearance_var: Cell::new(u32::MAX),
+        overlay_vars: Cell::new(None), copy_seen: Cell::new(0), tag3e_seen: Cell::new(0),
+        master_completed: Cell::new(None), proc_calls: Cell::new(0), type_field: 3,
+        builtin_types: RefCell::new(HashMap::new()), generators: RefCell::default(),
+        shared_transform: Cell::new(u32::MAX), shared_transform_end: 0, transform_id: 4,
+        matrix_field_ids: std::cell::OnceCell::new(),
+        savefiles: RefCell::new(super::savefile_vm::SavefileStore::new(516)),
+        class_saved_vars: Rc::new(vec![Vec::new()]),
+        last_savefile_slot: RefCell::new(None), config_sets: RefCell::new(HashMap::new()),
+        lifecycle: Default::default(), class_inits: Vec::new(), class_init_overrides: Vec::new(),
+        class_init_programs: RefCell::new(HashMap::new()),
+        parents_rc: Rc::new(class_parents.clone()),
+        class_flags_rc: Rc::new(vec![0]), class_tags_rc: Rc::new(vec![0x20]),
+        parent_type_id: u32::MAX, contents_id: u32::MAX, x_id: u32::MAX, y_id: u32::MAX,
+        z_id: u32::MAX, size_id: u32::MAX, vectors: Rc::new(RefCell::new(Vec::new())),
+        genesis_seen: Cell::new(false), loc_id_spatial: u32::MAX, vars_id: u32::MAX,
+        class_var_order: Rc::new(vec![Vec::new()]),
+        plain_class_fields: std::cell::OnceCell::new(),
+        builtin_var_ids: Rc::new(HashMap::new()), world_var_ids: Rc::new(Vec::new()),
+        vars_proxies: Rc::new(RefCell::new(HashMap::new())),
+        alist_ids: Rc::new(RefCell::new(std::collections::HashSet::new())),
+        density_id: u32::MAX, contents: Rc::new(RefCell::new(ContentsIndex::default())),
+        opacity_id: u32::MAX, view_size: (15, 15), created_cfg: Cell::new(0),
+        typekey_sets: Cell::new(0), err_log: RefCell::new(Vec::new()),
+    };
+    run(&vm);
 }
 

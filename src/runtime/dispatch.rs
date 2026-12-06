@@ -639,7 +639,6 @@ impl<'a> Vm<'a> {
             class_list_defaults: self.class_list_defaults.clone(),
             strings: self.strings_rc.clone(),
             dyn_strings: self.dyn_strings.clone(),
-            intern: self.intern.clone(),
             key_ids: self.key_ids.clone(),
             ckey_ids: self.ckey_ids.clone(),
             iters: Vec::new(),

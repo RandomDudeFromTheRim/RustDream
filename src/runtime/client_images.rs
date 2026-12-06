@@ -75,6 +75,26 @@ impl ClientImages {
             event.for_each_value(&mut visit);
         }
     }
+
+    pub(crate) fn for_each_entry(&self, mut visit: impl FnMut(Val)) {
+        for event in &self.events {
+            match event {
+                ImageEvent::Add { fields, .. } | ImageEvent::Update { fields, .. } => {
+                    for (field, value) in fields.entries() {
+                        visit(Val { tag: 0x06, data: field });
+                        visit(value);
+                    }
+                }
+                ImageEvent::Remove { .. } => {}
+            }
+        }
+        for &field in self.visual_vars.keys() {
+            visit(Val { tag: 0x06, data: field });
+        }
+        if let Some(loc_var) = self.loc_var {
+            visit(Val { tag: 0x06, data: loc_var });
+        }
+    }
 }
 
 /// The image vars whose writes change what a client draws (DM reference
@@ -397,11 +417,17 @@ impl<'a> Vm<'a> {
         if let Some(&visual) = self.client_images.borrow().visual_vars.get(&field) {
             return visual;
         }
-        // Do not cache an invalid id: a future interned string could acquire it.
-        if field as usize >= self.strings.len() + self.dyn_strings.borrow().len() {
-            return false;
+        // Do not cache an invalid or freed id: a future interned string could acquire it.
+        let base = self.strings.len();
+        if (field as usize) >= base {
+            let pool = self.dyn_strings.borrow();
+            let idx = field as usize - base;
+            if idx >= pool.len() || pool.is_free(idx) {
+                return false;
+            }
         }
         let visual = IMAGE_VISUAL_VARS.contains(&self.string_of(field).as_str());
+        self.dyn_strings.borrow_mut().pin(self.strings, field);
         self.client_images.borrow_mut().visual_vars.insert(field, visual);
         visual
     }
