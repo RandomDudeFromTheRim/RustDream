@@ -2448,14 +2448,14 @@ fn hud_detail_trace(vm: &Vm<'_>, connection: u64, client_id: u32, hud: &WireHud)
         if item.tag != 0x29 {
             continue;
         }
-        let (state, path) = match objects.get(item.data as usize) {
+        let (state, path) = match objects.allocated_class(item.data) {
             None => ("MISSING", "?".to_string()),
-            Some(slot) if slot.class_id == crate::runtime::DELETED_CLASS => {
+            Some(class_id) if class_id == crate::runtime::DELETED_CLASS => {
                 ("DELETED", String::new())
             }
-            Some(slot) => (
+            Some(class_id) => (
                 "alive",
-                vm.class_paths.get(slot.class_id as usize)
+                vm.class_paths.get(class_id as usize)
                     .cloned()
                     .unwrap_or_else(|| "?".to_string()),
             ),
@@ -4637,17 +4637,13 @@ impl Server {
                              filters: Option<&std::rc::Rc<crate::runtime::animate::FilterSnapshot>>|
              -> Option<Vec<u8>> {
                 let fields = fields?;
-                let saved = {
-                    let mut objects = vm.objects.borrow_mut();
-                    let slot = objects.get_mut(object as usize)?;
-                    std::mem::replace(&mut slot.fields, (**fields).clone())
-                };
+                let saved = vm.objects.borrow_mut().swap_temp_fields(object, (**fields).clone())?;
                 let mut saved_filters = Vec::new();
                 if let Some(filters) = filters {
                     let mut objects = vm.objects.borrow_mut();
                     for (filter, filter_fields) in filters.iter() {
-                        if let Some(slot) = objects.get_mut(*filter as usize) {
-                            saved_filters.push((*filter, std::mem::replace(&mut slot.fields, filter_fields.clone())));
+                        if let Some(prev) = objects.swap_temp_fields(*filter, filter_fields.clone()) {
+                            saved_filters.push((*filter, prev));
                         }
                     }
                 }
@@ -4658,15 +4654,11 @@ impl Server {
                 } else {
                     animation_body_snapshot(vm, &config.resources, world, object, &mut fresh)
                 };
-                if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
-                    slot.fields = saved;
-                }
+                vm.objects.borrow_mut().restore_temp_fields(object, saved);
                 if !saved_filters.is_empty() {
                     let mut objects = vm.objects.borrow_mut();
                     for (filter, filter_fields) in saved_filters {
-                        if let Some(slot) = objects.get_mut(filter as usize) {
-                            slot.fields = filter_fields;
-                        }
+                        objects.restore_temp_fields(filter, filter_fields);
                     }
                 }
                 body

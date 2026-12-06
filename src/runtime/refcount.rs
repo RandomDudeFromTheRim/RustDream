@@ -797,8 +797,10 @@ impl Vm<'_> {
     /// Establish maintained counts once the world and boot heap exist.
     pub(crate) fn rebuild_ref_counts(&self) {
         activate(&self.world.ref_counts);
-        for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
-            slot.fields.set_owner(id as u32);
+        for (id, slot) in self.objects.borrow().entries() {
+            for (field, value) in slot.fields.entries() {
+                track_field_replace(id as u32, field, None, Some(value));
+            }
         }
         for &value in self.globals.borrow().iter() {
             track_add(value);
@@ -810,17 +812,17 @@ impl Vm<'_> {
         self.appearances.borrow().for_each_value(track_add);
         // Turf loc is the map's area link, not a DM reference. Areas instead
         // own one fixed map reference each.
-        for (id, slot) in self.objects.borrow().iter().enumerate() {
+        for (id, slot) in self.objects.borrow().entries() {
             let kind = self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
             if kind == 0x0A
                 && let Some(loc) = slot.fields.get(&self.loc_id_spatial)
             {
                 track_remove(*loc);
             }
-            if kind == 0x0B && slot.class_id != DELETED_CLASS {
+            if kind == 0x0B {
                 self.world.ref_counts.borrow_mut().add(Val::object(id as u32));
             }
-            if kind == 0x08 && slot.class_id != DELETED_CLASS {
+            if kind == 0x08 {
                 let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
                     slot.fields.get(field).is_some_and(|value| value.truthy())
                 });
@@ -1030,16 +1032,18 @@ fn for_each_direct_value(
 /// Something that reaches heap containers from outside the heap.
 struct Walk<'v, 'a> {
     vm: &'v Vm<'a>,
-    seen_objects: Vec<bool>,
-    seen_lists: Vec<bool>,
+    object_limit: usize,
+    list_limit: usize,
+    seen_objects: super::id_pages::IdBits,
+    seen_lists: super::id_pages::IdBits,
     work: Vec<Val>,
 }
 
 impl Walk<'_, '_> {
     fn reachable(&self, tag: u8, id: u32) -> bool {
         match tag {
-            0x29 => self.seen_objects.get(id as usize).copied().unwrap_or(false),
-            0x28 => self.seen_lists.get(id as usize).copied().unwrap_or(false),
+            0x29 => self.seen_objects.contains(id),
+            0x28 => self.seen_lists.contains(id),
             _ => false,
         }
     }
@@ -1049,12 +1053,8 @@ impl Walk<'_, '_> {
     fn reference_path(&self, target: Val) -> Option<String> {
         let vm = self.vm;
         let objects = vm.objects.borrow();
-        for (id, seen) in self.seen_objects.iter().enumerate() {
-            if !seen {
-                continue;
-            }
-            let Some(slot) = objects.get(id) else { continue };
-            if slot.class_id == DELETED_CLASS {
+        for (id, slot) in objects.entries() {
+            if !self.seen_objects.contains(id as u32) {
                 continue;
             }
             for (field, value) in slot.fields.entries() {
@@ -1068,8 +1068,8 @@ impl Walk<'_, '_> {
         drop(objects);
         let lists = vm.dmlists.borrow();
         let assoc = vm.assoc.borrow();
-        for (id, seen) in self.seen_lists.iter().enumerate() {
-            if !seen {
+        for id in 0..self.list_limit {
+            if !self.seen_lists.contains(id as u32) {
                 continue;
             }
             if let Some(items) = lists.get(id) {
@@ -1120,14 +1120,14 @@ impl Walk<'_, '_> {
     fn reach_raw(&mut self, v: Val) {
         match v.tag {
             0x29 => {
-                if let Some(seen) = self.seen_objects.get_mut(v.data as usize) && !*seen {
-                    *seen = true;
+                if (v.data as usize) < self.object_limit && !self.seen_objects.contains(v.data) {
+                    self.seen_objects.insert(v.data);
                     self.work.push(v);
                 }
             }
             0x28 => {
-                if let Some(seen) = self.seen_lists.get_mut(v.data as usize) && !*seen {
-                    *seen = true;
+                if (v.data as usize) < self.list_limit && !self.seen_lists.contains(v.data) {
+                    self.seen_lists.insert(v.data);
                     self.work.push(v);
                 }
             }
@@ -1353,22 +1353,22 @@ impl<'a> Vm<'a> {
         let appearances = self.appearances.try_borrow().ok()?;
         let mut walk = Walk {
             vm: self,
-            seen_objects: vec![false; objects.len()],
-            seen_lists: vec![false; lists.len()],
+            object_limit: objects.len(),
+            list_limit: lists.len(),
+            seen_objects: super::id_pages::IdBits::for_heap(),
+            seen_lists: super::id_pages::IdBits::for_heap(),
             work: Vec::new(),
         };
         // The map keeps its turfs and areas, and through their contents everything
         // placed on it; connected clients keep their mobs.
-        for (id, slot) in objects.iter().enumerate() {
+        for (id, slot) in objects.entries() {
             let kind = self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
-            if slot.class_id != DELETED_CLASS && matches!(kind, 0x0A | 0x0B) {
+            if matches!(kind, 0x0A | 0x0B) {
                 walk.reach(Val { tag: 0x29, data: id as u32 });
             }
         }
-        for (id, slot) in objects.iter().enumerate() {
-            if slot.class_id == DELETED_CLASS
-                || self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08)
-            {
+        for (id, slot) in objects.entries() {
+            if self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08) {
                 continue;
             }
             let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
@@ -1519,10 +1519,7 @@ impl<'a> Vm<'a> {
         let lists = self.dmlists.borrow();
         let assoc = self.assoc.borrow();
         let counts = self.world.ref_counts.borrow();
-        for (id, slot) in objects.iter().enumerate() {
-            if slot.class_id == DELETED_CLASS {
-                continue;
-            }
+        for (id, slot) in objects.entries() {
             for (field, value) in slot.fields.entries() {
                 if value.tag == target.tag && value.data == target.data {
                     let class = self.class_paths.get(slot.class_id as usize).map_or("?", String::as_str);
@@ -2136,27 +2133,19 @@ impl<'a> Vm<'a> {
                     if self.class_method(class as usize, "Del").is_none() {
                         self.deallocate_datum(f, Val::object(id));
                     }
-                    if stats && self.objects.borrow().get(id as usize)
-                        .is_some_and(|slot| slot.class_id == DELETED_CLASS)
-                    {
+                    if stats && self.objects.borrow().is_deleted(id) {
                         SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     continue;
                 }
-                if self.objects.borrow().get(id as usize)
-                    .is_none_or(|slot| slot.class_id == DELETED_CLASS)
-                {
+                if self.objects.borrow().get(id as usize).is_none() {
                     continue;
                 }
                 self.forget_object(id);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if let Some(slot) = self.objects.borrow_mut().get_mut(id as usize) {
-                    slot.class_id = DELETED_CLASS;
-                    slot.fields.clear();
-                    slot.fields = Default::default();
-                }
+                self.objects.borrow_mut().remove_row(id);
             }
         }
         if budget > 1_000_000 { report("budget"); return; }
@@ -2604,7 +2593,7 @@ mod tests {
         let dead = RefCell::new(super::super::IdBits::for_heap());
         let assoc_only = RefCell::new(super::super::IdBits::for_heap());
         let lent_ids = super::super::textref::LentIds::default();
-        let objects = RefCell::new(Vec::new());
+        let objects = RefCell::new(super::super::ObjectArena::default());
         let lists = super::super::lists::Lists {
             items: &items, assoc: &assoc, alists: &alists, dead: &dead,
             assoc_only: &assoc_only, lent_ids: &lent_ids, objects: &objects, class_tags: &[],

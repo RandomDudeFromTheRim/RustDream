@@ -361,7 +361,11 @@ impl Vm<'_> {
             return Err(format!("filter argument {name} not found\n"));
         }
         let value = self.filter_parameter(f, &kind, &name, value)?;
-        let old = f.objects.borrow_mut()[filter.data as usize].fields.insert(id, value);
+        let old = f
+            .objects
+            .borrow_mut()
+            .get_mut(filter.data as usize)
+            .and_then(|slot| slot.fields.insert(id, value));
         after_var_write(f, filter.data, id, old != Some(value));
         if name == "name" { return Err(format!("filter argument {name} not found\n")); }
         Ok(())
@@ -473,8 +477,7 @@ impl Vm<'_> {
             let filters_id = self.filters_id();
             f.objects
                 .borrow()
-                .iter()
-                .enumerate()
+                .entries()
                 .find_map(|(id, slot)| (slot.fields.get(&filters_id) == Some(&list)).then_some(id as u32))
         };
         if let Some(owner) = owner {
@@ -544,12 +547,8 @@ impl Vm<'_> {
         }
         let class_id = self.builtin_class(FILTER_PATH, &mut fields);
         FILTER_CLASS.with(|c| c.set(Some(class_id)));
-        let mut objects = f.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
-        objects[id as usize].fields.set_owner(id);
+        let id = f.objects.borrow_mut().push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
         super::refcount::candidate(Val::object(id));
-        drop(objects);
         self.register_builtin(id, FILTER_PATH);
         Val::object(id)
     }

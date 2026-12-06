@@ -1347,12 +1347,8 @@ impl Vm<'_> {
         }
         drop(objects);
         self.image_defaults(class_id, &mut fields);
-        let mut objects = f.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-        objects[id as usize].fields.set_owner(id);
+        let id = f.objects.borrow_mut().push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
         super::refcount::candidate(Val::object(id));
-        drop(objects);
         f.world.dir_set.init_image_family(id, class_id);
         self.image_take_source(f, id, &values);
         Ok(Val::object(id))

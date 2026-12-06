@@ -78,14 +78,11 @@ impl Vm<'_> {
         {
             return Err("world defaults do not identify a turf and area class".into());
         }
-        let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
+        let existing_area = f.objects.borrow().entries().find_map(|(id, slot)| (slot.class_id == area_class).then_some(id));
         let create = |class_id, tag| {
             let mut fields: HashMap<_, _> = HashMap::new();
             fields.insert(self.type_field, Val { tag, data: class_id });
-            let mut objects = f.objects.borrow_mut();
-            let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-            objects[id as usize].fields.set_owner(id);
+            let id = f.objects.borrow_mut().push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
             super::refcount::candidate(Val::object(id));
             id
         };
@@ -174,14 +171,11 @@ impl Vm<'_> {
         let create = |class_id, tag| {
             let mut fields: HashMap<_, _> = HashMap::new();
             fields.insert(self.type_field, Val { tag, data: class_id });
-            let mut objects = f.objects.borrow_mut();
-            let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-            objects[id as usize].fields.set_owner(id);
+            let id = f.objects.borrow_mut().push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
             super::refcount::candidate(Val::object(id));
             id
         };
-        let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
+        let existing_area = f.objects.borrow().entries().find_map(|(id, slot)| (slot.class_id == area_class).then_some(id));
         let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
 
         let old_turfs = self.world.grid.borrow().turfs.clone();
@@ -333,13 +327,7 @@ impl Vm<'_> {
             self.delete_movable(f, v.data);
         } else {
             self.forget_object(v.data);
-            let mut objects = f.objects.borrow_mut();
-            let slot = &mut objects[v.data as usize];
-            slot.class_id = DELETED_CLASS;
-            // Decrement the counts of every stored field before dropping the
-            // allocation, then release the vector capacity as well.
-            slot.fields.clear();
-            slot.fields = Default::default();
+            f.objects.borrow_mut().remove_row(v.data);
         }
         Ok(())
     }
@@ -358,17 +346,14 @@ impl Vm<'_> {
         }
         if self.is_image_value(f, src) { self.forget_client_image(f, src.data); }
         self.forget_object(src.data);
-        if let Some(slot) = f.objects.borrow_mut().get_mut(src.data as usize) {
-            slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
-            slot.fields = Default::default();
-        }
+        f.objects.borrow_mut().remove_row(src.data);
     }
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
         let ref_type = self.ref_type_id(Val::object(id));
         self.world.lent_ids.release_reference(ref_type, id);
+        self.world.dir_set.forget(id);
         self.appearances.borrow_mut().forget_snapshot(id);
         self.cancel_automatic_walk(id);
         self.world.ref_counts.borrow_mut().forget_datum_deletion(id);
@@ -395,11 +380,7 @@ impl Vm<'_> {
             self.forget_object(id);
             self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
-            let mut objects = f.objects.borrow_mut();
-            let slot = &mut objects[id as usize];
-            slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
-            slot.fields = Default::default();
+            f.objects.borrow_mut().remove_row(id);
         }
     }
 

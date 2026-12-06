@@ -258,7 +258,7 @@ pub(crate) struct Lists<'a> {
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
     pub(crate) assoc_only: &'a RefCell<IdBits>,
     pub(crate) lent_ids: &'a LentIds,
-    pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
+    pub(crate) objects: &'a RefCell<super::object_arena::ObjectArena>,
     pub(crate) class_tags: &'a [u8],
 }
 

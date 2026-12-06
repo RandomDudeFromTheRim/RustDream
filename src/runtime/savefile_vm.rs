@@ -1099,14 +1099,8 @@ impl Vm<'_> {
         let tag = class_type_tag(&self.class_paths[class_id as usize]);
         let mut fields: HashMap<u32, Val> = HashMap::new();
         fields.insert(self.type_field, Val { tag, data: class_id });
-        let id = {
-            let mut objs = f.objects.borrow_mut();
-            objs.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-            let id = (objs.len() - 1) as u32;
-            objs[id as usize].fields.set_owner(id);
-            super::refcount::candidate(Val::object(id));
-            id
-        };
+        let id = f.objects.borrow_mut().push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
+        super::refcount::candidate(Val::object(id));
         self.note_new_object(id);
         let obj = Val::object(id);
         if matches!(tag, 0x08 | 0x09 | 0x0B) {

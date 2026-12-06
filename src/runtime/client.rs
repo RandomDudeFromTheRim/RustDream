@@ -72,7 +72,7 @@ impl<'a> Vm<'a> {
         }
 
         let objects = self.objects.borrow();
-        for (id, slot) in objects.iter().enumerate() {
+        for (id, slot) in objects.entries() {
             if self.class_tags_rc.get(slot.class_id as usize).is_none_or(|&class_tag| class_tag == 0) {
                 continue;
             }
@@ -405,7 +405,7 @@ impl<'a> Vm<'a> {
 
     fn find_mob_by_ckey(&self, ckey: &str) -> Option<Val> {
         let objects = self.objects.borrow();
-        for (i, slot) in objects.iter().enumerate() {
+        for (i, slot) in objects.entries() {
             if self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08) {
                 continue;
             }
@@ -705,11 +705,7 @@ impl<'a> Vm<'a> {
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
         self.forget_client_images(client.data);
         self.world.lent_ids.release_reference(0x05, client.data);
-        if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
-            slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
-            slot.fields = Default::default();
-        }
+        self.objects.borrow_mut().remove_row(client.data);
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
         self.client_member_days.borrow_mut().remove(&client.data);
     }
@@ -758,11 +754,7 @@ impl<'a> Vm<'a> {
         self.detach_client(object, 0);
         self.forget_client_images(client);
         self.world.lent_ids.release_reference(0x05, client);
-        if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
-            slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
-            slot.fields = Default::default();
-        }
+        self.objects.borrow_mut().remove_row(client);
         self.vm_clients.borrow_mut().retain(|&id| id != client);
         self.client_member_days.borrow_mut().remove(&client);
     }
@@ -944,18 +936,12 @@ impl<'a> Vm<'a> {
         let tag = class_type_tag(self.class_paths.get(class as usize).map_or("", String::as_str));
         fields.insert(self.type_field, Val { tag, data: class });
         fields.insert(self.loc_id_spatial, Val::null());
-        let id = {
-            let mut objects = self.objects.borrow_mut();
-            let id = objects.len() as u32;
-            objects.push(ObjSlot {
-                class_id: class,
-                fields: fields.into(),
-                created: alloc_creation_seq(&self.world),
-            });
-            objects[id as usize].fields.set_owner(id);
-            super::refcount::candidate(Val::object(id));
-            id
-        };
+        let id = self.objects.borrow_mut().push(ObjSlot {
+            class_id: class,
+            fields: fields.into(),
+            created: alloc_creation_seq(&self.world),
+        });
+        super::refcount::candidate(Val::object(id));
         let object = Val::object(id);
         if let Err(error) = self.run_initializers(class, object, depth, None) {
             return Some(Err(error));

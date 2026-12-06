@@ -436,9 +436,7 @@ impl<'a> Vm<'a> {
             // A sleeping proc whose src was deleted ends when it would resume
             // (DM reference, sleep; dd.exe, tests/probes_diff/lifecycle2 T2).
             let src = frames[k].f.src;
-            if src.tag == 0x29
-                && self.objects.borrow().get(src.data as usize).is_some_and(|slot| slot.class_id == DELETED_CLASS)
-            {
+            if src.tag == 0x29 && self.objects.borrow().is_deleted(src.data) {
                 value = Some(Val::null());
                 k += 1;
                 continue;
@@ -619,8 +617,8 @@ impl<'a> Vm<'a> {
             return;
         }
         let objects = self.objects.borrow().len();
-        let (fields, field_heap, field_spare) = self.objects.borrow().iter().fold(
-            (0usize, 0usize, 0usize), |(fields, heap, spare), object| {
+        let (fields, field_heap, field_spare) = self.objects.borrow().entries().fold(
+            (0usize, 0usize, 0usize), |(fields, heap, spare), (_, object)| {
                 let (allocated, unused) = object.fields.heap_storage_bytes();
                 (fields + object.fields.len(), heap + allocated, spare + unused)
             });
@@ -652,10 +650,14 @@ impl<'a> Vm<'a> {
         // Which classes dominate, so a runaway allocation names itself instead
         // of showing up only as a field count.
         let mut by_class: HashMap<usize, usize> = HashMap::new();
-        for slot in self.objects.borrow().iter() {
-            *by_class.entry(slot.class_id as usize).or_insert(0) += 1;
-        }
-        let dead_objects = by_class.remove(&(DELETED_CLASS as usize)).unwrap_or(0);
+        let (live_objects, object_table_bytes, object_index_bytes, object_history_bytes) = {
+            let objs = self.objects.borrow();
+            for (_, slot) in objs.entries() {
+                *by_class.entry(slot.class_id as usize).or_insert(0) += 1;
+            }
+            (objs.live_count(), objs.storage_bytes(), objs.index_bytes(), objs.history_bytes())
+        };
+        let dead_objects = objects.saturating_sub(live_objects);
         let mut top: Vec<(usize, usize)> = by_class.into_iter().collect();
         top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         let top_text: String = top
@@ -679,8 +681,10 @@ impl<'a> Vm<'a> {
         let (rss, private, _) = super::progress::process_memory();
         eprintln!("[mem-detail] {}", serde_json::json!({
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
-            "object_slots": objects, "live_objects": objects - dead_objects, "dead_objects": dead_objects,
-            "object_table_bytes": self.objects.borrow().capacity() * size_of::<ObjSlot>(),
+            "object_slots": objects, "live_objects": live_objects, "dead_objects": dead_objects,
+            "object_table_bytes": object_table_bytes,
+            "object_index_bytes": object_index_bytes,
+            "object_history_bytes": object_history_bytes,
             "object_field_heap_bytes": field_heap, "object_field_spare_bytes": field_spare,
             "list_slots": lists, "list_live_rows": list_live_rows, "dead_lists": dead_lists,
             "list_header_bytes": list_header_bytes, "list_storage_bytes": list_bytes,

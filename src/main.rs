@@ -214,10 +214,6 @@ fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32, u32)], areas: &[(
 /// by the VM's `new` opcode: count the fields it already has and queue its first
 /// zero check. Later writes are counted by `Fields::insert`.
 fn claim_new_object(vm: &Vm<'_>, id: u32) {
-    {
-        let mut objects = vm.objects.borrow_mut();
-        objects[id as usize].fields.set_owner(id);
-    }
     vm.note_new_object(id);
     runtime::refcount::candidate(Val::object(id));
 }
@@ -239,7 +235,7 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
 
     let already_created = {
         let objects = vm.objects.borrow();
-        objects.iter().enumerate().find_map(|(id, slot)| {
+        objects.entries().find_map(|(id, slot)| {
             let placed = slot.fields.get(&vm.loc_id_spatial).is_some_and(|v| v.tag == 0x29);
             (slot.class_id == class_id && placed).then_some(id as u32)
         })
@@ -1111,7 +1107,7 @@ fn world_arg_atoms(vm: &Vm<'_>) -> Vec<Val> {
     let objects = vm.objects.borrow();
     [0x08u8, 0x09, 0x0b, 0x0a].into_iter()
         .flat_map(|kind| {
-            objects.iter().enumerate().filter_map(move |(id, slot)| {
+            objects.entries().filter_map(move |(id, slot)| {
                 (vm.class_tags_rc.get(slot.class_id as usize) == Some(&kind))
                     .then(|| Val::object(id as u32))
             })
@@ -2521,7 +2517,7 @@ fn run_world(host: &mut ReloadHost) {
     let globals: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
     let mut var_names: Vec<u32> = Vec::new();
     let mut global_var_entries = Vec::new();
-    let objects: Rc<RefCell<Vec<ObjSlot>>> = Rc::new(RefCell::new(Vec::new()));
+    let objects: Rc<RefCell<runtime::ObjectArena>> = Rc::new(RefCell::new(runtime::ObjectArena::default()));
     let mut next_created = 1u32;
     let lists_h: Rc<RefCell<runtime::ListRows>> = Rc::new(RefCell::new(runtime::ListRows::default()));
     let assoc_h: Rc<RefCell<AssocRows>> = Rc::new(RefCell::default());
@@ -3350,7 +3346,7 @@ fn run_world(host: &mut ReloadHost) {
                         let z0 = idx / (mwu * mhu);
                         let coords = (x0 as i32 + 1, y0 as i32 + 1, z0 as i32 + 1);
                         turf_pos_map.insert(*tid, coords);
-                        if let Some(area) = o[*tid as usize].fields.get(&loc_id_spatial) {
+                        if let Some(area) = o.get(*tid as usize).and_then(|s| s.fields.get(&loc_id_spatial)) {
                             turf_pos_map.entry(area.data).or_insert(coords);
                         }
                     }
@@ -4648,7 +4644,7 @@ fn run_world(host: &mut ReloadHost) {
                     let dependents_id = vm.strings.iter().position(|s| s == "dependents").map(|i| i as u32);
                     let mut out = String::new();
                     let objs = vm.objects.borrow();
-                    for o in objs.iter() {
+                    for (_, o) in objs.entries() {
                         let path = vm.class_paths.get(o.class_id as usize).cloned().unwrap_or_default();
                         if !path.starts_with("/datum/controller/subsystem/") {
                             continue;

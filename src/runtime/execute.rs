@@ -499,17 +499,11 @@ impl<'a> Vm<'a> {
             fields.insert(self.alloc_string("file".to_owned()), Val { tag: 0x06, data: file });
             fields.insert(self.alloc_string("line".to_owned()), Val::num(origin.line as f32));
         }
-        let id = {
-            let mut objs = f.objects.borrow_mut();
-            objs.push(ObjSlot {
-                class_id: cls as u32,
-                fields: fields.into(),
-                created: alloc_creation_seq(&f.world),
-            });
-            let id = objs.len() as u32 - 1;
-            objs[id as usize].fields.set_owner(id);
-            id
-        };
+        let id = f.objects.borrow_mut().push(ObjSlot {
+            class_id: cls as u32,
+            fields: fields.into(),
+            created: alloc_creation_seq(&f.world),
+        });
         self.note_new_object(id);
         super::refcount::candidate(Val::object(id));
         Val { tag: 0x29, data: id }
@@ -1122,27 +1116,28 @@ impl<'a> Vm<'a> {
                         let mut objs = f.objects.borrow_mut();
                         if replaced_turf {
                             // A map cell and references to its turf keep the same identity.
-                            let slot = &mut objs[location.data as usize];
-                            if let Some(area) = slot.fields.get(&f.loc_id_spatial) {
-                                fields.insert(f.loc_id_spatial, *area);
+                            if let Some(area) = objs
+                                .get(location.data as usize)
+                                .and_then(|slot| slot.fields.get(&f.loc_id_spatial))
+                                .copied()
+                            {
+                                fields.insert(f.loc_id_spatial, area);
                             }
-                            slot.fields.clear();
-                            *slot = ObjSlot {
-                                class_id,
-                                fields: fields.into(),
-                                created: alloc_creation_seq(&f.world),
-                            };
-                            objs[location.data as usize].fields.set_owner(location.data);
+                            objs.replace(
+                                location.data,
+                                ObjSlot {
+                                    class_id,
+                                    fields: fields.into(),
+                                    created: alloc_creation_seq(&f.world),
+                                },
+                            );
                             location.data
                         } else {
                             objs.push(ObjSlot {
                                 class_id,
                                 fields: fields.into(),
                                 created: alloc_creation_seq(&f.world),
-                            });
-                            let id = (objs.len() - 1) as u32;
-                            objs[id as usize].fields.set_owner(id);
-                            id
+                            })
                         }
                     };
                     if !replaced_turf {
@@ -2796,13 +2791,14 @@ impl<'a> Vm<'a> {
                             items = if ty.tag == 0x3b {
                                 self.vm_clients.borrow().iter().copied().map(Val::object).collect()
                             } else {
-                                let count = f.objects.borrow().len();
-                                (0..count as u32)
-                                    .map(Val::object)
-                                    .filter(|&v| {
-                                        f.objects.borrow().get(v.data as usize).is_some_and(|o| o.class_id != DELETED_CLASS)
-                                            && self.istype_value(f, v, ty)
-                                    })
+                                let live: Vec<Val> = f
+                                    .objects
+                                    .borrow()
+                                    .entries()
+                                    .map(|(id, _)| Val::object(id as u32))
+                                    .collect();
+                                live.into_iter()
+                                    .filter(|&v| self.istype_value(f, v, ty))
                                     .collect()
                             };
                         }
@@ -3669,8 +3665,7 @@ impl<'a> Vm<'a> {
                 }
                 0x9e => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let deleted = v.tag == 0x29 && f.objects.borrow().get(v.data as usize)
-                        .is_some_and(|slot| slot.class_id == DELETED_CLASS);
+                    let deleted = v.tag == 0x29 && f.objects.borrow().is_deleted(v.data);
                     stack.push(Val::num(f32::from(v.tag == 0 || deleted)));
                 }
                 0x9f => {
@@ -6287,7 +6282,7 @@ impl<'a> Vm<'a> {
             false
         };
         let found = match container {
-            WORLD => objects.iter().enumerate()
+            WORLD => objects.entries()
                 .filter(|(_, obj)| matches!(f.class_tags.get(obj.class_id as usize), Some(0x08..=0x0b)))
                 .map(|(id, _)| Val::object(id as u32)).find(matches_type),
             Val { tag: 0x28, data } => f.list_items(data).into_iter().find(matches_type),

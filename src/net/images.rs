@@ -272,15 +272,9 @@ impl ImageCache {
         object: u32,
         fields: &Rc<Fields>,
     ) -> Option<Vec<u8>> {
-        let saved = {
-            let mut objects = vm.objects.borrow_mut();
-            let slot = objects.get_mut(object as usize)?;
-            std::mem::replace(&mut slot.fields, (**fields).clone())
-        };
+        let saved = vm.objects.borrow_mut().swap_temp_fields(object, (**fields).clone())?;
         let body = image_appearance_body(vm, resources, object, 0);
-        if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
-            slot.fields = saved;
-        }
+        vm.objects.borrow_mut().restore_temp_fields(object, saved);
         body
     }
 

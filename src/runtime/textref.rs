@@ -204,12 +204,9 @@ impl Vm<'_> {
                 self.world.lent_ids.new_reference(kind, id);
             }
         }
-        let obj_len = self.objects.borrow().len();
-        for id in 0..obj_len as u32 {
-            let alive = self.objects.borrow().get(id as usize).is_some_and(|o| o.class_id != DELETED_CLASS);
-            if alive {
-                self.note_new_object(id);
-            }
+        let ids: Vec<u32> = self.objects.borrow().entries().map(|(id, _)| id as u32).collect();
+        for id in ids {
+            self.note_new_object(id);
         }
     }
 
@@ -278,11 +275,7 @@ impl Vm<'_> {
         if let Some(&slot) = lent.by_icon.borrow().get(&icon) {
             return slot;
         }
-        let slot = {
-            let mut objects = self.objects.borrow_mut();
-            objects.push(ObjSlot { class_id: DELETED_CLASS, fields: Default::default(), created: 0 });
-            (objects.len() - 1) as u32
-        };
+        let slot = self.objects.borrow_mut().push(ObjSlot { class_id: DELETED_CLASS, fields: Default::default(), created: 0 });
         lent.by_icon.borrow_mut().insert(icon, slot);
         lent.by_slot.borrow_mut().insert(slot, icon);
         lent.new_reference(0x21, slot);

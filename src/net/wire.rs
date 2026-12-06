@@ -2013,7 +2013,7 @@ fn object_class_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
 }
 
 fn object_created(vm: &Vm<'_>, id: u32) -> Option<u32> {
-    vm.objects.borrow().get(id as usize).map(|slot| slot.created)
+    vm.objects.borrow().allocated_created_seq(id)
 }
 
 fn object_visual_kind(vm: &Vm<'_>, id: u32) -> Option<u8> {
@@ -3012,7 +3012,7 @@ fn val_word(v: Val) -> u64 {
 }
 
 struct Digest<'a> {
-    objects: &'a [crate::runtime::ObjSlot],
+    objects: &'a crate::runtime::ObjectArena,
     lists: &'a crate::runtime::Lists<'a>,
     transform: u32,
     filters: u32,
@@ -3023,18 +3023,21 @@ impl Digest<'_> {
     /// field map need not iterate in a fixed order). `atom` marks a screen
     /// atom, whose `filters` and `transform` datums are followed.
     fn object(&self, object: u32, depth: u32, atom: bool) -> u64 {
-        let Some(slot) = self.objects.get(object as usize) else { return 0 };
-        let mut sum = mix(u64::from(slot.class_id), u64::from(slot.created));
-        for (id, v) in slot.fields.entries() {
-            let mut e = mix(u64::from(id), val_word(v));
-            if depth > 0 {
-                match v.tag {
-                    0x28 => e = mix(e, self.list(v.data, depth - 1, !atom || id == self.filters)),
-                    0x29 if !atom || id == self.transform => e = mix(e, self.object(v.data, depth - 1, false)),
-                    _ => {}
+        let Some(class_id) = self.objects.allocated_class(object) else { return 0 };
+        let created = self.objects.allocated_created_seq(object).unwrap_or(0);
+        let mut sum = mix(u64::from(class_id), u64::from(created));
+        if let Some(slot) = self.objects.get(object as usize) {
+            for (id, v) in slot.fields.entries() {
+                let mut e = mix(u64::from(id), val_word(v));
+                if depth > 0 {
+                    match v.tag {
+                        0x28 => e = mix(e, self.list(v.data, depth - 1, !atom || id == self.filters)),
+                        0x29 if !atom || id == self.transform => e = mix(e, self.object(v.data, depth - 1, false)),
+                        _ => {}
+                    }
                 }
+                sum = sum.wrapping_add(e);
             }
-            sum = sum.wrapping_add(e);
         }
         sum
     }

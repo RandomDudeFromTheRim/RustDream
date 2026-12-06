@@ -172,6 +172,12 @@ impl DirSet {
         }
     }
 
+    pub(crate) fn forget(&self, id: u32) {
+        self.dir_valid.borrow_mut().remove(&id);
+        self.preserve_dir.borrow_mut().remove(&id);
+        self.visible.borrow_mut().remove(&id);
+    }
+
     /// Whether the class is `/client` or a subtype of it.
     pub(crate) fn is_client_class(&self, class_id: u32) -> bool {
         self.client_classes.get(class_id as usize).copied().unwrap_or(false)
@@ -698,9 +704,9 @@ impl<'a> Vm<'a> {
         // Most references resolve above without inspecting the object table.
         // Defer this fallback if the table exceeds the scan budget.
         const UNOBSERVED_SCAN_LIMIT: usize = 262_144;
-        if objects.len() > UNOBSERVED_SCAN_LIMIT { return true; }
-        for (i, slot) in objects.iter().enumerate() {
-            if slot.class_id == DELETED_CLASS || store.owner_snapshots.contains_key(&(i as u32)) {
+        if objects.live_count() > UNOBSERVED_SCAN_LIMIT { return true; }
+        for (i, slot) in objects.entries() {
+            if store.owner_snapshots.contains_key(&(i as u32)) {
                 continue;
             }
             if (matches!(tags.get(slot.class_id as usize), Some(0x08..=0x0b))
@@ -1346,16 +1352,12 @@ impl<'a> Vm<'a> {
         let _ = class_tag;
         let mut fields: Fields = fields.into();
         let class_id = self.builtin_class(path, &mut fields);
-        let mut objects = f.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot {
+        let id = f.objects.borrow_mut().push(ObjSlot {
             class_id,
             fields,
             created: alloc_creation_seq(&f.world),
         });
-        objects[id as usize].fields.set_owner(id);
         super::refcount::candidate(Val::object(id));
-        drop(objects);
         // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
         self.register_builtin(id, path);
         self.note_new_object(id);

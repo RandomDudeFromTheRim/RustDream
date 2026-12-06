@@ -560,7 +560,7 @@ pub(crate) struct Frame {
     pub(crate) flag: bool,
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
-    pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
+    pub(crate) objects: Rc<RefCell<super::object_arena::ObjectArena>>,
     pub(crate) dmlists: Rc<RefCell<super::ListRows>>,
     pub(crate) assoc: Rc<RefCell<AssocRows>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
@@ -1187,9 +1187,9 @@ impl Frame {
 
     /// Every atom in the world in dd.exe's `for(x in world)` order: mobs, objs, areas,
     /// then turfs, each in creation order.
-    fn world_atoms<'b>(&'b self, objects: &'b [ObjSlot]) -> impl Iterator<Item = Val> + 'b {
+    fn world_atoms<'b>(&'b self, objects: &'b super::object_arena::ObjectArena) -> impl Iterator<Item = Val> + 'b {
         [0x08u8, 0x09, 0x0B, 0x0A].into_iter().flat_map(move |kind| {
-            objects.iter().enumerate().filter_map(move |(id, object)| {
+            objects.entries().filter_map(move |(id, object)| {
                 (self.class_tags.get(object.class_id as usize) == Some(&kind)).then_some(Val::object(id as u32))
             })
         })
@@ -1604,7 +1604,7 @@ fn is_mob_object(f: &Frame, oid: usize) -> bool {
 /// Apply a key/ckey write to one mob, including BYOND's uniqueness rule:
 /// another mob holding the same canonical key loses it.
 pub(crate) fn set_mob_identity(
-    objects: &RefCell<Vec<ObjSlot>>,
+    objects: &RefCell<super::object_arena::ObjectArena>,
     class_tags: &[u8],
     key_ids: &[u32],
     ckey_ids: &[u32],
@@ -1614,8 +1614,7 @@ pub(crate) fn set_mob_identity(
 ) {
     let duplicates: Vec<u32> = if ckey.tag == 0x06 {
         let objs = objects.borrow();
-        objs.iter()
-            .enumerate()
+        objs.entries()
             .filter_map(|(i, slot)| {
                 let i = i as u32;
                 if i == mob_id || class_tags.get(slot.class_id as usize) != Some(&0x08) {
@@ -2084,14 +2083,20 @@ impl Fields {
         }
     }
 
-    pub(crate) fn set_owner(&mut self, owner: u32) {
-        let previous = self.owner();
-        let values: Vec<(u32, Val)> = self.entries().collect();
+    /// Set the owner ID without touching refcounts (used by read-only wire
+    /// snapshot overrides). Normal object allocation uses `set_owner`.
+    pub(crate) fn assign_owner(&mut self, owner: u32) {
         match self {
             Fields::Inline { owner: current, .. } | Fields::Dense { owner: current, .. } => {
                 *current = owner;
             }
         }
+    }
+
+    pub(crate) fn set_owner(&mut self, owner: u32) {
+        let previous = self.owner();
+        let values: Vec<(u32, Val)> = self.entries().collect();
+        self.assign_owner(owner);
         if previous == u32::MAX && owner != u32::MAX {
             for (field, value) in values {
                 super::refcount::track_field_replace(owner, field, None, Some(value));
@@ -2283,9 +2288,9 @@ pub(crate) struct ContentsIndex {
 }
 
 impl ContentsIndex {
-    pub(crate) fn from_objects(objects: &[ObjSlot], loc_field: u32) -> Self {
+    pub(crate) fn from_objects(objects: &super::object_arena::ObjectArena, loc_field: u32) -> Self {
         let mut index = Self::default();
-        for (id, slot) in objects.iter().enumerate() {
+        for (id, slot) in objects.entries() {
             if let Some(loc) = slot.fields.get(&loc_field).filter(|loc| loc.tag == 0x29) {
                 index.insert(loc.data, id as u32);
             }
@@ -2564,7 +2569,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) len_id: u32,
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
-    pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
+    pub(crate) objects: Rc<RefCell<super::object_arena::ObjectArena>>,
     pub(crate) dmlists: Rc<RefCell<super::ListRows>>,
     pub(crate) assoc: Rc<RefCell<AssocRows>>,
     pub(crate) strings: &'a [String],

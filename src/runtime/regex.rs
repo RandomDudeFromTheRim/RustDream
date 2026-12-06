@@ -61,9 +61,9 @@ impl RegexStore {
 
     fn set(&self, f: &Frame, subject: Val, field: usize, value: Val) {
         if let Some(id) = self.fields[field] {
-            f.objects.borrow_mut()[subject.data as usize]
-                .fields
-                .insert(id, value);
+            if let Some(slot) = f.objects.borrow_mut().get_mut(subject.data as usize) {
+                slot.fields.insert(id, value);
+            }
         }
     }
 }
@@ -123,17 +123,11 @@ impl Vm<'_> {
                 // The same class and `type` setup as every other built-in datum.
                 let mut fields = super::state::Fields::default();
                 let class_id = self.builtin_class("/regex", &mut fields);
-                let id = {
-                    let mut objects = f.objects.borrow_mut();
-                    let id = objects.len() as u32;
-                    objects.push(ObjSlot {
-                        class_id,
-                        fields,
-                        created: alloc_creation_seq(&f.world),
-                    });
-                    objects[id as usize].fields.set_owner(id);
-                    id
-                };
+                let id = f.objects.borrow_mut().push(ObjSlot {
+                    class_id,
+                    fields,
+                    created: alloc_creation_seq(&f.world),
+                });
                 self.note_new_object(id);
                 super::refcount::candidate(Val::object(id));
                 Val::object(id)

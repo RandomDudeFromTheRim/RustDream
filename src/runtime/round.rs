@@ -31,12 +31,12 @@ impl Vm<'_> {
         let debug = field("Debug2")?;
         {
             let mut objects = self.objects.borrow_mut();
-            objects[glob].fields.insert(debug, Val::num(1.0));
-            objects[ticker].fields.insert(immediately, Val::num(1.0));
+            objects.get_mut(glob).ok_or("missing GLOB object")?.fields.insert(debug, Val::num(1.0));
+            objects.get_mut(ticker).ok_or("missing SSticker object")?.fields.insert(immediately, Val::num(1.0));
         }
         let read_state = || {
             let objects = self.objects.borrow();
-            let ticker = &objects[ticker];
+            let Some(ticker) = objects.get(ticker) else { return (0.0, false) };
             let state = object_field_from(
                 ticker,
                 state,
