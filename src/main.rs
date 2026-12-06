@@ -218,6 +218,7 @@ fn claim_new_object(vm: &Vm<'_>, id: u32) {
         let mut objects = vm.objects.borrow_mut();
         objects[id as usize].fields.set_owner(id);
     }
+    vm.note_new_object(id);
     runtime::refcount::candidate(Val::object(id));
 }
 
@@ -3849,8 +3850,8 @@ fn run_world(host: &mut ReloadHost) {
             ..Default::default()
         },
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
-        dead_lists: Default::default(),
-        assoc_only: Default::default(),
+        dead_lists: RefCell::new(runtime::IdBits::for_heap()),
+        assoc_only: RefCell::new(runtime::IdBits::for_heap()),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
         tag_cache: RefCell::new(HashMap::new()),

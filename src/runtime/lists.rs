@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{list_rows::ListRows, state::*};
+use super::{id_pages::IdBits, list_rows::ListRows, state::*, textref::LentIds};
 
 /// A value's position in BYOND's tree order. Two keys are the same key exactly when
 /// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).
@@ -254,9 +254,10 @@ pub(crate) struct Lists<'a> {
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
     /// a held reference to one reads as null, its procs fail as on null, and
     /// `locate()` no longer finds it. A bitset keeps the read-time test to a bit.
-    pub(crate) dead: &'a RefCell<Vec<u64>>,
+    pub(crate) dead: &'a RefCell<IdBits>,
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
-    pub(crate) assoc_only: &'a RefCell<HashSet<u32>>,
+    pub(crate) assoc_only: &'a RefCell<IdBits>,
+    pub(crate) lent_ids: &'a LentIds,
     pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
     pub(crate) class_tags: &'a [u8],
 }
@@ -308,7 +309,7 @@ impl Lists<'_> {
     }
 
     pub(crate) fn is_dead(&self, id: u32) -> bool {
-        self.dead.borrow().get(id as usize / 64).is_some_and(|word| word >> (id % 64) & 1 != 0)
+        self.dead.borrow().contains(id)
     }
 
     /// The owner of this list went away: empty it and mark it dead.
@@ -324,7 +325,8 @@ impl Lists<'_> {
     fn kill_with(&self, id: u32, counts: bool) {
         if self.is_dead(id) { return; }
         super::filters::forget_cached_list(id);
-        self.assoc_only.borrow_mut().remove(&id);
+        self.assoc_only.borrow_mut().remove(id);
+        let alist = self.is_alist(id);
         let mut releases = self.items.borrow_mut().take(id as usize).unwrap_or_default();
         let assoc = self.assoc.borrow_mut().take(id as usize).unwrap_or_default();
         if counts {
@@ -332,17 +334,12 @@ impl Lists<'_> {
             // then vector entries last-to-first. Unreleased siblings still own
             // their references while a child's Del reenters the interpreter.
             for (key, value) in assoc.iter() {
-                if self.is_alist(id) { super::refcount::record_native_retain(key); }
+                if alist { super::refcount::record_native_retain(key); }
                 releases.push(value);
             }
         }
-        let mut dead = self.dead.borrow_mut();
-        let word = id as usize / 64;
-        if dead.len() <= word {
-            dead.resize(word + 1, 0);
-        }
-        dead[word] |= 1 << (id % 64);
-        drop(dead);
+        self.dead.borrow_mut().insert(id);
+        self.lent_ids.release_reference(if alist { 0x55 } else { 0x0f }, id);
         super::refcount::forget_dead_list(id);
         if counts { super::refcount::queue_list_releases(releases); }
     }
@@ -351,7 +348,7 @@ impl Lists<'_> {
     /// membership scan on the next new assoc key. Also called by the few
     /// callers that still mutate `dmlists` directly.
     pub(crate) fn dirty(&self, id: u32) {
-        self.assoc_only.borrow_mut().remove(&id);
+        self.assoc_only.borrow_mut().remove(id);
     }
 
     /// A new, empty `/list` (or `/alist`) with these items.
@@ -371,6 +368,7 @@ impl Lists<'_> {
             // list dirty, so the insert path can skip the membership scan.
             self.assoc_only.borrow_mut().insert(id);
         }
+        self.lent_ids.new_reference(if alist { 0x55 } else { 0x0f }, id);
         // A freshly created list has zero references until a slot stores it.
         // Queue it so an unreferenced temporary is reclaimed at the next safe
         // point instead of retaining its items forever.
@@ -417,7 +415,7 @@ impl Lists<'_> {
             .map_or((None, 0), |a| (a.get(akey), a.len()));
         let assoc_has_key = old_value.is_some();
         if !self.is_alist(id) && !assoc_has_key {
-            let pure = self.assoc_only.borrow().contains(&id);
+            let pure = self.assoc_only.borrow().contains(id);
             let mut lists = self.items.borrow_mut();
             if let Some(items) = lists.get_mut(id as usize) {
                 if pure && items.len() == assoc_len {
@@ -763,6 +761,7 @@ impl Frame {
             alists: &self.alist_ids,
             dead: &self.world.dead_lists,
             assoc_only: &self.world.assoc_only,
+            lent_ids: &self.world.lent_ids,
             objects: &self.objects,
             class_tags: &self.class_tags,
         }
@@ -777,6 +776,7 @@ impl Vm<'_> {
             alists: &self.alist_ids,
             dead: &self.world.dead_lists,
             assoc_only: &self.world.assoc_only,
+            lent_ids: &self.world.lent_ids,
             objects: &self.objects,
             class_tags: &self.class_tags_rc,
         }

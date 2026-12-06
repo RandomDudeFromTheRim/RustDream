@@ -628,7 +628,7 @@ impl<'a> Vm<'a> {
             let lists = self.dmlists.borrow();
             let dead = self.world.dead_lists.borrow();
             let items = lists.iter_allocated().map(Vec::len).sum::<usize>();
-            let killed = dead.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+            let killed = dead.len();
             (
                 lists.len(),
                 lists.live_rows(),

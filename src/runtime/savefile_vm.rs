@@ -1107,6 +1107,7 @@ impl Vm<'_> {
             super::refcount::candidate(Val::object(id));
             id
         };
+        self.note_new_object(id);
         let obj = Val::object(id);
         if matches!(tag, 0x08 | 0x09 | 0x0B) {
             f.world.note_mutation(MapMutation::Created(id));

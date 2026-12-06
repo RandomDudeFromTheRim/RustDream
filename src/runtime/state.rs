@@ -202,10 +202,10 @@ pub(crate) struct WorldState {
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
-    pub(crate) dead_lists: RefCell<Vec<u64>>,
+    pub(crate) dead_lists: RefCell<super::id_pages::IdBits>,
     /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
     /// new assoc key cannot already be an item and needs no linear membership scan.
-    pub(crate) assoc_only: RefCell<std::collections::HashSet<u32>>,
+    pub(crate) assoc_only: RefCell<super::id_pages::IdBits>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     /// Every DMB string id spelling `tag`, filled on the first tag lookup so a
@@ -964,6 +964,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         }
     }
     let id = f.dmlists.borrow_mut().push(keys) as u32;
+    f.world.lent_ids.new_reference(0x0f, id);
     super::refcount::candidate(Val { tag: 0x28, data: id });
     f.vars_proxies.borrow_mut().insert(id, proxy);
     let list = Val { tag: 0x28, data: id };
@@ -3011,6 +3012,7 @@ impl Frame {
             }
             ls.push(items) as u32
         };
+        self.world.lent_ids.new_reference(0x0f, id);
         super::refcount::candidate(Val { tag: 0x28, data: id });
         if assoc_only {
             self.world.assoc_only.borrow_mut().insert(id);

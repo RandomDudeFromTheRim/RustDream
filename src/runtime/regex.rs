@@ -123,14 +123,18 @@ impl Vm<'_> {
                 // The same class and `type` setup as every other built-in datum.
                 let mut fields = super::state::Fields::default();
                 let class_id = self.builtin_class("/regex", &mut fields);
-                let mut objects = f.objects.borrow_mut();
-                let id = objects.len() as u32;
-                objects.push(ObjSlot {
-                    class_id,
-                    fields,
-                    created: alloc_creation_seq(&f.world),
-                });
-                objects[id as usize].fields.set_owner(id);
+                let id = {
+                    let mut objects = f.objects.borrow_mut();
+                    let id = objects.len() as u32;
+                    objects.push(ObjSlot {
+                        class_id,
+                        fields,
+                        created: alloc_creation_seq(&f.world),
+                    });
+                    objects[id as usize].fields.set_owner(id);
+                    id
+                };
+                self.note_new_object(id);
                 super::refcount::candidate(Val::object(id));
                 Val::object(id)
             }

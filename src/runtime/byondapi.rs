@@ -733,7 +733,7 @@ impl<'a> Vm<'a> {
     fn api_test_ref(&self, v: Val) -> bool {
         match v.tag {
             0x29 => self.objects.borrow().get(v.data as usize).is_some_and(|s| s.class_id != DELETED_CLASS),
-            0x28 => v.data == u32::MAX || (v.data as usize) < self.dmlists.borrow().len(),
+            0x28 => v.data == u32::MAX || self.lists().is_live(v.data),
             _ => true,
         }
     }

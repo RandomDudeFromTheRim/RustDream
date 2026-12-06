@@ -244,6 +244,10 @@ impl WorldExports {
         self.files.get(&id).cloned()
     }
 
+    pub(super) fn contains_file(&self, id: u32) -> bool {
+        self.files.contains_key(&id)
+    }
+
     fn imported_file(&self, offer: FileOffer) -> Option<Val> {
         self.imported.get(&offer).map(|&data| Val { tag: 0x0c, data })
     }

@@ -499,14 +499,18 @@ impl<'a> Vm<'a> {
             fields.insert(self.alloc_string("file".to_owned()), Val { tag: 0x06, data: file });
             fields.insert(self.alloc_string("line".to_owned()), Val::num(origin.line as f32));
         }
-        let mut objs = f.objects.borrow_mut();
-        objs.push(ObjSlot {
-            class_id: cls as u32,
-            fields: fields.into(),
-            created: alloc_creation_seq(&f.world),
-        });
-        let id = objs.len() as u32 - 1;
-        objs[id as usize].fields.set_owner(id);
+        let id = {
+            let mut objs = f.objects.borrow_mut();
+            objs.push(ObjSlot {
+                class_id: cls as u32,
+                fields: fields.into(),
+                created: alloc_creation_seq(&f.world),
+            });
+            let id = objs.len() as u32 - 1;
+            objs[id as usize].fields.set_owner(id);
+            id
+        };
+        self.note_new_object(id);
         super::refcount::candidate(Val::object(id));
         Val { tag: 0x29, data: id }
     }
@@ -1141,6 +1145,9 @@ impl<'a> Vm<'a> {
                             id
                         }
                     };
+                    if !replaced_turf {
+                        self.note_new_object(id);
+                    }
                     let obj = Val { tag: 0x29, data: id };
                     // Allocation owns the instance before it reaches the result
                     // stack slot. Pending arguments stay owned through initializers,

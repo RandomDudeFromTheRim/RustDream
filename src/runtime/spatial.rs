@@ -367,6 +367,8 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        let ref_type = self.ref_type_id(Val::object(id));
+        self.world.lent_ids.release_reference(ref_type, id);
         self.appearances.borrow_mut().forget_snapshot(id);
         self.cancel_automatic_walk(id);
         self.world.ref_counts.borrow_mut().forget_datum_deletion(id);

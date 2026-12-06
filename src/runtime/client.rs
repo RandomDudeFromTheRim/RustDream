@@ -114,22 +114,14 @@ impl<'a> Vm<'a> {
             && verbs.tag == 0x28
         {
             let items = self.dmlists.borrow().get(verbs.data as usize).cloned().unwrap_or_default();
-            let id = {
-                let mut lists = self.dmlists.borrow_mut();
-                for &item in &items {
-                    super::refcount::track_add(item);
-                }
-                lists.push(items) as u32
-            };
-            super::refcount::candidate(Val { tag: 0x28, data: id });
+            let id = self.lists().create(items, false);
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
         }
         for name in ["verbs", "screen", "images"] {
             if self.field_by_name(client, name).is_some_and(|v| v.tag != 0x00) {
                 continue;
             }
-            let id = self.dmlists.borrow_mut().push(Vec::new()) as u32;
-            super::refcount::candidate(Val { tag: 0x28, data: id });
+            let id = self.lists().create(Vec::new(), false);
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
         }
         // `client.view` starts as `world.view` (DM reference, client.view).
@@ -712,6 +704,7 @@ impl<'a> Vm<'a> {
         self.set_field_by_name(client, "eye", Val::null());
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
         self.forget_client_images(client.data);
+        self.world.lent_ids.release_reference(0x05, client.data);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
             slot.class_id = DELETED_CLASS;
             slot.fields.clear();
@@ -764,6 +757,7 @@ impl<'a> Vm<'a> {
         }
         self.detach_client(object, 0);
         self.forget_client_images(client);
+        self.world.lent_ids.release_reference(0x05, client);
         if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
             slot.class_id = DELETED_CLASS;
             slot.fields.clear();

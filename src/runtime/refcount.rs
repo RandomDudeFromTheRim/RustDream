@@ -838,6 +838,8 @@ impl Vm<'_> {
         for id in 0..list_count as u32 {
             counts.queue(0x28, id, 0);
         }
+        drop(counts);
+        self.seed_boot_text_refs();
     }
 }
 
@@ -2599,12 +2601,13 @@ mod tests {
         let items = RefCell::new(super::super::ListRows::default());
         let assoc = RefCell::new(AssocRows::default());
         let alists = RefCell::new(std::collections::HashSet::new());
-        let dead = RefCell::new(Vec::new());
-        let assoc_only = RefCell::new(std::collections::HashSet::new());
+        let dead = RefCell::new(super::super::IdBits::for_heap());
+        let assoc_only = RefCell::new(super::super::IdBits::for_heap());
+        let lent_ids = super::super::textref::LentIds::default();
         let objects = RefCell::new(Vec::new());
         let lists = super::super::lists::Lists {
             items: &items, assoc: &assoc, alists: &alists, dead: &dead,
-            assoc_only: &assoc_only, objects: &objects, class_tags: &[],
+            assoc_only: &assoc_only, lent_ids: &lent_ids, objects: &objects, class_tags: &[],
         };
         let survivor = lists.create_pinned(vec![Val::num(42.0)], false);
         for batch in 0..3 {

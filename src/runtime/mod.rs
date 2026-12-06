@@ -56,6 +56,7 @@ mod walk;
 pub(crate) use task_queue::TaskQueue;
 pub(crate) use state::*;
 pub(crate) use assoc_rows::AssocRows;
+pub(crate) use id_pages::IdBits;
 pub(crate) use list_rows::ListRows;
 pub(crate) use lists::Lists;
 pub(crate) use lifecycle::BanVerdict;
