@@ -1,5 +1,62 @@
 # Runtime status (START HERE)
 
+## Architectural parity, reclamation, Linux BYONDAPI, pixel movement, and work budgets, 2026-12-06
+
+Completed an eight-priority architectural batch across runtime memory, interpreter
+throughput, native FFI, network intake, JSON encoding, and pixel movement:
+
+1. **24-bit reference ID exhaustion (`1a7aafc`):** Added `IdBits`/`SparseIds`/`ShortSlots`
+   and `LentIds` across `0x0f`/`0x55`/`0x21`/overflow namespaces with dead-ref `[0x0]`
+   and `world_exports` `0x0c` handling.
+2. **Packed object arena (`5d13428`):** Replaced the dense object `Vec` with
+   `src/runtime/object_arena.rs` (`DIRECT_LIMIT = 262_144`, 128-row nursery, 256-row
+   packed blocks, `SparseIds`, creation-order tombstones, and temporary field swaps).
+3. **Dynamic string reclamation & frozen appearance transforms (`dfe029e`):** Added
+   `src/runtime/string_archive.rs`, paged `src/runtime/strings.rs` (`StringPool` with
+   computed recipes, LIFO free-list reuse, and sparse-page evacuation), two-phase
+   quiescent mark-sweep in `src/runtime/reclaim.rs`, and `FROZEN_TRANSFORM = 0xFC`
+   deduplication in `src/runtime/appearance.rs`.
+4. **Interpreter predecoding & field-site caching (`5fea41f`):** Replaced `CodeSnapshots`
+   with zero-copy `CodeRef` (`src/runtime/shared_code.rs`), added hot-proc predecoding
+   (`src/runtime/predecode.rs`, 64 MiB cap, `RUSTYOND_PREDECODE=0|off`), and monomorphic
+   sparse-PC field-site caches (`src/runtime/field_sites.rs`) with `Fields::get_hint`/`insert_hint`.
+5. **Linux BYONDAPI support (`5be18e5`, `5c1d3fd`):** Added a self-contained zero-relocation
+   ELF64 `ET_DYN` `libbyond.so` generator (`x86_64` and `aarch64`, `DT_SONAME`, W^X
+   segments, `PT_GNU_STACK`, SysV `.hash`, PIC jump stubs, `memfd_create` + `dlopen` with
+   filesystem fallback) in `src/runtime/byondapi.rs`, plus Unix `lib`-prefix / `./` local
+   candidate lookup in `src/runtime/native.rs`.
+6. **Per-tick network command work budgets (`ec134b3`):** Added six per-tick budget
+   limits/CLI flags in `src/net/limits.rs`, lossless head-of-line `Intake` in
+   `src/net/server_intake.rs`, `WorldArgCache` in `src/main.rs`, and disconnect cleanup.
+7. **Remaining `json_encode` parity (`9ff477d`, `2bccd10`):** Implemented ASCII-only
+   JSON escaping (`\udcXX` controls, lowercase `\uXXXX` + UTF-16 surrogates, macro
+   stripping), depth limit 20, `JSON_STRICT` (`"JSON encoding error"`), bare numeric
+   special keys, `.vars` proxy object encoding, and all 14 `/filter` types (O(1)
+   `known_filter_list_owner` check), verified by `tests/probes_diff/jsonencode/`.
+8. **Pixel movement & collision bounds (`73a193d`):** Implemented DMB `flags2`
+   `world.movement_mode` parsing, overhang spatial indexing in `ContentsIndex`,
+   `src/runtime/pixel_move.rs` (1/1024 px snapping, tile-boundary normalization, turf
+   coverage, swept AABB collision clipping, sorted `TouchSet`/`BumpSet`), vector
+   destinations, long-slide subdivision with residual carry, `TILE_MOVER` snapping,
+   and `step*`/`walk*` pixel stepping, verified by `tests/probes_diff/pixelmove/` and
+   `tests/probes_diff/pixelmode/`.
+9. **Reboot refcount teardown fix (`b271017`):** Cleared thread-local `ACTIVE_COUNTS`
+   via `refcount::deactivate_if` in `Drop for WorldState` to prevent a use-after-free
+   across in-process `world.Reboot()`.
+
+Validation (release, `2bccd10`): `cargo build --release` passes with zero warnings;
+release unit tests **441 PASS, 0 FAIL, 4 ignored**; differential suite **2701 PASS,
+0 FAIL, 63 N/A** (2764 checks, `-ReuseOracle`, including `jsonencode` 11/11, `pixelmove`
+12/12, `pixelmode` 3/3); OpenDream corpus **476 PASS, 0 FAIL, 1 NA_ORACLE, 47 SKIP_COMPILE,
+169 SKIP_FLAG**; hidden stock DreamSeeker `check_reboot.py` passes on both `dd` and
+`rustdream` (`[[22, 21]]` handshake wire lengths); guarded `/tg/station` Runtime Station
+(`tgstation.low_memory.dmb`) boot reaches MC init at **tick 466 / 54.064 s**
+(`Initializations complete within 48.4 seconds!`, `ERROR-SITES total=0 distinct=0`, 1
+expected 32-bit `dreamluau.dll` native warning). GitHub Actions CI (`native.yml`) passes
+on both `windows-2022` and `ubuntu-24.04` (including live Linux `x86_64` `libbyond.so`
+`memfd_create`/`dlopen`/`Byond_GetVersion` stub execution; `aarch64` ELF64 is verified
+structurally via unit tests). Full-map station boot was not separately re-run.
+
 ## json_decode parity, live /list row packing, and transfer hardening, 2026-12-06
 
 Completed native BYOND 516.1667 `json_decode` parity (`a505877`: comment flags,
