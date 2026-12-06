@@ -67,7 +67,7 @@ enum Access {
         coerced: bool,
         visual: bool,
     },
-    Coordinate { axis: u8 },
+    Coordinate { axis: u8, tag: u8 },
     Contents(u8),
     Location(u8),
     Type,
@@ -172,22 +172,18 @@ impl FieldSite {
             Receiver::Implicit => Ok(f.cache.get()),
             Receiver::Slot(base) => {
                 let receiver = base.read(vm, f)?;
-                vm.scratch_replace(f, stack, scratch, 0, receiver);
-                scratch.take(0);
-                let roots = (!stack.is_empty())
-                    .then(|| BorrowedValueRoots::stack(stack, &vm.world.ref_counts));
-                vm.replace_cache(f, receiver);
-                drop(roots);
+                if vm.debug.scratch || matches!(scratch.get(0).tag, 0x28 | 0x29) {
+                    vm.scratch_replace(f, stack, scratch, 0, receiver);
+                    scratch.take(0);
+                }
+                vm.replace_cache(f, stack, receiver);
                 Ok(receiver)
             }
             Receiver::Chain(path) => {
                 for var in path {
                     let receiver = vm.read_scratch_target(f, stack, scratch, var)?;
                     scratch.take(0);
-                    let roots = (!stack.is_empty())
-                        .then(|| BorrowedValueRoots::stack(stack, &vm.world.ref_counts));
-                    vm.replace_cache(f, receiver);
-                    drop(roots);
+                    vm.replace_cache(f, stack, receiver);
                 }
                 Ok(f.cache.get())
             }
@@ -209,7 +205,7 @@ impl FieldSite {
         };
         // Dynamic native datums (filters, savefiles) can share their class ID with /datum.
         if vm.class_tags_rc.get(class as usize) == Some(&0x20)
-            && (vm.is_filter(receiver) || vm.is_savefile(receiver))
+            && (vm.is_filter_with_class(receiver, class) || vm.is_savefile(receiver))
         {
             return None;
         }
@@ -225,13 +221,13 @@ impl FieldSite {
         let id = self.field;
         if atom {
             if id == vm.x_id {
-                return Access::Coordinate { axis: 0 };
+                return Access::Coordinate { axis: 0, tag };
             }
             if id == vm.y_id {
-                return Access::Coordinate { axis: 1 };
+                return Access::Coordinate { axis: 1, tag };
             }
             if id == vm.z_id {
-                return Access::Coordinate { axis: 2 };
+                return Access::Coordinate { axis: 2, tag };
             }
             if id == vm.contents_id {
                 return Access::Contents(tag);
@@ -291,6 +287,24 @@ impl FieldSite {
                     Access::Ordinary { default, .. } => {
                         Some(slot.fields.get_hint(self.field, &self.position).or(default).unwrap_or_else(Val::null))
                     }
+                    Access::Coordinate { axis, tag: 0x0A } => {
+                        let (x, y, z) = f.world.grid.borrow().positions.get(&receiver.data).copied().unwrap_or_default();
+                        Some(Val::num([x, y, z][axis as usize] as f32))
+                    }
+                    Access::Coordinate { axis, tag: 0x08 | 0x09 } => {
+                        let coords = slot
+                            .fields
+                            .get(&f.loc_id_spatial)
+                            .filter(|loc| loc.tag == 0x29)
+                            .and_then(|loc| {
+                                let loc_slot = objects.get(loc.data as usize)?;
+                                (vm.class_tags_rc.get(loc_slot.class_id as usize) == Some(&0x0A))
+                                    .then(|| f.world.grid.borrow().positions.get(&loc.data).copied())
+                                    .flatten()
+                            })
+                            .unwrap_or_default();
+                        Some(Val::num([coords.0, coords.1, coords.2][axis as usize] as f32))
+                    }
                     Access::Location(_) | Access::Type => {
                         slot.fields.get_hint(self.field, &self.position).filter(|v| v.tag != 0)
                     }
@@ -306,10 +320,13 @@ impl FieldSite {
         };
         let out = match access {
             Access::Ordinary { .. } => cached_val.unwrap_or_else(Val::null),
-            Access::Coordinate { axis } => {
-                let (x, y, z) = atom_coords(f, receiver.data).unwrap_or_default();
-                Val::num([x, y, z][axis as usize] as f32)
-            }
+            Access::Coordinate { axis, .. } => match cached_val {
+                Some(v) => v,
+                None => {
+                    let (x, y, z) = atom_coords(f, receiver.data).unwrap_or_default();
+                    Val::num([x, y, z][axis as usize] as f32)
+                }
+            },
             Access::Contents(tag) => atom_contents(f, receiver.data, tag),
             Access::Location(_) | Access::Type => match cached_val {
                 Some(v) => v,
@@ -318,7 +335,9 @@ impl FieldSite {
             Access::Generic => return vm.read_scratch_target(f, stack, scratch, &var),
         };
         let out = live_val(f, out);
-        vm.scratch_replace(f, stack, scratch, 0, out);
+        if vm.debug.scratch || matches!(scratch.get(0).tag, 0x28 | 0x29) {
+            vm.scratch_replace(f, stack, scratch, 0, out);
+        }
         Ok(out)
     }
 
@@ -329,19 +348,38 @@ impl FieldSite {
         stack: &[Val],
         scratch: &ScratchValues,
         value: Val,
+        keep_expr: bool,
         depth: usize,
     ) -> Result<(), String> {
-        let receiver = if matches!(self.receiver, Receiver::Implicit) {
-            f.cache.get()
+        let expr_values = [value];
+        let _expr = (keep_expr && matches!(value.tag, 0x28 | 0x29))
+            .then(|| BorrowedValueRoots::stack(&expr_values, &vm.world.ref_counts));
+        if vm.debug.scratch || matches!(scratch.get(0).tag, 0x28 | 0x29) {
+            vm.scratch_replace(f, stack, scratch, 0, value);
         } else {
-            let assigned = [scratch.take(0)];
-            let temporary = BorrowedValueRoots::stack(&assigned, &vm.world.ref_counts);
-            let receiver = self.eval_receiver(vm, f, &[], scratch)?;
-            vm.scratch_replace(f, &[], scratch, 0, assigned[0]);
-            drop(temporary);
-            receiver
+            scratch.replace(0, value);
+        }
+        let receiver = match &self.receiver {
+            Receiver::Implicit => f.cache.get(),
+            Receiver::Slot(base) if !vm.debug.scratch => {
+                let receiver = base.read(vm, f)?;
+                vm.replace_cache(f, stack, receiver);
+                receiver
+            }
+            _ => {
+                let assigned = [scratch.take(0)];
+                let temporary = matches!(assigned[0].tag, 0x28 | 0x29)
+                    .then(|| BorrowedValueRoots::stack(&assigned, &vm.world.ref_counts));
+                let receiver = self.eval_receiver(vm, f, stack, scratch)?;
+                if vm.debug.scratch || matches!(scratch.get(0).tag, 0x28 | 0x29) {
+                    vm.scratch_replace(f, stack, scratch, 0, assigned[0]);
+                } else {
+                    scratch.replace(0, assigned[0]);
+                }
+                drop(temporary);
+                receiver
+            }
         };
-        let _ = stack;
         if !matches!(self.receiver, Receiver::Implicit) && matches!(receiver.tag, 0x00 | 0x06 | 0x2a) {
             return Err(format!(
                 "Cannot modify {}.{}.",
@@ -349,49 +387,59 @@ impl FieldSite {
                 vm.string_of(self.field)
             ));
         }
-        let var = Var::Field(self.field);
-        let resolved = if receiver.tag == 0x29 {
-            let objects = f.objects.borrow();
-            objects
-                .get(receiver.data as usize)
-                .and_then(|slot| self.class_access(vm, receiver, slot.class_id))
-        } else {
-            None
-        };
-        let Some(access) = resolved else {
-            return vm.assign_scratch(f, scratch, var, value, depth);
-        };
-        match access {
-            Access::Ordinary { writable: true, is_atom, coerced, visual, .. } => {
-                vm.scratch_replace(f, &[], scratch, 0, value);
-                let val = if is_atom && coerced {
-                    coerce_atom_var(f, receiver.data as usize, self.field, value)
-                } else {
-                    value
-                };
-                if let Some(slot) = f.objects.borrow_mut().get_mut(receiver.data as usize) {
-                    slot.fields.insert_hint(self.field, val, &self.position);
+        if receiver.tag == 0x29 {
+            let mut objects = f.objects.borrow_mut();
+            let resolved = objects.get_mut(receiver.data as usize).and_then(|slot| {
+                let access = self.class_access(vm, receiver, slot.class_id)?;
+                if let Access::Ordinary { writable: true, is_atom, coerced, .. } = access
+                    && !(is_atom && coerced)
+                {
+                    slot.fields.insert_hint(self.field, value, &self.position);
+                    return Some((access, true));
                 }
-                if visual && f.world.journal_enabled.get() {
-                    f.world.note_mutation(MapMutation::Visual(receiver.data));
+                Some((access, false))
+            });
+            drop(objects);
+            if let Some((access, written)) = resolved {
+                match access {
+                    Access::Ordinary { writable: true, visual, .. } => {
+                        if !written {
+                            let val = coerce_atom_var(f, receiver.data as usize, self.field, value);
+                            if let Some(slot) = f.objects.borrow_mut().get_mut(receiver.data as usize) {
+                                slot.fields.insert_hint(self.field, val, &self.position);
+                            }
+                        }
+                        if visual && f.world.journal_enabled.get() {
+                            f.world.note_mutation(MapMutation::Visual(receiver.data));
+                        }
+                        if vm.world.ref_counts.borrow().has_zero() {
+                            vm.with_operand_roots(stack, || vm.settle_zero_queue_in_frame(f, stack, Val::null()));
+                        }
+                        return Ok(());
+                    }
+                    Access::Location(0x08 | 0x09) => {
+                        vm.with_operand_roots(stack, || {
+                            set_loc(f, receiver.data, value);
+                            if vm.world.ref_counts.borrow().has_zero() {
+                                vm.settle_zero_queue_in_frame(f, stack, Val::null());
+                            }
+                        });
+                        return Ok(());
+                    }
+                    Access::Contents(0x08..=0x0a) => {
+                        return vm.with_operand_roots(stack, || {
+                            vm.replace_contents(f, receiver.data, value)?;
+                            if vm.world.ref_counts.borrow().has_zero() {
+                                vm.settle_zero_queue_in_frame(f, stack, Val::null());
+                            }
+                            Ok(())
+                        });
+                    }
+                    _ => {}
                 }
-                vm.settle_zero_queue_in_frame(f, &[], Val::null());
-                Ok(())
             }
-            Access::Location(0x08 | 0x09) => {
-                vm.scratch_replace(f, &[], scratch, 0, value);
-                set_loc(f, receiver.data, value);
-                vm.settle_zero_queue_in_frame(f, &[], Val::null());
-                Ok(())
-            }
-            Access::Contents(0x08..=0x0a) => {
-                vm.scratch_replace(f, &[], scratch, 0, value);
-                vm.replace_contents(f, receiver.data, value)?;
-                vm.settle_zero_queue_in_frame(f, &[], Val::null());
-                Ok(())
-            }
-            _ => vm.assign_scratch(f, scratch, var, value, depth),
         }
+        vm.with_operand_roots(stack, || vm.assign_scratch(f, scratch, Var::Field(self.field), value, depth))
     }
 }
 
@@ -429,13 +477,13 @@ mod tests {
             assert_eq!(read.read(vm, &frame, &[], &scratch), Ok(Val::num(10.0)));
             frame.src = Val::object(obj2);
             assert_eq!(read.read(vm, &frame, &[], &scratch), Ok(Val::num(20.0)));
-            write.write(vm, &mut frame, &[], &scratch, Val::num(99.0), 0).unwrap();
+            write.write(vm, &mut frame, &[], &scratch, Val::num(99.0), false, 0).unwrap();
             assert_eq!(read.read(vm, &frame, &[], &scratch), Ok(Val::num(99.0)));
 
             // Null receiver returns the exact runtime error.
             frame.src = Val::null();
             assert_eq!(
-                write.write(vm, &mut frame, &[], &scratch, Val::num(1.0), 0),
+                write.write(vm, &mut frame, &[], &scratch, Val::num(1.0), false, 0),
                 Err("Cannot modify null.hp.".into())
             );
         });
@@ -512,21 +560,21 @@ mod tests {
             let sx_site = field_sites[4];
 
             // Growing bound_width via FieldSite::write must register overhang on (2, 1).
-            bw_site.write(vm, &mut frame, &[], &scratch, Val::num(64.0), 0).unwrap();
+            bw_site.write(vm, &mut frame, &[], &scratch, Val::num(64.0), false, 0).unwrap();
             assert_eq!(vm.contents.borrow().overhangs_of(turf_2_1), &[movable]);
             assert!(vm.contents.borrow().overhangs_of(turf_1_2).is_empty());
 
             // Shrinking bound_width back to 32 must clear the overhang.
-            bw_site.write(vm, &mut frame, &[], &scratch, Val::num(32.0), 0).unwrap();
+            bw_site.write(vm, &mut frame, &[], &scratch, Val::num(32.0), false, 0).unwrap();
             assert!(vm.contents.borrow().overhangs_of(turf_2_1).is_empty());
 
             // Offsetting step_x must register overhang on (2, 1).
-            sx_site.write(vm, &mut frame, &[], &scratch, Val::num(16.0), 0).unwrap();
+            sx_site.write(vm, &mut frame, &[], &scratch, Val::num(16.0), false, 0).unwrap();
             assert_eq!(vm.contents.borrow().overhangs_of(turf_2_1), &[movable]);
 
             // Resetting step_x and growing bound_height must move the overhang to (1, 2).
-            sx_site.write(vm, &mut frame, &[], &scratch, Val::num(0.0), 0).unwrap();
-            bh_site.write(vm, &mut frame, &[], &scratch, Val::num(64.0), 0).unwrap();
+            sx_site.write(vm, &mut frame, &[], &scratch, Val::num(0.0), false, 0).unwrap();
+            bh_site.write(vm, &mut frame, &[], &scratch, Val::num(64.0), false, 0).unwrap();
             assert!(vm.contents.borrow().overhangs_of(turf_2_1).is_empty());
             assert_eq!(vm.contents.borrow().overhangs_of(turf_1_2), &[movable]);
         });

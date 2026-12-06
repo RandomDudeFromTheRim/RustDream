@@ -1395,14 +1395,14 @@ impl<'a> Vm<'a> {
     /// `/matrix/proc/get_x_shift()`) and `parent_type` (/datum). A table without
     /// the type falls back to /datum.
     pub(crate) fn builtin_class(&self, path: &str, fields: &mut Fields) -> u32 {
-        let own = self.class_paths.iter().position(|p| p == path);
+        let own = self.lookup_class(path);
         if let Some(class) = own {
             fields.insert(self.type_field, Val { tag: 0x20, data: class as u32 });
         } else if let Some(id) = (0..64).find(|&id| builtin_type_path(id) == Some(path)) {
             // /savefile is a built-in type id (0x24), not a class.
             fields.insert(self.type_field, Val { tag: 0x24, data: id });
         }
-        own.or_else(|| self.class_paths.iter().position(|p| p == "/datum")).unwrap_or(0) as u32
+        own.or_else(|| self.lookup_class("/datum")).unwrap_or(0) as u32
     }
 
     pub(crate) fn register_builtin(&self, id: u32, path: &str) {

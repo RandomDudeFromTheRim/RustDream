@@ -360,8 +360,11 @@ impl Vm<'_> {
 
 impl<'a> Vm<'a> {
     pub(crate) fn record_completion(&self, proc: usize) {
-        if self.proc_paths.get(proc).is_some_and(|path| path == "/datum/controller/master/Initialize")
-            && self.master_completed.get().is_none()
+        if self.master_completed.get().is_none()
+            && *self
+                .master_init_proc
+                .get_or_init(|| self.proc_index.get("/datum/controller/master/Initialize").copied())
+                == Some(proc)
         {
             self.master_completed.set(Some(self.now.get()));
         }
@@ -458,7 +461,7 @@ impl<'a> Vm<'a> {
             let prev_proc = self.cur_proc.get();
             self.cur_proc.set(c.proc);
             self.call_stack.borrow_mut().push(c.proc);
-            self.trace.borrow_mut().push(super::errors::TraceFrame::of(c.proc, &c.f));
+            let saved_dbg = self.push_trace_frame(c.proc, &c.f);
             self.suspended.set(false);
             // A background frame gets a fresh slice and deadline each time it resumes.
             if c.f.loop_slice.background {
@@ -491,7 +494,7 @@ impl<'a> Vm<'a> {
             drop(parents);
             self.open_tries.set(saved_tries);
             self.call_stack.borrow_mut().pop();
-            self.trace.borrow_mut().pop();
+            self.pop_trace_frame(saved_dbg);
             self.cur_proc.set(prev_proc);
             if self.debug.mi {
                 if let Some(pp) = self.proc_paths.get(c.proc) {
@@ -702,7 +705,7 @@ impl<'a> Vm<'a> {
             "filter_cache_entries": super::filters::cache_sizes(),
             "refcounts": self.world.ref_counts.borrow().memory_stats(),
             "zero_count_reclamation_allowed": objects + lists < 200_000
-                || std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_none_or(|value| value != "0"),
+                || !super::refcount::collapse_disabled(),
         }));
         self.dump_proc_profile();
     }

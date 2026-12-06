@@ -1352,7 +1352,7 @@ unsafe extern "C" fn value_is_type(src: *const CByondValue, ty: *const c_char) -
     let (src, ty) = unsafe { (read(src), text_arg(ty)) };
     api(move |vm, _| {
         // Instances of a class only: istype(L, "/list") is 0 here (t20).
-        let Some(class) = vm.class_paths.iter().position(|p| *p == ty) else { return Ok(false) };
+        let Some(class) = vm.lookup_class(&ty) else { return Ok(false) };
         if src.tag != 0x29 {
             return Ok(false);
         }

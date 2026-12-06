@@ -60,7 +60,7 @@ impl Vm<'_> {
                 .filter(|&(value, _)| seen.insert(key(value))).collect();
             (counts.zero.len(), counts.deferred.len(), candidates)
         };
-        let keys = candidates.iter().map(|&(value, _)| key(value)).collect();
+        let keys = CandidateKeys::from_iter(candidates.iter().map(|&(value, _)| key(value)));
         let (_, _, hits, roots_complete) = self.scan_query_roots(
             f, stack, aug, Val::null(), Some(&keys), frame_roots, extra_roots, false,
         );
@@ -115,7 +115,7 @@ impl Vm<'_> {
             };
             serde_json::json!({
                 "tag": value.tag, "id": value.data, "count": count, "eligibility": eligibility,
-                "root_hit": roots_complete.then(|| hits.contains(&key(value))),
+                "root_hit": roots_complete.then(|| hits.contains(&keys, key(value))),
                 "walk_reachable": walk_complete.then(|| walk.as_ref().is_some_and(|walk| walk.reachable(value.tag, value.data))),
             })
         }).collect();

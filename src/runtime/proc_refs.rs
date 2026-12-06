@@ -34,6 +34,7 @@ impl Vm<'_> {
         });
         references.push(Rc::downgrade(&reference));
         *f.proc_ref.borrow_mut() = Some(reference.clone());
+        f.has_proc_ref.set(true);
         reference
     }
 

@@ -898,7 +898,7 @@ impl<'a> Vm<'a> {
             }
             if value.tag == 0x06 {
                 let path = self.string_of(value.data);
-                if let Some(class) = self.class_paths.iter().position(|p| p == &path) {
+                if let Some(class) = self.lookup_class(&path) {
                     return Some(class as u32);
                 }
             }
@@ -908,7 +908,7 @@ impl<'a> Vm<'a> {
         // be read; prefer the known lobby mob over mobtypes[0], which is a
         // savefile-order entry rather than the default login type.
         for preferred in ["/mob/dead/new_player", "/mob/player", "/mob"] {
-            if let Some(class) = self.class_paths.iter().position(|p| p == preferred) {
+            if let Some(class) = self.lookup_class(preferred) {
                 if wire_log() {
                     eprintln!("[client] world.mob fallback preferred={preferred} class={class}");
                 }
@@ -952,6 +952,24 @@ impl<'a> Vm<'a> {
             }
         }
         Some(Ok(object))
+    }
+
+    /// O(1) lookup of a class path's first index in `self.class_paths`.
+    pub(crate) fn lookup_class(&self, path: &str) -> Option<usize> {
+        let mut index = self.class_index.borrow_mut();
+        if index.is_empty() && !self.class_paths.is_empty() {
+            index.reserve(self.class_paths.len());
+            for (i, p) in self.class_paths.iter().enumerate() {
+                index.entry(p.clone()).or_insert(i);
+            }
+        }
+        index.get(path).copied()
+    }
+
+    /// O(1) lookup of a static string's first index in `self.strings`.
+    pub(crate) fn static_string_id(&self, name: &str) -> Option<u32> {
+        let index = self.static_string_ids.get_or_init(|| super::strings::StaticNames::new(self.strings));
+        index.first(self.strings, name)
     }
 
     pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {

@@ -487,7 +487,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn new_exception(&self, f: &Frame, origin: &super::errors::ErrorOrigin) -> Val {
         let name = self.alloc_string(origin.message.clone());
-        let Some(cls) = self.class_paths.iter().position(|p| p == "/exception") else {
+        let Some(cls) = self.lookup_class("/exception") else {
             return Val { tag: 0x06, data: name };
         };
         let mut fields = HashMap::new();
@@ -794,10 +794,9 @@ impl<'a> Vm<'a> {
 
     /// `world.loop_checks`, which defaults to on.
     pub(crate) fn loop_checks_on(&self) -> bool {
-        let Some(id) = self.strings.iter().position(|s| s == "loop_checks") else {
+        let Some(id) = self.static_string_id("loop_checks") else {
             return true;
         };
-        let id = id as u32;
         let set = self.world.dynamic_fields.borrow().get(&id).copied().or_else(|| self.world.fields.get(&id).copied());
         set.is_none_or(|v| self.truthy(&v))
     }
@@ -977,7 +976,7 @@ impl<'a> Vm<'a> {
                     })
                     // `generator()` compiles to `new "/generator"`; with the stddef class
                     // present it runs /generator/New (MakeGenerator), as dd.exe does.
-                    .filter(|p| p != "/generator" || !self.class_paths.iter().any(|c| c == "/generator"));
+                    .filter(|p| p != "/generator" || self.lookup_class("/generator").is_none());
                     // `new` on a verb typepath is not an object allocation: dd.exe
                     // returns the verb path itself and, when a location is passed,
                     // adds it to that location's `verbs` list.
@@ -992,7 +991,7 @@ impl<'a> Vm<'a> {
                     .filter(|&i| self.proc_paths.get(i).is_some_and(|p| p.contains("/verb/")));
                     if let Some(proc) = verb_proc {
                         let verb = Val { tag: 0x26, data: proc as u32 };
-                        let verbs_id = self.strings.iter().position(|s| s == "verbs").map(|i| i as u32);
+                        let verbs_id = self.static_string_id("verbs");
                         if let (Some(vid), Some(&loc)) = (verbs_id, nargs.first())
                             && loc.tag == 0x29
                         {
@@ -1063,10 +1062,10 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     let class_id = if tp.tag == 0x06 && self.string_of(tp.data) == "/icon" {
-                        self.class_paths.iter().position(|path| path == "/icon")
+                        self.lookup_class("/icon")
                             .ok_or("DMB is missing its /icon class")? as u32
                     } else if tp.tag == 0x06 && self.string_of(tp.data) == "/generator" {
-                        self.class_paths.iter().position(|path| path == "/generator")
+                        self.lookup_class("/generator")
                             .ok_or("DMB is missing its /generator class")? as u32
                     } else if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F)
                         && (tp.data as usize) < self.class_paths.len()
@@ -1096,13 +1095,22 @@ impl<'a> Vm<'a> {
                     // Class defaults are resolved lazily on field reads. The
                     // new opcode used to copy ~174 entries into every object,
                     // which is what made a TG world grow to several GB.
-                    let mut fields: HashMap<u32, Val> = HashMap::new();
-                    let tag = class_type_tag(&self.class_paths[class_id as usize]);
+                    let tag = self
+                        .class_tags_rc
+                        .get(class_id as usize)
+                        .copied()
+                        .unwrap_or_else(|| class_type_tag(&self.class_paths[class_id as usize]));
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
-                    fields.insert(self.type_field, Val { tag: type_tag, data: class_id });
-                    if tp.tag == 0x3F {
-                        self.image_defaults(class_id, &mut fields);
-                    }
+                    let mut fields = if tp.tag == 0x3F {
+                        let mut map: HashMap<u32, Val> = HashMap::new();
+                        map.insert(self.type_field, Val { tag: type_tag, data: class_id });
+                        self.image_defaults(class_id, &mut map);
+                        Fields::from(map)
+                    } else {
+                        let mut f_inline = Fields::default();
+                        f_inline.insert(self.type_field, Val { tag: type_tag, data: class_id });
+                        f_inline
+                    };
                     let location = nargs.first().copied().unwrap_or_else(Val::null);
                     let replaced_turf = tag == 0x0a && location.tag == 0x29
                         && f.world.grid.borrow().positions.contains_key(&location.data)
@@ -1131,7 +1139,7 @@ impl<'a> Vm<'a> {
                                 location.data,
                                 ObjSlot {
                                     class_id,
-                                    fields: fields.into(),
+                                    fields,
                                     created: alloc_creation_seq(&f.world),
                                 },
                             );
@@ -1139,7 +1147,7 @@ impl<'a> Vm<'a> {
                         } else {
                             objs.push(ObjSlot {
                                 class_id,
-                                fields: fields.into(),
+                                fields,
                                 created: alloc_creation_seq(&f.world),
                             })
                         }
@@ -1483,22 +1491,16 @@ impl<'a> Vm<'a> {
                 0x15c => {
                     if !stack.is_empty() {
                         let v = stack.remove(0);
-                        let old = f.cache_key.get();
-                        f.cache_key.set(v);
-                        super::refcount::candidate(old);
-                        let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-                        self.settle_cache_release(f, old, v);
-                        drop(roots);
+                        let old = f.cache_key.replace(v);
+                        if old != v && matches!(old.tag, 0x28 | 0x29) {
+                            self.discard_value(f, stack, old);
+                        }
                     }
                 }
                 0x143 => {
                     if !stack.is_empty() {
                         let v = stack.remove(0);
-                        let old = f.cache.get();
-                        f.set_cache(v);
-                        let roots = (!stack.is_empty()).then(|| super::refcount::BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-                        self.settle_cache_release(f, old, v);
-                        drop(roots);
+                        self.replace_cache(f, stack, v);
                     }
                     pending_cache_receiver = true;
                 }
@@ -1768,8 +1770,18 @@ impl<'a> Vm<'a> {
                     let arglist = (argc == u16::MAX as usize).then(|| stack.pop().unwrap_or_else(Val::null));
                     let argv = if let Some(list) = arglist {
                         f.dmlists.borrow().get(list.data as usize).filter(|_| list.tag == 0x28).cloned().unwrap_or_default()
+                    } else if argc == 0 {
+                        Vec::new()
+                    } else if stack.len() >= argc {
+                        let start = stack.len() - argc;
+                        let mut args = self.take_val_vec();
+                        args.extend(stack.drain(start..));
+                        args
                     } else {
-                        let mut args: Vec<_> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
+                        let mut args = self.take_val_vec();
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or_else(Val::null));
+                        }
                         args.reverse();
                         args
                     };
@@ -1789,11 +1801,21 @@ impl<'a> Vm<'a> {
                 0x2b => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = if argc == 0 {
+                        Vec::new()
+                    } else if stack.len() >= argc {
+                        let start = stack.len() - argc;
+                        let mut args = self.take_val_vec();
+                        args.extend(stack.drain(start..));
+                        args
+                    } else {
+                        let mut args = self.take_val_vec();
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(Val::null()));
+                        }
+                        args.reverse();
+                        args
+                    };
                     let pv = stack.pop().unwrap_or(Val::null());
                     let mut found = None;
                     if pv.tag == 0x26 {
@@ -1826,47 +1848,8 @@ impl<'a> Vm<'a> {
                     };
                     let cur = self.cur_proc.get();
                     let name = self.proc_paths.get(cur).and_then(|p| p.rsplit('/').next()).unwrap_or("");
-                    // A proc defined on /client overrides BYOND's built-in of
-                    // the same name, so its `..()` parent is that built-in even
-                    // when a DM /datum proc shares the name (TG's Topic does).
-                    let client_builtin_parent = self.proc_class.get(cur).copied()
-                        .is_some_and(|cid| self.class_is_client(cid) && self.is_client_builtin(name));
                     let mut out = Val::null();
-                    let parent_proc = self.previous_proc.get(cur).copied().flatten().or_else(|| {
-                        // A proc defined on /client overrides BYOND's built-in of
-                        // the same name. Don't accidentally resolve a same-named
-                        // proc on /datum as its parent.
-                        if client_builtin_parent {
-                            return None;
-                        }
-
-                        let cid = *self.proc_class.get(cur).unwrap_or(&0xFFFF);
-                        let suffix = self.proc_suffix.get(cur).map(String::as_str).unwrap_or("");
-                        let seg = suffix.trim_start_matches('/');
-                        let mut parent = *self.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
-
-                        while parent != 0xFFFF {
-                            let Some(ppath) = self.class_paths.get(parent as usize) else {
-                                break;
-                            };
-
-                            let want = format!("{}{}", ppath, suffix);
-                            let want_proc = format!("{}/proc/{}", ppath, seg);
-
-                            let found = self
-                                .proc_index
-                                .get(&want)
-                                .or_else(|| self.proc_index.get(&want_proc));
-
-                            if let Some(&pidx) = found {
-                                return Some(pidx);
-                            }
-
-                            parent = *self.class_parents.get(parent as usize).unwrap_or(&0xFFFF);
-                        }
-
-                        None
-                    });
+                    let parent_proc = self.resolved_parent_proc(cur);
                     if let Some(pidx) = parent_proc {
                         let argv = match arglist {
                             Some(list) => self.bind_arglist(pidx, list, f)?,
@@ -1951,11 +1934,21 @@ impl<'a> Vm<'a> {
                         pc += 1;
                         (argc, pid)
                     };
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = if argc == 0 {
+                        Vec::new()
+                    } else if stack.len() >= argc {
+                        let start = stack.len() - argc;
+                        let mut args = self.take_val_vec();
+                        args.extend(stack.drain(start..));
+                        args
+                    } else {
+                        let mut args = self.take_val_vec();
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(Val::null()));
+                        }
+                        args.reverse();
+                        args
+                    };
                     let r = self.with_operand_roots(stack, || self.call_frame(pid, argv, depth + 1, Val::null(), f))?;
                     if self.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
@@ -1978,19 +1971,21 @@ impl<'a> Vm<'a> {
                             super::predecode::Operands::Variable(slot) => {
                                 pc = code[here].next as usize;
                                 let v = slot.read(self, f)?;
-                                self.scratch_replace(f, stack, scratch, 0, v);
+                                if self.debug.scratch || matches!(scratch.get(0).tag, 0x28 | 0x29) {
+                                    self.scratch_replace(f, stack, scratch, 0, v);
+                                    scratch.take(0);
+                                }
                                 stack.push(v);
-                                scratch.take(0);
                                 continue;
                             }
                             super::predecode::Operands::Member(base, field) => {
                                 pc = code[here].next as usize;
                                 let receiver = base.read(self, f)?;
-                                self.scratch_replace(f, stack, scratch, 0, receiver);
-                                scratch.take(0);
-                                let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-                                self.replace_cache(f, receiver);
-                                drop(roots);
+                                if self.debug.scratch || matches!(scratch.get(0).tag, 0x28 | 0x29) {
+                                    self.scratch_replace(f, stack, scratch, 0, receiver);
+                                    scratch.take(0);
+                                }
+                                self.replace_cache(f, stack, receiver);
                                 let v = self.read_scratch_target(f, stack, scratch, &Var::Field(field))?;
                                 stack.push(v);
                                 scratch.take(0);
@@ -2011,16 +2006,10 @@ impl<'a> Vm<'a> {
                     {
                         pc = site.next;
                         let v = stack.pop().unwrap_or(Val::null());
-                        let values = [v];
-                        let expression = (op == 0x35).then(|| BorrowedValueRoots::stack(&values, &self.world.ref_counts));
-                        self.scratch_replace(f, stack, scratch, 0, v);
-                        let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-                        site.write(self, f, stack, scratch, v, depth)?;
-                        drop(roots);
+                        site.write(self, f, stack, scratch, v, op == 0x35, depth)?;
                         if op == 0x35 {
                             stack.push(v);
                         }
-                        drop(expression);
                         continue;
                     }
                     if let Some(code) = predecoded
@@ -2028,22 +2017,82 @@ impl<'a> Vm<'a> {
                     {
                         pc = code[here].next as usize;
                         let v = stack.pop().unwrap_or(Val::null());
-                        // Fast non-refcounted local assignment.
-                        if let super::predecode::Slot::Local(idx) = slot
-                            && !matches!(v.tag, 0x28 | 0x29)
-                            && let Some(cell) = f.locals.get_mut(idx as usize)
-                            && !matches!(cell.tag, 0x28 | 0x29)
-                        {
-                            *cell = v;
-                            self.scratch_replace(f, stack, scratch, 0, v);
-                            scratch.take(0);
-                            if op == 0x35 {
-                                stack.push(v);
+                        // Fast variable assignments for Local, Dot, Arg (unmaterialized), and Global.
+                        if !self.debug.scratch {
+                            match slot {
+                                super::predecode::Slot::Local(idx)
+                                    if !(v.tag == 0x29 && self.is_filter(v))
+                                        && (idx as usize) < f.locals.len() =>
+                                {
+                                    let old = std::mem::replace(&mut f.locals[idx as usize], v);
+                                    if op == 0x35 {
+                                        stack.push(v);
+                                    }
+                                    let old_s = scratch.take(0);
+                                    if matches!(old_s.tag, 0x28 | 0x29) {
+                                        self.discard_value(f, stack, old_s);
+                                    }
+                                    if old != v && matches!(old.tag, 0x28 | 0x29) {
+                                        self.discard_value(f, stack, old);
+                                    }
+                                    continue;
+                                }
+                                super::predecode::Slot::Dot => {
+                                    let old = std::mem::replace(&mut f.dot, v);
+                                    if op == 0x35 {
+                                        stack.push(v);
+                                    }
+                                    let old_s = scratch.take(0);
+                                    if matches!(old_s.tag, 0x28 | 0x29) {
+                                        self.discard_value(f, stack, old_s);
+                                    }
+                                    if old != v && matches!(old.tag, 0x28 | 0x29) {
+                                        self.discard_value(f, stack, old);
+                                    }
+                                    continue;
+                                }
+                                super::predecode::Slot::Arg(idx)
+                                    if f.args_list.get().is_none() && (idx as usize) < f.args.len() =>
+                                {
+                                    let old = std::mem::replace(&mut f.args[idx as usize], v);
+                                    if op == 0x35 {
+                                        stack.push(v);
+                                    }
+                                    let old_s = scratch.take(0);
+                                    if matches!(old_s.tag, 0x28 | 0x29) {
+                                        self.discard_value(f, stack, old_s);
+                                    }
+                                    if old != v && matches!(old.tag, 0x28 | 0x29) {
+                                        self.discard_value(f, stack, old);
+                                    }
+                                    continue;
+                                }
+                                super::predecode::Slot::Global(idx)
+                                    if !matches!(scratch.get(0).tag, 0x28 | 0x29) =>
+                                {
+                                    {
+                                        let mut g = f.globals.borrow_mut();
+                                        if let Some(cell) = g.get_mut(idx as usize) {
+                                            let old = std::mem::replace(cell, v);
+                                            super::refcount::track_replace(Some(old), Some(v));
+                                        }
+                                    }
+                                    if op == 0x35 {
+                                        stack.push(v);
+                                    }
+                                    if self.world.ref_counts.borrow().has_zero() {
+                                        self.with_operand_roots(stack, || {
+                                            self.settle_zero_queue_in_frame(f, stack, Val::null())
+                                        });
+                                    }
+                                    continue;
+                                }
+                                _ => {}
                             }
-                            continue;
                         }
                         let values = [v];
-                        let expression = (op == 0x35).then(|| BorrowedValueRoots::stack(&values, &self.world.ref_counts));
+                        let expression = (op == 0x35 && matches!(v.tag, 0x28 | 0x29))
+                            .then(|| BorrowedValueRoots::stack(&values, &self.world.ref_counts));
                         self.scratch_replace(f, stack, scratch, 0, v);
                         let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
                         let var = slot.var();
@@ -2083,15 +2132,21 @@ impl<'a> Vm<'a> {
                     let b = stack.pop().unwrap_or(Val::null());
                     let symbol = match op { 0x3e => "+", 0x3f => "-", 0x40 => "*", 0x41 => "/", 0x42 => "%", _ => "**" };
                     let a = stack.last().copied().unwrap_or(Val::null());
-                    let overloaded = self.operator_proc(a, symbol).is_some();
+                    let overloaded = a.tag == 0x29 && self.operator_proc(a, symbol).is_some();
                     if matches!(op, 0x3e..=0x41) || overloaded || (op == 0x42 && a.tag == VEC_TAG) {
-                        self.scratch_replace(f, stack, scratch, 1, b);
+                        if self.debug.scratch || matches!(b.tag, 0x28 | 0x29) || matches!(scratch.get(1).tag, 0x28 | 0x29) {
+                            self.scratch_replace(f, stack, scratch, 1, b);
+                        } else {
+                            scratch.replace(1, b);
+                        }
                     }
                     let a = stack.pop().unwrap_or(Val::null());
-                    if overloaded { self.scratch_replace(f, stack, scratch, 0, a); }
-                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator(f, a, symbol, b, depth))? {
-                        stack.push(result);
-                        continue;
+                    if overloaded {
+                        self.scratch_replace(f, stack, scratch, 0, a);
+                        if let Some(result) = self.call_operator_rooted(f, stack, a, symbol, &[b], depth)? {
+                            stack.push(result);
+                            continue;
+                        }
                     }
                     if let Some(rule) = self.arith_rule(symbol, a, b) {
                         if let Some(error) = self.arith_error(f, symbol, a, b, &rule) {
@@ -3109,17 +3164,26 @@ impl<'a> Vm<'a> {
                     // `++A` is that result (src when null), of `A++` the old A (dd.exe).
                     let symbol = if matches!(op, 0x62 | 0x63) { "++" } else { "--" };
                     let post = matches!(op, 0x63 | 0x65);
-                    let args = if post { vec![Val::num(1.0)] } else { Vec::new() };
-                    if let Some(r) = self.with_operand_roots(stack, || self.call_operator_args(f, old, symbol, args, depth))? {
-                        if r.tag != 0x00 {
-                            self.with_operand_roots(stack, || self.assign(f, var, r, depth))?;
+                    if old.tag == 0x29 {
+                        let args: &[Val] = if post { &[Val::num(1.0)] } else { &[] };
+                        if let Some(r) = self.call_operator_rooted(f, stack, old, symbol, args, depth)? {
+                            if r.tag != 0x00 {
+                                self.with_operand_roots(stack, || self.assign(f, var, r, depth))?;
+                            }
+                            stack.push(if post || r.tag == 0x00 { old } else { r });
+                            continue;
                         }
-                        stack.push(if post || r.tag == 0x00 { old } else { r });
-                        continue;
                     }
                     let delta = if op == 0x62 || op == 0x63 { 1.0 } else { -1.0 };
                     let new = Val::num(old.as_f32() + delta);
-                    self.with_operand_roots(stack, || self.assign(f, var, new, depth))?;
+                    if let Var::Local(idx) = var
+                        && matches!(old.tag, 0x2A | 0x00)
+                        && let Some(cell) = f.locals.get_mut(idx)
+                    {
+                        *cell = new;
+                    } else {
+                        self.with_operand_roots(stack, || self.assign(f, var, new, depth))?;
+                    }
                     if op == 0x62 || op == 0x64 {
                         stack.push(new);
                     } else {
@@ -3128,15 +3192,24 @@ impl<'a> Vm<'a> {
                 }
                 0x66 | 0x67 => {
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
+                    let old = get_var(f, &var);
                     // Statement `A++` / `++A` on a datum: operator++() runs and its result
                     // is discarded (dd.exe).
-                    let symbol = if op == 0x66 { "++" } else { "--" };
-                    if self.with_operand_roots(stack, || self.call_operator_args(f, get_var(f, &var), symbol, Vec::new(), depth))?.is_some() {
-                        continue;
+                    if old.tag == 0x29 {
+                        let symbol = if op == 0x66 { "++" } else { "--" };
+                        if self.call_operator_rooted(f, stack, old, symbol, &[], depth)?.is_some() {
+                            continue;
+                        }
                     }
-                    let cur = get_var(f, &var).as_f32();
-                    let nv = if op == 0x66 { cur + 1.0 } else { cur - 1.0 };
-                    self.with_operand_roots(stack, || self.assign(f, var, Val::num(nv), depth))?;
+                    let nv = if op == 0x66 { old.as_f32() + 1.0 } else { old.as_f32() - 1.0 };
+                    if let Var::Local(idx) = var
+                        && matches!(old.tag, 0x2A | 0x00)
+                        && let Some(cell) = f.locals.get_mut(idx)
+                    {
+                        *cell = Val::num(nv);
+                    } else {
+                        self.with_operand_roots(stack, || self.assign(f, var, Val::num(nv), depth))?;
+                    }
                 }
                 0x68 => {
                     let x = stack.pop().unwrap_or(Val::null()).as_f32();
@@ -3391,14 +3464,53 @@ impl<'a> Vm<'a> {
                 }
                 0x7b => {
                     let idx = stack.pop().unwrap_or(Val::null());
-                    self.scratch_replace(f, stack, scratch, 1, idx);
-                    let lst = *stack.last().unwrap_or(&Val::null());
-                    if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
-                        let value = self.global_var_read(f, idx)?;
-                        self.finish_index_read(f, stack, value);
-                        continue;
+                    if self.debug.scratch || matches!(idx.tag, 0x28 | 0x29) || matches!(scratch.get(1).tag, 0x28 | 0x29) {
+                        self.scratch_replace(f, stack, scratch, 1, idx);
+                    } else {
+                        scratch.replace(1, idx);
                     }
-                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator(f, lst, "[]", idx, depth))? {
+                    let lst = *stack.last().unwrap_or(&Val::null());
+                    // Fast path for ordinary /list indexing (non-world, non-proxy, non-contents-view).
+                    if lst.tag == 0x28 && lst != WORLD_CONTENTS {
+                        let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
+                        if let Some(VarProxy::Global) = proxy_opt {
+                            let value = self.global_var_read(f, idx)?;
+                            self.finish_index_read(f, stack, value);
+                            continue;
+                        }
+                        if proxy_opt.is_none() {
+                            let (is_direct, is_area) = {
+                                let contents = f.contents.borrow();
+                                (contents.direct_owner_of_view(lst.data).is_some(), contents.area_of_view(lst.data).is_some())
+                            };
+                            if !is_direct && !is_area {
+                                let lists = f.lists();
+                                let out = if idx.tag == 0x2a && !lists.is_alist(lst.data) {
+                                    let i = idx.as_f32();
+                                    let items_ref = f.dmlists.borrow();
+                                    let slice = items_ref.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
+                                    if !(i >= 1.0) || i as usize > slice.len() {
+                                        return Err("list index out of bounds".into());
+                                    }
+                                    slice[i as usize - 1]
+                                } else {
+                                    lists.get(lst.data, idx).unwrap_or_else(Val::null)
+                                };
+                                let mut out = out;
+                                if out.tag == 0x29 && self.is_filter(out) && self.filter_list_owner(f, lst).is_some() {
+                                    out = self.mark_inline_from_list(f, lst, out);
+                                }
+                                if out.tag == 0x28 && lists.is_dead(out.data) {
+                                    out = Val::null();
+                                }
+                                self.finish_index_read(f, stack, out);
+                                continue;
+                            }
+                        }
+                    }
+                    if lst.tag == 0x29
+                        && let Some(result) = self.call_operator_rooted(f, stack, lst, "[]", &[idx], depth)?
+                    {
                         self.finish_index_read(f, stack, result);
                         continue;
                     }
@@ -3483,19 +3595,62 @@ impl<'a> Vm<'a> {
                         self.typekey_sets.set(self.typekey_sets.get() + 1);
                     }
                     let idx = stack.pop().unwrap_or(Val::null());
-                    self.scratch_replace(f, stack, scratch, 1, idx);
+                    if self.debug.scratch || matches!(idx.tag, 0x28 | 0x29) || matches!(scratch.get(1).tag, 0x28 | 0x29) {
+                        self.scratch_replace(f, stack, scratch, 1, idx);
+                    } else {
+                        scratch.replace(1, idx);
+                    }
                     let lst = stack.pop().unwrap_or(Val::null());
-                    self.scratch_replace(f, stack, scratch, 0, lst);
+                    if self.debug.scratch || matches!(lst.tag, 0x28 | 0x29) || matches!(scratch.get(0).tag, 0x28 | 0x29) {
+                        self.scratch_replace(f, stack, scratch, 0, lst);
+                    } else {
+                        scratch.replace(0, lst);
+                    }
                     let value = stack.pop().unwrap_or(Val::null());
+                    // Fast path for ordinary /list writes (non-world, non-proxy,
+                    // non-contents/vis/overlay/filter list).
+                    if lst.tag == 0x28
+                        && lst != WORLD_CONTENTS
+                        && !f.vars_proxies.borrow().contains_key(&lst.data)
+                        && {
+                            let c = f.contents.borrow();
+                            c.direct_owner_of_view(lst.data).is_none() && c.vis.view(lst.data).is_none()
+                        }
+                        && self.overlay_list_owner(lst.data).is_none()
+                        && !(value.tag == 0x29 && self.is_filter(value))
+                        && self.known_filter_list_owner(lst).is_none()
+                    {
+                        let lists = f.lists();
+                        if idx.tag == 0x2a && !lists.is_alist(lst.data) {
+                            let i = idx.as_f32();
+                            if i >= 1.0 && (i as usize) <= lists.len(lst.data) {
+                                lists.set_at(lst.data, i as usize - 1, value);
+                                if self.world.ref_counts.borrow().has_zero() {
+                                    self.with_operand_roots(stack, || self.settle_zero_queue_in_frame(f, stack, Val::null()));
+                                }
+                                continue;
+                            }
+                        } else {
+                            lists.set(lst.data, idx, value);
+                            if self.world.ref_counts.borrow().has_zero() {
+                                self.with_operand_roots(stack, || self.settle_zero_queue_in_frame(f, stack, Val::null()));
+                            }
+                            continue;
+                        }
+                    }
                     let outcome = {
                         let values = [value];
-                        let _value = BorrowedValueRoots::enter(&values, &self.world.ref_counts);
+                        let _value = matches!(value.tag, 0x28 | 0x29)
+                            .then(|| BorrowedValueRoots::enter(&values, &self.world.ref_counts));
                         let outcome = (|| -> Result<(), String> {
-                    if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
+                    let proxy_opt = (lst.tag == 0x28).then(|| f.vars_proxies.borrow().get(&lst.data).copied()).flatten();
+                    if proxy_opt == Some(VarProxy::Global) {
                         self.global_index_write(f, idx, value)?;
                         return Ok(());
                     }
-                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator_args(f, lst, "[]=", vec![idx, value], depth))? {
+                    if lst.tag == 0x29
+                        && let Some(result) = self.call_operator_rooted(f, stack, lst, "[]=", &[idx, value], depth)?
+                    {
                         self.discard_value(f, stack, result);
                         return Ok(());
                     }
@@ -3523,7 +3678,6 @@ impl<'a> Vm<'a> {
                         return Ok(());
                     }
                     if lst.tag == 0x28 {
-                        let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
                                 // `A.vars["filters"] = x` is the same var write as
@@ -3580,7 +3734,7 @@ impl<'a> Vm<'a> {
                         }
                         outcome
                     };
-                    if outcome.is_ok() {
+                    if outcome.is_ok() && self.world.ref_counts.borrow().has_zero() {
                         self.with_operand_roots(stack, || self.settle_zero_queue_in_frame(f, stack, Val::null()));
                     }
                     outcome?;
@@ -3719,7 +3873,7 @@ impl<'a> Vm<'a> {
                         stack.push(self.list_bitwise(f, symbol, av, bv));
                         continue;
                     }
-                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator(f, av, symbol, bv, depth))? {
+                    if let Some(result) = self.call_operator_rooted(f, stack, av, symbol, &[bv], depth)? {
                         stack.push(result);
                         continue;
                     }
@@ -3737,7 +3891,7 @@ impl<'a> Vm<'a> {
                 }
                 0x81 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator_args(f, v, "~", Vec::new(), depth))? {
+                    if let Some(result) = self.call_operator_rooted(f, stack, v, "~", &[], depth)? {
                         stack.push(result);
                         continue;
                     }
@@ -4034,11 +4188,21 @@ impl<'a> Vm<'a> {
                 0xb5 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = if argc == 0 {
+                        Vec::new()
+                    } else if stack.len() >= argc {
+                        let start = stack.len() - argc;
+                        let mut args = self.take_val_vec();
+                        args.extend(stack.drain(start..));
+                        args
+                    } else {
+                        let mut args = self.take_val_vec();
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(Val::null()));
+                        }
+                        args.reverse();
+                        args
+                    };
                     let name = stack.pop().unwrap_or(Val::null());
                     let recv = stack.pop().unwrap_or(Val::null());
                     let mut out = Val::null();
@@ -4465,7 +4629,7 @@ impl<'a> Vm<'a> {
                 0x3d => {
                     let v = stack.pop().unwrap_or(Val::null());
                     // -A calls A.operator-() with no argument.
-                    if let Some(result) = self.with_operand_roots(stack, || self.call_operator_args(f, v, "-", Vec::new(), depth))? {
+                    if let Some(result) = self.call_operator_rooted(f, stack, v, "-", &[], depth)? {
                         stack.push(result);
                         continue;
                     }
@@ -4490,16 +4654,53 @@ impl<'a> Vm<'a> {
                 }
                 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x177 => {
                     last_aug_operand = Some(pc);
+                    // Fast path for numeric compound ops on a local variable (`x += n`, `x |= mask`, ...).
+                    if !self.debug.scratch
+                        && matches!(op, 0x45..=0x48 | 0x4a..=0x4e)
+                        && words.get(pc) == Some(&crate::bytecode::AM_LOCAL)
+                        && let Some(&idx) = words.get(pc + 1)
+                        && let Some(b_peek) = stack.last().copied()
+                        && b_peek.tag == 0x2a
+                        && (op != 0x48 || b_peek.as_f32() != 0.0)
+                        && !matches!(scratch.get(0).tag, 0x28 | 0x29)
+                        && !matches!(scratch.get(1).tag, 0x28 | 0x29)
+                        && let Some(cell) = f.locals.get_mut(idx as usize)
+                        && cell.tag == 0x2a
+                    {
+                        pc += 2;
+                        stack.pop();
+                        let (x, y) = (cell.as_f32(), b_peek.as_f32());
+                        let r = match op {
+                            0x45 => Val::num(x + y),
+                            0x46 => Val::num(x - y),
+                            0x47 => Val::num(x * y),
+                            0x48 => Val::num(x / y),
+                            0x4a => Val::num(super::pure::bit_op("&", x, y, true)),
+                            0x4b => Val::num(super::pure::bit_op("|", x, y, true)),
+                            0x4c => Val::num(super::pure::bit_op("^", x, y, true)),
+                            0x4d => Val::num(super::pure::bit_op("<<", x, y, true)),
+                            _ => Val::num(super::pure::bit_op(">>", x, y, true)),
+                        };
+                        *cell = r;
+                        if matches!(op, 0x45..=0x48 | 0x4a..=0x4c) {
+                            scratch.replace(1, b_peek);
+                        }
+                        scratch.take(0);
+                        continue;
+                    }
                     let var = self.resolve_scratch_target(f, stack, scratch, decode_var(words, &mut pc))?;
                     self.ensure_overlay_list(f, &var);
                     let a = self.read_scratch_target(f, stack, scratch, &var)?;
                     let b = stack.pop().unwrap_or(Val::null());
-                    let symbol = match op {
-                        0x45 => "+", 0x46 => "-", 0x47 => "*", 0x48 => "/", 0x49 => "%",
-                        0x4a => "&", 0x4b => "|", 0x4c => "^", 0x4d => "<<", 0x4e => ">>", _ => "%%",
+                    let (symbol, aug_symbol) = match op {
+                        0x45 => ("+", "+="), 0x46 => ("-", "-="), 0x47 => ("*", "*="),
+                        0x48 => ("/", "/="), 0x49 => ("%", "%="), 0x4a => ("&", "&="),
+                        0x4b => ("|", "|="), 0x4c => ("^", "^="), 0x4d => ("<<", "<<="),
+                        0x4e => (">>", ">>="), _ => ("%%", "%%="),
                     };
-                    let overloaded = self.operator_proc(a, &format!("{symbol}=")).is_some()
-                        || self.operator_proc(a, symbol).is_some();
+                    let overloaded = a.tag == 0x29
+                        && (self.operator_proc(a, aug_symbol).is_some()
+                            || self.operator_proc(a, symbol).is_some());
                     if matches!(op, 0x45..=0x48 | 0x4a..=0x4c) || a.tag == VEC_TAG || overloaded {
                         self.scratch_replace(f, stack, scratch, 1, b);
                     }
@@ -4507,7 +4708,8 @@ impl<'a> Vm<'a> {
                         scratch.take(1);
                         self.scratch_replace(f, stack, scratch, 0, b);
                     }
-                    let _stack_roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+                    let _stack_roots = stack.iter().any(|v| matches!(v.tag, 0x28 | 0x29 | super::appearance::APPEARANCE))
+                        .then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.contents_id)
                         && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
@@ -4575,11 +4777,13 @@ impl<'a> Vm<'a> {
                     // value becomes the new A. Without one, operator+ gives A = A + B
                     // (DM reference, operator overloading; tests/probes_diff/lowprio).
                     if a.tag == 0x29 {
-                        let symbol = match op {
-                            0x45 => "+", 0x46 => "-", 0x47 => "*", 0x48 => "/", 0x49 => "%",
-                            0x4a => "&", 0x4b => "|", 0x4c => "^", 0x4d => "<<", 0x4e => ">>", _ => "%%",
+                        let (symbol, aug_symbol) = match op {
+                            0x45 => ("+", "+="), 0x46 => ("-", "-="), 0x47 => ("*", "*="),
+                            0x48 => ("/", "/="), 0x49 => ("%", "%="), 0x4a => ("&", "&="),
+                            0x4b => ("|", "|="), 0x4c => ("^", "^="), 0x4d => ("<<", "<<="),
+                            0x4e => (">>", ">>="), _ => ("%%", "%%="),
                         };
-                        if let Some(r) = self.call_operator(f, a, &format!("{symbol}="), b, depth)? {
+                        if let Some(r) = self.call_operator(f, a, aug_symbol, b, depth)? {
                             if r.tag != 0x00 && r != a {
                                 self.assign_scratch(f, scratch, var, r, depth)?;
                             }
@@ -4814,11 +5018,21 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = if argc == 0 {
+                        Vec::new()
+                    } else if stack.len() >= argc {
+                        let start = stack.len() - argc;
+                        let mut args = self.take_val_vec();
+                        args.extend(stack.drain(start..));
+                        args
+                    } else {
+                        let mut args = self.take_val_vec();
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(Val::null()));
+                        }
+                        args.reverse();
+                        args
+                    };
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
                     let out = self.format_in(f, &pat, &argv, depth)?;
                     let id = self.alloc_string(out);
@@ -4882,11 +5096,21 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = if argc == 0 {
+                        Vec::new()
+                    } else if stack.len() >= argc {
+                        let start = stack.len() - argc;
+                        let mut args = self.take_val_vec();
+                        args.extend(stack.drain(start..));
+                        args
+                    } else {
+                        let mut args = self.take_val_vec();
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(Val::null()));
+                        }
+                        args.reverse();
+                        args
+                    };
                     let target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
                     let out = self.format_in(f, &pat, &argv, depth)?;
@@ -5682,7 +5906,7 @@ impl<'a> Vm<'a> {
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or_else(Val::null);
                     let cur = get_var(f, &var);
-                    match self.with_operand_roots(stack, || self.call_operator(f, cur, ":=", b, depth))? {
+                    match self.call_operator_rooted(f, stack, cur, ":=", &[b], depth)? {
                         Some(r) => {
                             if r.tag != 0x00 && r != cur {
                                 self.with_operand_roots(stack, || self.assign(f, var, r, depth))?;
@@ -5696,7 +5920,7 @@ impl<'a> Vm<'a> {
                 0x17d => {
                     let b = stack.pop().unwrap_or_else(Val::null);
                     let a = stack.pop().unwrap_or_else(Val::null);
-                    if let Some(r) = self.with_operand_roots(stack, || self.call_operator(f, a, "<=>", b, depth))? {
+                    if let Some(r) = self.call_operator_rooted(f, stack, a, "<=>", &[b], depth)? {
                         stack.push(r);
                         continue;
                     }
@@ -5737,7 +5961,7 @@ impl<'a> Vm<'a> {
     /// built-in `/client` path and has no encoded class id.
     fn type_class_id(&self, value: Val) -> Option<usize> {
         match value.tag {
-            0x3b if value.data == 0 => self.class_paths.iter().position(|p| p == "/client"),
+            0x3b if value.data == 0 => self.lookup_class("/client"),
             0x08..=0x0b | 0x20 | 0x3f => Some(value.data as usize),
             _ => None,
         }
@@ -6587,16 +6811,28 @@ impl<'a> Vm<'a> {
         Ok(var)
     }
 
+    #[inline]
     fn settle_cache_release(&self, f: &Frame, old: Val, new: Val) {
-        if old != new && matches!(old.tag, 0x28 | 0x29) {
+        if old != new && matches!(old.tag, 0x28 | 0x29) && self.world.ref_counts.borrow().has_zero() {
             self.settle_zero_queue_in_frame(f, &[], Val::null());
         }
     }
 
-    pub(super) fn replace_cache(&self, f: &Frame, value: Val) {
-        let old = f.cache.get();
-        f.set_cache(value);
-        self.settle_cache_release(f, old, value);
+    #[inline]
+    pub(super) fn replace_cache(&self, f: &Frame, stack: &[Val], value: Val) {
+        let old = f.cache.replace(value);
+        if old != value && matches!(old.tag, 0x28 | 0x29) {
+            self.discard_value(f, stack, old);
+        }
+    }
+
+    #[inline]
+    fn is_non_collapsible_object(&self, id: u32) -> bool {
+        self.objects.borrow().get(id as usize).is_none_or(|slot| {
+            slot.class_id == DELETED_CLASS
+                || matches!(self.class_tags_rc.get(slot.class_id as usize), Some(0x0A | 0x0B))
+                || self.class_is_client(slot.class_id)
+        })
     }
 
     pub(super) fn scratch_replace(&self, f: &Frame, stack: &[Val], scratch: &ScratchValues, slot: usize, value: Val) {
@@ -6606,26 +6842,25 @@ impl<'a> Vm<'a> {
             eprintln!("[scratch] {path} slot={slot} old={:02x}:{} new={:02x}:{}", old.tag, old.data, value.tag, value.data);
         }
         if old == value || !matches!(old.tag, 0x28 | 0x29) { return; }
-        // A stored heap edge guarantees survival. Its own later zero transition
-        // will queue the value, so dropping this scratch copy needs no scan.
-        {
-            let counts = self.world.ref_counts.borrow();
-            let owner = counts.owner_value(old);
-            let held = match owner.tag {
-                0x29 => counts.object(owner.data),
-                0x28 => counts.list(owner.data),
-                _ => 1,
-            };
-            if held != 0 { return; }
-        }
+        // A value still held in the current frame or operand stack cannot collapse
+        // now; its remaining root will queue it when overwritten or on frame exit.
+        if frame_holds_exact(f, stack, old) { return; }
+        // A stored heap edge or pinned list guarantees survival. Its own later
+        // zero transition will queue the value, so dropping this scratch copy needs no scan.
+        if self.world.ref_counts.borrow().is_held_or_pinned(old) { return; }
+        if old.tag == 0x29 && self.is_non_collapsible_object(old.data) { return; }
         super::refcount::candidate(old);
         let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
         self.settle_zero_queue_in_frame(f, &[], Val::null());
         drop(roots);
     }
 
-    fn with_operand_roots<T>(&self, stack: &[Val], call: impl FnOnce() -> T) -> T {
-        let _roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
+    #[inline]
+    pub(super) fn with_operand_roots<T>(&self, stack: &[Val], call: impl FnOnce() -> T) -> T {
+        let _roots = stack
+            .iter()
+            .any(|v| matches!(v.tag, 0x28 | 0x29 | super::appearance::APPEARANCE))
+            .then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
         call()
     }
 
@@ -6634,9 +6869,7 @@ impl<'a> Vm<'a> {
         if let Var::SetCache(base, member) = var {
             let receiver = self.read_scratch_target(f, stack, scratch, base)?;
             scratch.take(0);
-            let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-            self.replace_cache(f, receiver);
-            drop(roots);
+            self.replace_cache(f, stack, receiver);
             return self.read_scratch_target(f, stack, scratch, member);
         }
         let value = self.read_var(f, var)?;
@@ -6648,9 +6881,7 @@ impl<'a> Vm<'a> {
         while let Var::SetCache(base, member) = var {
             let receiver = self.read_scratch_target(f, stack, scratch, &base)?;
             scratch.take(0);
-            let roots = (!stack.is_empty()).then(|| BorrowedValueRoots::stack(stack, &self.world.ref_counts));
-            self.replace_cache(f, receiver);
-            drop(roots);
+            self.replace_cache(f, stack, receiver);
             var = *member;
         }
         Ok(var)
@@ -6659,10 +6890,11 @@ impl<'a> Vm<'a> {
     fn assignment_scratch_target(&self, f: &Frame, scratch: &ScratchValues, mut var: Var) -> Result<Var, String> {
         while let Var::SetCache(base, member) = var {
             let assigned = [scratch.take(0)];
-            let temporary = BorrowedValueRoots::stack(&assigned, &self.world.ref_counts);
+            let temporary = matches!(assigned[0].tag, 0x28 | 0x29)
+                .then(|| BorrowedValueRoots::stack(&assigned, &self.world.ref_counts));
             let receiver = self.read_scratch_target(f, &[], scratch, &base)?;
             scratch.take(0);
-            self.replace_cache(f, receiver);
+            self.replace_cache(f, &[], receiver);
             self.scratch_replace(f, &[], scratch, 0, assigned[0]);
             drop(temporary);
             var = *member;
@@ -6684,7 +6916,9 @@ impl<'a> Vm<'a> {
     }
 
     fn discard_value(&self, f: &Frame, stack: &[Val], value: Val) {
-        if !matches!(value.tag, 0x28 | 0x29) { return; }
+        if !matches!(value.tag, 0x28 | 0x29) || frame_holds_exact(f, stack, value) { return; }
+        if self.world.ref_counts.borrow().is_held_or_pinned(value) { return; }
+        if value.tag == 0x29 && self.is_non_collapsible_object(value.data) { return; }
         super::refcount::candidate(value);
         self.with_operand_roots(stack, || self.settle_zero_queue_in_frame(f, stack, Val::null()));
     }
@@ -6701,7 +6935,9 @@ impl<'a> Vm<'a> {
             | Var::Arg(_) | Var::Local(_) | Var::Global(_));
         self.assign(f, var, value, depth)?;
         if transfer { scratch.take(0); }
-        self.settle_zero_queue_in_frame(f, &[], Val::null());
+        if self.world.ref_counts.borrow().has_zero() {
+            self.settle_zero_queue_in_frame(f, &[], Val::null());
+        }
         Ok(())
     }
 
@@ -7331,7 +7567,7 @@ impl<'a> Vm<'a> {
         if !(parent == 0 || parent == 0xFFFF) {
             return None;
         }
-        let datum = self.class_paths.iter().position(|p| p == "/datum")?;
+        let datum = self.lookup_class("/datum")?;
         Some(Val { tag: 0x20, data: datum as u32 })
     }
 
@@ -7413,6 +7649,18 @@ fn splice_bounds(len: usize, start: i64, end: i64, reversed_cuts_to_end: bool) -
         e = past_end;
     }
     Ok((s as usize - 1, e as usize - 1))
+}
+
+#[inline]
+fn frame_holds_exact(f: &Frame, stack: &[Val], value: Val) -> bool {
+    f.locals.contains(&value)
+        || (f.args_list.get().is_none() && f.args.contains(&value))
+        || f.src == value
+        || f.usr == value
+        || f.dot == value
+        || f.cache.get() == value
+        || f.cache_key.get() == value
+        || stack.contains(&value)
 }
 
 fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {

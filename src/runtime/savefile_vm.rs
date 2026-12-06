@@ -351,7 +351,7 @@ impl Vm<'_> {
     /// file made by a `min compatibility v514` world).
     fn default_savefile_compat(&self) -> u32 {
         let fallback = if self.savefiles.borrow().dmb_compat < 515 { 514 } else { 0 };
-        let Some(class) = self.class_paths.iter().position(|p| p == "/savefile") else { return fallback };
+        let Some(class) = self.lookup_class("/savefile") else { return fallback };
         let read = |name: &str| {
             self.string_ids_of(name)
                 .into_iter()
@@ -362,13 +362,7 @@ impl Vm<'_> {
     }
 
     fn string_ids_of(&self, name: &str) -> Vec<u32> {
-        let mut ids: Vec<u32> = self
-            .strings
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.as_str() == name)
-            .map(|(i, _)| i as u32)
-            .collect();
+        let mut ids = self.string_ids(name);
         if ids.is_empty() {
             ids.push(self.alloc_string(name.to_owned()));
         }

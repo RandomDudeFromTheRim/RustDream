@@ -33,22 +33,52 @@
 use super::state::*;
 use std::collections::HashMap;
 
+/// Inline argument snapshot for `TraceFrame`: avoids a heap allocation on
+/// every proc call for the 0–4 argument common case.
+#[derive(Clone)]
+pub(crate) enum TraceArgs {
+    Inline([Val; 4], u8),
+    Heap(Vec<Val>),
+}
+
+impl TraceArgs {
+    #[inline]
+    fn from_slice(args: &[Val]) -> Self {
+        if args.len() <= 4 {
+            let mut buf = [Val::null(); 4];
+            buf[..args.len()].copy_from_slice(args);
+            Self::Inline(buf, args.len() as u8)
+        } else {
+            Self::Heap(args.to_vec())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Val] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// One active call, parallel to `Vm::call_stack`.
 #[derive(Clone)]
 pub(crate) struct TraceFrame {
     pub(crate) proc: usize,
     pub(crate) src: Val,
-    pub(crate) args: Vec<Val>,
+    pub(crate) args: TraceArgs,
     pub(crate) file: u32,
     pub(crate) line: u32,
 }
 
 impl TraceFrame {
+    #[inline]
     pub(crate) fn of(proc: usize, f: &Frame) -> Self {
         Self {
             proc,
             src: f.src,
-            args: f.args.clone(),
+            args: TraceArgs::from_slice(&f.args),
             file: f.dbg_file,
             line: f.dbg_line,
         }
@@ -81,19 +111,47 @@ pub(crate) type ErrorSites = HashMap<(String, String, u32), ErrorSite>;
 pub(crate) const NO_FILE: u32 = u32::MAX;
 
 impl<'a> Vm<'a> {
+    #[inline]
+    pub(crate) fn push_trace_frame(&self, proc: usize, f: &Frame) -> (u32, u32) {
+        let saved = (
+            self.cur_dbg_file.replace(f.dbg_file),
+            self.cur_dbg_line.replace(f.dbg_line),
+        );
+        let mut trace = self.trace.borrow_mut();
+        if let Some(caller) = trace.last_mut() {
+            caller.file = saved.0;
+            caller.line = saved.1;
+        }
+        trace.push(TraceFrame::of(proc, f));
+        saved
+    }
+
+    #[inline]
+    pub(crate) fn pop_trace_frame(&self, saved: (u32, u32)) {
+        self.trace.borrow_mut().pop();
+        self.cur_dbg_file.set(saved.0);
+        self.cur_dbg_line.set(saved.1);
+    }
+
+    #[inline]
     pub(crate) fn note_dbg_file(&self, f: &mut Frame, id: u32) {
         f.dbg_file = id;
-        if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.file.set(id); }
-        if let Some(top) = self.trace.borrow_mut().last_mut() {
-            top.file = id;
+        self.cur_dbg_file.set(id);
+        if f.has_proc_ref.get()
+            && let Some(reference) = f.proc_ref.borrow().as_ref()
+        {
+            reference.file.set(id);
         }
     }
 
+    #[inline]
     pub(crate) fn note_dbg_line(&self, f: &mut Frame, line: u32) {
         f.dbg_line = line;
-        if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.line.set(line); }
-        if let Some(top) = self.trace.borrow_mut().last_mut() {
-            top.line = line;
+        self.cur_dbg_line.set(line);
+        if f.has_proc_ref.get()
+            && let Some(reference) = f.proc_ref.borrow().as_ref()
+        {
+            reference.line.set(line);
         }
     }
 
@@ -130,10 +188,10 @@ impl<'a> Vm<'a> {
         desc.push_str("  call stack:");
         let trace = self.trace.borrow();
         let mut chain = Vec::new();
-        for t in trace.iter().rev() {
+        for (rev_i, t) in trace.iter().rev().enumerate() {
             let tpath = self.proc_paths.get(t.proc).map_or("<unknown>", String::as_str);
             let tname = tpath.rsplit('/').next().unwrap_or("");
-            let args: Vec<String> = t.args.iter().map(|a| self.describe_arg(f, *a)).collect();
+            let args: Vec<String> = t.args.as_slice().iter().map(|a| self.describe_arg(f, *a)).collect();
             let call = format!("{tname}({})", args.join(", "));
             desc.push('\n');
             if t.src.tag == 0 {
@@ -141,7 +199,8 @@ impl<'a> Vm<'a> {
             } else {
                 desc.push_str(&format!("{}: {call}", self.describe_val(f, t.src)));
             }
-            let at = if t.file == NO_FILE { String::new() } else { format!(" ({}:{})", self.string_of(t.file), t.line) };
+            let (tfile, tline) = if rev_i == 0 { (f.dbg_file, f.dbg_line) } else { (t.file, t.line) };
+            let at = if tfile == NO_FILE { String::new() } else { format!(" ({}:{tline})", self.string_of(tfile)) };
             chain.push(format!("{tpath}{at}"));
         }
         ErrorOrigin { message, proc: path, file, line: f.dbg_line, desc, chain }

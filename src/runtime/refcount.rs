@@ -241,6 +241,55 @@ fn track_debug() -> bool {
     })
 }
 
+pub(crate) fn collapse_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_some_and(|value| value == "0")
+    })
+}
+
+fn guard_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTYOND_REFCOUNT_GUARD_STATS").is_some())
+}
+
+fn guard_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTYOND_REFCOUNT_GUARD_LOG").is_some())
+}
+
+fn guard_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("RUSTYOND_REFCOUNT_GUARD").is_some()
+            || guard_log_enabled()
+            || guard_stats_enabled()
+    })
+}
+
+fn refcount_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTYOND_REFCOUNT_DEBUG").is_some())
+}
+
+fn refcount_audit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTYOND_REFCOUNT_AUDIT").is_some())
+}
+
+#[inline]
+fn frame_holds_exact_ref(f: &Frame, stack: &[Val], aug: Val, value: Val) -> bool {
+    f.locals.contains(&value)
+        || (f.args_list.get().is_none() && f.args.contains(&value))
+        || f.src == value
+        || f.usr == value
+        || f.dot == value
+        || f.cache.get() == value
+        || f.cache_key.get() == value
+        || aug == value
+        || stack.contains(&value)
+}
+
 fn collapse_debug() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -467,8 +516,21 @@ impl RefCounts {
     pub(crate) fn object(&self, id: u32) -> u32 { self.objects.get(id) }
     pub(crate) fn list(&self, id: u32) -> u32 { self.lists.get(id) }
 
+    #[inline]
+    pub(crate) fn is_held_or_pinned(&self, value: Val) -> bool {
+        let owner = self.owner_value(value);
+        match owner.tag {
+            0x29 => self.objects.get(owner.data) != 0,
+            0x28 => owner.data == u32::MAX || self.lists.get(owner.data) != 0 || self.is_pinned(owner.data),
+            _ => true,
+        }
+    }
+
     fn queue(&mut self, tag: u8, id: u32, origin: usize) {
         let value = self.owner_value(Val { tag, data: id });
+        if value.tag == 0x28 && (value.data == u32::MAX || self.is_pinned(value.data)) {
+            return;
+        }
         self.zero.push((value.tag, value.data, origin));
         self.candidate_seq += 1;
     }
@@ -484,7 +546,8 @@ impl RefCounts {
         })
     }
 
-    fn has_zero(&self) -> bool {
+    #[inline]
+    pub(crate) fn has_zero(&self) -> bool {
         !self.zero.is_empty() || !self.list_releases.is_empty()
     }
 
@@ -523,16 +586,19 @@ impl RefCounts {
     /// Move values parked for `frame` back into the active queue as that frame
     /// ends. Its own operand stack is gone, so the exit scan can check them
     /// against the caller's roots exactly once.
-    pub(crate) fn promote_deferred(&mut self, frame: usize) {
+    pub(crate) fn promote_deferred(&mut self, frame: usize) -> bool {
+        let mut promoted = false;
         let mut index = 0;
         while index < self.deferred.len() {
             if self.deferred[index].2 == frame {
                 let (tag, id, origin) = self.deferred.swap_remove(index);
                 self.queue(tag, id, origin);
+                promoted = true;
             } else {
                 index += 1;
             }
         }
+        promoted
     }
 
     fn begin_collapse(&mut self, id: u32) -> bool {
@@ -652,11 +718,24 @@ pub(crate) fn deactivate_if(counts: &RefCell<RefCounts>) {
     });
 }
 
+#[inline]
+fn is_tracked_val(v: Option<Val>) -> bool {
+    matches!(v, Some(Val { tag: 0x28 | 0x29 | super::appearance::APPEARANCE, .. }))
+}
+
+#[inline]
 pub(crate) fn track_replace(old: Option<Val>, new: Option<Val>) {
+    if old == new || (!is_tracked_val(old) && !is_tracked_val(new)) {
+        return;
+    }
     track_replace_at(None, old, new);
 }
 
+#[inline]
 pub(crate) fn track_field_replace(owner: u32, field: u32, old: Option<Val>, new: Option<Val>) {
+    if old == new || (!is_tracked_val(old) && !is_tracked_val(new)) {
+        return;
+    }
     track_replace_at(Some((owner, field)), old, new);
 }
 
@@ -995,9 +1074,124 @@ impl IteratorRoots {
     }
 }
 
+/// Small-batch candidate/hit sets avoiding HashSet allocation for the
+/// overwhelming 1..=8 candidate case during in-frame and proc-exit settles.
+enum CandidateKeys {
+    Small { keys: [u64; 8], len: usize },
+    Large(std::collections::HashSet<u64>),
+}
+
+impl CandidateKeys {
+    fn from_iter(iter: impl Iterator<Item = u64>) -> Self {
+        let mut keys = [0u64; 8];
+        let mut len = 0usize;
+        let mut large: Option<std::collections::HashSet<u64>> = None;
+        for k in iter {
+            if let Some(set) = large.as_mut() {
+                set.insert(k);
+            } else if keys[..len].contains(&k) {
+                continue;
+            } else if len < 8 {
+                keys[len] = k;
+                len += 1;
+            } else {
+                let mut set = std::collections::HashSet::with_capacity(16);
+                set.extend(keys);
+                set.insert(k);
+                large = Some(set);
+            }
+        }
+        match large {
+            Some(set) => Self::Large(set),
+            None => Self::Small { keys, len },
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Small { len, .. } => *len,
+            Self::Large(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn small_index(&self, k: u64) -> Option<usize> {
+        match self {
+            Self::Small { keys, len } => keys[..*len].iter().position(|&x| x == k),
+            Self::Large(_) => None,
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u64)) {
+        match self {
+            Self::Small { keys, len } => {
+                for &k in &keys[..*len] {
+                    f(k);
+                }
+            }
+            Self::Large(set) => {
+                for &k in set {
+                    f(k);
+                }
+            }
+        }
+    }
+}
+
+enum RootHits {
+    Small(u8),
+    Large(std::collections::HashSet<u64>),
+}
+
+impl RootHits {
+    fn for_candidates(candidates: Option<&CandidateKeys>) -> Self {
+        match candidates {
+            Some(CandidateKeys::Large(_)) => Self::Large(std::collections::HashSet::new()),
+            _ => Self::Small(0),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, candidates: &CandidateKeys, k: u64) -> bool {
+        match (self, candidates) {
+            (Self::Small(mask), CandidateKeys::Small { .. }) => {
+                if let Some(i) = candidates.small_index(k) {
+                    let bit = 1u8 << i;
+                    let fresh = (*mask & bit) == 0;
+                    *mask |= bit;
+                    return fresh;
+                }
+                false
+            }
+            (Self::Large(set), CandidateKeys::Large(cand)) => cand.contains(&k) && set.insert(k),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(mask) => mask.count_ones() as usize,
+            Self::Large(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, candidates: &CandidateKeys, k: u64) -> bool {
+        match (self, candidates) {
+            (Self::Small(mask), CandidateKeys::Small { .. }) => {
+                candidates.small_index(k).is_some_and(|i| (*mask & (1u8 << i)) != 0)
+            }
+            (Self::Large(set), _) => set.contains(&k),
+            _ => false,
+        }
+    }
+}
+
 fn for_each_frame_native_candidate(
     f: &Frame,
-    candidates: &std::collections::HashSet<u64>,
+    candidates: &CandidateKeys,
     mut visit: impl FnMut(Val),
 ) {
     if let Some(id) = f.args_list.get() { visit(Val { tag: 0x28, data: id }); }
@@ -1008,12 +1202,12 @@ fn for_each_frame_native_candidate(
         }
         let index = iter.root_index.get_or_init(|| IteratorRoots::new(&iter.items));
         let counts = f.world.ref_counts.borrow();
-        for &candidate in candidates {
+        candidates.for_each(|candidate| {
             let value = Val { tag: (candidate >> 32) as u8, data: candidate as u32 };
             // Resolve list -> owner bindings at query time: explicit deletion
             // can invalidate a view while an iterator still holds its old ID.
             if index.holds(value, &counts) { visit(value); }
-        }
+        });
     }
 }
 
@@ -1633,7 +1827,7 @@ impl<'a> Vm<'a> {
         &self,
         f: &Frame,
         include_frame: bool,
-        candidates: Option<&std::collections::HashSet<u64>>,
+        candidates: Option<&CandidateKeys>,
         mut visit: impl FnMut(Val),
     ) -> bool {
         let frame_values = |frame: &Frame, visit: &mut dyn FnMut(Val)| {
@@ -1700,82 +1894,131 @@ impl<'a> Vm<'a> {
         stack: &[Val],
         aug: Val,
         target: Val,
-        candidates: Option<&std::collections::HashSet<u64>>,
+        candidates: Option<&CandidateKeys>,
         frame_roots: bool,
         extra_roots: &[Val],
         count_target: bool,
-    ) -> (u32, u32, std::collections::HashSet<u64>, bool) {
+    ) -> (u32, u32, RootHits, bool) {
         let counts = self.world.ref_counts.borrow();
         let wanted = key(counts.owner_value(target));
         let stats = settle_stats();
         let mut direct = 0;
         let mut outer = 0;
-        let mut root_hits = std::collections::HashSet::new();
+        let mut root_hits = RootHits::for_candidates(candidates);
+        let total_candidates = candidates.map_or(0, CandidateKeys::len);
         let mut complete = true;
-        let singleton = candidates.filter(|set| set.len() == 1)
-            .and_then(|set| set.iter().next().copied());
-        let is_candidate = |k| singleton.map_or_else(
-            || candidates.is_some_and(|set| set.contains(&k)), |only| k == only,
-        );
+        let all_hit = |hits: &RootHits| !count_target && total_candidates != 0 && hits.len() >= total_candidates;
         let direct_start = stats.then(std::time::Instant::now);
-        let mut note = |value: Val| {
-            if !matches!(value.tag, 0x28 | 0x29) { return; }
-            let k = key(counts.owner_value(value));
-            if count_target && k == wanted { direct += 1; }
-            if is_candidate(k) { root_hits.insert(k); }
-        };
         if frame_roots {
-            for_each_direct_value(f, stack, aug, &mut note);
+            for_each_direct_value(f, stack, aug, |value| {
+                if !matches!(value.tag, 0x28 | 0x29) { return; }
+                let k = key(counts.owner_value(value));
+                if count_target && k == wanted { direct += 1; }
+                if let Some(cands) = candidates {
+                    root_hits.insert(cands, k);
+                }
+            });
         } else {
             // A finished frame's locals/args are being released, so they must
             // not defer their own candidates. Values handed back to the caller
             // and every still-live caller frame do own references.
             for &value in extra_roots {
-                note(value);
+                if !matches!(value.tag, 0x28 | 0x29) { continue; }
+                let k = key(counts.owner_value(value));
+                if count_target && k == wanted { direct += 1; }
+                if let Some(cands) = candidates {
+                    root_hits.insert(cands, k);
+                }
             }
+            if !all_hit(&root_hits) {
+                with_frames(|frames| {
+                    for frame in frames {
+                        if std::ptr::eq(*frame, f) {
+                            continue;
+                        }
+                        for_each_frame_value(frame, |value| {
+                            if !matches!(value.tag, 0x28 | 0x29) { return; }
+                            let k = key(counts.owner_value(value));
+                            if count_target && k == wanted { direct += 1; }
+                            if let Some(cands) = candidates {
+                                root_hits.insert(cands, k);
+                            }
+                        });
+                        if all_hit(&root_hits) {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+        // In-frame settles often check a value passed down from a caller's local/arg;
+        // checking caller frames before the world/native stores short-circuits them
+        // without walking pending tasks, client images or iterator sets.
+        if frame_roots && !count_target && !all_hit(&root_hits)
+            && let Some(cands) = candidates
+        {
             with_frames(|frames| {
                 for frame in frames {
                     if std::ptr::eq(*frame, f) {
                         continue;
                     }
-                    for_each_frame_value(frame, &mut note);
+                    for_each_frame_value(frame, |value| {
+                        if matches!(value.tag, 0x28 | 0x29) {
+                            root_hits.insert(cands, key(counts.owner_value(value)));
+                        }
+                    });
+                    if all_hit(&root_hits) {
+                        break;
+                    }
                 }
             });
         }
         if let Some(start) = direct_start {
             QUERY_DIRECT_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        if all_hit(&root_hits) {
+            return (direct, outer, root_hits, true);
+        }
         let roots_start = stats.then(std::time::Instant::now);
         complete &= self.for_each_root_value_filtered(false, |value| {
             if !matches!(value.tag, 0x28 | 0x29) { return; }
             let k = key(counts.owner_value(value));
             if count_target && k == wanted { outer += 1; }
-            if is_candidate(k) { root_hits.insert(k); }
-        });
-        complete &= visit_root_store(&self.pending, |pending| {
-            if pending.len() == 0 { return; }
-            let roots = pending.ordinary_roots();
-            let multiplicity = |k| counts.pending_root_count(&roots, k);
-            if count_target { outer += multiplicity(wanted); }
-            if let Some(set) = candidates {
-                for &k in set {
-                    if multiplicity(k) != 0 { root_hits.insert(k); }
-                }
+            if let Some(cands) = candidates {
+                root_hits.insert(cands, k);
             }
         });
+        if !all_hit(&root_hits) {
+            complete &= visit_root_store(&self.pending, |pending| {
+                if pending.len() == 0 { return; }
+                let roots = pending.ordinary_roots();
+                let multiplicity = |k| counts.pending_root_count(&roots, k);
+                if count_target { outer += multiplicity(wanted); }
+                if let Some(cands) = candidates {
+                    cands.for_each(|k| {
+                        if multiplicity(k) != 0 {
+                            root_hits.insert(cands, k);
+                        }
+                    });
+                }
+            });
+        }
         if let Some(start) = roots_start {
             QUERY_ROOTS_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if all_hit(&root_hits) {
+            return (direct, outer, root_hits, true);
         }
         // Native owners are excluded from `refcount()`'s answer. They only matter
         // when deciding whether a zero-count candidate can be collapsed, so a
         // plain query with no candidates must not walk client images, byondapi
         // held values or suspended frames.
-        if candidates.is_some() {
+        if let Some(cands) = candidates {
             let native_start = stats.then(std::time::Instant::now);
-            complete &= self.for_each_native_root_value_filtered(f, frame_roots, candidates, |value| {
+            complete &= self.for_each_native_root_value_filtered(f, frame_roots, Some(cands), |value| {
                 if !matches!(value.tag, 0x28 | 0x29) { return; }
                 let k = key(counts.owner_value(value));
-                if is_candidate(k) { root_hits.insert(k); }
+                root_hits.insert(cands, k);
             });
             if let Some(start) = native_start {
                 QUERY_NATIVE_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1854,8 +2097,7 @@ impl<'a> Vm<'a> {
         }
         // Keep the large-world diagnostic opt-out for comparisons and root
         // audits. Normal execution releases zero-count payloads at every size.
-        if std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE")
-            .is_some_and(|value| value == "0")
+        if collapse_disabled()
             && self.objects.borrow().len() + self.dmlists.borrow().len() >= 200_000
         {
             // Counts stay maintained, but nothing is reclaimed. Still drain the
@@ -1890,82 +2132,98 @@ impl<'a> Vm<'a> {
         // checked later against one set, so a large candidate batch does not
         // rescan every frame and native owner for each entry.
         let mut candidates = Vec::new();
-        let mut deferred = Vec::new();
         let drain_start = stats.then(std::time::Instant::now);
-        loop {
-            let next = self.world.ref_counts.borrow_mut().pop_zero();
-            let Some((tag, id, origin)) = next else { break };
-            budget += 1;
-            if stats {
-                SETTLE_POPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            if budget > 1_000_000 {
-                // Do not lose the entry we just popped; another query can retry it.
+        let frame_addr = f as *const Frame as usize;
+        {
+            let mut counts = self.world.ref_counts.borrow_mut();
+            let objects = self.objects.borrow();
+            let dead_lists = self.world.dead_lists.borrow();
+            loop {
+                let Some((tag, id, origin)) = counts.pop_zero() else { break };
+                budget += 1;
                 if stats {
-                    SETTLE_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    SETTLE_POPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                self.world.ref_counts.borrow_mut().queue(tag, id, origin);
-                break;
-            }
-            let count = {
-                let counts = self.world.ref_counts.borrow();
-                if tag == 0x29 { counts.object(id) } else { counts.list(id) }
-            };
-            if count != 0 {
-                if stats {
-                    SETTLE_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if budget > 1_000_000 {
+                    // Do not lose the entry we just popped; another query can retry it.
+                    if stats {
+                        SETTLE_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    counts.queue(tag, id, origin);
+                    break;
                 }
-                continue;
-            }
-            // The frame being settled is either passing its operand stack to
-            // `scan_query_roots` (`refcount()`/`del`) or has just released its
-            // roots (proc exit). It is in the active set only because its caller
-            // holds a guard; treating it as an invisible suspended frame made
-            // every candidate it produced get parked and re-popped thousands of
-            // times during a TG boot.
-            if frame_is_active(origin) && origin != f as *const Frame as usize {
-                // A caller's operand stack is not visible here and may own the
-                // value, so park the check until that frame exits.
-                if stats {
-                    SETTLE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                deferred.push((tag, id, origin));
-                continue;
-            }
-            if tag == 0x28 {
-                if id == u32::MAX || self.lists().is_dead(id) || self.world.ref_counts.borrow().is_pinned(id) {
+                let count = if tag == 0x29 { counts.object(id) } else { counts.list(id) };
+                if count != 0 {
+                    if stats {
+                        SETTLE_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     continue;
                 }
-            } else {
-                let Some((class, kind, deleted)) = self.objects.borrow().get(id as usize).map(|slot| {
-                    (
-                        slot.class_id,
-                        self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0),
-                        slot.class_id == DELETED_CLASS,
-                    )
-                }) else {
-                    continue;
-                };
-                if deleted
-                    || self.world.ref_counts.borrow().is_collapsing(id)
-                    || self.world.ref_counts.borrow().datum_delete_started.contains(&id)
-                    || kind == 0x0A
-                    || kind == 0x0B
-                    || self.class_is_client(class)
-                {
+                // The frame being settled is either passing its operand stack to
+                // `scan_query_roots` (`refcount()`/`del`) or has just released its
+                // roots (proc exit). It is in the active set only because its caller
+                // holds a guard; treating it as an invisible suspended frame made
+                // every candidate it produced get parked and re-popped thousands of
+                // times during a TG boot.
+                if origin != frame_addr && frame_is_active(origin) {
+                    // A caller's operand stack is not visible here and may own the
+                    // value, so park the check until that frame exits.
+                    if stats {
+                        SETTLE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    counts.deferred.push((tag, id, origin));
                     continue;
                 }
+                if tag == 0x28 {
+                    if id == u32::MAX || dead_lists.contains(id) || counts.is_pinned(id) {
+                        continue;
+                    }
+                } else {
+                    let Some((class, kind, deleted)) = objects.get(id as usize).map(|slot| {
+                        (
+                            slot.class_id,
+                            self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0),
+                            slot.class_id == DELETED_CLASS,
+                        )
+                    }) else {
+                        continue;
+                    };
+                    if deleted
+                        || counts.is_collapsing(id)
+                        || counts.datum_delete_started.contains(&id)
+                        || kind == 0x0A
+                        || kind == 0x0B
+                        || self.class_is_client(class)
+                    {
+                        continue;
+                    }
+                }
+                // When we are only settling (not answering `refcount()`), any candidate
+                // still held directly in the live frame/stack or caller extra_roots is
+                // guaranteed to be in `root_hits` and left alone; skip it here to avoid
+                // scanning outer frames, globals, and native stores.
+                if !count_target {
+                    let val = Val { tag, data: id };
+                    let held = if frame_roots {
+                        frame_holds_exact_ref(f, stack, aug, val)
+                    } else {
+                        extra_roots.contains(&val)
+                    };
+                    if held {
+                        if stats {
+                            SETTLE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                }
+                if stats {
+                    SETTLE_CANDIDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                candidates.push((tag, id, origin));
             }
-            if stats {
-                SETTLE_CANDIDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            candidates.push((tag, id, origin));
         }
         if let Some(start) = drain_start {
             SETTLE_DRAIN_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        if !deferred.is_empty() {
-            self.world.ref_counts.borrow_mut().deferred.extend(deferred);
         }
         if candidates.is_empty() {
             if count_target {
@@ -1980,17 +2238,14 @@ impl<'a> Vm<'a> {
             report("deferred");
             return;
         }
-        let candidate_keys: std::collections::HashSet<u64> = candidates
-            .iter()
-            .map(|&(tag, id, _)| {
-                let value = if tag == 0x29 {
-                    Val::object(id)
-                } else {
-                    Val { tag: 0x28, data: id }
-                };
-                self.refcount_key(value)
-            })
-            .collect();
+        let candidate_keys = CandidateKeys::from_iter(candidates.iter().map(|&(tag, id, _)| {
+            let value = if tag == 0x29 {
+                Val::object(id)
+            } else {
+                Val { tag: 0x28, data: id }
+            };
+            self.refcount_key(value)
+        }));
         let (d, o, root_hits, roots_complete) =
             self.scan_query_roots(
                 f,
@@ -2016,10 +2271,7 @@ impl<'a> Vm<'a> {
         // RUSTYOND_REFCOUNT_GUARD=1; production queries must not traverse the
         // heap. RUSTYOND_REFCOUNT_AUDIT independently compares the table with
         // the walker (and catches over-counts as well as under-counts).
-        let guard_enabled = std::env::var_os("RUSTYOND_REFCOUNT_GUARD").is_some()
-            || std::env::var_os("RUSTYOND_REFCOUNT_GUARD_LOG").is_some()
-            || std::env::var_os("RUSTYOND_REFCOUNT_GUARD_STATS").is_some();
-        let guard = if guard_enabled {
+        let guard = if guard_enabled() {
             let started = std::time::Instant::now();
             let Some(mut walk) = self.walk() else {
                 return self.defer_incomplete_scan(candidates, report);
@@ -2053,7 +2305,7 @@ impl<'a> Vm<'a> {
             GUARD_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             GUARD_NANOS.fetch_add(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64, std::sync::atomic::Ordering::Relaxed);
             crate::latency::record("refcount guard walk", elapsed);
-            if std::env::var_os("RUSTYOND_REFCOUNT_GUARD_STATS").is_some() {
+            if guard_stats_enabled() {
                 let walks = GUARD_WALKS.load(std::sync::atomic::Ordering::Relaxed);
                 let saves = GUARD_SAVES.load(std::sync::atomic::Ordering::Relaxed);
                 let nanos = GUARD_NANOS.load(std::sync::atomic::Ordering::Relaxed);
@@ -2080,7 +2332,7 @@ impl<'a> Vm<'a> {
             } else {
                 Val { tag: 0x28, data: id }
             };
-            if root_hits.contains(&self.refcount_key(target)) {
+            if root_hits.contains(&candidate_keys, self.refcount_key(target)) {
                 // A root still owns this value. Leave it alone; when that root
                 // releases it, release_frame_roots queues it again. Requeueing
                 // here would rescan every root-held value on each query.
@@ -2091,7 +2343,7 @@ impl<'a> Vm<'a> {
             }
             if guard.as_ref().is_some_and(|walk| walk.reachable(tag, id)) {
                 GUARD_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if std::env::var_os("RUSTYOND_REFCOUNT_GUARD_LOG").is_some() {
+                if guard_log_enabled() {
                     let target = if tag == 0x29 { Val::object(id) } else { Val { tag: 0x28, data: id } };
                     let edge = guard.as_ref().and_then(|walk| walk.reference_path(target))
                         .unwrap_or_else(|| "unknown".into());
@@ -2254,7 +2506,7 @@ impl<'a> Vm<'a> {
                 _ => 0,
             }
         };
-        if std::env::var_os("RUSTYOND_REFCOUNT_DEBUG").is_some() {
+        if refcount_debug_enabled() {
             eprintln!(
                 "[refcount] tag=0x{:02x} id={} local={local} outer={outer} heap={heap}",
                 target.tag, target.data
@@ -2267,7 +2519,7 @@ impl<'a> Vm<'a> {
             0x7000_0000
         } else { 0 };
         let total = total.saturating_add(bias);
-        if std::env::var_os("RUSTYOND_REFCOUNT_AUDIT").is_some() {
+        if refcount_audit_enabled() {
             let every = std::env::var("RUSTYOND_REFCOUNT_AUDIT_EVERY")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
@@ -2320,6 +2572,55 @@ impl<'a> Vm<'a> {
             &[],
             false,
         );
+    }
+
+    /// Single-borrow exit release for `call_as_program`: skips values protected by
+    /// the caller (`returned`, `f.src`), held/pinned containers, and non-collapsible
+    /// objects (turfs, areas, clients, deleted objects), promotes any deferred items
+    /// owned by `f`, and reports whether `settle_zero_queue_on_exit` needs to run.
+    pub(crate) fn release_frame_roots_on_exit(
+        &self,
+        f: &Frame,
+        returned: Val,
+        zero_seq_at_entry: u64,
+    ) -> bool {
+        let mut counts = self.world.ref_counts.borrow_mut();
+        let ret_owner = if matches!(returned.tag, 0x28 | 0x29) {
+            counts.owner_value(returned)
+        } else {
+            Val::null()
+        };
+        let src_owner = if matches!(f.src.tag, 0x28 | 0x29) {
+            counts.owner_value(f.src)
+        } else {
+            Val::null()
+        };
+        let origin = current_frame();
+        let objects = self.objects.borrow();
+        let mut visit = |value: Val| {
+            if !matches!(value.tag, 0x28 | 0x29) {
+                return;
+            }
+            let owner = counts.owner_value(value);
+            if owner == ret_owner || owner == src_owner || counts.is_held_or_pinned(owner) {
+                return;
+            }
+            if owner.tag == 0x29 {
+                let non_collapsible = objects.get(owner.data as usize).is_none_or(|slot| {
+                    slot.class_id == DELETED_CLASS
+                        || matches!(self.class_tags_rc.get(slot.class_id as usize), Some(0x0A | 0x0B))
+                        || self.class_is_client(slot.class_id)
+                });
+                if non_collapsible {
+                    return;
+                }
+            }
+            counts.queue(owner.tag, owner.data, origin);
+        };
+        for_each_frame_value(f, &mut visit);
+        for_each_frame_native_value(f, &mut visit);
+        counts.promote_deferred(f as *const Frame as usize);
+        counts.candidate_seq() > zero_seq_at_entry && counts.has_zero()
     }
 
     /// Drain zero-count candidates as a proc returns. The ending frame's slots

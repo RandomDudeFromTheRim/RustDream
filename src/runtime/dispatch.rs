@@ -89,7 +89,24 @@ const DD_RECURSION_LIMIT: usize = 200;
 /// rustyond's own limit with loop checks off, bounded by the VM thread's stack.
 const HARD_RECURSION_LIMIT: usize = 1000;
 
+const DISPATCH_CACHE_BITS: u32 = 12;
+const DISPATCH_CACHE_LEN: usize = 1 << DISPATCH_CACHE_BITS;
+
 impl<'a> Vm<'a> {
+    #[inline]
+    fn class_methods_table(&self) -> &[HashMap<&'a str, usize>] {
+        self.class_methods.get_or_init(|| {
+            let methods = self.method_index.get_or_init(|| index_class_methods(self.proc_index));
+            let mut table = vec![HashMap::new(); self.class_paths.len()];
+            for (i, path) in self.class_paths.iter().enumerate() {
+                if let Some(m) = methods.get(path.as_str()) {
+                    table[i] = m.clone();
+                }
+            }
+            table
+        })
+    }
+
     /// The classes `v` dispatches through, nearest first: an object's class chain, or
     /// the type itself for a type value.
     pub(crate) fn dispatch_classes(&self, v: Val) -> Option<usize> {
@@ -110,11 +127,99 @@ impl<'a> Vm<'a> {
 
     /// The proc or verb `name` (underscored) that `class` resolves, nearest class first.
     pub(crate) fn class_method(&self, class: usize, name: &str) -> Option<usize> {
-        let methods = self.method_index.get_or_init(|| index_class_methods(self.proc_index));
-        self.class_chain(Some(class)).find_map(|c| {
-            let cp = self.class_paths.get(c)?;
-            methods.get(cp.as_str()).and_then(|names| names.get(name)).copied()
-        })
+        let table = self.class_methods_table();
+        let mut c = class;
+        for _ in 0..64 {
+            let Some(map) = table.get(c) else { break };
+            if !map.is_empty()
+                && let Some(&proc) = map.get(name)
+            {
+                return Some(proc);
+            }
+            let Some(&parent) = self.class_parents.get(c) else { break };
+            let p = parent as usize;
+            if p == 0xFFFF || p >= table.len() {
+                break;
+            }
+            c = p;
+        }
+        None
+    }
+
+    #[inline]
+    fn resolve_static_method(&self, class: usize, id: usize, name: &str) -> usize {
+        let cache = self.static_dispatch_cache.get_or_init(|| {
+            (0..DISPATCH_CACHE_LEN).map(|_| Cell::new((u64::MAX, 0))).collect()
+        });
+        let key = ((class as u64) << 32) | (id as u64);
+        let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - DISPATCH_CACHE_BITS)) as usize;
+        let (k, v) = cache[slot].get();
+        if k == key {
+            return v as usize;
+        }
+        let resolved = self.class_method(class, name).unwrap_or(id);
+        cache[slot].set((key, resolved as u32));
+        resolved
+    }
+
+    #[inline]
+    fn resolve_dyn_method(&self, class: usize, name_id: u32, cname_path: &str) -> Option<usize> {
+        let cache = self.dyn_dispatch_cache.get_or_init(|| {
+            (0..DISPATCH_CACHE_LEN).map(|_| Cell::new((u64::MAX, u32::MAX))).collect()
+        });
+        let key = ((class as u64) << 32) | (name_id as u64);
+        let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - DISPATCH_CACHE_BITS)) as usize;
+        let (k, v) = cache[slot].get();
+        if k == key {
+            return (v != u32::MAX).then_some(v as usize);
+        }
+        let found = self.class_method(class, cname_path);
+        cache[slot].set((key, found.map_or(u32::MAX, |p| p as u32)));
+        found
+    }
+
+    /// Cached `..()` parent-proc resolution for `0x2c`/`0x2d`/`0xc9`.
+    pub(crate) fn resolved_parent_proc(&self, cur: usize) -> Option<usize> {
+        let table = self.resolved_parent_procs.get_or_init(|| {
+            let mut out = vec![None; self.proc_paths.len()];
+            for (idx, slot) in out.iter_mut().enumerate() {
+                if let Some(prev) = self.previous_proc.get(idx).copied().flatten() {
+                    *slot = Some(prev);
+                    continue;
+                }
+                let name = self.proc_paths.get(idx).and_then(|p| p.rsplit('/').next()).unwrap_or("");
+                let client_builtin_parent = self
+                    .proc_class
+                    .get(idx)
+                    .copied()
+                    .is_some_and(|cid| self.class_is_client(cid) && self.is_client_builtin(name));
+                if client_builtin_parent {
+                    continue;
+                }
+                let cid = *self.proc_class.get(idx).unwrap_or(&0xFFFF);
+                let suffix = self.proc_suffix.get(idx).map(String::as_str).unwrap_or("");
+                let seg = suffix.trim_start_matches('/');
+                let mut parent = *self.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
+                while parent != 0xFFFF {
+                    let Some(ppath) = self.class_paths.get(parent as usize) else {
+                        break;
+                    };
+                    let want = format!("{ppath}{suffix}");
+                    let want_proc = format!("{ppath}/proc/{seg}");
+                    if let Some(&pidx) = self
+                        .proc_index
+                        .get(&want)
+                        .or_else(|| self.proc_index.get(&want_proc))
+                    {
+                        *slot = Some(pidx);
+                        break;
+                    }
+                    parent = *self.class_parents.get(parent as usize).unwrap_or(&0xFFFF);
+                }
+            }
+            out
+        });
+        table.get(cur).copied().flatten()
     }
 
     /// The type path dd.exe names in `undefined proc or verb <path>/<name>()`, and the
@@ -284,19 +389,39 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn find_new_proc(&self, class_id: u32) -> Option<usize> {
-        let mut class = class_id as usize;
-        for _ in 0..64 {
-            let path = self.class_paths.get(class)?;
-            if !path.is_empty() {
-                let callback = format!("{path}/New");
-                let explicit = format!("{path}/proc/New");
-                if let Some(proc) = self.proc_index.get(&callback).or_else(|| self.proc_index.get(&explicit)) {
-                    return Some(*proc);
+        let table = self.new_procs.get_or_init(|| {
+            let methods = self.class_methods_table();
+            let mut own = vec![None; self.class_paths.len()];
+            for (c, path) in self.class_paths.iter().enumerate() {
+                if !path.is_empty() && methods.get(c).is_some_and(|m| m.contains_key("New")) {
+                    let callback = format!("{path}/New");
+                    let explicit = format!("{path}/proc/New");
+                    own[c] = self
+                        .proc_index
+                        .get(&callback)
+                        .or_else(|| self.proc_index.get(&explicit))
+                        .copied();
                 }
             }
-            class = *self.class_parents.get(class)? as usize;
-        }
-        None
+            let mut resolved = vec![None; self.class_paths.len()];
+            for class in 0..self.class_paths.len() {
+                let mut c = class;
+                for _ in 0..64 {
+                    if let Some(proc) = own.get(c).copied().flatten() {
+                        resolved[class] = Some(proc);
+                        break;
+                    }
+                    let Some(&parent) = self.class_parents.get(c) else { break };
+                    let p = parent as usize;
+                    if p == 0xFFFF || p >= self.class_paths.len() {
+                        break;
+                    }
+                    c = p;
+                }
+            }
+            resolved
+        });
+        table.get(class_id as usize).copied().flatten()
     }
 
     pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize, arglist: Option<Val>, receiver: Option<Val>) -> Result<Val, String> {
@@ -351,24 +476,32 @@ impl<'a> Vm<'a> {
             var = *rhs;
             explicit = true;
         }
-        let method = match &var {
-            Var::StaticProc(id) => self.proc_paths.get(*id as usize).and_then(|p| p.rsplit('/').next()).map(str::to_owned),
-            Var::DynamicProc(id) | Var::Field(id) => Some(self.string_of(*id)),
+        let method: Option<std::borrow::Cow<'_, str>> = match &var {
+            Var::StaticProc(id) => self
+                .proc_paths
+                .get(*id as usize)
+                .and_then(|p| p.rsplit('/').next())
+                .map(std::borrow::Cow::Borrowed),
+            Var::DynamicProc(id) | Var::Field(id) => Some(match self.strings.get(*id as usize) {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                None => std::borrow::Cow::Owned(self.string_of(*id)),
+            }),
             _ => None,
         };
         if explicit && matches!(target.tag, 0x00 | 0x06 | 0x2A) {
-            let name = method.unwrap_or_default();
+            let name = method.as_deref().unwrap_or("");
             return Err(format!("Cannot execute {}.{name}().", self.describe_arg(f, target)));
         }
         let mut r = Val::null();
         let mut dispatched = false;
-        let mut dyn_name: Option<String> = None;
+        let mut dyn_name: Option<std::borrow::Cow<'_, str>> = None;
         match var {
             Var::StaticProc(id) => {
                 // stddef.dm defines /matrix/proc/Scale and friends as thin wrappers
                 // over BYOND internals. Handle them before the DMB body so the
                 // matrix procs keep their documented in-place semantics.
-                if let Some(name) = &method
+                if target.tag == 0x29
+                    && let Some(name) = method.as_deref()
                     && let Some(result) = self.matrix_builtin(f, target, name, &argv)
                 {
                     return result;
@@ -376,7 +509,7 @@ impl<'a> Vm<'a> {
                 // DM proc calls are virtual: the operand names the proc as resolved at
                 // compile time, but the runtime src class may override it.
                 let mut resolved = id as usize;
-                if let Some(name) = &method {
+                if let Some(name) = method.as_deref() {
                     let cached = f.cache.get();
                     if cached.tag == 0x28 {
                         let owner = self.proc_class.get(resolved).map(|&c| c as usize);
@@ -387,88 +520,106 @@ impl<'a> Vm<'a> {
                     }
                     if !name.is_empty()
                         && let Some(class) = self.dispatch_classes(target)
-                        && let Some(i) = self.class_method(class, name)
                     {
-                        resolved = i;
+                        resolved = self.resolve_static_method(class, resolved, name);
                     }
                 }
-                let args = match arglist { Some(list) => self.bind_arglist(resolved, list, f)?, None => argv.clone() };
-                r = self.call_frame(resolved, args, depth + 1, target, f)?;
+                let args = match arglist {
+                    Some(list) => self.bind_arglist(resolved, list, f)?,
+                    None => argv,
+                };
+                r = self.call_as(resolved, args, depth + 1, target, f.usr)?;
                 if self.suspended.get() {
                     return Ok(Val::null());
                 }
-                dispatched = true;
+                return Ok(r);
             }
             Var::DynamicProc(name_id) | Var::Field(name_id) => {
-                let cname = self.string_of(name_id);
+                let cname = method.as_deref().unwrap_or("");
                 // A list method called on a bare typepath is a runtime error even
                 // when the receiver came through a `list/...` parameter. dd.exe
                 // never wraps the typepath, and there is no /list/proc to dispatch.
-                if matches!(cname.as_str(), "Join" | "Add" | "Remove" | "RemoveAll" | "Find"
+                if matches!(cname, "Join" | "Add" | "Remove" | "RemoveAll" | "Find"
                     | "Copy" | "Cut" | "Insert" | "Swap" | "Splice")
                     && matches!(target.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3E)
                 {
                     return Err(format!(
-                        "Cannot execute {}.{}().",
+                        "Cannot execute {}.{cname}().",
                         self.describe_arg(f, target),
-                        cname
                     ));
                 }
                 // dmb stores the display name (spaces) while proc paths use underscores.
-                let cname_path = cname.replace(' ', "_");
-                dyn_name = Some(cname.clone());
+                let cname_path: std::borrow::Cow<'_, str> = if cname.as_bytes().contains(&b' ') {
+                    std::borrow::Cow::Owned(cname.replace(' ', "_"))
+                } else {
+                    std::borrow::Cow::Borrowed(cname)
+                };
                 if self.debug.dynamic && self.sleep_seen.get() < 20 {
                     self.sleep_seen.set(self.sleep_seen.get() + 1);
                     eprintln!("[dyn] id={} name={:?} target_tag=0x{:x}", name_id, cname, target.tag);
                 }
                 if cname.starts_with('/') {
-                    if let Some(i) = self.proc_index.get(&cname) {
-                        let args = match arglist { Some(list) => self.bind_arglist(*i, list, f)?, None => argv.clone() };
-                        r = self.call_frame(*i, args, depth + 1, target, f)?;
+                    if let Some(&i) = self.proc_index.get(cname) {
+                        let args = match arglist {
+                            Some(list) => self.bind_arglist(i, list, f)?,
+                            None => argv,
+                        };
+                        r = self.call_as(i, args, depth + 1, target, f.usr)?;
                         if self.suspended.get() {
                             return Ok(Val::null());
                         }
-                        dispatched = true;
+                        return Ok(r);
                     }
                 }
                 let mut found = (target == WORLD).then(|| self.world_proc(&cname_path)).flatten();
                 if target.tag == 0x29
                     && let Some(class) = self.dispatch_classes(target)
                 {
-                    found = found.or_else(|| self.class_method(class, &cname_path));
+                    found = found.or_else(|| {
+                        if (name_id as usize) < self.strings.len() {
+                            self.resolve_dyn_method(class, name_id, &cname_path)
+                        } else {
+                            self.class_method(class, &cname_path)
+                        }
+                    });
                 }
-                if found.is_none() && !dispatched {
+                if found.is_none() {
                     if let Some(res) = self.atom_builtin(&cname_path, target, &argv, f, depth) {
                         return res;
                     }
                     // native/builtin methods (list.Join, list.Copy, ...) take priority
-                    if let Some(res) = self.builtin_call(&cname, target, &argv, f) {
+                    if let Some(res) = self.builtin_call(cname, target, &argv, f) {
                         return res;
                     }
                     // global proc referenced by bare name
                     let global = format!("/proc/{cname}");
-                    if let Some(i) = self.proc_index.get(&global) {
-                        found = Some(*i);
+                    if let Some(&i) = self.proc_index.get(&global) {
+                        found = Some(i);
                     }
                 }
-                if let Some(i) = found.filter(|_| !dispatched) {
-                    let args = match arglist { Some(list) => self.bind_arglist(i, list, f)?, None => argv.clone() };
-                    r = self.call_frame(i, args, depth + 1, target, f)?;
+                if let Some(i) = found {
+                    let args = match arglist {
+                        Some(list) => self.bind_arglist(i, list, f)?,
+                        None => argv,
+                    };
+                    r = self.call_as(i, args, depth + 1, target, f.usr)?;
                     if self.suspended.get() {
                         return Ok(Val::null());
                     }
-                    dispatched = true;
+                    return Ok(r);
                 }
+                dyn_name = method.clone();
+                let _ = &mut dispatched;
             }
             _ => {}
         }
         if !dispatched {
-            if let Some(n) = &dyn_name {
+            if let Some(n) = dyn_name.as_deref() {
                 if let Some(res) = self.builtin_call(n, target, &argv, f) {
                     return res;
                 }
             }
-            return self.unresolved_call(f, target, &method.unwrap_or_default().replace(' ', "_"), &argv, depth);
+            return self.unresolved_call(f, target, &method.as_deref().unwrap_or("").replace(' ', "_"), &argv, depth);
         }
         Ok(r)
     }
@@ -594,24 +745,35 @@ impl<'a> Vm<'a> {
                 self.boot_progress("proc", false, None);
             }
         }
-        if let Some(pp) = self.proc_paths.get(idx) {
+        if self.boot_audit.is_some()
+            && let Some(pp) = self.proc_paths.get(idx)
+        {
             self.audit_call(pp, src, &args);
             self.audit_subsystem_init(idx, src, &args, None);
         }
         let prev_proc = self.cur_proc.get();
         self.cur_proc.set(idx);
         let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
-        if let Some(path) = self.proc_paths.get(idx) {
-            if path == "/world/proc/Genesis" || path == "/world/Genesis" {
-                self.genesis_seen.set(true);
-            }
+        if !self.genesis_seen.get()
+            && let Some(path) = self.proc_paths.get(idx)
+            && (path == "/world/proc/Genesis" || path == "/world/Genesis")
+        {
+            self.genesis_seen.set(true);
         }
         let code = program.unwrap_or(self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?);
         let nlocals = self.lists.get(p.locals).map(|v| v.len()).unwrap_or(0);
         let nargs = self.lists.get(p.args).map_or(0, |v| v.len() / 4);
         let mut argv = args;
         argv.resize(argv.len().max(nargs), Val::null());
+        let locals = if nlocals == 0 {
+            Vec::new()
+        } else {
+            let mut v = self.take_val_vec();
+            v.resize(nlocals, Val::null());
+            v
+        };
         let mut f = Frame {
+            env: self.frame_env(),
             code_snapshot: std::cell::RefCell::new(None),
             profile_wall: Cell::new(None),
             profile_fresh: Cell::new(true),
@@ -619,106 +781,73 @@ impl<'a> Vm<'a> {
             error_reported: false,
             proc_index: idx,
             proc_ref: std::cell::RefCell::new(None),
-            world: self.world.clone(),
+            has_proc_ref: Cell::new(false),
             args: argv,
             args_list: Cell::new(None),
-            locals: vec![Val::null(); nlocals],
+            locals,
             src,
             usr,
             dot: Val::null(),
             cache: Cell::new(Val::null()),
             cache_key: Cell::new(Val::null()),
-            contents: self.contents.clone(),
             flag: false,
-            globals: self.globals.clone(),
-            global_vars: self.global_vars.clone(),
-            objects: self.objects.clone(),
-            dmlists: self.dmlists.clone(),
-            assoc: self.assoc.clone(),
-            class_defaults: self.class_defaults.clone(),
-            class_list_defaults: self.class_list_defaults.clone(),
-            strings: self.strings_rc.clone(),
-            dyn_strings: self.dyn_strings.clone(),
-            key_ids: self.key_ids.clone(),
-            ckey_ids: self.ckey_ids.clone(),
             iters: Vec::new(),
             saved_iters: Vec::new(),
-            len_id: self.len_id,
-            parents: self.parents_rc.clone(),
-            class_tags: self.class_tags_rc.clone(),
-            parent_type_id: self.parent_type_id,
-            contents_id: self.contents_id,
-            x_id: self.x_id,
-            y_id: self.y_id,
-            z_id: self.z_id,
-            size_id: self.size_id,
-            vectors: self.vectors.clone(),
-            loc_id_spatial: self.loc_id_spatial,
-            vars_id: self.vars_id,
-            class_var_order: self.class_var_order.clone(),
-            builtin_var_ids: self.builtin_var_ids.clone(),
-            world_var_ids: self.world_var_ids.clone(),
-            vars_proxies: self.vars_proxies.clone(),
-            alist_ids: self.alist_ids.clone(),
             tries: Vec::new(),
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
             loop_slice: LoopSlice::new(
-                self.procs.get(idx).is_some_and(ProcInfo::is_background),
+                p.is_background(),
                 self.world.ticker.loop_budget,
             ),
         };
         self.call_stack.borrow_mut().push(idx);
-        self.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
-        if self.boot_progress.is_some() && self.proc_paths.get(idx).is_some_and(|path| {
-            path == "/datum/controller/master/proc/init_subsystem"
-        }) {
-            self.boot_progress("subsystem_init", true, None);
+        let saved_dbg = self.push_trace_frame(idx, &f);
+        if self.boot_progress.is_some() {
+            let init_sub = *self
+                .init_subsystem_proc
+                .get_or_init(|| self.proc_index.get("/datum/controller/master/proc/init_subsystem").copied());
+            if init_sub == Some(idx) {
+                self.boot_progress("subsystem_init", true, None);
+            }
+            self.report_boot_ship(idx, &f, None);
         }
-        self.report_boot_ship(idx, &f, None);
-        self.audit_reagent_lookup(idx, &f);
+        if self.boot_audit.is_some() {
+            self.audit_reagent_lookup(idx, &f);
+        }
         // Zero transitions produced by this frame are tagged with it, so a
         // nested safe point cannot reclaim a value still on this frame's
         // operand stack. Nested calls install their own frame and restore ours.
         let _current_frame = super::refcount::CurrentFrame::enter(&f);
         let zero_seq_at_entry = self.world.ref_counts.borrow().candidate_seq();
-        let mut stack: Vec<Val> = Vec::new();
+        let mut stack = self.take_val_vec();
         let out = self.exec(code, &mut f, depth, &mut stack, 0);
         let returned = match &out {
-            Ok(Outcome::Done(value)) => Some(*value),
-            Ok(Outcome::Yielded) => Some(f.dot),
-            Err(_) => Some(f.dot),
+            Ok(Outcome::Done(value)) => *value,
+            Ok(Outcome::Yielded) | Err(_) => f.dot,
         };
         self.call_stack.borrow_mut().pop();
-        self.trace.borrow_mut().pop();
+        self.pop_trace_frame(saved_dbg);
         self.cur_proc.set(prev_proc);
         // The frame is about to go away. A suspended copy, if any, is still a
         // native root, so these candidates are deferred until that copy ends.
-        super::refcount::release_frame_roots(&f);
-        if let Some(value) = returned {
-            // Dropping a frame's locals can make containers zero. Settle them
-            // here with the returned value protected as the caller's new root.
-            // A yielding invocation also releases its scratch values; only its
-            // persistent frame copy remains owned by the pending task.
-            // Frames that produced no zero transition skip the root scan; a
-            // nested call's transition is settled when that call exits.
-            // Parked candidates belong to this frame and must be promoted even
-            // when it produced no new zero transition itself.
-            self.world
-                .ref_counts
-                .borrow_mut()
-                .promote_deferred(&f as *const Frame as usize);
-            if self.world.ref_counts.borrow().candidate_seq() > zero_seq_at_entry {
-                self.settle_zero_queue_on_exit(&f, value);
-            }
+        // Single-borrow release skips `returned`, `f.src`, held/pinned containers,
+        // and non-collapsible objects; frames with no pending zero transitions
+        // skip the root scan entirely.
+        if self.release_frame_roots_on_exit(&f, returned, zero_seq_at_entry) {
+            self.settle_zero_queue_on_exit(&f, returned);
         }
         let result = match out {
             Ok(Outcome::Done(v)) => {
-                self.report_boot_ship(idx, &f, Some(v));
-                if !f.detached_spawn {
-                    self.audit_subsystem_init(idx, f.src, &f.args, Some(true));
+                if self.boot_progress.is_some() {
+                    self.report_boot_ship(idx, &f, Some(v));
                 }
-                self.audit_initializer_outcome(idx, "returned");
+                if self.boot_audit.is_some() {
+                    if !f.detached_spawn {
+                        self.audit_subsystem_init(idx, f.src, &f.args, Some(true));
+                    }
+                    self.audit_initializer_outcome(idx, "returned");
+                }
                 // `Master.Initialize()` may be spawned with `set waitfor = 0`: the
                 // frame is detached from its caller, but its own completion still
                 // means the MC is ready. Completion tracking is independent of
@@ -726,6 +855,9 @@ impl<'a> Vm<'a> {
                 self.record_completion(idx);
                 // The first return after a Byondapi await also ends the caller.
                 if super::byondapi::take_extra_return() {
+                    self.recycle_val_vec(stack);
+                    self.recycle_val_vec(f.locals);
+                    self.recycle_val_vec(f.args);
                     return Err(super::byondapi::EXTRA_RETURN_MARK.into());
                 }
                 Ok(v)
@@ -749,6 +881,9 @@ impl<'a> Vm<'a> {
                 }
             }
         };
+        self.recycle_val_vec(stack);
+        self.recycle_val_vec(f.locals);
+        self.recycle_val_vec(f.args);
         result
     }
 

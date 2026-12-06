@@ -28,13 +28,27 @@ impl AssocRows {
         Some(&self.rows[self.row(id)?].1)
     }
 
+    #[cfg(test)]
     pub(crate) fn set(&mut self, id: usize, key: AKey, value_key: Val, value: Val) {
+        self.set_replace(id, key, value_key, value, true);
+    }
+
+    #[inline]
+    pub(crate) fn set_replace(
+        &mut self,
+        id: usize,
+        key: AKey,
+        value_key: Val,
+        value: Val,
+        ordered: bool,
+    ) -> (Option<Val>, usize) {
         if let Some(row) = self.row(id) {
-            self.rows[row].1.set(key, value_key, value);
+            self.rows[row].1.set_replace(key, value_key, value, ordered)
         } else {
             let mut tree = Assoc::default();
-            tree.set(key, value_key, value);
+            let res = tree.set_replace(key, value_key, value, ordered);
             self.insert_absent(id, tree);
+            res
         }
     }
 

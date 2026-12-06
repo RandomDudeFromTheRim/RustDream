@@ -901,15 +901,7 @@ impl<'a> Vm<'a> {
                     } else {
                         format!("/{raw}")
                     };
-                    let found = {
-                        let mut index = self.class_index.borrow_mut();
-                        if index.is_empty() {
-                            for (i, path) in self.class_paths.iter().enumerate() {
-                                index.entry(path.clone()).or_insert(i);
-                            }
-                        }
-                        index.get(&full).copied()
-                    };
+                    let found = self.lookup_class(&full);
                     let mut out = found.map_or_else(Val::null, |i| Val {
                         tag: class_type_tag(&self.class_paths[i]),
                         data: i as u32,
@@ -1906,9 +1898,23 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn new_matrix(&self, f: &Frame, m: [f32; 6]) -> Option<Val> {
-        let created = self.builtin_datum_new_named("/matrix", &[], &[], f)?;
-        self.write_matrix(f, created, m);
-        Some(created)
+        let ids = self.matrix_field_ids();
+        let mut entries = Vec::with_capacity(7);
+        for (i, id) in ids.into_iter().enumerate() {
+            entries.push((id, Val::num(m[i])));
+        }
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        let mut fields = Fields::Dense { owner: u32::MAX, entries };
+        let class_id = self.builtin_class("/matrix", &mut fields);
+        let id = f.objects.borrow_mut().push(ObjSlot {
+            class_id,
+            fields,
+            created: alloc_creation_seq(&f.world),
+        });
+        super::refcount::candidate(Val::object(id));
+        self.register_builtin(id, "/matrix");
+        self.note_new_object(id);
+        Some(Val::object(id))
     }
 
     /// One `MATRIX_*` operation (`op` without `MATRIX_MODIFY`) applied to `m` with

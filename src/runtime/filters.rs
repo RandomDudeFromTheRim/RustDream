@@ -527,6 +527,19 @@ impl Vm<'_> {
         self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == FILTER_PATH)
     }
 
+    #[inline]
+    pub(crate) fn is_filter_with_class(&self, v: Val, class_id: u32) -> bool {
+        self.sync_filters();
+        if v.tag != 0x29 {
+            return false;
+        }
+        let Some(class) = FILTER_CLASS.with(Cell::get) else { return false };
+        if class_id != class {
+            return false;
+        }
+        self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == FILTER_PATH)
+    }
+
     /// A filter's tag byte (0 until it joins an atom's list).
     pub(crate) fn filter_tag(&self, v: Val) -> u8 {
         let id = self.tag_id();

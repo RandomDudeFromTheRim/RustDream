@@ -267,6 +267,10 @@ impl StaticNames {
         };
         self.duplicates.get(&first).cloned().unwrap_or_else(|| vec![first])
     }
+
+    pub(crate) fn first(&self, dmb: &[String], text: &str) -> Option<u32> {
+        self.ids.find(self.hashes.hash_one(text), |id| dmb[id as usize] == text)
+    }
 }
 
 #[derive(Clone, Copy)]

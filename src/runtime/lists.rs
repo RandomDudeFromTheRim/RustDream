@@ -15,8 +15,54 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use super::{id_pages::IdBits, list_rows::ListRows, state::*, textref::LentIds};
+
+/// Tiny 2-instruction multiplicative hasher for `AKey` (zero SipHash overhead
+/// on `/list` association tables).
+#[derive(Default, Clone, Copy)]
+struct FastKeyHasher(u64);
+
+impl Hasher for FastKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let h = self.0;
+        h ^ (h >> 32)
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastKeyHasher;
+    #[inline]
+    fn build_hasher(&self) -> FastKeyHasher {
+        FastKeyHasher(0)
+    }
+}
+
+type FastAssocMap = HashMap<AKey, (Val, Val), FastBuildHasher>;
 
 /// A value's position in BYOND's tree order. Two keys are the same key exactly when
 /// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).
@@ -53,16 +99,20 @@ enum AssocStorage {
     // inline made the enum as large as the third-entry map for every list in
     // the world. Box only the uncommon pair case.
     Pair(Box<PairData>),
-    Large(BTreeMap<AKey, (Val, Val)>),
+    /// O(1) hashed table for ordinary `/list` associations (non-alist).
+    LargeMap(Box<FastAssocMap>),
+    /// Ordered tree for `/alist` (and tests requesting deterministic order).
+    LargeTree(Box<BTreeMap<AKey, (Val, Val)>>),
 }
 
-/// A list's associated values, in tree order: `AKey -> (key, value)`.
+/// A list's associated values: `AKey -> (key, value)`.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Assoc {
     storage: AssocStorage,
 }
 
 impl Assoc {
+    #[inline]
     pub(crate) fn get(&self, key: AKey) -> Option<Val> {
         match &self.storage {
             AssocStorage::Empty => None,
@@ -76,7 +126,8 @@ impl Assoc {
                     None
                 }
             }
-            AssocStorage::Large(map) => map.get(&key).map(|&(_, value)| value),
+            AssocStorage::LargeMap(map) => map.get(&key).map(|&(_, value)| value),
+            AssocStorage::LargeTree(map) => map.get(&key).map(|&(_, value)| value),
         }
     }
 
@@ -84,41 +135,72 @@ impl Assoc {
         self.get(key).is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn set(&mut self, akey: AKey, key: Val, value: Val) {
+        self.set_replace(akey, key, value, true);
+    }
+
+    /// Insert or replace `akey -> (key, value)` in a single lookup, returning
+    /// `(previous_value, new_len)`. `ordered = true` spills to a `BTreeMap`
+    /// (`/alist`); `ordered = false` spills to an O(1) `FastAssocMap` (`/list`).
+    #[inline]
+    pub(crate) fn set_replace(&mut self, akey: AKey, key: Val, value: Val, ordered: bool) -> (Option<Val>, usize) {
         match &mut self.storage {
             AssocStorage::Empty => {
                 self.storage = AssocStorage::Single { key: akey, pair: (key, value) };
+                (None, 1)
             }
             AssocStorage::Single { key: k, pair } => {
                 if *k == akey {
+                    let old = pair.1;
                     *pair = (key, value);
+                    (Some(old), 1)
                 } else if akey < *k {
                     self.storage = AssocStorage::Pair(Box::new(PairData {
                         first: (akey, (key, value)),
                         second: (*k, *pair),
                     }));
+                    (None, 2)
                 } else {
                     self.storage = AssocStorage::Pair(Box::new(PairData {
                         first: (*k, *pair),
                         second: (akey, (key, value)),
                     }));
+                    (None, 2)
                 }
             }
             AssocStorage::Pair(pair) => {
                 if pair.first.0 == akey {
+                    let old = pair.first.1.1;
                     pair.first.1 = (key, value);
+                    (Some(old), 2)
                 } else if pair.second.0 == akey {
+                    let old = pair.second.1.1;
                     pair.second.1 = (key, value);
-                } else {
+                    (Some(old), 2)
+                } else if ordered {
                     let mut map = BTreeMap::new();
                     map.insert(pair.first.0, pair.first.1);
                     map.insert(pair.second.0, pair.second.1);
                     map.insert(akey, (key, value));
-                    self.storage = AssocStorage::Large(map);
+                    self.storage = AssocStorage::LargeTree(Box::new(map));
+                    (None, 3)
+                } else {
+                    let mut map = FastAssocMap::with_capacity_and_hasher(8, FastBuildHasher);
+                    map.insert(pair.first.0, pair.first.1);
+                    map.insert(pair.second.0, pair.second.1);
+                    map.insert(akey, (key, value));
+                    self.storage = AssocStorage::LargeMap(Box::new(map));
+                    (None, 3)
                 }
             }
-            AssocStorage::Large(map) => {
-                map.insert(akey, (key, value));
+            AssocStorage::LargeMap(map) => {
+                let old = map.insert(akey, (key, value)).map(|(_, v)| v);
+                (old, map.len())
+            }
+            AssocStorage::LargeTree(map) => {
+                let old = map.insert(akey, (key, value)).map(|(_, v)| v);
+                (old, map.len())
             }
         }
     }
@@ -147,7 +229,24 @@ impl Assoc {
                 self.storage = AssocStorage::Single { key: remaining.0, pair: remaining.1 };
                 return Some(removed);
             }
-            AssocStorage::Large(map) => {
+            AssocStorage::LargeMap(map) => {
+                let removed = map.remove(&key).map(|(_, value)| value)?;
+                if map.is_empty() {
+                    shrink = Some(AssocStorage::Empty);
+                } else if map.len() == 1
+                    && let Some((&k, &v)) = map.iter().next()
+                {
+                    shrink = Some(AssocStorage::Single { key: k, pair: v });
+                } else if map.len() == 2 {
+                    let mut it = map.iter();
+                    if let (Some((&k1, &v1)), Some((&k2, &v2))) = (it.next(), it.next()) {
+                        let (first, second) = if k1 <= k2 { ((k1, v1), (k2, v2)) } else { ((k2, v2), (k1, v1)) };
+                        shrink = Some(AssocStorage::Pair(Box::new(PairData { first, second })));
+                    }
+                }
+                removed
+            }
+            AssocStorage::LargeTree(map) => {
                 let removed = map.remove(&key).map(|(_, value)| value)?;
                 if map.is_empty() {
                     shrink = Some(AssocStorage::Empty);
@@ -177,7 +276,8 @@ impl Assoc {
             AssocStorage::Empty => 0,
             AssocStorage::Single { .. } => 1,
             AssocStorage::Pair(_) => 2,
-            AssocStorage::Large(map) => map.len(),
+            AssocStorage::LargeMap(map) => map.len(),
+            AssocStorage::LargeTree(map) => map.len(),
         }
     }
 
@@ -185,7 +285,11 @@ impl Assoc {
         matches!(self.storage, AssocStorage::Empty)
     }
 
-    /// `(key, value)` pairs in tree order.
+    pub(crate) fn is_unordered(&self) -> bool {
+        matches!(self.storage, AssocStorage::LargeMap(_))
+    }
+
+    /// `(key, value)` pairs (in tree order for `/alist`, arbitrary order for hashed `/list`).
     pub(crate) fn iter(&self) -> AssocIter<'_> {
         match &self.storage {
             AssocStorage::Empty => AssocIter::Empty,
@@ -195,7 +299,8 @@ impl Assoc {
             AssocStorage::Pair(pair) => {
                 AssocIter::Pair { pairs: [pair.first.1, pair.second.1], at: 0 }
             }
-            AssocStorage::Large(map) => AssocIter::Large(map.values()),
+            AssocStorage::LargeMap(map) => AssocIter::LargeMap(map.values()),
+            AssocStorage::LargeTree(map) => AssocIter::LargeTree(map.values()),
         }
     }
 }
@@ -204,7 +309,8 @@ pub(crate) enum AssocIter<'a> {
     Empty,
     Small { pairs: &'a [(Val, Val)], at: usize },
     Pair { pairs: [(Val, Val); 2], at: usize },
-    Large(std::collections::btree_map::Values<'a, AKey, (Val, Val)>),
+    LargeMap(std::collections::hash_map::Values<'a, AKey, (Val, Val)>),
+    LargeTree(std::collections::btree_map::Values<'a, AKey, (Val, Val)>),
 }
 
 impl Iterator for AssocIter<'_> {
@@ -223,7 +329,8 @@ impl Iterator for AssocIter<'_> {
                 *at += 1;
                 pair
             }
-            AssocIter::Large(values) => values.next().copied(),
+            AssocIter::LargeMap(values) => values.next().copied(),
+            AssocIter::LargeTree(values) => values.next().copied(),
         }
     }
 }
@@ -282,6 +389,18 @@ fn disappeared_keys(old: &[Val], new: &[Val]) -> Vec<Val> {
     }
 }
 
+/// Zero-borrow association key for non-alist `/list`s. Every object has a
+/// unique `v.data` across turfs/objs/mobs/areas/datums, so `object_rank` is
+/// unnecessary for equality or hashing.
+#[inline]
+fn fast_list_key(v: Val) -> AKey {
+    match v.tag {
+        0x00 => AKey { rank: 0, ord: 0 },
+        0x2A => AKey { rank: 0x2A, ord: number_ord(v.as_f32()) },
+        tag => AKey { rank: tag, ord: u64::from(v.data) },
+    }
+}
+
 impl Lists<'_> {
     pub(crate) fn key(&self, v: Val) -> AKey {
         match v.tag {
@@ -299,8 +418,15 @@ impl Lists<'_> {
         }
     }
 
+    #[inline]
+    fn key_for(&self, is_alist: bool, v: Val) -> AKey {
+        if is_alist { self.key(v) } else { fast_list_key(v) }
+    }
+
+    #[inline]
     pub(crate) fn is_alist(&self, id: u32) -> bool {
-        self.alists.borrow().contains(&id)
+        let alists = self.alists.borrow();
+        !alists.is_empty() && alists.contains(&id)
     }
 
     /// A list that exists and has not been killed.
@@ -333,9 +459,24 @@ impl Lists<'_> {
             // The release stack is LIFO: native tree values go last-to-first,
             // then vector entries last-to-first. Unreleased siblings still own
             // their references while a child's Del reenters the interpreter.
-            for (key, value) in assoc.iter() {
-                if alist { super::refcount::record_native_retain(key); }
-                releases.push(value);
+            if assoc.is_unordered() {
+                let mut heap_values: Vec<(AKey, Val)> = Vec::new();
+                for (key, value) in assoc.iter() {
+                    if matches!(value.tag, 0x28 | 0x29) {
+                        heap_values.push((self.key(key), value));
+                    }
+                }
+                if heap_values.len() >= 2 {
+                    heap_values.sort_unstable_by_key(|&(k, _)| k);
+                }
+                for (_, value) in heap_values {
+                    releases.push(value);
+                }
+            } else {
+                for (key, value) in assoc.iter() {
+                    if alist { super::refcount::record_native_retain(key); }
+                    releases.push(value);
+                }
             }
         }
         self.dead.borrow_mut().insert(id);
@@ -402,23 +543,25 @@ impl Lists<'_> {
     }
 
     /// `L[key]` for a non-positional key.
+    #[inline]
     pub(crate) fn get(&self, id: u32, key: Val) -> Option<Val> {
-        let akey = self.key(key);
+        let akey = self.key_for(self.is_alist(id), key);
         self.assoc.borrow().get(id as usize)?.get(akey)
     }
 
     /// `L[key] = value` for a non-positional key. On a `/list` the key joins the vector
     /// when no copy of it is there.
     pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
-        let akey = self.key(key);
-        let (old_value, assoc_len) = self.assoc.borrow().get(id as usize)
-            .map_or((None, 0), |a| (a.get(akey), a.len()));
+        let is_alist = self.is_alist(id);
+        let akey = self.key_for(is_alist, key);
+        let (old_value, new_assoc_len) =
+            self.assoc.borrow_mut().set_replace(id as usize, akey, key, value, is_alist);
         let assoc_has_key = old_value.is_some();
-        if !self.is_alist(id) && !assoc_has_key {
+        if !is_alist && !assoc_has_key {
             let pure = self.assoc_only.borrow().contains(id);
             let mut lists = self.items.borrow_mut();
             if let Some(items) = lists.get_mut(id as usize) {
-                if pure && items.len() == assoc_len {
+                if pure && items.len() + 1 == new_assoc_len {
                     items.push(key);
                     super::refcount::track_add(key);
                 } else if !items.iter().any(|item| val_eq(item, &key)) {
@@ -427,11 +570,10 @@ impl Lists<'_> {
                 }
             }
         }
-        if !assoc_has_key && self.is_alist(id) {
+        if !assoc_has_key && is_alist {
             super::refcount::track_add(key);
         }
         super::refcount::track_replace(old_value, Some(value));
-        self.assoc.borrow_mut().set(id as usize, akey, key, value);
     }
 
     /// `L[key]`: a number indexes a `/list`'s vector (one-based); anything else, and
@@ -481,7 +623,8 @@ impl Lists<'_> {
         if removed.is_empty() {
             return;
         }
-        let keys: Vec<AKey> = removed.iter().map(|&v| self.key(v)).collect();
+        let is_alist = self.is_alist(id);
+        let keys: Vec<AKey> = removed.iter().map(|&v| self.key_for(is_alist, v)).collect();
         let mut assoc = self.assoc.borrow_mut();
         for key in keys {
             if let Some(value) = assoc.remove_key(id as usize, key) {
@@ -493,7 +636,7 @@ impl Lists<'_> {
     /// Remove an alist key with its value.
     pub(crate) fn remove_key(&self, id: u32, key: Val) -> bool {
         self.dirty(id);
-        let akey = self.key(key);
+        let akey = self.key_for(self.is_alist(id), key);
         let removed = self.assoc.borrow_mut().remove_key(id as usize, akey);
         if let Some(value) = removed {
             super::refcount::track_remove(key);
@@ -509,13 +652,13 @@ impl Lists<'_> {
     /// so `length()` and `for()` still see only filters.
     pub(crate) fn set_assoc(&self, id: u32, key: Val, value: Val) {
         self.dirty(id);
-        let akey = self.key(key);
-        let old_value = self.assoc.borrow().get(id as usize).and_then(|a| a.get(akey));
-        if old_value.is_none() && self.is_alist(id) {
+        let is_alist = self.is_alist(id);
+        let akey = self.key_for(is_alist, key);
+        let (old_value, _) = self.assoc.borrow_mut().set_replace(id as usize, akey, key, value, is_alist);
+        if old_value.is_none() && is_alist {
             super::refcount::track_add(key);
         }
         super::refcount::track_replace(old_value, Some(value));
-        self.assoc.borrow_mut().set(id as usize, akey, key, value);
     }
 
     /// Drop every text-keyed association from a list's tree. Used when rebuilding
@@ -677,16 +820,23 @@ impl Lists<'_> {
         if values.is_empty() {
             return;
         }
+        let is_alist = self.is_alist(id);
+        let present = (items.len() >= 16 && values.len() >= 16).then(|| {
+            items.iter().copied().filter_map(equality_key).collect::<HashSet<_>>()
+        });
         let mut assoc = self.assoc.borrow_mut();
         for &(key, value) in values {
-            if items.iter().any(|item| val_eq(item, &key)) {
-                let akey = self.key(key);
-                let old = assoc.get(id as usize).and_then(|tree| tree.get(akey));
-                if old.is_none() && self.is_alist(id) {
+            let matched = match &present {
+                Some(set) => equality_key(key).is_some_and(|k| set.contains(&k)),
+                None => items.iter().any(|item| val_eq(item, &key)),
+            };
+            if matched {
+                let akey = self.key_for(is_alist, key);
+                let (old, _) = assoc.set_replace(id as usize, akey, key, value, is_alist);
+                if old.is_none() && is_alist {
                     super::refcount::track_add(key);
                 }
                 super::refcount::track_replace(old, Some(value));
-                assoc.set(id as usize, akey, key, value);
             }
         }
     }
@@ -715,26 +865,49 @@ impl Lists<'_> {
     /// alist keeps it an alist.
     pub(crate) fn copy(&self, id: u32, range: Option<std::ops::Range<usize>>) -> u32 {
         let alist = self.is_alist(id);
-        let items: Vec<Val> = {
+        let (items, whole): (Vec<Val>, bool) = {
             let lists = self.items.borrow();
             let all = lists.get(id as usize).map_or(&[][..], Vec::as_slice);
             match &range {
-                Some(r) => all[r.start.min(all.len())..r.end.min(all.len())].to_vec(),
-                None => all.to_vec(),
+                Some(r) => {
+                    let start = r.start.min(all.len());
+                    let end = r.end.min(all.len());
+                    (all[start..end].to_vec(), start == 0 && end == all.len())
+                }
+                None => (all.to_vec(), true),
             }
         };
-        let values = self.values_of(id);
-        let nid = self.create(Vec::new(), alist);
         if alist {
+            let nid = self.create(Vec::new(), true);
             let tree = self.assoc.borrow().get(id as usize).cloned().unwrap_or_default();
             for (key, value) in tree.iter() {
                 super::refcount::track_add(key);
                 super::refcount::track_add(value);
             }
             self.assoc.borrow_mut().insert_absent(nid as usize, tree);
-        } else {
-            self.append(nid, &items, &values);
+            return nid;
         }
+        // Whole-list fast path: clone vector + assoc tree directly in O(N)
+        // instead of going through `values_of` + `append`, and preserve
+        // `assoc_only` so copies of pure associative maps keep O(log N) inserts.
+        let src_pure = whole && self.assoc_only.borrow().contains(id);
+        let src_assoc_empty = self.assoc.borrow().get(id as usize).is_none_or(Assoc::is_empty);
+        if src_assoc_empty {
+            return self.create(items, false);
+        }
+        if src_pure {
+            let nid = self.create(items, false);
+            let tree = self.assoc.borrow().get(id as usize).cloned().unwrap_or_default();
+            for (_, value) in tree.iter() {
+                super::refcount::track_add(value);
+            }
+            self.assoc.borrow_mut().insert_absent(nid as usize, tree);
+            self.assoc_only.borrow_mut().insert(nid);
+            return nid;
+        }
+        let values = self.values_of(id);
+        let nid = self.create(Vec::new(), false);
+        self.append(nid, &items, &values);
         nid
     }
     /// Register every stored list value in the counter table.

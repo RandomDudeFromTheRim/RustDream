@@ -121,7 +121,11 @@ impl<'a> Vm<'a> {
     /// "|="): `Some(result)` when A's type defines one. Built-in datums (/matrix,
     /// /icon, /sound, ...) keep their built-in arithmetic.
     pub(crate) fn call_operator(&self, f: &Frame, a: Val, symbol: &str, b: Val, depth: usize) -> Result<Option<Val>, String> {
-        self.call_operator_args(f, a, symbol, vec![b], depth)
+        let Some(proc) = self.operator_proc(a, symbol) else { return Ok(None) };
+        let suspended = self.suspended.replace(false);
+        let result = self.call_frame(proc, vec![b], depth + 1, a, f);
+        self.suspended.set(suspended);
+        result.map(Some)
     }
 
     /// `call_operator` with any argument list: `-A` and `++A` pass none, `A++` passes 1.
@@ -129,6 +133,28 @@ impl<'a> Vm<'a> {
         let Some(proc) = self.operator_proc(a, symbol) else { return Ok(None) };
         let suspended = self.suspended.replace(false);
         let result = self.call_frame(proc, args, depth + 1, a, f);
+        self.suspended.set(suspended);
+        result.map(Some)
+    }
+
+    /// Operator dispatch that roots `stack` and allocates `args` only when `a`
+    /// is an object whose class actually defines `operator<symbol>`.
+    #[inline]
+    pub(crate) fn call_operator_rooted(
+        &self,
+        f: &Frame,
+        stack: &[Val],
+        a: Val,
+        symbol: &str,
+        args: &[Val],
+        depth: usize,
+    ) -> Result<Option<Val>, String> {
+        if a.tag != 0x29 {
+            return Ok(None);
+        }
+        let Some(proc) = self.operator_proc(a, symbol) else { return Ok(None) };
+        let suspended = self.suspended.replace(false);
+        let result = self.with_operand_roots(stack, || self.call_frame(proc, args.to_vec(), depth + 1, a, f));
         self.suspended.set(suspended);
         result.map(Some)
     }

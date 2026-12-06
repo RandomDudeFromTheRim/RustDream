@@ -619,27 +619,12 @@ pub(crate) struct Vector {
     pub(crate) z: f32,
 }
 
-#[derive(Clone)]
-pub(crate) struct Frame {
-    pub(crate) code_snapshot: RefCell<Option<Rc<[u32]>>>,
-    pub(crate) profile_wall: Cell<Option<Instant>>,
-    pub(crate) profile_fresh: Cell<bool>,
-    pub(crate) detached_spawn: bool,
-    /// Per-invocation marker: the uncaught error was delivered before root cleanup.
-    pub(crate) error_reported: bool,
-    pub(crate) proc_index: usize,
-    pub(crate) proc_ref: RefCell<Option<Rc<super::proc_refs::ProcRef>>>,
+/// Shared VM-wide handles and interned field IDs reused by every `Frame`.
+/// Holding these behind a single `Rc` turns 21 `Rc` clones/drops per proc call
+/// into one.
+pub(crate) struct FrameEnv {
     pub(crate) world: Rc<WorldState>,
-    pub(crate) args: Vec<Val>,
-    pub(crate) args_list: Cell<Option<u32>>,
-    pub(crate) locals: Vec<Val>,
-    pub(crate) src: Val,
-    pub(crate) usr: Val,
-    pub(crate) dot: Val,
-    pub(crate) cache: Cell<Val>,
-    pub(crate) cache_key: Cell<Val>,
     pub(crate) contents: Rc<RefCell<ContentsIndex>>,
-    pub(crate) flag: bool,
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<super::object_arena::ObjectArena>>,
@@ -653,8 +638,6 @@ pub(crate) struct Frame {
     pub(crate) dyn_strings: Rc<RefCell<super::strings::StringPool>>,
     pub(crate) key_ids: Rc<Vec<u32>>,
     pub(crate) ckey_ids: Rc<Vec<u32>>,
-    pub(crate) iters: Vec<IterState>,
-    pub(crate) saved_iters: Vec<IterState>,
     /// Interned string id of `len`, the only built-in var a list carries.
     pub(crate) len_id: u32,
     pub(crate) parents: Rc<Vec<u32>>,
@@ -673,6 +656,31 @@ pub(crate) struct Frame {
     pub(crate) world_var_ids: Rc<Vec<u32>>,
     pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
     pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Frame {
+    pub(crate) env: Rc<FrameEnv>,
+    pub(crate) code_snapshot: RefCell<Option<Rc<[u32]>>>,
+    pub(crate) profile_wall: Cell<Option<Instant>>,
+    pub(crate) profile_fresh: Cell<bool>,
+    pub(crate) detached_spawn: bool,
+    /// Per-invocation marker: the uncaught error was delivered before root cleanup.
+    pub(crate) error_reported: bool,
+    pub(crate) proc_index: usize,
+    pub(crate) proc_ref: RefCell<Option<Rc<super::proc_refs::ProcRef>>>,
+    pub(crate) has_proc_ref: Cell<bool>,
+    pub(crate) args: Vec<Val>,
+    pub(crate) args_list: Cell<Option<u32>>,
+    pub(crate) locals: Vec<Val>,
+    pub(crate) src: Val,
+    pub(crate) usr: Val,
+    pub(crate) dot: Val,
+    pub(crate) cache: Cell<Val>,
+    pub(crate) cache_key: Cell<Val>,
+    pub(crate) flag: bool,
+    pub(crate) iters: Vec<IterState>,
+    pub(crate) saved_iters: Vec<IterState>,
     /// Open `try` blocks in this frame, innermost last.
     pub(crate) tries: Vec<TryFrame>,
     /// Last `DbgFile` string id executed (`errors::NO_FILE` before any) and `DbgLine`.
@@ -680,6 +688,15 @@ pub(crate) struct Frame {
     pub(crate) dbg_line: u32,
     /// Loop budget (`set background`, `world.loop_checks`).
     pub(crate) loop_slice: LoopSlice,
+}
+
+impl std::ops::Deref for Frame {
+    type Target = FrameEnv;
+
+    #[inline]
+    fn deref(&self) -> &FrameEnv {
+        &self.env
+    }
 }
 
 /// One open `try`: `Try` sits at `start`, its catch block begins at `catch_pc`, and a
@@ -2428,11 +2445,24 @@ impl Fields {
 
     pub(crate) fn set_owner(&mut self, owner: u32) {
         let previous = self.owner();
-        let values: Vec<(u32, Val)> = self.entries().collect();
         self.assign_owner(owner);
         if previous == u32::MAX && owner != u32::MAX {
-            for (field, value) in values {
-                super::refcount::track_field_replace(owner, field, None, Some(value));
+            match self {
+                Fields::Inline { ids, values, len, .. } => {
+                    for i in 0..*len as usize {
+                        let value = values[i];
+                        if matches!(value.tag, 0x28 | 0x29 | super::appearance::APPEARANCE) {
+                            super::refcount::track_field_replace(owner, ids[i], None, Some(value));
+                        }
+                    }
+                }
+                Fields::Dense { entries, .. } => {
+                    for &(field, value) in entries.iter() {
+                        if matches!(value.tag, 0x28 | 0x29 | super::appearance::APPEARANCE) {
+                            super::refcount::track_field_replace(owner, field, None, Some(value));
+                        }
+                    }
+                }
             }
         }
     }
@@ -3119,6 +3149,17 @@ pub(crate) struct Vm<'a> {
     pub(crate) plain_class_fields: std::cell::OnceCell<Vec<std::collections::HashSet<u32>>>,
     pub(crate) predecode: super::predecode::Predecode,
     pub(crate) field_sites: super::field_sites::Procedures,
+    pub(crate) frame_env: std::cell::OnceCell<Rc<FrameEnv>>,
+    pub(crate) frame_vecs: RefCell<Vec<Vec<Val>>>,
+    pub(crate) init_subsystem_proc: std::cell::OnceCell<Option<usize>>,
+    pub(crate) master_init_proc: std::cell::OnceCell<Option<usize>>,
+    pub(crate) cur_dbg_file: Cell<u32>,
+    pub(crate) cur_dbg_line: Cell<u32>,
+    pub(crate) new_procs: std::cell::OnceCell<Vec<Option<usize>>>,
+    pub(crate) resolved_parent_procs: std::cell::OnceCell<Vec<Option<usize>>>,
+    pub(crate) class_methods: std::cell::OnceCell<Vec<HashMap<&'a str, usize>>>,
+    pub(crate) static_dispatch_cache: std::cell::OnceCell<Box<[Cell<(u64, u32)>]>>,
+    pub(crate) dyn_dispatch_cache: std::cell::OnceCell<Box<[Cell<(u64, u32)>]>>,
     pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
     pub(crate) world_var_ids: Rc<Vec<u32>>,
     pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
@@ -3382,13 +3423,74 @@ pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
     }
 }
 
+impl<'a> Vm<'a> {
+    #[inline]
+    pub(crate) fn frame_env(&self) -> Rc<FrameEnv> {
+        self.frame_env
+            .get_or_init(|| {
+                Rc::new(FrameEnv {
+                    world: self.world.clone(),
+                    contents: self.contents.clone(),
+                    globals: self.globals.clone(),
+                    global_vars: self.global_vars.clone(),
+                    objects: self.objects.clone(),
+                    dmlists: self.dmlists.clone(),
+                    assoc: self.assoc.clone(),
+                    class_defaults: self.class_defaults.clone(),
+                    class_list_defaults: self.class_list_defaults.clone(),
+                    strings: self.strings_rc.clone(),
+                    dyn_strings: self.dyn_strings.clone(),
+                    key_ids: self.key_ids.clone(),
+                    ckey_ids: self.ckey_ids.clone(),
+                    len_id: self.len_id,
+                    parents: self.parents_rc.clone(),
+                    class_tags: self.class_tags_rc.clone(),
+                    parent_type_id: self.parent_type_id,
+                    contents_id: self.contents_id,
+                    x_id: self.x_id,
+                    y_id: self.y_id,
+                    z_id: self.z_id,
+                    size_id: self.size_id,
+                    vectors: self.vectors.clone(),
+                    loc_id_spatial: self.loc_id_spatial,
+                    vars_id: self.vars_id,
+                    class_var_order: self.class_var_order.clone(),
+                    builtin_var_ids: self.builtin_var_ids.clone(),
+                    world_var_ids: self.world_var_ids.clone(),
+                    vars_proxies: self.vars_proxies.clone(),
+                    alist_ids: self.alist_ids.clone(),
+                })
+            })
+            .clone()
+    }
+
+    #[inline]
+    pub(crate) fn take_val_vec(&self) -> Vec<Val> {
+        self.frame_vecs.borrow_mut().pop().unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn recycle_val_vec(&self, mut v: Vec<Val>) {
+        if v.capacity() > 0 && v.capacity() <= 256 {
+            v.clear();
+            let mut pool = self.frame_vecs.borrow_mut();
+            if pool.len() < 128 {
+                pool.push(v);
+            }
+        }
+    }
+}
+
 impl Frame {
     /// The compiler cache is a live temporary until it is overwritten. Queue
     /// the value it held so a zero-count candidate can be checked at the next
     /// safe point once the cache stops pointing at it.
+    #[inline]
     pub(crate) fn set_cache(&self, value: Val) {
-        super::refcount::candidate(self.cache.get());
-        self.cache.set(value);
+        let old = self.cache.replace(value);
+        if old != value && matches!(old.tag, 0x28 | 0x29) {
+            super::refcount::candidate(old);
+        }
     }
 
     pub(crate) fn push_list(&self, items: Vec<Val>) -> u32 {
@@ -3638,6 +3740,17 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         plain_class_fields: std::cell::OnceCell::new(),
         predecode: Default::default(),
         field_sites: Default::default(),
+        frame_env: std::cell::OnceCell::new(),
+        frame_vecs: RefCell::new(Vec::new()),
+        init_subsystem_proc: std::cell::OnceCell::new(),
+        master_init_proc: std::cell::OnceCell::new(),
+        cur_dbg_file: Cell::new(super::errors::NO_FILE),
+        cur_dbg_line: Cell::new(0),
+        new_procs: std::cell::OnceCell::new(),
+        resolved_parent_procs: std::cell::OnceCell::new(),
+        class_methods: std::cell::OnceCell::new(),
+        static_dispatch_cache: std::cell::OnceCell::new(),
+        dyn_dispatch_cache: std::cell::OnceCell::new(),
         builtin_var_ids: Rc::new(HashMap::new()), world_var_ids: Rc::new(Vec::new()),
         vars_proxies: Rc::new(RefCell::new(HashMap::new())),
         alist_ids: Rc::new(RefCell::new(std::collections::HashSet::new())),

@@ -318,12 +318,11 @@ fn start_client(
         let mut fields: HashMap<u32, Val> = HashMap::new();
         // Tag 0x3B with data 0 is the built-in `/client` type path.
         fields.insert(vm.type_field, Val { tag: 0x3b, data: 0 });
-        let id = {
-            let mut objects = vm.objects.borrow_mut();
-            let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id: client_class, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
-            id
-        };
+        let id = vm.objects.borrow_mut().push(ObjSlot {
+            class_id: client_class,
+            fields: fields.into(),
+            created: alloc_creation_seq(&vm.world),
+        });
         claim_new_object(vm, id);
         id
     } else {
@@ -4139,6 +4138,17 @@ fn run_world(host: &mut ReloadHost) {
             plain_class_fields: std::cell::OnceCell::new(),
             predecode: Default::default(),
             field_sites: Default::default(),
+            frame_env: std::cell::OnceCell::new(),
+            frame_vecs: RefCell::new(Vec::new()),
+            init_subsystem_proc: std::cell::OnceCell::new(),
+            master_init_proc: std::cell::OnceCell::new(),
+            cur_dbg_file: Cell::new(u32::MAX),
+            cur_dbg_line: Cell::new(0),
+            new_procs: std::cell::OnceCell::new(),
+            resolved_parent_procs: std::cell::OnceCell::new(),
+            class_methods: std::cell::OnceCell::new(),
+            static_dispatch_cache: std::cell::OnceCell::new(),
+            dyn_dispatch_cache: std::cell::OnceCell::new(),
             builtin_var_ids: builtin_var_ids.clone(),
             world_var_ids: world_var_ids.clone(),
             vars_proxies: vars_proxies.clone(),
@@ -4940,6 +4950,17 @@ fn run_world(host: &mut ReloadHost) {
             plain_class_fields: std::cell::OnceCell::new(),
             predecode: Default::default(),
             field_sites: Default::default(),
+            frame_env: std::cell::OnceCell::new(),
+            frame_vecs: RefCell::new(Vec::new()),
+            init_subsystem_proc: std::cell::OnceCell::new(),
+            master_init_proc: std::cell::OnceCell::new(),
+            cur_dbg_file: Cell::new(u32::MAX),
+            cur_dbg_line: Cell::new(0),
+            new_procs: std::cell::OnceCell::new(),
+            resolved_parent_procs: std::cell::OnceCell::new(),
+            class_methods: std::cell::OnceCell::new(),
+            static_dispatch_cache: std::cell::OnceCell::new(),
+            dyn_dispatch_cache: std::cell::OnceCell::new(),
             builtin_var_ids: builtin_var_ids.clone(),
             world_var_ids: world_var_ids.clone(),
             vars_proxies: vars_proxies.clone(),
