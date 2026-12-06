@@ -1696,10 +1696,10 @@ impl<'a> Vm<'a> {
                 }
                 let lists = f.lists();
                 let items = f.list_keys(v.data);
-                let is_filter_list = self.filter_list_owner(f, *v).is_some();
-                let has_values = !is_filter_list
-                    && (lists.is_alist(v.data)
-                        || f.assoc.borrow().get(v.data as usize).is_some_and(|a| !a.is_empty()));
+                let is_alist = lists.is_alist(v.data);
+                let has_assoc = is_alist
+                    || f.assoc.borrow().get(v.data as usize).is_some_and(|a| !a.is_empty());
+                let has_values = has_assoc && (is_alist || self.known_filter_list_owner(*v).is_none());
                 open.push(v.data);
                 let res = if !has_values {
                     let mut elems = Vec::with_capacity(items.len());
