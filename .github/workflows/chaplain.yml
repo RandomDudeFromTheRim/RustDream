@@ -1,0 +1,27 @@
+name: Chaplain HolyC
+
+on:
+  push:
+    paths:
+      - .github/workflows/chaplain.yml
+      - tools/chaplain/**
+      - tools/scripts/winproc.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stage0:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Compile and run HolyC inside Rust
+        run: |
+          rustc -vV
+          python3 tools/chaplain/stage0.py
