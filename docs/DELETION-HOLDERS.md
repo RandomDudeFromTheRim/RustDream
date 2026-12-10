@@ -60,3 +60,10 @@ it as an exclusive extra stage.
 
 This index does not establish string/appearance root completeness and does not
 enable string reclamation by default. Incremental marking is separate work.
+
+## Epoch cost
+
+The generic release microbenchmark and its limits are recorded in
+[performance notes](PERFORMANCE.md#deletion-epoch-microbenchmarks-2026-12-10).
+It separates normal calls from calls after the journal fills; no production
+switch disables deletion checks.
