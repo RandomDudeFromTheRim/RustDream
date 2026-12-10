@@ -12,11 +12,26 @@ struct RowIndex {
 
 #[derive(Default)]
 pub(crate) struct AssocRows {
+    value_pages: std::cell::RefCell<super::value_pages::ValuePages>,
     index: Pages<RowIndex>,
     rows: Vec<(usize, Assoc)>,
 }
 
 impl AssocRows {
+    pub(crate) fn prepare_value_pages(&self, statics: u32, deadline: Option<std::time::Instant>) -> bool {
+        let mut pages = self.value_pages.borrow_mut();
+        pages.initialize(statics, || self.iter().map(|(id, _)| id).collect());
+        pages.warm(deadline, |id, visit| {
+            if let Some(row) = self.get(id) {
+                for (key, value) in row.iter() { visit(key); visit(value); }
+            }
+        })
+    }
+
+    pub(crate) fn value_pages_ready(&self) -> bool { self.value_pages.borrow().ready() }
+    pub(crate) fn visit_value_pages(&self, visit: impl FnMut(Val)) { self.value_pages.borrow().visit(visit); }
+    pub(crate) fn value_page_report(&self) -> serde_json::Value { self.value_pages.borrow().report() }
+
     #[inline]
     fn row(&self, id: usize) -> Option<usize> {
         let row = self.index.get(id / PAGE)?.rows[id % PAGE];
@@ -42,6 +57,7 @@ impl AssocRows {
         value: Val,
         ordered: bool,
     ) -> (Option<Val>, usize) {
+        self.value_pages.get_mut().touch(id);
         super::refcount::remember_list_value(id as u32, value_key);
         super::refcount::remember_list_value(id as u32, value);
         if let Some(row) = self.row(id) {
@@ -56,12 +72,14 @@ impl AssocRows {
 
     pub(crate) fn replace_value(&mut self, id: usize, key: AKey, value: Val) -> Option<Val> {
         let row = self.row(id)?;
+        self.value_pages.get_mut().touch(id);
         let old = self.rows[row].1.replace_value(key, value)?;
         super::refcount::remember_list_value(id as u32, value);
         Some(old)
     }
 
     pub(crate) fn insert_absent(&mut self, id: usize, tree: Assoc) {
+        self.value_pages.get_mut().touch(id);
         for (key, value) in tree.iter() {
             super::refcount::remember_list_value(id as u32, key);
             super::refcount::remember_list_value(id as u32, value);
@@ -79,6 +97,7 @@ impl AssocRows {
     }
 
     pub(crate) fn remove_key(&mut self, id: usize, key: AKey) -> Option<Val> {
+        self.value_pages.get_mut().touch(id);
         let row = self.row(id)?;
         let tree = &mut self.rows[row].1;
         let old = tree.remove(key)?;
@@ -89,10 +108,12 @@ impl AssocRows {
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<Assoc> {
+        self.value_pages.get_mut().touch(id);
         self.row(id).map(|row| self.remove_row(id, row))
     }
 
     fn remove_row(&mut self, id: usize, row: usize) -> Assoc {
+        self.value_pages.get_mut().touch(id);
         let page = self.index.get_mut(id / PAGE).expect("missing association page");
         page.rows[id % PAGE] = VACANT;
         page.used -= 1;
