@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use super::id_pages::SparseIds;
-use super::state::{DELETED_CLASS, Fields, ObjSlot};
+use super::state::{DELETED_CLASS, Fields, ObjSlot, Val};
 
 /// Boot prefix kept directly addressable with zero indirection.
 const DIRECT_LIMIT: usize = 1 << 18; // 262,144
@@ -61,6 +61,7 @@ impl CreationOrder {
 /// (`class_id != DELETED_CLASS`), while `allocated_class(id)` and
 /// `allocated_created_seq(id)` distinguish retired IDs from never-issued IDs.
 pub(crate) struct ObjectArena {
+    value_pages: std::cell::RefCell<super::value_pages::ValuePages>,
     direct: Vec<Option<ObjSlot>>,
     recent_base: usize,
     recent: Vec<Option<ObjSlot>>,
@@ -75,6 +76,7 @@ pub(crate) struct ObjectArena {
 impl Default for ObjectArena {
     fn default() -> Self {
         Self {
+            value_pages: Default::default(),
             direct: Vec::new(),
             recent_base: DIRECT_LIMIT,
             recent: Vec::new(),
@@ -89,6 +91,22 @@ impl Default for ObjectArena {
 }
 
 impl ObjectArena {
+    pub(crate) fn prepare_value_pages(&self, statics: u32, deadline: Option<std::time::Instant>) -> bool {
+        let mut pages = self.value_pages.borrow_mut();
+        pages.initialize(statics, || self.entries().map(|(id, _)| id).collect());
+        pages.warm(deadline, |id, visit| {
+            if let Some(slot) = self.get(id).filter(|s| s.class_id != DELETED_CLASS) {
+                for (field, value) in slot.fields.entries() {
+                    visit(Val { tag: 0x06, data: field }); visit(value);
+                }
+            }
+        })
+    }
+
+    pub(crate) fn value_pages_ready(&self) -> bool { self.value_pages.borrow().ready() }
+    pub(crate) fn visit_value_pages(&self, visit: impl FnMut(Val)) { self.value_pages.borrow().visit(visit); }
+    pub(crate) fn value_page_report(&self) -> serde_json::Value { self.value_pages.borrow().report() }
+
     /// Total object IDs issued (historic high-water mark, matching `Vec::len()`).
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -120,6 +138,7 @@ impl ObjectArena {
 
     #[inline]
     pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut ObjSlot> {
+        if id < self.issued { self.value_pages.get_mut().touch(id); }
         if id < DIRECT_LIMIT {
             return self.direct.get_mut(id)?.as_mut();
         }
@@ -161,6 +180,7 @@ impl ObjectArena {
     /// without physical storage when `slot.class_id == DELETED_CLASS`).
     pub(crate) fn push(&mut self, mut slot: ObjSlot) -> u32 {
         let id = self.issued;
+        self.value_pages.get_mut().touch(id);
         self.issued += 1;
         self.creation.record_push(id as u32, slot.created);
         let stored = if slot.class_id == DELETED_CLASS {
@@ -200,6 +220,7 @@ impl ObjectArena {
     /// Retire an object row: decrements all field refcounts via `fields.clear()`
     /// and reclaims the physical slot/block/page while keeping its ID monotonic.
     pub(crate) fn remove_row(&mut self, id: u32) -> bool {
+        if (id as usize) < self.issued { self.value_pages.get_mut().touch(id as usize); }
         let Some(mut removed) = self.take_physical(id as usize) else {
             return false;
         };
@@ -237,6 +258,7 @@ impl ObjectArena {
     /// Undo `swap_temp_fields`, dropping any temporary retired slot without
     /// running `Fields::clear()` (since temporary snapshots are untracked).
     pub(crate) fn restore_temp_fields(&mut self, id: u32, saved: Option<Fields>) {
+        self.value_pages.get_mut().touch(id as usize);
         match saved {
             Some(fields) => {
                 if let Some(slot) = self.get_mut(id as usize) {

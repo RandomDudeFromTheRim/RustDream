@@ -9,6 +9,7 @@ mod arith;
 mod builtin_vars;
 mod builtins;
 mod reclaim;
+mod value_pages;
 mod reference_index;
 mod deletion;
 mod deletion_stats;
