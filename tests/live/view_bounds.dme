@@ -1,0 +1,21 @@
+/world
+    name = "View Bounds Regression"
+    maxx = 60
+    maxy = 60
+    maxz = 1
+    view = "15x15"
+    tick_lag = 0.5
+    sleep_offline = 0
+
+/client/New()
+    . = ..()
+    spawn(10)
+        view = "19x15"
+        mob = new /mob(locate(20, 20, 1))
+        sleep(5)
+        view = "15x15"
+        mob = new /mob(locate(21, 20, 1))
+        sleep(5)
+        view = "19x15"
+        sleep(5)
+        world.log << "BOUNDS: finished"
