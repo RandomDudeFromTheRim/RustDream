@@ -1,5 +1,17 @@
 # Live client smoke test
 
+Generic view-size/mob-rebind wire regression (no screenshots):
+
+```powershell
+python tools/scripts/machine_slot.py live -- python tests/live/check_view_bounds.py
+```
+
+This compiles its own small fixture, compares bounds transitions against live DD,
+and checks full map/turf grids against the preceding announced footprint. Clients
+run on a hidden desktop; captures are temporary. `--engine dd` runs only the native
+side, and `--build release` selects the runtime build (the default).
+
+
 Connects a stock DreamSeeker to a small world served by dd.exe and by rustyond,
 so the two can be compared by screenshot and by server log. The unit tests and
 the differential suite never open a real client; this does.

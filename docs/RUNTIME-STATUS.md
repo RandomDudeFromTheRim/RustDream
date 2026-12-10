@@ -1,5 +1,26 @@
 # Runtime status (START HERE)
 
+## Client bounds across map resets, 2026-12-10
+
+Client links retain their last queued bounds independently of invalidated map
+snapshots. Mob rebinding and movement before a pending refresh no longer lose a
+view-size announcement or cancel the required full grid refresh. Signature
+comparison uses a fixed-size stack buffer. See [generic parity work](GENERIC-PARITY-PORTS.md).
+
+Release build passes; release unit tests **446 PASS, 0 FAIL, 4 ignored**; full
+differential suite **2702 PASS, 0 FAIL, 63 N/A** (2765 checks). The new hidden
+DreamSeeker `check_view_bounds.py` passes on DD and RustDream: eight correctly
+framed grids each, identical three-step bounds transitions. Existing same-socket
+reboot/relogin checks also pass on both engines. Three new unit regression
+functions fail on the pre-fix implementation; the unchanged-bounds control passes.
+
+Guarded full-map station boot (`--until-mc 6000 --serve 4`, 4 GiB RSS / 300 s wall
+guards) exits normally: MC **tick 1387 / 142.063 s**, **1392** served ticks, one
+expected blocked-shell error and zero invalid-reagent errors. Sampled peak and
+master-ready RSS are **2,378,645,504 bytes (2.22 GiB)**. This is functional evidence,
+not a controlled performance comparison. No test server or client remains running.
+
+
 ## Architectural parity, reclamation, Linux BYONDAPI, pixel movement, and work budgets, 2026-12-06
 
 Completed an eight-priority architectural batch across runtime memory, interpreter

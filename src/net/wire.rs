@@ -3138,22 +3138,26 @@ impl WireWorld {
         self.bounds_body_with(second, self.viewport())
     }
 
-    pub fn bounds_body_with(&self, second: bool, view: Viewport) -> Vec<u8> {
+    pub(super) fn bounds_view_words(second: bool, view: Viewport) -> [u8; 20] {
         let marker = if second { 2 } else { 1 };
         let extra = if second { 2u16 } else { 0u16 };
+        let words = [
+            view.win_w.saturating_add(extra), view.win_h.saturating_add(extra),
+            view.view_w.saturating_add(extra), view.view_h.saturating_add(extra),
+            view.view_w.saturating_sub(2), view.view_h.saturating_sub(2),
+            marker, marker, marker, marker,
+        ];
+        let mut bytes = [0; 20];
+        for (pair, word) in bytes.chunks_exact_mut(2).zip(words) {
+            pair.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn bounds_body_with(&self, second: bool, view: Viewport) -> Vec<u8> {
         let mut w = Writer::with_capacity(24);
-        w.u16le(self.width)
-            .u16le(self.height)
-            .u16le(view.win_w.saturating_add(extra))
-            .u16le(view.win_h.saturating_add(extra))
-            .u16le(view.view_w.saturating_add(extra))
-            .u16le(view.view_h.saturating_add(extra))
-            .u16le(view.view_w.saturating_sub(2))
-            .u16le(view.view_h.saturating_sub(2))
-            .u16le(marker)
-            .u16le(marker)
-            .u16le(marker)
-            .u16le(marker);
+        w.u16le(self.width).u16le(self.height)
+            .raw(&Self::bounds_view_words(second, view));
         w.into_vec()
     }
 

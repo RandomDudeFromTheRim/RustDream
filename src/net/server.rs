@@ -707,6 +707,8 @@ struct Client {
     /// The view the server last serialized to this connection, so a desired
     /// view that has not actually been sent is still delivered.
     view_sent: Option<ClientView>,
+    // Map snapshot resets do not erase the dimensions already announced to the peer.
+    bounds_sent: Option<[u8; 20]>,
     view: Option<ClientView>,
     /// Map records this connection holds, by table and ref, with what it was
     /// last told about each. Deltas compare against this; it is also the set of
@@ -877,6 +879,7 @@ impl Client {
             player_z: 0,
             player_dir: world::DIR_SOUTH,
             view_sent: None,
+            bounds_sent: None,
             view: None,
             held: HashMap::new(),
             held_by_object: HashMap::new(),
@@ -955,6 +958,9 @@ impl Client {
                 self.pending_ui.push(frame);
             } else {
                 self.queue_output(&frame);
+                if typ == 0x003e && !self.output_overflow {
+                    self.bounds_sent = plain.get(4..24).and_then(|words| words.try_into().ok());
+                }
             }
         }
     }
@@ -3812,11 +3818,8 @@ impl Server {
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
         view.dir = dir;
         view.set_viewport(viewport);
-        // Compare against what was *sent*, not against an older desired state:
-        // binding a real mob over the lobby snapshot changes the target without
-        // the previous comparison noticing.
-        let bounds_changed = c.view_sent.as_ref()
-            .map_or(false, |sent| sent.viewport() != viewport);
+        // World dimensions are announced independently by apply_world_resize.
+        let bounds_changed = c.bounds_sent != Some(WireWorld::bounds_view_words(true, viewport));
         if !c.sent_refresh {
             return true;
         }
@@ -3824,7 +3827,7 @@ impl Server {
         // facing goes out as a small `0x0007` self record; the map cache and
         // grids a real recentre needs would only add a visible refresh pause.
         let dir_only = c.view_sent.as_ref().is_some_and(|sent| only_dir_changed(sent, view));
-        if dir_only {
+        if dir_only && !bounds_changed {
             let eye = view.eye_state;
             let eye_mob = view.mob;
             let eye_atom = view.eye;
@@ -3851,7 +3854,7 @@ impl Server {
         let only_vision = c.view_sent.as_ref().is_some_and(|sent| {
             ClientView { eye_state: view.eye_state, ..sent.clone() } == *view
         });
-        if only_vision {
+        if only_vision && !bounds_changed {
             let eye = view.eye_state;
             let eye_mob = view.mob;
             let eye_atom = view.eye;
@@ -3988,7 +3991,9 @@ impl Server {
             }
             view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
             view.dir = dir;
-            view.set_viewport(viewport);
+            // Established links keep their announced footprint until resync_view
+            // can publish the new bounds before any grid using them.
+            if !client.sent_refresh { view.set_viewport(viewport); }
             // Binding usually follows the lobby snapshot, which was sent for a
             // different position. Invalidate the "what the client received" record
             // so the next sync actually refreshes the map.
@@ -4571,9 +4576,8 @@ impl Server {
             );
             c.send(S2C_WORLDSTATE, &worldstate);
             c.note_view_origin(world, x, y, view);
-            if let Some(view) = c.view.clone() {
-                // The compact frames already moved the camera; do not let the
-                // generic view sync send a second full viewport refresh.
+            if c.cache.is_some() && let Some(view) = c.view.clone() {
+                // Compact movement cannot satisfy an outstanding snapshot refresh.
                 c.view_sent = Some(view);
             }
             if crate::net::trace("map") {
@@ -6386,7 +6390,7 @@ impl Server {
         c.note_view_origin(snapshot, x, y, viewport);
         // The stat panel learns the new loc from the next stat cycle's frame
         // (section 8): DD sends `0x006a` only at the end of a cycle.
-        if let Some(view) = c.view.clone() {
+        if c.cache.is_some() && let Some(view) = c.view.clone() {
             c.view_sent = Some(view);
         }
         if wire_log_enabled() {
@@ -6954,6 +6958,10 @@ impl Server {
 }
 
 #[cfg(test)]
+#[path = "server/view_bounds_tests.rs"]
+mod view_bounds_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use super::super::cipher::decrypt_body;
@@ -7492,7 +7500,7 @@ mod tests {
         assert_eq!(topic_href(b"x=1\0"), "x=1");
     }
 
-    fn loopback_client() -> (Client, TcpStream) {
+    pub(super) fn loopback_client() -> (Client, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
