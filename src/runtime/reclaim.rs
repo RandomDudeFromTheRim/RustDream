@@ -17,6 +17,7 @@
 //!   `[value-gc]` diagnostics and never reissues freed IDs)
 //! - `RUSTYOND_VALUE_GC_INTERVAL=<ticks>` (default `200`, or `1` with
 //!   `RUSTYOND_TEST_VALUE_GC=tick`)
+//! - `RUSTYOND_VALUE_GC_MARK_SLICE_US=<us>` (default `1000`; `0` prepares heap summaries inline)
 //! - `RUSTYOND_VALUE_GC_SWEEP_SLICE_US=<us>` (default `1000`; `0` sweeps inline)
 //! - `RUSTYOND_STRING_PAGE_BYTES=<bytes>` (default `0`, or `>= 4096`)
 
@@ -77,6 +78,13 @@ fn sweep_slice_us() -> u64 {
             v.parse().unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_SWEEP_SLICE_US={v}"))
         })
     })
+}
+
+fn mark_slice_us() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_MARK_SLICE_US").ok().map_or(1000, |v| {
+        v.parse().unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_MARK_SLICE_US={v}"))
+    }))
 }
 
 fn every_tick() -> bool {
@@ -240,6 +248,11 @@ pub(crate) struct ScanState {
     cycles: u64,
     last_tick: Option<u64>,
     last_allocs: u64,
+    last_warm_tick: Option<u64>,
+    warm_cursor: usize,
+    warm_calls: u64,
+    warm_us: u64,
+    max_warm_us: u64,
     previous_strings: Bits,
     pub(crate) last: Option<Value>,
     guard_totals: [u64; 2],
@@ -284,6 +297,37 @@ impl Vm<'_> {
             && self.savefiles.try_borrow().is_ok_and(|s| s.is_idle())
     }
 
+    fn heap_pages_ready(&self) -> bool {
+        self.objects.try_borrow().is_ok_and(|s| s.value_pages_ready())
+            && self.dmlists.try_borrow().is_ok_and(|s| s.value_pages_ready())
+            && self.assoc.try_borrow().is_ok_and(|s| s.value_pages_ready())
+    }
+
+    fn prepare_heap_pages(&self, deadline: Option<std::time::Instant>) -> Result<bool, &'static str> {
+        let start = std::time::Instant::now();
+        let first = {
+            let mut state = self.value_scan.borrow_mut();
+            let first = state.warm_cursor;
+            state.warm_cursor = (first + 1) % 3;
+            first
+        };
+        let statics = self.strings.len() as u32;
+        for offset in 0..3 {
+            match (first + offset) % 3 {
+                0 => { self.objects.try_borrow().map_err(|_| "objects")?.prepare_value_pages(statics, deadline); }
+                1 => { self.dmlists.try_borrow().map_err(|_| "dmlists")?.prepare_value_pages(statics, deadline); }
+                _ => { self.assoc.try_borrow().map_err(|_| "assoc")?.prepare_value_pages(statics, deadline); }
+            }
+            if deadline.is_some_and(|end| std::time::Instant::now() >= end) { break; }
+        }
+        let elapsed = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let mut state = self.value_scan.borrow_mut();
+        state.warm_calls += 1;
+        state.warm_us = state.warm_us.saturating_add(elapsed);
+        state.max_warm_us = state.max_warm_us.max(elapsed);
+        Ok(self.heap_pages_ready())
+    }
+
     pub(crate) fn value_scan_if_due(&self) {
         if mode() == Mode::Off && !string_reclaim() {
             return;
@@ -303,6 +347,28 @@ impl Vm<'_> {
         };
         if !due || !self.value_scan_quiet() {
             return;
+        }
+        if !self.heap_pages_ready() {
+            {
+                let mut state = self.value_scan.borrow_mut();
+                if state.last_warm_tick == Some(now) { return; }
+                state.last_warm_tick = Some(now);
+            }
+            let us = mark_slice_us();
+            let deadline = if us == 0 { None } else {
+                Some(std::time::Instant::now().checked_add(std::time::Duration::from_micros(us))
+                    .expect("RUSTYOND_VALUE_GC_MARK_SLICE_US is too large"))
+            };
+            if !self.prepare_heap_pages(deadline).unwrap_or(false) {
+                if mode() != Mode::Off {
+                    let state = self.value_scan.borrow();
+                    if state.warm_calls == 1 || state.warm_calls % 100 == 0 {
+                        eprintln!("[value-gc-prepare] tick={now} calls={} total_us={} max_us={}",
+                            state.warm_calls, state.warm_us, state.max_warm_us);
+                    }
+                }
+                return;
+            }
         }
         if let Ok(report) = self.scan_values() {
             if mode() != Mode::Off {
@@ -391,6 +457,10 @@ impl Vm<'_> {
     }
 
     pub(crate) fn mark_values(&self) -> Result<Marks, &'static str> {
+        // Explicit scans finish preparation inline; scheduled scans warm before entering here.
+        if !self.heap_pages_ready() && !self.prepare_heap_pages(None)? {
+            return Err("heap pages incomplete");
+        }
         let statics = self.strings.len() as u32;
         let strings_len = self.dyn_strings.borrow().len();
         let appearance_len = self.appearances.borrow().entries.len();
@@ -445,26 +515,10 @@ impl Vm<'_> {
             }
         }
 
-        // 3. Live objects in the packed arena (field names and values).
-        for (_, slot) in self.objects.try_borrow().map_err(|_| "objects")?.entries() {
-            for (field, v) in slot.fields.entries() {
-                m.string(field, 0);
-                m.value(v, 0);
-            }
-        }
-
-        // 4. Live lists (positional items and association keys/values).
-        for items in self.dmlists.try_borrow().map_err(|_| "dmlists")?.iter_allocated() {
-            for &v in items.iter() {
-                m.value(v, 0);
-            }
-        }
-        for (_, tree) in self.assoc.try_borrow().map_err(|_| "assoc")?.iter() {
-            for (k, v) in tree.iter() {
-                m.value(k, 0);
-                m.value(v, 0);
-            }
-        }
+        // 3-4. Exact summaries invalidated at object/list/association mutation boundaries.
+        self.objects.try_borrow().map_err(|_| "objects")?.visit_value_pages(|v| m.value(v, 0));
+        self.dmlists.try_borrow().map_err(|_| "dmlists")?.visit_value_pages(|v| m.value(v, 0));
+        self.assoc.try_borrow().map_err(|_| "assoc")?.visit_value_pages(|v| m.value(v, 0));
 
         // 5. Animations (step field names, values, and raw tag string IDs).
         if !super::animate::for_each_entry(|v| m.value(v, 0)) {
@@ -634,6 +688,14 @@ impl Vm<'_> {
             "mode": format!("{:?}", mode()).to_lowercase(),
             "tick": self.now.get(),
             "mark_ms": mark_ms,
+            "heap_pages": {
+                "objects": self.objects.borrow().value_page_report(),
+                "lists": self.dmlists.borrow().value_page_report(),
+                "associations": self.assoc.borrow().value_page_report(),
+                "prepare_calls": state.warm_calls,
+                "prepare_us": state.warm_us,
+                "max_prepare_us": state.max_warm_us,
+            },
             "strings": {
                 "dynamic": checked,
                 "live": class_counts[0],
@@ -655,6 +717,103 @@ mod tests {
     fn dyn_text(vm: &Vm<'_>, s: &str) -> (Val, usize) {
         let id = vm.alloc_string(s.to_owned());
         (Val { tag: 0x06, data: id }, (id - vm.strings.len() as u32) as usize)
+    }
+
+    fn assert_heap_summary(vm: &Vm<'_>) {
+        use std::collections::BTreeSet;
+        let statics = vm.strings.len() as u32;
+        let normalize = |v: Val| match v.tag {
+            0x06 | 0x0d | 0x27 if v.data >= statics => Some((0x06, v.data)),
+            APPEARANCE => Some((APPEARANCE, v.data)),
+            _ => None,
+        };
+        let mut expected = BTreeSet::new();
+        let mut add = |v| { if let Some(key) = normalize(v) { expected.insert(key); } };
+        for (_, slot) in vm.objects.borrow().entries() {
+            for (field, v) in slot.fields.entries() { add(Val { tag: 0x06, data: field }); add(v); }
+        }
+        for row in vm.dmlists.borrow().iter_allocated() { for &v in row { add(v); } }
+        for (_, tree) in vm.assoc.borrow().iter() { for (k, v) in tree.iter() { add(k); add(v); } }
+        assert!(vm.prepare_heap_pages(None).unwrap());
+        let mut actual = BTreeSet::new();
+        let mut add = |v: Val| { actual.insert((v.tag, v.data)); };
+        vm.objects.borrow().visit_value_pages(&mut add);
+        vm.dmlists.borrow().visit_value_pages(&mut add);
+        vm.assoc.borrow().visit_value_pages(&mut add);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn heap_summaries_match_full_walk_after_mutation_and_retirement() {
+        with_test_vm(|vm| {
+            let (a, _) = dyn_text(vm, "pages: first");
+            let (b, _) = dyn_text(vm, "pages: second");
+            let field = vm.alloc_name("pages_field");
+            let mut ids = Vec::new();
+            for i in 0..600 {
+                let obj = vm.objects.borrow_mut().push(super::super::state::ObjSlot {
+                    class_id: 0, fields: vec![(field, a)].into(), created: i,
+                });
+                let list = vm.lists().create(vec![a, Val { tag: APPEARANCE, data: i }], i % 2 == 0);
+                vm.lists().set_assoc(list, a, b);
+                ids.push((obj, list));
+            }
+            assert_heap_summary(vm);
+            for (i, &(obj, list)) in ids.iter().enumerate() {
+                if i % 3 == 0 {
+                    vm.objects.borrow_mut().remove_row(obj);
+                    vm.lists().kill(list);
+                } else {
+                    vm.objects.borrow_mut().get_mut(obj as usize).unwrap().fields.insert(field, b);
+                    vm.dmlists.borrow_mut().get_mut(list as usize).unwrap().push(b);
+                    let key = vm.assoc.borrow().get(list as usize).unwrap().snapshot_with_keys()[0].0;
+                    vm.assoc.borrow_mut().replace_value(list as usize, key, a).unwrap();
+                }
+            }
+            assert!(!vm.heap_pages_ready());
+            assert_heap_summary(vm);
+            for &(obj, list) in &ids {
+                vm.objects.borrow_mut().remove_row(obj);
+                vm.lists().kill(list);
+            }
+            assert_heap_summary(vm);
+        });
+    }
+
+    #[test]
+    fn borrowed_or_incomplete_heap_cannot_commit_a_scan() {
+        with_test_vm(|vm| {
+            let _borrow = vm.dmlists.borrow_mut();
+            assert!(vm.scan_values().is_err());
+            assert_eq!(vm.value_scan.borrow().cycles, 0);
+        });
+    }
+
+    #[test]
+    fn cached_marks_track_new_values_and_release_removed_values() {
+        with_test_vm(|vm| {
+            vm.value_scan.borrow_mut().slice_us = Some(0);
+            let (old, old_row) = dyn_text(vm, "pages: old");
+            let (new, new_row) = dyn_text(vm, "pages: new");
+            let (field_old, field_old_row) = dyn_text(vm, "pages: field old");
+            let (field_new, field_new_row) = dyn_text(vm, "pages: field new");
+            let field = vm.alloc_name("pages_mutating_field");
+            let obj = vm.objects.borrow_mut().push(super::super::state::ObjSlot {
+                class_id: 0, fields: vec![(field, field_old)].into(), created: 0,
+            });
+            let list = vm.lists().create(vec![old], false);
+            vm.lists().set_assoc(list, Val::num(4.0), old);
+            vm.scan_values().unwrap();
+            vm.objects.borrow_mut().get_mut(obj as usize).unwrap().fields.insert(field, field_new);
+            vm.dmlists.borrow_mut().get_mut(list as usize).unwrap()[0] = new;
+            let key = vm.assoc.borrow().get(list as usize).unwrap().snapshot_with_keys()[0].0;
+            vm.assoc.borrow_mut().replace_value(list as usize, key, new).unwrap();
+            for _ in 0..2 { vm.scan_values().unwrap(); }
+            assert!(vm.dyn_strings.borrow().is_free(old_row));
+            assert!(vm.dyn_strings.borrow().is_free(field_old_row));
+            assert!(!vm.dyn_strings.borrow().is_free(new_row));
+            assert!(!vm.dyn_strings.borrow().is_free(field_new_row));
+        });
     }
 
     #[test]

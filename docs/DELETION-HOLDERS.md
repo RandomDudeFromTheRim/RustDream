@@ -59,4 +59,4 @@ no VM values or game names. `frame_us` can overlap pending-frame time; do not su
 it as an exclusive extra stage.
 
 This index does not establish string/appearance root completeness and does not
-enable string reclamation by default. Incremental marking is separate work.
+enable string reclamation by default. [Incremental heap-summary preparation](INCREMENTAL-VALUE-MARKS.md) is a separate opt-in scan path.

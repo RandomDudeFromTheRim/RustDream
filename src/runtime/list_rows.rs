@@ -90,6 +90,7 @@ impl Block {
 
 #[derive(Default)]
 pub(crate) struct ListRows {
+    value_pages: std::cell::RefCell<super::value_pages::ValuePages>,
     unindexed: std::collections::HashSet<usize>,
     len: usize,
     direct: Vec<Option<Vec<Val>>>,
@@ -101,6 +102,18 @@ pub(crate) struct ListRows {
 }
 
 impl ListRows {
+    pub(crate) fn prepare_value_pages(&self, statics: u32, deadline: Option<std::time::Instant>) -> bool {
+        let mut pages = self.value_pages.borrow_mut();
+        pages.initialize(statics, || self.iter_entries().map(|(id, _)| id).collect());
+        pages.warm(deadline, |id, visit| {
+            if let Some(row) = self.get(id) { row.iter().copied().for_each(visit); }
+        })
+    }
+
+    pub(crate) fn value_pages_ready(&self) -> bool { self.value_pages.borrow().ready() }
+    pub(crate) fn visit_value_pages(&self, visit: impl FnMut(Val)) { self.value_pages.borrow().visit(visit); }
+    pub(crate) fn value_page_report(&self) -> serde_json::Value { self.value_pages.borrow().report() }
+
     pub(crate) fn clear_unindexed(&mut self) { self.unindexed.clear(); }
 
     pub(crate) fn unindexed_values(&mut self) -> Vec<(u32, Val)> {
@@ -132,6 +145,7 @@ impl ListRows {
 
     pub(crate) fn push_counted(&mut self, items: Vec<Val>) -> usize {
         let id = self.len;
+        self.value_pages.get_mut().touch(id);
         self.len += 1;
         if items.is_empty() {
             return id;
@@ -187,6 +201,7 @@ impl ListRows {
     }
 
     pub(crate) fn get_mut_counted(&mut self, id: usize) -> Option<&mut Vec<Val>> {
+        if id < self.len { self.value_pages.get_mut().touch(id); }
         if id >= self.len {
             return None;
         }
@@ -217,6 +232,7 @@ impl ListRows {
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<Vec<Val>> {
+        if id < self.len { self.value_pages.get_mut().touch(id); }
         self.unindexed.remove(&id);
         if id >= self.len {
             return None;

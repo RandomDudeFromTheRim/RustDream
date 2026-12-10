@@ -1,5 +1,25 @@
 # Runtime status (START HERE)
 
+## Incremental heap-summary preparation, 2026-12-11
+
+The opt-in value scanner now prepares exact object/list/association summaries in
+dirty 256-owner pages across ticks, with mutation invalidation, FIFO work ordering
+and rotating store priority. Incomplete or borrowed stores cannot commit a scan.
+Preparation defaults to a soft 1000 us slice; native roots and final classification
+remain synchronous. String reclamation remains **off by default** pending root
+coverage. See [scope and switches](INCREMENTAL-VALUE-MARKS.md).
+
+Release build passes; release units **456 PASS, 0 FAIL, 4 ignored**; full differential
+**2717 PASS, 0 FAIL, 63 N/A**. The server-free scheduled test passes disabled,
+100-us sliced observation, inline observation and sliced reclamation: 200 held-value
+checks per configuration, 197 completed scans in each sliced run and 201 inline.
+The sliced observation run rebuilt object pages 17 times total across the entire
+run, reusing unchanged summaries; list/association pages rebuilt 229 times each.
+Its maximum preparation slice was 103 us (soft budget); this tiny fixture is not
+a station performance benchmark. The existing eight-mode large-world release/root
+regression also passes. No game server was started for this batch.
+
+
 ## Preserve stored alist keys during deletion, 2026-12-10
 
 Deletion cleanup now retains each association's stored AKey for both removal and
