@@ -1,5 +1,19 @@
 # Runtime status (START HERE)
 
+## Preserve stored alist keys during deletion, 2026-12-10
+
+Deletion cleanup now retains each association's stored AKey for both removal and
+value replacement. Recomputing a freed obj/mob key's rank incorrectly used the
+datum rank, leaving the original entry and inserting a duplicate during later
+value deletion. In-place replacement cannot insert a missing association.
+
+Fresh DD checks cover obj and mob keys in single, pair and tree storage; the
+pre-fix candidate fails both checks with extra entries and reference counts.
+All **15 deleteholders checks** now pass. Release units: **450 PASS, 4 ignored**;
+full differential: **2717 PASS, 0 FAIL, 63 N/A** (2780 checks). A storage-level
+regression also covers replacement/removal in hashed and ordered storage.
+
+
 ## Maintained deletion holders, 2026-12-10
 
 Actual object deallocation erases stored aliases through a non-owning holder index

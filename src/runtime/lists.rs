@@ -301,6 +301,31 @@ impl Assoc {
         matches!(self.storage, AssocStorage::LargeMap(_))
     }
 
+    pub(crate) fn snapshot_with_keys(&self) -> Vec<(AKey, Val, Val)> {
+        match &self.storage {
+            AssocStorage::Empty => Vec::new(),
+            AssocStorage::Single { key, pair } => vec![(*key, pair.0, pair.1)],
+            AssocStorage::Pair(pair) => vec![
+                (pair.first.0, pair.first.1.0, pair.first.1.1),
+                (pair.second.0, pair.second.1.0, pair.second.1.1),
+            ],
+            AssocStorage::LargeMap(map) => map.iter().map(|(&key, &(k, v))| (key, k, v)).collect(),
+            AssocStorage::LargeTree(map) => map.iter().map(|(&key, &(k, v))| (key, k, v)).collect(),
+        }
+    }
+
+    pub(crate) fn replace_value(&mut self, key: AKey, value: Val) -> Option<Val> {
+        let slot = match &mut self.storage {
+            AssocStorage::Single { key: stored, pair } if *stored == key => &mut pair.1,
+            AssocStorage::Pair(pair) if pair.first.0 == key => &mut pair.first.1.1,
+            AssocStorage::Pair(pair) if pair.second.0 == key => &mut pair.second.1.1,
+            AssocStorage::LargeMap(map) => &mut map.get_mut(&key)?.1,
+            AssocStorage::LargeTree(map) => &mut map.get_mut(&key)?.1,
+            _ => return None,
+        };
+        Some(std::mem::replace(slot, value))
+    }
+
     /// `(key, value)` pairs (in tree order for `/alist`, arbitrary order for hashed `/list`).
     pub(crate) fn iter(&self) -> AssocIter<'_> {
         match &self.storage {
@@ -416,15 +441,20 @@ fn fast_list_key(v: Val) -> AKey {
 impl Lists<'_> {
     pub(crate) fn erase_object_reference(&self, id: u32, dead: Val) {
         let alist = self.is_alist(id);
-        let entries = self.values_of(id);
-        for (key, value) in entries {
+        // Object type ranks cannot be reconstructed after their row was freed.
+        let entries = self.assoc.borrow().get(id as usize).map(Assoc::snapshot_with_keys).unwrap_or_default();
+        for (stored_key, key, value) in entries {
             if key == dead {
-                let removed = self.assoc.borrow_mut().remove_key(id as usize, self.key_for(alist, key));
+                let removed = self.assoc.borrow_mut().remove_key(id as usize, stored_key);
                 if let Some(value) = removed {
                     if alist { super::refcount::track_remove(key); }
                     super::refcount::track_remove(value);
                 }
-            } else if value == dead { self.set_assoc(id, key, Val::null()); }
+            } else if value == dead {
+                if let Some(old) = self.assoc.borrow_mut().replace_value(id as usize, stored_key, Val::null()) {
+                    super::refcount::track_remove(old);
+                }
+            }
         }
         let indexes: Vec<_> = self.items.borrow().get(id as usize).into_iter()
             .flat_map(|row| row.iter().enumerate()).filter_map(|(i, v)| (*v == dead).then_some(i)).collect();
@@ -1010,6 +1040,29 @@ mod tests {
                 let actual = disappeared_keys(&old, &new);
                 assert_eq!(actual.iter().map(|v| (v.tag, v.data)).collect::<Vec<_>>(),
                     expected.iter().map(|v| (v.tag, v.data)).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn stored_association_keys_survive_value_replacement_in_every_storage_shape() {
+        let stored = AKey { rank: object_rank(Some(0x09)), ord: 7 };
+        let fallback = AKey { rank: object_rank(None), ord: 7 };
+        assert_ne!(stored, fallback);
+        for ordered in [false, true] {
+            for size in [1, 2, 4] {
+                let mut assoc = Assoc::default();
+                assoc.set_replace(stored, Val::object(7), Val::object(8), ordered);
+                for i in 1..size {
+                    assoc.set_replace(AKey::numeric_for_test(i), Val::num(i as f32), Val::num(i as f32), ordered);
+                }
+                assert_eq!(assoc.replace_value(stored, Val::null()), Some(Val::object(8)));
+                assert_eq!(assoc.get(stored), Some(Val::null()));
+                assert_eq!(assoc.replace_value(fallback, Val::null()), None);
+                assert_eq!(assoc.len(), size as usize);
+                assert_eq!(assoc.snapshot_with_keys().iter().filter(|(k, _, _)| *k == stored).count(), 1);
+                assert_eq!(assoc.remove(stored), Some(Val::null()));
+                assert_eq!(assoc.len(), size as usize - 1);
             }
         }
     }

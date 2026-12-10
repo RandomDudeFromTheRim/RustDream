@@ -160,9 +160,29 @@ var/global/dh_slept = ""
     d.inspect_reference()
     return dh_log
 
+/proc/dh_ranked_key(type, padding)
+    var/atom/movable/o = new type
+    var/datum/dh_value/d = new
+    var/alist/A = alist()
+    A[o] = d
+    if(padding)
+        for(var/i in 1 to padding)
+            A["padding[i]"] = i
+    del(o)
+    var/after_key = A.len
+    var/refs = refcount(d)
+    del(d)
+    return "key=[after_key]|refs=[refs]|value=[A.len]"
+
+/proc/t14()
+    return "[dh_ranked_key(/obj, 0)]/[dh_ranked_key(/obj, 1)]/[dh_ranked_key(/obj, 3)]"
+
+/proc/t15()
+    return "[dh_ranked_key(/mob, 0)]/[dh_ranked_key(/mob, 1)]/[dh_ranked_key(/mob, 3)]"
+
 /world/New()
     ..()
     var/out = "T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\n"
     dh_start()
-    text2file("[out]T9=[t9()]\nT10=[t10()]\nT11=[t11()]\nT12=[t12()]\nT13=[t13()]\n", "oracle_deleteholders.txt")
+    text2file("[out]T9=[t9()]\nT10=[t10()]\nT11=[t11()]\nT12=[t12()]\nT13=[t13()]\nT14=[t14()]\nT15=[t15()]\n", "oracle_deleteholders.txt")
     shutdown()

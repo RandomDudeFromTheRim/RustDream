@@ -3,7 +3,9 @@
 Actual object deallocation now erases surviving references in globals, object
 fields, ordinary list slots and associations. Ordinary list slots become null
 without changing length. Deleted associative keys lose their association;
-associated values become null. A Del override that omits its parent keeps its
+associated values become null. Cleanup preserves the stored tree key rather than
+reconstructing an object type rank after its row was freed. Associated values
+are replaced in place, without inserting a second association. A Del override that omits its parent keeps its
 object and outgoing fields. Explicit list deletion is unchanged.
 
 Native source review establishes tracked-reference erasure and the distinct list
