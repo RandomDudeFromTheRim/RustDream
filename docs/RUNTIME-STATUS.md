@@ -1,5 +1,27 @@
 # Runtime status (START HERE)
 
+## Maintained deletion holders, 2026-12-10
+
+Actual object deallocation erases stored aliases through a non-owning holder index
+maintained at field/list/association write sites. Unknown raw vector mutations are
+refreshed conservatively; overflow uses a full live-store scan. Zero-count/dead
+targets release index metadata. A bounded deletion journal and cached iterator and
+pending-root membership avoid scanning unrelated large snapshots and parked frames.
+Non-deallocating Del overrides keep their fields; explicit list deletion is unchanged.
+See [deletion holders](DELETION-HOLDERS.md) for guarantees and limits.
+
+Release build passes; release unit tests **449 PASS, 0 FAIL, 4 ignored**; full
+differential suite **2715 PASS, 0 FAIL, 63 N/A** (2778 checks). Thirteen
+fresh native differential cases cover stored aliases, associative keys/values,
+retained Del overrides, stack/pending-frame aliases, overflow, raw args writes,
+copying and live proc-reference source behavior. The full-map candidate boot
+completes at **tick 1597 / 166.766 s**, **1602** served ticks, one expected blocked-shell
+error, zero invalid-reagent errors, sampled peak RSS **2,587,205,632 bytes (2.41 GiB)**.
+This is functional evidence, not a controlled performance comparison. Rejected
+row-rebuild and unconditional frame-scan candidates were stopped and not published.
+The final rebuilt tree also includes the merged client-bounds fix from main.
+
+
 ## Client bounds across map resets, 2026-12-10
 
 Client links retain their last queued bounds independently of invalidated map

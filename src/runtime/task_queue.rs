@@ -54,6 +54,22 @@ impl Default for TaskQueue {
 }
 
 impl TaskQueue {
+    pub(crate) fn holds_object(&self, id: u32) -> bool {
+        let key = key(Val::object(id));
+        if self.ordinary_roots().contains_key(&key) { return true; }
+        let roots = self.native_roots();
+        roots.direct.contains(&key) || roots.iterators.iter().any(|(items, index)|
+            index.get_or_init(|| IteratorRoots::new(items)).contains_object(id))
+    }
+
+    pub(crate) fn for_each_mut(&mut self, mut visit: impl FnMut(&mut TaskState)) {
+        self.invalidate_roots();
+        match &mut self.queue {
+            Queue::Small(tasks) => tasks.iter_mut().for_each(&mut visit),
+            Queue::Indexed(index) => index.tasks.values_mut().for_each(&mut visit),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match &self.queue { Queue::Small(tasks) => tasks.len(), Queue::Indexed(index) => index.tasks.len() }
     }

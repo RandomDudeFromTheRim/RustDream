@@ -42,6 +42,8 @@ impl AssocRows {
         value: Val,
         ordered: bool,
     ) -> (Option<Val>, usize) {
+        super::refcount::remember_list_value(id as u32, value_key);
+        super::refcount::remember_list_value(id as u32, value);
         if let Some(row) = self.row(id) {
             self.rows[row].1.set_replace(key, value_key, value, ordered)
         } else {
@@ -53,6 +55,10 @@ impl AssocRows {
     }
 
     pub(crate) fn insert_absent(&mut self, id: usize, tree: Assoc) {
+        for (key, value) in tree.iter() {
+            super::refcount::remember_list_value(id as u32, key);
+            super::refcount::remember_list_value(id as u32, value);
+        }
         if tree.is_empty() {
             return;
         }

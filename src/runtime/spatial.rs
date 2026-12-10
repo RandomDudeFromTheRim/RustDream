@@ -327,7 +327,8 @@ impl Vm<'_> {
             self.delete_movable(f, v.data);
         } else {
             self.forget_object(v.data);
-            f.objects.borrow_mut().remove_row(v.data);
+            let removed = f.objects.borrow_mut().remove_row(v.data);
+            if removed { self.erase_deleted_object(v); }
         }
         Ok(())
     }
@@ -346,7 +347,8 @@ impl Vm<'_> {
         }
         if self.is_image_value(f, src) { self.forget_client_image(f, src.data); }
         self.forget_object(src.data);
-        f.objects.borrow_mut().remove_row(src.data);
+        let removed = f.objects.borrow_mut().remove_row(src.data);
+        if removed { self.erase_deleted_object(src); }
     }
 
     /// Drops the side tables keyed by an object id that is being deleted.
@@ -381,7 +383,8 @@ impl Vm<'_> {
             self.forget_object(id);
             self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
-            f.objects.borrow_mut().remove_row(id);
+            let removed = f.objects.borrow_mut().remove_row(id);
+            if removed { self.erase_deleted_object(Val::object(id)); }
         }
     }
 
