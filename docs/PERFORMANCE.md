@@ -232,3 +232,31 @@ previews; no visual or wire differences.
 Caching mutable DM results, skipping game subsystem work, stale refcounts,
 approximate pathfinding/view order, parallelizing VM execution, game-specific
 queue shortcuts, and fast-math/FP reassociation.
+
+## Deletion epoch microbenchmarks (2026-12-10)
+
+`tools/scripts/bench_deletion_epoch.py` compares release executables on a generic
+fixture, with no server/client, one warmup, five measured runs and rotating order.
+CLI sequence markers exclude DMB loading and the 5000-deletion seed; the common
+sequence-driver boundary is included. Each workload checks its result. Artifacts
+are identified by executable/DMB hashes in the ignored JSON report.
+
+| Workload | c8a0cb8, before epochs | 5b879c4, epochs | 51658b6 runtime, stored-key fix |
+|---|---:|---:|---:|
+| Arithmetic | 0.284996 s | 0.295784 s | 0.292973 s |
+| 500k leaf calls | 0.426041 s | 0.389794 s | 0.403402 s |
+| Same calls after 5000 deletions | 0.426149 s | 0.403777 s | 0.421501 s |
+
+The seeded-call penalty within the epoch builds is about 3.6% and 4.5%; the
+non-epoch baseline is essentially flat. Arithmetic medians are about 3% higher
+with epochs, with overlapping run ranges. These are small synthetic workloads,
+not an isolated instruction-cycle measurement: whole-binary changes and code
+layout confound comparisons between commits. The data does not justify removing
+the correctness guard or assuming it explains large live-round delays.
+
+The loop check remains enabled. Fresh-frame checkpoint changes require an audit
+of incoming native arguments and resumed frames before bypassing normalization.
+
+```powershell
+python tools/scripts/machine_slot.py bench -- python tools/scripts/bench_deletion_epoch.py --exe baseline=PATH --exe candidate=PATH --runs 5
+```
