@@ -7,6 +7,7 @@
 #include "aostr.h"
 #include "ast.h"
 #include "cctrl.h"
+#include "ir-inliner.h"
 #include "ir.h"
 #include "jit-common.h"
 #include "lexer.h"
@@ -20,25 +21,55 @@
 #define CHAPLAIN_API __attribute__((visibility("default")))
 #endif
 
-typedef struct ChaplainModule {
+typedef struct Compilation {
     Cctrl *compiler;
     Lexer *lexer;
     HccJit *jit;
     char *source;
+} Compilation;
+
+typedef struct ChaplainModule {
+    List *chunks;
+    List *globals;
+    size_t bytes;
 } ChaplainModule;
 
-/* Upstream compiler arenas are process-wide. The standalone proof allows one
- * live module, including its compiler arena, at a time. */
+/* Upstream compiler arenas are process-wide. Published modules own only their
+ * code and relocated data and can outlive subsequent compilations. */
 static atomic_flag compiler_active = ATOMIC_FLAG_INIT;
+static atomic_uint live_modules;
+static atomic_size_t live_bytes;
+static const unsigned int module_limit = 64;
+static const size_t byte_limit = 8u << 20;
 int is_terminal = 0;
 
 CHAPLAIN_API void chaplain_holyc_free(ChaplainModule *module) {
     if (!module) return;
-    hccJitFree(module->jit);
-    if (module->compiler) cctrlRelease(module->compiler);
-    lexerRelease(module->lexer);
-    free(module->source);
+    List *chunks = module->chunks;
+    List *globals = module->globals;
+    listForEach(chunks) {
+        AsmJitCode *code = it->value;
+        asm_jit_free(code);
+        free(code);
+    }
+    listForEach(globals) {
+        HccJitArena *arena = it->value;
+        free(arena->base);
+        free(arena);
+    }
+    listRelease(chunks, NULL);
+    listRelease(globals, NULL);
+    atomic_fetch_sub(&live_bytes, module->bytes);
+    atomic_fetch_sub(&live_modules, 1);
     free(module);
+}
+
+static void discard_compilation(Compilation *compilation) {
+    irInlineRelease();
+    hccJitFree(compilation->jit);
+    cctrlRelease(compilation->compiler);
+    lexerRelease(compilation->lexer);
+    free(compilation->source);
     lexerForgetMacroProcessor();
     cctrlForgetTokenFiller();
     irMemoryRelease();
@@ -46,6 +77,37 @@ CHAPLAIN_API void chaplain_holyc_free(ChaplainModule *module) {
     lexemeMemoryRelease();
     globalArenaRelease();
     atomic_flag_clear(&compiler_active);
+}
+
+static ChaplainModule *detach_module(HccJit *jit, char *error, size_t error_size) {
+    size_t bytes = 0;
+    listForEach(jit->chunks) {
+        AsmJitCode *code = it->value;
+        bytes += code->_mapping_size;
+    }
+    listForEach(jit->globals_arenas) {
+        HccJitArena *arena = it->value;
+        bytes += arena->size;
+    }
+    if (bytes > byte_limit - atomic_load(&live_bytes)) {
+        snprintf(error, error_size, "the Stage 0 module byte limit was reached");
+        return NULL;
+    }
+    if (jit->n_ptr_fixups != 0) {
+        snprintf(error, error_size, "HolyC left unresolved global relocations");
+        return NULL;
+    }
+    ChaplainModule *module = malloc(sizeof(*module));
+    if (!module) {
+        snprintf(error, error_size, "out of memory allocating the compiled module");
+        return NULL;
+    }
+    *module = (ChaplainModule){ .chunks = jit->chunks, .globals = jit->globals_arenas, .bytes = bytes };
+    jit->chunks = NULL;
+    jit->globals_arenas = NULL;
+    atomic_fetch_add(&live_bytes, bytes);
+    atomic_fetch_add(&live_modules, 1);
+    return module;
 }
 
 static int parse(Cctrl *compiler, Lexer *lexer, char *error, size_t error_size) {
@@ -81,15 +143,16 @@ CHAPLAIN_API ChaplainModule *chaplain_holyc_compile(
         return NULL;
     }
     if (atomic_flag_test_and_set(&compiler_active)) {
-        snprintf(error, error_size, "the Stage 0 compiler already owns a live module");
+        snprintf(error, error_size, "the Stage 0 compiler is busy");
         return NULL;
     }
-    ChaplainModule *module = calloc(1, sizeof(*module));
-    if (!module) {
-        snprintf(error, error_size, "out of memory allocating the compiler module");
+    if (atomic_load(&live_modules) >= module_limit) {
+        snprintf(error, error_size, "the Stage 0 module count limit was reached");
         atomic_flag_clear(&compiler_active);
         return NULL;
     }
+    Compilation compilation = {0};
+    ChaplainModule *module = NULL;
 #if defined(__aarch64__)
     enum CliTarget target = TARGET_AARCH64_UNKNOWN_LINUX_GNU;
     const HccJitBackend *backend = aarch64JitBackend();
@@ -103,33 +166,39 @@ CHAPLAIN_API ChaplainModule *chaplain_holyc_compile(
     irMemoryInit();
     aoStrTmpBufInit();
 
-    module->source = malloc(length + 1);
+    compilation.source = malloc(length + 1);
     Lexer *lexer = calloc(1, sizeof(*lexer));
-    if (!module->source || !lexer) {
+    if (!compilation.source || !lexer) {
         snprintf(error, error_size, "out of memory preparing HolyC source");
         free(lexer);
-        goto failed;
+        goto done;
     }
-    memcpy(module->source, source, length + 1);
-    module->lexer = lexer;
+    memcpy(compilation.source, source, length + 1);
+    compilation.lexer = lexer;
     lexInit(lexer, NULL, CCF_PRE_PROC);
-    lexPushString(lexer, "chaplain-generated.HC", module->source, (s64)length);
-    module->compiler = cctrlNew(target);
-    if (!parse(module->compiler, lexer, error, error_size)) goto failed;
+    lexPushString(lexer, "chaplain-generated.HC", compilation.source, (s64)length);
+    compilation.compiler = cctrlNew(target);
+    if (!parse(compilation.compiler, lexer, error, error_size)) goto done;
 
-    module->jit = hccJitNewFor(module->compiler, backend, 0, 1);
-    if (!module->jit) {
+    HccJit *jit = hccJitNewFor(compilation.compiler, backend, 0, 1);
+    compilation.jit = jit;
+    if (!jit) {
         snprintf(error, error_size, "HolyC JIT initialization failed");
-        goto failed;
+        goto done;
     }
-    hccJitDefineSymbol(module->jit, "ChaplainCallback", callback);
-    if (hccJitCompileChunk(module->jit, NULL) == 0) {
-        *entry = hccJitLookup(module->jit, "ChaplainEntry");
+    if (callback) hccJitDefineSymbol(jit, "ChaplainCallback", callback);
+    void *result = NULL;
+    if (hccJitCompileChunk(jit, NULL) == 0) {
+        result = hccJitLookup(jit, "ChaplainEntry");
     }
-    if (*entry) return module;
-    snprintf(error, error_size, "HolyC JIT failed or ChaplainEntry was not defined");
+    if (!result) {
+        snprintf(error, error_size, "HolyC JIT failed or ChaplainEntry was not defined");
+        goto done;
+    }
+    module = detach_module(jit, error, error_size);
+    if (module) *entry = result;
 
-failed:
-    chaplain_holyc_free(module);
-    return NULL;
+done:
+    discard_compilation(&compilation);
+    return module;
 }

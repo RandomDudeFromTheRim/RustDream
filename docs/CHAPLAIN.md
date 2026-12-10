@@ -4,7 +4,7 @@ Chaplain is a proposed optional JIT for RustDream. It would load the same DMB an
 
 ## Stage 0 embedding proof
 
-The standalone harness builds a compiler-only, pinned `holyc-lang` library and calls it from Rust. Native Windows x64 and Linux AArch64 passed in-process source compilation, single-precision arithmetic, calls in both directions with scalar and stack arguments, diagnostic recovery, rejection of an unregistered symbol, and executable memory release. Linux x64 execution remains to be verified. No DMB procedure runs through the harness.
+The standalone harness builds a compiler-only, pinned `holyc-lang` library and calls it from Rust. Native Windows x64, Linux x64 and Linux AArch64 passed in-process source compilation, single-precision arithmetic, calls in both directions with scalar and stack arguments, diagnostic recovery, rejection of an unregistered symbol, and executable memory release. [Hosted Linux results](https://github.com/RandomDudeFromTheRim/RustDream/actions/runs/48651753856)
 
 From the RustDream checkout, run the following with Git, Python and a Rust 2024 compiler. On Windows the harness was built with Zig 0.15.2 and Rust 1.99.1 MSVC. Linux also requires a C compiler and linker.
 
@@ -18,7 +18,7 @@ python3 tools/chaplain/stage0.py
 
 The harness fetches only the pinned Git revision, builds under `target/chaplain-stage0`, and saves C build diagnostics to `compiler.log` in that directory. It preserves the [upstream BSD-2-Clause notice](../tools/chaplain/holyc-lang.COPYING) in `compiler-src/COPYING`. The repository carries the integration patch and tests.
 
-The Windows shim is a Win64 C DLL. Rust uses `extern "sysv64"` both to enter generated x64 code and for the callback, matching the upstream emitter without substituting Win64 register assignments. Linux uses native SysV x64 or AAPCS64. The generated code is limited to one live module, with a 1 MiB executable mapping limit. The embedded compiler exposes only registered host symbols. Windows publishes RW memory as RX and flushes the instruction cache. Linux uses the upstream RW-to-RX path and cache synchronization. The test verifies page permissions before entry and release after dropping the module using `VirtualQuery` or `/proc/self/maps`.
+The Windows shim is a Win64 C DLL. Rust uses `extern "sysv64"` both to enter generated x64 code and for the callback, matching the upstream emitter without substituting Win64 register assignments. Linux uses native SysV x64 or AAPCS64. The backend serializes compilation, discards compiler arenas after each compile, and keeps code and relocated data in independently owned modules. The limits are 1 MiB per executable mapping, 64 live modules and 8 MiB of published code and data. The embedded compiler exposes only registered host symbols. Windows publishes RW memory as RX and flushes the instruction cache. Linux uses the upstream RW-to-RX path and cache synchronization. The test checks page permissions, freeing code, keeping older code callable through another compilation, and reusing a freed slot after the module limit is reached.
 
 ### HolyC candidates
 
@@ -48,7 +48,7 @@ The supplied `dmeow-source.zip` is a design reference. Its MPL-2.0 `crates/dmeow
 
 ### Remaining embedding questions
 
-The harness feeds trusted, generated source. It checks common lexer/parser recovery and unresolved symbol handling. Backend assertions and out-of-memory paths in the upstream compiler still need an audit. Reusing the compiler required fixing a register-pool lifetime bug. The x64 and AArch64 register pools now keep process-lifetime register strings across arena resets. Runtime integration also requires validating stack walking and unwind behavior on Windows and separating compiler-arena lifetimes from multiple independently reclaimable code handles. Windows ARM64 is a separate ABI and platform check.
+The harness feeds trusted, generated source. It checks common lexer/parser recovery and unresolved symbol handling. Backend assertions and out-of-memory paths in the upstream compiler still need an audit. Reusing the compiler required keeping register names alive across arena resets and clearing cached inliner AST references before dropping their arenas. Runtime integration also requires validating stack walking and unwind behavior on Windows. Windows ARM64 is a separate ABI and platform check.
 
 ## Runtime integration after Stage 0
 

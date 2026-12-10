@@ -140,24 +140,28 @@ diff --git a/src/jit-common.c b/src/jit-common.c
 +#ifndef CHAPLAIN_EMBED
 @@ -4,0 +6 @@
 +#endif
-@@ -671,0 +674 @@
+@@ -475,0 +478,3 @@
++#ifdef CHAPLAIN_EMBED
++    if (sz > (1u << 20) - 64) return -1;
++#endif
+@@ -671,0 +677 @@
 +#ifndef CHAPLAIN_EMBED
-@@ -812,0 +816,2 @@
+@@ -812,0 +819,2 @@
 +
 +#endif
-@@ -861,0 +867 @@
+@@ -861,0 +870 @@
 +#ifndef CHAPLAIN_EMBED
-@@ -865,0 +872,3 @@
+@@ -865,0 +875,3 @@
 +#else
 +    (void)load_host_libs;
 +#endif
-@@ -886,0 +896 @@
+@@ -886,0 +899 @@
 +#ifndef CHAPLAIN_EMBED
-@@ -887,0 +898 @@
+@@ -887,0 +901 @@
 +#endif
-@@ -1111,0 +1123 @@
+@@ -1111,0 +1126 @@
 +#ifndef CHAPLAIN_EMBED
-@@ -1113,0 +1126 @@
+@@ -1113,0 +1129 @@
 +#endif
 diff --git a/src/lexer.c b/src/lexer.c
 --- a/src/lexer.c

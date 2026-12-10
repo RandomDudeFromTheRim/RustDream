@@ -210,6 +210,7 @@ fn numeric_case() {
 
 fn main() {
     numeric_case();
+    let active = Module::compile(SOURCE).expect("first live module");
     let error = Module::compile(c"F32 ChaplainEntry() { return F32; }").unwrap_err();
     assert!(error.contains("Unexpected keyword: F32"), "{error}");
     println!("invalid source diagnostic: {error}");
@@ -222,7 +223,18 @@ fn main() {
     .unwrap_err();
     assert!(error.contains("HolyC JIT failed"), "{error}");
     numeric_case();
+    // SAFETY: active was compiled from SOURCE, with the expected ABI.
+    let mut counter = 0;
+    assert_eq!(unsafe { active.run(&mut counter, 42.0) }, 1.0);
+    assert_eq!(counter, 1);
+    drop(active);
+
+    let mut modules: Vec<_> = (0..64).map(|_| Module::compile(SOURCE).unwrap()).collect();
+    let error = Module::compile(SOURCE).unwrap_err();
+    assert!(error.contains("module count limit"), "{error}");
+    modules.pop();
+    modules.push(Module::compile(SOURCE).expect("released module made room"));
     println!(
-        "HolyC generated in process, called Rust, recovered from an invalid compile, and released native code"
+        "HolyC code survived another compile, recovered from invalid source, and released native mappings"
     );
 }
