@@ -816,7 +816,19 @@ impl<'a> Vm<'a> {
         let cur_proc = self.cur_proc.get();
         let predecoded = fast.then(|| self.predecode.instructions(self, cur_proc, words)).flatten();
         let field_sites = fast.then(|| self.field_sites.get(self, cur_proc, words)).flatten();
+        let mut deletion_epoch = 0;
         while pc < words.len() {
+            if deletion_epoch != self.world.deletion_epoch.get() {
+                let epoch = self.world.deletion_epoch.get();
+                let delta = epoch - deletion_epoch;
+                let events = self.world.deletion_events.borrow();
+                let ids: Vec<_> = if delta <= events.len() as u64 && (!f.iters.is_empty() || !f.saved_iters.is_empty()) {
+                    events.iter().rev().take(delta as usize).copied().collect()
+                } else { Vec::new() };
+                let targets = (delta <= events.len() as u64).then_some(ids.as_slice());
+                self.erase_frame_references(f, stack, targets);
+                deletion_epoch = epoch;
+            }
             budget += 1;
             if capture && budget % 128 == 0 {
                 crate::profiler::checkpoint(&self.call_stack);

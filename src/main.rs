@@ -4003,6 +4003,8 @@ fn run_world(host: &mut ReloadHost) {
         pixel_fields: runtime::PixelFieldIds::from_strings(&strings),
         next_object_creation: Cell::new(next_created),
         filter_epoch: Cell::new(next_filter_epoch()),
+        deletion_epoch: Cell::new(0),
+        deletion_events: RefCell::new(std::collections::VecDeque::new()),
         ticker: runtime::TickerWorld {
             loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
             cpu_id: strings.iter().position(|s| s == "cpu").map_or(u32::MAX, |i| i as u32),

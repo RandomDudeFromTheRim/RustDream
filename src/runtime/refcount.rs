@@ -397,6 +397,7 @@ fn watch_log(id: u32, action: &str, count: u32) {
 mod counters;
 #[derive(Default)]
 pub(crate) struct RefCounts {
+    pub(super) holders: super::reference_index::Holders,
     objects: counters::Counters,
     lists: counters::Counters,
     /// Typed appearance edges do not participate in datum/list collapse.
@@ -581,7 +582,10 @@ impl RefCounts {
         }
         let count = count.unwrap_or(0);
         if value.tag == 0x29 { watch_log(value.data, "remove", count); }
-        if count == 0 { self.queue(value.tag, value.data, current_frame()); }
+        if count == 0 {
+            self.holders.forget(value);
+            self.queue(value.tag, value.data, current_frame());
+        }
     }
 
     pub(crate) fn object(&self, id: u32) -> u32 { self.objects.get(id) }
@@ -693,6 +697,7 @@ impl RefCounts {
     }
 
     fn forget_dead_list(&mut self, id: u32) {
+        self.holders.forget(Val { tag: 0x28, data: id });
         self.forget_native_retain(Val { tag: 0x28, data: id });
         self.pinned.remove(&id);
         if let Some(owner) = self.view_owners.remove(&id) {
@@ -830,6 +835,9 @@ fn track_replace_at(field: Option<(u32, u32)>, old: Option<Val>, new: Option<Val
                 && !field.is_some_and(|(owner, field)| counts.is_builtin_view_field(owner, field, new))
             {
                 counts.add(new);
+                if let Some((owner, _)) = field {
+                    counts.holders.remember(new, super::reference_index::Holder::Object(owner));
+                }
             }
         } else if track_debug() && TRACK_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
             eprintln!("[refcount-track] dropped update: counter table already borrowed");
@@ -839,6 +847,26 @@ fn track_replace_at(field: Option<(u32, u32)>, old: Option<Val>, new: Option<Val
 
 pub(crate) fn track_add(value: Val) {
     track_replace(None, Some(value));
+}
+
+pub(crate) fn track_list_add(id: u32, value: Val) {
+    if !is_tracked_val(Some(value)) { return; }
+    ACTIVE_COUNTS.with(|active| {
+        let Some(counts) = *active.borrow() else { return };
+        // SAFETY: the active world owns the table and all VM writes run on its thread.
+        let mut counts = unsafe { &*counts }.borrow_mut();
+        counts.add(value);
+        counts.holders.remember(value, super::reference_index::Holder::List(id));
+    });
+}
+
+pub(crate) fn remember_list_value(id: u32, value: Val) {
+    if !matches!(value.tag, 0x28 | 0x29) { return; }
+    ACTIVE_COUNTS.with(|active| {
+        let Some(counts) = *active.borrow() else { return };
+        // SAFETY: this is metadata only; it neither owns values nor reenters DM.
+        unsafe { &*counts }.borrow_mut().holders.remember(value, super::reference_index::Holder::List(id));
+    });
 }
 
 pub(crate) fn track_remove(value: Val) {
@@ -1159,6 +1187,10 @@ pub(crate) struct IteratorRoots {
 }
 
 impl IteratorRoots {
+    pub(crate) fn contains_object(&self, id: u32) -> bool {
+        id >= self.min_obj && id <= self.max_obj && self.objects.contains(&id)
+    }
+
     pub(crate) fn new(items: &[Val]) -> Self {
         let mut objects = super::lists::FastHashSet::default();
         let mut lists = Vec::new();

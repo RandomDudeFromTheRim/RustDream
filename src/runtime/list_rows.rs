@@ -90,6 +90,7 @@ impl Block {
 
 #[derive(Default)]
 pub(crate) struct ListRows {
+    unindexed: std::collections::HashSet<usize>,
     len: usize,
     direct: Vec<Option<Vec<Val>>>,
     direct_used: usize,
@@ -100,6 +101,19 @@ pub(crate) struct ListRows {
 }
 
 impl ListRows {
+    pub(crate) fn clear_unindexed(&mut self) { self.unindexed.clear(); }
+
+    pub(crate) fn unindexed_values(&mut self) -> Vec<(u32, Val)> {
+        let ids = std::mem::take(&mut self.unindexed);
+        let mut values = Vec::new();
+        for id in ids {
+            if let Some(row) = self.get(id) {
+                values.extend(row.iter().copied().filter(|v| matches!(v.tag, 0x28 | 0x29)).map(|v| (id as u32, v)));
+            }
+        }
+        values
+    }
+
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len
@@ -112,6 +126,11 @@ impl ListRows {
     }
 
     pub(crate) fn push(&mut self, items: Vec<Val>) -> usize {
+        if !items.is_empty() { self.unindexed.insert(self.len); }
+        self.push_counted(items)
+    }
+
+    pub(crate) fn push_counted(&mut self, items: Vec<Val>) -> usize {
         let id = self.len;
         self.len += 1;
         if items.is_empty() {
@@ -163,6 +182,11 @@ impl ListRows {
     }
 
     pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut Vec<Val>> {
+        if id < self.len { self.unindexed.insert(id); }
+        self.get_mut_counted(id)
+    }
+
+    pub(crate) fn get_mut_counted(&mut self, id: usize) -> Option<&mut Vec<Val>> {
         if id >= self.len {
             return None;
         }
@@ -193,6 +217,7 @@ impl ListRows {
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<Vec<Val>> {
+        self.unindexed.remove(&id);
         if id >= self.len {
             return None;
         }

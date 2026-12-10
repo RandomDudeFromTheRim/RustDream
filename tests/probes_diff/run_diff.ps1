@@ -84,6 +84,9 @@ $driverLimited = @{
     'controlflow' = @('tr1', 'tr3')
 }
 $seqSpecs = @{
+    'deleteholders' = @{
+        't9' = @('dh_start', 'dh_tick', 'dh_tick', 'dh_tick', 'dh_tick', 't9')
+    }
     'scratchroots' = @{
         't9' = @('scratch_sleep_start', 'scratch_sleep_tick', 'scratch_sleep_tick', 't9')
         't10' = @('scratch_sleep_again', 'scratch_sleep_tick', 'scratch_sleep_tick', 'scratch_sleep_tick', 't10')

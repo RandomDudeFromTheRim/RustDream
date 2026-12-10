@@ -277,6 +277,8 @@ pub(crate) struct WorldState {
     pub(crate) next_object_creation: Cell<u32>,
     /// Distinguishes worlds that reuse object and list ids in one process.
     pub(crate) filter_epoch: Cell<u64>,
+    pub(crate) deletion_epoch: Cell<u64>,
+    pub(crate) deletion_events: RefCell<std::collections::VecDeque<u32>>,
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
@@ -3661,6 +3663,8 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         pixel_fields: PixelFieldIds::from_strings(&strings),
         next_object_creation: Cell::new(1),
         filter_epoch: Cell::new(1),
+        deletion_epoch: Cell::new(0),
+        deletion_events: RefCell::new(std::collections::VecDeque::new()),
         dir_set: super::appearance::DirSet::new(u32::MAX, &class_paths, &class_parents),
         dead_lists: RefCell::new(super::id_pages::IdBits::for_heap()),
         assoc_only: RefCell::new(super::id_pages::IdBits::for_heap()),
