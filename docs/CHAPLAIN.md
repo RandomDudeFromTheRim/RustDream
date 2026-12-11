@@ -128,6 +128,8 @@ An interpreter-only profile ranked return-slot assignment as the first blocker f
 
 Return-slot support raised admission on the same /tg/station boot to 24 of 1,595 candidates, from 16 before these coverage changes. That run made 7,998 native entries, committed 2,936 numeric return-slot updates, compiled in 18.12 ms and held 96 KiB of executable mappings. Time inside generated code was 3.10 ms. The remaining first blockers were led by text constants, cached member access and method calls. The boot completed with zero runtime errors. The coverage counts do not establish a /tg/station speedup.
 
+In the final interpreter profile, 59 of the top 128 bodies still hit the size cap and accounted for 22.92 seconds of exclusive work. Among bodies within the cap, the highest attributed costs came from icon creation (1.09 s), a cached-field increment in world resizing (0.72 s), list creation (0.54 s), typepath constants (0.51 s), and an atom-kind predicate (0.43 s). Those times cover whole procedures. The next coverage work needs to account for tagged values, allocations, and ownership during interpreter hand-back.
+
 ### Further coverage and performance checks
 
 1. **Extend numeric coverage.** Keep explicit opcode semantics and whole-procedure eligibility. `predecode.rs` holds records at every bytecode word, including operand words, so its `Raw` entries cannot establish instruction boundaries. Extend the finite numeric subset only with targeted tests for unset locals, coercions, signed zero, NaN and infinity, and the original interpreter errors. Preserve per-operation `F32` rounding without reassociation or implicit fused operations.
