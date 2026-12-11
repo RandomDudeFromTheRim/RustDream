@@ -28,12 +28,18 @@ def percentile(samples, ratio):
 
 
 def run_boot(options, enabled):
+    if psutil.virtual_memory().available < (options.memory_mib + 768) * MIB:
+        raise SystemExit("Insufficient available memory for another isolated boot")
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(("RUSTYOND_", "DM_DEBUG_"))}
     env["RUSTYOND_SLOW_TICK_MS"] = "1"
+    if options.profile_only:
+        env["RUSTYOND_PROFILE_PROCS"] = "1"
+        env["RUSTYOND_CHAPLAIN_PROFILE"] = "1"
     if enabled:
         env["RUSTYOND_CHAPLAIN"] = str(options.library)
-        env["RUSTYOND_CHAPLAIN_STATS"] = "1"
+        if not options.timing_only:
+            env["RUSTYOND_CHAPLAIN_STATS"] = "1"
     command = [options.runtime, options.world, "--auto", "--boot", "--quiet",
                "--until-mc", str(options.tick_limit)]
     with tempfile.TemporaryDirectory(prefix="chaplain-boot-") as directory:
@@ -74,10 +80,21 @@ def run_boot(options, enabled):
         status = timed_out[0] if timed_out else f"return code {process.returncode}"
         raise SystemExit(f"Boot did not reach MC initialization ({status})")
     jit = re.search(r"^\[chaplain\] (compiled=\d+(?: [a-z_]+=\d+)+)$", output, re.MULTILINE)
-    if enabled and not jit:
+    if enabled and not options.timing_only and not jit:
         raise SystemExit("Chaplain did not publish statistics for the completed boot")
+    if enabled and options.timing_only and re.search(r"^\[chaplain\]", output, re.MULTILINE):
+        raise SystemExit("Chaplain reported a backend error during the timing-only boot")
     jit_stats = dict((key, int(value)) for key, value in
                      (pair.split("=") for pair in jit[1].split())) if jit else {}
+    reasons = re.search(r"^\[chaplain-reasons\] (\{.*\})$", output, re.MULTILINE)
+    if reasons:
+        jit_stats["reasons"] = json.loads(reasons[1])
+    profile = re.search(r"^\[chaplain-profile\] (\{.*\})$", output, re.MULTILINE)
+    if options.profile_only:
+        if not profile:
+            raise SystemExit("The interpreter did not publish an eligibility profile")
+        print(json.dumps(json.loads(profile[1]), indent=2), flush=True)
+        return {}
     ticks = [json.loads(row)["active_us"]
              for row in re.findall(r"^\[slow-tick\] (\{.*\})$", output, re.MULTILINE)]
     result = {
@@ -94,17 +111,25 @@ def run_boot(options, enabled):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
-    parser.add_argument("--library", required=True, type=Path)
+    parser.add_argument("--library", type=Path)
     parser.add_argument("--seed", required=True, type=Path,
                         help="read-only input folder with DMB, RSC and offline config")
     parser.add_argument("--world", default="tgstation.dmb", help="DMB filename under the seed folder")
     parser.add_argument("--pairs", type=int, default=3)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profile-only", action="store_true",
+                      help="rank eligibility blockers in one proc-profiled interpreter boot")
+    mode.add_argument("--timing-only", action="store_true",
+                      help="compare boots without Chaplain statistics or diagnostic timers")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--tick-limit", type=int, default=5000)
     parser.add_argument("--memory-mib", type=int, default=4096)
     options = parser.parse_args()
     options.runtime = options.runtime.resolve(strict=True)
-    options.library = options.library.resolve(strict=True)
+    if not options.profile_only:
+        if options.library is None:
+            parser.error("--library is required for paired boots")
+        options.library = options.library.resolve(strict=True)
     options.seed = options.seed.resolve(strict=True)
     if Path(options.world).name != options.world or not (options.seed / options.world).is_file():
         parser.error("--world must identify a DMB filename directly under --seed")
@@ -112,10 +137,11 @@ def main():
         parser.error("benchmark limits must be positive")
     runs = {True: [], False: []}
     with machine_slot.acquire("tgboot", None):
+        if options.profile_only:
+            run_boot(options, enabled=False)
+            return
         for pair in range(options.pairs):
             for enabled in (bool(pair % 2), not bool(pair % 2)):
-                if psutil.virtual_memory().available < (options.memory_mib + 768) * MIB:
-                    raise SystemExit("Insufficient available memory for another isolated boot")
                 runs[enabled].append(run_boot(options, enabled)["wall_s"])
     print(json.dumps({"median_interpreter_wall_s": statistics.median(runs[False]),
                       "median_chaplain_wall_s": statistics.median(runs[True])}))

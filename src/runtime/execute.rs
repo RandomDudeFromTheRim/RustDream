@@ -418,6 +418,7 @@ impl<'a> Vm<'a> {
         });
         let self_total: f64 = self_rows.iter().map(|row| row.2).sum();
         self_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        super::jit::profile_interpreter(self, &self_rows);
         let mut op_rows: Vec<(u32, u64, f64)> = OPCODE_PROFILE.with(|profile| {
             profile.borrow_mut().drain()
                 .map(|(op, (calls, us))| (op, calls, us))

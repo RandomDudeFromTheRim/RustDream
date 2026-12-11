@@ -92,6 +92,16 @@ The Windows x64 release at `1504dbf` completed three boot pairs of an unmodified
 
 Each Chaplain boot compiled 16 procedures, rejected 1,579 candidates and recorded 3,944 native entries. No candidate hit the compile limit. The compiled procedures occupied 64 KiB of RX mappings. Median total compile time was 9.84 ms, peak single-compile time was 1.25 ms, and median time inside generated code was 1.21 ms. Each boot recorded 1,206 native field reads and 2,216 field guard exits. These boots gave mixed paired timings and cover startup with zero clients. Chaplain stays opt-in pending representative round measurements.
 
+### Diagnose coverage
+
+The `[chaplain-reasons]` record breaks down promotion rejections and field exits. It records the first eligibility blocker per rejected body, up to 64 distinct reason buckets with a separate overflow count. Field exits distinguish receiver state, special fields and receiver types, invalidation, and the returned value's type and finiteness. Counts refer to actual attempts within enabled executions.
+
+Use `bench.py --profile-only` for a separate, interpreter-only boot. It uses the exclusive procedure profiler and runs the same eligibility analysis after execution for the 128 most expensive procedures. The report ranks blocker families by the summed interpreted self time of those procedures and reports their executed segment counts. The first blocker identifies where lowering stopped. The attributed time covers the procedure's entire measured self work, including any built-in work, so it cannot estimate the time spent in that individual opcode or the speedup from adding it. Bodies that exceed the validation size cap are visible in this profile even when live promotion bypasses them.
+
+Use paired runs with `--timing-only` for wall measurements with Chaplain's diagnostic timers and reporting disabled. Collect promotion and exit counts in separate runs from the same seed.
+
+A diagnostic rerun on the same /tg/station DMB reproduced 16 compilations and 1,579 rejections. It recorded 1,206 successful field reads and 2,218 field exits, two more exits than the earlier runs. Of those exits, 1,349 returned a nonnumeric value and 869 returned null. The interpreter profile put the size cap first for 59 of the 128 analyzed bodies, representing 22.88 seconds of measured self time. The largest of those bodies uses map block creation, reference iteration, list updates and calls. Within the size cap, `IsNull` (`0x9e`) was the highest-ranked first blocker, accounting for 13 procedures and 1.12 seconds of their self time. It was also the first blocker for 257 live promotion candidates.
+
 ### Later stages
 
 1. **Extend numeric coverage.** Keep explicit opcode semantics and whole-procedure eligibility. `predecode.rs` holds records at every bytecode word, including operand words, so its `Raw` entries cannot establish instruction boundaries. Extend the finite numeric subset only with targeted tests for unset locals, coercions, signed zero, NaN and infinity, and the original interpreter errors. Preserve per-operation `F32` rounding without reassociation or implicit fused operations.

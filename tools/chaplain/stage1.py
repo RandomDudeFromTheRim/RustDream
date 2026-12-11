@@ -1,6 +1,7 @@
 """Verify native execution and interpreter exits for the compiled numeric DMB fixture."""
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -33,7 +34,15 @@ def execution_stats(result):
     stats = re.search(r"^\[chaplain\] (compiled=\d+(?: [a-z_]+=\d+)+)$", result.stderr, re.MULTILINE)
     if stats is None:
         raise SystemExit(f"Chaplain did not report execution statistics\n{result.stderr[-1600:]}")
-    return {name: int(value) for name, value in (pair.split("=") for pair in stats[1].split())}
+    counters = {name: int(value) for name, value in (pair.split("=") for pair in stats[1].split())}
+    reasons = re.search(r"^\[chaplain-reasons\] (\{.*\})$", result.stderr, re.MULTILINE)
+    if reasons is None:
+        raise SystemExit("Chaplain did not report eligibility and exit reasons")
+    breakdown = json.loads(reasons[1])
+    if (sum(breakdown["field_exits"].values()) != counters["field_guards"]
+            or sum(breakdown["rejections"].values()) + breakdown["other_rejections"] != counters["rejected"]):
+        raise SystemExit(f"Chaplain reasons do not reconcile with aggregate counters: {breakdown}")
+    return counters
 
 
 def verify_scheduler(runtime, dmb, baseline, enabled):

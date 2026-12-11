@@ -74,6 +74,32 @@ enum Access {
     Generic,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NumericFieldExit {
+    MissingSite,
+    Invalidated,
+    ReceiverMode,
+    NullReceiver,
+    ReceiverTag,
+    DeadReceiver,
+    SpecialReceiver,
+    SpecialField,
+    BorrowConflict,
+    NullValue,
+    NonnumericValue,
+    NonfiniteValue,
+    Panic,
+}
+
+impl NumericFieldExit {
+    pub(super) const ALL: [Self; 13] = [
+        Self::MissingSite, Self::Invalidated, Self::ReceiverMode, Self::NullReceiver,
+        Self::ReceiverTag, Self::DeadReceiver, Self::SpecialReceiver, Self::SpecialField,
+        Self::BorrowConflict, Self::NullValue, Self::NonnumericValue, Self::NonfiniteValue,
+        Self::Panic,
+    ];
+}
+
 impl Procedures {
     pub(super) fn get(&self, vm: &Vm<'_>, index: usize, words: &[u32]) -> Option<&FieldSites> {
         if !self.enabled {
@@ -345,25 +371,41 @@ impl FieldSite {
         fields.get_hint(self.field, &self.position).or(default).unwrap_or_else(Val::null)
     }
 
-    pub(super) fn numeric_read(&self, vm: &Vm<'_>, f: &Frame, cache: Val) -> Option<(f32, Val)> {
+    pub(super) fn numeric_read(&self, vm: &Vm<'_>, f: &Frame, cache: Val) -> Result<(f32, Val), NumericFieldExit> {
+        use NumericFieldExit::*;
         // A transition from an owned cache value can synchronously release it.
         // Only a null cache or the already-rooted src can be changed by this helper.
         let receiver = match self.receiver {
             Receiver::Implicit => cache,
             Receiver::Slot(Slot::Src) if cache == Val::null() || cache == f.src => f.src,
-            _ => return None,
+            _ => return Err(ReceiverMode),
         };
-        if receiver.tag != 0x29 {
-            return None;
+        if receiver == Val::null() {
+            return Err(NullReceiver);
         }
-        let objects = f.objects.try_borrow().ok()?;
-        let slot = objects.get(receiver.data as usize)?;
-        let Access::Ordinary { default, .. } = self.class_access(vm, receiver, slot.class_id)? else {
-            return None;
+        if receiver.tag != 0x29 {
+            return Err(ReceiverTag);
+        }
+        let objects = f.objects.try_borrow().map_err(|_| BorrowConflict)?;
+        let slot = objects.get(receiver.data as usize).ok_or(DeadReceiver)?;
+        if slot.class_id == DELETED_CLASS {
+            return Err(DeadReceiver);
+        }
+        let Access::Ordinary { default, .. } = self.class_access(vm, receiver, slot.class_id).ok_or(SpecialReceiver)? else {
+            return Err(SpecialField);
         };
         let value = self.ordinary_value(&slot.fields, default);
+        if value == Val::null() {
+            return Err(NullValue);
+        }
+        if value.tag != 0x2a {
+            return Err(NonnumericValue);
+        }
         let number = value.as_f32();
-        (value.tag == 0x2a && number.is_finite()).then_some((number, receiver))
+        if !number.is_finite() {
+            return Err(NonfiniteValue);
+        }
+        Ok((number, receiver))
     }
 
     pub(super) fn write(

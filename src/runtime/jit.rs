@@ -1,14 +1,14 @@
 //! Chaplain compiles scalar procedures whose effects can be handed back to the VM.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt::Write;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::time::Instant;
 
-use super::field_sites::FieldSites;
+use super::field_sites::{FieldSites, NumericFieldExit};
 use super::predecode::Slot;
 use super::state::{Frame, Outcome, Val, Vm, WORLD_CONTENTS, decode_value_val};
 
@@ -148,6 +148,7 @@ struct Stats {
     loop_promotions: Cell<u64>,
     field_reads: Cell<u64>,
     field_guards: Cell<u64>,
+    field_exits: [Cell<u64>; NumericFieldExit::ALL.len()],
     list_reads: Cell<u64>,
     list_guards: Cell<u64>,
     call_handoffs: Cell<u64>,
@@ -158,6 +159,28 @@ struct Stats {
     compile_peak_ns: Cell<u64>,
     native_ns: Cell<u64>,
     code_bytes: Cell<u64>,
+    rejections: RefCell<BTreeMap<Rejection, u64>>,
+    other_rejections: Cell<u64>,
+}
+
+impl Stats {
+    fn rejection(&self, reason: Rejection, log: bool) {
+        self.rejected.set(self.rejected.get() + 1);
+        if !log {
+            return;
+        }
+        let mut reasons = self.rejections.borrow_mut();
+        if reasons.len() < 64 || reasons.contains_key(&reason) {
+            *reasons.entry(reason).or_default() += 1;
+        } else {
+            self.other_rejections.set(self.other_rejections.get() + 1);
+        }
+    }
+
+    fn field_exit(&self, reason: NumericFieldExit) {
+        let count = &self.field_exits[reason as usize];
+        count.set(count.get().saturating_add(1));
+    }
 }
 
 fn record_elapsed(start: Option<Instant>, total: &Cell<u64>) -> u64 {
@@ -185,13 +208,14 @@ struct RuntimeInputs<'call, 'dmb> {
 }
 
 impl RuntimeInputs<'_, '_> {
-    fn numeric_field(&self, pc: usize) -> Option<f32> {
-        let (number, cache) =
-            self.fields?
-                .at(self.words, pc)?
-                .numeric_read(self.vm, self.frame, self.cache.get())?;
+    fn numeric_field(&self, pc: usize) -> Result<f32, NumericFieldExit> {
+        let (number, cache) = self
+            .fields
+            .and_then(|sites| sites.at(self.words, pc))
+            .ok_or(NumericFieldExit::MissingSite)?
+            .numeric_read(self.vm, self.frame, self.cache.get())?;
         self.cache.set(cache);
-        Some(number)
+        Ok(number)
     }
 
     fn numeric_list_item(&self, argument: usize, index: f32) -> Option<f32> {
@@ -246,19 +270,25 @@ unsafe fn scalar_result(context: *const c_void, site: u32, index: f32, result: *
     let Some(helper) = inputs.helpers.get(site as usize) else {
         return 0;
     };
-    let (reads, guards) = match helper {
-        Helper::Field(_) => (&inputs.stats.field_reads, &inputs.stats.field_guards),
-        Helper::ListArgument(_) => (&inputs.stats.list_reads, &inputs.stats.list_guards),
-    };
+    let field = matches!(helper, Helper::Field(_));
     let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if inputs.vm.world.deletion_epoch.get() != inputs.deletion_epoch {
-            return None;
+            return Err(NumericFieldExit::Invalidated);
         }
         match *helper {
-            Helper::Field(pc) => inputs.numeric_field(pc),
-            Helper::ListArgument(argument) => inputs.numeric_list_item(argument, index),
+            Helper::Field(pc) => inputs.numeric_field(pc).map(Some),
+            Helper::ListArgument(argument) => Ok(inputs.numeric_list_item(argument, index)),
         }
-    }));
+    }))
+    .unwrap_or(Err(NumericFieldExit::Panic));
+    let (reads, guards) = if field {
+        if let Err(reason) = value {
+            inputs.stats.field_exit(reason);
+        }
+        (&inputs.stats.field_reads, &inputs.stats.field_guards)
+    } else {
+        (&inputs.stats.list_reads, &inputs.stats.list_guards)
+    };
     if let Ok(Some(value)) = value {
         unsafe { result.write(value) };
         reads.set(reads.get().saturating_add(1));
@@ -384,6 +414,30 @@ impl Drop for Chaplain {
                 self.stats.compile_peak_ns.get(),
                 self.stats.native_ns.get(),
                 self.stats.code_bytes.get()
+            );
+            let fields: BTreeMap<_, _> = NumericFieldExit::ALL
+                .into_iter()
+                .map(|reason| {
+                    (
+                        format!("{reason:?}"),
+                        self.stats.field_exits[reason as usize].get(),
+                    )
+                })
+                .filter(|(_, count)| *count != 0)
+                .collect();
+            let rejections: BTreeMap<_, _> = self
+                .stats
+                .rejections
+                .get_mut()
+                .iter()
+                .map(|(&reason, &count)| (reason.label(), count))
+                .collect();
+            eprintln!(
+                "[chaplain-reasons] {}",
+                serde_json::json!({
+                    "field_exits": fields, "rejections": rejections,
+                    "other_rejections": self.stats.other_rejections.get()
+                })
             );
         }
     }
@@ -610,9 +664,12 @@ impl Chaplain {
         let start = self.log.then(Instant::now);
         let program = Program::lower(words);
         record_elapsed(start, &self.stats.lower_ns);
-        let Some(program) = program else {
-            self.stats.rejected.set(self.stats.rejected.get() + 1);
-            return None;
+        let program = match program {
+            Ok(program) => program,
+            Err(reason) => {
+                self.stats.rejection(reason, self.log);
+                return None;
+            }
         };
         cache.compile_attempts += 1;
         let start = self.log.then(Instant::now);
@@ -640,11 +697,89 @@ impl Chaplain {
                 if self.log {
                     eprintln!("[chaplain] procedure {proc} compile failed: {error}");
                 }
-                self.stats.rejected.set(self.stats.rejected.get() + 1);
+                self.stats.rejection(Rejection::Compiler, self.log);
                 None
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Rejection {
+    Size,
+    Opcode(u32),
+    Operand { opcode: u32, mode: Option<u32> },
+    ConstantTag(u8),
+    NonfiniteConstant,
+    InvalidTarget,
+    StackShape,
+    UninitializedLocal,
+    NoScalarWork,
+    UncheckedCycle,
+    Compiler,
+}
+
+impl Rejection {
+    fn label(self) -> String {
+        match self {
+            Self::Opcode(op) => format!("Opcode(0x{op:x})"),
+            Self::Operand {
+                opcode,
+                mode: Some(mode),
+            } => format!("Operand(0x{opcode:x},0x{mode:x})"),
+            Self::Operand { opcode, mode: None } => format!("Truncated(0x{opcode:x})"),
+            Self::ConstantTag(tag) => format!("ConstantTag(0x{tag:x})"),
+            _ => format!("{self:?}"),
+        }
+    }
+}
+
+// The proc profiler supplies exclusive VM time, ordered by cost. Analyze only this
+// bounded prefix and do it after execution to keep lowering out of measured time.
+pub(super) fn profile_interpreter(vm: &Vm<'_>, rows: &[(usize, u64, f64)]) {
+    if vm.chaplain.backend.is_some() || std::env::var_os("RUSTYOND_CHAPLAIN_PROFILE").is_none() {
+        return;
+    }
+    let mut families = BTreeMap::<String, (u64, u64, f64)>::new();
+    let mut heaviest = Vec::new();
+    for &(proc, calls, us) in rows.iter().take(128) {
+        let Some(words) = vm
+            .procs
+            .get(proc)
+            .and_then(|entry| vm.lists.get(entry.code))
+        else {
+            continue;
+        };
+        let reason = match Program::lower(words) {
+            Ok(_) => "Eligible".to_owned(),
+            Err(reason) => reason.label(),
+        };
+        let family = families.entry(reason.clone()).or_default();
+        family.0 += 1;
+        family.1 += calls;
+        family.2 += us;
+        if heaviest.len() < 20 {
+            heaviest.push(serde_json::json!({
+                "proc": proc, "path": vm.proc_paths.get(proc),
+                "segments": calls, "self_us": us.round() as u64,
+                "words": words.len(), "first_blocker": reason
+            }));
+        }
+    }
+    let mut families: Vec<_> = families.into_iter().collect();
+    families.sort_by(|a, b| b.1.2.total_cmp(&a.1.2).then_with(|| a.0.cmp(&b.0)));
+    let grouped: Vec<_> = families.into_iter().take(20)
+        .map(|(reason, (procedures, segments, us))| serde_json::json!({
+            "first_blocker": reason, "procedures": procedures, "segments": segments, "self_us": us.round() as u64
+        }))
+        .collect();
+    eprintln!(
+        "[chaplain-profile] {}",
+        serde_json::json!({
+            "profiled_procedures": rows.len(), "analyzed_max": 128,
+            "by_first_blocker": grouped, "heaviest_procedures": heaviest
+        })
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -701,7 +836,7 @@ enum IndexOperand {
 
 impl IndexOperand {
     fn decode(words: &[u32], pc: &mut usize) -> Option<Self> {
-        let index = match Op::decode(words, pc)? {
+        let index = match Op::decode(words, pc).ok()? {
             Op::Argument(index) => Self::Argument(index),
             Op::Local(index) => Self::Local(index),
             Op::Constant(value) => Self::Constant(value),
@@ -716,9 +851,13 @@ impl IndexOperand {
 }
 
 impl Op {
-    fn decode(words: &[u32], pc: &mut usize) -> Option<Self> {
-        let word = *words.get(*pc)?;
+    fn decode(words: &[u32], pc: &mut usize) -> Result<Self, Rejection> {
+        let word = *words.get(*pc).ok_or(Rejection::InvalidTarget)?;
         *pc += 1;
+        let operand = Rejection::Operand {
+            opcode: word,
+            mode: words.get(*pc).copied(),
+        };
         let operation = match word {
             0x00 => Self::ReturnDot,
             0x12 => Self::ReturnValue,
@@ -733,21 +872,21 @@ impl Op {
             }
             0x3e..=0x41 => Self::Binary(["+", "-", "*", "/"][(word - 0x3e) as usize]),
             0x30 => {
-                let count = *words.get(*pc)? as usize;
-                words.get(*pc + 1)?;
+                let count = *words.get(*pc).ok_or(operand)? as usize;
+                words.get(*pc + 1).ok_or(operand)?;
                 *pc += 2;
                 Self::GlobalCall(count)
             }
             0x33 if words.get(*pc) == Some(&crate::bytecode::AM_SET_CACHE) => {
                 *pc += 1;
-                if !matches!(Slot::decode(words, pc)?, Slot::Src)
-                    || !matches!(Slot::decode(words, pc)?, Slot::Field(_))
+                if !matches!(Slot::decode(words, pc).ok_or(operand)?, Slot::Src)
+                    || !matches!(Slot::decode(words, pc).ok_or(operand)?, Slot::Field(_))
                 {
-                    return None;
+                    return Err(operand);
                 }
                 Self::Field
             }
-            0x33..=0x35 => match (word, Slot::decode(words, pc)?) {
+            0x33..=0x35 => match (word, Slot::decode(words, pc).ok_or(operand)?) {
                 (0x33, Slot::Arg(index)) if (index as usize) < ARG_COUNT => {
                     Self::Argument(index as usize)
                 }
@@ -761,15 +900,15 @@ impl Op {
                         keep: word == 0x35,
                     }
                 }
-                _ => return None,
+                _ => return Err(operand),
             },
             0x45..=0x48 | 0x62..=0x67 => {
-                let Slot::Local(index) = Slot::decode(words, pc)? else {
-                    return None;
+                let Slot::Local(index) = Slot::decode(words, pc).ok_or(operand)? else {
+                    return Err(operand);
                 };
                 let index = index as usize;
                 if index >= LOCAL_COUNT {
-                    return None;
+                    return Err(operand);
                 }
                 if word <= 0x48 {
                     Self::ModifyLocal {
@@ -796,13 +935,19 @@ impl Op {
             }
             0x60 => {
                 let value = decode_value_val(words, pc);
-                if value.tag != 0x2a || !value.as_f32().is_finite() {
-                    return None;
+                if *pc > words.len() {
+                    return Err(operand);
                 }
-                return (*pc <= words.len()).then_some(Self::Constant(value.as_f32()));
+                if value.tag != 0x2a {
+                    return Err(Rejection::ConstantTag(value.tag));
+                }
+                if !value.as_f32().is_finite() {
+                    return Err(Rejection::NonfiniteConstant);
+                }
+                Self::Constant(value.as_f32())
             }
             0x0f..=0x11 | 0xf8..=0xfa => {
-                let to = *words.get(*pc)? as usize;
+                let to = *words.get(*pc).ok_or(operand)? as usize;
                 let on = match word {
                     0x0f | 0xf8 => None,
                     0x10 | 0xf9 => Some(true),
@@ -816,7 +961,7 @@ impl Op {
                 }
             }
             0x50 | 0x84 | 0x85 | 0xfb => {
-                let value = *words.get(*pc)?;
+                let value = *words.get(*pc).ok_or(operand)?;
                 *pc += 1;
                 match word {
                     0x50 => Self::Constant(value as i32 as f32),
@@ -825,9 +970,9 @@ impl Op {
                     _ => Self::Drop(value as usize),
                 }
             }
-            _ => return None,
+            _ => return Err(Rejection::Opcode(word)),
         };
-        Some(operation)
+        Ok(operation)
     }
 
     fn stack_effect(self) -> (usize, usize) {
@@ -875,9 +1020,9 @@ struct Program {
 }
 
 impl Program {
-    fn lower(words: &[u32]) -> Option<Self> {
+    fn lower(words: &[u32]) -> Result<Self, Rejection> {
         if words.is_empty() || words.len() > MAX_WORDS {
-            return None;
+            return Err(Rejection::Size);
         }
         let mut decoded = vec![None; words.len()];
         let mut pc = 0;
@@ -906,12 +1051,12 @@ impl Program {
         let mut call_entries = Vec::new();
         let mut has_scalar_work = false;
         while let Some(pc) = pending.pop_front() {
-            let Facts { depth, mut written } = facts[pc]?;
-            let (op, next) = decoded[pc]?;
+            let Facts { depth, mut written } = facts[pc].ok_or(Rejection::InvalidTarget)?;
+            let (op, next) = decoded[pc].ok_or(Rejection::InvalidTarget)?;
             let (pops, pushes) = op.stack_effect();
-            let depth = depth.checked_sub(pops)? + pushes;
+            let depth = depth.checked_sub(pops).ok_or(Rejection::StackShape)? + pushes;
             if depth > STACK_COUNT {
-                return None;
+                return Err(Rejection::StackShape);
             }
             match op {
                 Op::Argument(index) => arguments |= 1 << index,
@@ -920,7 +1065,9 @@ impl Program {
                     uses_helpers = true;
                     match index {
                         IndexOperand::Argument(index) => arguments |= 1 << index,
-                        IndexOperand::Local(index) if written & (1 << index) == 0 => return None,
+                        IndexOperand::Local(index) if written & (1 << index) == 0 => {
+                            return Err(Rejection::UninitializedLocal);
+                        }
                         _ => {}
                     }
                 }
@@ -929,7 +1076,7 @@ impl Program {
                 | Op::AdjustLocal { index, .. }
                     if written & (1 << index) == 0 =>
                 {
-                    return None;
+                    return Err(Rejection::UninitializedLocal);
                 }
                 Op::SetLocal { index, .. } => {
                     written |= 1 << index;
@@ -953,11 +1100,14 @@ impl Program {
                     | Op::Jump { checked: true, .. }
             );
             for dest in op.successors(next).into_iter().flatten() {
-                decoded.get(dest)?.as_ref()?;
+                decoded
+                    .get(dest)
+                    .and_then(Option::as_ref)
+                    .ok_or(Rejection::InvalidTarget)?;
                 match &mut facts[dest] {
                     Some(fact) => {
                         if fact.depth != depth {
-                            return None;
+                            return Err(Rejection::StackShape);
                         }
                         let overlap = fact.written & written;
                         if overlap != fact.written {
@@ -972,8 +1122,11 @@ impl Program {
                 }
             }
         }
-        if !has_scalar_work || !loop_paths_are_checked(&decoded, &facts) {
-            return None;
+        if !has_scalar_work {
+            return Err(Rejection::NoScalarWork);
+        }
+        if !loop_paths_are_checked(&decoded, &facts) {
+            return Err(Rejection::UncheckedCycle);
         }
 
         let mut constants = Vec::new();
@@ -1004,8 +1157,8 @@ impl Program {
             }
         }
         source.push_str("}\n");
-        Some(Self {
-            source: CString::new(source).ok()?,
+        Ok(Self {
+            source: CString::new(source).map_err(|_| Rejection::Compiler)?,
             constants,
             arguments,
             locals,
@@ -1226,17 +1379,20 @@ mod tests {
 
     #[test]
     fn validates_instruction_targets_and_requires_checked_cycles() {
-        assert!(Program::lower(&[0x50, 1, 0x0f, 1]).is_none());
-        assert!(Program::lower(&[0x0f, 0]).is_none());
-        assert!(Program::lower(&[0xf8, 0]).is_some());
+        assert!(matches!(
+            Program::lower(&[0x50, 1, 0x0f, 1]),
+            Err(super::Rejection::InvalidTarget)
+        ));
+        assert!(Program::lower(&[0x0f, 0]).is_err());
+        assert!(Program::lower(&[0xf8, 0]).is_ok());
     }
 
     #[test]
     fn rejects_different_stack_depths_and_locals_not_initialized_on_every_path() {
-        assert!(Program::lower(&[0x10, 6, 0x50, 1, 0x0f, 6, 0x00]).is_none());
+        assert!(Program::lower(&[0x10, 6, 0x50, 1, 0x0f, 6, 0x00]).is_err());
         assert!(
             Program::lower(&[0x10, 7, 0x50, 1, 0x34, AM_LOCAL, 0, 0x33, AM_LOCAL, 0, 0x12,])
-                .is_none()
+                .is_err()
         );
     }
 
@@ -1251,7 +1407,7 @@ mod tests {
         ));
         let mut branch_into_read = vec![0x10, 5];
         branch_into_read.extend(body);
-        assert!(Program::lower(&branch_into_read).is_none());
+        assert!(Program::lower(&branch_into_read).is_err());
     }
 
     #[test]
