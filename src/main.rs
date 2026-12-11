@@ -4797,6 +4797,10 @@ fn run_world(host: &mut ReloadHost) {
                     }
                 }
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
+                    if serve_ticks > 0 {
+                        vm.chaplain.report_boot_checkpoint();
+                    }
+                    let headless_started = (serve_ticks > 0).then(std::time::Instant::now);
                     for _ in 0..serve_ticks {
                         let mut timing = TickTiming::start(slow_tick_threshold);
                         let measured_tick = timing.as_ref().map(|_| vm.now.get());
@@ -4815,6 +4819,12 @@ fn run_world(host: &mut ReloadHost) {
                         if let (Some(timing), Some(tick)) = (timing, measured_tick) {
                             timing.finish("headless", tick);
                         }
+                    }
+                    if let Some(started) = headless_started {
+                        println!(
+                            "HEADLESS completed_ticks={serve_ticks} active_seconds={:.6}",
+                            started.elapsed().as_secs_f64()
+                        );
                     }
                 }
                 let round_result = headless_round.map(|timeout| {

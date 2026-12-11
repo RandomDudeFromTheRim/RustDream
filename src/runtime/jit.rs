@@ -180,12 +180,28 @@ struct Stats {
     compile_ns: Cell<u64>,
     compile_peak_ns: Cell<u64>,
     native_ns: Cell<u64>,
+    lookup_ns: Cell<u64>,
+    prepare_ns: Cell<u64>,
+    helper_ns: Cell<u64>,
+    restore_ns: Cell<u64>,
+    lookups: Cell<u64>,
     code_bytes: Cell<u64>,
     rejections: RefCell<BTreeMap<Rejection, u64>>,
     other_rejections: Cell<u64>,
 }
 
 impl Stats {
+    fn phase_times(&self) -> serde_json::Value {
+        serde_json::json!({
+            "lookups": self.lookups.get(),
+            "lookup_ns": self.lookup_ns.get(),
+            "prepare_ns": self.prepare_ns.get(),
+            "helper_ns": self.helper_ns.get(),
+            "restore_ns": self.restore_ns.get(),
+            "native_excluding_helpers_ns": self.native_ns.get().saturating_sub(self.helper_ns.get()),
+        })
+    }
+
     fn rejection(&self, reason: Rejection, log: bool) {
         self.rejected.set(self.rejected.get() + 1);
         if !log {
@@ -239,6 +255,7 @@ struct RuntimeInputs<'call, 'dmb> {
     deletion_epoch: u64,
     proc: usize,
     log: bool,
+    phase_timing: bool,
     stats: &'call Stats,
 }
 
@@ -322,6 +339,7 @@ unsafe fn scalar_result(
     let Some(helper) = inputs.helpers.get(site as usize) else {
         return 0;
     };
+    let started = inputs.phase_timing.then(Instant::now);
     let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if inputs.vm.world.deletion_epoch.get() != inputs.deletion_epoch {
             return Err(NumericFieldExit::Invalidated);
@@ -362,18 +380,22 @@ unsafe fn scalar_result(
                 let count = &inputs.stats.tagged_ops;
                 count.set(count.get().saturating_add(1));
             }
+            record_elapsed(started, &inputs.stats.helper_ns);
             return 1;
         }
+        record_elapsed(started, &inputs.stats.helper_ns);
         return 0;
     };
-    if let Ok(Some(value)) = value {
+    let status = if let Ok(Some(value)) = value {
         unsafe { result.write(value) };
         reads.set(reads.get().saturating_add(1));
         1
     } else {
         guards.set(guards.get().saturating_add(1));
         0
-    }
+    };
+    record_elapsed(started, &inputs.stats.helper_ns);
+    status
 }
 
 #[derive(Clone, Copy, Default)]
@@ -444,6 +466,7 @@ pub(crate) struct Chaplain {
     cache: RefCell<Cache>,
     stats: Stats,
     log: bool,
+    phase_timing: bool,
 }
 
 impl Default for Chaplain {
@@ -457,11 +480,13 @@ impl Default for Chaplain {
                 }
             }
         });
+        let log = std::env::var_os("RUSTYOND_CHAPLAIN_STATS").is_some();
         Self {
             backend,
             cache: RefCell::default(),
             stats: Stats::default(),
-            log: std::env::var_os("RUSTYOND_CHAPLAIN_STATS").is_some(),
+            log,
+            phase_timing: log && std::env::var_os("RUSTYOND_CHAPLAIN_PROFILE_PHASES").is_some(),
         }
     }
 }
@@ -530,6 +555,9 @@ impl Drop for Chaplain {
                     "other_rejections": self.stats.other_rejections.get()
                 })
             );
+            if self.phase_timing {
+                eprintln!("[chaplain-timing] {}", self.stats.phase_times());
+            }
         }
     }
 }
@@ -567,6 +595,31 @@ impl NativeResult {
 }
 
 impl Chaplain {
+    pub(crate) fn report_boot_checkpoint(&self) {
+        if self.log && self.backend.is_some() {
+            eprintln!(
+                "[chaplain-boot] {}",
+                serde_json::json!({
+                    "compiled": self.stats.compiled.get(),
+                    "rejected": self.stats.rejected.get(),
+                    "entered": self.stats.entered.get(),
+                    "guards": self.stats.guards.get(),
+                    "exits": self.stats.exits.get(),
+                    "tagged_entries": self.stats.tagged_entries.get(),
+                    "call_handoffs": self.stats.call_handoffs.get(),
+                    "call_resumes": self.stats.call_resumes.get(),
+                    "call_guards": self.stats.call_guards.get(),
+                    "compile_ns": self.stats.compile_ns.get(),
+                    "native_ns": self.stats.native_ns.get(),
+                    "code_bytes": self.stats.code_bytes.get(),
+                })
+            );
+            if self.phase_timing {
+                eprintln!("[chaplain-boot-timing] {}", self.stats.phase_times());
+            }
+        }
+    }
+
     pub(super) fn enabled_for(&self, words: &[u32]) -> bool {
         self.backend.is_some() && (1..=MAX_WORDS).contains(&words.len())
     }
@@ -610,12 +663,18 @@ impl Chaplain {
             None if stack.is_empty() => (0, MAX_JUMPS),
             _ => return None,
         };
+        let lookup = self.phase_timing.then(Instant::now);
         let proc = Self::procedure(vm, words)?;
         let mut cache = self.cache.borrow_mut();
         if cache.heat.is_empty() {
             cache.heat.resize(vm.procs.len(), Heat::default());
         }
-        let index = match cache.heat[proc].state {
+        let state = cache.heat[proc].state;
+        if lookup.is_some() {
+            self.stats.lookups.set(self.stats.lookups.get() + 1);
+        }
+        record_elapsed(lookup, &self.stats.lookup_ns);
+        let index = match state {
             CodeState::Compiled(index) => index,
             CodeState::Collecting if entry == 0 => {
                 self.promote(backend, &mut cache, proc, words)?
@@ -624,6 +683,7 @@ impl Chaplain {
         };
         let compiled = &cache.code[index as usize];
 
+        let prepare = self.phase_timing.then(Instant::now);
         let mut tagged_storage = MaybeUninit::<TagLane>::uninit();
         let mut tags = compiled
             .program
@@ -645,6 +705,7 @@ impl Chaplain {
                 &self.stats.call_guards
             };
             guards.set(guards.get() + 1);
+            record_elapsed(prepare, &self.stats.prepare_ns);
             return None;
         };
         let mut control: [u32; CONTROL_COUNT] = [
@@ -687,11 +748,13 @@ impl Chaplain {
             deletion_epoch: vm.world.deletion_epoch.get(),
             proc,
             log: self.log,
+            phase_timing: self.phase_timing,
             stats: &self.stats,
         };
         // SAFETY: generated indices fit the buffers. A tagged reference is borrowed
         // from the frame's unmaterialized arguments. Writes cannot replace those
         // references and helpers neither publish nor release them.
+        record_elapsed(prepare, &self.stats.prepare_ns);
         let start = self.log.then(Instant::now);
         let status = unsafe {
             (compiled.entry)(
@@ -703,6 +766,7 @@ impl Chaplain {
             )
         };
         record_elapsed(start, &self.stats.native_ns);
+        let restore = self.phase_timing.then(Instant::now);
         let (resume_pc, call) = match status {
             RETURN_VALUE | RETURN_DOT => (None, None),
             status if status >= CALL_BASE => {
@@ -767,7 +831,7 @@ impl Chaplain {
             }
         }
         stack.clear();
-        match status {
+        let result = match status {
             RETURN_VALUE => Some(NativeResult::Done(Outcome::Done(unpack_value(
                 tags.as_deref().map_or(0, |lane| lane[RESULT]),
                 values[RESULT],
@@ -811,7 +875,9 @@ impl Chaplain {
                     Some(NativeResult::Resume(at))
                 }
             }
-        }
+        };
+        record_elapsed(restore, &self.stats.restore_ns);
+        result
     }
 
     fn promote(
