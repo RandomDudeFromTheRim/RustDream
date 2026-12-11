@@ -144,6 +144,17 @@ def verify_argument_writes(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_return_slot(runtime, dmb, baseline, enabled):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    procedures = {name: index for index, name in re.findall(r"^proc\[(\d+)\] path=/proc/(t[12345])\b", proc_list, re.MULTILINE)}
+    stats = compare(command, [procedures[name] for name in ("t1", "t2", "t3", "t4", "t5")], baseline, enabled)
+    if (stats.get("dot_writebacks", 0) != 5 or stats["parent_handoffs"] != 1
+            or stats["call_resumes"] != 2 or stats["call_guards"] != 1 or stats["exits"] != 1):
+        raise SystemExit(f"The return-slot fixture missed native writeback or mixed calls: {stats}")
+    return stats
+
+
 def time_null_args(runtime, dmb, baseline, enabled, pairs):
     command = [runtime, dmb, "--auto"]
     proc_list = run(command, baseline).stdout
@@ -192,6 +203,7 @@ def main():
     parser.add_argument("--parents-dmb", type=Path, help="optional compiled chaplain_parents probe")
     parser.add_argument("--nulls-dmb", type=Path, help="optional compiled chaplain_nulls probe")
     parser.add_argument("--arguments-dmb", type=Path, help="optional compiled chaplain_arguments probe")
+    parser.add_argument("--return-slot-dmb", type=Path, help="optional compiled chaplain_return_slot probe")
     parser.add_argument("--time-nulls", type=int, default=0,
                         help="run this many paired proc-timed comparisons on the null fixture")
     args = parser.parse_args()
@@ -246,6 +258,9 @@ def main():
     if args.arguments_dmb:
         stats = verify_argument_writes(command[0], args.arguments_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Argument assignment, writeback and guarded replacement", stats))
+    if args.return_slot_dmb:
+        stats = verify_return_slot(command[0], args.return_slot_dmb.resolve(strict=True), baseline, enabled)
+        checks.append(("Numeric procedure return-slot loads and stores", stats))
     for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
     if args.time_nulls:

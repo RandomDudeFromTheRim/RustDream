@@ -18,7 +18,8 @@ const LOCAL_COUNT: usize = 32;
 const STACK_COUNT: usize = 32;
 const LOCALS: usize = ARG_COUNT;
 const STACK: usize = LOCALS + LOCAL_COUNT;
-const RESULT: usize = STACK + STACK_COUNT;
+const DOT: usize = STACK + STACK_COUNT;
+const RESULT: usize = DOT + 1;
 const LIMIT: usize = RESULT + 1;
 const CONSTANTS: usize = LIMIT + 1;
 const VALUE_COUNT: usize = CONSTANTS + MAX_WORDS;
@@ -34,7 +35,11 @@ const NUMERIC_ARGS: usize = 7;
 const NULL_ARGS: usize = 8;
 const WRITABLE_ARGS: usize = 9;
 const WRITTEN_ARGS: usize = 10;
-const CONTROL_COUNT: usize = 11;
+const DOT_STATE: usize = 11;
+const CONTROL_COUNT: usize = 12;
+const DOT_NUMERIC: u32 = 1;
+const DOT_WRITABLE: u32 = 2;
+const DOT_WRITTEN: u32 = 4;
 const RETURN_VALUE: u32 = u32::MAX;
 const RETURN_DOT: u32 = RETURN_VALUE - 1;
 const CALL_BASE: u32 = MAX_WORDS as u32;
@@ -157,6 +162,7 @@ struct Stats {
     other_field_exit_sites: Cell<u64>,
     null_arg_entries: Cell<u64>,
     argument_writebacks: Cell<u64>,
+    dot_writebacks: Cell<u64>,
     list_reads: Cell<u64>,
     list_guards: Cell<u64>,
     call_handoffs: Cell<u64>,
@@ -414,7 +420,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={}",
+                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.budget_skips.get(),
@@ -437,7 +443,8 @@ impl Drop for Chaplain {
                 self.stats.native_ns.get(),
                 self.stats.code_bytes.get(),
                 self.stats.null_arg_entries.get(),
-                self.stats.argument_writebacks.get()
+                self.stats.argument_writebacks.get(),
+                self.stats.dot_writebacks.get()
             );
             let fields: BTreeMap<_, _> = NumericFieldExit::ALL
                 .into_iter()
@@ -569,6 +576,7 @@ impl Chaplain {
             numeric_args,
             null_args,
             writable_args,
+            dot_state,
         }) = compiled.program.inputs(frame, stack, entry)
         else {
             let guards = if entry == 0 {
@@ -591,6 +599,7 @@ impl Chaplain {
             null_args,
             writable_args,
             0,
+            dot_state,
         ];
         self.stats.entered.set(self.stats.entered.get() + 1);
         if self.log && compiled.program.null_arguments != 0 {
@@ -644,7 +653,11 @@ impl Chaplain {
             Some(pc) => compiled.program.facts.get(pc)?.as_ref()?.depth,
         };
         let written_args = control[WRITTEN_ARGS];
-        if control[WRITTEN] & !compiled.program.locals != 0 || written_args & !writable_args != 0 {
+        let written_dot = control[DOT_STATE] & DOT_WRITTEN != 0;
+        if control[WRITTEN] & !compiled.program.locals != 0
+            || written_args & !writable_args != 0
+            || written_dot && dot_state & DOT_WRITABLE == 0
+        {
             return None;
         }
         let receiver = inputs.cache.get();
@@ -656,6 +669,14 @@ impl Chaplain {
         }
         vm.note_dbg_file(frame, control[FILE]);
         vm.note_dbg_line(frame, control[LINE]);
+        if written_dot {
+            frame.dot = Val::num(values[DOT]);
+            if self.log {
+                self.stats
+                    .dot_writebacks
+                    .set(self.stats.dot_writebacks.get() + 1);
+            }
+        }
         if written_args != 0 {
             // The writable mask admits only existing vector slots with no held reference.
             for (i, &value) in values[..ARG_COUNT].iter().enumerate() {
@@ -865,6 +886,7 @@ enum Op {
     Argument(usize),
     IsNullArgument(usize),
     Local(usize),
+    Dot,
     Field,
     ListItem {
         argument: usize,
@@ -881,6 +903,9 @@ enum Op {
     },
     SetArgument {
         index: usize,
+        keep: bool,
+    },
+    SetDot {
         keep: bool,
     },
     ModifyLocal {
@@ -992,6 +1017,7 @@ impl Op {
                     Self::Local(index as usize)
                 }
                 (0x33, Slot::Field(_)) => Self::Field,
+                (0x33, Slot::Dot) => Self::Dot,
                 (0x34 | 0x35, Slot::Local(index)) if (index as usize) < LOCAL_COUNT => {
                     Self::SetLocal {
                         index: index as usize,
@@ -1004,6 +1030,7 @@ impl Op {
                         keep: word == 0x35,
                     }
                 }
+                (0x34 | 0x35, Slot::Dot) => Self::SetDot { keep: word == 0x35 },
                 _ => return Err(operand),
             },
             0x45..=0x48 | 0x62..=0x67 => {
@@ -1084,11 +1111,14 @@ impl Op {
             Self::Argument(_)
             | Self::IsNullArgument(_)
             | Self::Local(_)
+            | Self::Dot
             | Self::Field
             | Self::ListItem { .. }
             | Self::Constant(_)
             | Self::PushFlag => (0, 1),
-            Self::SetLocal { keep, .. } | Self::SetArgument { keep, .. } => (1, usize::from(keep)),
+            Self::SetLocal { keep, .. }
+            | Self::SetArgument { keep, .. }
+            | Self::SetDot { keep } => (1, usize::from(keep)),
             Self::ModifyLocal { .. } => (1, 0),
             Self::Call { count, .. } => (count, 1),
             Self::AdjustLocal { result, .. } => (0, usize::from(result.is_some())),
@@ -1120,6 +1150,7 @@ struct ScalarInputs {
     numeric_args: u32,
     null_args: u32,
     writable_args: u32,
+    dot_state: u32,
 }
 
 struct CallSite {
@@ -1134,6 +1165,7 @@ struct Program {
     arguments: u32,
     null_arguments: u32,
     mutable_arguments: u32,
+    uses_dot: bool,
     locals: u32,
     facts: Vec<Option<Facts>>,
     helpers: Vec<Helper>,
@@ -1172,6 +1204,7 @@ impl Program {
         let mut arguments = 0;
         let mut null_arguments = 0;
         let mut mutable_arguments = 0;
+        let mut uses_dot = false;
         let mut locals = 0;
         let mut uses_helpers = false;
         let mut has_scalar_work = false;
@@ -1187,6 +1220,7 @@ impl Program {
                 Op::Argument(index) => arguments |= 1 << index,
                 Op::IsNullArgument(index) => null_arguments |= 1 << index,
                 Op::SetArgument { index, .. } => mutable_arguments |= 1 << index,
+                Op::Dot | Op::SetDot { .. } => uses_dot = true,
                 Op::Field => uses_helpers = true,
                 Op::ListItem { index, .. } => {
                     uses_helpers = true;
@@ -1294,6 +1328,7 @@ impl Program {
             arguments,
             null_arguments,
             mutable_arguments,
+            uses_dot,
             locals,
             helpers,
             calls,
@@ -1310,6 +1345,14 @@ impl Program {
         let mut numeric_args = 0;
         let mut null_args = 0;
         let mut writable_args = 0;
+        let mut dot_state = 0;
+        if self.uses_dot && matches!(frame.dot.tag, 0 | 0x2a) {
+            dot_state |= DOT_WRITABLE;
+            if let Some(number) = finite_number(frame.dot) {
+                values[DOT] = number;
+                dot_state |= DOT_NUMERIC;
+            }
+        }
         let deferred_args = self.null_arguments | self.mutable_arguments;
         let vector_args = frame.args_list.get().is_none();
         for (i, slot) in values[..ARG_COUNT].iter_mut().enumerate() {
@@ -1357,6 +1400,7 @@ impl Program {
             numeric_args,
             null_args,
             writable_args,
+            dot_state,
         })
     }
 }
@@ -1425,6 +1469,10 @@ fn emit(
             1_u32 << index
         ),
         Op::Local(index) => writeln!(source, "  v[{push}] = v[{}];", LOCALS + index),
+        Op::Dot => writeln!(
+            source,
+            "  if (!(c[{DOT_STATE}] & {DOT_NUMERIC})) return {pc}; v[{push}] = v[{DOT}];"
+        ),
         Op::Field => {
             let site = helpers.len();
             helpers.push(Helper::Field(pc));
@@ -1477,6 +1525,11 @@ fn emit(
                 !mask
             )
         }
+        Op::SetDot { .. } => writeln!(
+            source,
+            "  if (!(c[{DOT_STATE}] & {DOT_WRITABLE})) return {pc}; v[{DOT}] = v[{top}]; c[{DOT_STATE}] = {};",
+            DOT_NUMERIC | DOT_WRITABLE | DOT_WRITTEN
+        ),
         Op::Binary(symbol) => emit_binary(source, pc, symbol, lhs, top),
         Op::ModifyLocal { index, symbol } => {
             let _ = emit_binary(source, pc, symbol, LOCALS + index, top);

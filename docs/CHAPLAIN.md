@@ -68,11 +68,11 @@ Linux x64 and Linux AArch64 CI also execute the runtime's generated function fro
 
 The Windows verification uses the normal DreamDaemon differential harness and a second check that ensures the fixture really entered native code. Run the numeric probe once to produce its DMB, then point the verifier at the release runtime and compiled library.
 
-The Windows x64 release passed 65 targeted differential checks for the Chaplain fixtures, arithmetic, checked loops, argument dispatch, callback and cache roots, and sleep continuations. An earlier run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
+The Windows x64 release passed 70 targeted differential checks for the Chaplain fixtures, arithmetic, checked loops, argument dispatch, callback and cache roots, and sleep continuations. An earlier run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,chaplain_parents,chaplain_nulls,chaplain_arguments,loopbudget -Quiet
-python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb --parents-dmb tests/probes_diff/chaplain_parents/chaplain_parents.dmb --nulls-dmb tests/probes_diff/chaplain_nulls/chaplain_nulls.dmb --arguments-dmb tests/probes_diff/chaplain_arguments/chaplain_arguments.dmb
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,chaplain_parents,chaplain_nulls,chaplain_arguments,chaplain_return_slot,loopbudget -Quiet
+python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb --parents-dmb tests/probes_diff/chaplain_parents/chaplain_parents.dmb --nulls-dmb tests/probes_diff/chaplain_nulls/chaplain_nulls.dmb --arguments-dmb tests/probes_diff/chaplain_arguments/chaplain_arguments.dmb --return-slot-dmb tests/probes_diff/chaplain_return_slot/chaplain_return_slot.dmb
 ```
 
 ### Measure an unmodified headless boot
@@ -124,7 +124,11 @@ Implicit parent calls (`0x2c`) were the first blocker for 308 candidates after a
 
 Enabling parent calls admitted 21 of 1,595 candidates on the same /tg/station boot. The VM recorded 441 native handoffs to its parent dispatcher and 441 native resumptions. The boot had zero runtime errors. Assignment to the procedure return slot `.` then became the first blocker for 299 candidates.
 
-### Later stages
+An interpreter-only profile ranked return-slot assignment as the first blocker for eight of the 128 analyzed procedures, with 31,870 executed segments and 683 ms of their exclusive work. Chaplain supports numeric reads and assignments of `.` and commits a changed slot before any call, fallback or return. Reads of an unset or nonnumeric slot and writes over a reference-valued slot use the original interpreter operation.
+
+Return-slot support raised admission on the same /tg/station boot to 24 of 1,595 candidates, from 16 before these coverage changes. That run made 7,998 native entries, committed 2,936 numeric return-slot updates, compiled in 18.12 ms and held 96 KiB of executable mappings. Time inside generated code was 3.10 ms. The remaining first blockers were led by text constants, cached member access and method calls. The boot completed with zero runtime errors. The coverage counts do not establish a /tg/station speedup.
+
+### Further coverage and performance checks
 
 1. **Extend numeric coverage.** Keep explicit opcode semantics and whole-procedure eligibility. `predecode.rs` holds records at every bytecode word, including operand words, so its `Raw` entries cannot establish instruction boundaries. Extend the finite numeric subset only with targeted tests for unset locals, coercions, signed zero, NaN and infinity, and the original interpreter errors. Preserve per-operation `F32` rounding without reassociation or implicit fused operations.
 2. **Measure compilation pacing.** The current VM uses bounded synchronous promotion. Measure per-tick compile latency on representative workloads before changing compile pacing, eviction or publication. Keep procedure identity tied to the original DMB code and executable pointers alive through their native calls.
