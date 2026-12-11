@@ -4012,8 +4012,7 @@ impl<'a> Vm<'a> {
                 }
                 0x9e => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let deleted = v.tag == 0x29 && f.objects.borrow().is_deleted(v.data);
-                    stack.push(Val::num(f32::from(v.tag == 0 || deleted)));
+                    stack.push(Val::num(f32::from(is_null_value(f, v))));
                 }
                 0x9f => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -7657,6 +7656,11 @@ impl<'a> Vm<'a> {
         Val { tag: *f.class_tags.get(cid).unwrap_or(&0x20), data: cid as u32 }
     }
 
+}
+
+#[inline]
+pub(super) fn is_null_value(f: &Frame, value: Val) -> bool {
+    value.tag == 0 || (value.tag == 0x29 && f.objects.borrow().is_deleted(value.data))
 }
 
 #[inline]

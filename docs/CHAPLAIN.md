@@ -46,6 +46,8 @@ All three results matched Rust's per-operation `f32` results, and the callback c
 
 The supplied `dmeow-source.zip` is a design reference. Its MPL-2.0 `crates/dmeow` sources show a 32-bit DreamDaemon integration using LLVM MCJIT, a bounded compilation queue and explicit snapshots indexed by bytecode offset for interpreter hand-back. Its reference ownership checks also verify each emitted control-flow path. Chaplain can use those design ideas with RustDream's own frame and scheduler, without reusing the DreamDaemon ABI or copying dmeow source.
 
+For predicate lowering, DMeow's `codegen/emit.rs` preserves the test flag when it pushes an `IsNull` result. Its `dmir/operand_borrow.rs` limits borrowed operands to a window whose owner stays rooted, and `codegen/refs_contract.rs` checks reference operations by path. Chaplain keeps an argument in the RustDream frame and snapshots only the predicate result. It shares RustDream's null and deletion checks and restores its own frame at the original instruction offset.
+
 ### Remaining embedding questions
 
 The harness feeds trusted, generated source. It checks common lexer/parser recovery and unresolved symbol handling. Backend assertions and out-of-memory paths in the upstream compiler still need an audit. Reusing the compiler required keeping register names alive across arena resets and clearing cached inliner AST references before dropping their arenas. Runtime integration also requires validating stack walking and unwind behavior on Windows. Windows ARM64 is a separate ABI and platform check.
@@ -66,11 +68,11 @@ Linux x64 and Linux AArch64 CI also execute the runtime's generated function fro
 
 The Windows verification uses the normal DreamDaemon differential harness and a second check that ensures the fixture really entered native code. Run the numeric probe once to produce its DMB, then point the verifier at the release runtime and compiled library.
 
-The Windows x64 release passed 36 differential checks for the Chaplain fixtures, arithmetic and checked loops. A second run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
+The Windows x64 release passed 39 differential checks for the Chaplain fixtures, arithmetic and checked loops. An earlier run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,loopbudget -Quiet
-python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,chaplain_nulls,loopbudget -Quiet
+python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb --nulls-dmb tests/probes_diff/chaplain_nulls/chaplain_nulls.dmb
 ```
 
 ### Measure an unmodified headless boot
@@ -101,6 +103,14 @@ Use `bench.py --profile-only` for a separate, interpreter-only boot. It uses the
 Use paired runs with `--timing-only` for wall measurements with Chaplain's diagnostic timers and reporting disabled. Collect promotion and exit counts in separate runs from the same seed.
 
 A diagnostic rerun on the same /tg/station DMB reproduced 16 compilations and 1,579 rejections. It recorded 1,206 successful field reads and 2,218 field exits, two more exits than the earlier runs. Of those exits, 1,349 returned a nonnumeric value and 869 returned null. The interpreter profile put the size cap first for 59 of the 128 analyzed bodies, representing 22.88 seconds of measured self time. The largest of those bodies uses map block creation, reference iteration, list updates and calls. Within the size cap, `IsNull` (`0x9e`) was the highest-ranked first blocker, accounting for 13 procedures and 1.12 seconds of their self time. It was also the first blocker for 257 live promotion candidates.
+
+Chaplain lowers `isnull` on procedure arguments and on values already proven numeric. Argument predicates share the interpreter's treatment of null and deleted values. The VM snapshots predicate results at each native entry after reconciling deletion. If the same argument appears in numeric code, the native path checks the argument's numeric tag at that later read. This lets a null branch finish natively and preserves the original read PC on any subsequent numeric fallback. Fused argument predicates reject control flow into the middle of the sequence.
+
+In an exploratory release test, a wrapper containing only an argument null test and a return took a median 20.71 ms interpreted and 48.66 ms through Chaplain across 120,000 equivalent invocations. A null test by itself therefore does not satisfy the promotion work check.
+
+To compare equivalent predicate work, compile the `chaplain_nulls` probe and pass its DMB to `stage1.py --nulls-dmb` with `--time-nulls 5`. The tool first verifies native entry counts and then runs paired procedure-timed comparisons with Chaplain's diagnostic timers disabled. Each timed run checks the result and the total procedure invocation count and measures the time spent in the procedure separately from startup time.
+
+On Windows x64 the five mixed-work pairs each made 6,000 calls, split between a null fast return and 128 checked arithmetic iterations. Both modes returned 96,000. The separate instrumented run recorded 5,996 native entries after promotion by checked backedges. Median procedure self time was 73.80 ms interpreted and 10.76 ms with Chaplain. This measures a synthetic numeric workload.
 
 ### Later stages
 

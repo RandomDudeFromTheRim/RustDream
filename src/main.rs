@@ -4906,6 +4906,7 @@ fn run_world(host: &mut ReloadHost) {
                 }
                 Err(e) => println!("EXEC error: {e}"),
             }
+            vm.dump_proc_profile();
         }
         vm.drain();
         vm.log_memory("exec-return");

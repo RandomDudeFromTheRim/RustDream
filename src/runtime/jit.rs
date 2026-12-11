@@ -9,7 +9,7 @@ use std::ptr::{self, NonNull};
 use std::time::Instant;
 
 use super::field_sites::{FieldSites, NumericFieldExit};
-use super::predecode::Slot;
+use super::predecode::{Slot, live_val};
 use super::state::{Frame, Outcome, Val, Vm, WORLD_CONTENTS, decode_value_val};
 
 const MAX_WORDS: usize = 256;
@@ -30,7 +30,9 @@ const FILE: usize = 3;
 const LINE: usize = 4;
 const WRITTEN: usize = 5;
 const ENTRY_PC: usize = 6;
-const CONTROL_COUNT: usize = 7;
+const NUMERIC_ARGS: usize = 7;
+const NULL_ARGS: usize = 8;
+const CONTROL_COUNT: usize = 9;
 const RETURN_VALUE: u32 = u32::MAX;
 const RETURN_DOT: u32 = RETURN_VALUE - 1;
 const CALL_BASE: u32 = MAX_WORDS as u32;
@@ -149,6 +151,7 @@ struct Stats {
     field_reads: Cell<u64>,
     field_guards: Cell<u64>,
     field_exits: [Cell<u64>; NumericFieldExit::ALL.len()],
+    null_arg_entries: Cell<u64>,
     list_reads: Cell<u64>,
     list_guards: Cell<u64>,
     call_handoffs: Cell<u64>,
@@ -393,7 +396,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={}",
+                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.budget_skips.get(),
@@ -413,7 +416,8 @@ impl Drop for Chaplain {
                 self.stats.compile_ns.get(),
                 self.stats.compile_peak_ns.get(),
                 self.stats.native_ns.get(),
-                self.stats.code_bytes.get()
+                self.stats.code_bytes.get(),
+                self.stats.null_arg_entries.get()
             );
             let fields: BTreeMap<_, _> = NumericFieldExit::ALL
                 .into_iter()
@@ -533,7 +537,9 @@ impl Chaplain {
         };
         let compiled = &cache.code[index as usize];
 
-        let Some(mut values) = compiled.program.inputs(frame, stack, entry) else {
+        let Some((mut values, numeric_args, null_args)) =
+            compiled.program.inputs(frame, stack, entry)
+        else {
             let guards = if entry == 0 {
                 &self.stats.guards
             } else {
@@ -550,8 +556,15 @@ impl Chaplain {
             frame.dbg_line,
             0,
             entry as u32,
+            numeric_args,
+            null_args,
         ];
         self.stats.entered.set(self.stats.entered.get() + 1);
+        if self.log && compiled.program.null_arguments != 0 {
+            self.stats
+                .null_arg_entries
+                .set(self.stats.null_arg_entries.get() + 1);
+        }
         if entry != 0 {
             self.stats
                 .call_resumes
@@ -785,6 +798,7 @@ pub(super) fn profile_interpreter(vm: &Vm<'_>, rows: &[(usize, u64, f64)]) {
 #[derive(Clone, Copy)]
 enum Op {
     Argument(usize),
+    IsNullArgument(usize),
     Local(usize),
     Field,
     ListItem {
@@ -810,6 +824,7 @@ enum Op {
     Compare(&'static str),
     Negate,
     Not,
+    IsNull,
     SetFlag,
     InvertFlag,
     PushFlag,
@@ -863,6 +878,7 @@ impl Op {
             0x12 => Self::ReturnValue,
             0x0d => Self::SetFlag,
             0x0e => Self::Not,
+            0x9e => Self::IsNull,
             0x36 => Self::PushFlag,
             0x3d => Self::Negate,
             0x4f => Self::InvertFlag,
@@ -978,6 +994,7 @@ impl Op {
     fn stack_effect(self) -> (usize, usize) {
         match self {
             Self::Argument(_)
+            | Self::IsNullArgument(_)
             | Self::Local(_)
             | Self::Field
             | Self::ListItem { .. }
@@ -988,7 +1005,7 @@ impl Op {
             Self::GlobalCall(count) => (count, 1),
             Self::AdjustLocal { result, .. } => (0, usize::from(result.is_some())),
             Self::Compare(_) | Self::Binary(_) => (2, 1),
-            Self::Negate | Self::Not => (1, 1),
+            Self::Negate | Self::Not | Self::IsNull => (1, 1),
             Self::SetFlag | Self::ReturnValue => (1, 0),
             Self::Drop(count) => (count, 0),
             _ => (0, 0),
@@ -1014,6 +1031,7 @@ struct Program {
     source: CString,
     constants: Vec<f32>,
     arguments: u32,
+    null_arguments: u32,
     locals: u32,
     facts: Vec<Option<Facts>>,
     helpers: Vec<Helper>,
@@ -1030,12 +1048,15 @@ impl Program {
             let start = pc;
             let mut op = Op::decode(words, &mut pc)?;
             let mut end = pc;
-            if let Op::Argument(argument) = op
-                && let Some(index) = IndexOperand::decode(words, &mut end)
-            {
-                // The two pure loads are replayed together on a guard failure.
-                op = Op::ListItem { argument, index };
-                pc = end;
+            if let Op::Argument(argument) = op {
+                if words.get(pc) == Some(&0x9e) {
+                    op = Op::IsNullArgument(argument);
+                    pc += 1;
+                } else if let Some(index) = IndexOperand::decode(words, &mut end) {
+                    // The two pure loads are replayed together on a guard failure.
+                    op = Op::ListItem { argument, index };
+                    pc = end;
+                }
             }
             decoded[start] = Some((op, pc));
         }
@@ -1046,6 +1067,7 @@ impl Program {
         });
         let mut pending = VecDeque::from([0]);
         let mut arguments = 0;
+        let mut null_arguments = 0;
         let mut locals = 0;
         let mut uses_helpers = false;
         let mut call_entries = Vec::new();
@@ -1060,6 +1082,7 @@ impl Program {
             }
             match op {
                 Op::Argument(index) => arguments |= 1 << index,
+                Op::IsNullArgument(index) => null_arguments |= 1 << index,
                 Op::Field => uses_helpers = true,
                 Op::ListItem { index, .. } => {
                     uses_helpers = true;
@@ -1149,6 +1172,7 @@ impl Program {
                     &mut source,
                     &mut constants,
                     &mut helpers,
+                    null_arguments,
                     op,
                     pc,
                     next,
@@ -1161,22 +1185,44 @@ impl Program {
             source: CString::new(source).map_err(|_| Rejection::Compiler)?,
             constants,
             arguments,
+            null_arguments,
             locals,
             helpers,
             facts,
         })
     }
 
-    fn inputs(&self, frame: &Frame, stack: &[Val], entry: usize) -> Option<[f32; VALUE_COUNT]> {
+    fn inputs(
+        &self,
+        frame: &Frame,
+        stack: &[Val],
+        entry: usize,
+    ) -> Option<([f32; VALUE_COUNT], u32, u32)> {
         let Facts { depth, written } = *self.facts.get(entry)?.as_ref()?;
         if stack.len() != depth {
             return None;
         }
         let mut values = [0.0; VALUE_COUNT];
+        let mut numeric_args = 0;
+        let mut null_args = 0;
         for (i, slot) in values[..ARG_COUNT].iter_mut().enumerate() {
-            if self.arguments & (1 << i) != 0 {
-                let arg = frame.argument(i);
-                *slot = finite_number(arg)?;
+            let mask = 1 << i;
+            if (self.arguments | self.null_arguments) & mask == 0 {
+                continue;
+            }
+            let arg = frame.argument(i);
+            if self.null_arguments & mask != 0
+                && super::execute::is_null_value(frame, live_val(frame, arg))
+            {
+                null_args |= mask;
+            }
+            if self.arguments & mask != 0 {
+                if let Some(number) = finite_number(arg) {
+                    numeric_args |= mask;
+                    *slot = number;
+                } else if self.null_arguments & mask == 0 {
+                    return None;
+                }
             }
         }
         for i in 0..LOCAL_COUNT {
@@ -1192,7 +1238,7 @@ impl Program {
         }
         values[LIMIT] = f32::MAX;
         values[CONSTANTS..CONSTANTS + self.constants.len()].copy_from_slice(&self.constants);
-        Some(values)
+        Some((values, numeric_args, null_args))
     }
 }
 
@@ -1239,6 +1285,7 @@ fn emit(
     source: &mut String,
     constants: &mut Vec<f32>,
     helpers: &mut Vec<Helper>,
+    null_arguments: u32,
     op: Op,
     pc: usize,
     next: usize,
@@ -1249,7 +1296,15 @@ fn emit(
     let push = STACK + depth;
     let _ = writeln!(source, "L{pc}:");
     let _ = match op {
-        Op::Argument(index) => writeln!(source, "  v[{push}] = v[{index}];"),
+        Op::Argument(index) => {
+            emit_numeric_arg_guard(source, pc, index, null_arguments);
+            writeln!(source, "  v[{push}] = v[{index}];")
+        }
+        Op::IsNullArgument(index) => writeln!(
+            source,
+            "  v[{push}] = (c[{NULL_ARGS}] & {}) != 0;",
+            1_u32 << index
+        ),
         Op::Local(index) => writeln!(source, "  v[{push}] = v[{}];", LOCALS + index),
         Op::Field => {
             let site = helpers.len();
@@ -1268,7 +1323,10 @@ fn emit(
             let site = helpers.len();
             helpers.push(Helper::ListArgument(argument));
             let index = match index {
-                IndexOperand::Argument(index) => index,
+                IndexOperand::Argument(index) => {
+                    emit_numeric_arg_guard(source, pc, index, null_arguments);
+                    index
+                }
                 IndexOperand::Local(index) => LOCALS + index,
                 IndexOperand::Constant(value) => {
                     let index = CONSTANTS + constants.len();
@@ -1325,6 +1383,7 @@ fn emit(
         ),
         Op::Negate => writeln!(source, "  v[{top}] = -v[{top}];"),
         Op::Not => writeln!(source, "  v[{top}] = (v[{top}] == 0.0);"),
+        Op::IsNull => writeln!(source, "  v[{top}] = 0.0;"),
         Op::SetFlag => writeln!(source, "  c[{FLAG}] = v[{top}] != 0.0;"),
         Op::InvertFlag => writeln!(source, "  c[{FLAG}] = !c[{FLAG}];"),
         Op::PushFlag => writeln!(source, "  v[{push}] = c[{FLAG}];"),
@@ -1350,6 +1409,13 @@ fn emit(
         Op::ReturnDot => writeln!(source, "  return {RETURN_DOT};"),
         Op::ReturnValue => writeln!(source, "  v[{RESULT}] = v[{top}]; return {RETURN_VALUE};"),
     };
+}
+
+fn emit_numeric_arg_guard(source: &mut String, pc: usize, index: usize, null_arguments: u32) {
+    let mask = 1_u32 << index;
+    if null_arguments & mask != 0 {
+        let _ = writeln!(source, "  if (!(c[{NUMERIC_ARGS}] & {mask})) return {pc};");
+    }
 }
 
 fn emit_binary(

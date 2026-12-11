@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -98,6 +99,52 @@ def verify_calls(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_nulls(runtime, dmb, baseline, enabled):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    procedures = {name: index for index, name in re.findall(r"^proc\[(\d+)\] path=/proc/(t[123])\b", proc_list, re.MULTILINE)}
+    stats = compare(command, [procedures[name] for name in ("t1", "t2", "t3")], baseline, enabled)
+    if stats.get("null_arg_entries", 0) < 7 or stats["guards"] or stats["exits"] != 1:
+        raise SystemExit(f"The isnull fixture did not exercise native truth tests and the numeric-only fallback: {stats}")
+    return stats
+
+
+def time_null_args(runtime, dmb, baseline, enabled, pairs):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    procedure = re.search(r"^proc\[(\d+)\] path=/proc/bench_null_args\b", proc_list, re.MULTILINE)
+    if procedure is None:
+        raise SystemExit("The null fixture is missing /proc/bench_null_args")
+    command += ["--quiet", "--exec", procedure[1]]
+    expected = "EXEC ok result=96000 (tag 0x2a)"
+    calls = 6_000
+    # The first two numeric calls contribute 128 checked backedges each.
+    native_entries = calls - 4
+    proof = run(command, enabled)
+    stats = execution_stats(proof)
+    if (expected not in proof.stdout.splitlines() or stats["null_arg_entries"] != native_entries
+            or stats["loop_promotions"] != 1):
+        raise SystemExit(f"The null benchmark did not complete the expected invocations: {stats}")
+    samples = {False: [], True: []}
+    for pair in range(pairs):
+        for use_jit in (bool(pair % 2), not bool(pair % 2)):
+            env = (enabled if use_jit else baseline) | {"RUSTYOND_PROFILE_PROCS": "1"}
+            env.pop("RUSTYOND_CHAPLAIN_STATS", None)
+            result = run(command, env)
+            row = re.search(r"^\[proself\]\s+(\d+)us\s+[\d.]+% calls=(\d+)\s+/proc/accumulate_or_default$",
+                            result.stderr, re.MULTILINE)
+            if expected not in result.stdout.splitlines() or row is None or int(row[2]) != calls:
+                raise SystemExit("The timed null run did not execute equivalent work")
+            samples[use_jit].append(int(row[1]))
+    print(json.dumps({
+        "procedure": "/proc/accumulate_or_default", "calls_per_run": calls,
+        "instrumented_work_check_native_entries": native_entries,
+        "interpreter_self_us": samples[False], "chaplain_self_us": samples[True],
+        "median_interpreter_self_us": statistics.median(samples[False]),
+        "median_chaplain_self_us": statistics.median(samples[True]),
+    }))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
@@ -107,7 +154,12 @@ def main():
     parser.add_argument("--fields-dmb", type=Path, help="optional compiled chaplain_fields probe")
     parser.add_argument("--lists-dmb", type=Path, help="optional compiled chaplain_lists probe")
     parser.add_argument("--calls-dmb", type=Path, help="optional compiled chaplain_calls probe")
+    parser.add_argument("--nulls-dmb", type=Path, help="optional compiled chaplain_nulls probe")
+    parser.add_argument("--time-nulls", type=int, default=0,
+                        help="run this many paired proc-timed comparisons on the null fixture")
     args = parser.parse_args()
+    if args.time_nulls < 0 or (args.time_nulls and args.nulls_dmb is None):
+        parser.error("--time-nulls needs a positive pair count and --nulls-dmb")
     command = [args.runtime.resolve(strict=True), args.dmb.resolve(strict=True), "--auto"]
     baseline = os.environ.copy()
     baseline.pop("RUSTYOND_CHAPLAIN", None)
@@ -148,8 +200,13 @@ def main():
     if args.calls_dmb:
         stats = verify_calls(command[0], args.calls_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Direct calls, errors and suspension", stats))
+    if args.nulls_dmb:
+        stats = verify_nulls(command[0], args.nulls_dmb.resolve(strict=True), baseline, enabled)
+        checks.append(("IsNull arguments and numeric fallback", stats))
     for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
+    if args.time_nulls:
+        time_null_args(command[0], args.nulls_dmb.resolve(strict=True), baseline, enabled, args.time_nulls)
 
 
 if __name__ == "__main__":
