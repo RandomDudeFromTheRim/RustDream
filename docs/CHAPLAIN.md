@@ -66,6 +66,14 @@ A direct global or parent procedure call hands the materialized frame to the exi
 
 Linux x64 and Linux AArch64 CI also execute the runtime's generated function from its initial entry and the verified successor of a direct call. The tests check stack and fuel across that boundary and verify native updates and guarded exits for a scalar argument shadow. [Chaplain Linux execution checks](https://github.com/RandomDudeFromTheRim/RustDream/actions/runs/48785784168)
 
+### Tagged operands
+
+A procedure that contains a supported null, text or typepath constant can use a separate 64-bit operand lane. Zero selects the existing `F32` lane, and other words preserve the BYOND tag and 32-bit payload. Pure scalar procedures keep the original numeric guards and do not initialize the tagged lane. Arithmetic and scalar writes guard before reading a tagged operand. The runtime uses its existing truth, null and equality rules for tagged operands and restores each live operand at a call, return or interpreter exit.
+
+Native object and list operands borrow from the frame's argument vector. That vector remains visible to reclamation and native writes cannot replace a slot holding a reference. The native helpers read VM state and the interpreter restores normal ownership before it mutates a list or dispatches a call. Operations that would place a reference in interpreter scratch, reference-valued results from a delegated call, and arguments accessed through a materialized argument list use the interpreter. The `chaplain_tagged` fixture checks exact native execution, identity, a list mutation during a delegated call, a division error with a live borrowed operand, and sleep.
+
+Windows release verification exercised 18 tagged native entries and 20 tagged operations in the fixture, including two numeric resumptions and an interpreter continuation with a managed result. The same unmodified /tg/station DMB admitted 27 of 1,595 candidates and ran 55 tagged entries, with zero runtime errors. Field helpers recorded 4,583 successful reads. The existing equal-work scalar benchmark returned the same result and took 73.04 ms interpreted and 11.03 ms through Chaplain in the median run.
+
 The Windows verification uses the normal DreamDaemon differential harness and a second check that ensures the fixture really entered native code. Run the numeric probe once to produce its DMB, then point the verifier at the release runtime and compiled library.
 
 The Windows x64 release passed 70 targeted differential checks for the Chaplain fixtures, arithmetic, checked loops, argument dispatch, callback and cache roots, and sleep continuations. An earlier run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.

@@ -155,6 +155,28 @@ def verify_return_slot(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_tagged(runtime, dmb, baseline, enabled):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    names = r"t[123456]|yield_begin|yield_status"
+    procedures = {name: index for index, name in re.findall(rf"^proc\[(\d+)\] path=/proc/({names})\b", proc_list, re.MULTILINE)}
+    stats = compare(command, [procedures[f"t{i}"] for i in range(1, 7)], baseline, enabled)
+    if (stats.get("tagged_entries", 0) < 17 or stats.get("tagged_ops", 0) < 18
+            or stats["exits"] < 2 or stats["call_resumes"] < 2 or stats["call_guards"] < 1):
+        raise SystemExit(f"The tagged fixture missed native payload handling or guarded effects: {stats}")
+    follow = [procedures["yield_begin"], procedures["yield_status"]]
+    command += ["--quiet", "--exec-seq", ",".join(follow), "--exec-seq-until", "done:"]
+    expected = f"SEQ proc[{procedures['yield_status']}] -> done:11:10:1 (tag 0x06)"
+    for env in (baseline, enabled):
+        result = run(command, env)
+        if expected not in result.stdout.splitlines():
+            raise SystemExit("The suspended call with a list operand did not finish once")
+    suspended = execution_stats(result)
+    if suspended.get("tagged_entries") != 1 or suspended["call_handoffs"] != 1:
+        raise SystemExit(f"The tagged call did not reach the interpreter's sleep path: {suspended}")
+    return stats
+
+
 def time_null_args(runtime, dmb, baseline, enabled, pairs):
     command = [runtime, dmb, "--auto"]
     proc_list = run(command, baseline).stdout
@@ -204,6 +226,7 @@ def main():
     parser.add_argument("--nulls-dmb", type=Path, help="optional compiled chaplain_nulls probe")
     parser.add_argument("--arguments-dmb", type=Path, help="optional compiled chaplain_arguments probe")
     parser.add_argument("--return-slot-dmb", type=Path, help="optional compiled chaplain_return_slot probe")
+    parser.add_argument("--tagged-dmb", type=Path, help="optional compiled chaplain_tagged probe")
     parser.add_argument("--time-nulls", type=int, default=0,
                         help="run this many paired proc-timed comparisons on the null fixture")
     args = parser.parse_args()
@@ -261,6 +284,9 @@ def main():
     if args.return_slot_dmb:
         stats = verify_return_slot(command[0], args.return_slot_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Numeric procedure return-slot loads and stores", stats))
+    if args.tagged_dmb:
+        stats = verify_tagged(command[0], args.tagged_dmb.resolve(strict=True), baseline, enabled)
+        checks.append(("Tagged values, ownership boundaries and suspension", stats))
     for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
     if args.time_nulls:

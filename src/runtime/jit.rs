@@ -1,16 +1,17 @@
-//! Chaplain compiles scalar procedures whose effects can be handed back to the VM.
+//! Chaplain compiles procedures whose effects can be handed back to the VM.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt::Write;
+use std::mem::MaybeUninit;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::time::Instant;
 
 use super::field_sites::{FieldSites, NumericFieldExit};
 use super::predecode::{Slot, live_val};
-use super::state::{Frame, Outcome, Val, Vm, WORLD_CONTENTS, decode_value_val};
+use super::state::{Frame, Outcome, Val, Vm, WORLD_CONTENTS, decode_value_val, val_eq};
 
 const MAX_WORDS: usize = 256;
 const ARG_COUNT: usize = 16;
@@ -23,6 +24,7 @@ const RESULT: usize = DOT + 1;
 const LIMIT: usize = RESULT + 1;
 const CONSTANTS: usize = LIMIT + 1;
 const VALUE_COUNT: usize = CONSTANTS + MAX_WORDS;
+type TagLane = [u64; RESULT + 1];
 
 const LOOP_LEFT: usize = 0;
 const FUEL: usize = 1;
@@ -58,9 +60,9 @@ type Compile = unsafe extern "C" fn(
 type Free = unsafe extern "C" fn(*mut c_void);
 type CodeBytes = unsafe extern "C" fn(*const c_void) -> usize;
 #[cfg(target_arch = "x86_64")]
-type Entry = unsafe extern "sysv64" fn(*mut f32, *mut u32, *const c_void) -> u32;
+type Entry = unsafe extern "sysv64" fn(*mut f32, *mut u32, *const c_void, *mut u64) -> u32;
 #[cfg(not(target_arch = "x86_64"))]
-type Entry = unsafe extern "C" fn(*mut f32, *mut u32, *const c_void) -> u32;
+type Entry = unsafe extern "C" fn(*mut f32, *mut u32, *const c_void, *mut u64) -> u32;
 
 struct Backend {
     compile: Compile,
@@ -163,6 +165,8 @@ struct Stats {
     null_arg_entries: Cell<u64>,
     argument_writebacks: Cell<u64>,
     dot_writebacks: Cell<u64>,
+    tagged_entries: Cell<u64>,
+    tagged_ops: Cell<u64>,
     list_reads: Cell<u64>,
     list_guards: Cell<u64>,
     call_handoffs: Cell<u64>,
@@ -217,6 +221,9 @@ fn record_elapsed(start: Option<Instant>, total: &Cell<u64>) -> u64 {
 enum Helper {
     Field(usize),
     ListArgument(usize),
+    Equal { negate: bool },
+    Truth { negate: bool, scratch: bool },
+    IsNull,
 }
 
 struct RuntimeInputs<'call, 'dmb> {
@@ -279,18 +286,34 @@ extern "sysv64" fn read_scalar(
     site: u32,
     index: f32,
     result: *mut f32,
+    left: u64,
+    right: u64,
 ) -> u32 {
     // SAFETY: this symbol is registered only for trusted generated code using RuntimeInputs.
-    unsafe { scalar_result(context, site, index, result) }
+    unsafe { scalar_result(context, site, index, result, left, right) }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-extern "C" fn read_scalar(context: *const c_void, site: u32, index: f32, result: *mut f32) -> u32 {
+extern "C" fn read_scalar(
+    context: *const c_void,
+    site: u32,
+    index: f32,
+    result: *mut f32,
+    left: u64,
+    right: u64,
+) -> u32 {
     // SAFETY: this symbol is registered only for trusted generated code using RuntimeInputs.
-    unsafe { scalar_result(context, site, index, result) }
+    unsafe { scalar_result(context, site, index, result, left, right) }
 }
 
-unsafe fn scalar_result(context: *const c_void, site: u32, index: f32, result: *mut f32) -> u32 {
+unsafe fn scalar_result(
+    context: *const c_void,
+    site: u32,
+    index: f32,
+    result: *mut f32,
+    left: u64,
+    right: u64,
+) -> u32 {
     // SAFETY: the invocation owns this read-only context and the validated output slot.
     let inputs = unsafe { &*context.cast::<RuntimeInputs<'_, '_>>() };
     let Some(helper) = inputs.helpers.get(site as usize) else {
@@ -303,6 +326,20 @@ unsafe fn scalar_result(context: *const c_void, site: u32, index: f32, result: *
         match *helper {
             Helper::Field(pc) => inputs.numeric_field(pc).map(Some),
             Helper::ListArgument(argument) => Ok(inputs.numeric_list_item(argument, index)),
+            Helper::Equal { negate } => {
+                let a = unpack_value(left, unsafe { result.read() });
+                let b = unpack_value(right, index);
+                Ok((!frame_reference(b)).then(|| f32::from(val_eq(&a, &b) != negate)))
+            }
+            Helper::Truth { negate, scratch } => {
+                let value = unpack_value(left, index);
+                Ok((!scratch || !frame_reference(value))
+                    .then(|| f32::from(inputs.vm.truthy(&value) != negate)))
+            }
+            Helper::IsNull => Ok(Some(f32::from(super::execute::is_null_value(
+                inputs.frame,
+                unpack_value(left, index),
+            )))),
         }
     }))
     .unwrap_or(Err(NumericFieldExit::Panic));
@@ -313,8 +350,18 @@ unsafe fn scalar_result(context: *const c_void, site: u32, index: f32, result: *
             inputs.stats.field_exit(inputs.proc, pc, reason);
         }
         (&inputs.stats.field_reads, &inputs.stats.field_guards)
-    } else {
+    } else if matches!(helper, Helper::ListArgument(_)) {
         (&inputs.stats.list_reads, &inputs.stats.list_guards)
+    } else {
+        if let Ok(Some(value)) = value {
+            unsafe { result.write(value) };
+            if inputs.log {
+                let count = &inputs.stats.tagged_ops;
+                count.set(count.get().saturating_add(1));
+            }
+            return 1;
+        }
+        return 0;
     };
     if let Ok(Some(value)) = value {
         unsafe { result.write(value) };
@@ -420,7 +467,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={}",
+                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={} tagged_entries={} tagged_ops={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.budget_skips.get(),
@@ -444,7 +491,9 @@ impl Drop for Chaplain {
                 self.stats.code_bytes.get(),
                 self.stats.null_arg_entries.get(),
                 self.stats.argument_writebacks.get(),
-                self.stats.dot_writebacks.get()
+                self.stats.dot_writebacks.get(),
+                self.stats.tagged_entries.get(),
+                self.stats.tagged_ops.get()
             );
             let fields: BTreeMap<_, _> = NumericFieldExit::ALL
                 .into_iter()
@@ -571,13 +620,20 @@ impl Chaplain {
         };
         let compiled = &cache.code[index as usize];
 
+        let mut tagged_storage = MaybeUninit::<TagLane>::uninit();
+        let mut tags = compiled
+            .program
+            .tagged
+            .then(|| tagged_storage.write([0; RESULT + 1]));
         let Some(ScalarInputs {
             mut values,
             numeric_args,
             null_args,
             writable_args,
             dot_state,
-        }) = compiled.program.inputs(frame, stack, entry)
+        }) = compiled
+            .program
+            .inputs(frame, stack, entry, tags.as_deref_mut())
         else {
             let guards = if entry == 0 {
                 &self.stats.guards
@@ -602,6 +658,11 @@ impl Chaplain {
             dot_state,
         ];
         self.stats.entered.set(self.stats.entered.get() + 1);
+        if self.log && tags.is_some() {
+            self.stats
+                .tagged_entries
+                .set(self.stats.tagged_entries.get() + 1);
+        }
         if self.log && compiled.program.null_arguments != 0 {
             self.stats
                 .null_arg_entries
@@ -624,14 +685,17 @@ impl Chaplain {
             log: self.log,
             stats: &self.stats,
         };
-        // SAFETY: validated indices fit both buffers. The optional helper only reads the VM
-        // and returns a scalar, and all borrowed data outlives native execution.
+        // SAFETY: generated indices fit the buffers. A tagged reference is borrowed
+        // from the frame's unmaterialized arguments. Writes cannot replace those
+        // references and helpers neither publish nor release them.
         let start = self.log.then(Instant::now);
         let status = unsafe {
             (compiled.entry)(
                 values.as_mut_ptr(),
                 control.as_mut_ptr(),
                 ptr::from_ref(&inputs).cast(),
+                tags.as_deref_mut()
+                    .map_or(ptr::null_mut(), |lane| lane.as_mut_ptr()),
             )
         };
         record_elapsed(start, &self.stats.native_ns);
@@ -700,15 +764,24 @@ impl Chaplain {
         }
         stack.clear();
         match status {
-            RETURN_VALUE => Some(NativeResult::Done(Outcome::Done(Val::num(values[RESULT])))),
+            RETURN_VALUE => Some(NativeResult::Done(Outcome::Done(unpack_value(
+                tags.as_deref().map_or(0, |lane| lane[RESULT]),
+                values[RESULT],
+            )))),
             RETURN_DOT => Some(NativeResult::Done(Outcome::Done(frame.dot))),
             _ => {
-                stack.extend(
-                    values[STACK..STACK + resume_depth]
-                        .iter()
-                        .copied()
-                        .map(Val::num),
-                );
+                if let Some(tags) = tags {
+                    stack.extend(
+                        (STACK..STACK + resume_depth).map(|i| unpack_value(tags[i], values[i])),
+                    );
+                } else {
+                    stack.extend(
+                        values[STACK..STACK + resume_depth]
+                            .iter()
+                            .copied()
+                            .map(Val::num),
+                    );
+                }
                 let at = resume_pc?;
                 if let Some(call) = call {
                     self.stats
@@ -897,6 +970,7 @@ enum Op {
         parent: bool,
     },
     Constant(f32),
+    TaggedConstant(Val),
     SetLocal {
         index: usize,
         keep: bool,
@@ -1000,6 +1074,10 @@ impl Op {
                     parent: word == 0x2d,
                 }
             }
+            0x33 if words.get(*pc) == Some(&crate::bytecode::AM_NULL) => {
+                *pc += 1;
+                Self::TaggedConstant(Val::null())
+            }
             0x33 if words.get(*pc) == Some(&crate::bytecode::AM_SET_CACHE) => {
                 *pc += 1;
                 if !matches!(Slot::decode(words, pc).ok_or(operand)?, Slot::Src)
@@ -1069,13 +1147,16 @@ impl Op {
                 if *pc > words.len() {
                     return Err(operand);
                 }
-                if value.tag != 0x2a {
+                if value.tag == 0x2a {
+                    if !value.as_f32().is_finite() {
+                        return Err(Rejection::NonfiniteConstant);
+                    }
+                    Self::Constant(value.as_f32())
+                } else if static_tag(value) {
+                    Self::TaggedConstant(value)
+                } else {
                     return Err(Rejection::ConstantTag(value.tag));
                 }
-                if !value.as_f32().is_finite() {
-                    return Err(Rejection::NonfiniteConstant);
-                }
-                Self::Constant(value.as_f32())
             }
             0x0f..=0x11 | 0xf8..=0xfa => {
                 let to = *words.get(*pc).ok_or(operand)? as usize;
@@ -1115,6 +1196,7 @@ impl Op {
             | Self::Field
             | Self::ListItem { .. }
             | Self::Constant(_)
+            | Self::TaggedConstant(_)
             | Self::PushFlag => (0, 1),
             Self::SetLocal { keep, .. }
             | Self::SetArgument { keep, .. }
@@ -1166,6 +1248,7 @@ struct Program {
     null_arguments: u32,
     mutable_arguments: u32,
     uses_dot: bool,
+    tagged: bool,
     locals: u32,
     facts: Vec<Option<Facts>>,
     helpers: Vec<Helper>,
@@ -1205,6 +1288,7 @@ impl Program {
         let mut null_arguments = 0;
         let mut mutable_arguments = 0;
         let mut uses_dot = false;
+        let mut tagged = false;
         let mut locals = 0;
         let mut uses_helpers = false;
         let mut has_scalar_work = false;
@@ -1221,6 +1305,7 @@ impl Program {
                 Op::IsNullArgument(index) => null_arguments |= 1 << index,
                 Op::SetArgument { index, .. } => mutable_arguments |= 1 << index,
                 Op::Dot | Op::SetDot { .. } => uses_dot = true,
+                Op::TaggedConstant(_) => tagged = true,
                 Op::Field => uses_helpers = true,
                 Op::ListItem { index, .. } => {
                     uses_helpers = true;
@@ -1290,12 +1375,12 @@ impl Program {
         let mut constants = Vec::new();
         let mut helpers = Vec::new();
         let mut source = String::new();
-        if uses_helpers {
+        if uses_helpers || tagged {
             source.push_str(
-                "extern \"c\" U32 ChaplainCallback(U8 *state, U32 site, F32 index, F32 *out);\n",
+                "extern \"c\" U32 ChaplainCallback(U8 *state, U32 site, F32 index, F32 *out, U64 left, U64 right);\n",
             );
         }
-        source.push_str("U32 ChaplainEntry(F32 *v, U32 *c, U8 *state) {\n  F32 temp;\n");
+        source.push_str("U32 ChaplainEntry(F32 *v, U32 *c, U8 *state, U64 *t) {\n  F32 temp;\n");
         let mut calls = Vec::new();
         for (at, (op, fact)) in decoded.iter().zip(&facts).enumerate() {
             if let (Some((Op::Call { parent, .. }, after)), Some(_)) = (op, fact) {
@@ -1314,6 +1399,7 @@ impl Program {
                     &mut constants,
                     &mut helpers,
                     null_arguments | mutable_arguments,
+                    tagged,
                     op,
                     pc,
                     next,
@@ -1329,6 +1415,7 @@ impl Program {
             null_arguments,
             mutable_arguments,
             uses_dot,
+            tagged,
             locals,
             helpers,
             calls,
@@ -1336,7 +1423,13 @@ impl Program {
         })
     }
 
-    fn inputs(&self, frame: &Frame, stack: &[Val], entry: usize) -> Option<ScalarInputs> {
+    fn inputs(
+        &self,
+        frame: &Frame,
+        stack: &[Val],
+        entry: usize,
+        mut tags: Option<&mut TagLane>,
+    ) -> Option<ScalarInputs> {
         let Facts { depth, written } = *self.facts.get(entry)?.as_ref()?;
         if stack.len() != depth {
             return None;
@@ -1374,9 +1467,20 @@ impl Program {
                 null_args |= mask;
             }
             if self.arguments & mask != 0 {
+                let arg = if tags.is_some() {
+                    live_val(frame, arg)
+                } else {
+                    arg
+                };
                 if let Some(number) = finite_number(arg) {
                     numeric_args |= mask;
                     *slot = number;
+                } else if let Some(tags) = tags.as_deref_mut() {
+                    if !(static_tag(arg) || arg.tag == 0x2a || vector_args && frame_reference(arg))
+                    {
+                        return None;
+                    }
+                    tags[i] = pack_tag(arg);
                 } else if deferred_args & mask == 0 {
                     return None;
                 }
@@ -1391,7 +1495,17 @@ impl Program {
             }
         }
         for (i, operand) in stack.iter().enumerate() {
-            values[STACK + i] = finite_number(*operand)?;
+            if let Some(number) = finite_number(*operand) {
+                values[STACK + i] = number;
+            } else if let Some(tags) = tags.as_deref_mut()
+                && (static_tag(*operand) || operand.tag == 0x2a)
+            {
+                // Returned references may be owned solely by the operand stack.
+                // Leave those continuations to the interpreter.
+                tags[STACK + i] = pack_tag(*operand);
+            } else {
+                return None;
+            }
         }
         values[LIMIT] = f32::MAX;
         values[CONSTANTS..CONSTANTS + self.constants.len()].copy_from_slice(&self.constants);
@@ -1402,6 +1516,30 @@ impl Program {
             writable_args,
             dot_state,
         })
+    }
+}
+
+fn static_tag(value: Val) -> bool {
+    matches!(value.tag, 0 | 0x06 | 0x08..=0x0b | 0x20)
+}
+
+fn frame_reference(value: Val) -> bool {
+    matches!(value.tag, 0x28 | 0x29)
+}
+
+// Zero selects the F32 lane. Other words hold the BYOND tag and 32-bit payload.
+fn pack_tag(value: Val) -> u64 {
+    ((u64::from(value.tag) + 1) << 32) | u64::from(value.data)
+}
+
+fn unpack_value(tag: u64, number: f32) -> Val {
+    if tag == 0 {
+        Val::num(number)
+    } else {
+        Val {
+            tag: ((tag >> 32) - 1) as u8,
+            data: tag as u32,
+        }
     }
 }
 
@@ -1449,6 +1587,7 @@ fn emit(
     constants: &mut Vec<f32>,
     helpers: &mut Vec<Helper>,
     deferred_args: u32,
+    tagged: bool,
     op: Op,
     pc: usize,
     next: usize,
@@ -1458,7 +1597,25 @@ fn emit(
     let lhs = STACK + depth.saturating_sub(2);
     let push = STACK + depth;
     let _ = writeln!(source, "L{pc}:");
+    if tagged {
+        match op {
+            Op::Binary(_) | Op::Compare("<" | ">" | "<=" | ">=") => {
+                let _ = writeln!(source, "  if (t[{lhs}] || t[{top}]) return {pc};");
+            }
+            Op::SetLocal { .. }
+            | Op::SetArgument { .. }
+            | Op::SetDot { .. }
+            | Op::ModifyLocal { .. }
+            | Op::Negate => {
+                let _ = writeln!(source, "  if (t[{top}]) return {pc};");
+            }
+            _ => {}
+        }
+    }
     let _ = match op {
+        Op::Argument(index) if tagged => {
+            writeln!(source, "  v[{push}] = v[{index}]; t[{push}] = t[{index}];")
+        }
         Op::Argument(index) => {
             emit_numeric_arg_guard(source, pc, index, deferred_args);
             writeln!(source, "  v[{push}] = v[{index}];")
@@ -1478,7 +1635,7 @@ fn emit(
             helpers.push(Helper::Field(pc));
             writeln!(
                 source,
-                "  if (!ChaplainCallback(state, {site}, 0, &v[{push}])) return {pc};"
+                "  if (!ChaplainCallback(state, {site}, 0, &v[{push}], 0, 0)) return {pc};"
             )
         }
         Op::Call { .. } => writeln!(
@@ -1491,7 +1648,11 @@ fn emit(
             helpers.push(Helper::ListArgument(argument));
             let index = match index {
                 IndexOperand::Argument(index) => {
-                    emit_numeric_arg_guard(source, pc, index, deferred_args);
+                    if tagged {
+                        let _ = writeln!(source, "  if (t[{index}]) return {pc};");
+                    } else {
+                        emit_numeric_arg_guard(source, pc, index, deferred_args);
+                    }
                     index
                 }
                 IndexOperand::Local(index) => LOCALS + index,
@@ -1503,7 +1664,7 @@ fn emit(
             };
             writeln!(
                 source,
-                "  if (!ChaplainCallback(state, {site}, v[{index}], &v[{push}])) return {pc};"
+                "  if (!ChaplainCallback(state, {site}, v[{index}], &v[{push}], 0, 0)) return {pc};"
             )
         }
         Op::Constant(value) => {
@@ -1511,6 +1672,7 @@ fn emit(
             constants.push(value);
             writeln!(source, "  v[{push}] = v[{index}];")
         }
+        Op::TaggedConstant(value) => writeln!(source, "  t[{push}] = {};", pack_tag(value)),
         Op::SetLocal { index, .. } => writeln!(
             source,
             "  v[{}] = v[{top}]; c[{WRITTEN}] |= {};",
@@ -1519,11 +1681,16 @@ fn emit(
         ),
         Op::SetArgument { index, .. } => {
             let mask = 1_u32 << index;
-            writeln!(
+            let _ = writeln!(
                 source,
                 "  if (!(c[{WRITABLE_ARGS}] & {mask})) return {pc};\n  v[{index}] = v[{top}]; c[{WRITTEN_ARGS}] |= {mask};\n  c[{NUMERIC_ARGS}] |= {mask}; c[{NULL_ARGS}] &= {};",
                 !mask
-            )
+            );
+            if tagged {
+                writeln!(source, "  t[{index}] = 0;")
+            } else {
+                Ok(())
+            }
         }
         Op::SetDot { .. } => writeln!(
             source,
@@ -1557,11 +1724,56 @@ fn emit(
                 Ok(())
             }
         }
+        Op::Compare(symbol @ ("==" | "!=")) if tagged => {
+            let site = helpers.len();
+            helpers.push(Helper::Equal {
+                negate: symbol == "!=",
+            });
+            writeln!(
+                source,
+                "  if (t[{lhs}] || t[{top}]) {{\n    if (!ChaplainCallback(state, {site}, v[{top}], &v[{lhs}], t[{lhs}], t[{top}])) return {pc};\n    c[{FLAG}] = v[{lhs}] != 0.0; t[{lhs}] = 0;\n  }} else {{ c[{FLAG}] = v[{lhs}] {symbol} v[{top}]; v[{lhs}] = c[{FLAG}]; }}"
+            )
+        }
         Op::Compare(symbol) => writeln!(
             source,
             "  c[{FLAG}] = v[{lhs}] {symbol} v[{top}]; v[{lhs}] = c[{FLAG}];"
         ),
         Op::Negate => writeln!(source, "  v[{top}] = -v[{top}];"),
+        Op::Not | Op::IsNull | Op::SetFlag if tagged => {
+            let site = helpers.len();
+            let helper = match op {
+                Op::Not => Helper::Truth {
+                    negate: true,
+                    scratch: false,
+                },
+                Op::SetFlag => Helper::Truth {
+                    negate: false,
+                    scratch: true,
+                },
+                _ => Helper::IsNull,
+            };
+            helpers.push(helper);
+            let _ = writeln!(
+                source,
+                "  if (t[{top}]) {{\n    if (!ChaplainCallback(state, {site}, v[{top}], &temp, t[{top}], 0)) return {pc};"
+            );
+            if matches!(op, Op::SetFlag) {
+                writeln!(
+                    source,
+                    "    c[{FLAG}] = temp != 0.0;\n  }} else {{ c[{FLAG}] = v[{top}] != 0.0; }}"
+                )
+            } else if matches!(op, Op::Not) {
+                writeln!(
+                    source,
+                    "    v[{top}] = temp; t[{top}] = 0;\n  }} else {{ v[{top}] = v[{top}] == 0.0; }}"
+                )
+            } else {
+                writeln!(
+                    source,
+                    "    v[{top}] = temp; t[{top}] = 0;\n  }} else {{ v[{top}] = 0.0; }}"
+                )
+            }
+        }
         Op::Not => writeln!(source, "  v[{top}] = (v[{top}] == 0.0);"),
         Op::IsNull => writeln!(source, "  v[{top}] = 0.0;"),
         Op::SetFlag => writeln!(source, "  c[{FLAG}] = v[{top}] != 0.0;"),
@@ -1587,8 +1799,31 @@ fn emit(
             }
         }
         Op::ReturnDot => writeln!(source, "  return {RETURN_DOT};"),
-        Op::ReturnValue => writeln!(source, "  v[{RESULT}] = v[{top}]; return {RETURN_VALUE};"),
+        Op::ReturnValue => {
+            if tagged {
+                let _ = writeln!(source, "  t[{RESULT}] = t[{top}];");
+            }
+            writeln!(source, "  v[{RESULT}] = v[{top}]; return {RETURN_VALUE};")
+        }
     };
+    if tagged
+        && matches!(
+            op,
+            Op::Local(_)
+                | Op::Dot
+                | Op::Field
+                | Op::ListItem { .. }
+                | Op::Constant(_)
+                | Op::IsNullArgument(_)
+                | Op::PushFlag
+                | Op::AdjustLocal {
+                    result: Some(_),
+                    ..
+                }
+        )
+    {
+        let _ = writeln!(source, "  t[{push}] = 0;");
+    }
 }
 
 fn emit_numeric_arg_guard(source: &mut String, pc: usize, index: usize, deferred_args: u32) {
@@ -1677,15 +1912,27 @@ mod tests {
             .copy_from_slice(&compiled.program.constants);
         control[FUEL] = 2;
         // SAFETY: the module's validated scalar function uses both live buffers and no helper.
-        let status =
-            unsafe { (compiled.entry)(values.as_mut_ptr(), control.as_mut_ptr(), ptr::null()) };
+        let status = unsafe {
+            (compiled.entry)(
+                values.as_mut_ptr(),
+                control.as_mut_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+            )
+        };
         assert_eq!(status, CALL_BASE + 6);
         assert_eq!(control[FUEL], 1);
         assert_eq!(values[STACK].to_bits(), values[0].to_bits());
         control[ENTRY_PC] = 9;
         // Model a callee that returned its argument, leaving the same numeric stack slot.
-        let status =
-            unsafe { (compiled.entry)(values.as_mut_ptr(), control.as_mut_ptr(), ptr::null()) };
+        let status = unsafe {
+            (compiled.entry)(
+                values.as_mut_ptr(),
+                control.as_mut_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+            )
+        };
         assert_eq!(status, RETURN_VALUE);
         assert_eq!(values[RESULT].to_bits(), 0.0_f32.to_bits());
     }
@@ -1712,8 +1959,14 @@ mod tests {
             control[WRITABLE_ARGS] = u32::from(writable);
             values[0] = 0.0;
             // SAFETY: both live buffers match the validated function and it uses no helper.
-            let status =
-                unsafe { (compiled.entry)(values.as_mut_ptr(), control.as_mut_ptr(), ptr::null()) };
+            let status = unsafe {
+                (compiled.entry)(
+                    values.as_mut_ptr(),
+                    control.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                )
+            };
             if writable {
                 assert_eq!(status, RETURN_VALUE);
                 assert_eq!(values[RESULT], 9.0);
@@ -1728,5 +1981,34 @@ mod tests {
                 assert_eq!(control[WRITTEN_ARGS], 0);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires RUSTYOND_CHAPLAIN pointing to a built compiler library"]
+    fn generated_code_preserves_a_tagged_payload() {
+        let _active = COMPILER_TEST_LOCK.lock().unwrap();
+        let path = std::env::var_os("RUSTYOND_CHAPLAIN").expect("path to the Stage 0 library");
+        let backend = Backend::open(Path::new(&path)).unwrap();
+        let words = [0x50, 1, 0x50, 1, 0x3e, 0x51, 0x60, 0x1206, 0x3456, 0x12];
+        let compiled = backend.compile(Program::lower(&words).unwrap()).unwrap();
+        let mut values = [0.0; VALUE_COUNT];
+        values[LIMIT] = f32::MAX;
+        values[CONSTANTS..CONSTANTS + compiled.program.constants.len()]
+            .copy_from_slice(&compiled.program.constants);
+        let mut control = [0; CONTROL_COUNT];
+        let mut tags = [0; RESULT + 1];
+        // SAFETY: the function uses the three live buffers and has no callback.
+        let status = unsafe {
+            (compiled.entry)(
+                values.as_mut_ptr(),
+                control.as_mut_ptr(),
+                ptr::null(),
+                tags.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, RETURN_VALUE);
+        let value = super::unpack_value(tags[RESULT], values[RESULT]);
+        assert_eq!(value.tag, 0x06);
+        assert_eq!(value.data, 0x123456);
     }
 }
