@@ -250,7 +250,7 @@ def verify_admission_budget(runtime, dm_compiler, baseline, enabled, timing_runs
             if "EXEC ok result=105452 (tag 0x2a)" not in result.stdout.splitlines():
                 raise SystemExit(f"Admission budget fixture result differs: {result.stdout[-1600:]}")
         stats = execution_stats(result)
-        timing = admission_timing(result)
+        timing = phase_timing(result)
         if (stats["compiled"], stats["rejected"], stats["entered"]) != (64, 1, 104):
             raise SystemExit(f"Chaplain did not retain admitted procedures after exhausting its budget: {stats}")
         if (timing["lookup_budget_exhausted_checks"], timing["lookup_rejected_checks"],
@@ -265,7 +265,7 @@ def verify_admission_budget(runtime, dm_compiler, baseline, enabled, timing_runs
             unprofiled.pop("RUSTYOND_CHAPLAIN_PROFILE_PHASES", None)
             for _ in range(timing_runs):
                 result = run(command, profiled)
-                timing = admission_timing(result)
+                timing = phase_timing(result)
                 if ("EXEC ok result=200000 (tag 0x2a)" not in result.stdout.splitlines()
                         or timing["lookup_rejected_checks"] != 199_968):
                     raise SystemExit(f"The cached-rejection timing run did different work: {timing}")
@@ -283,10 +283,10 @@ def verify_admission_budget(runtime, dm_compiler, baseline, enabled, timing_runs
         return stats
 
 
-def admission_timing(result):
+def phase_timing(result):
     timing = re.search(r"^\[chaplain-timing\] (\{.*\})$", result.stderr, re.MULTILINE)
     if timing is None:
-        raise SystemExit("Chaplain did not publish admission timings")
+        raise SystemExit("Chaplain did not publish phase timings")
     return json.loads(timing[1])
 
 
@@ -301,8 +301,9 @@ def time_null_args(runtime, dmb, baseline, enabled, pairs):
     calls = 6_000
     # The first two numeric calls contribute 128 checked backedges each.
     native_entries = calls - 4
-    proof = run(command, enabled)
+    proof = run(command, enabled | {"RUSTYOND_CHAPLAIN_PROFILE_PHASES": "1"})
     stats = execution_stats(proof)
+    timings = phase_timing(proof)
     if (expected not in proof.stdout.splitlines() or stats["null_arg_entries"] != native_entries
             or stats["loop_promotions"] != 1):
         raise SystemExit(f"The null benchmark did not complete the expected invocations: {stats}")
@@ -320,6 +321,8 @@ def time_null_args(runtime, dmb, baseline, enabled, pairs):
     print(json.dumps({
         "procedure": "/proc/accumulate_or_default", "calls_per_run": calls,
         "instrumented_work_check_native_entries": native_entries,
+        "instrumented_prepare_ns": timings["prepare_ns"],
+        "instrumented_generated_ns_excluding_helpers": timings["native_excluding_helpers_ns"],
         "interpreter_self_us": samples[False], "chaplain_self_us": samples[True],
         "median_interpreter_self_us": statistics.median(samples[False]),
         "median_chaplain_self_us": statistics.median(samples[True]),

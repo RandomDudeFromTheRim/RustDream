@@ -24,8 +24,7 @@ const STACK: usize = LOCALS + LOCAL_COUNT;
 const DOT: usize = STACK + STACK_COUNT;
 const RESULT: usize = DOT + 1;
 const LIMIT: usize = RESULT + 1;
-const CONSTANTS: usize = LIMIT + 1;
-const VALUE_COUNT: usize = CONSTANTS + MAX_WORDS;
+const VALUE_COUNT: usize = LIMIT + 1;
 type TagLane = [u64; RESULT + 1];
 
 const LOOP_LEFT: usize = 0;
@@ -62,9 +61,9 @@ type Compile = unsafe extern "C" fn(
 type Free = unsafe extern "C" fn(*mut c_void);
 type CodeBytes = unsafe extern "C" fn(*const c_void) -> usize;
 #[cfg(target_arch = "x86_64")]
-type Entry = unsafe extern "sysv64" fn(*mut f32, *mut u32, *const c_void, *mut u64) -> u32;
+type Entry = unsafe extern "sysv64" fn(*mut f32, *mut u32, *const c_void, *mut u64, *const f32) -> u32;
 #[cfg(not(target_arch = "x86_64"))]
-type Entry = unsafe extern "C" fn(*mut f32, *mut u32, *const c_void, *mut u64) -> u32;
+type Entry = unsafe extern "C" fn(*mut f32, *mut u32, *const c_void, *mut u64, *const f32) -> u32;
 
 struct Backend {
     compile: Compile,
@@ -866,7 +865,8 @@ impl Chaplain {
         };
         // SAFETY: generated indices fit the buffers. A tagged reference is borrowed
         // from the frame's unmaterialized arguments. Writes cannot replace those
-        // references and helpers neither publish nor release them.
+        // references and helpers neither publish nor release them. The program
+        // owns the constant buffer and generated code only reads it.
         record_elapsed(prepare, &self.stats.prepare_ns);
         let start = self.log.then(Instant::now);
         let status = unsafe {
@@ -876,6 +876,7 @@ impl Chaplain {
                 ptr::from_ref(&inputs).cast(),
                 tags.as_deref_mut()
                     .map_or(ptr::null_mut(), |lane| lane.as_mut_ptr()),
+                compiled.program.constants.as_ptr(),
             )
         };
         record_elapsed(start, &self.stats.native_ns);
@@ -1599,7 +1600,7 @@ impl Program {
                 "extern \"c\" U32 ChaplainCallback(U8 *state, U32 site, F32 index, F32 *out, U64 left, U64 right);\n",
             );
         }
-        source.push_str("U32 ChaplainEntry(F32 *v, U32 *c, U8 *state, U64 *t) {\n  F32 temp;\n");
+        source.push_str("U32 ChaplainEntry(F32 *v, U32 *c, U8 *state, U64 *t, F32 *constants) {\n  F32 temp;\n");
         let mut calls = Vec::new();
         for (at, (op, fact)) in decoded.iter().zip(&facts).enumerate() {
             if let (Some((Op::Call { kind, .. }, after)), Some(_)) = (op, fact) {
@@ -1667,11 +1668,11 @@ impl Program {
         }
         let deferred_args = self.null_arguments | self.mutable_arguments;
         let vector_args = frame.args_list.get().is_none();
-        for (i, slot) in values[..ARG_COUNT].iter_mut().enumerate() {
+        let mut arguments = self.arguments | deferred_args;
+        while arguments != 0 {
+            let i = arguments.trailing_zeros() as usize;
             let mask = 1 << i;
-            if (self.arguments | deferred_args) & mask == 0 {
-                continue;
-            }
+            arguments &= !mask;
             let arg = frame.argument(i);
             if self.mutable_arguments & mask != 0
                 && vector_args
@@ -1693,7 +1694,7 @@ impl Program {
                 };
                 if let Some(number) = finite_number(arg) {
                     numeric_args |= mask;
-                    *slot = number;
+                    values[i] = number;
                 } else if let Some(tags) = tags.as_deref_mut() {
                     if !(static_tag(arg) || arg.tag == 0x2a || vector_args && frame_reference(arg))
                     {
@@ -1705,12 +1706,17 @@ impl Program {
                 }
             }
         }
-        for i in 0..LOCAL_COUNT {
-            if self.locals & (1 << i) != 0 && !matches!(frame.locals.get(i)?.tag, 0x00 | 0x2a) {
+        let mut locals = self.locals | written;
+        while locals != 0 {
+            let i = locals.trailing_zeros() as usize;
+            let mask = 1 << i;
+            locals &= !mask;
+            let value = *frame.locals.get(i)?;
+            if self.locals & mask != 0 && !matches!(value.tag, 0x00 | 0x2a) {
                 return None;
             }
-            if written & (1 << i) != 0 {
-                values[LOCALS + i] = finite_number(*frame.locals.get(i)?)?;
+            if written & mask != 0 {
+                values[LOCALS + i] = finite_number(value)?;
             }
         }
         for (i, operand) in stack.iter().enumerate() {
@@ -1727,7 +1733,6 @@ impl Program {
             }
         }
         values[LIMIT] = f32::MAX;
-        values[CONSTANTS..CONSTANTS + self.constants.len()].copy_from_slice(&self.constants);
         Some(ScalarInputs {
             values,
             numeric_args,
@@ -1865,31 +1870,31 @@ fn emit(
         Op::ListItem { argument, index } => {
             let site = helpers.len();
             helpers.push(Helper::ListArgument(argument));
-            let index = match index {
+            let (buffer, index) = match index {
                 IndexOperand::Argument(index) => {
                     if tagged {
                         let _ = writeln!(source, "  if (t[{index}]) return {pc};");
                     } else {
                         emit_numeric_arg_guard(source, pc, index, deferred_args);
                     }
-                    index
+                    ("v", index)
                 }
-                IndexOperand::Local(index) => LOCALS + index,
+                IndexOperand::Local(index) => ("v", LOCALS + index),
                 IndexOperand::Constant(value) => {
-                    let index = CONSTANTS + constants.len();
+                    let index = constants.len();
                     constants.push(value);
-                    index
+                    ("constants", index)
                 }
             };
             writeln!(
                 source,
-                "  if (!ChaplainCallback(state, {site}, v[{index}], &v[{push}], 0, 0)) return {pc};"
+                "  if (!ChaplainCallback(state, {site}, {buffer}[{index}], &v[{push}], 0, 0)) return {pc};"
             )
         }
         Op::Constant(value) => {
-            let index = CONSTANTS + constants.len();
+            let index = constants.len();
             constants.push(value);
-            writeln!(source, "  v[{push}] = v[{index}];")
+            writeln!(source, "  v[{push}] = constants[{index}];")
         }
         Op::TaggedConstant(value) => writeln!(source, "  t[{push}] = {};", pack_tag(value)),
         Op::SetLocal { index, .. } => writeln!(
@@ -1927,14 +1932,14 @@ fn emit(
             result,
         } => {
             let local = LOCALS + index;
-            let constant = CONSTANTS + constants.len();
+            let constant = constants.len();
             constants.push(delta);
             if result == Some(false) {
                 let _ = writeln!(source, "  v[{push}] = v[{local}];");
             }
             let _ = writeln!(
                 source,
-                "  v[{local}] = v[{local}] + v[{constant}]; c[{WRITTEN}] |= {};",
+                "  v[{local}] = v[{local}] + constants[{constant}]; c[{WRITTEN}] |= {};",
                 1_u32 << index
             );
             if result == Some(true) {
@@ -2071,7 +2076,7 @@ fn emit_binary(
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, CALL_BASE, CONSTANTS, CONTROL_COUNT, ENTRY_PC, FUEL, Helper, LIMIT, NULL_ARGS,
+        Backend, CALL_BASE, CONTROL_COUNT, ENTRY_PC, FUEL, Helper, LIMIT, NULL_ARGS,
         NUMERIC_ARGS, Program, RESULT, RETURN_VALUE, STACK, VALUE_COUNT, WRITABLE_ARGS,
         WRITTEN_ARGS,
     };
@@ -2127,8 +2132,6 @@ mod tests {
         let mut control = [0; CONTROL_COUNT];
         values[0] = 16_777_216.0;
         values[LIMIT] = f32::MAX;
-        values[CONSTANTS..CONSTANTS + compiled.program.constants.len()]
-            .copy_from_slice(&compiled.program.constants);
         control[FUEL] = 2;
         // SAFETY: the module's validated scalar function uses both live buffers and no helper.
         let status = unsafe {
@@ -2137,6 +2140,7 @@ mod tests {
                 control.as_mut_ptr(),
                 ptr::null(),
                 ptr::null_mut(),
+                compiled.program.constants.as_ptr(),
             )
         };
         assert_eq!(status, CALL_BASE + 6);
@@ -2150,6 +2154,7 @@ mod tests {
                 control.as_mut_ptr(),
                 ptr::null(),
                 ptr::null_mut(),
+                compiled.program.constants.as_ptr(),
             )
         };
         assert_eq!(status, RETURN_VALUE);
@@ -2169,8 +2174,6 @@ mod tests {
         let compiled = backend.compile(Program::lower(&words).unwrap()).unwrap();
         let mut values = [0.0; VALUE_COUNT];
         values[LIMIT] = f32::MAX;
-        values[CONSTANTS..CONSTANTS + compiled.program.constants.len()]
-            .copy_from_slice(&compiled.program.constants);
         for writable in [true, false] {
             let mut control = [0; CONTROL_COUNT];
             control[FUEL] = 2;
@@ -2184,6 +2187,7 @@ mod tests {
                     control.as_mut_ptr(),
                     ptr::null(),
                     ptr::null_mut(),
+                    compiled.program.constants.as_ptr(),
                 )
             };
             if writable {
@@ -2212,8 +2216,6 @@ mod tests {
         let compiled = backend.compile(Program::lower(&words).unwrap()).unwrap();
         let mut values = [0.0; VALUE_COUNT];
         values[LIMIT] = f32::MAX;
-        values[CONSTANTS..CONSTANTS + compiled.program.constants.len()]
-            .copy_from_slice(&compiled.program.constants);
         let mut control = [0; CONTROL_COUNT];
         let mut tags = [0; RESULT + 1];
         // SAFETY: the function uses the three live buffers and has no callback.
@@ -2223,6 +2225,7 @@ mod tests {
                 control.as_mut_ptr(),
                 ptr::null(),
                 tags.as_mut_ptr(),
+                compiled.program.constants.as_ptr(),
             )
         };
         assert_eq!(status, RETURN_VALUE);
