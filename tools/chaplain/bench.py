@@ -22,6 +22,8 @@ import winproc
 MIB = 1024 * 1024
 MC_READY = re.compile(r"^MC initialized at tick (\d+), wall_seconds=([\d.]+)$", re.MULTILINE)
 HEADLESS = re.compile(r"^HEADLESS completed_ticks=(\d+) active_seconds=([\d.]+)$", re.MULTILINE)
+PLAYING = re.compile(r"^ROUND playing tick=(\d+) ticks_to_playing=\d+ setup_seconds=([\d.]+)$", re.MULTILINE)
+ROUND = re.compile(r"^ROUND simulated_ticks=(\d+) final_tick=(\d+) active_seconds=([\d.]+)$", re.MULTILINE)
 
 
 def percentile(samples, ratio):
@@ -55,6 +57,8 @@ def run_boot(options, enabled):
                "--until-mc", str(options.tick_limit)]
     if options.steady_ticks:
         command.extend(["--serve", str(options.steady_ticks)])
+    if options.round_ticks:
+        command.extend(["--headless-round", str(options.tick_limit), "--round-sim", str(options.round_ticks)])
     with tempfile.TemporaryDirectory(prefix="chaplain-boot-") as directory:
         work = Path(directory)
         shutil.copytree(options.seed, work, dirs_exist_ok=True)
@@ -88,13 +92,21 @@ def run_boot(options, enabled):
             logs.seek(0)
             output = logs.read().decode("utf-8", errors="replace")
     ready = MC_READY.search(output)
-    if process.returncode or not ready:
+    if not ready:
         timed_out = re.search(r"^MC initialization timeout at tick \d+.*$", output, re.MULTILINE)
         status = timed_out[0] if timed_out else f"return code {process.returncode}"
         raise SystemExit(f"Boot did not reach MC initialization ({status})")
-    headless = HEADLESS.search(output)
-    if options.steady_ticks and (not headless or int(headless[1]) != options.steady_ticks):
-        raise SystemExit("VM did not complete the requested post-boot ticks")
+    if process.returncode:
+        round_error = re.search(r"^ROUND error: (.+)$", output, re.MULTILINE)
+        status = round_error[1] if round_error else f"return code {process.returncode}"
+        raise SystemExit(f"VM did not complete the benchmark ({status})")
+    playing = PLAYING.search(output) if options.round_ticks else None
+    requested_ticks = options.round_ticks or options.steady_ticks
+    completion = (ROUND if options.round_ticks else HEADLESS).search(output) if requested_ticks else None
+    if requested_ticks and (not completion or int(completion[1]) != requested_ticks):
+        raise SystemExit("VM did not complete the requested steady ticks")
+    if options.round_ticks and (not playing or int(completion[2]) - int(playing[1]) != requested_ticks):
+        raise SystemExit("VM did not complete a fixed tick window in playing state")
     jit = re.search(r"^\[chaplain\] (compiled=\d+(?: [a-z_]+=\d+)+)$", output, re.MULTILINE)
     if enabled and not options.timing_only and not jit:
         raise SystemExit("Chaplain did not publish statistics for the completed boot")
@@ -106,7 +118,7 @@ def run_boot(options, enabled):
     if reasons:
         jit_stats["reasons"] = reasons[-1]
     if options.profile_only:
-        profile_output = output[headless.end():] if options.steady_ticks else output
+        profile_output = output[completion.end():] if completion else output
         profile = [row for row in json_rows(profile_output, "chaplain-profile") if row["profiled_procedures"]]
         if not profile:
             raise SystemExit("The interpreter did not publish an eligibility profile")
@@ -126,26 +138,41 @@ def run_boot(options, enabled):
         "ticks_ge_1ms": len(ticks), "p90_of_ticks_ge_1ms_us": percentile(ticks, 0.9),
         "max_tick_us": max(ticks, default=None), **jit_stats,
     }
-    if headless:
-        seconds = float(headless[2])
-        post_ticks = [row["active_us"] for row in tick_rows if row["mode"] == "headless"]
+    if completion:
+        checkpoint = "playing" if playing else "boot"
+        tick_mode = "playing" if playing else "headless"
+        seconds = float(completion[3] if playing else completion[2])
+        post_ticks = [row["active_us"] for row in tick_rows if row["mode"] == tick_mode]
         steady = {
-            "ticks": int(headless[1]), "active_s": seconds,
-            "ticks_per_second": int(headless[1]) / seconds if seconds else None,
+            "ticks": requested_ticks, "active_s": seconds,
+            "ticks_per_second": requested_ticks / seconds if seconds else None,
             "ticks_ge_1ms": len(post_ticks),
             "p90_of_ticks_ge_1ms_us": percentile(post_ticks, 0.9),
             "max_tick_us": max(post_ticks, default=None),
         }
-        boot_stats = json_rows(output, "chaplain-boot")
+        if playing:
+            first, final = int(playing[1]), int(completion[2])
+            audit_rows = map(json.loads, re.findall(r"^AUDIT-FIRE (\{.*\})$", output, re.MULTILINE))
+            audits = [row for row in audit_rows if first < row["tick"] <= final]
+            audit_errors = re.search(r"^AUDIT total=(\d+)", output, re.MULTILINE)
+            steady.update(
+                start_tick=first, final_tick=final, setup_s=float(playing[2]),
+                audited_calls=sum(sum((row["calls"] or {}).values()) for row in audits),
+                queue_returns=sum(row["queue_returns"] for row in audits),
+                queue_failures=sum(row["queue_failures"] for row in audits),
+            )
+            if audit_errors:
+                result["runtime_errors"] = int(audit_errors[1])
+        checkpoint_stats = json_rows(output, f"chaplain-{checkpoint}")
         if enabled and not options.timing_only:
-            if not boot_stats:
-                raise SystemExit("Chaplain did not publish its boot checkpoint")
-            steady["chaplain"] = counter_delta(jit_stats, boot_stats[-1])
+            if not checkpoint_stats:
+                raise SystemExit(f"Chaplain did not publish its {checkpoint} checkpoint")
+            steady["chaplain"] = counter_delta(jit_stats, checkpoint_stats[-1])
         if timings:
-            boot_times = json_rows(output, "chaplain-boot-timing")
-            if not boot_times:
-                raise SystemExit("Chaplain did not publish phase timing at boot completion")
-            steady["phase_timing"] = counter_delta(timings[-1], boot_times[-1])
+            checkpoint_times = json_rows(output, f"chaplain-{checkpoint}-timing")
+            if not checkpoint_times:
+                raise SystemExit(f"Chaplain did not publish phase timing at {checkpoint} checkpoint")
+            steady["phase_timing"] = counter_delta(timings[-1], checkpoint_times[-1])
         result["steady"] = steady
     print(json.dumps(result), flush=True)
     return result
@@ -169,8 +196,11 @@ def main():
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--tick-limit", type=int, default=5000)
     parser.add_argument("--memory-mib", type=int, default=4096)
-    parser.add_argument("--steady-ticks", type=int, default=0,
+    tick_window = parser.add_mutually_exclusive_group()
+    tick_window.add_argument("--steady-ticks", type=int, default=0,
                         help="post-initialization ticks to run without a game listener")
+    tick_window.add_argument("--round-ticks", type=int, default=0,
+                        help="run this many ticks in playing state using the headless round driver")
     parser.add_argument("--phase-timing", action="store_true",
                         help="measure native lookup, frame preparation, callbacks and writeback")
     options = parser.parse_args()
@@ -184,8 +214,8 @@ def main():
         parser.error("--world must identify a DMB filename directly under --seed")
     if min(options.pairs, options.timeout, options.tick_limit, options.memory_mib) <= 0:
         parser.error("benchmark limits must be positive")
-    if options.steady_ticks < 0:
-        parser.error("--steady-ticks cannot be negative")
+    if min(options.steady_ticks, options.round_ticks) < 0:
+        parser.error("tick counts cannot be negative")
     if options.phase_timing and (options.profile_only or options.timing_only):
         parser.error("--phase-timing needs Chaplain diagnostic reporting")
     runs = {True: [], False: []}
@@ -199,7 +229,7 @@ def main():
     summary = {}
     for enabled, name in ((False, "interpreter"), (True, "chaplain")):
         summary[f"median_{name}_wall_s"] = statistics.median(run["wall_s"] for run in runs[enabled])
-        if options.steady_ticks:
+        if options.steady_ticks or options.round_ticks:
             summary[f"median_{name}_steady_s"] = statistics.median(
                 run["steady"]["active_s"] for run in runs[enabled])
     print(json.dumps(summary))

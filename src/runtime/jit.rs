@@ -640,10 +640,10 @@ impl NativeResult {
 }
 
 impl Chaplain {
-    pub(crate) fn report_boot_checkpoint(&self) {
+    pub(crate) fn report_checkpoint(&self, phase: &str) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain-boot] {}",
+                "[chaplain-{phase}] {}",
                 serde_json::json!({
                     "compiled": self.stats.compiled.get(),
                     "rejected": self.stats.rejected.get(),
@@ -660,7 +660,7 @@ impl Chaplain {
                 })
             );
             if self.phase_timing {
-                eprintln!("[chaplain-boot-timing] {}", self.stats.phase_times());
+                eprintln!("[chaplain-{phase}-timing] {}", self.stats.phase_times());
             }
         }
     }

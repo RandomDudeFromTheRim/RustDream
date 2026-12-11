@@ -1,4 +1,6 @@
 use super::state::*;
+use crate::slow_tick::{self, Stage, Tick};
+use std::time::Instant;
 
 impl Vm<'_> {
     /// Exercise the game's own lobby-to-playing transition without a client.
@@ -58,20 +60,29 @@ impl Vm<'_> {
         );
         self.begin_round_audit();
         let start = self.now.get();
+        let setup = Instant::now();
         for _ in 0..timeout {
             self.drain();
             self.world_tick();
             // GAME_STATE_PLAYING and setup_done are both written by ticker.setup().
             if read_state() == (3.0, true) {
                 println!(
-                    "ROUND playing tick={} ticks_to_playing={}",
+                    "ROUND playing tick={} ticks_to_playing={} setup_seconds={:.6}",
                     self.now.get(),
-                    self.now.get() - start
+                    self.now.get() - start,
+                    setup.elapsed().as_secs_f64()
                 );
+                self.chaplain.report_checkpoint("playing");
+                let slow_tick_threshold = slow_tick::threshold();
+                let started = Instant::now();
                 for _ in 0..simulate {
+                    let mut timing = Tick::start(slow_tick_threshold);
                     self.advance_tick();
+                    Tick::mark(&mut timing, Stage::Advance);
                     self.drain();
+                    Tick::mark(&mut timing, Stage::Sleepers);
                     self.world_tick();
+                    Tick::mark(&mut timing, Stage::World);
                     if read_state() != (3.0, true) {
                         return Err(format!(
                             "ticker left playing state at tick {}: {:?}",
@@ -79,10 +90,15 @@ impl Vm<'_> {
                             read_state()
                         ));
                     }
+                    Tick::mark(&mut timing, Stage::Bookkeeping);
+                    if let Some(timing) = timing {
+                        timing.finish("playing", self.now.get());
+                    }
                 }
                 println!(
-                    "ROUND simulated_ticks={simulate} final_tick={}",
-                    self.now.get()
+                    "ROUND simulated_ticks={simulate} final_tick={} active_seconds={:.6}",
+                    self.now.get(),
+                    started.elapsed().as_secs_f64()
                 );
                 return Ok(());
             }

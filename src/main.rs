@@ -4798,7 +4798,7 @@ fn run_world(host: &mut ReloadHost) {
                 }
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     if serve_ticks > 0 {
-                        vm.chaplain.report_boot_checkpoint();
+                        vm.chaplain.report_checkpoint("boot");
                     }
                     let headless_started = (serve_ticks > 0).then(std::time::Instant::now);
                     for _ in 0..serve_ticks {
