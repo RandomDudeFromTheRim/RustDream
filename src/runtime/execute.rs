@@ -803,7 +803,7 @@ impl<'a> Vm<'a> {
     }
 
     #[inline]
-    fn sync_frame_deletions(&self, f: &mut Frame, stack: &mut [Val], observed: &mut u64) {
+    pub(super) fn sync_frame_deletions(&self, f: &mut Frame, stack: &mut [Val], observed: &mut u64) {
         let epoch = self.world.deletion_epoch.get();
         if *observed != epoch {
             let delta = epoch - *observed;
@@ -836,20 +836,22 @@ impl<'a> Vm<'a> {
         let chaplain = self.chaplain.enabled_for(words) && fast && !self.debug.scratch
             && self.boot_progress.is_none() && !f.loop_slice.background;
         let mut native_call = None;
+        let mut loop_samples = None;
         if chaplain && pc == 0 {
-            self.sync_frame_deletions(f, stack, &mut deletion_epoch);
-            if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, None)
+            let mode = super::jit::EntryMode::Initial(&mut loop_samples);
+            if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, mode, &mut deletion_epoch)
                 && let Some(outcome) = result.apply(&mut pc, &mut native_call)
             {
                 return Ok(outcome);
             }
+        } else if chaplain {
+            loop_samples = self.chaplain.sample_loops(self, words);
         }
-        let mut loop_samples = chaplain.then(|| self.chaplain.sample_loops(self, words)).flatten();
         macro_rules! resume_native_call {
             () => {
                 if let Some(continuation) = native_call.take().filter(|call| call.after == pc) {
-                    self.sync_frame_deletions(f, stack, &mut deletion_epoch);
-                    if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, Some(continuation))
+                    let mode = super::jit::EntryMode::AfterCall(continuation);
+                    if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, mode, &mut deletion_epoch)
                         && let Some(outcome) = result.apply(&mut pc, &mut native_call)
                     {
                         return Ok(outcome);

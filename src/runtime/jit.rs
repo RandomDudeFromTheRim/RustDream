@@ -576,6 +576,11 @@ pub(super) struct CallContinuation {
     fuel: u32,
 }
 
+pub(super) enum EntryMode<'a, 'sample> {
+    Initial(&'sample mut Option<LoopSamples<'a>>),
+    AfterCall(CallContinuation),
+}
+
 impl NativeResult {
     pub(super) fn apply(
         self,
@@ -624,15 +629,21 @@ impl Chaplain {
         self.backend.is_some() && (1..=MAX_WORDS).contains(&words.len())
     }
 
-    fn procedure(vm: &Vm<'_>, words: &[u32]) -> Option<usize> {
-        let proc = vm.cur_proc.get();
-        let original = vm.lists.get(vm.procs.get(proc)?.code)?;
-        ptr::eq(original.as_slice(), words).then_some(proc)
+    fn is_original_proc(vm: &Vm<'_>, proc: usize, words: &[u32]) -> bool {
+        vm.procs
+            .get(proc)
+            .and_then(|entry| vm.lists.get(entry.code))
+            .is_some_and(|original| ptr::eq(original.as_slice(), words))
     }
 
     pub(super) fn sample_loops(&self, vm: &Vm<'_>, words: &[u32]) -> Option<LoopSamples<'_>> {
-        let proc = Self::procedure(vm, words)?;
+        let proc = vm.cur_proc.get();
         let cache = self.cache.borrow();
+        let samples = self.loop_samples_for(&cache, proc)?;
+        Self::is_original_proc(vm, proc, words).then_some(samples)
+    }
+
+    fn loop_samples_for(&self, cache: &Cache, proc: usize) -> Option<LoopSamples<'_>> {
         let heat = cache.heat.get(proc)?;
         (heat.may_loop
             && !heat.hot()
@@ -645,44 +656,64 @@ impl Chaplain {
             })
     }
 
-    pub(super) fn run(
-        &self,
+    pub(super) fn run<'a>(
+        &'a self,
         vm: &Vm<'_>,
         words: &[u32],
         frame: &mut Frame,
         stack: &mut Vec<Val>,
         fields: Option<&FieldSites>,
-        continuation: Option<CallContinuation>,
+        mode: EntryMode<'a, '_>,
+        deletion_epoch: &mut u64,
     ) -> Option<NativeResult> {
         let backend = self.backend.as_ref()?;
         if frame.loop_slice.background || !frame.tries.is_empty() {
             return None;
         }
-        let (entry, fuel) = match continuation {
-            Some(continuation) if continuation.fuel != 0 => (continuation.after, continuation.fuel),
-            None if stack.is_empty() => (0, MAX_JUMPS),
+        let (entry, fuel, samples) = match mode {
+            EntryMode::AfterCall(continuation) if continuation.fuel != 0 => {
+                (continuation.after, continuation.fuel, None)
+            }
+            EntryMode::Initial(samples) if stack.is_empty() => (0, MAX_JUMPS, Some(samples)),
             _ => return None,
         };
         let lookup = self.phase_timing.then(Instant::now);
-        let proc = Self::procedure(vm, words)?;
+        let proc = vm.cur_proc.get();
         let mut cache = self.cache.borrow_mut();
-        if cache.heat.is_empty() {
-            cache.heat.resize(vm.procs.len(), Heat::default());
-        }
-        let state = cache.heat[proc].state;
+        let state = cache
+            .heat
+            .get(proc)
+            .map(|heat| heat.state)
+            .unwrap_or_default();
+        let eligible =
+            !matches!(state, CodeState::Interpreted) && Self::is_original_proc(vm, proc, words);
         if lookup.is_some() {
             self.stats.lookups.set(self.stats.lookups.get() + 1);
         }
         record_elapsed(lookup, &self.stats.lookup_ns);
+        if !eligible {
+            return None;
+        }
+        if cache.heat.is_empty() {
+            cache.heat.resize(vm.procs.len(), Heat::default());
+        }
         let index = match state {
             CodeState::Compiled(index) => index,
             CodeState::Collecting if entry == 0 => {
-                self.promote(backend, &mut cache, proc, words)?
+                if let Some(index) = self.promote(backend, &mut cache, proc, words) {
+                    index
+                } else {
+                    if let Some(samples) = samples {
+                        *samples = self.loop_samples_for(&cache, proc);
+                    }
+                    return None;
+                }
             }
             _ => return None,
         };
         let compiled = &cache.code[index as usize];
 
+        vm.sync_frame_deletions(frame, stack, deletion_epoch);
         let prepare = self.phase_timing.then(Instant::now);
         let mut tagged_storage = MaybeUninit::<TagLane>::uninit();
         let mut tags = compiled
