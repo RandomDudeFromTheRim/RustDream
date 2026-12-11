@@ -1,6 +1,6 @@
 //! Chaplain compiles procedures whose effects can be handed back to the VM.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt::Write;
@@ -473,16 +473,9 @@ enum CodeState {
     Compiled(u8),
 }
 
-#[derive(Default)]
-struct Cache {
-    heat: Vec<Heat>,
-    code: Vec<Compiled>,
-    compile_attempts: u8,
-}
-
 pub(super) struct LoopSamples<'a> {
-    cache: &'a RefCell<Cache>,
-    proc: usize,
+    heat: &'a Cell<Heat>,
+    compile_attempts: &'a Cell<u8>,
     backedges: u16,
 }
 
@@ -496,13 +489,11 @@ impl LoopSamples<'_> {
 
 impl Drop for LoopSamples<'_> {
     fn drop(&mut self) {
-        if self.backedges != 0 {
-            let mut cache = self.cache.borrow_mut();
-            if cache.compile_attempts < MAX_COMPILE_ATTEMPTS {
-                let heat = &mut cache.heat[self.proc];
-                if matches!(heat.state, CodeState::Collecting) {
-                    heat.record_backedges(self.backedges);
-                }
+        if self.backedges != 0 && self.compile_attempts.get() < MAX_COMPILE_ATTEMPTS {
+            let mut heat = self.heat.get();
+            if matches!(heat.state, CodeState::Collecting) {
+                heat.record_backedges(self.backedges);
+                self.heat.set(heat);
             }
         }
     }
@@ -510,7 +501,9 @@ impl Drop for LoopSamples<'_> {
 
 pub(crate) struct Chaplain {
     backend: Option<Backend>,
-    cache: RefCell<Cache>,
+    heat: OnceCell<Box<[Cell<Heat>]>>,
+    code: RefCell<Vec<Compiled>>,
+    compile_attempts: Cell<u8>,
     stats: Stats,
     log: bool,
     phase_timing: bool,
@@ -530,7 +523,9 @@ impl Default for Chaplain {
         let log = std::env::var_os("RUSTYOND_CHAPLAIN_STATS").is_some();
         Self {
             backend,
-            cache: RefCell::default(),
+            heat: OnceCell::new(),
+            code: RefCell::default(),
+            compile_attempts: Cell::new(0),
             stats: Stats::default(),
             log,
             phase_timing: log && std::env::var_os("RUSTYOND_CHAPLAIN_PROFILE_PHASES").is_some(),
@@ -682,30 +677,35 @@ impl Chaplain {
             .is_some_and(|original| ptr::eq(original.as_slice(), words))
     }
 
+    fn heat(&self, proc: usize) -> Option<&Cell<Heat>> {
+        self.heat.get()?.get(proc)
+    }
+
     pub(super) fn sample_loops(&self, vm: &Vm<'_>, words: &[u32]) -> Option<LoopSamples<'_>> {
         let start = self.phase_timing.then(Instant::now);
         let proc = vm.cur_proc.get();
-        let cache = self.cache.borrow();
         let samples = self
-            .loop_samples_for(&cache, proc)
+            .heat(proc)
+            .and_then(|heat| self.loop_samples_for(heat))
             .filter(|_| Self::is_original_proc(vm, proc, words));
         record_elapsed(start, &self.stats.sample_resume_ns);
         samples
     }
 
-    fn loop_samples_for(&self, cache: &Cache, proc: usize) -> Option<LoopSamples<'_>> {
-        let heat = cache.heat.get(proc)?;
-        (heat.may_loop
-            && !heat.hot()
-            && matches!(heat.state, CodeState::Collecting)
-            && cache.compile_attempts < MAX_COMPILE_ATTEMPTS)
+    fn loop_samples_for<'a>(&'a self, heat: &'a Cell<Heat>) -> Option<LoopSamples<'a>> {
+        let current = heat.get();
+        (current.may_loop
+            && !current.hot()
+            && matches!(current.state, CodeState::Collecting)
+            && self.compile_attempts.get() < MAX_COMPILE_ATTEMPTS)
             .then(|| LoopSamples {
-                cache: &self.cache,
-                proc,
+                heat,
+                compile_attempts: &self.compile_attempts,
                 backedges: 0,
             })
     }
 
+    #[inline]
     pub(super) fn run<'a>(
         &'a self,
         vm: &Vm<'_>,
@@ -715,6 +715,37 @@ impl Chaplain {
         fields: Option<&FieldSites>,
         mode: EntryMode<'a, '_>,
         deletion_epoch: &mut u64,
+    ) -> Option<NativeResult> {
+        let lookup = self.phase_timing.then(Instant::now);
+        let proc = vm.cur_proc.get();
+        let state = self
+            .heat(proc)
+            .map_or(CodeState::Collecting, |heat| heat.get().state);
+        match state {
+            CodeState::Rejected => {
+                self.stats.record_admission(lookup, Admission::Rejected);
+                None
+            }
+            CodeState::Collecting if self.compile_attempts.get() >= MAX_COMPILE_ATTEMPTS => {
+                self.stats.record_admission(lookup, Admission::BudgetExhausted);
+                None
+            }
+            _ => self.try_candidate(vm, words, frame, stack, fields, mode, deletion_epoch, proc, lookup),
+        }
+    }
+
+    #[inline(never)]
+    fn try_candidate<'a>(
+        &'a self,
+        vm: &Vm<'_>,
+        words: &[u32],
+        frame: &mut Frame,
+        stack: &mut Vec<Val>,
+        fields: Option<&FieldSites>,
+        mode: EntryMode<'a, '_>,
+        deletion_epoch: &mut u64,
+        proc: usize,
+        lookup: Option<Instant>,
     ) -> Option<NativeResult> {
         let backend = self.backend.as_ref()?;
         if frame.loop_slice.background || !frame.tries.is_empty() {
@@ -727,25 +758,8 @@ impl Chaplain {
             EntryMode::Initial(samples) if stack.is_empty() => (0, MAX_JUMPS, Some(samples)),
             _ => return None,
         };
-        let lookup = self.phase_timing.then(Instant::now);
-        let proc = vm.cur_proc.get();
-        let mut cache = self.cache.borrow_mut();
-        let state = cache
-            .heat
-            .get(proc)
-            .map(|heat| heat.state)
-            .unwrap_or_default();
-        match state {
-            CodeState::Rejected => {
-                self.stats.record_admission(lookup, Admission::Rejected);
-                return None;
-            }
-            CodeState::Collecting if cache.compile_attempts >= MAX_COMPILE_ATTEMPTS => {
-                self.stats.record_admission(lookup, Admission::BudgetExhausted);
-                return None;
-            }
-            _ => {}
-        }
+        let heat = self.heat(proc);
+        let state = heat.map_or(CodeState::Collecting, |heat| heat.get().state);
         if !Self::is_original_proc(vm, proc, words) {
             self.stats.record_admission(lookup, Admission::OtherCode);
             return None;
@@ -757,18 +771,20 @@ impl Chaplain {
                 _ => Admission::Collecting,
             },
         );
-        if cache.heat.is_empty() {
-            cache.heat.resize(vm.procs.len(), Heat::default());
-        }
         let index = match state {
             CodeState::Compiled(index) => index,
             CodeState::Collecting if entry == 0 => {
-                if let Some(index) = self.promote(backend, &mut cache, proc, words) {
+                let heat = heat.unwrap_or_else(|| {
+                    &self.heat.get_or_init(|| {
+                        (0..vm.procs.len()).map(|_| Cell::default()).collect()
+                    })[proc]
+                });
+                if let Some(index) = self.promote(backend, heat, proc, words) {
                     index
                 } else {
                     if let Some(samples) = samples {
                         let start = self.phase_timing.then(Instant::now);
-                        *samples = self.loop_samples_for(&cache, proc);
+                        *samples = self.loop_samples_for(heat);
                         record_elapsed(start, &self.stats.hotness_ns);
                     }
                     return None;
@@ -776,7 +792,8 @@ impl Chaplain {
             }
             _ => return None,
         };
-        let compiled = &cache.code[index as usize];
+        let code = self.code.borrow();
+        let compiled = &code[index as usize];
 
         vm.sync_frame_deletions(frame, stack, deletion_epoch);
         let prepare = self.phase_timing.then(Instant::now);
@@ -979,19 +996,21 @@ impl Chaplain {
     fn promote(
         &self,
         backend: &Backend,
-        cache: &mut Cache,
+        slot: &Cell<Heat>,
         proc: usize,
         words: &[u32],
     ) -> Option<u8> {
-        let heat = &mut cache.heat[proc];
+        let mut heat = slot.get();
         let bookkeeping = self.phase_timing.then(Instant::now);
         heat.call(words);
         let hot = heat.hot();
         record_elapsed(bookkeeping, &self.stats.hotness_ns);
         if !hot {
+            slot.set(heat);
             return None;
         }
         heat.state = CodeState::Rejected;
+        slot.set(heat);
         let promotions = if heat.backedges >= BACKEDGE_WARMUP {
             &self.stats.loop_promotions
         } else {
@@ -1009,7 +1028,7 @@ impl Chaplain {
                 return None;
             }
         };
-        cache.compile_attempts += 1;
+        self.compile_attempts.set(self.compile_attempts.get() + 1);
         let start = self.log.then(Instant::now);
         let result = backend.compile(program);
         let compile_ns = record_elapsed(start, &self.stats.compile_ns);
@@ -1025,9 +1044,11 @@ impl Chaplain {
                         .code_bytes
                         .set(self.stats.code_bytes.get().saturating_add(bytes as u64));
                 }
-                let index = cache.code.len() as u8;
-                cache.code.push(compiled);
+                let mut code = self.code.borrow_mut();
+                let index = code.len() as u8;
+                code.push(compiled);
                 heat.state = CodeState::Compiled(index);
+                slot.set(heat);
                 self.stats.compiled.set(self.stats.compiled.get() + 1);
                 Some(index)
             }
