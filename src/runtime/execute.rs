@@ -801,6 +801,21 @@ impl<'a> Vm<'a> {
         set.is_none_or(|v| self.truthy(&v))
     }
 
+    #[inline]
+    fn sync_frame_deletions(&self, f: &mut Frame, stack: &mut [Val], observed: &mut u64) {
+        let epoch = self.world.deletion_epoch.get();
+        if *observed != epoch {
+            let delta = epoch - *observed;
+            let events = self.world.deletion_events.borrow();
+            let ids: Vec<_> = if delta <= events.len() as u64 && (!f.iters.is_empty() || !f.saved_iters.is_empty()) {
+                events.iter().rev().take(delta as usize).copied().collect()
+            } else { Vec::new() };
+            let targets = (delta <= events.len() as u64).then_some(ids.as_slice());
+            self.erase_frame_references(f, stack, targets);
+            *observed = epoch;
+        }
+    }
+
     fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, capture: bool, scratch: &ScratchValues) -> Result<Outcome, String> {
         let mut budget: u64 = 0;
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
@@ -817,18 +832,19 @@ impl<'a> Vm<'a> {
         let predecoded = fast.then(|| self.predecode.instructions(self, cur_proc, words)).flatten();
         let field_sites = fast.then(|| self.field_sites.get(self, cur_proc, words)).flatten();
         let mut deletion_epoch = 0;
-        while pc < words.len() {
-            if deletion_epoch != self.world.deletion_epoch.get() {
-                let epoch = self.world.deletion_epoch.get();
-                let delta = epoch - deletion_epoch;
-                let events = self.world.deletion_events.borrow();
-                let ids: Vec<_> = if delta <= events.len() as u64 && (!f.iters.is_empty() || !f.saved_iters.is_empty()) {
-                    events.iter().rev().take(delta as usize).copied().collect()
-                } else { Vec::new() };
-                let targets = (delta <= events.len() as u64).then_some(ids.as_slice());
-                self.erase_frame_references(f, stack, targets);
-                deletion_epoch = epoch;
+        if self.chaplain.enabled() && fast && !self.debug.scratch && pc == 0 && !words.is_empty()
+            && self.boot_progress.is_none()
+        {
+            self.sync_frame_deletions(f, stack, &mut deletion_epoch);
+            if let Some(result) = self.chaplain.run(self, words, f, stack) {
+                match result {
+                    super::jit::NativeResult::Done(outcome) => return Ok(outcome),
+                    super::jit::NativeResult::Resume(resume) => pc = resume,
+                }
             }
+        }
+        while pc < words.len() {
+            self.sync_frame_deletions(f, stack, &mut deletion_epoch);
             budget += 1;
             if capture && budget % 128 == 0 {
                 crate::profiler::checkpoint(&self.call_stack);

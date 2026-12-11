@@ -3153,6 +3153,7 @@ pub(crate) struct Vm<'a> {
     /// Built lazily from `class_var_order` and `class_defaults`.
     pub(crate) plain_class_fields: std::cell::OnceCell<Vec<std::collections::HashSet<u32>>>,
     pub(crate) predecode: super::predecode::Predecode,
+    pub(crate) chaplain: super::jit::Chaplain,
     pub(crate) field_sites: super::field_sites::Procedures,
     pub(crate) frame_env: std::cell::OnceCell<Rc<FrameEnv>>,
     pub(crate) frame_vecs: RefCell<Vec<Vec<Val>>>,
@@ -3747,6 +3748,7 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         class_var_order: Rc::new(vec![Vec::new(); 3]),
         plain_class_fields: std::cell::OnceCell::new(),
         predecode: Default::default(),
+        chaplain: Default::default(),
         field_sites: Default::default(),
         frame_env: std::cell::OnceCell::new(),
         frame_vecs: RefCell::new(Vec::new()),

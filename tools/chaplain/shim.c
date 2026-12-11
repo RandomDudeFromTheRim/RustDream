@@ -1,4 +1,5 @@
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,10 @@ static atomic_size_t live_bytes;
 static const unsigned int module_limit = 64;
 static const size_t byte_limit = 8u << 20;
 int is_terminal = 0;
+
+CHAPLAIN_API uint32_t chaplain_holyc_abi_version(void) {
+    return 1;
+}
 
 CHAPLAIN_API void chaplain_holyc_free(ChaplainModule *module) {
     if (!module) return;
