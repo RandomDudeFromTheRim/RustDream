@@ -58,11 +58,15 @@ A procedure becomes a candidate after 32 entries or 256 taken, scheduler-checked
 
 The numeric path reads finite numeric arguments through `Frame::argument` and requires locals to be initialized on every incoming path before reads. It lowers numeric constants, locals, arithmetic, comparisons, assignments, increments, conditional branches, checked loops and returns from validated DMB word offsets. Exceptions, explicit suspension and background frames use the interpreter. Numeric overflow, division by zero and the independent native jump budget return before the unexecuted instruction, with the original PC, live operand stack, changed locals, flag, source position and remaining loop budget. The interpreter then performs that instruction, including the actual loop check and parking when needed.
 
-Scalar read helpers cover ordinary fields on `src` or the already-selected receiver and positional reads from an ordinary list argument. The helpers share the interpreter's field and list resolution rules and return only finite numeric values. The VM frame retains the receiver through the call and the helper checks the deletion epoch before reading. Unsupported receivers, proxy or contents lists, associative lists, nonnumeric results and invalid positions fall back before the original read. Fused list reads restart at the receiver load and reject jumps into the fused sequence. Field and list read and guard counts are included in per-VM statistics.
+Scalar read helpers cover ordinary fields on `src` or the already-selected receiver and positional reads from an ordinary list argument. The helpers share the interpreter's field and list resolution rules and return only finite numeric values. The VM frame retains the receiver through the call and the helper checks the deletion epoch before reading. Unsupported receivers, proxy or contents lists, alists, nonnumeric results and invalid positions fall back before the original read. Fused list reads restart at the receiver load and reject jumps into the fused sequence. Field and list read and guard counts are included in per-VM statistics.
 
 A direct global procedure call hands the materialized frame to the existing interpreter at the call instruction. A synchronous numeric result can enter the verified native continuation after deletion reconciliation and stack and local guards. The native jump budget is shared across these entries. A dynamic result continues in the interpreter after the call, so any effects are observed once. Errors and sleeps follow the existing interpreter call and continuation paths. Procedures that only forward arguments and return a call result remain interpreted.
 
+Linux x64 and Linux AArch64 CI also execute the runtime's generated function from its initial entry and the verified successor of a direct call. The test checks the live numeric stack and fuel across that boundary. [Chaplain Linux execution checks](https://github.com/RandomDudeFromTheRim/RustDream/actions/runs/48725609730)
+
 The Windows verification uses the normal DreamDaemon differential harness and a second check that ensures the fixture really entered native code. Run the numeric probe once to produce its DMB, then point the verifier at the release runtime and compiled library.
+
+The Windows x64 release passed 36 differential checks for the Chaplain fixtures, arithmetic and checked loops. A second run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,loopbudget -Quiet
@@ -76,6 +80,17 @@ python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library
 ```powershell
 python tools/chaplain/bench.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --seed <offline-seed-folder> --pairs 3
 ```
+
+The Windows x64 release at `1504dbf` completed three boot pairs of an unmodified /tg/station DMB using an offline copy of its assets and tracked configuration from `b3949ec3`. The DMB SHA-256 was `add2d789a317f73620f2868c20d6d613ad4c909ad7279c8d5e836c72a4305cf8`. All six boots reached MC initialization with zero runtime errors.
+
+| Measurement across three boots | Interpreter | Chaplain |
+| --- | ---: | ---: |
+| Median time to MC ready | 46.489 s | 46.269 s |
+| Range of times to MC ready | 46.101–46.824 s | 46.126–46.354 s |
+| Median peak RSS | 1,473.2 MiB | 1,479.0 MiB |
+| Median of per-run p90 active ticks at or above 1 ms | 142.915 ms | 144.598 ms |
+
+Each Chaplain boot compiled 16 procedures, rejected 1,579 candidates and recorded 3,944 native entries. No candidate hit the compile limit. The compiled procedures occupied 64 KiB of RX mappings. Median total compile time was 9.84 ms, peak single-compile time was 1.25 ms, and median time inside generated code was 1.21 ms. Each boot recorded 1,206 native field reads and 2,216 field guard exits. These boots gave mixed paired timings and cover startup with zero clients. Chaplain stays opt-in pending representative round measurements.
 
 ### Later stages
 
