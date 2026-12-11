@@ -832,9 +832,9 @@ impl<'a> Vm<'a> {
         let predecoded = fast.then(|| self.predecode.instructions(self, cur_proc, words)).flatten();
         let field_sites = fast.then(|| self.field_sites.get(self, cur_proc, words)).flatten();
         let mut deletion_epoch = 0;
-        if self.chaplain.enabled() && fast && !self.debug.scratch && pc == 0 && !words.is_empty()
-            && self.boot_progress.is_none()
-        {
+        let chaplain = self.chaplain.enabled() && fast && !self.debug.scratch
+            && !words.is_empty() && self.boot_progress.is_none();
+        if chaplain && pc == 0 {
             self.sync_frame_deletions(f, stack, &mut deletion_epoch);
             if let Some(result) = self.chaplain.run(self, words, f, stack) {
                 match result {
@@ -843,6 +843,7 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        let mut loop_samples = chaplain.then(|| self.chaplain.sample_loops(self, words)).flatten();
         while pc < words.len() {
             self.sync_frame_deletions(f, stack, &mut deletion_epoch);
             budget += 1;
@@ -1282,6 +1283,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0f8 => {
                     pc = *words.get(pc).unwrap_or(&0) as usize;
+                    if let Some(samples) = &mut loop_samples { samples.jump(here, pc); }
                     if self.loop_back_jump(words, f, stack, pc) {
                         return Ok(Outcome::Yielded);
                     }
@@ -1292,6 +1294,7 @@ impl<'a> Vm<'a> {
                     if f.flag {
                         pc = l;
                     }
+                    if let Some(samples) = &mut loop_samples { samples.jump(here, pc); }
                     if self.loop_back_jump(words, f, stack, pc) {
                         return Ok(Outcome::Yielded);
                     }
@@ -1302,6 +1305,7 @@ impl<'a> Vm<'a> {
                     if !f.flag {
                         pc = l;
                     }
+                    if let Some(samples) = &mut loop_samples { samples.jump(here, pc); }
                     if self.loop_back_jump(words, f, stack, pc) {
                         return Ok(Outcome::Yielded);
                     }
@@ -1391,8 +1395,11 @@ impl<'a> Vm<'a> {
                     let dest = *words.get(pc).ok_or("missing try jump label")? as usize;
                     self.leave_tries(f, dest);
                     pc = dest;
-                    if op == 0x12f && self.loop_back_jump(words, f, stack, pc) {
-                        return Ok(Outcome::Yielded);
+                    if op == 0x12f {
+                        if let Some(samples) = &mut loop_samples { samples.jump(here, pc); }
+                        if self.loop_back_jump(words, f, stack, pc) {
+                            return Ok(Outcome::Yielded);
+                        }
                     }
                 }
                 0x130 | 0x131 | 0x151 | 0x152 => {

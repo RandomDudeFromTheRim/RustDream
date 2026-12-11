@@ -31,6 +31,9 @@ const CONTROL_COUNT: usize = 6;
 const RETURN_VALUE: u32 = u32::MAX;
 const RETURN_DOT: u32 = RETURN_VALUE - 1;
 const MAX_JUMPS: u32 = 4096;
+const CALL_WARMUP: u8 = 32;
+const BACKEDGE_WARMUP: u16 = 256;
+const MAX_COMPILE_ATTEMPTS: u8 = 64;
 
 type Compile = unsafe extern "C" fn(
     *const c_char,
@@ -127,11 +130,62 @@ struct Stats {
     entered: Cell<u64>,
     guards: Cell<u64>,
     exits: Cell<u64>,
+    call_promotions: Cell<u64>,
+    loop_promotions: Cell<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Heat {
+    calls: u8,
+    backedges: u16,
+}
+
+impl Heat {
+    fn call(&mut self) {
+        self.calls = self.calls.saturating_add(1).min(CALL_WARMUP);
+    }
+
+    fn record_backedges(&mut self, count: u16) {
+        self.backedges = self.backedges.saturating_add(count).min(BACKEDGE_WARMUP);
+    }
+
+    fn hot(self) -> bool {
+        self.calls >= CALL_WARMUP || self.backedges >= BACKEDGE_WARMUP
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    heat: Vec<Heat>,
+    code: HashMap<usize, Option<Compiled>>,
+    compile_attempts: u8,
+}
+
+pub(super) struct LoopSamples<'a> {
+    cache: &'a RefCell<Cache>,
+    proc: usize,
+    backedges: u16,
+}
+
+impl LoopSamples<'_> {
+    pub(super) fn jump(&mut self, from: usize, to: usize) {
+        if to <= from {
+            self.backedges = self.backedges.saturating_add(1).min(BACKEDGE_WARMUP);
+        }
+    }
+}
+
+impl Drop for LoopSamples<'_> {
+    fn drop(&mut self) {
+        if self.backedges != 0 {
+            self.cache.borrow_mut().heat[self.proc].record_backedges(self.backedges);
+        }
+    }
 }
 
 pub(crate) struct Chaplain {
     backend: Option<Backend>,
-    cache: RefCell<HashMap<usize, Option<Compiled>>>,
+    cache: RefCell<Cache>,
     stats: Stats,
     log: bool,
 }
@@ -160,12 +214,14 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} entered={} guards={} exits={}",
+                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.entered.get(),
                 self.stats.guards.get(),
-                self.stats.exits.get()
+                self.stats.exits.get(),
+                self.stats.call_promotions.get(),
+                self.stats.loop_promotions.get()
             );
         }
     }
@@ -181,6 +237,23 @@ impl Chaplain {
         self.backend.is_some()
     }
 
+    fn procedure(vm: &Vm<'_>, words: &[u32]) -> Option<usize> {
+        let proc = vm.cur_proc.get();
+        let original = vm.lists.get(vm.procs.get(proc)?.code)?;
+        ptr::eq(original.as_slice(), words).then_some(proc)
+    }
+
+    pub(super) fn sample_loops(&self, vm: &Vm<'_>, words: &[u32]) -> Option<LoopSamples<'_>> {
+        let proc = Self::procedure(vm, words)?;
+        let cache = self.cache.borrow();
+        let heat = cache.heat.get(proc)?;
+        (!heat.hot() && !cache.code.contains_key(&proc)).then(|| LoopSamples {
+            cache: &self.cache,
+            proc,
+            backedges: 0,
+        })
+    }
+
     pub(super) fn run(
         &self,
         vm: &Vm<'_>,
@@ -192,17 +265,29 @@ impl Chaplain {
         if !stack.is_empty() || frame.loop_slice.background || !frame.tries.is_empty() {
             return None;
         }
-        let proc = vm.cur_proc.get();
-        let original = vm.lists.get(vm.procs.get(proc)?.code)?;
-        if !ptr::eq(original.as_slice(), words) {
-            return None;
-        }
+        let proc = Self::procedure(vm, words)?;
         let mut cache = self.cache.borrow_mut();
-        let compiled = cache
-            .entry(proc)
-            .or_insert_with(|| {
-                let result =
-                    Program::lower(words).and_then(|program| match backend.compile(program) {
+        if !cache.code.contains_key(&proc) {
+            if cache.heat.is_empty() {
+                cache.heat.resize(vm.procs.len(), Heat::default());
+            }
+            let heat = &mut cache.heat[proc];
+            heat.call();
+            if !heat.hot() {
+                return None;
+            }
+            let promotions = if heat.backedges >= BACKEDGE_WARMUP {
+                &self.stats.loop_promotions
+            } else {
+                &self.stats.call_promotions
+            };
+            promotions.set(promotions.get() + 1);
+            let result = if cache.compile_attempts >= MAX_COMPILE_ATTEMPTS {
+                None
+            } else {
+                Program::lower(words).and_then(|program| {
+                    cache.compile_attempts += 1;
+                    match backend.compile(program) {
                         Ok(compiled) => Some(compiled),
                         Err(error) => {
                             if self.log {
@@ -210,16 +295,18 @@ impl Chaplain {
                             }
                             None
                         }
-                    });
-                let counter = if result.is_some() {
-                    &self.stats.compiled
-                } else {
-                    &self.stats.rejected
-                };
-                counter.set(counter.get() + 1);
-                result
-            })
-            .as_ref()?;
+                    }
+                })
+            };
+            let counter = if result.is_some() {
+                &self.stats.compiled
+            } else {
+                &self.stats.rejected
+            };
+            counter.set(counter.get() + 1);
+            cache.code.insert(proc, result);
+        }
+        let compiled = cache.code.get(&proc)?.as_ref()?;
 
         let Some(mut values) = compiled.program.inputs(frame) else {
             self.stats.guards.set(self.stats.guards.get() + 1);
