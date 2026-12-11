@@ -211,6 +211,20 @@ def verify_methods(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_src(runtime, dmb, baseline, enabled):
+    command = [runtime, dmb, "--auto"]
+    procs = {name: index for index, name in re.findall(
+        r"^proc\[(\d+)\] path=/proc/(t[1234])\b", run(command, baseline).stdout, re.MULTILINE
+    )}
+    for name, entries, handoffs in (("t4", 0, 0), ("t1", 1, 0), ("t2", 1, 1), ("t3", 1, 1)):
+        if name not in procs:
+            raise SystemExit(f"The src DMB did not contain {name}")
+        stats = compare(command, [procs[name]], baseline, enabled)
+        if (stats["tagged_entries"], stats["call_handoffs"], stats["call_resumes"]) != (entries, handoffs, 0):
+            raise SystemExit(f"The src fixture took an unexpected execution path for {name}: {stats}")
+    return stats
+
+
 def verify_admission(runtime, dm_compiler, baseline, enabled, timing_runs):
     with tempfile.TemporaryDirectory(prefix="chaplain-admission-") as directory:
         source = Path(directory) / "admission.dme"
@@ -430,6 +444,7 @@ def main():
     parser.add_argument("--return-slot-dmb", type=Path, help="optional compiled chaplain_return_slot probe")
     parser.add_argument("--tagged-dmb", type=Path, help="optional compiled chaplain_tagged probe")
     parser.add_argument("--methods-dmb", type=Path, help="optional compiled chaplain_methods probe")
+    parser.add_argument("--src-dmb", type=Path, help="optional compiled chaplain_src probe")
     parser.add_argument("--dm-compiler", type=Path, help="path to dm.exe for the admission budget fixture")
     parser.add_argument("--time-admission", type=int, default=0,
                         help="run this many profiled cached-rejection measurements with --dm-compiler")
@@ -500,6 +515,9 @@ def main():
     if args.methods_dmb:
         stats = verify_methods(command[0], args.methods_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Positional method calls, tagged results and suspension", stats))
+    if args.src_dmb:
+        stats = verify_src(command[0], args.src_dmb.resolve(strict=True), baseline, enabled)
+        checks.append(("Borrowed src identity and deletion at a delegated call", stats))
     if args.dm_compiler:
         checks.extend(verify_admission(command[0], args.dm_compiler.resolve(strict=True), baseline,
                                        enabled, args.time_admission))

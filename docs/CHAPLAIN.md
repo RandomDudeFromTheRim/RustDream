@@ -1,6 +1,6 @@
 # Chaplain
 
-Chaplain is a proposed optional JIT for RustDream. It would load the same DMB and keep using the same Rust VM, scheduler and runtime. It can accelerate an eligible procedure while running cold, unsupported or rejected procedures through the interpreter. No `.dm` edits, game-specific procedure names or DreamDaemon hooks are required.
+Chaplain is an opt-in HolyC JIT for RustDream. It loads the same DMB and uses the existing Rust VM, scheduler and runtime. It compiles eligible hot procedures and interprets cold, unsupported and rejected procedures. Games use their existing compiled DMB files.
 
 ## Stage 0 embedding proof
 
@@ -62,6 +62,8 @@ A procedure becomes a candidate after 32 entries or 256 taken, scheduler-checked
 
 The large-body DMB fixture returns the same result under both word limits and enters native code only with the larger limit. One Windows release run spent 29.8 ms compiling it, exceeding half of a 50 ms tick. A separate 1 ms cumulative-budget fixture closed admission after two attempts and continued to enter earlier compiled code.
 
+On the same unmodified /tg/station DMB, an instrumented run with the word limit raised to 1,024 still exhausted all 64 compiler attempts. It compiled one body above 256 words. That 295-word body had 64 initial guards and no native entries before cooldown. The run spent 92.01 ms in compilation, with a 13.57 ms peak. The widened limit exposed more opcode and operand rejections during profiling.
+
 The VM reads stable admission decisions from indexed cells. Rejected and budget-excluded frames bypass the native candidate routine before frame preparation or access to the executable cache.
 
 After 64 consecutive initial guards reject a compiled procedure's frame, the VM skips preparation for its next 256 initial invocations. It retries the still-mapped code at the next invocation and clears the cooldown on a successful entry. A failed retry starts another cooldown. Resumption after an interpreted call still uses the verified successor and preserved jump fuel. Guards inside generated code and guards on call resumption do not count toward the cooldown.
@@ -82,7 +84,11 @@ Linux x64 and Linux AArch64 CI also execute the runtime's generated function fro
 
 A procedure that contains a supported null, text or typepath constant can use a separate 64-bit operand lane. Zero selects the existing `F32` lane, and other words preserve the BYOND tag and 32-bit payload. Pure scalar procedures keep the original numeric guards and do not initialize the tagged lane. Arithmetic and scalar writes guard before reading a tagged operand. The runtime uses its existing truth, null and equality rules for tagged operands and restores each live operand at a call, return or interpreter exit.
 
-Native object and list operands borrow from the frame's argument vector. That vector remains visible to reclamation and native writes cannot replace a slot holding a reference. The native helpers read VM state and the interpreter restores normal ownership before it mutates a list or dispatches a call. Operations that would place a reference in interpreter scratch, reference-valued results from a delegated call, and arguments accessed through a materialized argument list use the interpreter. The `chaplain_tagged` fixture checks exact native execution, identity, a list mutation during a delegated call, a division error with a live borrowed operand, and sleep.
+Native object and list operands borrow from the frame's `src` or its argument vector. Those owners remain visible to reclamation. Native writes cannot replace `src` or an argument slot holding a reference. The native helpers read VM state and the interpreter restores normal ownership before it mutates a list or dispatches a call. Operations that would place a reference in interpreter scratch, reference-valued results from a delegated call, and arguments accessed through a materialized argument list use the interpreter. The `chaplain_tagged` fixture checks exact native execution, identity, a list mutation during a delegated call, a division error with a live borrowed operand, and sleep.
+
+On actual receiver deletion, the deletion-epoch check ends the matching active frame with its existing return slot `.`. A nested callee with a different receiver can finish, and a suspended frame keeps the scheduler's existing deletion checks. The `chaplain_src` fixture checks returned source identity, a delegated call that removes the receiver, preservation of a previously assigned return slot, and direct self-deletion.
+
+The four receiver checks matched fresh DreamDaemon output with Chaplain disabled. With Chaplain enabled, 174 targeted differential checks passed. The warmed source fixture entered tagged code, handed off the deleting call and returned the saved `.` without a native resumption.
 
 Windows release verification exercised 18 tagged native entries and 20 tagged operations in the fixture, including two numeric resumptions and an interpreter continuation with a managed result. The same unmodified /tg/station DMB admitted 27 of 1,595 candidates and ran 55 tagged entries, with zero runtime errors. Field helpers recorded 4,583 successful reads. The existing equal-work scalar benchmark returned the same result and took 73.04 ms interpreted and 11.03 ms through Chaplain in the median run.
 
@@ -137,6 +143,8 @@ Two timing-only pairs using the same unmodified /tg/station DMB and its existing
 The separate phase run before entry cooldown recorded 4,220 initial guards during playing ticks. The wardrobe procedure that hands an item to storage accounted for 4,068 guards and had no successful native entry. The game source passes that item to other procedures. Its attempts took 1.31 ms of the 4.26 ms measured in frame preparation. The cooldown applies to this repeated entry failure using observed guards in any procedure.
 
 The corresponding 240-tick phase run with cooldown recorded 16 initial guards and 4,280 skipped preparations. Total measured preparation was 3.02 ms, compared with 4.26 ms before cooldown. The runs recorded 7,714 and 7,819 native entries respectively, with slightly different subsystem call counts. Both recorded 4,454 cumulative audited errors and zero queue failures.
+
+With the wider word limit, an interpreter profile of the same playing-state workload ranked explicit `src` loads first. They blocked eight of the 128 analyzed bodies, representing 122,492 executed segments and 1.09 seconds of measured self time. The `0x6d` family was next at 0.67 seconds, and cached member reads followed at 0.49 seconds. The timings cover the whole rejected procedures.
 
 An instrumented 240-tick before/after pair confirmed that the shared lookup preserved 64 compiled procedures, 1,547 rejections and zero runtime errors through the end of the run. The two runs made about 2.5 million timed lookups from startup through tick completion, at 60.7 and 59.5 ns per lookup. The timer covered the primary lookup and excluded the second lookup removed by the change. The two runs took 6.33 and 6.21 seconds for the post-boot ticks, with 8,751 and 8,756 native entries. This single instrumented pair is insufficient to establish a throughput gain.
 

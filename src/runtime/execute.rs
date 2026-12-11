@@ -803,18 +803,21 @@ impl<'a> Vm<'a> {
     }
 
     #[inline]
-    pub(super) fn sync_frame_deletions(&self, f: &mut Frame, stack: &mut [Val], observed: &mut u64) {
+    pub(super) fn sync_frame_deletions(&self, f: &mut Frame, stack: &mut [Val], observed: &mut u64) -> bool {
         let epoch = self.world.deletion_epoch.get();
-        if *observed != epoch {
-            let delta = epoch - *observed;
-            let events = self.world.deletion_events.borrow();
-            let ids: Vec<_> = if delta <= events.len() as u64 && (!f.iters.is_empty() || !f.saved_iters.is_empty()) {
-                events.iter().rev().take(delta as usize).copied().collect()
-            } else { Vec::new() };
-            let targets = (delta <= events.len() as u64).then_some(ids.as_slice());
-            self.erase_frame_references(f, stack, targets);
-            *observed = epoch;
+        if *observed == epoch {
+            return false;
         }
+        let delta = epoch - *observed;
+        let events = self.world.deletion_events.borrow();
+        let ids: Vec<_> = if delta <= events.len() as u64 && (!f.iters.is_empty() || !f.saved_iters.is_empty()) {
+            events.iter().rev().take(delta as usize).copied().collect()
+        } else { Vec::new() };
+        let targets = (delta <= events.len() as u64).then_some(ids.as_slice());
+        self.erase_frame_references(f, stack, targets);
+        *observed = epoch;
+        // The frame retains src's identity so an erased receiver ends this activation.
+        f.src.tag == 0x29 && f.objects.borrow().is_deleted(f.src.data)
     }
 
     fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, capture: bool, scratch: &ScratchValues) -> Result<Outcome, String> {
@@ -860,7 +863,9 @@ impl<'a> Vm<'a> {
             };
         }
         while pc < words.len() {
-            self.sync_frame_deletions(f, stack, &mut deletion_epoch);
+            if self.sync_frame_deletions(f, stack, &mut deletion_epoch) {
+                return Ok(Outcome::Done(f.dot));
+            }
             budget += 1;
             if capture && budget % 128 == 0 {
                 crate::profiler::checkpoint(&self.call_stack);

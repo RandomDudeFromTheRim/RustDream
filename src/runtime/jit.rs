@@ -28,9 +28,10 @@ const LOCALS: usize = ARG_COUNT;
 const STACK: usize = LOCALS + LOCAL_COUNT;
 const DOT: usize = STACK + STACK_COUNT;
 const RESULT: usize = DOT + 1;
-const LIMIT: usize = RESULT + 1;
+const SRC: usize = RESULT + 1;
+const LIMIT: usize = SRC + 1;
 const VALUE_COUNT: usize = LIMIT + 1;
-type TagLane = [u64; RESULT + 1];
+type TagLane = [u64; SRC + 1];
 
 const LOOP_LEFT: usize = 0;
 const FUEL: usize = 1;
@@ -936,13 +937,15 @@ impl Chaplain {
         let compiled = &code[index as usize];
         let profile = compiled.profile.as_deref();
 
-        vm.sync_frame_deletions(frame, stack, deletion_epoch);
+        if vm.sync_frame_deletions(frame, stack, deletion_epoch) {
+            return Some(NativeResult::Done(Outcome::Done(frame.dot)));
+        }
         let prepare = self.phase_timing.then(Instant::now);
         let mut tagged_storage = MaybeUninit::<TagLane>::uninit();
         let mut tags = compiled
             .program
             .tagged
-            .then(|| tagged_storage.write([0; RESULT + 1]));
+            .then(|| tagged_storage.write([0; SRC + 1]));
         let Some(ScalarInputs {
             mut values,
             numeric_args,
@@ -1032,9 +1035,9 @@ impl Chaplain {
             stats: &self.stats,
         };
         // SAFETY: generated indices fit the buffers. A tagged reference is borrowed
-        // from the frame's unmaterialized arguments. Writes cannot replace those
-        // references and helpers neither publish nor release them. The program
-        // owns the constant buffer and generated code only reads it.
+        // from the frame's src or its unmaterialized arguments. Writes cannot
+        // replace those references and helpers neither publish nor release them.
+        // The program owns the constant buffer and generated code only reads it.
         let prepare_ns = record_elapsed(prepare, &self.stats.prepare_ns);
         if let Some(profile) = profile {
             profile.prepare(prepare_ns, entry, false);
@@ -1359,6 +1362,7 @@ enum Op {
     Argument(usize),
     IsNullArgument(usize),
     Local(usize),
+    Src,
     Dot,
     Field,
     ListItem {
@@ -1520,6 +1524,7 @@ impl Op {
                     Self::Local(index as usize)
                 }
                 (0x33, Slot::Field(_)) => Self::Field,
+                (0x33, Slot::Src) => Self::Src,
                 (0x33, Slot::Dot) => Self::Dot,
                 (0x34 | 0x35, Slot::Local(index)) if (index as usize) < LOCAL_COUNT => {
                     Self::SetLocal {
@@ -1617,6 +1622,7 @@ impl Op {
             Self::Argument(_)
             | Self::IsNullArgument(_)
             | Self::Local(_)
+            | Self::Src
             | Self::Dot
             | Self::Field
             | Self::ListItem { .. }
@@ -1673,6 +1679,7 @@ struct Program {
     null_arguments: u32,
     mutable_arguments: u32,
     uses_dot: bool,
+    uses_src: bool,
     tagged: bool,
     locals: u32,
     facts: Vec<Option<Facts>>,
@@ -1723,6 +1730,7 @@ impl Program {
         let mut null_arguments = 0;
         let mut mutable_arguments = 0;
         let mut uses_dot = false;
+        let mut uses_src = false;
         let mut tagged = false;
         let mut locals = 0;
         let mut uses_helpers = false;
@@ -1740,6 +1748,10 @@ impl Program {
                 Op::IsNullArgument(index) => null_arguments |= 1 << index,
                 Op::SetArgument { index, .. } => mutable_arguments |= 1 << index,
                 Op::Dot | Op::SetDot { .. } => uses_dot = true,
+                Op::Src => {
+                    uses_src = true;
+                    tagged = true;
+                }
                 Op::TaggedConstant(_) => tagged = true,
                 Op::Field => uses_helpers = true,
                 Op::ListItem { index, .. } => {
@@ -1853,6 +1865,7 @@ impl Program {
             null_arguments,
             mutable_arguments,
             uses_dot,
+            uses_src,
             tagged,
             locals,
             helpers,
@@ -1882,6 +1895,16 @@ impl Program {
             if let Some(number) = finite_number(frame.dot) {
                 values[DOT] = number;
                 dot_state |= DOT_NUMERIC;
+            }
+        }
+        if self.uses_src {
+            let src = live_val(frame, frame.src);
+            if let Some(number) = finite_number(src) {
+                values[SRC] = number;
+            } else if static_tag(src) || src.tag == 0x2a || frame_reference(src) {
+                tags.as_deref_mut()?[SRC] = pack_tag(src);
+            } else {
+                return None;
             }
         }
         let deferred_args = self.null_arguments | self.mutable_arguments;
@@ -2062,6 +2085,7 @@ fn emit(
             emit_numeric_arg_guard(source, pc, index, deferred_args);
             writeln!(source, "  v[{push}] = v[{index}];")
         }
+        Op::Src => writeln!(source, "  v[{push}] = v[{SRC}]; t[{push}] = t[{SRC}];"),
         Op::IsNullArgument(index) => writeln!(
             source,
             "  v[{push}] = (c[{NULL_ARGS}] & {}) != 0;",
@@ -2298,7 +2322,7 @@ mod tests {
         MAX_CFG_EDGES, MAX_INSTRUCTIONS, MAX_WORDS, NULL_ARGS, NUMERIC_ARGS, Program, RESULT,
         RETURN_VALUE, Rejection, STACK, VALUE_COUNT, WRITABLE_ARGS, WRITTEN_ARGS,
     };
-    use crate::bytecode::{AM_ARG, AM_LOCAL};
+    use crate::bytecode::{AM_ARG, AM_LOCAL, AM_SRC};
     use std::{path::Path, ptr, sync::Mutex};
 
     static COMPILER_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -2478,7 +2502,7 @@ mod tests {
         let mut values = [0.0; VALUE_COUNT];
         values[LIMIT] = f32::MAX;
         let mut control = [0; CONTROL_COUNT];
-        let mut tags = [0; RESULT + 1];
+        let mut tags = [0; super::SRC + 1];
         // SAFETY: the function uses the three live buffers and has no callback.
         let status = unsafe {
             (compiled.entry)(
@@ -2493,5 +2517,33 @@ mod tests {
         let value = super::unpack_value(tags[RESULT], values[RESULT]);
         assert_eq!(value.tag, 0x06);
         assert_eq!(value.data, 0x123456);
+    }
+
+    #[test]
+    #[ignore = "requires RUSTYOND_CHAPLAIN pointing to a built compiler library"]
+    fn generated_code_preserves_the_frame_source() {
+        let _active = COMPILER_TEST_LOCK.lock().unwrap();
+        let path = std::env::var_os("RUSTYOND_CHAPLAIN").expect("path to the Stage 0 library");
+        let backend = Backend::open(Path::new(&path)).unwrap();
+        let words = [0x50, 1, 0x50, 1, 0x3e, 0x51, 0x33, AM_SRC, 0x12];
+        let compiled = backend.compile(Program::lower(&words, DEFAULT_WORD_LIMIT).unwrap()).unwrap();
+        let src = super::Val { tag: 0x29, data: 0x1234 };
+        let mut values = [0.0; VALUE_COUNT];
+        values[LIMIT] = f32::MAX;
+        let mut control = [0; CONTROL_COUNT];
+        let mut tags = [0; super::SRC + 1];
+        tags[super::SRC] = super::pack_tag(src);
+        // SAFETY: the generated function copies the source tag and payload without dereferencing it.
+        let status = unsafe {
+            (compiled.entry)(
+                values.as_mut_ptr(),
+                control.as_mut_ptr(),
+                ptr::null(),
+                tags.as_mut_ptr(),
+                compiled.program.constants.as_ptr(),
+            )
+        };
+        assert_eq!(status, RETURN_VALUE);
+        assert_eq!(super::unpack_value(tags[RESULT], values[RESULT]), src);
     }
 }
