@@ -41,6 +41,8 @@ def execution_stats(result):
         raise SystemExit("Chaplain did not report eligibility and exit reasons")
     breakdown = json.loads(reasons[1])
     if (sum(breakdown["field_exits"].values()) != counters["field_guards"]
+            or (sum(site["count"] for site in breakdown["field_exit_sites"])
+                + breakdown["other_field_exit_sites"] != counters["field_guards"])
             or sum(breakdown["rejections"].values()) + breakdown["other_rejections"] != counters["rejected"]):
         raise SystemExit(f"Chaplain reasons do not reconcile with aggregate counters: {breakdown}")
     return counters

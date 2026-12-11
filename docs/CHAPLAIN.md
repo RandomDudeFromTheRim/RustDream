@@ -96,7 +96,7 @@ Each Chaplain boot compiled 16 procedures, rejected 1,579 candidates and recorde
 
 ### Diagnose coverage
 
-The `[chaplain-reasons]` record breaks down promotion rejections and field exits. It records the first eligibility blocker per rejected body, up to 64 distinct reason buckets with a separate overflow count. Field exits distinguish receiver state, special fields and receiver types, invalidation, and the returned value's type and finiteness. Counts refer to actual attempts within enabled executions.
+The `[chaplain-reasons]` record breaks down promotion rejections and field exits. It records the first eligibility blocker per rejected body, up to 64 distinct reason buckets with a separate overflow count. Field exits distinguish receiver state, special field kinds, invalidation, and the returned value's type and finiteness. It reports up to 32 field-exit buckets keyed by procedure index, original DMB word offset and reason, with a separate overflow count. Use `bench.py --coverage-only` for one instrumented game boot. Counts refer to actual attempts within enabled executions.
 
 Use `bench.py --profile-only` for a separate, interpreter-only boot. It uses the exclusive procedure profiler and runs the same eligibility analysis after execution for the 128 most expensive procedures. The report ranks blocker families by the summed interpreted self time of those procedures and reports their executed segment counts. The first blocker identifies where lowering stopped. The attributed time covers the procedure's entire measured self work, including any built-in work, so it cannot estimate the time spent in that individual opcode or the speedup from adding it. Bodies that exceed the validation size cap are visible in this profile even when live promotion bypasses them.
 
@@ -117,6 +117,8 @@ The unmodified /tg/station boot with predicate lowering still compiled 16 of 1,5
 Scalar argument assignment covers `SetVar` and assignment used as an expression. The generated code admits stores only to an existing, unmaterialized argument vector slot whose original value is null or numeric. It updates the numeric and null information within the native segment, and writes back changed slots before returning, handing off a call, or falling back at an instruction. Materialized argument lists and replacement of a reference-valued argument use the interpreter's normal write and ownership path. DMeow's explicit distinction between exposed argument storage and shadow slots informed this boundary.
 
 With argument stores, the same /tg/station boot admitted 17 of 1,595 candidates. It performed 118 native argument writebacks and recorded 118 additional field exits classified as special fields. The ordinary-field successes and previous null and nonnumeric exit counts held steady. Both boots completed without runtime errors, and wall time was 47.58 seconds interpreted and 47.62 seconds with Chaplain in that pair.
+
+The site report attributed all 118 new exits to the return of `color` in the blood-type getter. Its data is a color string or matrix and belongs on the interpreter path. The largest nonnumeric bucket was the getter returning a gas-mixture datum, and the null bucket was the airlock timer's fallback field. No coordinate, contents, type, or location guard fired in this boot. The site report distinguishes unsupported value types from field resolution failures.
 
 ### Later stages
 

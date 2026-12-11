@@ -119,6 +119,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile-only", action="store_true",
                       help="rank eligibility blockers in one proc-profiled interpreter boot")
+    mode.add_argument("--coverage-only", action="store_true",
+                      help="report diagnostics in one Chaplain-enabled boot")
     mode.add_argument("--timing-only", action="store_true",
                       help="compare boots without Chaplain statistics or diagnostic timers")
     parser.add_argument("--timeout", type=int, default=120)
@@ -137,8 +139,8 @@ def main():
         parser.error("benchmark limits must be positive")
     runs = {True: [], False: []}
     with machine_slot.acquire("tgboot", None):
-        if options.profile_only:
-            run_boot(options, enabled=False)
+        if options.profile_only or options.coverage_only:
+            run_boot(options, enabled=options.coverage_only)
             return
         for pair in range(options.pairs):
             for enabled in (bool(pair % 2), not bool(pair % 2)):

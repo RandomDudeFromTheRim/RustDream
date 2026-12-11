@@ -74,7 +74,7 @@ enum Access {
     Generic,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum NumericFieldExit {
     MissingSite,
     Invalidated,
@@ -84,6 +84,10 @@ pub(super) enum NumericFieldExit {
     DeadReceiver,
     SpecialReceiver,
     SpecialField,
+    CoordinateField,
+    ContentsField,
+    LocationField,
+    TypeField,
     BorrowConflict,
     NullValue,
     NonnumericValue,
@@ -92,9 +96,10 @@ pub(super) enum NumericFieldExit {
 }
 
 impl NumericFieldExit {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 17] = [
         Self::MissingSite, Self::Invalidated, Self::ReceiverMode, Self::NullReceiver,
         Self::ReceiverTag, Self::DeadReceiver, Self::SpecialReceiver, Self::SpecialField,
+        Self::CoordinateField, Self::ContentsField, Self::LocationField, Self::TypeField,
         Self::BorrowConflict, Self::NullValue, Self::NonnumericValue, Self::NonfiniteValue,
         Self::Panic,
     ];
@@ -391,8 +396,13 @@ impl FieldSite {
         if slot.class_id == DELETED_CLASS {
             return Err(DeadReceiver);
         }
-        let Access::Ordinary { default, .. } = self.class_access(vm, receiver, slot.class_id).ok_or(SpecialReceiver)? else {
-            return Err(SpecialField);
+        let default = match self.class_access(vm, receiver, slot.class_id).ok_or(SpecialReceiver)? {
+            Access::Ordinary { default, .. } => default,
+            Access::Coordinate { .. } => return Err(CoordinateField),
+            Access::Contents(_) => return Err(ContentsField),
+            Access::Location(_) => return Err(LocationField),
+            Access::Type => return Err(TypeField),
+            Access::Generic => return Err(SpecialField),
         };
         let value = self.ordinary_value(&slot.fields, default);
         if value == Val::null() {

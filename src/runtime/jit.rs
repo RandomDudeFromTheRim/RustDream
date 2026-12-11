@@ -153,6 +153,8 @@ struct Stats {
     field_reads: Cell<u64>,
     field_guards: Cell<u64>,
     field_exits: [Cell<u64>; NumericFieldExit::ALL.len()],
+    field_exit_sites: RefCell<BTreeMap<(usize, usize, NumericFieldExit), u64>>,
+    other_field_exit_sites: Cell<u64>,
     null_arg_entries: Cell<u64>,
     argument_writebacks: Cell<u64>,
     list_reads: Cell<u64>,
@@ -183,9 +185,17 @@ impl Stats {
         }
     }
 
-    fn field_exit(&self, reason: NumericFieldExit) {
+    fn field_exit(&self, proc: usize, pc: usize, reason: NumericFieldExit) {
         let count = &self.field_exits[reason as usize];
         count.set(count.get().saturating_add(1));
+        let mut sites = self.field_exit_sites.borrow_mut();
+        let key = (proc, pc, reason);
+        if sites.len() < 32 || sites.contains_key(&key) {
+            *sites.entry(key).or_default() += 1;
+        } else {
+            let other = &self.other_field_exit_sites;
+            other.set(other.get().saturating_add(1));
+        }
     }
 }
 
@@ -210,6 +220,8 @@ struct RuntimeInputs<'call, 'dmb> {
     helpers: &'call [Helper],
     cache: Cell<Val>,
     deletion_epoch: u64,
+    proc: usize,
+    log: bool,
     stats: &'call Stats,
 }
 
@@ -277,7 +289,6 @@ unsafe fn scalar_result(context: *const c_void, site: u32, index: f32, result: *
     let Some(helper) = inputs.helpers.get(site as usize) else {
         return 0;
     };
-    let field = matches!(helper, Helper::Field(_));
     let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if inputs.vm.world.deletion_epoch.get() != inputs.deletion_epoch {
             return Err(NumericFieldExit::Invalidated);
@@ -288,9 +299,11 @@ unsafe fn scalar_result(context: *const c_void, site: u32, index: f32, result: *
         }
     }))
     .unwrap_or(Err(NumericFieldExit::Panic));
-    let (reads, guards) = if field {
-        if let Err(reason) = value {
-            inputs.stats.field_exit(reason);
+    let (reads, guards) = if let Helper::Field(pc) = *helper {
+        if inputs.log
+            && let Err(reason) = value
+        {
+            inputs.stats.field_exit(inputs.proc, pc, reason);
         }
         (&inputs.stats.field_reads, &inputs.stats.field_guards)
     } else {
@@ -434,6 +447,11 @@ impl Drop for Chaplain {
                 })
                 .filter(|(_, count)| *count != 0)
                 .collect();
+            let mut sites: Vec<_> = self.stats.field_exit_sites.get_mut().iter().collect();
+            sites.sort_by_key(|(site, count)| (std::cmp::Reverse(**count), **site));
+            let sites: Vec<_> = sites.into_iter().map(|(&(proc, pc, reason), &count)| {
+                serde_json::json!({"proc": proc, "pc": pc, "reason": format!("{reason:?}"), "count": count})
+            }).collect();
             let rejections: BTreeMap<_, _> = self
                 .stats
                 .rejections
@@ -444,7 +462,9 @@ impl Drop for Chaplain {
             eprintln!(
                 "[chaplain-reasons] {}",
                 serde_json::json!({
-                    "field_exits": fields, "rejections": rejections,
+                    "field_exits": fields, "field_exit_sites": sites,
+                    "other_field_exit_sites": self.stats.other_field_exit_sites.get(),
+                    "rejections": rejections,
                     "other_rejections": self.stats.other_rejections.get()
                 })
             );
@@ -589,6 +609,8 @@ impl Chaplain {
             helpers: &compiled.program.helpers,
             cache: Cell::new(frame.cache.get()),
             deletion_epoch: vm.world.deletion_epoch.get(),
+            proc,
+            log: self.log,
             stats: &self.stats,
         };
         // SAFETY: validated indices fit both buffers. The optional helper only reads the VM
