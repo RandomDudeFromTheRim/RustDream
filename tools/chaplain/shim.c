@@ -33,6 +33,7 @@ typedef struct ChaplainModule {
     List *chunks;
     List *globals;
     size_t bytes;
+    size_t code_bytes;
 } ChaplainModule;
 
 /* Upstream compiler arenas are process-wide. Published modules own only their
@@ -45,7 +46,11 @@ static const size_t byte_limit = 8u << 20;
 int is_terminal = 0;
 
 CHAPLAIN_API uint32_t chaplain_holyc_abi_version(void) {
-    return 1;
+    return 2;
+}
+
+CHAPLAIN_API size_t chaplain_holyc_code_bytes(const ChaplainModule *module) {
+    return module->code_bytes;
 }
 
 CHAPLAIN_API void chaplain_holyc_free(ChaplainModule *module) {
@@ -85,11 +90,12 @@ static void discard_compilation(Compilation *compilation) {
 }
 
 static ChaplainModule *detach_module(HccJit *jit, char *error, size_t error_size) {
-    size_t bytes = 0;
+    size_t code_bytes = 0;
     listForEach(jit->chunks) {
         AsmJitCode *code = it->value;
-        bytes += code->_mapping_size;
+        code_bytes += code->_mapping_size;
     }
+    size_t bytes = code_bytes;
     listForEach(jit->globals_arenas) {
         HccJitArena *arena = it->value;
         bytes += arena->size;
@@ -107,7 +113,10 @@ static ChaplainModule *detach_module(HccJit *jit, char *error, size_t error_size
         snprintf(error, error_size, "out of memory allocating the compiled module");
         return NULL;
     }
-    *module = (ChaplainModule){ .chunks = jit->chunks, .globals = jit->globals_arenas, .bytes = bytes };
+    *module = (ChaplainModule){
+        .chunks = jit->chunks, .globals = jit->globals_arenas,
+        .bytes = bytes, .code_bytes = code_bytes
+    };
     jit->chunks = NULL;
     jit->globals_arenas = NULL;
     atomic_fetch_add(&live_bytes, bytes);

@@ -127,6 +127,8 @@ def main():
     # The fixture exercises five numeric callees, a text input and three different side exits.
     if stats["compiled"] < 5 or stats["entered"] < 8 or stats["guards"] < 1 or stats["exits"] < 3:
         raise SystemExit(f"The warmed fixture did not exercise the expected native paths: {stats}")
+    if not (0 < stats["code_bytes"] <= 8 << 20 and 0 < stats["compile_peak_ns"] <= stats["compile_ns"]):
+        raise SystemExit(f"The warmed fixture reported invalid code size or compile timing: {stats}")
     scheduler = verify_scheduler(command[0], args.loopbudget_dmb.resolve(strict=True), baseline, enabled)
     checks = [("Cold loop", cold), ("Warm backedge", warmed), ("Warm calls", calls),
               ("Numeric and fallback checks", stats), ("Scheduler park and resume", scheduler)]

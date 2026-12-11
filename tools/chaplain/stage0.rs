@@ -4,6 +4,8 @@ use std::ptr::{self, NonNull};
 #[cfg_attr(windows, link(name = "chaplain_holyc", kind = "raw-dylib"))]
 #[cfg_attr(target_os = "linux", link(name = "chaplain_holyc"))]
 unsafe extern "C" {
+    fn chaplain_holyc_abi_version() -> u32;
+    fn chaplain_holyc_code_bytes(module: *const c_void) -> usize;
     fn chaplain_holyc_compile(
         source: *const c_char,
         callback: *const c_void,
@@ -182,6 +184,12 @@ F32 ChaplainEntry(U64 *counter, F32 input,
 
 fn numeric_case() {
     let module = Module::compile(SOURCE).expect("compile HolyC in memory");
+    // SAFETY: the module's owner keeps its mappings live.
+    let bytes = unsafe { chaplain_holyc_code_bytes(module.handle.as_ptr()) };
+    assert!(
+        (1..=8 << 20).contains(&bytes),
+        "invalid mapped code size: {bytes}"
+    );
     let address = module.entry;
     #[cfg(windows)]
     assert_eq!(
@@ -209,6 +217,8 @@ fn numeric_case() {
 }
 
 fn main() {
+    // SAFETY: the version query has no arguments or preconditions.
+    assert_eq!(unsafe { chaplain_holyc_abi_version() }, 2);
     numeric_case();
     let active = Module::compile(SOURCE).expect("first live module");
     let error = Module::compile(c"F32 ChaplainEntry() { return F32; }").unwrap_err();

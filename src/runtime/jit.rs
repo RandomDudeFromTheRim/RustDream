@@ -6,6 +6,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt::Write;
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::time::Instant;
 
 use super::field_sites::FieldSites;
 use super::predecode::Slot;
@@ -46,6 +47,7 @@ type Compile = unsafe extern "C" fn(
     usize,
 ) -> *mut c_void;
 type Free = unsafe extern "C" fn(*mut c_void);
+type CodeBytes = unsafe extern "C" fn(*const c_void) -> usize;
 #[cfg(target_arch = "x86_64")]
 type Entry = unsafe extern "sysv64" fn(*mut f32, *mut u32, *const c_void) -> u32;
 #[cfg(not(target_arch = "x86_64"))]
@@ -54,26 +56,29 @@ type Entry = unsafe extern "C" fn(*mut f32, *mut u32, *const c_void) -> u32;
 struct Backend {
     compile: Compile,
     free: Free,
+    code_bytes: CodeBytes,
 }
 
 impl Backend {
     fn open(path: &Path) -> Result<Self, String> {
-        let [version, compile, free] = super::native::load_exact_symbols(
+        let [version, compile, free, code_bytes] = super::native::load_exact_symbols(
             path,
             [
                 c"chaplain_holyc_abi_version",
                 c"chaplain_holyc_compile",
                 c"chaplain_holyc_free",
+                c"chaplain_holyc_code_bytes",
             ],
         )?;
         // SAFETY: this is an explicit host configuration pointing at the Chaplain library.
         let version: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(version) };
-        if unsafe { version() } != 1 {
+        if unsafe { version() } != 2 {
             return Err("unsupported Chaplain compiler ABI".into());
         }
         Ok(Self {
             compile: unsafe { std::mem::transmute::<*mut c_void, Compile>(compile) },
             free: unsafe { std::mem::transmute::<*mut c_void, Free>(free) },
+            code_bytes: unsafe { std::mem::transmute::<*mut c_void, CodeBytes>(code_bytes) },
         })
     }
 
@@ -147,6 +152,18 @@ struct Stats {
     call_handoffs: Cell<u64>,
     call_resumes: Cell<u64>,
     call_guards: Cell<u64>,
+    lower_ns: Cell<u64>,
+    compile_ns: Cell<u64>,
+    compile_peak_ns: Cell<u64>,
+    native_ns: Cell<u64>,
+    code_bytes: Cell<u64>,
+}
+
+fn record_elapsed(start: Option<Instant>, total: &Cell<u64>) -> u64 {
+    let Some(start) = start else { return 0 };
+    let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    total.set(total.get().saturating_add(ns));
+    ns
 }
 
 #[derive(Clone, Copy)]
@@ -331,7 +348,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={}",
+                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.entered.get(),
@@ -345,7 +362,12 @@ impl Drop for Chaplain {
                 self.stats.list_guards.get(),
                 self.stats.call_handoffs.get(),
                 self.stats.call_resumes.get(),
-                self.stats.call_guards.get()
+                self.stats.call_guards.get(),
+                self.stats.lower_ns.get(),
+                self.stats.compile_ns.get(),
+                self.stats.compile_peak_ns.get(),
+                self.stats.native_ns.get(),
+                self.stats.code_bytes.get()
             );
         }
     }
@@ -446,10 +468,29 @@ impl Chaplain {
             let result = if cache.compile_attempts >= MAX_COMPILE_ATTEMPTS {
                 None
             } else {
-                Program::lower(words).and_then(|program| {
+                let start = self.log.then(Instant::now);
+                let program = Program::lower(words);
+                record_elapsed(start, &self.stats.lower_ns);
+                program.and_then(|program| {
                     cache.compile_attempts += 1;
-                    match backend.compile(program) {
-                        Ok(compiled) => Some(compiled),
+                    let start = self.log.then(Instant::now);
+                    let result = backend.compile(program);
+                    let compile_ns = record_elapsed(start, &self.stats.compile_ns);
+                    self.stats
+                        .compile_peak_ns
+                        .set(self.stats.compile_peak_ns.get().max(compile_ns));
+                    match result {
+                        Ok(compiled) => {
+                            if self.log {
+                                // SAFETY: the module is alive and owned by this successful result.
+                                let bytes =
+                                    unsafe { (backend.code_bytes)(compiled.module.as_ptr()) };
+                                self.stats
+                                    .code_bytes
+                                    .set(self.stats.code_bytes.get().saturating_add(bytes as u64));
+                            }
+                            Some(compiled)
+                        }
                         Err(error) => {
                             if self.log {
                                 eprintln!("[chaplain] procedure {proc} compile failed: {error}");
@@ -505,6 +546,7 @@ impl Chaplain {
         };
         // SAFETY: validated indices fit both buffers. The optional helper only reads the VM
         // and returns a scalar, and all borrowed data outlives native execution.
+        let start = self.log.then(Instant::now);
         let status = unsafe {
             (compiled.entry)(
                 values.as_mut_ptr(),
@@ -512,6 +554,7 @@ impl Chaplain {
                 ptr::from_ref(&inputs).cast(),
             )
         };
+        record_elapsed(start, &self.stats.native_ns);
         let resume_pc = match status {
             RETURN_VALUE | RETURN_DOT => None,
             pc if pc >= CALL_BASE => Some((pc - CALL_BASE) as usize),
