@@ -47,6 +47,14 @@ def execution_stats(result):
                 + breakdown["other_field_exit_sites"] != counters["field_guards"])
             or sum(breakdown["rejections"].values()) + breakdown["other_rejections"] != counters["rejected"]):
         raise SystemExit(f"Chaplain reasons do not reconcile with aggregate counters: {breakdown}")
+    procedure_rows = re.search(r"^\[chaplain-procedures\] (\{.*\})$", result.stderr, re.MULTILINE)
+    if procedure_rows:
+        rows = [proc["work"] for proc in json.loads(procedure_rows[1])["procedures"]]
+        for key in ("guards", "call_resumes", "call_guards", "exits", "call_handoffs"):
+            if sum(row[key] for row in rows) != counters[key]:
+                raise SystemExit(f"Chaplain per-procedure {key} did not match the aggregate count")
+        if sum(row["entries"] + row["call_resumes"] for row in rows) != counters["entered"]:
+            raise SystemExit("Chaplain per-procedure entries did not match the aggregate count")
     return counters
 
 

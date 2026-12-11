@@ -4,7 +4,7 @@ use std::time::Instant;
 
 impl Vm<'_> {
     /// Exercise the game's own lobby-to-playing transition without a client.
-    pub(crate) fn headless_round(&self, timeout: u64, simulate: u64) -> Result<(), String> {
+    pub(crate) fn headless_round(&self, timeout: u64, simulate: u64, debug_field: &str) -> Result<(), String> {
         let global = |name: &str| {
             let values = self.globals.borrow();
             self.var_names
@@ -30,7 +30,7 @@ impl Vm<'_> {
         let state = field("current_state")?;
         let setup_done = field("setup_done")?;
         let immediately = field("start_immediately")?;
-        let debug = field("Debug2")?;
+        let debug = field(debug_field)?;
         {
             let mut objects = self.objects.borrow_mut();
             objects.get_mut(glob).ok_or("missing GLOB object")?.fields.insert(debug, Val::num(1.0));

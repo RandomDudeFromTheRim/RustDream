@@ -130,6 +130,7 @@ impl Backend {
             module,
             free: self.free,
             program,
+            profile: None,
         })
     }
 }
@@ -139,12 +140,80 @@ struct Compiled {
     module: NonNull<c_void>,
     free: Free,
     program: Program,
+    profile: Option<Box<ProcedureProfile>>,
 }
 
 impl Drop for Compiled {
     fn drop(&mut self) {
         // SAFETY: this is the unique owner of the handle, after the last native call ends.
         unsafe { (self.free)(self.module.as_ptr()) };
+    }
+}
+
+#[derive(Default)]
+struct ProcedureProfile {
+    proc: usize,
+    words: usize,
+    source_bytes: usize,
+    code_bytes: u64,
+    lower_ns: u64,
+    compile_ns: u64,
+    entries: Cell<u64>,
+    guards: Cell<u64>,
+    guard_streak: Cell<u64>,
+    peak_guard_streak: Cell<u64>,
+    call_resumes: Cell<u64>,
+    call_guards: Cell<u64>,
+    exits: Cell<u64>,
+    handoffs: Cell<u64>,
+    prepare_ns: Cell<u64>,
+    helper_ns: Cell<u64>,
+    generated_ns: Cell<u64>,
+    restore_ns: Cell<u64>,
+}
+
+impl ProcedureProfile {
+    fn prepare(&self, ns: u64, entry: usize, guarded: bool) {
+        self.prepare_ns.set(self.prepare_ns.get() + ns);
+        match (entry == 0, guarded) {
+            (true, false) => {
+                self.entries.set(self.entries.get() + 1);
+                self.guard_streak.set(0);
+            }
+            (true, true) => {
+                self.guards.set(self.guards.get() + 1);
+                let streak = self.guard_streak.get() + 1;
+                self.guard_streak.set(streak);
+                self.peak_guard_streak.set(self.peak_guard_streak.get().max(streak));
+            }
+            (false, false) => self.call_resumes.set(self.call_resumes.get() + 1),
+            (false, true) => self.call_guards.set(self.call_guards.get() + 1),
+        }
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "proc": self.proc,
+            "words": self.words,
+            "source_bytes": self.source_bytes,
+            "code_bytes": self.code_bytes,
+            "lower_ns": self.lower_ns,
+            "compile_ns": self.compile_ns,
+            "guard_streak": self.guard_streak.get(),
+            "peak_guard_streak": self.peak_guard_streak.get(),
+            "work": {
+                "entries": self.entries.get(),
+                "guards": self.guards.get(),
+                "call_resumes": self.call_resumes.get(),
+                "call_guards": self.call_guards.get(),
+                "exits": self.exits.get(),
+                "call_handoffs": self.handoffs.get(),
+                "prepare_ns": self.prepare_ns.get(),
+                "helper_ns": self.helper_ns.get(),
+                "native_excluding_helpers_ns": self.generated_ns.get(),
+                "restore_ns": self.restore_ns.get(),
+            },
+        })
     }
 }
 
@@ -597,6 +666,7 @@ impl Drop for Chaplain {
             );
             if self.phase_timing {
                 eprintln!("[chaplain-timing] {}", self.stats.phase_times());
+                self.report_procedure_profile("chaplain-procedures");
             }
         }
     }
@@ -640,6 +710,16 @@ impl NativeResult {
 }
 
 impl Chaplain {
+    fn report_procedure_profile(&self, label: &str) {
+        let code = self.code.borrow();
+        let procedures: Vec<_> = code
+            .iter()
+            .filter_map(|compiled| compiled.profile.as_ref())
+            .map(|profile| profile.snapshot())
+            .collect();
+        eprintln!("[{label}] {}", serde_json::json!({ "procedures": procedures }));
+    }
+
     pub(crate) fn report_checkpoint(&self, phase: &str) {
         if self.log && self.backend.is_some() {
             eprintln!(
@@ -661,6 +741,7 @@ impl Chaplain {
             );
             if self.phase_timing {
                 eprintln!("[chaplain-{phase}-timing] {}", self.stats.phase_times());
+                self.report_procedure_profile(&format!("chaplain-{phase}-procedures"));
             }
         }
     }
@@ -793,6 +874,7 @@ impl Chaplain {
         };
         let code = self.code.borrow();
         let compiled = &code[index as usize];
+        let profile = compiled.profile.as_deref();
 
         vm.sync_frame_deletions(frame, stack, deletion_epoch);
         let prepare = self.phase_timing.then(Instant::now);
@@ -817,7 +899,10 @@ impl Chaplain {
                 &self.stats.call_guards
             };
             guards.set(guards.get() + 1);
-            record_elapsed(prepare, &self.stats.prepare_ns);
+            let prepare_ns = record_elapsed(prepare, &self.stats.prepare_ns);
+            if let Some(profile) = profile {
+                profile.prepare(prepare_ns, entry, true);
+            }
             return None;
         };
         let mut control: [u32; CONTROL_COUNT] = [
@@ -867,7 +952,11 @@ impl Chaplain {
         // from the frame's unmaterialized arguments. Writes cannot replace those
         // references and helpers neither publish nor release them. The program
         // owns the constant buffer and generated code only reads it.
-        record_elapsed(prepare, &self.stats.prepare_ns);
+        let prepare_ns = record_elapsed(prepare, &self.stats.prepare_ns);
+        if let Some(profile) = profile {
+            profile.prepare(prepare_ns, entry, false);
+        }
+        let helper_ns_before = profile.map(|_| self.stats.helper_ns.get());
         let start = self.log.then(Instant::now);
         let status = unsafe {
             (compiled.entry)(
@@ -879,7 +968,12 @@ impl Chaplain {
                 compiled.program.constants.as_ptr(),
             )
         };
-        record_elapsed(start, &self.stats.native_ns);
+        let native_ns = record_elapsed(start, &self.stats.native_ns);
+        if let Some((profile, helper_ns_before)) = profile.zip(helper_ns_before) {
+            let helper_ns = self.stats.helper_ns.get().saturating_sub(helper_ns_before);
+            profile.helper_ns.set(profile.helper_ns.get() + helper_ns);
+            profile.generated_ns.set(profile.generated_ns.get() + native_ns.saturating_sub(helper_ns));
+        }
         let restore = self.phase_timing.then(Instant::now);
         let (resume_pc, call) = match status {
             RETURN_VALUE | RETURN_DOT => (None, None),
@@ -990,7 +1084,15 @@ impl Chaplain {
                 }
             }
         };
-        record_elapsed(restore, &self.stats.restore_ns);
+        let restore_ns = record_elapsed(restore, &self.stats.restore_ns);
+        if let Some(profile) = profile {
+            profile.restore_ns.set(profile.restore_ns.get() + restore_ns);
+            match result {
+                Some(NativeResult::Call { .. }) => profile.handoffs.set(profile.handoffs.get() + 1),
+                Some(NativeResult::Resume(_)) => profile.exits.set(profile.exits.get() + 1),
+                _ => {}
+            }
+        }
         result
     }
 
@@ -1021,7 +1123,7 @@ impl Chaplain {
 
         let start = self.log.then(Instant::now);
         let program = Program::lower(words);
-        record_elapsed(start, &self.stats.lower_ns);
+        let lower_ns = record_elapsed(start, &self.stats.lower_ns);
         let program = match program {
             Ok(program) => program,
             Err(reason) => {
@@ -1037,13 +1139,24 @@ impl Chaplain {
             .compile_peak_ns
             .set(self.stats.compile_peak_ns.get().max(compile_ns));
         match result {
-            Ok(compiled) => {
+            Ok(mut compiled) => {
                 if self.log {
                     // SAFETY: the module is alive and owned by this successful result.
                     let bytes = unsafe { (backend.code_bytes)(compiled.module.as_ptr()) };
                     self.stats
                         .code_bytes
                         .set(self.stats.code_bytes.get().saturating_add(bytes as u64));
+                    if self.phase_timing {
+                        compiled.profile = Some(Box::new(ProcedureProfile {
+                            proc,
+                            words: words.len(),
+                            source_bytes: compiled.program.source.as_bytes().len(),
+                            code_bytes: bytes as u64,
+                            lower_ns,
+                            compile_ns,
+                            ..ProcedureProfile::default()
+                        }));
+                    }
                 }
                 let mut code = self.code.borrow_mut();
                 let index = code.len() as u8;

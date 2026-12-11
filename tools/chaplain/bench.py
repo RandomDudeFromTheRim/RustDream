@@ -59,6 +59,8 @@ def run_boot(options, enabled):
         command.extend(["--serve", str(options.steady_ticks)])
     if options.round_ticks:
         command.extend(["--headless-round", str(options.tick_limit), "--round-sim", str(options.round_ticks)])
+        if options.round_debug_field:
+            command.extend(["--round-debug-field", options.round_debug_field])
     with tempfile.TemporaryDirectory(prefix="chaplain-boot-") as directory:
         work = Path(directory)
         shutil.copytree(options.seed, work, dirs_exist_ok=True)
@@ -127,6 +129,9 @@ def run_boot(options, enabled):
     timings = json_rows(output, "chaplain-timing")
     if timings:
         jit_stats["phase_timing"] = timings[-1]
+    profiles = json_rows(output, "chaplain-procedures")
+    if profiles:
+        jit_stats["procedures"] = profiles[-1]["procedures"]
     if enabled and options.phase_timing and not timings:
         raise SystemExit("Chaplain did not publish its phase timings")
     tick_rows = json_rows(output, "slow-tick")
@@ -173,6 +178,16 @@ def run_boot(options, enabled):
             if not checkpoint_times:
                 raise SystemExit(f"Chaplain did not publish phase timing at {checkpoint} checkpoint")
             steady["phase_timing"] = counter_delta(timings[-1], checkpoint_times[-1])
+        if profiles:
+            checkpoint_profiles = json_rows(output, f"chaplain-{checkpoint}-procedures")
+            if not checkpoint_profiles:
+                raise SystemExit(f"Chaplain did not publish procedure profiles at {checkpoint} checkpoint")
+            initial = {proc["proc"]: proc["work"] for proc in checkpoint_profiles[-1]["procedures"]}
+            steady["procedures"] = [
+                {**proc, "work": counter_delta(proc["work"], initial.get(proc["proc"], {}))
+                 if proc["proc"] in initial else proc["work"]}
+                for proc in jit_stats["procedures"]
+            ]
         result["steady"] = steady
     print(json.dumps(result), flush=True)
     return result
@@ -201,6 +216,7 @@ def main():
                         help="post-initialization ticks to run without a game listener")
     tick_window.add_argument("--round-ticks", type=int, default=0,
                         help="run this many ticks in playing state using the headless round driver")
+    parser.add_argument("--round-debug-field", help="GLOB field used by the headless round driver")
     parser.add_argument("--phase-timing", action="store_true",
                         help="measure native lookup, frame preparation, callbacks and writeback")
     options = parser.parse_args()
@@ -216,6 +232,8 @@ def main():
         parser.error("benchmark limits must be positive")
     if min(options.steady_ticks, options.round_ticks) < 0:
         parser.error("tick counts cannot be negative")
+    if options.round_debug_field and not options.round_ticks:
+        parser.error("--round-debug-field requires --round-ticks")
     if options.phase_timing and (options.profile_only or options.timing_only):
         parser.error("--phase-timing needs Chaplain diagnostic reporting")
     runs = {True: [], False: []}
