@@ -64,7 +64,7 @@ Scalar read helpers cover ordinary fields on `src` or the already-selected recei
 
 A direct global or parent procedure call hands the materialized frame to the existing interpreter at the call instruction. Parent calls support implicit argument forwarding and explicit positional arguments. A synchronous numeric result can enter the verified native continuation after deletion reconciliation and stack and local guards. The native jump budget is shared across these entries. A dynamic result continues in the interpreter after the call, so any effects are observed once. Errors and sleeps follow the existing interpreter call and continuation paths. Procedures that only forward arguments and return a call result remain interpreted.
 
-Linux x64 and Linux AArch64 CI also execute the runtime's generated function from its initial entry and the verified successor of a direct call. The test checks the live numeric stack and fuel across that boundary. [Chaplain Linux execution checks](https://github.com/RandomDudeFromTheRim/RustDream/actions/runs/48725609730)
+Linux x64 and Linux AArch64 CI also execute the runtime's generated function from its initial entry and the verified successor of a direct call. The tests check stack and fuel across that boundary and verify native updates and guarded exits for a scalar argument shadow. [Chaplain Linux execution checks](https://github.com/RandomDudeFromTheRim/RustDream/actions/runs/48785784168)
 
 The Windows verification uses the normal DreamDaemon differential harness and a second check that ensures the fixture really entered native code. Run the numeric probe once to produce its DMB, then point the verifier at the release runtime and compiled library.
 
@@ -110,7 +110,7 @@ In an exploratory release test, a wrapper containing only an argument null test 
 
 To compare equivalent predicate work, compile the `chaplain_nulls` probe and pass its DMB to `stage1.py --nulls-dmb` with `--time-nulls 5`. The tool first verifies native entry counts and then runs paired procedure-timed comparisons with Chaplain's diagnostic timers disabled. Each timed run checks the result and the total procedure invocation count and measures the time spent in the procedure separately from startup time.
 
-On Windows x64 the five mixed-work pairs each made 6,000 calls, split between a null fast return and 128 checked arithmetic iterations. Both modes returned 96,000. The separate instrumented run recorded 5,996 native entries after promotion by checked backedges. Median procedure self time was 73.80 ms interpreted and 10.76 ms with Chaplain. This measures a synthetic numeric workload.
+On Windows x64 the five mixed-work pairs each made 6,000 calls, split between a null fast return and 128 checked arithmetic iterations. Both modes returned 96,000. The separate instrumented run recorded 5,996 native entries after promotion by checked backedges. Median procedure self time was 73.80 ms interpreted and 10.76 ms with Chaplain. Repeating the same five pairs after the return-slot changes gave 72.86 ms and 11.04 ms. This measures a synthetic numeric workload.
 
 The unmodified /tg/station boot with predicate lowering still compiled 16 of 1,595 candidates and recorded zero native argument-predicate entries. Argument assignment (`0x34` with `AM_ARG`) went from the first blocker for 5 candidates to 203. A separate interpreter-only profile ranked it as the first blocker for 11 of the 128 analyzed procedures, covering 60,990 executed segments and 1.05 seconds of their exclusive work.
 
