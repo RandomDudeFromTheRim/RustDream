@@ -211,7 +211,7 @@ def verify_methods(runtime, dmb, baseline, enabled):
     return stats
 
 
-def verify_admission_budget(runtime, dm_compiler, baseline, enabled, timing_runs):
+def verify_admission(runtime, dm_compiler, baseline, enabled, timing_runs):
     with tempfile.TemporaryDirectory(prefix="chaplain-admission-") as directory:
         source = Path(directory) / "admission.dme"
         procs = "".join(f"/proc/f{i}(x)\n\treturn x + {i + 1}\n" for i in range(65))
@@ -240,6 +240,32 @@ def verify_admission_budget(runtime, dm_compiler, baseline, enabled, timing_runs
 	for(var/i in 1 to 200000)
 		sum += passthrough(1)
 	return sum
+
+/proc/check_cooldown()
+	var/sum = 0
+	for(var/i in 1 to 32)
+		sum += f0(i)
+	for(var/i in 1 to 340)
+		sum += f0(null)
+	for(var/i in 1 to 256)
+		sum += f0(i)
+	return sum
+
+/proc/resume_after_batch(x)
+	return nested_batch(x) + x
+
+/proc/nested_batch(x)
+	if(x == 2)
+		var/list/items = list(x)
+		for(var/i in 1 to 70)
+			resume_after_batch(null)
+		return items[1] + 1
+	return 3
+
+/proc/check_cooldown_resume()
+	for(var/i in 1 to 31)
+		resume_after_batch(1)
+	return resume_after_batch(2) + 1
 """, encoding="ascii")
         build = winproc.run([dm_compiler, source.name], cwd=directory, env=baseline,
                             capture_output=True, text=True, errors="replace", timeout=30)
@@ -247,7 +273,7 @@ def verify_admission_budget(runtime, dm_compiler, baseline, enabled, timing_runs
         if build.returncode or not dmb.exists():
             raise SystemExit(f"Admission budget fixture failed to compile\n{build.stdout[-1600:]}\n{build.stderr[-1600:]}")
         source_command = [runtime, dmb, "--auto"]
-        names = r"check_admission|measure_rejected"
+        names = r"check_admission|measure_rejected|check_cooldown|check_cooldown_resume"
         procs = {name: index for index, name in re.findall(
             rf"^proc\[(\d+)\] path=/proc/({names})\b", run(source_command, baseline).stdout, re.MULTILINE
         )}
@@ -288,7 +314,27 @@ def verify_admission_budget(runtime, dm_compiler, baseline, enabled, timing_runs
                               "median_profiled_ns_per_rejection": statistics.median(measurements),
                               "uninstrumented_elapsed_ms": elapsed_ms,
                               "median_uninstrumented_elapsed_ms": statistics.median(elapsed_ms)}))
-        return stats
+        checks = [("Compilation budget, stable rejections and remaining native entries", stats)]
+        for name, result_value, expected in (
+            ("check_cooldown", 34_052, (20, 65, 2, 512, 1, 0)),
+            ("check_cooldown_resume", 6, (2, 64, 1, 6, 0, 1)),
+        ):
+            cooldown = verify_cooldown(source_command, procs[name], baseline, profiled, result_value, expected)
+            checks.append((name, cooldown))
+        return checks
+
+
+def verify_cooldown(command, procedure, baseline, profiled, result_value, expected):
+    command = [*command, "--quiet", "--exec", procedure]
+    for env in (baseline, profiled):
+        result = run(command, env)
+        if f"EXEC ok result={result_value} (tag 0x2a)" not in result.stdout.splitlines():
+            raise SystemExit(f"Entry cooldown fixture result differs: {result.stdout[-1600:]}")
+    stats = execution_stats(result)
+    counters = ("entered", "guards", "cooldown_starts", "cooldown_skips", "cooldown_recoveries", "call_resumes")
+    if tuple(stats[key] for key in counters) != expected:
+        raise SystemExit(f"Chaplain did not bypass and retry entry guards as expected: {stats}")
+    return stats
 
 
 def phase_timing(result):
@@ -423,9 +469,8 @@ def main():
         stats = verify_methods(command[0], args.methods_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Positional method calls, tagged results and suspension", stats))
     if args.dm_compiler:
-        stats = verify_admission_budget(command[0], args.dm_compiler.resolve(strict=True), baseline,
-                                        enabled, args.time_admission)
-        checks.append(("Compilation budget, stable rejections and remaining native entries", stats))
+        checks.extend(verify_admission(command[0], args.dm_compiler.resolve(strict=True), baseline,
+                                       enabled, args.time_admission))
     for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
     if args.time_nulls:

@@ -50,6 +50,8 @@ const MAX_JUMPS: u32 = 4096;
 const CALL_WARMUP: u8 = 32;
 const BACKEDGE_WARMUP: u16 = 256;
 const MAX_COMPILE_ATTEMPTS: u8 = 64;
+const INITIAL_GUARD_LIMIT: u8 = 64;
+const GUARD_COOLDOWN_CALLS: u16 = 256;
 
 type Compile = unsafe extern "C" fn(
     *const c_char,
@@ -130,6 +132,7 @@ impl Backend {
             module,
             free: self.free,
             program,
+            entry_misses: Cell::new(0),
             profile: None,
         })
     }
@@ -140,6 +143,7 @@ struct Compiled {
     module: NonNull<c_void>,
     free: Free,
     program: Program,
+    entry_misses: Cell<u8>,
     profile: Option<Box<ProcedureProfile>>,
 }
 
@@ -224,15 +228,17 @@ enum Admission {
     BudgetExhausted,
     Compiled,
     OtherCode,
+    GuardCooldown,
 }
 
 impl Admission {
-    const ALL: [(Self, &'static str); 5] = [
+    const ALL: [(Self, &'static str); 6] = [
         (Self::Collecting, "collecting"),
         (Self::Rejected, "rejected"),
         (Self::BudgetExhausted, "budget_exhausted"),
         (Self::Compiled, "compiled"),
         (Self::OtherCode, "other_code"),
+        (Self::GuardCooldown, "guard_cooldown"),
     ];
 }
 
@@ -248,6 +254,9 @@ struct Stats {
     rejected: Cell<u64>,
     entered: Cell<u64>,
     guards: Cell<u64>,
+    cooldown_starts: Cell<u64>,
+    cooldown_skips: Cell<u64>,
+    cooldown_recoveries: Cell<u64>,
     exits: Cell<u64>,
     call_promotions: Cell<u64>,
     loop_promotions: Cell<u64>,
@@ -539,6 +548,7 @@ enum CodeState {
     Collecting,
     Rejected,
     Compiled(u8),
+    GuardCooldown { index: u8, remaining: u16 },
 }
 
 pub(super) struct LoopSamples<'a> {
@@ -605,7 +615,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} method_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={} tagged_entries={} tagged_ops={}",
+                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} method_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={} tagged_entries={} tagged_ops={} cooldown_starts={} cooldown_skips={} cooldown_recoveries={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.entered.get(),
@@ -631,7 +641,10 @@ impl Drop for Chaplain {
                 self.stats.argument_writebacks.get(),
                 self.stats.dot_writebacks.get(),
                 self.stats.tagged_entries.get(),
-                self.stats.tagged_ops.get()
+                self.stats.tagged_ops.get(),
+                self.stats.cooldown_starts.get(),
+                self.stats.cooldown_skips.get(),
+                self.stats.cooldown_recoveries.get(),
             );
             let fields: BTreeMap<_, _> = NumericFieldExit::ALL
                 .into_iter()
@@ -729,6 +742,9 @@ impl Chaplain {
                     "rejected": self.stats.rejected.get(),
                     "entered": self.stats.entered.get(),
                     "guards": self.stats.guards.get(),
+                    "cooldown_starts": self.stats.cooldown_starts.get(),
+                    "cooldown_skips": self.stats.cooldown_skips.get(),
+                    "cooldown_recoveries": self.stats.cooldown_recoveries.get(),
                     "exits": self.stats.exits.get(),
                     "tagged_entries": self.stats.tagged_entries.get(),
                     "call_handoffs": self.stats.call_handoffs.get(),
@@ -798,16 +814,26 @@ impl Chaplain {
     ) -> Option<NativeResult> {
         let lookup = self.phase_timing.then(Instant::now);
         let proc = vm.cur_proc.get();
-        let state = self
-            .heat(proc)
-            .map_or(CodeState::Collecting, |heat| heat.get().state);
-        match state {
-            CodeState::Rejected => {
+        let heat = self.heat(proc);
+        match heat.map(|heat| (heat, heat.get().state)) {
+            Some((_, CodeState::Rejected)) => {
                 self.stats.record_admission(lookup, Admission::Rejected);
                 None
             }
-            CodeState::Collecting if self.compile_attempts.get() >= MAX_COMPILE_ATTEMPTS => {
+            None | Some((_, CodeState::Collecting)) if self.compile_attempts.get() >= MAX_COMPILE_ATTEMPTS => {
                 self.stats.record_admission(lookup, Admission::BudgetExhausted);
+                None
+            }
+            Some((slot, CodeState::GuardCooldown { index, remaining }))
+                if remaining > 0 && matches!(mode, EntryMode::Initial(_)) =>
+            {
+                let mut heat = slot.get();
+                heat.state = CodeState::GuardCooldown { index, remaining: remaining - 1 };
+                slot.set(heat);
+                if self.log {
+                    self.stats.cooldown_skips.set(self.stats.cooldown_skips.get() + 1);
+                }
+                self.stats.record_admission(lookup, Admission::GuardCooldown);
                 None
             }
             _ => self.try_candidate(vm, words, frame, stack, fields, mode, deletion_epoch, proc, lookup),
@@ -847,12 +873,12 @@ impl Chaplain {
         self.stats.record_admission(
             lookup,
             match state {
-                CodeState::Compiled(_) => Admission::Compiled,
+                CodeState::Compiled(_) | CodeState::GuardCooldown { .. } => Admission::Compiled,
                 _ => Admission::Collecting,
             },
         );
-        let index = match state {
-            CodeState::Compiled(index) => index,
+        let (index, slot) = match state {
+            CodeState::Compiled(index) | CodeState::GuardCooldown { index, .. } => (index, heat?),
             CodeState::Collecting if entry == 0 => {
                 let heat = heat.unwrap_or_else(|| {
                     &self.heat.get_or_init(|| {
@@ -860,7 +886,7 @@ impl Chaplain {
                     })[proc]
                 });
                 if let Some(index) = self.promote(backend, heat, proc, words) {
-                    index
+                    (index, heat)
                 } else {
                     if let Some(samples) = samples {
                         let start = self.phase_timing.then(Instant::now);
@@ -899,12 +925,35 @@ impl Chaplain {
                 &self.stats.call_guards
             };
             guards.set(guards.get() + 1);
+            if entry == 0 {
+                let misses = (compiled.entry_misses.get() + 1).min(INITIAL_GUARD_LIMIT);
+                compiled.entry_misses.set(misses);
+                if misses == INITIAL_GUARD_LIMIT {
+                    let mut heat = slot.get();
+                    heat.state = CodeState::GuardCooldown { index, remaining: GUARD_COOLDOWN_CALLS };
+                    slot.set(heat);
+                    if self.log {
+                        self.stats.cooldown_starts.set(self.stats.cooldown_starts.get() + 1);
+                    }
+                }
+            }
             let prepare_ns = record_elapsed(prepare, &self.stats.prepare_ns);
             if let Some(profile) = profile {
                 profile.prepare(prepare_ns, entry, true);
             }
             return None;
         };
+        if entry == 0 && compiled.entry_misses.get() != 0 {
+            compiled.entry_misses.set(0);
+            if matches!(state, CodeState::GuardCooldown { .. }) {
+                let mut heat = slot.get();
+                heat.state = CodeState::Compiled(index);
+                slot.set(heat);
+                if self.log {
+                    self.stats.cooldown_recoveries.set(self.stats.cooldown_recoveries.get() + 1);
+                }
+            }
+        }
         let mut control: [u32; CONTROL_COUNT] = [
             frame.loop_slice.left,
             fuel,
