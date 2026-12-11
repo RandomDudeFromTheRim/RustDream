@@ -7,8 +7,9 @@ use std::fmt::Write;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 
+use super::field_sites::FieldSites;
 use super::predecode::Slot;
-use super::state::{Frame, Outcome, Val, Vm, decode_value_val};
+use super::state::{Frame, Outcome, Val, Vm, WORLD_CONTENTS, decode_value_val};
 
 const MAX_WORDS: usize = 256;
 const ARG_COUNT: usize = 16;
@@ -44,9 +45,9 @@ type Compile = unsafe extern "C" fn(
 ) -> *mut c_void;
 type Free = unsafe extern "C" fn(*mut c_void);
 #[cfg(target_arch = "x86_64")]
-type Entry = unsafe extern "sysv64" fn(*mut f32, *mut u32) -> u32;
+type Entry = unsafe extern "sysv64" fn(*mut f32, *mut u32, *const c_void) -> u32;
 #[cfg(not(target_arch = "x86_64"))]
-type Entry = unsafe extern "C" fn(*mut f32, *mut u32) -> u32;
+type Entry = unsafe extern "C" fn(*mut f32, *mut u32, *const c_void) -> u32;
 
 struct Backend {
     compile: Compile,
@@ -77,11 +78,16 @@ impl Backend {
     fn compile(&self, program: Program) -> Result<Compiled, String> {
         let mut entry = ptr::null_mut();
         let mut message = [0; 512];
+        let callback = if !program.helpers.is_empty() {
+            read_scalar as *const c_void
+        } else {
+            ptr::null()
+        };
         // SAFETY: the C interface receives a generated C string and writable outputs.
         let module = unsafe {
             (self.compile)(
                 program.source.as_ptr(),
-                ptr::null(),
+                callback,
                 &mut entry,
                 message.as_mut_ptr(),
                 message.len(),
@@ -132,6 +138,112 @@ struct Stats {
     exits: Cell<u64>,
     call_promotions: Cell<u64>,
     loop_promotions: Cell<u64>,
+    field_reads: Cell<u64>,
+    field_guards: Cell<u64>,
+    list_reads: Cell<u64>,
+    list_guards: Cell<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum Helper {
+    Field(usize),
+    ListArgument(usize),
+}
+
+struct RuntimeInputs<'call, 'dmb> {
+    vm: &'call Vm<'dmb>,
+    frame: &'call Frame,
+    words: &'call [u32],
+    fields: Option<&'call FieldSites>,
+    helpers: &'call [Helper],
+    cache: Cell<Val>,
+    deletion_epoch: u64,
+    stats: &'call Stats,
+}
+
+impl RuntimeInputs<'_, '_> {
+    fn numeric_field(&self, pc: usize) -> Option<f32> {
+        let (number, cache) =
+            self.fields?
+                .at(self.words, pc)?
+                .numeric_read(self.vm, self.frame, self.cache.get())?;
+        self.cache.set(cache);
+        Some(number)
+    }
+
+    fn numeric_list_item(&self, argument: usize, index: f32) -> Option<f32> {
+        // The vector argument keeps the receiver rooted through the indexed read.
+        if self.frame.args_list.get().is_some() {
+            return None;
+        }
+        let list = self.frame.argument(argument);
+        if list.tag != 0x28
+            || list == WORLD_CONTENTS
+            || self.frame.vars_proxies.borrow().contains_key(&list.data)
+        {
+            return None;
+        }
+        let contents = self.frame.contents.borrow();
+        if contents.direct_owner_of_view(list.data).is_some()
+            || contents.area_of_view(list.data).is_some()
+        {
+            return None;
+        }
+        drop(contents);
+        let lists = self.frame.lists();
+        if !lists.is_live(list.data) || lists.is_alist(list.data) {
+            return None;
+        }
+        let value = super::execute::positional_list_item(self.frame, list.data, index)?;
+        let number = value.as_f32();
+        (value.tag == 0x2a && number.is_finite()).then_some(number)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn read_scalar(
+    context: *const c_void,
+    site: u32,
+    index: f32,
+    result: *mut f32,
+) -> u32 {
+    // SAFETY: this symbol is registered only for trusted generated code using RuntimeInputs.
+    unsafe { scalar_result(context, site, index, result) }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn read_scalar(context: *const c_void, site: u32, index: f32, result: *mut f32) -> u32 {
+    // SAFETY: this symbol is registered only for trusted generated code using RuntimeInputs.
+    unsafe { scalar_result(context, site, index, result) }
+}
+
+unsafe fn scalar_result(context: *const c_void, site: u32, index: f32, result: *mut f32) -> u32 {
+    // SAFETY: the invocation owns this read-only context and the validated output slot.
+    let inputs = unsafe { &*context.cast::<RuntimeInputs<'_, '_>>() };
+    let Some(helper) = inputs.helpers.get(site as usize) else {
+        return 0;
+    };
+    let (reads, guards) = match helper {
+        Helper::Field(_) => (&inputs.stats.field_reads, &inputs.stats.field_guards),
+        Helper::ListArgument(_) => (&inputs.stats.list_reads, &inputs.stats.list_guards),
+    };
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if inputs.vm.world.deletion_epoch.get() != inputs.deletion_epoch {
+            return None;
+        }
+        match *helper {
+            Helper::Field(pc) => inputs.numeric_field(pc),
+            Helper::ListArgument(argument) => inputs.numeric_list_item(argument, index),
+        }
+    }));
+    if let Ok(Some(value)) = value {
+        unsafe { result.write(value) };
+        reads.set(reads.get().saturating_add(1));
+        1
+    } else {
+        guards.set(guards.get().saturating_add(1));
+        0
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -214,14 +326,18 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={}",
+                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.entered.get(),
                 self.stats.guards.get(),
                 self.stats.exits.get(),
                 self.stats.call_promotions.get(),
-                self.stats.loop_promotions.get()
+                self.stats.loop_promotions.get(),
+                self.stats.field_reads.get(),
+                self.stats.field_guards.get(),
+                self.stats.list_reads.get(),
+                self.stats.list_guards.get()
             );
         }
     }
@@ -260,6 +376,7 @@ impl Chaplain {
         words: &[u32],
         frame: &mut Frame,
         stack: &mut Vec<Val>,
+        fields: Option<&FieldSites>,
     ) -> Option<NativeResult> {
         let backend = self.backend.as_ref()?;
         if !stack.is_empty() || frame.loop_slice.background || !frame.tries.is_empty() {
@@ -321,8 +438,25 @@ impl Chaplain {
             0,
         ];
         self.stats.entered.set(self.stats.entered.get() + 1);
-        // SAFETY: this program's validated indices fit these buffers and no callback can reenter Rust.
-        let status = unsafe { (compiled.entry)(values.as_mut_ptr(), control.as_mut_ptr()) };
+        let inputs = RuntimeInputs {
+            vm,
+            frame,
+            words,
+            fields,
+            helpers: &compiled.program.helpers,
+            cache: Cell::new(frame.cache.get()),
+            deletion_epoch: vm.world.deletion_epoch.get(),
+            stats: &self.stats,
+        };
+        // SAFETY: validated indices fit both buffers. The optional helper only reads the VM
+        // and returns a scalar, and all borrowed data outlives native execution.
+        let status = unsafe {
+            (compiled.entry)(
+                values.as_mut_ptr(),
+                control.as_mut_ptr(),
+                ptr::from_ref(&inputs).cast(),
+            )
+        };
         let resume_depth = match status {
             RETURN_VALUE | RETURN_DOT => 0,
             pc => *compiled.program.depths.get(pc as usize)?.as_ref()?,
@@ -330,9 +464,13 @@ impl Chaplain {
         if control[WRITTEN] & !compiled.program.locals != 0 {
             return None;
         }
+        let receiver = inputs.cache.get();
 
         frame.loop_slice.left = control[LOOP_LEFT];
         frame.flag = control[FLAG] != 0;
+        if receiver != frame.cache.get() {
+            vm.replace_cache(frame, stack, receiver);
+        }
         vm.note_dbg_file(frame, control[FILE]);
         vm.note_dbg_line(frame, control[LINE]);
         for i in 0..LOCAL_COUNT {
@@ -361,6 +499,11 @@ impl Chaplain {
 enum Op {
     Argument(usize),
     Local(usize),
+    Field,
+    ListItem {
+        argument: usize,
+        index: IndexOperand,
+    },
     Constant(f32),
     SetLocal {
         index: usize,
@@ -396,6 +539,29 @@ enum Op {
     ReturnDot,
 }
 
+#[derive(Clone, Copy)]
+enum IndexOperand {
+    Argument(usize),
+    Local(usize),
+    Constant(f32),
+}
+
+impl IndexOperand {
+    fn decode(words: &[u32], pc: &mut usize) -> Option<Self> {
+        let index = match Op::decode(words, pc)? {
+            Op::Argument(index) => Self::Argument(index),
+            Op::Local(index) => Self::Local(index),
+            Op::Constant(value) => Self::Constant(value),
+            _ => return None,
+        };
+        if words.get(*pc) != Some(&0x7b) {
+            return None;
+        }
+        *pc += 1;
+        Some(index)
+    }
+}
+
 impl Op {
     fn decode(words: &[u32], pc: &mut usize) -> Option<Self> {
         let word = *words.get(*pc)?;
@@ -413,6 +579,15 @@ impl Op {
                 Self::Compare(["==", "!=", "<", ">", "<=", ">="][(word - 0x37) as usize])
             }
             0x3e..=0x41 => Self::Binary(["+", "-", "*", "/"][(word - 0x3e) as usize]),
+            0x33 if words.get(*pc) == Some(&crate::bytecode::AM_SET_CACHE) => {
+                *pc += 1;
+                if !matches!(Slot::decode(words, pc)?, Slot::Src)
+                    || !matches!(Slot::decode(words, pc)?, Slot::Field(_))
+                {
+                    return None;
+                }
+                Self::Field
+            }
             0x33..=0x35 => match (word, Slot::decode(words, pc)?) {
                 (0x33, Slot::Arg(index)) if (index as usize) < ARG_COUNT => {
                     Self::Argument(index as usize)
@@ -420,6 +595,7 @@ impl Op {
                 (0x33, Slot::Local(index)) if (index as usize) < LOCAL_COUNT => {
                     Self::Local(index as usize)
                 }
+                (0x33, Slot::Field(_)) => Self::Field,
                 (0x34 | 0x35, Slot::Local(index)) if (index as usize) < LOCAL_COUNT => {
                     Self::SetLocal {
                         index: index as usize,
@@ -497,7 +673,12 @@ impl Op {
 
     fn stack_effect(self) -> (usize, usize) {
         match self {
-            Self::Argument(_) | Self::Local(_) | Self::Constant(_) | Self::PushFlag => (0, 1),
+            Self::Argument(_)
+            | Self::Local(_)
+            | Self::Field
+            | Self::ListItem { .. }
+            | Self::Constant(_)
+            | Self::PushFlag => (0, 1),
             Self::SetLocal { keep, .. } => (1, usize::from(keep)),
             Self::ModifyLocal { .. } => (1, 0),
             Self::AdjustLocal { result, .. } => (0, usize::from(result.is_some())),
@@ -530,6 +711,7 @@ struct Program {
     arguments: u32,
     locals: u32,
     depths: Vec<Option<usize>>,
+    helpers: Vec<Helper>,
 }
 
 impl Program {
@@ -541,7 +723,15 @@ impl Program {
         let mut pc = 0;
         while pc < words.len() {
             let start = pc;
-            let op = Op::decode(words, &mut pc)?;
+            let mut op = Op::decode(words, &mut pc)?;
+            let mut end = pc;
+            if let Op::Argument(argument) = op
+                && let Some(index) = IndexOperand::decode(words, &mut end)
+            {
+                // The two pure loads are replayed together on a guard failure.
+                op = Op::ListItem { argument, index };
+                pc = end;
+            }
             decoded[start] = Some((op, pc));
         }
         let mut facts = vec![None; words.len()];
@@ -552,6 +742,7 @@ impl Program {
         let mut pending = VecDeque::from([0]);
         let mut arguments = 0;
         let mut locals = 0;
+        let mut uses_helpers = false;
         while let Some(pc) = pending.pop_front() {
             let Facts { depth, mut written } = facts[pc]?;
             let (op, next) = decoded[pc]?;
@@ -562,6 +753,15 @@ impl Program {
             }
             match op {
                 Op::Argument(index) => arguments |= 1 << index,
+                Op::Field => uses_helpers = true,
+                Op::ListItem { index, .. } => {
+                    uses_helpers = true;
+                    match index {
+                        IndexOperand::Argument(index) => arguments |= 1 << index,
+                        IndexOperand::Local(index) if written & (1 << index) == 0 => return None,
+                        _ => {}
+                    }
+                }
                 Op::Local(index)
                 | Op::ModifyLocal { index, .. }
                 | Op::AdjustLocal { index, .. }
@@ -600,10 +800,25 @@ impl Program {
         }
 
         let mut constants = Vec::new();
-        let mut source = String::from("U32 ChaplainEntry(F32 *v, U32 *c) {\n  F32 temp;\n");
+        let mut helpers = Vec::new();
+        let mut source = String::new();
+        if uses_helpers {
+            source.push_str(
+                "extern \"c\" U32 ChaplainCallback(U8 *state, U32 site, F32 index, F32 *out);\n",
+            );
+        }
+        source.push_str("U32 ChaplainEntry(F32 *v, U32 *c, U8 *state) {\n  F32 temp;\n");
         for (pc, (decoded, fact)) in decoded.into_iter().zip(&facts).enumerate() {
             if let (Some((op, next)), Some(fact)) = (decoded, fact) {
-                emit(&mut source, &mut constants, op, pc, next, fact.depth);
+                emit(
+                    &mut source,
+                    &mut constants,
+                    &mut helpers,
+                    op,
+                    pc,
+                    next,
+                    fact.depth,
+                );
             }
         }
         source.push_str("}\n");
@@ -612,6 +827,7 @@ impl Program {
             constants,
             arguments,
             locals,
+            helpers,
             depths: facts
                 .into_iter()
                 .map(|fact| fact.map(|f| f.depth))
@@ -679,6 +895,7 @@ fn loop_paths_are_checked(decoded: &[Option<(Op, usize)>], facts: &[Option<Facts
 fn emit(
     source: &mut String,
     constants: &mut Vec<f32>,
+    helpers: &mut Vec<Helper>,
     op: Op,
     pc: usize,
     next: usize,
@@ -691,6 +908,31 @@ fn emit(
     let _ = match op {
         Op::Argument(index) => writeln!(source, "  v[{push}] = v[{index}];"),
         Op::Local(index) => writeln!(source, "  v[{push}] = v[{}];", LOCALS + index),
+        Op::Field => {
+            let site = helpers.len();
+            helpers.push(Helper::Field(pc));
+            writeln!(
+                source,
+                "  if (!ChaplainCallback(state, {site}, 0, &v[{push}])) return {pc};"
+            )
+        }
+        Op::ListItem { argument, index } => {
+            let site = helpers.len();
+            helpers.push(Helper::ListArgument(argument));
+            let index = match index {
+                IndexOperand::Argument(index) => index,
+                IndexOperand::Local(index) => LOCALS + index,
+                IndexOperand::Constant(value) => {
+                    let index = CONSTANTS + constants.len();
+                    constants.push(value);
+                    index
+                }
+            };
+            writeln!(
+                source,
+                "  if (!ChaplainCallback(state, {site}, v[{index}], &v[{push}])) return {pc};"
+            )
+        }
         Op::Constant(value) => {
             let index = CONSTANTS + constants.len();
             constants.push(value);
@@ -773,8 +1015,8 @@ fn emit_binary(
 
 #[cfg(test)]
 mod tests {
-    use super::Program;
-    use crate::bytecode::AM_LOCAL;
+    use super::{Helper, Program};
+    use crate::bytecode::{AM_ARG, AM_LOCAL};
 
     #[test]
     fn validates_instruction_targets_and_requires_checked_cycles() {
@@ -790,5 +1032,19 @@ mod tests {
             Program::lower(&[0x10, 7, 0x50, 1, 0x34, AM_LOCAL, 0, 0x33, AM_LOCAL, 0, 0x12,])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn list_read_fusion_guards_only_the_index_and_rejects_jumps_inside() {
+        let body = [0x33, AM_ARG, 0, 0x33, AM_ARG, 1, 0x7b, 0x12];
+        let program = Program::lower(&body).unwrap();
+        assert_eq!(program.arguments, 1 << 1);
+        assert!(matches!(
+            program.helpers.as_slice(),
+            [Helper::ListArgument(0)]
+        ));
+        let mut branch_into_read = vec![0x10, 5];
+        branch_into_read.extend(body);
+        assert!(Program::lower(&branch_into_read).is_none());
     }
 }

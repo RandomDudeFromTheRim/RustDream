@@ -30,8 +30,7 @@ def compare(command, indices, baseline, enabled):
 
 
 def execution_stats(result):
-    stats = re.search(r"^\[chaplain\] (compiled=\d+ rejected=\d+ entered=\d+ guards=\d+ exits=\d+ "
-                      r"call_promotions=\d+ loop_promotions=\d+)$", result.stderr, re.MULTILINE)
+    stats = re.search(r"^\[chaplain\] (compiled=\d+(?: [a-z_]+=\d+)+)$", result.stderr, re.MULTILINE)
     if stats is None:
         raise SystemExit(f"Chaplain did not report execution statistics\n{result.stderr[-1600:]}")
     return {name: int(value) for name, value in (pair.split("=") for pair in stats[1].split())}
@@ -56,12 +55,24 @@ def verify_scheduler(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_reads(runtime, dmb, baseline, enabled, helper, checks, exits):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    procedures = {name: index for index, name in re.findall(r"^proc\[(\d+)\] path=/proc/(t\d+)\b", proc_list, re.MULTILINE)}
+    stats = compare(command, [procedures[f"t{i}"] for i in range(1, checks + 1)], baseline, enabled)
+    if stats.get(f"{helper}_reads", 0) < 3 or stats.get(f"{helper}_guards", 0) != exits or stats["exits"] != exits:
+        raise SystemExit(f"The {helper} fixture did not exercise numeric reads and precise exits: {stats}")
+    return stats
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--dmb", type=Path, default=ROOT / "tests/probes_diff/chaplain_numeric/chaplain_numeric.dmb")
     parser.add_argument("--loopbudget-dmb", type=Path, default=ROOT / "tests/probes_diff/loopbudget/loopbudget.dmb")
+    parser.add_argument("--fields-dmb", type=Path, help="optional compiled chaplain_fields probe")
+    parser.add_argument("--lists-dmb", type=Path, help="optional compiled chaplain_lists probe")
     args = parser.parse_args()
     command = [args.runtime.resolve(strict=True), args.dmb.resolve(strict=True), "--auto"]
     baseline = os.environ.copy()
@@ -92,8 +103,13 @@ def main():
     if stats["compiled"] < 5 or stats["entered"] < 8 or stats["guards"] < 1 or stats["exits"] < 3:
         raise SystemExit(f"The warmed fixture did not exercise the expected native paths: {stats}")
     scheduler = verify_scheduler(command[0], args.loopbudget_dmb.resolve(strict=True), baseline, enabled)
-    for label, evidence in (("Cold loop", cold), ("Warm backedge", warmed), ("Warm calls", calls),
-                            ("Numeric and fallback checks", stats), ("Scheduler park and resume", scheduler)):
+    checks = [("Cold loop", cold), ("Warm backedge", warmed), ("Warm calls", calls),
+              ("Numeric and fallback checks", stats), ("Scheduler park and resume", scheduler)]
+    for helper, dmb, probes, exits in (("field", args.fields_dmb, 2, 1), ("list", args.lists_dmb, 3, 2)):
+        if dmb:
+            stats = verify_reads(command[0], dmb.resolve(strict=True), baseline, enabled, helper, probes, exits)
+            checks.append((f"{helper.capitalize()} helper and precise exits", stats))
+    for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
 
 

@@ -836,7 +836,7 @@ impl<'a> Vm<'a> {
             && !words.is_empty() && self.boot_progress.is_none();
         if chaplain && pc == 0 {
             self.sync_frame_deletions(f, stack, &mut deletion_epoch);
-            if let Some(result) = self.chaplain.run(self, words, f, stack) {
+            if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites) {
                 match result {
                     super::jit::NativeResult::Done(outcome) => return Ok(outcome),
                     super::jit::NativeResult::Resume(resume) => pc = resume,
@@ -3516,13 +3516,8 @@ impl<'a> Vm<'a> {
                             if !is_direct && !is_area {
                                 let lists = f.lists();
                                 let out = if idx.tag == 0x2a && !lists.is_alist(lst.data) {
-                                    let i = idx.as_f32();
-                                    let items_ref = f.dmlists.borrow();
-                                    let slice = items_ref.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
-                                    if !(i >= 1.0) || i as usize > slice.len() {
-                                        return Err("list index out of bounds".into());
-                                    }
-                                    slice[i as usize - 1]
+                                    positional_list_item(f, lst.data, idx.as_f32())
+                                        .ok_or("list index out of bounds")?
                                 } else {
                                     lists.get(lst.data, idx).unwrap_or_else(Val::null)
                                 };
@@ -7653,6 +7648,14 @@ impl<'a> Vm<'a> {
         Val { tag: *f.class_tags.get(cid).unwrap_or(&0x20), data: cid as u32 }
     }
 
+}
+
+#[inline]
+pub(super) fn positional_list_item(f: &Frame, list: u32, index: f32) -> Option<Val> {
+    if !(index >= 1.0) {
+        return None;
+    }
+    f.dmlists.borrow().get(list as usize)?.get(index as usize - 1).copied()
 }
 
 /// Bounds check for `L[i]` with a numeric `i` on an ordinary list: 1 <= i <= len(L),

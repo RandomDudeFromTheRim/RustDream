@@ -285,7 +285,7 @@ impl FieldSite {
                 let access = self.class_access(vm, receiver, slot.class_id)?;
                 let value = match access {
                     Access::Ordinary { default, .. } => {
-                        Some(slot.fields.get_hint(self.field, &self.position).or(default).unwrap_or_else(Val::null))
+                        Some(self.ordinary_value(&slot.fields, default))
                     }
                     Access::Coordinate { axis, tag: 0x0A } => {
                         let (x, y, z) = f.world.grid.borrow().positions.get(&receiver.data).copied().unwrap_or_default();
@@ -339,6 +339,31 @@ impl FieldSite {
             vm.scratch_replace(f, stack, scratch, 0, out);
         }
         Ok(out)
+    }
+
+    fn ordinary_value(&self, fields: &super::state::Fields, default: Option<Val>) -> Val {
+        fields.get_hint(self.field, &self.position).or(default).unwrap_or_else(Val::null)
+    }
+
+    pub(super) fn numeric_read(&self, vm: &Vm<'_>, f: &Frame, cache: Val) -> Option<(f32, Val)> {
+        // A transition from an owned cache value can synchronously release it.
+        // Only a null cache or the already-rooted src can be changed by this helper.
+        let receiver = match self.receiver {
+            Receiver::Implicit => cache,
+            Receiver::Slot(Slot::Src) if cache == Val::null() || cache == f.src => f.src,
+            _ => return None,
+        };
+        if receiver.tag != 0x29 {
+            return None;
+        }
+        let objects = f.objects.try_borrow().ok()?;
+        let slot = objects.get(receiver.data as usize)?;
+        let Access::Ordinary { default, .. } = self.class_access(vm, receiver, slot.class_id)? else {
+            return None;
+        };
+        let value = self.ordinary_value(&slot.fields, default);
+        let number = value.as_f32();
+        (value.tag == 0x2a && number.is_finite()).then_some((number, receiver))
     }
 
     pub(super) fn write(
