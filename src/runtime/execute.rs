@@ -834,13 +834,13 @@ impl<'a> Vm<'a> {
         let mut deletion_epoch = 0;
         let chaplain = self.chaplain.enabled() && fast && !self.debug.scratch
             && !words.is_empty() && self.boot_progress.is_none();
+        let mut native_call = None;
         if chaplain && pc == 0 {
             self.sync_frame_deletions(f, stack, &mut deletion_epoch);
-            if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites) {
-                match result {
-                    super::jit::NativeResult::Done(outcome) => return Ok(outcome),
-                    super::jit::NativeResult::Resume(resume) => pc = resume,
-                }
+            if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, None)
+                && let Some(outcome) = result.apply(&mut pc, &mut native_call)
+            {
+                return Ok(outcome);
             }
         }
         let mut loop_samples = chaplain.then(|| self.chaplain.sample_loops(self, words)).flatten();
@@ -1990,6 +1990,14 @@ impl<'a> Vm<'a> {
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
+                    if let Some(continuation) = native_call.take().filter(|call| call.after == pc) {
+                        self.sync_frame_deletions(f, stack, &mut deletion_epoch);
+                        if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, Some(continuation))
+                            && let Some(outcome) = result.apply(&mut pc, &mut native_call)
+                        {
+                            return Ok(outcome);
+                        }
+                    }
                 }
                 0x33 => {
                     if let Some(sites) = field_sites

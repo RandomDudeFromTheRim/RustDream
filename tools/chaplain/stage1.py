@@ -65,6 +65,30 @@ def verify_reads(runtime, dmb, baseline, enabled, helper, checks, exits):
     return stats
 
 
+def verify_calls(runtime, dmb, baseline, enabled):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    names = r"t[123]|yield_begin|yield_status"
+    procedures = {name: index for index, name in re.findall(rf"^proc\[(\d+)\] path=/proc/({names})\b", proc_list, re.MULTILINE)}
+    for name in ("t1", "t2", "t3"):
+        seen = compare(command, [procedures[name]], baseline, enabled)
+        if (seen.get("call_handoffs"), seen.get("call_resumes"), seen.get("call_guards")) != (
+            2, 1 + int(name == "t1"), int(name == "t2")
+        ):
+            raise SystemExit(f"The direct call did not exercise the expected continuation for {name}: {seen}")
+    follow = [procedures["yield_begin"], procedures["yield_status"]]
+    command += ["--quiet", "--exec-seq", ",".join(follow), "--exec-seq-until", "done:"]
+    expected = f"SEQ proc[{procedures['yield_status']}] -> done:23:2 (tag 0x06)"
+    for env in (baseline, enabled):
+        result = run(command, env)
+        if expected not in result.stdout.splitlines():
+            raise SystemExit(f"The suspended direct call did not finish once: {result.stdout[-1600:]}")
+    stats = execution_stats(result)
+    if (stats.get("call_handoffs"), stats.get("call_resumes"), stats.get("call_guards")) != (2, 1, 0):
+        raise SystemExit(f"The direct call did not suspend through the interpreter: {stats}")
+    return stats
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
@@ -73,6 +97,7 @@ def main():
     parser.add_argument("--loopbudget-dmb", type=Path, default=ROOT / "tests/probes_diff/loopbudget/loopbudget.dmb")
     parser.add_argument("--fields-dmb", type=Path, help="optional compiled chaplain_fields probe")
     parser.add_argument("--lists-dmb", type=Path, help="optional compiled chaplain_lists probe")
+    parser.add_argument("--calls-dmb", type=Path, help="optional compiled chaplain_calls probe")
     args = parser.parse_args()
     command = [args.runtime.resolve(strict=True), args.dmb.resolve(strict=True), "--auto"]
     baseline = os.environ.copy()
@@ -109,6 +134,9 @@ def main():
         if dmb:
             stats = verify_reads(command[0], dmb.resolve(strict=True), baseline, enabled, helper, probes, exits)
             checks.append((f"{helper.capitalize()} helper and precise exits", stats))
+    if args.calls_dmb:
+        stats = verify_calls(command[0], args.calls_dmb.resolve(strict=True), baseline, enabled)
+        checks.append(("Direct calls, errors and suspension", stats))
     for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
 

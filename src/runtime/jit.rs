@@ -28,9 +28,11 @@ const FLAG: usize = 2;
 const FILE: usize = 3;
 const LINE: usize = 4;
 const WRITTEN: usize = 5;
-const CONTROL_COUNT: usize = 6;
+const ENTRY_PC: usize = 6;
+const CONTROL_COUNT: usize = 7;
 const RETURN_VALUE: u32 = u32::MAX;
 const RETURN_DOT: u32 = RETURN_VALUE - 1;
+const CALL_BASE: u32 = MAX_WORDS as u32;
 const MAX_JUMPS: u32 = 4096;
 const CALL_WARMUP: u8 = 32;
 const BACKEDGE_WARMUP: u16 = 256;
@@ -142,6 +144,9 @@ struct Stats {
     field_guards: Cell<u64>,
     list_reads: Cell<u64>,
     list_guards: Cell<u64>,
+    call_handoffs: Cell<u64>,
+    call_resumes: Cell<u64>,
+    call_guards: Cell<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -326,7 +331,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={}",
+                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.entered.get(),
@@ -337,7 +342,10 @@ impl Drop for Chaplain {
                 self.stats.field_reads.get(),
                 self.stats.field_guards.get(),
                 self.stats.list_reads.get(),
-                self.stats.list_guards.get()
+                self.stats.list_guards.get(),
+                self.stats.call_handoffs.get(),
+                self.stats.call_resumes.get(),
+                self.stats.call_guards.get()
             );
         }
     }
@@ -346,6 +354,33 @@ impl Drop for Chaplain {
 pub(super) enum NativeResult {
     Done(Outcome),
     Resume(usize),
+    Call {
+        at: usize,
+        continuation: CallContinuation,
+    },
+}
+
+pub(super) struct CallContinuation {
+    pub(super) after: usize,
+    fuel: u32,
+}
+
+impl NativeResult {
+    pub(super) fn apply(
+        self,
+        pc: &mut usize,
+        next_call: &mut Option<CallContinuation>,
+    ) -> Option<Outcome> {
+        match self {
+            Self::Done(outcome) => return Some(outcome),
+            Self::Resume(at) => *pc = at,
+            Self::Call { at, continuation } => {
+                *pc = at;
+                *next_call = Some(continuation);
+            }
+        }
+        None
+    }
 }
 
 impl Chaplain {
@@ -377,14 +412,23 @@ impl Chaplain {
         frame: &mut Frame,
         stack: &mut Vec<Val>,
         fields: Option<&FieldSites>,
+        continuation: Option<CallContinuation>,
     ) -> Option<NativeResult> {
         let backend = self.backend.as_ref()?;
-        if !stack.is_empty() || frame.loop_slice.background || !frame.tries.is_empty() {
+        if frame.loop_slice.background || !frame.tries.is_empty() {
             return None;
         }
+        let (entry, fuel) = match continuation {
+            Some(continuation) if continuation.fuel != 0 => (continuation.after, continuation.fuel),
+            None if stack.is_empty() => (0, MAX_JUMPS),
+            _ => return None,
+        };
         let proc = Self::procedure(vm, words)?;
         let mut cache = self.cache.borrow_mut();
         if !cache.code.contains_key(&proc) {
+            if entry != 0 {
+                return None;
+            }
             if cache.heat.is_empty() {
                 cache.heat.resize(vm.procs.len(), Heat::default());
             }
@@ -425,19 +469,30 @@ impl Chaplain {
         }
         let compiled = cache.code.get(&proc)?.as_ref()?;
 
-        let Some(mut values) = compiled.program.inputs(frame) else {
-            self.stats.guards.set(self.stats.guards.get() + 1);
+        let Some(mut values) = compiled.program.inputs(frame, stack, entry) else {
+            let guards = if entry == 0 {
+                &self.stats.guards
+            } else {
+                &self.stats.call_guards
+            };
+            guards.set(guards.get() + 1);
             return None;
         };
         let mut control: [u32; CONTROL_COUNT] = [
             frame.loop_slice.left,
-            MAX_JUMPS,
+            fuel,
             u32::from(frame.flag),
             frame.dbg_file,
             frame.dbg_line,
             0,
+            entry as u32,
         ];
         self.stats.entered.set(self.stats.entered.get() + 1);
+        if entry != 0 {
+            self.stats
+                .call_resumes
+                .set(self.stats.call_resumes.get() + 1);
+        }
         let inputs = RuntimeInputs {
             vm,
             frame,
@@ -457,9 +512,14 @@ impl Chaplain {
                 ptr::from_ref(&inputs).cast(),
             )
         };
-        let resume_depth = match status {
-            RETURN_VALUE | RETURN_DOT => 0,
-            pc => *compiled.program.depths.get(pc as usize)?.as_ref()?,
+        let resume_pc = match status {
+            RETURN_VALUE | RETURN_DOT => None,
+            pc if pc >= CALL_BASE => Some((pc - CALL_BASE) as usize),
+            pc => Some(pc as usize),
+        };
+        let resume_depth = match resume_pc {
+            None => 0,
+            Some(pc) => compiled.program.facts.get(pc)?.as_ref()?.depth,
         };
         if control[WRITTEN] & !compiled.program.locals != 0 {
             return None;
@@ -478,18 +538,33 @@ impl Chaplain {
                 frame.locals[i] = Val::num(values[LOCALS + i]);
             }
         }
+        stack.clear();
         match status {
             RETURN_VALUE => Some(NativeResult::Done(Outcome::Done(Val::num(values[RESULT])))),
             RETURN_DOT => Some(NativeResult::Done(Outcome::Done(frame.dot))),
             pc => {
-                self.stats.exits.set(self.stats.exits.get() + 1);
                 stack.extend(
                     values[STACK..STACK + resume_depth]
                         .iter()
                         .copied()
                         .map(Val::num),
                 );
-                Some(NativeResult::Resume(pc as usize))
+                let at = resume_pc?;
+                if pc >= CALL_BASE {
+                    self.stats
+                        .call_handoffs
+                        .set(self.stats.call_handoffs.get() + 1);
+                    Some(NativeResult::Call {
+                        at,
+                        continuation: CallContinuation {
+                            after: at + 3,
+                            fuel: control[FUEL],
+                        },
+                    })
+                } else {
+                    self.stats.exits.set(self.stats.exits.get() + 1);
+                    Some(NativeResult::Resume(at))
+                }
             }
         }
     }
@@ -504,6 +579,7 @@ enum Op {
         argument: usize,
         index: IndexOperand,
     },
+    GlobalCall(usize),
     Constant(f32),
     SetLocal {
         index: usize,
@@ -579,6 +655,12 @@ impl Op {
                 Self::Compare(["==", "!=", "<", ">", "<=", ">="][(word - 0x37) as usize])
             }
             0x3e..=0x41 => Self::Binary(["+", "-", "*", "/"][(word - 0x3e) as usize]),
+            0x30 => {
+                let count = *words.get(*pc)? as usize;
+                words.get(*pc + 1)?;
+                *pc += 2;
+                Self::GlobalCall(count)
+            }
             0x33 if words.get(*pc) == Some(&crate::bytecode::AM_SET_CACHE) => {
                 *pc += 1;
                 if !matches!(Slot::decode(words, pc)?, Slot::Src)
@@ -681,6 +763,7 @@ impl Op {
             | Self::PushFlag => (0, 1),
             Self::SetLocal { keep, .. } => (1, usize::from(keep)),
             Self::ModifyLocal { .. } => (1, 0),
+            Self::GlobalCall(count) => (count, 1),
             Self::AdjustLocal { result, .. } => (0, usize::from(result.is_some())),
             Self::Compare(_) | Self::Binary(_) => (2, 1),
             Self::Negate | Self::Not => (1, 1),
@@ -710,7 +793,7 @@ struct Program {
     constants: Vec<f32>,
     arguments: u32,
     locals: u32,
-    depths: Vec<Option<usize>>,
+    facts: Vec<Option<Facts>>,
     helpers: Vec<Helper>,
 }
 
@@ -743,6 +826,8 @@ impl Program {
         let mut arguments = 0;
         let mut locals = 0;
         let mut uses_helpers = false;
+        let mut call_entries = Vec::new();
+        let mut has_scalar_work = false;
         while let Some(pc) = pending.pop_front() {
             let Facts { depth, mut written } = facts[pc]?;
             let (op, next) = decoded[pc]?;
@@ -775,6 +860,19 @@ impl Program {
                 }
                 _ => {}
             }
+            if matches!(op, Op::GlobalCall(_)) {
+                call_entries.push(next);
+            }
+            has_scalar_work |= matches!(
+                op,
+                Op::Binary(_)
+                    | Op::Compare(_)
+                    | Op::ModifyLocal { .. }
+                    | Op::AdjustLocal { .. }
+                    | Op::Field
+                    | Op::ListItem { .. }
+                    | Op::Jump { checked: true, .. }
+            );
             for dest in op.successors(next).into_iter().flatten() {
                 decoded.get(dest)?.as_ref()?;
                 match &mut facts[dest] {
@@ -795,7 +893,9 @@ impl Program {
                 }
             }
         }
-        if !loop_paths_are_checked(&decoded, &facts) {
+        if (!call_entries.is_empty() && !has_scalar_work)
+            || !loop_paths_are_checked(&decoded, &facts)
+        {
             return None;
         }
 
@@ -808,6 +908,11 @@ impl Program {
             );
         }
         source.push_str("U32 ChaplainEntry(F32 *v, U32 *c, U8 *state) {\n  F32 temp;\n");
+        call_entries.sort_unstable();
+        call_entries.dedup();
+        for pc in call_entries {
+            let _ = writeln!(source, "  if (c[{ENTRY_PC}] == {pc}) goto L{pc};");
+        }
         for (pc, (decoded, fact)) in decoded.into_iter().zip(&facts).enumerate() {
             if let (Some((op, next)), Some(fact)) = (decoded, fact) {
                 emit(
@@ -828,34 +933,42 @@ impl Program {
             arguments,
             locals,
             helpers,
-            depths: facts
-                .into_iter()
-                .map(|fact| fact.map(|f| f.depth))
-                .collect(),
+            facts,
         })
     }
 
-    fn inputs(&self, frame: &Frame) -> Option<[f32; VALUE_COUNT]> {
+    fn inputs(&self, frame: &Frame, stack: &[Val], entry: usize) -> Option<[f32; VALUE_COUNT]> {
+        let Facts { depth, written } = *self.facts.get(entry)?.as_ref()?;
+        if stack.len() != depth {
+            return None;
+        }
         let mut values = [0.0; VALUE_COUNT];
         for (i, slot) in values[..ARG_COUNT].iter_mut().enumerate() {
             if self.arguments & (1 << i) != 0 {
                 let arg = frame.argument(i);
-                let value = arg.as_f32();
-                if arg.tag != 0x2a || !value.is_finite() {
-                    return None;
-                }
-                *slot = value;
+                *slot = finite_number(arg)?;
             }
         }
         for i in 0..LOCAL_COUNT {
             if self.locals & (1 << i) != 0 && !matches!(frame.locals.get(i)?.tag, 0x00 | 0x2a) {
                 return None;
             }
+            if written & (1 << i) != 0 {
+                values[LOCALS + i] = finite_number(*frame.locals.get(i)?)?;
+            }
+        }
+        for (i, operand) in stack.iter().enumerate() {
+            values[STACK + i] = finite_number(*operand)?;
         }
         values[LIMIT] = f32::MAX;
         values[CONSTANTS..CONSTANTS + self.constants.len()].copy_from_slice(&self.constants);
         Some(values)
     }
+}
+
+fn finite_number(value: Val) -> Option<f32> {
+    let number = value.as_f32();
+    (value.tag == 0x2a && number.is_finite()).then_some(number)
 }
 
 fn loop_paths_are_checked(decoded: &[Option<(Op, usize)>], facts: &[Option<Facts>]) -> bool {
@@ -916,6 +1029,11 @@ fn emit(
                 "  if (!ChaplainCallback(state, {site}, 0, &v[{push}])) return {pc};"
             )
         }
+        Op::GlobalCall(_) => writeln!(
+            source,
+            "  if (c[{FUEL}] == 0) return {pc}; c[{FUEL}] -= 1; return {};",
+            CALL_BASE + pc as u32
+        ),
         Op::ListItem { argument, index } => {
             let site = helpers.len();
             helpers.push(Helper::ListArgument(argument));
@@ -945,7 +1063,10 @@ fn emit(
             1_u32 << index
         ),
         Op::Binary(symbol) => emit_binary(source, pc, symbol, lhs, top),
-        Op::ModifyLocal { index, symbol } => emit_binary(source, pc, symbol, LOCALS + index, top),
+        Op::ModifyLocal { index, symbol } => {
+            let _ = emit_binary(source, pc, symbol, LOCALS + index, top);
+            writeln!(source, "  c[{WRITTEN}] |= {};", 1_u32 << index)
+        }
         Op::AdjustLocal {
             index,
             delta,
@@ -957,7 +1078,11 @@ fn emit(
             if result == Some(false) {
                 let _ = writeln!(source, "  v[{push}] = v[{local}];");
             }
-            let _ = writeln!(source, "  v[{local}] = v[{local}] + v[{constant}];");
+            let _ = writeln!(
+                source,
+                "  v[{local}] = v[{local}] + v[{constant}]; c[{WRITTEN}] |= {};",
+                1_u32 << index
+            );
             if result == Some(true) {
                 writeln!(source, "  v[{push}] = v[{local}];")
             } else {
