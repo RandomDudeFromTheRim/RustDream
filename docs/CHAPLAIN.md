@@ -52,7 +52,9 @@ The harness feeds trusted, generated source. It checks common lexer/parser recov
 
 ## Runtime integration after Stage 0
 
-Chaplain is opt-in through `RUSTYOND_CHAPLAIN`, set to the absolute path of the library built by `stage0.py`. `RUSTYOND_CHAPLAIN_STATS=1` reports compiled and rejected procedures, native entries, input guards, interpreter exits and promotion counts at VM teardown. A procedure becomes a candidate after 32 entries or 256 taken, scheduler-checked backedges. Backedges prepare the next invocation without transferring a running frame. Counts saturate, eligibility and compile failures are remembered, and a VM attempts at most 64 native compiles. The cache and its native code handles belong to the VM.
+Chaplain is opt-in through `RUSTYOND_CHAPLAIN`, set to the absolute path of the library built by `stage0.py`. Rebuild the library for compiler ABI 2, which reports executable mapping size. `RUSTYOND_CHAPLAIN_STATS=1` reports promotion, execution and guard counts, total lowering and compile time, peak single-compile time, time inside generated code, and mapped RX bytes at VM teardown.
+
+A procedure becomes a candidate after 32 entries or 256 taken, scheduler-checked backedges. Backedges prepare the next invocation without transferring a running frame. The VM keeps per-procedure heat and a compact record of whether it has compiled or fallen back. It records rejections separately from candidates skipped after the 64-attempt compiler limit. Oversized bodies and bodies that only move and return values stay in the interpreter. The cache and its native code handles belong to the VM.
 
 The numeric path reads finite numeric arguments through `Frame::argument` and requires locals to be initialized on every incoming path before reads. It lowers numeric constants, locals, arithmetic, comparisons, assignments, increments, conditional branches, checked loops and returns from validated DMB word offsets. Exceptions, explicit suspension and background frames use the interpreter. Numeric overflow, division by zero and the independent native jump budget return before the unexecuted instruction, with the original PC, live operand stack, changed locals, flag, source position and remaining loop budget. The interpreter then performs that instruction, including the actual loop check and parking when needed.
 
@@ -65,6 +67,14 @@ The Windows verification uses the normal DreamDaemon differential harness and a 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,loopbudget -Quiet
 python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb
+```
+
+### Measure an unmodified headless boot
+
+`bench.py` alternates interpreter and Chaplain runs from fresh copies of the same offline seed folder. Prepare the seed with the compiled DMB, its matching RSC, the local native libraries it needs, and a default offline configuration. The runner uses `psutil` for peak RSS and resource limits, holds the compiler settings constant, and stops after MC initializes. It does not open a game listener. Its tick timings include all active ticks that reached the existing 1 ms slow-tick logging threshold.
+
+```powershell
+python tools/chaplain/bench.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --seed <offline-seed-folder> --pairs 3
 ```
 
 ### Later stages

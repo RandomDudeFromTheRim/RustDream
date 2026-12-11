@@ -1,7 +1,7 @@
 //! Chaplain compiles scalar procedures whose effects can be handed back to the VM.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt::Write;
 use std::path::Path;
@@ -140,6 +140,7 @@ impl Drop for Compiled {
 struct Stats {
     compiled: Cell<u64>,
     rejected: Cell<u64>,
+    budget_skips: Cell<u64>,
     entered: Cell<u64>,
     guards: Cell<u64>,
     exits: Cell<u64>,
@@ -271,11 +272,17 @@ unsafe fn scalar_result(context: *const c_void, site: u32, index: f32, result: *
 #[derive(Clone, Copy, Default)]
 struct Heat {
     calls: u8,
+    may_loop: bool,
     backedges: u16,
+    state: CodeState,
 }
 
 impl Heat {
-    fn call(&mut self) {
+    fn call(&mut self, words: &[u32]) {
+        if self.calls == 0 {
+            // Operand words can be false positives. Samples only count actual checked jumps.
+            self.may_loop = words.iter().any(|word| matches!(word, 0xf8..=0xfa));
+        }
         self.calls = self.calls.saturating_add(1).min(CALL_WARMUP);
     }
 
@@ -288,10 +295,18 @@ impl Heat {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum CodeState {
+    #[default]
+    Collecting,
+    Interpreted,
+    Compiled(u8),
+}
+
 #[derive(Default)]
 struct Cache {
     heat: Vec<Heat>,
-    code: HashMap<usize, Option<Compiled>>,
+    code: Vec<Compiled>,
     compile_attempts: u8,
 }
 
@@ -348,9 +363,10 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={}",
+                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
+                self.stats.budget_skips.get(),
                 self.stats.entered.get(),
                 self.stats.guards.get(),
                 self.stats.exits.get(),
@@ -406,8 +422,8 @@ impl NativeResult {
 }
 
 impl Chaplain {
-    pub(super) fn enabled(&self) -> bool {
-        self.backend.is_some()
+    pub(super) fn enabled_for(&self, words: &[u32]) -> bool {
+        self.backend.is_some() && (1..=MAX_WORDS).contains(&words.len())
     }
 
     fn procedure(vm: &Vm<'_>, words: &[u32]) -> Option<usize> {
@@ -420,11 +436,15 @@ impl Chaplain {
         let proc = Self::procedure(vm, words)?;
         let cache = self.cache.borrow();
         let heat = cache.heat.get(proc)?;
-        (!heat.hot() && !cache.code.contains_key(&proc)).then(|| LoopSamples {
-            cache: &self.cache,
-            proc,
-            backedges: 0,
-        })
+        (heat.may_loop
+            && !heat.hot()
+            && matches!(heat.state, CodeState::Collecting)
+            && cache.compile_attempts < MAX_COMPILE_ATTEMPTS)
+            .then(|| LoopSamples {
+                cache: &self.cache,
+                proc,
+                backedges: 0,
+            })
     }
 
     pub(super) fn run(
@@ -447,68 +467,17 @@ impl Chaplain {
         };
         let proc = Self::procedure(vm, words)?;
         let mut cache = self.cache.borrow_mut();
-        if !cache.code.contains_key(&proc) {
-            if entry != 0 {
-                return None;
-            }
-            if cache.heat.is_empty() {
-                cache.heat.resize(vm.procs.len(), Heat::default());
-            }
-            let heat = &mut cache.heat[proc];
-            heat.call();
-            if !heat.hot() {
-                return None;
-            }
-            let promotions = if heat.backedges >= BACKEDGE_WARMUP {
-                &self.stats.loop_promotions
-            } else {
-                &self.stats.call_promotions
-            };
-            promotions.set(promotions.get() + 1);
-            let result = if cache.compile_attempts >= MAX_COMPILE_ATTEMPTS {
-                None
-            } else {
-                let start = self.log.then(Instant::now);
-                let program = Program::lower(words);
-                record_elapsed(start, &self.stats.lower_ns);
-                program.and_then(|program| {
-                    cache.compile_attempts += 1;
-                    let start = self.log.then(Instant::now);
-                    let result = backend.compile(program);
-                    let compile_ns = record_elapsed(start, &self.stats.compile_ns);
-                    self.stats
-                        .compile_peak_ns
-                        .set(self.stats.compile_peak_ns.get().max(compile_ns));
-                    match result {
-                        Ok(compiled) => {
-                            if self.log {
-                                // SAFETY: the module is alive and owned by this successful result.
-                                let bytes =
-                                    unsafe { (backend.code_bytes)(compiled.module.as_ptr()) };
-                                self.stats
-                                    .code_bytes
-                                    .set(self.stats.code_bytes.get().saturating_add(bytes as u64));
-                            }
-                            Some(compiled)
-                        }
-                        Err(error) => {
-                            if self.log {
-                                eprintln!("[chaplain] procedure {proc} compile failed: {error}");
-                            }
-                            None
-                        }
-                    }
-                })
-            };
-            let counter = if result.is_some() {
-                &self.stats.compiled
-            } else {
-                &self.stats.rejected
-            };
-            counter.set(counter.get() + 1);
-            cache.code.insert(proc, result);
+        if cache.heat.is_empty() {
+            cache.heat.resize(vm.procs.len(), Heat::default());
         }
-        let compiled = cache.code.get(&proc)?.as_ref()?;
+        let index = match cache.heat[proc].state {
+            CodeState::Compiled(index) => index,
+            CodeState::Collecting if entry == 0 => {
+                self.promote(backend, &mut cache, proc, words)?
+            }
+            _ => return None,
+        };
+        let compiled = &cache.code[index as usize];
 
         let Some(mut values) = compiled.program.inputs(frame, stack, entry) else {
             let guards = if entry == 0 {
@@ -608,6 +577,71 @@ impl Chaplain {
                     self.stats.exits.set(self.stats.exits.get() + 1);
                     Some(NativeResult::Resume(at))
                 }
+            }
+        }
+    }
+
+    fn promote(
+        &self,
+        backend: &Backend,
+        cache: &mut Cache,
+        proc: usize,
+        words: &[u32],
+    ) -> Option<u8> {
+        let heat = &mut cache.heat[proc];
+        heat.call(words);
+        if !heat.hot() {
+            return None;
+        }
+        heat.state = CodeState::Interpreted;
+        if cache.compile_attempts == MAX_COMPILE_ATTEMPTS {
+            self.stats
+                .budget_skips
+                .set(self.stats.budget_skips.get() + 1);
+            return None;
+        }
+        let promotions = if heat.backedges >= BACKEDGE_WARMUP {
+            &self.stats.loop_promotions
+        } else {
+            &self.stats.call_promotions
+        };
+        promotions.set(promotions.get() + 1);
+
+        let start = self.log.then(Instant::now);
+        let program = Program::lower(words);
+        record_elapsed(start, &self.stats.lower_ns);
+        let Some(program) = program else {
+            self.stats.rejected.set(self.stats.rejected.get() + 1);
+            return None;
+        };
+        cache.compile_attempts += 1;
+        let start = self.log.then(Instant::now);
+        let result = backend.compile(program);
+        let compile_ns = record_elapsed(start, &self.stats.compile_ns);
+        self.stats
+            .compile_peak_ns
+            .set(self.stats.compile_peak_ns.get().max(compile_ns));
+        match result {
+            Ok(compiled) => {
+                if self.log {
+                    // SAFETY: the module is alive and owned by this successful result.
+                    let bytes = unsafe { (backend.code_bytes)(compiled.module.as_ptr()) };
+                    self.stats
+                        .code_bytes
+                        .set(self.stats.code_bytes.get().saturating_add(bytes as u64));
+                }
+                let index = cache.code.len() as u8;
+                cache.code.push(compiled);
+                heat.state = CodeState::Compiled(index);
+                self.stats.compiled.set(self.stats.compiled.get() + 1);
+                Some(index)
+            }
+            Err(error) => {
+                if self.log {
+                    eprintln!("[chaplain] procedure {proc} compile failed: {error}");
+                }
+                self.stats.rejected.set(self.stats.rejected.get() + 1);
+                None
             }
         }
     }
@@ -914,6 +948,8 @@ impl Program {
                     | Op::AdjustLocal { .. }
                     | Op::Field
                     | Op::ListItem { .. }
+                    | Op::Negate
+                    | Op::Not
                     | Op::Jump { checked: true, .. }
             );
             for dest in op.successors(next).into_iter().flatten() {
@@ -936,9 +972,7 @@ impl Program {
                 }
             }
         }
-        if (!call_entries.is_empty() && !has_scalar_work)
-            || !loop_paths_are_checked(&decoded, &facts)
-        {
+        if !has_scalar_work || !loop_paths_are_checked(&decoded, &facts) {
             return None;
         }
 
@@ -1183,8 +1217,12 @@ fn emit_binary(
 
 #[cfg(test)]
 mod tests {
-    use super::{Helper, Program};
+    use super::{
+        Backend, CALL_BASE, CONSTANTS, CONTROL_COUNT, ENTRY_PC, FUEL, Helper, LIMIT, Program,
+        RESULT, RETURN_VALUE, STACK, VALUE_COUNT,
+    };
     use crate::bytecode::{AM_ARG, AM_LOCAL};
+    use std::{path::Path, ptr};
 
     #[test]
     fn validates_instruction_targets_and_requires_checked_cycles() {
@@ -1214,5 +1252,35 @@ mod tests {
         let mut branch_into_read = vec![0x10, 5];
         branch_into_read.extend(body);
         assert!(Program::lower(&branch_into_read).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires RUSTYOND_CHAPLAIN pointing to a built compiler library"]
+    fn generated_code_resumes_at_verified_global_call_successor() {
+        let path = std::env::var_os("RUSTYOND_CHAPLAIN").expect("path to the Stage 0 library");
+        let backend = Backend::open(Path::new(&path)).unwrap();
+        let words = [
+            0x33, AM_ARG, 0, 0x50, 1, 0x3e, 0x30, 1, 7, 0x33, AM_ARG, 0, 0x3f, 0x12,
+        ];
+        let compiled = backend.compile(Program::lower(&words).unwrap()).unwrap();
+        let mut values = [0.0; VALUE_COUNT];
+        let mut control = [0; CONTROL_COUNT];
+        values[0] = 16_777_216.0;
+        values[LIMIT] = f32::MAX;
+        values[CONSTANTS..CONSTANTS + compiled.program.constants.len()]
+            .copy_from_slice(&compiled.program.constants);
+        control[FUEL] = 2;
+        // SAFETY: the module's validated scalar function uses both live buffers and no helper.
+        let status =
+            unsafe { (compiled.entry)(values.as_mut_ptr(), control.as_mut_ptr(), ptr::null()) };
+        assert_eq!(status, CALL_BASE + 6);
+        assert_eq!(control[FUEL], 1);
+        assert_eq!(values[STACK].to_bits(), values[0].to_bits());
+        control[ENTRY_PC] = 9;
+        // Model a callee that returned its argument, leaving the same numeric stack slot.
+        let status =
+            unsafe { (compiled.entry)(values.as_mut_ptr(), control.as_mut_ptr(), ptr::null()) };
+        assert_eq!(status, RETURN_VALUE);
+        assert_eq!(values[RESULT].to_bits(), 0.0_f32.to_bits());
     }
 }

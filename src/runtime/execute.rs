@@ -832,8 +832,8 @@ impl<'a> Vm<'a> {
         let predecoded = fast.then(|| self.predecode.instructions(self, cur_proc, words)).flatten();
         let field_sites = fast.then(|| self.field_sites.get(self, cur_proc, words)).flatten();
         let mut deletion_epoch = 0;
-        let chaplain = self.chaplain.enabled() && fast && !self.debug.scratch
-            && !words.is_empty() && self.boot_progress.is_none();
+        let chaplain = self.chaplain.enabled_for(words) && fast && !self.debug.scratch
+            && self.boot_progress.is_none() && !f.loop_slice.background;
         let mut native_call = None;
         if chaplain && pc == 0 {
             self.sync_frame_deletions(f, stack, &mut deletion_epoch);
