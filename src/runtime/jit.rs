@@ -15,7 +15,12 @@ use super::state::{
     Frame, Outcome, Val, Var, Vm, WORLD_CONTENTS, decode_value_val, decode_var, val_eq,
 };
 
-const MAX_WORDS: usize = 256;
+const DEFAULT_WORD_LIMIT: usize = 256;
+const MAX_WORDS: usize = 1024;
+const MAX_INSTRUCTIONS: usize = 512;
+const MAX_CFG_EDGES: usize = 768;
+const MAX_SOURCE_BYTES: usize = 64 * 1024;
+const MAX_COMPILE_MS: usize = 500;
 const ARG_COUNT: usize = 16;
 const LOCAL_COUNT: usize = 32;
 const STACK_COUNT: usize = 32;
@@ -551,9 +556,15 @@ enum CodeState {
     GuardCooldown { index: u8, remaining: u16 },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PromotionLimit {
+    Attempts,
+    CompileTime,
+}
+
 pub(super) struct LoopSamples<'a> {
     heat: &'a Cell<Heat>,
-    compile_attempts: &'a Cell<u8>,
+    promotion_limit: &'a Cell<Option<PromotionLimit>>,
     backedges: u16,
 }
 
@@ -567,7 +578,7 @@ impl LoopSamples<'_> {
 
 impl Drop for LoopSamples<'_> {
     fn drop(&mut self) {
-        if self.backedges != 0 && self.compile_attempts.get() < MAX_COMPILE_ATTEMPTS {
+        if self.backedges != 0 && self.promotion_limit.get().is_none() {
             let mut heat = self.heat.get();
             if matches!(heat.state, CodeState::Collecting) {
                 heat.record_backedges(self.backedges);
@@ -582,9 +593,27 @@ pub(crate) struct Chaplain {
     heat: OnceCell<Box<[Cell<Heat>]>>,
     code: RefCell<Vec<Compiled>>,
     compile_attempts: Cell<u8>,
+    promotion_limit: Cell<Option<PromotionLimit>>,
+    word_limit: usize,
+    compile_budget_ns: u64,
     stats: Stats,
     log: bool,
     phase_timing: bool,
+}
+
+fn bounded_env(name: &str, default: usize, maximum: usize) -> usize {
+    let Some(value) = std::env::var_os(name) else {
+        return default;
+    };
+    if let Some(number) = value
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|number| (1..=maximum).contains(number))
+    {
+        return number;
+    }
+    eprintln!("[chaplain] {name} requires an integer from 1 to {maximum}. Using {default}.");
+    default
 }
 
 impl Default for Chaplain {
@@ -604,6 +633,10 @@ impl Default for Chaplain {
             heat: OnceCell::new(),
             code: RefCell::default(),
             compile_attempts: Cell::new(0),
+            promotion_limit: Cell::new(None),
+            word_limit: bounded_env("RUSTYOND_CHAPLAIN_MAX_WORDS", DEFAULT_WORD_LIMIT, MAX_WORDS),
+            compile_budget_ns: bounded_env("RUSTYOND_CHAPLAIN_COMPILE_MS", MAX_COMPILE_MS, MAX_COMPILE_MS) as u64
+                * 1_000_000,
             stats: Stats::default(),
             log,
             phase_timing: log && std::env::var_os("RUSTYOND_CHAPLAIN_PROFILE_PHASES").is_some(),
@@ -674,7 +707,8 @@ impl Drop for Chaplain {
                     "field_exits": fields, "field_exit_sites": sites,
                     "other_field_exit_sites": self.stats.other_field_exit_sites.get(),
                     "rejections": rejections,
-                    "other_rejections": self.stats.other_rejections.get()
+                    "other_rejections": self.stats.other_rejections.get(),
+                    "promotion_limit": self.promotion_limit.get().map(|limit| format!("{limit:?}"))
                 })
             );
             if self.phase_timing {
@@ -763,7 +797,7 @@ impl Chaplain {
     }
 
     pub(super) fn enabled_for(&self, words: &[u32]) -> bool {
-        self.backend.is_some() && (1..=MAX_WORDS).contains(&words.len())
+        self.backend.is_some() && (1..=self.word_limit).contains(&words.len())
     }
 
     fn is_original_proc(vm: &Vm<'_>, proc: usize, words: &[u32]) -> bool {
@@ -793,10 +827,10 @@ impl Chaplain {
         (current.may_loop
             && !current.hot()
             && matches!(current.state, CodeState::Collecting)
-            && self.compile_attempts.get() < MAX_COMPILE_ATTEMPTS)
+            && self.promotion_limit.get().is_none())
             .then(|| LoopSamples {
                 heat,
-                compile_attempts: &self.compile_attempts,
+                promotion_limit: &self.promotion_limit,
                 backedges: 0,
             })
     }
@@ -820,7 +854,7 @@ impl Chaplain {
                 self.stats.record_admission(lookup, Admission::Rejected);
                 None
             }
-            None | Some((_, CodeState::Collecting)) if self.compile_attempts.get() >= MAX_COMPILE_ATTEMPTS => {
+            None | Some((_, CodeState::Collecting)) if self.promotion_limit.get().is_some() => {
                 self.stats.record_admission(lookup, Admission::BudgetExhausted);
                 None
             }
@@ -1171,7 +1205,7 @@ impl Chaplain {
         promotions.set(promotions.get() + 1);
 
         let start = self.log.then(Instant::now);
-        let program = Program::lower(words);
+        let program = Program::lower(words, self.word_limit);
         let lower_ns = record_elapsed(start, &self.stats.lower_ns);
         let program = match program {
             Ok(program) => program,
@@ -1180,10 +1214,16 @@ impl Chaplain {
                 return None;
             }
         };
-        self.compile_attempts.set(self.compile_attempts.get() + 1);
-        let start = self.log.then(Instant::now);
+        let attempts = self.compile_attempts.get() + 1;
+        self.compile_attempts.set(attempts);
+        let start = Instant::now();
         let result = backend.compile(program);
-        let compile_ns = record_elapsed(start, &self.stats.compile_ns);
+        let compile_ns = record_elapsed(Some(start), &self.stats.compile_ns);
+        if attempts >= MAX_COMPILE_ATTEMPTS {
+            self.promotion_limit.set(Some(PromotionLimit::Attempts));
+        } else if self.stats.compile_ns.get() >= self.compile_budget_ns {
+            self.promotion_limit.set(Some(PromotionLimit::CompileTime));
+        }
         self.stats
             .compile_peak_ns
             .set(self.stats.compile_peak_ns.get().max(compile_ns));
@@ -1229,6 +1269,9 @@ impl Chaplain {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Rejection {
     Size,
+    Instructions,
+    ControlFlow,
+    SourceSize,
     Opcode(u32),
     Operand { opcode: u32, mode: Option<u32> },
     ConstantTag(u8),
@@ -1272,7 +1315,7 @@ pub(super) fn profile_interpreter(vm: &Vm<'_>, rows: &[(usize, u64, f64)]) {
         else {
             continue;
         };
-        let reason = match Program::lower(words) {
+        let reason = match Program::lower(words, vm.chaplain.word_limit) {
             Ok(_) => "Eligible".to_owned(),
             Err(reason) => reason.label(),
         };
@@ -1638,12 +1681,14 @@ struct Program {
 }
 
 impl Program {
-    fn lower(words: &[u32]) -> Result<Self, Rejection> {
-        if words.is_empty() || words.len() > MAX_WORDS {
+    fn lower(words: &[u32], word_limit: usize) -> Result<Self, Rejection> {
+        if words.is_empty() || words.len() > word_limit.min(MAX_WORDS) {
             return Err(Rejection::Size);
         }
         let mut decoded = vec![None; words.len()];
         let mut pc = 0;
+        let mut instructions = 0;
+        let mut edges = 0;
         while pc < words.len() {
             let start = pc;
             let mut op = Op::decode(words, &mut pc)?;
@@ -1657,6 +1702,14 @@ impl Program {
                     op = Op::ListItem { argument, index };
                     pc = end;
                 }
+            }
+            instructions += 1;
+            edges += op.successors(pc).into_iter().flatten().count();
+            if instructions > MAX_INSTRUCTIONS {
+                return Err(Rejection::Instructions);
+            }
+            if edges > MAX_CFG_EDGES {
+                return Err(Rejection::ControlFlow);
             }
             decoded[start] = Some((op, pc));
         }
@@ -1790,6 +1843,9 @@ impl Program {
             }
         }
         source.push_str("}\n");
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(Rejection::SourceSize);
+        }
         Ok(Self {
             source: CString::new(source).map_err(|_| Rejection::Compiler)?,
             constants,
@@ -2238,9 +2294,9 @@ fn emit_binary(
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, CALL_BASE, CONTROL_COUNT, ENTRY_PC, FUEL, Helper, LIMIT, NULL_ARGS,
-        NUMERIC_ARGS, Program, RESULT, RETURN_VALUE, STACK, VALUE_COUNT, WRITABLE_ARGS,
-        WRITTEN_ARGS,
+        Backend, CALL_BASE, CONTROL_COUNT, DEFAULT_WORD_LIMIT, ENTRY_PC, FUEL, Helper, LIMIT,
+        MAX_CFG_EDGES, MAX_INSTRUCTIONS, MAX_WORDS, NULL_ARGS, NUMERIC_ARGS, Program, RESULT,
+        RETURN_VALUE, Rejection, STACK, VALUE_COUNT, WRITABLE_ARGS, WRITTEN_ARGS,
     };
     use crate::bytecode::{AM_ARG, AM_LOCAL};
     use std::{path::Path, ptr, sync::Mutex};
@@ -2250,18 +2306,18 @@ mod tests {
     #[test]
     fn validates_instruction_targets_and_requires_checked_cycles() {
         assert!(matches!(
-            Program::lower(&[0x50, 1, 0x0f, 1]),
+            Program::lower(&[0x50, 1, 0x0f, 1], DEFAULT_WORD_LIMIT),
             Err(super::Rejection::InvalidTarget)
         ));
-        assert!(Program::lower(&[0x0f, 0]).is_err());
-        assert!(Program::lower(&[0xf8, 0]).is_ok());
+        assert!(Program::lower(&[0x0f, 0], DEFAULT_WORD_LIMIT).is_err());
+        assert!(Program::lower(&[0xf8, 0], DEFAULT_WORD_LIMIT).is_ok());
     }
 
     #[test]
     fn rejects_different_stack_depths_and_locals_not_initialized_on_every_path() {
-        assert!(Program::lower(&[0x10, 6, 0x50, 1, 0x0f, 6, 0x00]).is_err());
+        assert!(Program::lower(&[0x10, 6, 0x50, 1, 0x0f, 6, 0x00], DEFAULT_WORD_LIMIT).is_err());
         assert!(
-            Program::lower(&[0x10, 7, 0x50, 1, 0x34, AM_LOCAL, 0, 0x33, AM_LOCAL, 0, 0x12,])
+            Program::lower(&[0x10, 7, 0x50, 1, 0x34, AM_LOCAL, 0, 0x33, AM_LOCAL, 0, 0x12], DEFAULT_WORD_LIMIT)
                 .is_err()
         );
     }
@@ -2269,7 +2325,7 @@ mod tests {
     #[test]
     fn list_read_fusion_guards_only_the_index_and_rejects_jumps_inside() {
         let body = [0x33, AM_ARG, 0, 0x33, AM_ARG, 1, 0x7b, 0x12];
-        let program = Program::lower(&body).unwrap();
+        let program = Program::lower(&body, DEFAULT_WORD_LIMIT).unwrap();
         assert_eq!(program.arguments, 1 << 1);
         assert!(matches!(
             program.helpers.as_slice(),
@@ -2277,7 +2333,50 @@ mod tests {
         ));
         let mut branch_into_read = vec![0x10, 5];
         branch_into_read.extend(body);
-        assert!(Program::lower(&branch_into_read).is_err());
+        assert!(Program::lower(&branch_into_read, DEFAULT_WORD_LIMIT).is_err());
+    }
+
+    #[test]
+    fn larger_bodies_still_reject_excessive_instruction_and_edge_counts() {
+        let words = vec![0x51; MAX_INSTRUCTIONS + 1];
+        assert!(matches!(
+            Program::lower(&words, MAX_WORDS),
+            Err(Rejection::Instructions)
+        ));
+        let branches = [0x10, 0].repeat(MAX_CFG_EDGES / 2 + 1);
+        assert!(matches!(
+            Program::lower(&branches, MAX_WORDS),
+            Err(Rejection::ControlFlow)
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires RUSTYOND_CHAPLAIN pointing to a built compiler library"]
+    fn generated_code_executes_a_larger_bounded_body() {
+        let _active = COMPILER_TEST_LOCK.lock().unwrap();
+        let path = std::env::var_os("RUSTYOND_CHAPLAIN").expect("path to the Stage 0 library");
+        let backend = Backend::open(Path::new(&path)).unwrap();
+        let mut words = vec![0x33, AM_ARG, 0];
+        words.extend([0x50, 1, 0x3e].repeat(110));
+        words.push(0x12);
+        assert!(matches!(Program::lower(&words, DEFAULT_WORD_LIMIT), Err(Rejection::Size)));
+        let compiled = backend.compile(Program::lower(&words, MAX_WORDS).unwrap()).unwrap();
+        let mut values = [0.0; VALUE_COUNT];
+        let mut control = [0; CONTROL_COUNT];
+        values[0] = 2.0;
+        values[LIMIT] = f32::MAX;
+        // SAFETY: the generated function uses the live numeric, control and constant buffers.
+        let status = unsafe {
+            (compiled.entry)(
+                values.as_mut_ptr(),
+                control.as_mut_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                compiled.program.constants.as_ptr(),
+            )
+        };
+        assert_eq!(status, RETURN_VALUE);
+        assert_eq!(values[RESULT].to_bits(), 112.0_f32.to_bits());
     }
 
     #[test]
@@ -2289,7 +2388,7 @@ mod tests {
         let words = [
             0x33, AM_ARG, 0, 0x50, 1, 0x3e, 0x30, 1, 7, 0x33, AM_ARG, 0, 0x3f, 0x12,
         ];
-        let compiled = backend.compile(Program::lower(&words).unwrap()).unwrap();
+        let compiled = backend.compile(Program::lower(&words, DEFAULT_WORD_LIMIT).unwrap()).unwrap();
         let mut values = [0.0; VALUE_COUNT];
         let mut control = [0; CONTROL_COUNT];
         values[0] = 16_777_216.0;
@@ -2333,7 +2432,7 @@ mod tests {
             0x33, AM_ARG, 0, 0x9e, 0x0d, 0x11, 12, 0x50, 7, 0x34, AM_ARG, 0, 0x33, AM_ARG, 0, 0x50,
             2, 0x3e, 0x12,
         ];
-        let compiled = backend.compile(Program::lower(&words).unwrap()).unwrap();
+        let compiled = backend.compile(Program::lower(&words, DEFAULT_WORD_LIMIT).unwrap()).unwrap();
         let mut values = [0.0; VALUE_COUNT];
         values[LIMIT] = f32::MAX;
         for writable in [true, false] {
@@ -2375,7 +2474,7 @@ mod tests {
         let path = std::env::var_os("RUSTYOND_CHAPLAIN").expect("path to the Stage 0 library");
         let backend = Backend::open(Path::new(&path)).unwrap();
         let words = [0x50, 1, 0x50, 1, 0x3e, 0x51, 0x60, 0x1206, 0x3456, 0x12];
-        let compiled = backend.compile(Program::lower(&words).unwrap()).unwrap();
+        let compiled = backend.compile(Program::lower(&words, DEFAULT_WORD_LIMIT).unwrap()).unwrap();
         let mut values = [0.0; VALUE_COUNT];
         values[LIMIT] = f32::MAX;
         let mut control = [0; CONTROL_COUNT];

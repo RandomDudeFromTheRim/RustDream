@@ -44,6 +44,10 @@ def run_boot(options, enabled):
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(("RUSTYOND_", "DM_DEBUG_"))}
     env["RUSTYOND_SLOW_TICK_MS"] = "1"
+    if options.max_words is not None:
+        env["RUSTYOND_CHAPLAIN_MAX_WORDS"] = str(options.max_words)
+    if options.compile_budget_ms is not None:
+        env["RUSTYOND_CHAPLAIN_COMPILE_MS"] = str(options.compile_budget_ms)
     if options.profile_only:
         env["RUSTYOND_PROFILE_PROCS"] = "1"
         env["RUSTYOND_CHAPLAIN_PROFILE"] = "1"
@@ -217,6 +221,8 @@ def main():
     tick_window.add_argument("--round-ticks", type=int, default=0,
                         help="run this many ticks in playing state using the headless round driver")
     parser.add_argument("--round-debug-field", help="GLOB field used by the headless round driver")
+    parser.add_argument("--max-words", type=int, help="override Chaplain's procedure word limit")
+    parser.add_argument("--compile-budget-ms", type=int, help="override Chaplain's cumulative compile budget")
     parser.add_argument("--phase-timing", action="store_true",
                         help="measure native lookup, frame preparation, callbacks and writeback")
     options = parser.parse_args()
@@ -234,6 +240,10 @@ def main():
         parser.error("tick counts cannot be negative")
     if options.round_debug_field and not options.round_ticks:
         parser.error("--round-debug-field requires --round-ticks")
+    if options.max_words is not None and not 1 <= options.max_words <= 1024:
+        parser.error("--max-words needs a value from 1 through 1024")
+    if options.compile_budget_ms is not None and not 1 <= options.compile_budget_ms <= 500:
+        parser.error("--compile-budget-ms needs a value from 1 through 500")
     if options.phase_timing and (options.profile_only or options.timing_only):
         parser.error("--phase-timing needs Chaplain diagnostic reporting")
     runs = {True: [], False: []}

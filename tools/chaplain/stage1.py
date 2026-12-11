@@ -215,6 +215,7 @@ def verify_admission(runtime, dm_compiler, baseline, enabled, timing_runs):
     with tempfile.TemporaryDirectory(prefix="chaplain-admission-") as directory:
         source = Path(directory) / "admission.dme"
         procs = "".join(f"/proc/f{i}(x)\n\treturn x + {i + 1}\n" for i in range(65))
+        large_body = "\ttotal += 1\n" * 80
         fill = "".join(f"\t\tsum += f{i}(i)\n" for i in range(64))
         source.write_text(procs + """\
 /proc/rejected(x)
@@ -266,6 +267,17 @@ def verify_admission(runtime, dm_compiler, baseline, enabled, timing_runs):
 	for(var/i in 1 to 31)
 		resume_after_batch(1)
 	return resume_after_batch(2) + 1
+
+/proc/large_numeric(x)
+	var/total = x
+""" + large_body + """\
+	return total
+
+/proc/check_large_body()
+	var/sum = 0
+	for(var/i in 1 to 32)
+		sum += large_numeric(i)
+	return sum
 """, encoding="ascii")
         build = winproc.run([dm_compiler, source.name], cwd=directory, env=baseline,
                             capture_output=True, text=True, errors="replace", timeout=30)
@@ -273,9 +285,10 @@ def verify_admission(runtime, dm_compiler, baseline, enabled, timing_runs):
         if build.returncode or not dmb.exists():
             raise SystemExit(f"Admission budget fixture failed to compile\n{build.stdout[-1600:]}\n{build.stderr[-1600:]}")
         source_command = [runtime, dmb, "--auto"]
-        names = r"check_admission|measure_rejected|check_cooldown|check_cooldown_resume"
+        names = r"check_admission|measure_rejected|check_cooldown|check_cooldown_resume|check_large_body"
+        proc_dump = run(source_command, baseline).stdout
         procs = {name: index for index, name in re.findall(
-            rf"^proc\[(\d+)\] path=/proc/({names})\b", run(source_command, baseline).stdout, re.MULTILINE
+            rf"^proc\[(\d+)\] path=/proc/({names})\b", proc_dump, re.MULTILINE
         )}
         profiled = enabled | {"RUSTYOND_CHAPLAIN_PROFILE_PHASES": "1"}
         command = [*source_command, "--quiet", "--exec", procs["check_admission"]]
@@ -315,6 +328,25 @@ def verify_admission(runtime, dm_compiler, baseline, enabled, timing_runs):
                               "uninstrumented_elapsed_ms": elapsed_ms,
                               "median_uninstrumented_elapsed_ms": statistics.median(elapsed_ms)}))
         checks = [("Compilation budget, stable rejections and remaining native entries", stats)]
+        limited = run([*source_command, "--quiet", "--exec", procs["check_admission"]],
+                      profiled | {"RUSTYOND_CHAPLAIN_COMPILE_MS": "1"})
+        limited_stats = execution_stats(limited)
+        if ("EXEC ok result=105452 (tag 0x2a)" not in limited.stdout.splitlines()
+                or '"promotion_limit":"CompileTime"' not in limited.stderr
+                or not 0 < limited_stats["compiled"] < 64
+                or limited_stats["entered"] != limited_stats["compiled"] + 40):
+            raise SystemExit(f"Chaplain did not preserve existing code after spending its time budget: {limited_stats}")
+        checks.append(("Cumulative compiler time budget", limited_stats))
+        body = re.search(r"^proc\[\d+\] path=/proc/large_numeric\b.* len=(\d+)$", proc_dump, re.MULTILINE)
+        if body is None or not 256 < int(body[1]) <= 1024:
+            raise SystemExit("Large-body fixture did not exceed the default bytecode word limit")
+        for limit, entered in ((256, 0), (1024, 1)):
+            large = run([*source_command, "--quiet", "--exec", procs["check_large_body"]],
+                        profiled | {"RUSTYOND_CHAPLAIN_MAX_WORDS": str(limit)})
+            large_stats = execution_stats(large)
+            if "EXEC ok result=3088 (tag 0x2a)" not in large.stdout.splitlines() or large_stats["entered"] != entered:
+                raise SystemExit(f"Incorrect native admission for a body over the default size limit: {large_stats}")
+        checks.append(("Larger verified procedure under configured word limit", large_stats))
         for name, result_value, expected in (
             ("check_cooldown", 34_052, (20, 65, 2, 512, 1, 0)),
             ("check_cooldown_resume", 6, (2, 64, 1, 6, 0, 1)),
