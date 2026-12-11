@@ -160,6 +160,7 @@ struct Stats {
     list_reads: Cell<u64>,
     list_guards: Cell<u64>,
     call_handoffs: Cell<u64>,
+    parent_handoffs: Cell<u64>,
     call_resumes: Cell<u64>,
     call_guards: Cell<u64>,
     lower_ns: Cell<u64>,
@@ -413,7 +414,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={}",
+                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.budget_skips.get(),
@@ -427,6 +428,7 @@ impl Drop for Chaplain {
                 self.stats.list_reads.get(),
                 self.stats.list_guards.get(),
                 self.stats.call_handoffs.get(),
+                self.stats.parent_handoffs.get(),
                 self.stats.call_resumes.get(),
                 self.stats.call_guards.get(),
                 self.stats.lower_ns.get(),
@@ -624,10 +626,18 @@ impl Chaplain {
             )
         };
         record_elapsed(start, &self.stats.native_ns);
-        let resume_pc = match status {
-            RETURN_VALUE | RETURN_DOT => None,
-            pc if pc >= CALL_BASE => Some((pc - CALL_BASE) as usize),
-            pc => Some(pc as usize),
+        let (resume_pc, call) = match status {
+            RETURN_VALUE | RETURN_DOT => (None, None),
+            status if status >= CALL_BASE => {
+                let at = (status - CALL_BASE) as usize;
+                let index = compiled
+                    .program
+                    .calls
+                    .binary_search_by_key(&at, |call| call.at)
+                    .ok()?;
+                (Some(at), Some(&compiled.program.calls[index]))
+            }
+            pc => (Some(pc as usize), None),
         };
         let resume_depth = match resume_pc {
             None => 0,
@@ -671,7 +681,7 @@ impl Chaplain {
         match status {
             RETURN_VALUE => Some(NativeResult::Done(Outcome::Done(Val::num(values[RESULT])))),
             RETURN_DOT => Some(NativeResult::Done(Outcome::Done(frame.dot))),
-            pc => {
+            _ => {
                 stack.extend(
                     values[STACK..STACK + resume_depth]
                         .iter()
@@ -679,14 +689,19 @@ impl Chaplain {
                         .map(Val::num),
                 );
                 let at = resume_pc?;
-                if pc >= CALL_BASE {
+                if let Some(call) = call {
                     self.stats
                         .call_handoffs
                         .set(self.stats.call_handoffs.get() + 1);
+                    if call.parent {
+                        self.stats
+                            .parent_handoffs
+                            .set(self.stats.parent_handoffs.get() + 1);
+                    }
                     Some(NativeResult::Call {
                         at,
                         continuation: CallContinuation {
-                            after: at + 3,
+                            after: call.after,
                             fuel: control[FUEL],
                         },
                     })
@@ -855,7 +870,10 @@ enum Op {
         argument: usize,
         index: IndexOperand,
     },
-    GlobalCall(usize),
+    Call {
+        count: usize,
+        parent: bool,
+    },
     Constant(f32),
     SetLocal {
         index: usize,
@@ -941,11 +959,21 @@ impl Op {
                 Self::Compare(["==", "!=", "<", ">", "<=", ">="][(word - 0x37) as usize])
             }
             0x3e..=0x41 => Self::Binary(["+", "-", "*", "/"][(word - 0x3e) as usize]),
-            0x30 => {
+            0x2c => Self::Call {
+                count: 0,
+                parent: true,
+            },
+            0x2d | 0x30 => {
                 let count = *words.get(*pc).ok_or(operand)? as usize;
-                words.get(*pc + 1).ok_or(operand)?;
-                *pc += 2;
-                Self::GlobalCall(count)
+                *pc += 1;
+                if word == 0x30 {
+                    words.get(*pc).ok_or(operand)?;
+                    *pc += 1;
+                }
+                Self::Call {
+                    count,
+                    parent: word == 0x2d,
+                }
             }
             0x33 if words.get(*pc) == Some(&crate::bytecode::AM_SET_CACHE) => {
                 *pc += 1;
@@ -1062,7 +1090,7 @@ impl Op {
             | Self::PushFlag => (0, 1),
             Self::SetLocal { keep, .. } | Self::SetArgument { keep, .. } => (1, usize::from(keep)),
             Self::ModifyLocal { .. } => (1, 0),
-            Self::GlobalCall(count) => (count, 1),
+            Self::Call { count, .. } => (count, 1),
             Self::AdjustLocal { result, .. } => (0, usize::from(result.is_some())),
             Self::Compare(_) | Self::Binary(_) => (2, 1),
             Self::Negate | Self::Not | Self::IsNull => (1, 1),
@@ -1094,6 +1122,12 @@ struct ScalarInputs {
     writable_args: u32,
 }
 
+struct CallSite {
+    at: usize,
+    after: usize,
+    parent: bool,
+}
+
 struct Program {
     source: CString,
     constants: Vec<f32>,
@@ -1103,6 +1137,7 @@ struct Program {
     locals: u32,
     facts: Vec<Option<Facts>>,
     helpers: Vec<Helper>,
+    calls: Vec<CallSite>,
 }
 
 impl Program {
@@ -1139,7 +1174,6 @@ impl Program {
         let mut mutable_arguments = 0;
         let mut locals = 0;
         let mut uses_helpers = false;
-        let mut call_entries = Vec::new();
         let mut has_scalar_work = false;
         while let Some(pc) = pending.pop_front() {
             let Facts { depth, mut written } = facts[pc].ok_or(Rejection::InvalidTarget)?;
@@ -1176,9 +1210,6 @@ impl Program {
                     locals |= 1 << index;
                 }
                 _ => {}
-            }
-            if matches!(op, Op::GlobalCall(_)) {
-                call_entries.push(next);
             }
             has_scalar_work |= matches!(
                 op,
@@ -1231,10 +1262,16 @@ impl Program {
             );
         }
         source.push_str("U32 ChaplainEntry(F32 *v, U32 *c, U8 *state) {\n  F32 temp;\n");
-        call_entries.sort_unstable();
-        call_entries.dedup();
-        for pc in call_entries {
-            let _ = writeln!(source, "  if (c[{ENTRY_PC}] == {pc}) goto L{pc};");
+        let mut calls = Vec::new();
+        for (at, (op, fact)) in decoded.iter().zip(&facts).enumerate() {
+            if let (Some((Op::Call { parent, .. }, after)), Some(_)) = (op, fact) {
+                calls.push(CallSite {
+                    at,
+                    after: *after,
+                    parent: *parent,
+                });
+                let _ = writeln!(source, "  if (c[{ENTRY_PC}] == {after}) goto L{after};");
+            }
         }
         for (pc, (decoded, fact)) in decoded.into_iter().zip(&facts).enumerate() {
             if let (Some((op, next)), Some(fact)) = (decoded, fact) {
@@ -1259,6 +1296,7 @@ impl Program {
             mutable_arguments,
             locals,
             helpers,
+            calls,
             facts,
         })
     }
@@ -1395,7 +1433,7 @@ fn emit(
                 "  if (!ChaplainCallback(state, {site}, 0, &v[{push}])) return {pc};"
             )
         }
-        Op::GlobalCall(_) => writeln!(
+        Op::Call { .. } => writeln!(
             source,
             "  if (c[{FUEL}] == 0) return {pc}; c[{FUEL}] -= 1; return {};",
             CALL_BASE + pc as u32

@@ -845,6 +845,18 @@ impl<'a> Vm<'a> {
             }
         }
         let mut loop_samples = chaplain.then(|| self.chaplain.sample_loops(self, words)).flatten();
+        macro_rules! resume_native_call {
+            () => {
+                if let Some(continuation) = native_call.take().filter(|call| call.after == pc) {
+                    self.sync_frame_deletions(f, stack, &mut deletion_epoch);
+                    if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, Some(continuation))
+                        && let Some(outcome) = result.apply(&mut pc, &mut native_call)
+                    {
+                        return Ok(outcome);
+                    }
+                }
+            };
+        }
         while pc < words.len() {
             self.sync_frame_deletions(f, stack, &mut deletion_epoch);
             budget += 1;
@@ -1956,6 +1968,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                     stack.push(out);
+                    resume_native_call!();
                 }
                 0x30 => {
                     let (argc, pid) = if let Some(code) = predecoded
@@ -1991,14 +2004,7 @@ impl<'a> Vm<'a> {
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
-                    if let Some(continuation) = native_call.take().filter(|call| call.after == pc) {
-                        self.sync_frame_deletions(f, stack, &mut deletion_epoch);
-                        if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, Some(continuation))
-                            && let Some(outcome) = result.apply(&mut pc, &mut native_call)
-                        {
-                            return Ok(outcome);
-                        }
-                    }
+                    resume_native_call!();
                 }
                 0x33 => {
                     if let Some(sites) = field_sites

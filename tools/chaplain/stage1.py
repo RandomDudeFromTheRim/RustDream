@@ -101,6 +101,28 @@ def verify_calls(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_parent_calls(runtime, dmb, baseline, enabled):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    names = r"t[1234]|yield_begin|yield_status"
+    procedures = {name: index for index, name in re.findall(rf"^proc\[(\d+)\] path=/proc/({names})\b", proc_list, re.MULTILINE)}
+    for name, handoffs, resumes, guards in (("t1", 1, 1, 0), ("t2", 1, 0, 1), ("t3", 2, 2, 0), ("t4", 1, 0, 0)):
+        stats = compare(command, [procedures[name]], baseline, enabled)
+        if (stats["parent_handoffs"], stats["call_resumes"], stats["call_guards"]) != (handoffs, resumes, guards):
+            raise SystemExit(f"The parent call did not exercise the expected boundary for {name}: {stats}")
+    follow = [procedures["yield_begin"], procedures["yield_status"]]
+    command += ["--quiet", "--exec-seq", ",".join(follow), "--exec-seq-until", "done:"]
+    expected = f"SEQ proc[{procedures['yield_status']}] -> done:5:1 (tag 0x06)"
+    for env in (baseline, enabled):
+        result = run(command, env)
+        if expected not in result.stdout.splitlines():
+            raise SystemExit("The suspended parent call did not finish once")
+    stats = execution_stats(result)
+    if (stats["parent_handoffs"], stats["call_resumes"], stats["call_guards"]) != (1, 0, 0):
+        raise SystemExit(f"The parent call did not suspend through the interpreter: {stats}")
+    return stats
+
+
 def verify_nulls(runtime, dmb, baseline, enabled):
     command = [runtime, dmb, "--auto"]
     proc_list = run(command, baseline).stdout
@@ -167,6 +189,7 @@ def main():
     parser.add_argument("--fields-dmb", type=Path, help="optional compiled chaplain_fields probe")
     parser.add_argument("--lists-dmb", type=Path, help="optional compiled chaplain_lists probe")
     parser.add_argument("--calls-dmb", type=Path, help="optional compiled chaplain_calls probe")
+    parser.add_argument("--parents-dmb", type=Path, help="optional compiled chaplain_parents probe")
     parser.add_argument("--nulls-dmb", type=Path, help="optional compiled chaplain_nulls probe")
     parser.add_argument("--arguments-dmb", type=Path, help="optional compiled chaplain_arguments probe")
     parser.add_argument("--time-nulls", type=int, default=0,
@@ -214,6 +237,9 @@ def main():
     if args.calls_dmb:
         stats = verify_calls(command[0], args.calls_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Direct calls, errors and suspension", stats))
+    if args.parents_dmb:
+        stats = verify_parent_calls(command[0], args.parents_dmb.resolve(strict=True), baseline, enabled)
+        checks.append(("Parent calls, flags, errors and suspension", stats))
     if args.nulls_dmb:
         stats = verify_nulls(command[0], args.nulls_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("IsNull arguments and numeric fallback", stats))

@@ -62,17 +62,17 @@ The numeric path reads finite numeric arguments through `Frame::argument` and re
 
 Scalar read helpers cover ordinary fields on `src` or the already-selected receiver and positional reads from an ordinary list argument. The helpers share the interpreter's field and list resolution rules and return only finite numeric values. The VM frame retains the receiver through the call and the helper checks the deletion epoch before reading. Unsupported receivers, proxy or contents lists, alists, nonnumeric results and invalid positions fall back before the original read. Fused list reads restart at the receiver load and reject jumps into the fused sequence. Field and list read and guard counts are included in per-VM statistics.
 
-A direct global procedure call hands the materialized frame to the existing interpreter at the call instruction. A synchronous numeric result can enter the verified native continuation after deletion reconciliation and stack and local guards. The native jump budget is shared across these entries. A dynamic result continues in the interpreter after the call, so any effects are observed once. Errors and sleeps follow the existing interpreter call and continuation paths. Procedures that only forward arguments and return a call result remain interpreted.
+A direct global or parent procedure call hands the materialized frame to the existing interpreter at the call instruction. Parent calls support implicit argument forwarding and explicit positional arguments. A synchronous numeric result can enter the verified native continuation after deletion reconciliation and stack and local guards. The native jump budget is shared across these entries. A dynamic result continues in the interpreter after the call, so any effects are observed once. Errors and sleeps follow the existing interpreter call and continuation paths. Procedures that only forward arguments and return a call result remain interpreted.
 
 Linux x64 and Linux AArch64 CI also execute the runtime's generated function from its initial entry and the verified successor of a direct call. The test checks the live numeric stack and fuel across that boundary. [Chaplain Linux execution checks](https://github.com/RandomDudeFromTheRim/RustDream/actions/runs/48725609730)
 
 The Windows verification uses the normal DreamDaemon differential harness and a second check that ensures the fixture really entered native code. Run the numeric probe once to produce its DMB, then point the verifier at the release runtime and compiled library.
 
-The Windows x64 release passed 59 targeted differential checks for the Chaplain fixtures, arithmetic, checked loops, argument dispatch and callback and cache roots. An earlier run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
+The Windows x64 release passed 65 targeted differential checks for the Chaplain fixtures, arithmetic, checked loops, argument dispatch, callback and cache roots, and sleep continuations. An earlier run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,chaplain_nulls,chaplain_arguments,loopbudget -Quiet
-python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb --nulls-dmb tests/probes_diff/chaplain_nulls/chaplain_nulls.dmb --arguments-dmb tests/probes_diff/chaplain_arguments/chaplain_arguments.dmb
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,chaplain_parents,chaplain_nulls,chaplain_arguments,loopbudget -Quiet
+python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb --parents-dmb tests/probes_diff/chaplain_parents/chaplain_parents.dmb --nulls-dmb tests/probes_diff/chaplain_nulls/chaplain_nulls.dmb --arguments-dmb tests/probes_diff/chaplain_arguments/chaplain_arguments.dmb
 ```
 
 ### Measure an unmodified headless boot
@@ -119,6 +119,10 @@ Scalar argument assignment covers `SetVar` and assignment used as an expression.
 With argument stores, the same /tg/station boot admitted 17 of 1,595 candidates. It performed 118 native argument writebacks and recorded 118 additional field exits classified as special fields. The ordinary-field successes and previous null and nonnumeric exit counts held steady. Both boots completed without runtime errors, and wall time was 47.58 seconds interpreted and 47.62 seconds with Chaplain in that pair.
 
 The site report attributed all 118 new exits to the return of `color` in the blood-type getter. Its data is a color string or matrix and belongs on the interpreter path. The largest nonnumeric bucket was the getter returning a gas-mixture datum, and the null bucket was the airlock timer's fallback field. No coordinate, contents, type, or location guard fired in this boot. The site report distinguishes unsupported value types from field resolution failures.
+
+Implicit parent calls (`0x2c`) were the first blocker for 308 candidates after argument stores were added. Chaplain uses the decoded successor for both parent-call lengths. The VM still resolves the parent or built-in, determines the test flag, and handles the result and any suspension. DMeow's separate forwarded and explicit parent-call forms informed the check, while runtime dispatch stays in RustDream.
+
+Enabling parent calls admitted 21 of 1,595 candidates on the same /tg/station boot. The VM recorded 441 native handoffs to its parent dispatcher and 441 native resumptions. The boot had zero runtime errors. Assignment to the procedure return slot `.` then became the first blocker for 299 candidates.
 
 ### Later stages
 
