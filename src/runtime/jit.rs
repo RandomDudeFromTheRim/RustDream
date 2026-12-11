@@ -149,11 +149,35 @@ impl Drop for Compiled {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Admission {
+    Collecting,
+    Rejected,
+    BudgetExhausted,
+    Compiled,
+    OtherCode,
+}
+
+impl Admission {
+    const ALL: [(Self, &'static str); 5] = [
+        (Self::Collecting, "collecting"),
+        (Self::Rejected, "rejected"),
+        (Self::BudgetExhausted, "budget_exhausted"),
+        (Self::Compiled, "compiled"),
+        (Self::OtherCode, "other_code"),
+    ];
+}
+
+#[derive(Default)]
+struct AdmissionTiming {
+    checks: Cell<u64>,
+    ns: Cell<u64>,
+}
+
 #[derive(Default)]
 struct Stats {
     compiled: Cell<u64>,
     rejected: Cell<u64>,
-    budget_skips: Cell<u64>,
     entered: Cell<u64>,
     guards: Cell<u64>,
     exits: Cell<u64>,
@@ -180,26 +204,43 @@ struct Stats {
     compile_ns: Cell<u64>,
     compile_peak_ns: Cell<u64>,
     native_ns: Cell<u64>,
-    lookup_ns: Cell<u64>,
+    admission: [AdmissionTiming; Admission::ALL.len()],
+    hotness_ns: Cell<u64>,
+    sample_resume_ns: Cell<u64>,
     prepare_ns: Cell<u64>,
     helper_ns: Cell<u64>,
     restore_ns: Cell<u64>,
-    lookups: Cell<u64>,
     code_bytes: Cell<u64>,
     rejections: RefCell<BTreeMap<Rejection, u64>>,
     other_rejections: Cell<u64>,
 }
 
 impl Stats {
+    fn record_admission(&self, start: Option<Instant>, outcome: Admission) {
+        if start.is_some() {
+            let timing = &self.admission[outcome as usize];
+            record_elapsed(start, &timing.ns);
+            timing.checks.set(timing.checks.get() + 1);
+        }
+    }
+
     fn phase_times(&self) -> serde_json::Value {
-        serde_json::json!({
-            "lookups": self.lookups.get(),
-            "lookup_ns": self.lookup_ns.get(),
+        let mut phases = serde_json::json!({
+            "lookups": self.admission.iter().map(|timing| timing.checks.get()).sum::<u64>(),
+            "lookup_ns": self.admission.iter().map(|timing| timing.ns.get()).sum::<u64>(),
+            "hotness_ns": self.hotness_ns.get(),
+            "sample_resume_ns": self.sample_resume_ns.get(),
             "prepare_ns": self.prepare_ns.get(),
             "helper_ns": self.helper_ns.get(),
             "restore_ns": self.restore_ns.get(),
             "native_excluding_helpers_ns": self.native_ns.get().saturating_sub(self.helper_ns.get()),
-        })
+        });
+        for (outcome, name) in Admission::ALL {
+            let timing = &self.admission[outcome as usize];
+            phases[format!("lookup_{name}_checks")] = timing.checks.get().into();
+            phases[format!("lookup_{name}_ns")] = timing.ns.get().into();
+        }
+        phases
     }
 
     fn rejection(&self, reason: Rejection, log: bool) {
@@ -428,7 +469,7 @@ impl Heat {
 enum CodeState {
     #[default]
     Collecting,
-    Interpreted,
+    Rejected,
     Compiled(u8),
 }
 
@@ -456,7 +497,13 @@ impl LoopSamples<'_> {
 impl Drop for LoopSamples<'_> {
     fn drop(&mut self) {
         if self.backedges != 0 {
-            self.cache.borrow_mut().heat[self.proc].record_backedges(self.backedges);
+            let mut cache = self.cache.borrow_mut();
+            if cache.compile_attempts < MAX_COMPILE_ATTEMPTS {
+                let heat = &mut cache.heat[self.proc];
+                if matches!(heat.state, CodeState::Collecting) {
+                    heat.record_backedges(self.backedges);
+                }
+            }
         }
     }
 }
@@ -495,10 +542,9 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} method_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={} tagged_entries={} tagged_ops={}",
+                "[chaplain] compiled={} rejected={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} method_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={} tagged_entries={} tagged_ops={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
-                self.stats.budget_skips.get(),
                 self.stats.entered.get(),
                 self.stats.guards.get(),
                 self.stats.exits.get(),
@@ -637,10 +683,14 @@ impl Chaplain {
     }
 
     pub(super) fn sample_loops(&self, vm: &Vm<'_>, words: &[u32]) -> Option<LoopSamples<'_>> {
+        let start = self.phase_timing.then(Instant::now);
         let proc = vm.cur_proc.get();
         let cache = self.cache.borrow();
-        let samples = self.loop_samples_for(&cache, proc)?;
-        Self::is_original_proc(vm, proc, words).then_some(samples)
+        let samples = self
+            .loop_samples_for(&cache, proc)
+            .filter(|_| Self::is_original_proc(vm, proc, words));
+        record_elapsed(start, &self.stats.sample_resume_ns);
+        samples
     }
 
     fn loop_samples_for(&self, cache: &Cache, proc: usize) -> Option<LoopSamples<'_>> {
@@ -685,15 +735,28 @@ impl Chaplain {
             .get(proc)
             .map(|heat| heat.state)
             .unwrap_or_default();
-        let eligible =
-            !matches!(state, CodeState::Interpreted) && Self::is_original_proc(vm, proc, words);
-        if lookup.is_some() {
-            self.stats.lookups.set(self.stats.lookups.get() + 1);
+        match state {
+            CodeState::Rejected => {
+                self.stats.record_admission(lookup, Admission::Rejected);
+                return None;
+            }
+            CodeState::Collecting if cache.compile_attempts >= MAX_COMPILE_ATTEMPTS => {
+                self.stats.record_admission(lookup, Admission::BudgetExhausted);
+                return None;
+            }
+            _ => {}
         }
-        record_elapsed(lookup, &self.stats.lookup_ns);
-        if !eligible {
+        if !Self::is_original_proc(vm, proc, words) {
+            self.stats.record_admission(lookup, Admission::OtherCode);
             return None;
         }
+        self.stats.record_admission(
+            lookup,
+            match state {
+                CodeState::Compiled(_) => Admission::Compiled,
+                _ => Admission::Collecting,
+            },
+        );
         if cache.heat.is_empty() {
             cache.heat.resize(vm.procs.len(), Heat::default());
         }
@@ -704,7 +767,9 @@ impl Chaplain {
                     index
                 } else {
                     if let Some(samples) = samples {
+                        let start = self.phase_timing.then(Instant::now);
                         *samples = self.loop_samples_for(&cache, proc);
+                        record_elapsed(start, &self.stats.hotness_ns);
                     }
                     return None;
                 }
@@ -919,17 +984,14 @@ impl Chaplain {
         words: &[u32],
     ) -> Option<u8> {
         let heat = &mut cache.heat[proc];
+        let bookkeeping = self.phase_timing.then(Instant::now);
         heat.call(words);
-        if !heat.hot() {
+        let hot = heat.hot();
+        record_elapsed(bookkeeping, &self.stats.hotness_ns);
+        if !hot {
             return None;
         }
-        heat.state = CodeState::Interpreted;
-        if cache.compile_attempts == MAX_COMPILE_ATTEMPTS {
-            self.stats
-                .budget_skips
-                .set(self.stats.budget_skips.get() + 1);
-            return None;
-        }
+        heat.state = CodeState::Rejected;
         let promotions = if heat.backedges >= BACKEDGE_WARMUP {
             &self.stats.loop_promotions
         } else {

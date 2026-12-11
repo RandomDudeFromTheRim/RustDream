@@ -6,6 +6,7 @@ import os
 import re
 import statistics
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -201,6 +202,54 @@ def verify_methods(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_admission_budget(runtime, dm_compiler, baseline, enabled):
+    with tempfile.TemporaryDirectory(prefix="chaplain-admission-") as directory:
+        source = Path(directory) / "admission.dme"
+        procs = "".join(f"/proc/f{i}(x)\n\treturn x + {i + 1}\n" for i in range(65))
+        fill = "".join(f"\t\tsum += f{i}(i)\n" for i in range(64))
+        source.write_text(procs + """\
+/proc/rejected(x)
+	var/list/items = list(x)
+	return items[1]
+
+/proc/check_admission()
+	var/sum = 0
+	for(var/i in 1 to 40)
+		sum += rejected(i)
+	for(var/i in 1 to 32)
+""" + fill + """\
+	for(var/i in 1 to 40)
+		sum += f0(i)
+		sum += f64(i)
+	return sum
+""", encoding="ascii")
+        build = winproc.run([dm_compiler, source.name], cwd=directory, env=baseline,
+                            capture_output=True, text=True, errors="replace", timeout=30)
+        dmb = source.with_suffix(".dmb")
+        if build.returncode or not dmb.exists():
+            raise SystemExit(f"Admission budget fixture failed to compile\n{build.stdout[-1600:]}\n{build.stderr[-1600:]}")
+        command = [runtime, dmb, "--auto"]
+        row = re.search(r"^proc\[(\d+)\] path=/proc/check_admission\b", run(command, baseline).stdout, re.MULTILINE)
+        if row is None:
+            raise SystemExit("Admission budget fixture is missing /proc/check_admission")
+        command += ["--quiet", "--exec", row[1]]
+        for env in (baseline, enabled | {"RUSTYOND_CHAPLAIN_PROFILE_PHASES": "1"}):
+            result = run(command, env)
+            if "EXEC ok result=105452 (tag 0x2a)" not in result.stdout.splitlines():
+                raise SystemExit(f"Admission budget fixture result differs: {result.stdout[-1600:]}")
+        stats = execution_stats(result)
+        timing = re.search(r"^\[chaplain-timing\] (\{.*\})$", result.stderr, re.MULTILINE)
+        if timing is None:
+            raise SystemExit("Chaplain did not publish admission timings")
+        timing = json.loads(timing[1])
+        if (stats["compiled"], stats["rejected"], stats["entered"]) != (64, 1, 104):
+            raise SystemExit(f"Chaplain did not retain admitted procedures after exhausting its budget: {stats}")
+        if (timing["lookup_budget_exhausted_checks"], timing["lookup_rejected_checks"],
+                timing["lookup_compiled_checks"]) != (40, 8, 40):
+            raise SystemExit(f"Chaplain did not bypass the expected budget and rejection checks: {timing}")
+        return stats
+
+
 def time_null_args(runtime, dmb, baseline, enabled, pairs):
     command = [runtime, dmb, "--auto"]
     proc_list = run(command, baseline).stdout
@@ -252,11 +301,14 @@ def main():
     parser.add_argument("--return-slot-dmb", type=Path, help="optional compiled chaplain_return_slot probe")
     parser.add_argument("--tagged-dmb", type=Path, help="optional compiled chaplain_tagged probe")
     parser.add_argument("--methods-dmb", type=Path, help="optional compiled chaplain_methods probe")
+    parser.add_argument("--dm-compiler", type=Path, help="path to dm.exe for the admission budget fixture")
     parser.add_argument("--time-nulls", type=int, default=0,
                         help="run this many paired proc-timed comparisons on the null fixture")
     args = parser.parse_args()
     if args.time_nulls < 0 or (args.time_nulls and args.nulls_dmb is None):
         parser.error("--time-nulls needs a positive pair count and --nulls-dmb")
+    if os.name == "nt" and args.dm_compiler and args.dm_compiler.resolve().name.lower() == "dreammaker.exe":
+        parser.error("--dm-compiler needs dm.exe, the command-line compiler")
     command = [args.runtime.resolve(strict=True), args.dmb.resolve(strict=True), "--auto"]
     baseline = os.environ.copy()
     baseline.pop("RUSTYOND_CHAPLAIN", None)
@@ -315,6 +367,9 @@ def main():
     if args.methods_dmb:
         stats = verify_methods(command[0], args.methods_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Positional method calls, tagged results and suspension", stats))
+    if args.dm_compiler:
+        stats = verify_admission_budget(command[0], args.dm_compiler.resolve(strict=True), baseline, enabled)
+        checks.append(("Compilation budget, stable rejections and remaining native entries", stats))
     for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
     if args.time_nulls:
