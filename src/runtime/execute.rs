@@ -1845,6 +1845,7 @@ impl<'a> Vm<'a> {
                     // so dropping the value here unbalances loops (observed: Master.
                     // Initialize's ForRange underflowed in tgstation.dmb).
                     stack.push(r);
+                    resume_native_call!();
                 }
                 0x2b => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;

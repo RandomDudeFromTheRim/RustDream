@@ -11,7 +11,9 @@ use std::time::Instant;
 
 use super::field_sites::{FieldSites, NumericFieldExit};
 use super::predecode::{Slot, live_val};
-use super::state::{Frame, Outcome, Val, Vm, WORLD_CONTENTS, decode_value_val, val_eq};
+use super::state::{
+    Frame, Outcome, Val, Var, Vm, WORLD_CONTENTS, decode_value_val, decode_var, val_eq,
+};
 
 const MAX_WORDS: usize = 256;
 const ARG_COUNT: usize = 16;
@@ -171,6 +173,7 @@ struct Stats {
     list_guards: Cell<u64>,
     call_handoffs: Cell<u64>,
     parent_handoffs: Cell<u64>,
+    method_handoffs: Cell<u64>,
     call_resumes: Cell<u64>,
     call_guards: Cell<u64>,
     lower_ns: Cell<u64>,
@@ -467,7 +470,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={} tagged_entries={} tagged_ops={}",
+                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} parent_handoffs={} method_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={} dot_writebacks={} tagged_entries={} tagged_ops={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.budget_skips.get(),
@@ -482,6 +485,7 @@ impl Drop for Chaplain {
                 self.stats.list_guards.get(),
                 self.stats.call_handoffs.get(),
                 self.stats.parent_handoffs.get(),
+                self.stats.method_handoffs.get(),
                 self.stats.call_resumes.get(),
                 self.stats.call_guards.get(),
                 self.stats.lower_ns.get(),
@@ -787,10 +791,13 @@ impl Chaplain {
                     self.stats
                         .call_handoffs
                         .set(self.stats.call_handoffs.get() + 1);
-                    if call.parent {
-                        self.stats
-                            .parent_handoffs
-                            .set(self.stats.parent_handoffs.get() + 1);
+                    let counter = match call.kind {
+                        CallKind::Global => None,
+                        CallKind::Parent => Some(&self.stats.parent_handoffs),
+                        CallKind::Method => Some(&self.stats.method_handoffs),
+                    };
+                    if let Some(counter) = counter {
+                        counter.set(counter.get() + 1);
                     }
                     Some(NativeResult::Call {
                         at,
@@ -955,6 +962,13 @@ pub(super) fn profile_interpreter(vm: &Vm<'_>, rows: &[(usize, u64, f64)]) {
 }
 
 #[derive(Clone, Copy)]
+enum CallKind {
+    Global,
+    Parent,
+    Method,
+}
+
+#[derive(Clone, Copy)]
 enum Op {
     Argument(usize),
     IsNullArgument(usize),
@@ -967,7 +981,7 @@ enum Op {
     },
     Call {
         count: usize,
-        parent: bool,
+        kind: CallKind,
     },
     Constant(f32),
     TaggedConstant(Val),
@@ -1060,8 +1074,29 @@ impl Op {
             0x3e..=0x41 => Self::Binary(["+", "-", "*", "/"][(word - 0x3e) as usize]),
             0x2c => Self::Call {
                 count: 0,
-                parent: true,
+                kind: CallKind::Parent,
             },
+            0x29 | 0x2a => {
+                let mut target = decode_var(words, pc);
+                while let Var::SetCache(_, member) = target {
+                    target = *member;
+                }
+                if !matches!(
+                    target,
+                    Var::Field(_) | Var::StaticProc(_) | Var::DynamicProc(_)
+                ) {
+                    return Err(operand);
+                }
+                let count = *words.get(*pc).ok_or(operand)?;
+                *pc += 1;
+                if count == u32::from(u16::MAX) {
+                    return Err(operand);
+                }
+                Self::Call {
+                    count: count as usize,
+                    kind: CallKind::Method,
+                }
+            }
             0x2d | 0x30 => {
                 let count = *words.get(*pc).ok_or(operand)? as usize;
                 *pc += 1;
@@ -1071,7 +1106,11 @@ impl Op {
                 }
                 Self::Call {
                     count,
-                    parent: word == 0x2d,
+                    kind: if word == 0x2d {
+                        CallKind::Parent
+                    } else {
+                        CallKind::Global
+                    },
                 }
             }
             0x33 if words.get(*pc) == Some(&crate::bytecode::AM_NULL) => {
@@ -1238,7 +1277,7 @@ struct ScalarInputs {
 struct CallSite {
     at: usize,
     after: usize,
-    parent: bool,
+    kind: CallKind,
 }
 
 struct Program {
@@ -1383,11 +1422,11 @@ impl Program {
         source.push_str("U32 ChaplainEntry(F32 *v, U32 *c, U8 *state, U64 *t) {\n  F32 temp;\n");
         let mut calls = Vec::new();
         for (at, (op, fact)) in decoded.iter().zip(&facts).enumerate() {
-            if let (Some((Op::Call { parent, .. }, after)), Some(_)) = (op, fact) {
+            if let (Some((Op::Call { kind, .. }, after)), Some(_)) = (op, fact) {
                 calls.push(CallSite {
                     at,
                     after: *after,
-                    parent: *parent,
+                    kind: *kind,
                 });
                 let _ = writeln!(source, "  if (c[{ENTRY_PC}] == {after}) goto L{after};");
             }

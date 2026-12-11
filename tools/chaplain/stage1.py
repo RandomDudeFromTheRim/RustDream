@@ -177,6 +177,30 @@ def verify_tagged(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_methods(runtime, dmb, baseline, enabled):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    names = r"t[12345]|yield_begin|yield_status"
+    procedures = {name: index for index, name in re.findall(rf"^proc\[(\d+)\] path=/proc/({names})\b", proc_list, re.MULTILINE)}
+    for name in ("t1", "t2", "t3", "t4", "t5"):
+        stats = compare(command, [procedures[name]], baseline, enabled)
+        if (stats["method_handoffs"], stats["call_resumes"], stats["call_guards"]) != (
+            1, int(name in ("t1", "t2", "t3")), int(name == "t5")
+        ):
+            raise SystemExit(f"The method fixture missed native dispatch or resumption for {name}: {stats}")
+    follow = [procedures["yield_begin"], procedures["yield_status"]]
+    command += ["--quiet", "--exec-seq", ",".join(follow), "--exec-seq-until", "done:"]
+    expected = f"SEQ proc[{procedures['yield_status']}] -> done:3:12:1 (tag 0x06)"
+    for env in (baseline, enabled):
+        result = run(command, env)
+        if expected not in result.stdout.splitlines():
+            raise SystemExit("The suspended method did not return after applying its effect once")
+    stats = execution_stats(result)
+    if (stats["method_handoffs"], stats["call_resumes"], stats["call_guards"]) != (1, 0, 0):
+        raise SystemExit(f"The method fixture missed the interpreter sleep path: {stats}")
+    return stats
+
+
 def time_null_args(runtime, dmb, baseline, enabled, pairs):
     command = [runtime, dmb, "--auto"]
     proc_list = run(command, baseline).stdout
@@ -227,6 +251,7 @@ def main():
     parser.add_argument("--arguments-dmb", type=Path, help="optional compiled chaplain_arguments probe")
     parser.add_argument("--return-slot-dmb", type=Path, help="optional compiled chaplain_return_slot probe")
     parser.add_argument("--tagged-dmb", type=Path, help="optional compiled chaplain_tagged probe")
+    parser.add_argument("--methods-dmb", type=Path, help="optional compiled chaplain_methods probe")
     parser.add_argument("--time-nulls", type=int, default=0,
                         help="run this many paired proc-timed comparisons on the null fixture")
     args = parser.parse_args()
@@ -287,6 +312,9 @@ def main():
     if args.tagged_dmb:
         stats = verify_tagged(command[0], args.tagged_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Tagged values, ownership boundaries and suspension", stats))
+    if args.methods_dmb:
+        stats = verify_methods(command[0], args.methods_dmb.resolve(strict=True), baseline, enabled)
+        checks.append(("Positional method calls, tagged results and suspension", stats))
     for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
     if args.time_nulls:
