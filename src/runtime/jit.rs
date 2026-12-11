@@ -32,7 +32,9 @@ const WRITTEN: usize = 5;
 const ENTRY_PC: usize = 6;
 const NUMERIC_ARGS: usize = 7;
 const NULL_ARGS: usize = 8;
-const CONTROL_COUNT: usize = 9;
+const WRITABLE_ARGS: usize = 9;
+const WRITTEN_ARGS: usize = 10;
+const CONTROL_COUNT: usize = 11;
 const RETURN_VALUE: u32 = u32::MAX;
 const RETURN_DOT: u32 = RETURN_VALUE - 1;
 const CALL_BASE: u32 = MAX_WORDS as u32;
@@ -152,6 +154,7 @@ struct Stats {
     field_guards: Cell<u64>,
     field_exits: [Cell<u64>; NumericFieldExit::ALL.len()],
     null_arg_entries: Cell<u64>,
+    argument_writebacks: Cell<u64>,
     list_reads: Cell<u64>,
     list_guards: Cell<u64>,
     call_handoffs: Cell<u64>,
@@ -222,7 +225,8 @@ impl RuntimeInputs<'_, '_> {
     }
 
     fn numeric_list_item(&self, argument: usize, index: f32) -> Option<f32> {
-        // The vector argument keeps the receiver rooted through the indexed read.
+        // The vector argument keeps the receiver rooted. Native argument stores can
+        // replace only null or numeric slots, so they cannot change a list receiver.
         if self.frame.args_list.get().is_some() {
             return None;
         }
@@ -396,7 +400,7 @@ impl Drop for Chaplain {
     fn drop(&mut self) {
         if self.log && self.backend.is_some() {
             eprintln!(
-                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={}",
+                "[chaplain] compiled={} rejected={} budget_skips={} entered={} guards={} exits={} call_promotions={} loop_promotions={} field_reads={} field_guards={} list_reads={} list_guards={} call_handoffs={} call_resumes={} call_guards={} lower_ns={} compile_ns={} compile_peak_ns={} native_ns={} code_bytes={} null_arg_entries={} argument_writebacks={}",
                 self.stats.compiled.get(),
                 self.stats.rejected.get(),
                 self.stats.budget_skips.get(),
@@ -417,7 +421,8 @@ impl Drop for Chaplain {
                 self.stats.compile_peak_ns.get(),
                 self.stats.native_ns.get(),
                 self.stats.code_bytes.get(),
-                self.stats.null_arg_entries.get()
+                self.stats.null_arg_entries.get(),
+                self.stats.argument_writebacks.get()
             );
             let fields: BTreeMap<_, _> = NumericFieldExit::ALL
                 .into_iter()
@@ -537,8 +542,12 @@ impl Chaplain {
         };
         let compiled = &cache.code[index as usize];
 
-        let Some((mut values, numeric_args, null_args)) =
-            compiled.program.inputs(frame, stack, entry)
+        let Some(ScalarInputs {
+            mut values,
+            numeric_args,
+            null_args,
+            writable_args,
+        }) = compiled.program.inputs(frame, stack, entry)
         else {
             let guards = if entry == 0 {
                 &self.stats.guards
@@ -558,6 +567,8 @@ impl Chaplain {
             entry as u32,
             numeric_args,
             null_args,
+            writable_args,
+            0,
         ];
         self.stats.entered.set(self.stats.entered.get() + 1);
         if self.log && compiled.program.null_arguments != 0 {
@@ -600,7 +611,8 @@ impl Chaplain {
             None => 0,
             Some(pc) => compiled.program.facts.get(pc)?.as_ref()?.depth,
         };
-        if control[WRITTEN] & !compiled.program.locals != 0 {
+        let written_args = control[WRITTEN_ARGS];
+        if control[WRITTEN] & !compiled.program.locals != 0 || written_args & !writable_args != 0 {
             return None;
         }
         let receiver = inputs.cache.get();
@@ -612,6 +624,22 @@ impl Chaplain {
         }
         vm.note_dbg_file(frame, control[FILE]);
         vm.note_dbg_line(frame, control[LINE]);
+        if written_args != 0 {
+            // The writable mask admits only existing vector slots with no held reference.
+            for (i, &value) in values[..ARG_COUNT].iter().enumerate() {
+                if written_args & (1 << i) != 0 {
+                    frame.args[i] = Val::num(value);
+                }
+            }
+            if self.log {
+                self.stats.argument_writebacks.set(
+                    self.stats
+                        .argument_writebacks
+                        .get()
+                        .saturating_add(u64::from(written_args.count_ones())),
+                );
+            }
+        }
         for i in 0..LOCAL_COUNT {
             if control[WRITTEN] & (1 << i) != 0 {
                 frame.locals[i] = Val::num(values[LOCALS + i]);
@@ -811,6 +839,10 @@ enum Op {
         index: usize,
         keep: bool,
     },
+    SetArgument {
+        index: usize,
+        keep: bool,
+    },
     ModifyLocal {
         index: usize,
         symbol: &'static str,
@@ -916,6 +948,12 @@ impl Op {
                         keep: word == 0x35,
                     }
                 }
+                (0x34 | 0x35, Slot::Arg(index)) if (index as usize) < ARG_COUNT => {
+                    Self::SetArgument {
+                        index: index as usize,
+                        keep: word == 0x35,
+                    }
+                }
                 _ => return Err(operand),
             },
             0x45..=0x48 | 0x62..=0x67 => {
@@ -1000,7 +1038,7 @@ impl Op {
             | Self::ListItem { .. }
             | Self::Constant(_)
             | Self::PushFlag => (0, 1),
-            Self::SetLocal { keep, .. } => (1, usize::from(keep)),
+            Self::SetLocal { keep, .. } | Self::SetArgument { keep, .. } => (1, usize::from(keep)),
             Self::ModifyLocal { .. } => (1, 0),
             Self::GlobalCall(count) => (count, 1),
             Self::AdjustLocal { result, .. } => (0, usize::from(result.is_some())),
@@ -1027,11 +1065,19 @@ struct Facts {
     written: u32,
 }
 
+struct ScalarInputs {
+    values: [f32; VALUE_COUNT],
+    numeric_args: u32,
+    null_args: u32,
+    writable_args: u32,
+}
+
 struct Program {
     source: CString,
     constants: Vec<f32>,
     arguments: u32,
     null_arguments: u32,
+    mutable_arguments: u32,
     locals: u32,
     facts: Vec<Option<Facts>>,
     helpers: Vec<Helper>,
@@ -1068,6 +1114,7 @@ impl Program {
         let mut pending = VecDeque::from([0]);
         let mut arguments = 0;
         let mut null_arguments = 0;
+        let mut mutable_arguments = 0;
         let mut locals = 0;
         let mut uses_helpers = false;
         let mut call_entries = Vec::new();
@@ -1083,6 +1130,7 @@ impl Program {
             match op {
                 Op::Argument(index) => arguments |= 1 << index,
                 Op::IsNullArgument(index) => null_arguments |= 1 << index,
+                Op::SetArgument { index, .. } => mutable_arguments |= 1 << index,
                 Op::Field => uses_helpers = true,
                 Op::ListItem { index, .. } => {
                     uses_helpers = true;
@@ -1172,7 +1220,7 @@ impl Program {
                     &mut source,
                     &mut constants,
                     &mut helpers,
-                    null_arguments,
+                    null_arguments | mutable_arguments,
                     op,
                     pc,
                     next,
@@ -1186,18 +1234,14 @@ impl Program {
             constants,
             arguments,
             null_arguments,
+            mutable_arguments,
             locals,
             helpers,
             facts,
         })
     }
 
-    fn inputs(
-        &self,
-        frame: &Frame,
-        stack: &[Val],
-        entry: usize,
-    ) -> Option<([f32; VALUE_COUNT], u32, u32)> {
+    fn inputs(&self, frame: &Frame, stack: &[Val], entry: usize) -> Option<ScalarInputs> {
         let Facts { depth, written } = *self.facts.get(entry)?.as_ref()?;
         if stack.len() != depth {
             return None;
@@ -1205,12 +1249,22 @@ impl Program {
         let mut values = [0.0; VALUE_COUNT];
         let mut numeric_args = 0;
         let mut null_args = 0;
+        let mut writable_args = 0;
+        let deferred_args = self.null_arguments | self.mutable_arguments;
+        let vector_args = frame.args_list.get().is_none();
         for (i, slot) in values[..ARG_COUNT].iter_mut().enumerate() {
             let mask = 1 << i;
-            if (self.arguments | self.null_arguments) & mask == 0 {
+            if (self.arguments | deferred_args) & mask == 0 {
                 continue;
             }
             let arg = frame.argument(i);
+            if self.mutable_arguments & mask != 0
+                && vector_args
+                && i < frame.args.len()
+                && matches!(arg.tag, 0 | 0x2a)
+            {
+                writable_args |= mask;
+            }
             if self.null_arguments & mask != 0
                 && super::execute::is_null_value(frame, live_val(frame, arg))
             {
@@ -1220,7 +1274,7 @@ impl Program {
                 if let Some(number) = finite_number(arg) {
                     numeric_args |= mask;
                     *slot = number;
-                } else if self.null_arguments & mask == 0 {
+                } else if deferred_args & mask == 0 {
                     return None;
                 }
             }
@@ -1238,7 +1292,12 @@ impl Program {
         }
         values[LIMIT] = f32::MAX;
         values[CONSTANTS..CONSTANTS + self.constants.len()].copy_from_slice(&self.constants);
-        Some((values, numeric_args, null_args))
+        Some(ScalarInputs {
+            values,
+            numeric_args,
+            null_args,
+            writable_args,
+        })
     }
 }
 
@@ -1285,7 +1344,7 @@ fn emit(
     source: &mut String,
     constants: &mut Vec<f32>,
     helpers: &mut Vec<Helper>,
-    null_arguments: u32,
+    deferred_args: u32,
     op: Op,
     pc: usize,
     next: usize,
@@ -1297,7 +1356,7 @@ fn emit(
     let _ = writeln!(source, "L{pc}:");
     let _ = match op {
         Op::Argument(index) => {
-            emit_numeric_arg_guard(source, pc, index, null_arguments);
+            emit_numeric_arg_guard(source, pc, index, deferred_args);
             writeln!(source, "  v[{push}] = v[{index}];")
         }
         Op::IsNullArgument(index) => writeln!(
@@ -1324,7 +1383,7 @@ fn emit(
             helpers.push(Helper::ListArgument(argument));
             let index = match index {
                 IndexOperand::Argument(index) => {
-                    emit_numeric_arg_guard(source, pc, index, null_arguments);
+                    emit_numeric_arg_guard(source, pc, index, deferred_args);
                     index
                 }
                 IndexOperand::Local(index) => LOCALS + index,
@@ -1350,6 +1409,14 @@ fn emit(
             LOCALS + index,
             1_u32 << index
         ),
+        Op::SetArgument { index, .. } => {
+            let mask = 1_u32 << index;
+            writeln!(
+                source,
+                "  if (!(c[{WRITABLE_ARGS}] & {mask})) return {pc};\n  v[{index}] = v[{top}]; c[{WRITTEN_ARGS}] |= {mask};\n  c[{NUMERIC_ARGS}] |= {mask}; c[{NULL_ARGS}] &= {};",
+                !mask
+            )
+        }
         Op::Binary(symbol) => emit_binary(source, pc, symbol, lhs, top),
         Op::ModifyLocal { index, symbol } => {
             let _ = emit_binary(source, pc, symbol, LOCALS + index, top);
@@ -1411,9 +1478,9 @@ fn emit(
     };
 }
 
-fn emit_numeric_arg_guard(source: &mut String, pc: usize, index: usize, null_arguments: u32) {
+fn emit_numeric_arg_guard(source: &mut String, pc: usize, index: usize, deferred_args: u32) {
     let mask = 1_u32 << index;
-    if null_arguments & mask != 0 {
+    if deferred_args & mask != 0 {
         let _ = writeln!(source, "  if (!(c[{NUMERIC_ARGS}] & {mask})) return {pc};");
     }
 }
@@ -1437,11 +1504,14 @@ fn emit_binary(
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, CALL_BASE, CONSTANTS, CONTROL_COUNT, ENTRY_PC, FUEL, Helper, LIMIT, Program,
-        RESULT, RETURN_VALUE, STACK, VALUE_COUNT,
+        Backend, CALL_BASE, CONSTANTS, CONTROL_COUNT, ENTRY_PC, FUEL, Helper, LIMIT, NULL_ARGS,
+        NUMERIC_ARGS, Program, RESULT, RETURN_VALUE, STACK, VALUE_COUNT, WRITABLE_ARGS,
+        WRITTEN_ARGS,
     };
     use crate::bytecode::{AM_ARG, AM_LOCAL};
-    use std::{path::Path, ptr};
+    use std::{path::Path, ptr, sync::Mutex};
+
+    static COMPILER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn validates_instruction_targets_and_requires_checked_cycles() {
@@ -1479,6 +1549,7 @@ mod tests {
     #[test]
     #[ignore = "requires RUSTYOND_CHAPLAIN pointing to a built compiler library"]
     fn generated_code_resumes_at_verified_global_call_successor() {
+        let _active = COMPILER_TEST_LOCK.lock().unwrap();
         let path = std::env::var_os("RUSTYOND_CHAPLAIN").expect("path to the Stage 0 library");
         let backend = Backend::open(Path::new(&path)).unwrap();
         let words = [
@@ -1504,5 +1575,45 @@ mod tests {
             unsafe { (compiled.entry)(values.as_mut_ptr(), control.as_mut_ptr(), ptr::null()) };
         assert_eq!(status, RETURN_VALUE);
         assert_eq!(values[RESULT].to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    #[ignore = "requires RUSTYOND_CHAPLAIN pointing to a built compiler library"]
+    fn generated_code_updates_default_argument_shadow() {
+        let _active = COMPILER_TEST_LOCK.lock().unwrap();
+        let path = std::env::var_os("RUSTYOND_CHAPLAIN").expect("path to the Stage 0 library");
+        let backend = Backend::open(Path::new(&path)).unwrap();
+        let words = [
+            0x33, AM_ARG, 0, 0x9e, 0x0d, 0x11, 12, 0x50, 7, 0x34, AM_ARG, 0, 0x33, AM_ARG, 0, 0x50,
+            2, 0x3e, 0x12,
+        ];
+        let compiled = backend.compile(Program::lower(&words).unwrap()).unwrap();
+        let mut values = [0.0; VALUE_COUNT];
+        values[LIMIT] = f32::MAX;
+        values[CONSTANTS..CONSTANTS + compiled.program.constants.len()]
+            .copy_from_slice(&compiled.program.constants);
+        for writable in [true, false] {
+            let mut control = [0; CONTROL_COUNT];
+            control[FUEL] = 2;
+            control[NULL_ARGS] = 1;
+            control[WRITABLE_ARGS] = u32::from(writable);
+            values[0] = 0.0;
+            // SAFETY: both live buffers match the validated function and it uses no helper.
+            let status =
+                unsafe { (compiled.entry)(values.as_mut_ptr(), control.as_mut_ptr(), ptr::null()) };
+            if writable {
+                assert_eq!(status, RETURN_VALUE);
+                assert_eq!(values[RESULT], 9.0);
+                assert_eq!(values[0], 7.0);
+                assert_eq!(control[WRITTEN_ARGS], 1);
+                assert_eq!(control[NULL_ARGS], 0);
+                assert_eq!(control[NUMERIC_ARGS], 1);
+            } else {
+                assert_eq!(status, 9);
+                assert_eq!(values[STACK], 7.0);
+                assert_eq!(values[0], 0.0);
+                assert_eq!(control[WRITTEN_ARGS], 0);
+            }
+        }
     }
 }

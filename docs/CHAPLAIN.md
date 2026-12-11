@@ -68,11 +68,11 @@ Linux x64 and Linux AArch64 CI also execute the runtime's generated function fro
 
 The Windows verification uses the normal DreamDaemon differential harness and a second check that ensures the fixture really entered native code. Run the numeric probe once to produce its DMB, then point the verifier at the release runtime and compiled library.
 
-The Windows x64 release passed 39 differential checks for the Chaplain fixtures, arithmetic and checked loops. An earlier run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
+The Windows x64 release passed 59 targeted differential checks for the Chaplain fixtures, arithmetic, checked loops, argument dispatch and callback and cache roots. An earlier run passed 67 checks for lists, alists, atom views, argument lists, callback roots, cache roots and sleep continuations.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,chaplain_nulls,loopbudget -Quiet
-python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb --nulls-dmb tests/probes_diff/chaplain_nulls/chaplain_nulls.dmb
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/probes_diff/run_diff.ps1 -Probe chaplain_numeric,chaplain_fields,chaplain_lists,chaplain_calls,chaplain_nulls,chaplain_arguments,loopbudget -Quiet
+python tools/chaplain/stage1.py --runtime target/release/byond-dmb.exe --library target/chaplain-stage0/chaplain_holyc.dll --fields-dmb tests/probes_diff/chaplain_fields/chaplain_fields.dmb --lists-dmb tests/probes_diff/chaplain_lists/chaplain_lists.dmb --calls-dmb tests/probes_diff/chaplain_calls/chaplain_calls.dmb --nulls-dmb tests/probes_diff/chaplain_nulls/chaplain_nulls.dmb --arguments-dmb tests/probes_diff/chaplain_arguments/chaplain_arguments.dmb
 ```
 
 ### Measure an unmodified headless boot
@@ -111,6 +111,12 @@ In an exploratory release test, a wrapper containing only an argument null test 
 To compare equivalent predicate work, compile the `chaplain_nulls` probe and pass its DMB to `stage1.py --nulls-dmb` with `--time-nulls 5`. The tool first verifies native entry counts and then runs paired procedure-timed comparisons with Chaplain's diagnostic timers disabled. Each timed run checks the result and the total procedure invocation count and measures the time spent in the procedure separately from startup time.
 
 On Windows x64 the five mixed-work pairs each made 6,000 calls, split between a null fast return and 128 checked arithmetic iterations. Both modes returned 96,000. The separate instrumented run recorded 5,996 native entries after promotion by checked backedges. Median procedure self time was 73.80 ms interpreted and 10.76 ms with Chaplain. This measures a synthetic numeric workload.
+
+The unmodified /tg/station boot with predicate lowering still compiled 16 of 1,595 candidates and recorded zero native argument-predicate entries. Argument assignment (`0x34` with `AM_ARG`) went from the first blocker for 5 candidates to 203. A separate interpreter-only profile ranked it as the first blocker for 11 of the 128 analyzed procedures, covering 60,990 executed segments and 1.05 seconds of their exclusive work.
+
+Scalar argument assignment covers `SetVar` and assignment used as an expression. The generated code admits stores only to an existing, unmaterialized argument vector slot whose original value is null or numeric. It updates the numeric and null information within the native segment, and writes back changed slots before returning, handing off a call, or falling back at an instruction. Materialized argument lists and replacement of a reference-valued argument use the interpreter's normal write and ownership path. DMeow's explicit distinction between exposed argument storage and shadow slots informed this boundary.
+
+With argument stores, the same /tg/station boot admitted 17 of 1,595 candidates. It performed 118 native argument writebacks and recorded 118 additional field exits classified as special fields. The ordinary-field successes and previous null and nonnumeric exit counts held steady. Both boots completed without runtime errors, and wall time was 47.58 seconds interpreted and 47.62 seconds with Chaplain in that pair.
 
 ### Later stages
 

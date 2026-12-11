@@ -29,4 +29,4 @@ jobs:
       - name: Run generated native code from the runtime lowering
         env:
           RUSTYOND_CHAPLAIN: ${{ github.workspace }}/target/chaplain-stage0/libchaplain_holyc.so
-        run: cargo test --profile fast --locked generated_code_resumes_at_verified_global_call_successor -- --ignored
+        run: cargo test --profile fast --locked runtime::jit::tests::generated_code -- --ignored

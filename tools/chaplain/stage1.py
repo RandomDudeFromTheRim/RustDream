@@ -109,6 +109,17 @@ def verify_nulls(runtime, dmb, baseline, enabled):
     return stats
 
 
+def verify_argument_writes(runtime, dmb, baseline, enabled):
+    command = [runtime, dmb, "--auto"]
+    proc_list = run(command, baseline).stdout
+    procedures = {name: index for index, name in re.findall(r"^proc\[(\d+)\] path=/proc/(t[1234])\b", proc_list, re.MULTILINE)}
+    stats = compare(command, [procedures[name] for name in ("t1", "t2", "t3", "t4")], baseline, enabled)
+    if (stats.get("argument_writebacks", 0) != 6 or stats["exits"] != 1
+            or stats["call_resumes"] != 1 or stats["call_guards"] != 1):
+        raise SystemExit(f"The argument fixture missed writeback, call resumption, or guarded replacement: {stats}")
+    return stats
+
+
 def time_null_args(runtime, dmb, baseline, enabled, pairs):
     command = [runtime, dmb, "--auto"]
     proc_list = run(command, baseline).stdout
@@ -155,6 +166,7 @@ def main():
     parser.add_argument("--lists-dmb", type=Path, help="optional compiled chaplain_lists probe")
     parser.add_argument("--calls-dmb", type=Path, help="optional compiled chaplain_calls probe")
     parser.add_argument("--nulls-dmb", type=Path, help="optional compiled chaplain_nulls probe")
+    parser.add_argument("--arguments-dmb", type=Path, help="optional compiled chaplain_arguments probe")
     parser.add_argument("--time-nulls", type=int, default=0,
                         help="run this many paired proc-timed comparisons on the null fixture")
     args = parser.parse_args()
@@ -203,6 +215,9 @@ def main():
     if args.nulls_dmb:
         stats = verify_nulls(command[0], args.nulls_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("IsNull arguments and numeric fallback", stats))
+    if args.arguments_dmb:
+        stats = verify_argument_writes(command[0], args.arguments_dmb.resolve(strict=True), baseline, enabled)
+        checks.append(("Argument assignment, writeback and guarded replacement", stats))
     for label, evidence in checks:
         print(f"{label} " + " ".join(f"{key}={value}" for key, value in evidence.items()))
     if args.time_nulls:
