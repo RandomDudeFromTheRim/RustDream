@@ -1395,12 +1395,10 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   luminosity, glide_size, filters or icon_w/icon_z (`wire.rs` `appearance_value_body`
   has its own filler). Overlay ids are never recycled (appearance values are never
   freed).
-- vis_contents reaches clients for entries the client already holds a record for
-  (map objs and mobs in its view) and turfs inside its map cache, and for the movable
-  children named by a `client.images` image's `vis_contents` (published after the
-  `0x0033`/`0x0035` frame, as dd.exe does, so blank radial holders draw and click).
-  Nullspace or off-view atoms outside an image holder, remote turfs and image entries
-  in ordinary atom `vis_contents` are not sent yet (`docs/NETWORK-TODO.md`).
+- Client visual contents include reachable movables and remote map cells. Movable
+  children of `client.images` holders are published after the image frame so their
+  visuals and pointer targets resolve. See [NETWORK-TODO.md](NETWORK-TODO.md) for
+  remaining publication gaps.
 - Without a DD verifier, claimed account names remain unverified Guest identities.
   The optional private verifier requires a live hub challenge and post-rekey proof
   on the same public socket before VM admission. Signed-in desktop reconnect and

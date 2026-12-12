@@ -155,26 +155,20 @@ Screen atoms, the live `/client/mob` and map atoms now share the same overlay ca
 the server publishes those children before the parent in login, HUD and identity
 frames. TG's HUD buttons and the player's worn items reach the client.
 
-### P1 — vis_contents records for atoms the client has not been sent
+### P1 — Visual contents publication
 
-`Server::flush_vis_contents` sends `0x00d8` (`src/net/vis.rs`, byte-checked against the
-stock captures in Fugue's `visanim-world`, `zas-world` and `dragout-world`) for turf
-holders in a client's map cache and for obj/mob holders it holds, whenever the VM's
-vis_contents change (`Swap` included), a holder or item record is gained, lost or
-re-keyed, or the cache moves; an emptied or deleted holder is cleared on clients that
-still have its record, and leaves the server's state. Still missing, all seen in those
-captures:
+`Server::flush_vis_contents` maintains each client's reachable visual graph.
+It registers visual-only movables and turfs and follows links from projected
+turfs, including to the movables located there. For remote turf changes the
+publication includes dirty cell refreshes (`0x00f1`), object table updates and
+turf links (`0x00d8`). Map object links to remote turfs use the InView visual
+contents array. Unlinking a projected turf retracts its objects and clears
+its cell once the connection loses the last path to it.
 
-- an entry the client holds no record for is left out (a one-time `[rustyond]` line says
-  how many). dd.exe first sends such atoms as records of their own (`0x0026`, then
-  `0x0008` `pos` `ffff,ffff,ffff`): TG's nullspace effects and plane relays need this;
-- a turf entry outside the client's map cache is left out (counted in the same line).
-  dd.exe sends that turf first (`0x00f1`, its own `0x00d8` record) and the movables on it;
-- the per-record array 9 of `0x0008`/`0x0007` stays empty; dd.exe repeats the list there
-  when it first sends a holder's record;
-- screen-object holders (HUD records are a separate path); image holders are now
-  handled below;
-- the `0x00f1` dd.exe sends for a holder turf just before its `0x00d8`.
+The live comparison covers remote turf links from a turf and a mapped object.
+Screen holders and image holders have separate publication paths. General
+InView visual contents for holders without remote links and ordinary cached
+turf dirty-cell sequencing still need coverage.
 
 ### P2 — `client.images` (`0x0033`-`0x0035`) still has known differences
 

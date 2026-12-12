@@ -724,6 +724,7 @@ struct Client {
     /// image's `vis_contents` is modified rather than the image removed.
     image_children: HashMap<u32, (Table, u32)>,
     vis_required: HashSet<u32>,
+    vis_remote: HashMap<u32, (u16, u16, u16)>,
     /// Footprint the last `0x0061` armed: `(origin x, origin y, z, w, h)`.
     /// Turf refreshes outside it are left to the next full map refresh.
     cache: Option<(u16, u16, u16, u16, u16)>,
@@ -900,6 +901,7 @@ impl Client {
             held_by_object: HashMap::new(),
             image_children: HashMap::new(),
             vis_required: HashSet::new(),
+            vis_remote: HashMap::new(),
             cache: None,
             cache_centre: None,
             vision_sent: VisionSent::fresh(),
@@ -1243,6 +1245,7 @@ impl Client {
         self.held_by_object.clear();
         self.image_children.clear();
         self.vis_required.clear();
+        self.vis_remote.clear();
         self.vis_sent.clear();
         self.vis_touched.clear();
         self.vis_full = true;
@@ -1504,19 +1507,93 @@ impl Client {
         self.send_frames(WireWorld::object_frames(&refs));
     }
 
-    /// Send the vis_contents records this connection should now have and doesn't.
-    /// Returns how many entries could not be named for it.
-    fn sync_vis(&mut self, world: &WireWorld, state: &VisState) -> usize {
-        let (records, unsent) = self.vis_records(state, &|x, y, z| world.turf_appid(x, y, z));
-        for record in &records {
-            if let super::vis::VisRecord::Turf { appid, .. } = *record {
-                self.ensure_appid(world, appid);
+    /// Publish dirty cells before their object arrays, then return the links
+    /// for the caller to publish after the referenced objects are registered.
+    fn prepare_vis(
+        &mut self, world: &WireWorld, state: &VisState, remote: HashMap<u32, VisPosition>,
+    ) -> (Vec<super::vis::VisRecord>, Vec<super::vis::VisRecord>, usize) {
+        use super::vis::{VisRecord, VIS_TURF};
+        let previous = std::mem::replace(&mut self.vis_remote, remote);
+        let cell = |(x, y, z): VisPosition| {
+            ((u32::from(z) * u32::from(world.height) + u32::from(y)) * u32::from(world.width)) + u32::from(x)
+        };
+        let old_cells: HashSet<_> = previous.values().copied().map(cell).collect();
+        let new_cells: HashSet<_> = self.vis_remote.values().copied().map(cell).collect();
+        let links_cell = |items: &[super::vis::VisItem], cells: &HashSet<u32>| {
+            items.iter().any(|item| item.kind == VIS_TURF && cells.contains(&item.value))
+        };
+        let mut old_holders = HashSet::new();
+        let mut old_atoms = HashSet::new();
+        if !old_cells.is_empty() {
+            for record in self.vis_sent.values() {
+                match record {
+                    VisRecord::Turf { x, y, z, items, .. } if links_cell(items, &old_cells) => {
+                        old_holders.insert((*x, *y, *z));
+                    }
+                    VisRecord::Atom { kind, reference, items } if links_cell(items, &old_cells) => {
+                        old_atoms.insert((*kind, *reference));
+                    }
+                    _ => {}
+                }
             }
         }
-        for body in super::vis::cell_refresh_bodies(&records) {
-            self.send(S2C_VIS_REFRESH, &body);
+        self.vis_full |= previous != self.vis_remote;
+        let (mut records, unsent) = self.vis_records(state, &|x, y, z| world.turf_appid(x, y, z));
+        let mut refresh = std::collections::BTreeSet::new();
+        for (&id, &(x, y, z)) in &previous {
+            if !self.vis_remote.contains_key(&id) && !self.caches_cell(x, y, z)
+                && !new_cells.contains(&cell((x, y, z)))
+            {
+                self.vis_sent.remove(&id);
+                records.push(VisRecord::Turf { x, y, z, appid: 0xffff, items: Vec::new() });
+                refresh.insert((z, y, x));
+            }
         }
-        unsent
+        if !old_cells.is_empty() || !new_cells.is_empty() {
+            for record in &records {
+                if let VisRecord::Turf { x, y, z, items, .. } = record
+                    && (old_holders.contains(&(*x, *y, *z))
+                        || links_cell(items, &new_cells))
+                {
+                    refresh.insert((*z, *y, *x));
+                }
+            }
+            records.sort_by_key(|record| match record {
+                VisRecord::Turf { x, y, z, .. } => (1, *z, *y, *x),
+                VisRecord::Atom { .. } => (0, 0, 0, 0),
+            });
+        }
+        let mut cells = Vec::new();
+        let mut bindings = Vec::new();
+        for (z, y, x) in refresh {
+            if x >= world.width || y >= world.height || z >= world.depth { continue; }
+            let flat = cell((x, y, z));
+            let appid = world.turf_appid(x, y, z);
+            self.ensure_appid(world, appid);
+            let area = world.turf_area_index.get(flat as usize).copied().unwrap_or(0xffff);
+            if self.areas_bound.insert(area)
+                && let Some(&(_, look)) = world.area_appids.iter().find(|&&(id, _)| id == area)
+            {
+                self.ensure_appid(world, look);
+                bindings.push((area, look));
+            }
+            cells.push((flat, appid, area));
+        }
+        for body in WireWorld::cell_refresh_bodies(&cells, &bindings) {
+            self.send(S2C_CELL_REFRESH, &body);
+        }
+        let (mapped, cells) = records.into_iter().partition(|record| match record {
+            VisRecord::Atom { kind, reference, items }
+                if old_atoms.contains(&(*kind, *reference)) || links_cell(items, &new_cells) =>
+            {
+                !self.hud.as_ref().is_some_and(|hud| hud.placements.iter().any(|p| {
+                    let table = Table::for_wire_kind(p.kind);
+                    (table == Table::Mob) == (*kind == super::vis::VIS_MOB) && p.ref_id == *reference
+                }))
+            }
+            _ => false,
+        });
+        (mapped, cells, unsent)
     }
 
     fn known_vis_ref(&self, object: u32) -> Option<(Table, u32)> {
@@ -1539,7 +1616,7 @@ impl Client {
             && self.held_by_object.contains_key(&object)
     }
 
-    fn reachable_vis(&self, world: &WireWorld, state: &VisState) -> HashSet<u32> {
+    fn reachable_vis(&self, world: &WireWorld, state: &VisState) -> VisReach {
         let mut pending = Vec::new();
         self.for_each_candidate_vis_holder(state, |id| {
             if let Some(holder) = state.holders.get(&id)
@@ -1553,14 +1630,27 @@ impl Client {
             }
         });
         let mut visited = HashSet::new();
-        let mut required = HashSet::new();
+        let mut required = VisReach::default();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) { continue; }
             if let Some(holder) = state.holders.get(&id) {
                 for entry in &holder.items {
-                    if let VisEntry::Movable(object) = *entry {
-                        required.insert(object);
-                        pending.push(object);
+                    match *entry {
+                        VisEntry::Movable(object) => {
+                            required.movables.insert(object);
+                            pending.push(object);
+                        }
+                        VisEntry::Turf { object, x, y, z, .. } => {
+                            pending.push(object);
+                            if !self.caches_cell(x, y, z) && required.turfs.insert(object, (x, y, z)).is_none() {
+                                for movable in world.objects.in_rect(x, y, 1, 1, z) {
+                                    if required.movables.insert(movable.object_id) {
+                                        pending.push(movable.object_id);
+                                    }
+                                }
+                            }
+                        }
+                        VisEntry::Other => {}
                     }
                 }
             }
@@ -1617,7 +1707,7 @@ impl Client {
         self.vis_cache_seen = self.cache;
         let full = std::mem::take(&mut self.vis_full) || cache_moved;
         let touched = std::mem::take(&mut self.vis_touched);
-        let ids: BTreeSet<u32> = if full {
+        let mut ids: BTreeSet<u32> = if full {
             let mut ids = BTreeSet::new();
             self.for_each_candidate_vis_holder(state, |id| { ids.insert(id); });
             ids.extend(self.vis_sent.keys().copied());
@@ -1641,11 +1731,21 @@ impl Client {
             }
             ids
         };
+        ids.extend(self.vis_remote.keys().copied());
         let table_kind = |table: Table| if table == Table::Mob { VIS_MOB } else { VIS_OBJ };
         let mut unsent = 0;
         let mut records = Vec::new();
         for id in ids {
+            let remote = self.vis_remote.get(&id).copied();
             let Some(holder) = state.holders.get(&id) else {
+                if let Some((x, y, z)) = remote {
+                    let record = VisRecord::Turf { x, y, z, appid: turf_appid(x, y, z), items: Vec::new() };
+                    if self.vis_sent.get(&id) != Some(&record) {
+                        self.vis_sent.insert(id, record.clone());
+                        records.push(record);
+                    }
+                    continue;
+                }
                 // The holder emptied or was deleted: a connection that was shown its
                 // contents is told they are gone, where it still has the record.
                 let empty = match self.vis_sent.remove(&id) {
@@ -1669,9 +1769,8 @@ impl Client {
             let mut skipped = 0;
             for entry in &holder.items {
                 match *entry {
-                    // A turf the connection has not been sent (remote turfs need the
-                    // `0x00f1` record rustyond does not create yet).
-                    VisEntry::Turf { cell, x, y, z } if self.caches_cell(x, y, z) => {
+                    VisEntry::Turf { object, cell, x, y, z }
+                        if self.caches_cell(x, y, z) || self.vis_remote.contains_key(&object) => {
                         items.push(VisItem { kind: VIS_TURF, value: cell });
                     }
                     VisEntry::Movable(object) => match self.known_vis_ref(object) {
@@ -1682,6 +1781,9 @@ impl Client {
                 }
             }
             let record = match holder.place {
+                VisPlace::Turf(x, y, z) if remote.is_some() => {
+                    Some(VisRecord::Turf { x, y, z, appid: turf_appid(x, y, z), items })
+                }
                 VisPlace::Turf(x, y, z) if self.caches_cell(x, y, z) => {
                     Some(turf_record(x, y, z, turf_appid(x, y, z), items))
                 }
@@ -1702,7 +1804,7 @@ impl Client {
             let empty = match &record {
                 VisRecord::Turf { items, .. } | VisRecord::Atom { items, .. } => items.is_empty(),
             };
-            if empty && !self.vis_sent.contains_key(&id) {
+            if empty && remote.is_none() && !self.vis_sent.contains_key(&id) {
                 continue;
             }
             self.vis_sent.insert(id, record.clone());
@@ -1999,11 +2101,19 @@ enum VisPlace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VisEntry {
     /// A turf: its flat cell index, and its 0-based cell.
-    Turf { cell: u32, x: u16, y: u16, z: u16 },
+    Turf { object: u32, cell: u32, x: u16, y: u16, z: u16 },
     /// An obj or mob: its record, when the connection holds one.
     Movable(u32),
     /// An image, or an atom off the map grid.
     Other,
+}
+
+type VisPosition = (u16, u16, u16);
+
+#[derive(Default)]
+struct VisReach {
+    movables: HashSet<u32>,
+    turfs: HashMap<u32, VisPosition>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2244,7 +2354,7 @@ fn vis_holder(vm: &Vm<'_>, world: &WireWorld, holder: u32) -> VisHolder {
     };
     let items = vm.vis_contents_of(holder).into_iter().map(|item| match live_object_kind(vm, item) {
         Some(0x0a) => match (vm_turf_cell(vm, world, item), vm_turf_wire_coords(vm, item)) {
-            (Some(cell), Some((x, y, z))) => VisEntry::Turf { cell: cell as u32, x, y, z },
+            (Some(cell), Some((x, y, z))) => VisEntry::Turf { object: item, cell: cell as u32, x, y, z },
             _ => VisEntry::Other,
         },
         Some(0x08 | 0x09) => VisEntry::Movable(item),
@@ -2260,7 +2370,7 @@ fn note_unsent_vis(count: usize) {
     if count > 0 && !NOTED.swap(true, Ordering::Relaxed) {
         eprintln!(
             "[rustyond] vis_contents: {count} entries not sent (images, atoms in nullspace or out of the \
-             client's view, and remote turfs need records rustyond does not create yet; docs/NETWORK-TODO.md)"
+             client's view can lack usable records; docs/NETWORK-TODO.md)"
         );
     }
 }
@@ -2781,10 +2891,10 @@ impl Server {
             self.vis.set(holder, Some(vis_holder(vm, world, holder)));
         }
         let requirements: Vec<_> = self.clients.iter().map(|c| {
-            if c.sent_refresh { c.reachable_vis(world, &self.vis) } else { HashSet::new() }
+            if c.sent_refresh { c.reachable_vis(world, &self.vis) } else { VisReach::default() }
         }).collect();
         let needed: std::collections::BTreeSet<u32> = requirements.iter()
-            .flat_map(|ids| ids.iter().copied()).collect();
+            .flat_map(|required| required.movables.iter().copied()).collect();
         let dirty = std::mem::take(&mut self.vis_dirty);
         let resources = &self.config.resources;
         let world = self.world.as_mut().unwrap();
@@ -2825,7 +2935,7 @@ impl Server {
         for (c, required) in self.clients.iter_mut().zip(requirements) {
             if !c.sent_refresh { continue; }
             for id in &recycled { c.sent_appids.remove(id); }
-            let old = std::mem::replace(&mut c.vis_required, required);
+            let old = std::mem::replace(&mut c.vis_required, required.movables);
             c.vis_full |= old != c.vis_required;
             let mut updates = Vec::new();
             let ordered: std::collections::BTreeSet<_> = c.vis_required.iter().copied().collect();
@@ -2838,14 +2948,55 @@ impl Server {
                 if let Some(record) = records.get(&id) {
                     let table = Table::for_kind(record.kind);
                     if c.held.get(&(table, record.reference)) != Some(&Held::of(record)) {
-                        c.ensure_appid(world, record.appid);
                         updates.push(record);
+                        c.hold(table, record);
                     }
                 }
             }
+            let mut projected = Vec::new();
+            if !c.vis_remote.is_empty() {
+                let old_positions: HashSet<_> = c.vis_remote.values().copied().collect();
+                for &id in old.difference(&c.vis_required) {
+                    if !c.vis_root(world, id)
+                        && c.held_by_object.get(&id).and_then(|r| c.held.get(r))
+                            .is_some_and(|h| old_positions.contains(&(h.x, h.y, h.z)))
+                    {
+                        projected.push(id);
+                    }
+                }
+            }
+            projected.sort_unstable();
+            let (mapped, cells, skipped) = c.prepare_vis(world, &self.vis, required.turfs);
+            unsent += skipped;
+            for record in &updates { c.ensure_appid(world, record.appid); }
             c.send_frames(WireWorld::object_frames(&updates));
-            for record in updates { c.hold(Table::for_kind(record.kind), record); }
-            unsent += c.sync_vis(world, &self.vis);
+            let retired: Vec<_> = projected.into_iter().filter_map(|id| c.unhold(id)).collect();
+            for table in [Table::Obj, Table::Mob] {
+                let refs: Vec<_> = retired.iter().filter(|(t, _, _)| *t == table)
+                    .map(|&(_, reference, key)| (reference, key)).collect();
+                c.send_frames(WireWorld::delete_frames(table, &refs));
+            }
+            for record in mapped {
+                let super::vis::VisRecord::Atom { kind, reference, items } = record else { unreachable!() };
+                let table = if kind == super::vis::VIS_MOB { Table::Mob } else { Table::Obj };
+                let key = if table == Table::Mob && reference == c.self_rec.reference {
+                    Some(c.self_rec.key)
+                } else {
+                    c.held.get(&(table, reference)).map(|held| held.key)
+                };
+                if let Some(key) = key {
+                    let (opcode, body) = WireWorld::object_vis_frame(table, reference, key, &items);
+                    c.send(opcode, &body);
+                }
+            }
+            for record in &cells {
+                if let super::vis::VisRecord::Turf { appid, .. } = *record {
+                    c.ensure_appid(world, appid);
+                }
+            }
+            for body in super::vis::cell_refresh_bodies(&cells) {
+                c.send(S2C_VIS_REFRESH, &body);
+            }
             // Remove only this connection's visual ownership; another holder may
             // still use the same child, and the VM atom remains alive.
             let mut gone = Vec::new();
@@ -4585,7 +4736,7 @@ impl Server {
         for c in &mut self.clients {
             // A client whose cache does not cover the cell picks the new appid
             // up from the live grid on its next map refresh.
-            if !c.sent_refresh || !c.caches_cell(x, y, z) {
+            if !c.sent_refresh || !(c.caches_cell(x, y, z) || c.vis_remote.contains_key(&object)) {
                 continue;
             }
             c.ensure_appid(world, appid);
@@ -7825,12 +7976,12 @@ mod tests {
         state.set(42, Some(vis_movable_holder(42, &[43])));
         assert_eq!(c.known_vis_ref(777), Some((Table::Obj, 40)));
         assert_eq!(c.known_vis_ref(900), Some((Table::Mob, 80)));
-        assert_eq!(c.reachable_vis(&world, &state), HashSet::from([900, 42, 43]));
+        assert_eq!(c.reachable_vis(&world, &state).movables, HashSet::from([900, 42, 43]));
         state.set(777, None);
-        assert_eq!(c.reachable_vis(&world, &state), HashSet::from([42, 43]));
+        assert_eq!(c.reachable_vis(&world, &state).movables, HashSet::from([42, 43]));
         c.hold(Table::Obj, &vis_obj(42, 42, 1));
         state.set(778, None);
-        assert!(c.reachable_vis(&world, &state).is_empty());
+        assert!(c.reachable_vis(&world, &state).movables.is_empty());
     }
 
     #[test]
@@ -8084,9 +8235,9 @@ mod tests {
         let mut state = VisState::default();
         state.set(50, Some(VisHolder { place: VisPlace::Turf(1, 1, 0), items: vec![
             VisEntry::Movable(101),
-            VisEntry::Turf { cell: 2, x: 2, y: 0, z: 0 },
+            VisEntry::Turf { object: 2, cell: 2, x: 2, y: 0, z: 0 },
             // A remote turf this client has never been sent.
-            VisEntry::Turf { cell: 99, x: 9, y: 9, z: 0 },
+            VisEntry::Turf { object: 99, cell: 99, x: 9, y: 9, z: 0 },
         ] }));
         state.set(51, Some(VisHolder { place: VisPlace::Turf(8, 8, 0), items: vec![VisEntry::Movable(101)] }));
         let (out, unsent) = c.vis_records(&state, &appid);
@@ -8130,7 +8281,7 @@ mod tests {
         for view in 0..60 {
             client.cache = Some(((view % 8) * 16, 0, view / 8, 8, 8));
             client.for_each_candidate_vis_holder(&state, |_| checked += 1);
-            assert_eq!(client.reachable_vis(&world, &state), HashSet::from([child, child + 1]));
+            assert_eq!(client.reachable_vis(&world, &state).movables, HashSet::from([child, child + 1]));
             let (records, _) = client.vis_records(&state, &|_, _, _| 7);
             let turfs = records.iter().filter(|record| matches!(record, super::super::vis::VisRecord::Turf { .. }));
             assert_eq!(turfs.count(), 64);

@@ -3757,6 +3757,18 @@ impl WireWorld {
         bodies
     }
 
+    pub fn object_vis_frame(
+        table: Table, reference: u32, key: u16, items: &[super::vis::VisItem],
+    ) -> (u16, Vec<u8>) {
+        let mut w = Writer::with_capacity(20 + items.len() * 5);
+        w.u8(1);
+        for _ in 0..8 { w.u8(0); }
+        w.u8(1).u32le(reference).u16le(key);
+        super::vis::put_items(&mut w, items);
+        w.u8(0).u8(0);
+        table_frame(table, w.into_vec())
+    }
+
     /// Frames that retract deleted records by naming them in the `new` array
     /// (an A1 on a held record retracts its position; the slot is torn down
     /// when a later owner arrives with a different key).
