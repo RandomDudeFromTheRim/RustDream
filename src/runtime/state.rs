@@ -1569,7 +1569,7 @@ impl Frame {
     }
 
     pub(crate) fn world_contents_len(&self) -> usize {
-        self.world_atoms(&self.objects.borrow()).count()
+        self.objects.borrow().atom_count(&self.class_tags)
     }
 
     pub(crate) fn world_contents_index(&self, key: Val) -> Val {

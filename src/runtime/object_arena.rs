@@ -6,7 +6,9 @@
 //! nursery (`recent`) so short-lived objects allocate and die without touching
 //! the sparse page index or packed blocks.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::id_pages::SparseIds;
 use super::state::{DELETED_CLASS, Fields, ObjSlot, Val};
@@ -57,10 +59,22 @@ impl CreationOrder {
     }
 }
 
+struct AtomCount {
+    tags: Rc<Vec<u8>>,
+    len: usize,
+}
+
+impl AtomCount {
+    fn includes(&self, class: u32) -> usize {
+        usize::from(matches!(self.tags.get(class as usize), Some(0x08..=0x0b)))
+    }
+}
+
 /// Stable-handle object table: `get(id)` returns `Some` only for live rows
 /// (`class_id != DELETED_CLASS`), while `allocated_class(id)` and
 /// `allocated_created_seq(id)` distinguish retired IDs from never-issued IDs.
 pub(crate) struct ObjectArena {
+    atoms: OnceCell<AtomCount>,
     value_pages: std::cell::RefCell<super::value_pages::ValuePages>,
     direct: Vec<Option<ObjSlot>>,
     recent_base: usize,
@@ -76,6 +90,7 @@ pub(crate) struct ObjectArena {
 impl Default for ObjectArena {
     fn default() -> Self {
         Self {
+            atoms: OnceCell::new(),
             value_pages: Default::default(),
             direct: Vec::new(),
             recent_base: DIRECT_LIMIT,
@@ -91,6 +106,17 @@ impl Default for ObjectArena {
 }
 
 impl ObjectArena {
+    /// The immutable class table becomes available after initial arena construction.
+    pub(crate) fn atom_count(&self, tags: &Rc<Vec<u8>>) -> usize {
+        let count = self.atoms.get_or_init(|| {
+            let mut count = AtomCount { tags: Rc::clone(tags), len: 0 };
+            count.len = self.entries().map(|(_, slot)| count.includes(slot.class_id)).sum();
+            count
+        });
+        debug_assert!(Rc::ptr_eq(tags, &count.tags));
+        count.len
+    }
+
     pub(crate) fn prepare_value_pages(&self, statics: u32, deadline: Option<std::time::Instant>) -> bool {
         let mut pages = self.value_pages.borrow_mut();
         pages.initialize(statics, || self.entries().map(|(id, _)| id).collect());
@@ -188,6 +214,9 @@ impl ObjectArena {
         } else {
             slot.fields.set_owner(id as u32);
             self.live += 1;
+            if let Some(count) = self.atoms.get_mut() {
+                count.len += count.includes(slot.class_id);
+            }
             Some(slot)
         };
         if id < DIRECT_LIMIT {
@@ -208,6 +237,11 @@ impl ObjectArena {
         debug_assert!((id as usize) < self.issued);
         debug_assert_ne!(slot.class_id, DELETED_CLASS);
         self.creation.record_replace(id, slot.created);
+        if self.atoms.get().is_some() {
+            let old = self.get(id as usize).map_or(DELETED_CLASS, |s| s.class_id);
+            let count = self.atoms.get_mut().unwrap();
+            count.len = count.len - count.includes(old) + count.includes(slot.class_id);
+        }
         slot.fields.set_owner(id);
         if let Some(existing) = self.get_mut(id as usize) {
             existing.fields.clear();
@@ -226,6 +260,9 @@ impl ObjectArena {
         };
         if removed.class_id != DELETED_CLASS {
             self.live -= 1;
+            if let Some(count) = self.atoms.get_mut() {
+                count.len -= count.includes(removed.class_id);
+            }
         }
         removed.fields.clear();
         true
@@ -392,6 +429,35 @@ mod tests {
             fields,
             created,
         }
+    }
+
+    #[test]
+    fn atom_count_tracks_logical_owners_across_replacement_and_compaction() {
+        let mut arena = ObjectArena::default();
+        let tags = Rc::new(vec![0x20, 0x08, 0x09, 0x0a, 0x0b, 0x0c]);
+        let check = |arena: &ObjectArena| {
+            let expected = arena.entries().filter(|(_, s)| matches!(s.class_id, 1..=4)).count();
+            assert_eq!(arena.atom_count(&tags), expected);
+        };
+        let id = arena.push(make_slot(1, 0, 0.0));
+        check(&arena);
+        arena.replace(id, make_slot(0, 1, 0.0));
+        check(&arena);
+        assert!(arena.remove_row(id));
+        let saved = arena.swap_temp_fields(id, Fields::default()).unwrap();
+        check(&arena);
+        arena.restore_temp_fields(id, saved);
+        arena.replace(id, make_slot(4, 2, 0.0));
+        for i in 1..(DIRECT_LIMIT + RECENT_PAGE * 3) {
+            let class = if i < DIRECT_LIMIT { DELETED_CLASS } else { (i % 6) as u32 };
+            arena.push(make_slot(class, i as u32 + 2, 0.0));
+        }
+        check(&arena);
+        for i in (DIRECT_LIMIT..arena.len()).step_by(2) {
+            assert!(arena.remove_row(i as u32));
+            assert!(!arena.remove_row(i as u32));
+        }
+        check(&arena);
     }
 
     #[test]

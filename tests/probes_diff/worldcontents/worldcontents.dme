@@ -20,7 +20,25 @@
 	del(added)
 	return "[result]|[view.len == original]|[copied.len - view.len]"
 
+/proc/world_atom_lifecycle()
+	var/list/live = world.contents
+	var/start = live.len
+	var/area/a = new
+	var/mob/m = new(null)
+	var/datum/d = new
+	var/obj/o = new(m)
+	var/created = length(world.contents) - start
+	o.loc = locate(1,1,1)
+	var/moved = live.len - start
+	new /turf(locate(1,1,1))
+	var/replaced = live.len - start
+	del(m)
+	del(o)
+	del(d)
+	return "[created]|[moved]|[replaced]|[live.len-start]|[a in live]"
+
 /world/New()
 	text2file("world_contents_counts=[world_contents_counts()]\nworld_contents_view=[world_contents_view()]\n", "oracle_worldcontents.txt")
+	text2file("world_atom_lifecycle=[world_atom_lifecycle()]\n", "oracle_worldcontents.txt")
 
 #include "worldcontents.dmm"
