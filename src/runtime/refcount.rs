@@ -3500,9 +3500,14 @@ mod tests {
         let assoc_only = RefCell::new(super::super::IdBits::for_heap());
         let lent_ids = super::super::textref::LentIds::default();
         let objects = RefCell::new(super::super::ObjectArena::default());
+        let grid = RefCell::new(MapGrid {
+            dimensions: (0, 0, 0),
+            turfs: Vec::new(),
+            positions: Default::default(),
+        });
         let lists = super::super::lists::Lists {
             items: &items, assoc: &assoc, alists: &alists, dead: &dead,
-            assoc_only: &assoc_only, lent_ids: &lent_ids, objects: &objects, class_tags: &[],
+            assoc_only: &assoc_only, lent_ids: &lent_ids, objects: &objects, grid: &grid, class_tags: &[],
         };
         let survivor = lists.create_pinned(vec![Val::num(42.0)], false);
         for batch in 0..3 {

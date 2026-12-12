@@ -377,6 +377,9 @@ impl Vm<'_> {
 
     pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
         f.world.note_mutation(MapMutation::Deleted(id));
+        // Only map resize can pass a turf here. Its contents still follow
+        // ordinary explicit object deletion.
+        let resized_turf = (object_tag(f, id) == 0x0A).then_some(id);
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.contents.borrow().get(id));
@@ -384,7 +387,13 @@ impl Vm<'_> {
             self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
             let removed = f.objects.borrow_mut().remove_row(id);
-            if removed { self.erase_deleted_object(Val::object(id)); }
+            if removed {
+                if resized_turf == Some(id) {
+                    self.erase_resized_turf(Val::object(id));
+                } else {
+                    self.erase_deleted_object(Val::object(id));
+                }
+            }
         }
     }
 

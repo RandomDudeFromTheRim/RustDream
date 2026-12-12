@@ -1,5 +1,6 @@
 //! Runtime values, VM execution, and scheduling.
 
+mod alist_tree;
 pub(crate) mod animate;
 mod auto_walk;
 mod walk_selection;

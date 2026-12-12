@@ -1,0 +1,3 @@
+#define PROBE "alistresize"
+#include "alistresize.dm"
+#include "../_shared/oracle.dm"
