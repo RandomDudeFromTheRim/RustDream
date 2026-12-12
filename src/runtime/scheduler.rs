@@ -372,6 +372,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn advance_tick(&self) {
         self.now.set(self.now.get() + 1);
+        crate::crash_record::tick(self.now.get());
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
         self.world.animation_clock_gap.set(0.0);
         let started = std::time::Instant::now();
@@ -467,6 +468,7 @@ impl<'a> Vm<'a> {
             }
             let prev_proc = self.cur_proc.get();
             self.cur_proc.set(c.proc);
+            let _crash_proc = crate::crash_record::ProcScope::enter(c.proc);
             self.call_stack.borrow_mut().push(c.proc);
             let saved_dbg = self.push_trace_frame(c.proc, &c.f);
             self.suspended.set(false);

@@ -753,6 +753,7 @@ impl<'a> Vm<'a> {
         }
         let prev_proc = self.cur_proc.get();
         self.cur_proc.set(idx);
+        let _crash_proc = crate::crash_record::ProcScope::enter(idx);
         let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
         if !self.genesis_seen.get()
             && let Some(path) = self.proc_paths.get(idx)

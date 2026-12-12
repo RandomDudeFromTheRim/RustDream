@@ -4,6 +4,7 @@ mod binary;
 mod launch;
 mod bytecode;
 mod commands;
+mod crash_record;
 mod latency;
 mod input_trace;
 mod profiler;
@@ -2327,6 +2328,7 @@ mod client_category_tests {
 }
 
 fn main() {
+    crash_record::install();
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
     // of moving it we run the entire program body on a large-stack worker.
@@ -2361,6 +2363,7 @@ fn run() {
 }
 
 fn run_world(host: &mut ReloadHost) {
+    crash_record::tick(0);
     let started = std::time::Instant::now();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
