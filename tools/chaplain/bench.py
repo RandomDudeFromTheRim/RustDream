@@ -85,8 +85,10 @@ def compare_audits(interpreter, chaplain):
 
 
 def run_boot(options, enabled):
-    if psutil.virtual_memory().available < (options.memory_mib + 768) * MIB:
-        raise SystemExit("Insufficient available memory for another isolated boot")
+    available_mib = psutil.virtual_memory().available // MIB
+    required_mib = options.memory_mib + 768
+    if available_mib < required_mib:
+        raise SystemExit(f"Another isolated boot needs {required_mib} MiB available. The host has {available_mib} MiB.")
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(("RUSTYOND_", "DM_DEBUG_"))}
     env["RUSTYOND_SLOW_TICK_MS"] = "1"
