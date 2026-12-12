@@ -2894,6 +2894,10 @@ pub(crate) struct TaskState {
 /// (a `world` target).
 #[derive(Clone, Debug)]
 pub(crate) enum Outbound {
+    /// Bounds announcements are ordered with DM output. The map grid is sent
+    /// later, once the VM finishes the slice.
+    ClientBounds { client: u32, view: (u16, u16), world: (u16, u16) },
+    WorldBounds { width: u16, height: u16 },
     /// `target << text` (0x03/0x04) aimed at a client.
     Output { clients: Vec<u32>, text: String, control: Option<String> },
     /// `target << output(text, control)` (WinOutput, 0x10b).

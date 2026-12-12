@@ -5,6 +5,16 @@ use std::collections::{BinaryHeap, HashMap};
 type Coords = (i32, i32, i32);
 
 impl Vm<'_> {
+    fn note_world_resize(&self, width: i32, height: i32) {
+        if self.world.journal_enabled.get() {
+            self.outbound.borrow_mut().push(Outbound::WorldBounds {
+                width: width.clamp(0, i32::from(u16::MAX)) as u16,
+                height: height.clamp(0, i32::from(u16::MAX)) as u16,
+            });
+        }
+        self.world.note_mutation(MapMutation::WorldResized);
+    }
+
     pub(crate) fn turf_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         let grid = self.world.grid.borrow();
         let (w, h, d) = grid.dimensions;
@@ -67,7 +77,7 @@ impl Vm<'_> {
             for id in removed.into_iter().filter(|&id| id != u32::MAX) {
                 self.delete_movable(f, id);
             }
-            f.world.note_mutation(MapMutation::WorldResized);
+            self.note_world_resize(width, height);
             return Ok(());
         }
 
@@ -111,7 +121,7 @@ impl Vm<'_> {
             set_loc(f, id, Val::object(area));
         }
         self.boot_progress("z_allocated", true, None);
-        f.world.note_mutation(MapMutation::WorldResized);
+        self.note_world_resize(width, height);
         let initialize = |class, id| -> Result<(), String> {
             let obj = Val::object(id);
             self.run_initializers(class, obj, depth, Some(f))?;
@@ -229,7 +239,7 @@ impl Vm<'_> {
             self.delete_movable(f, turf);
         }
         self.world.set(id, value);
-        f.world.note_mutation(MapMutation::WorldResized);
+        self.note_world_resize(new_w, new_h);
         let initialize = |class, id| -> Result<(), String> {
             let obj = Val::object(id);
             self.run_initializers(class, obj, depth, Some(f))?;

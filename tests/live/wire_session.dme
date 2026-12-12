@@ -26,5 +26,22 @@
 		sleep(3)
 		screen -= panel
 		sleep(3)
+		src << "WIRE: shrink"
+		sleep(3)
+		world.maxx = 21
+		sleep(3)
+		src << "WIRE: grow_x"
+		sleep(3)
+		world.maxx = 28
+		sleep(3)
+		src << "WIRE: grow_xy"
+		sleep(3)
+		world.maxx = 34
+		world.maxy = 34
+		sleep(3)
+		src << "WIRE: grow_z"
+		sleep(3)
+		world.maxz = 2
+		sleep(3)
 		src << "WIRE: end"
 		world.log << "WIRE: finished"

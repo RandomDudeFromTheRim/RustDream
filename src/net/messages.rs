@@ -25,6 +25,8 @@ pub const S2C_CELL_REFRESH: u16 = 0x00f1;
 pub const S2C_VIS_REFRESH: u16 = 0x00d8;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
 pub const S2C_MAPGRID: u16 = 0x0061;
+/// Replace the contents of the existing map cache after a world dimension change.
+pub const S2C_MAPGRID_RESIZE: u16 = 0x0012;
 /// Incremental map refresh: the `0x0061` header and RLE, over only the cells of
 /// the new cache footprint outside the previous one (Fugue `g2_mapview.cpp`).
 pub const S2C_MAPGRID_DELTA: u16 = 0x0014;

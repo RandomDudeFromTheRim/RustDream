@@ -6,18 +6,27 @@ The hidden-client wire comparison runs a fixture twice on DreamDaemon and
 once on RustDream. It compares decoded output by script phase, with full
 message-type counts for investigation. The nested image fixture matches both
 stock captures for overlay and underlay trees and numeric pointers. The
-separate HUD and resize fixture still reports ordering differences.
+HUD and resize fixture now matches both stock runs for decoded HUD changes,
+unchanged-viewport shrink (`0x0012`), shrink with a viewport change (`0x0061`),
+and X, combined X/Y, and Z growth. The growth check also compares the order
+of bounds, targeted cell refreshes and ready frames, and the refreshed cell
+IDs. The comparison does not require byte-identical low-level frame counts.
 
 The release differential suite has **2739 PASS, 0 FAIL, 63 N/A**. New checks
 cover mixed-list insertions, global regex cursor edits, invalid alist deletion,
 and results consumed on the operand stack or released across sleep and spawn.
-The map-shrink alist-key case remains open. DreamDaemon can expose two null
-keys after shrinking a level, while RustDream removes the expired turf key.
+The map-shrink alist-key fix now matches the stock handling of deallocated
+turf keys without changing circular search topology. All 45 checks in the
+focused associative-list and shrink probes passed on the updated release.
 
 The mixed-list insert benchmark fell from 100.77 ms to 15.20 ms (five paired
 release runs, same 12,000-key workload). Compiled icon ordinals and targeted
 connection lookups also have indexes. The mixed-list benchmark does not
-measure their effect on a connected round.
+measure their effect on a connected round. HUD refreshes reuse unchanged members,
+and client visibility checks use a spatial index instead of scanning all turf
+holders. Windows native fault capture preserves the original process exception
+and logs runtime context. The updated Windows release suite passed 464 tests
+with four ignored, including focused HUD reuse, visibility and fault tests.
 
 The guarded headless station boot reached Master initialization at tick 1616
 in 173.7 seconds. Its single logged runtime was a game startup shell call

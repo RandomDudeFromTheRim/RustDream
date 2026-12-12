@@ -695,6 +695,9 @@ struct Client {
     /// forces the next refresh to build (also after a build that missed a
     /// run-time icon ordinal).
     hud_fingerprint: Option<u64>,
+    hud_member_digests: HashMap<u32, u64>,
+    hud_digest_scratch: Vec<(u32, u64)>,
+    hud_pixels: HashMap<u32, [i16; 4]>,
     keepalive: u16,
     last_keepalive: Instant,
     /// Wall time of the most recent socket read for this connection.
@@ -707,8 +710,9 @@ struct Client {
     /// The view the server last serialized to this connection, so a desired
     /// view that has not actually been sent is still delivered.
     view_sent: Option<ClientView>,
+    resize_grid_from: Option<ResizeView>,
     // Map snapshot resets do not erase the dimensions already announced to the peer.
-    bounds_sent: Option<[u8; 20]>,
+    bounds_sent: Option<[u8; 24]>,
     view: Option<ClientView>,
     /// Map records this connection holds, by table and ref, with what it was
     /// last told about each. Deltas compare against this; it is also the set of
@@ -803,6 +807,13 @@ struct Held {
     pixel: [i16; 4],
 }
 
+struct ResizeView {
+    view: ClientView,
+    old_xy: (u16, u16),
+    old_cache: (u16, u16, u16, u16, u16),
+    growth: bool,
+}
+
 impl Held {
     fn of(o: &WireObject) -> Self {
         Self {
@@ -870,6 +881,9 @@ impl Client {
             hud: None,
             hud_sent: false,
             hud_fingerprint: None,
+            hud_member_digests: HashMap::new(),
+            hud_digest_scratch: Vec::new(),
+            hud_pixels: HashMap::new(),
             keepalive: 0,
             last_keepalive: Instant::now(),
             last_input_at: Instant::now(),
@@ -879,6 +893,7 @@ impl Client {
             player_z: 0,
             player_dir: world::DIR_SOUTH,
             view_sent: None,
+            resize_grid_from: None,
             bounds_sent: None,
             view: None,
             held: HashMap::new(),
@@ -959,7 +974,7 @@ impl Client {
             } else {
                 self.queue_output(&frame);
                 if typ == 0x003e && !self.output_overflow {
-                    self.bounds_sent = plain.get(4..24).and_then(|words| words.try_into().ok());
+                    self.bounds_sent = plain.try_into().ok();
                 }
             }
         }
@@ -1223,6 +1238,7 @@ impl Client {
 
     /// Forget every record this connection holds (a world resend).
     fn reset_records(&mut self) {
+        self.resize_grid_from = None;
         self.held.clear();
         self.held_by_object.clear();
         self.image_children.clear();
@@ -1359,6 +1375,84 @@ impl Client {
         self.send_frames(WireWorld::object_frames(&refs));
     }
 
+    fn sync_screen_pixels(&mut self, vm: &Vm<'_>, unchanged: &HashSet<u32>) {
+        let Some(hud) = &self.hud else { return };
+        let mut updates = Vec::new();
+        let mut pixels = HashMap::new();
+        for placement in &hud.placements {
+            if !matches!(placement.kind, 2 | 3) {
+                continue;
+            }
+            let id = placement.object_id;
+            let old = self.hud_pixels.get(&id).copied().unwrap_or([0; 4]);
+            let pixel = if unchanged.contains(&id) { old } else { super::wire::pixel_offsets(vm, id) };
+            if pixel != [0; 4] {
+                pixels.insert(id, pixel);
+            }
+            if self.sent_refresh && pixel != old {
+                let table = Table::for_wire_kind(placement.kind);
+                if let Some(held) = self.held.get_mut(&(table, placement.ref_id))
+                    && held.object == id
+                {
+                    if held.pixel == pixel {
+                        continue;
+                    }
+                    held.pixel = pixel;
+                }
+                updates.push((table, placement.ref_id, placement.key, pixel));
+            }
+        }
+        self.hud_pixels = pixels;
+        if !updates.is_empty() {
+            self.send_frames(WireWorld::screen_pixel_frames(&updates));
+        }
+    }
+
+    fn sync_grown_cache(&mut self, world: &WireWorld, resize: &ResizeView, viewport: Viewport) {
+        let (x, y, z) = (self.player_x, self.player_y, self.player_z);
+        let (ox, oy, w, h) = world.cache_rect(x, y, viewport);
+        let (old_x, old_y, old_z, old_w, old_h) = resize.old_cache;
+        let (old_width, old_height) = resize.old_xy;
+        let end_x = ox.saturating_add(w).min(world.width);
+        let end_y = oy.saturating_add(h).min(world.height);
+        let old_end_x = old_x.saturating_add(old_w).min(old_width);
+        let old_end_y = old_y.saturating_add(old_h).min(old_height);
+        if (ox, oy, end_x, end_y, z) != (old_x, old_y, old_end_x, old_end_y, old_z) {
+            let mut cells = Vec::new();
+            let mut areas = Vec::new();
+            for cy in oy..end_y {
+                for cx in ox..end_x {
+                    if z == old_z && (old_x..old_end_x).contains(&cx) && (old_y..old_end_y).contains(&cy) {
+                        continue;
+                    }
+                    let cell = (u32::from(z) * u32::from(world.height) + u32::from(cy))
+                        * u32::from(world.width) + u32::from(cx);
+                    let appid = world.turf_appid(cx, cy, z);
+                    let area = world.turf_area_index.get(cell as usize).copied().unwrap_or(0xffff);
+                    self.ensure_appid(world, appid);
+                    if area != 0xffff && self.areas_bound.insert(area)
+                        && let Some(&(_, appid)) = world.area_appids.iter().find(|&&(id, _)| id == area)
+                    {
+                        self.ensure_appid(world, appid);
+                        areas.push((area, appid));
+                    }
+                    cells.push((cell, appid, area));
+                }
+            }
+            if !cells.is_empty() || !areas.is_empty() {
+                for body in WireWorld::cell_refresh_bodies(&cells, &areas) {
+                    self.send(S2C_CELL_REFRESH, &body);
+                }
+            }
+            self.cache = Some((ox, oy, z, w, h));
+            self.cache_centre = Some((x, y, z));
+            self.sync_objects(world, None);
+            self.vis_full = true;
+        }
+        // The map journal's vis pass has already drained for this resize.
+        self.send(S2C_CLIENT_READY, &[]);
+    }
+
     /// Publish a visual change on an atom that is visible only because a
     /// `client.images` image named it as a `vis_contents` child. Such an atom has
     /// no `world.objects` record, so `sync_objects` never reaches it; TG's radial
@@ -1446,14 +1540,18 @@ impl Client {
     }
 
     fn reachable_vis(&self, world: &WireWorld, state: &VisState) -> HashSet<u32> {
-        let mut pending: Vec<u32> = state.holders.iter().filter_map(|(&id, holder)| {
-            let visible = match holder.place {
-                VisPlace::Turf(x, y, z) => self.caches_cell(x, y, z),
-                VisPlace::Movable(object) => self.vis_root(world, object),
-                _ => false,
-            };
-            visible.then_some(id)
-        }).collect();
+        let mut pending = Vec::new();
+        self.for_each_candidate_vis_holder(state, |id| {
+            if let Some(holder) = state.holders.get(&id)
+                && match holder.place {
+                    VisPlace::Turf(x, y, z) => self.caches_cell(x, y, z),
+                    VisPlace::Movable(object) => self.vis_root(world, object),
+                    VisPlace::Other => false,
+                }
+            {
+                pending.push(id);
+            }
+        });
         let mut visited = HashSet::new();
         let mut required = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -1468,6 +1566,40 @@ impl Client {
             }
         }
         required
+    }
+
+    fn for_each_candidate_vis_holder(&self, state: &VisState, mut visit: impl FnMut(u32)) {
+        if let Some((x, y, z, width, height)) = self.cache
+            && width != 0 && height != 0
+        {
+            let xs = x / VIS_CHUNK..=x.saturating_add(width - 1) / VIS_CHUNK;
+            let ys = y / VIS_CHUNK..=y.saturating_add(height - 1) / VIS_CHUNK;
+            if xs.len() * ys.len() <= state.turfs_by_chunk.len() {
+                for cy in ys {
+                    for cx in xs.clone() {
+                        if let Some(ids) = state.turfs_by_chunk.get(&(cx, cy, z)) {
+                            ids.iter().copied().for_each(&mut visit);
+                        }
+                    }
+                }
+            } else {
+                for (&(cx, cy, cz), ids) in &state.turfs_by_chunk {
+                    if cz == z && xs.contains(&cx) && ys.contains(&cy) {
+                        ids.iter().copied().for_each(&mut visit);
+                    }
+                }
+            }
+        }
+        let hud = self.hud.as_ref().map_or(&[][..], |hud| hud.placements.as_slice());
+        if state.movable_holders.len() <= self.held_by_object.len() + hud.len() + 1 {
+            state.movable_holders.iter().copied().for_each(visit);
+        } else {
+            self.held_by_object.keys().copied()
+                .chain(self.self_mob)
+                .chain(hud.iter().map(|p| p.object_id))
+                .filter(|id| state.movable_holders.contains(id))
+                .for_each(visit);
+        }
     }
 
     /// The `0x00d8` records this connection needs now, in holder order, and how many
@@ -1486,9 +1618,21 @@ impl Client {
         let full = std::mem::take(&mut self.vis_full) || cache_moved;
         let touched = std::mem::take(&mut self.vis_touched);
         let ids: BTreeSet<u32> = if full {
-            state.holders.keys().chain(self.vis_sent.keys()).copied().collect()
+            let mut ids = BTreeSet::new();
+            self.for_each_candidate_vis_holder(state, |id| { ids.insert(id); });
+            ids.extend(self.vis_sent.keys().copied());
+            ids
         } else {
-            let mut ids: BTreeSet<u32> = state.changed.iter().copied().collect();
+            let mut ids: BTreeSet<u32> = if state.changed.len() <= 64 {
+                state.changed.iter().copied().collect()
+            } else {
+                let mut selected = BTreeSet::new();
+                self.for_each_candidate_vis_holder(state, |id| {
+                    if state.changed.contains(&id) { selected.insert(id); }
+                });
+                selected.extend(self.vis_sent.keys().filter(|id| state.changed.contains(id)).copied());
+                selected
+            };
             for &object in &touched {
                 ids.insert(object);
                 if let Some(holders) = state.by_item.get(&object) {
@@ -1875,15 +2019,29 @@ struct VisState {
     holders: std::collections::BTreeMap<u32, VisHolder>,
     /// Movable item -> the holders that name it.
     by_item: HashMap<u32, Vec<u32>>,
+    turfs_by_chunk: HashMap<(u16, u16, u16), Vec<u32>>,
     /// Holders that changed (emptied and deleted ones included) in this flush.
-    changed: Vec<u32>,
+    changed: HashSet<u32>,
+    movable_holders: HashSet<u32>,
 }
+
+const VIS_CHUNK: u16 = 16;
 
 impl VisState {
     /// Record `holder`'s new contents; `None` (or an empty list) drops it.
     fn set(&mut self, id: u32, holder: Option<VisHolder>) {
         let holder = holder.filter(|h| !h.items.is_empty());
         if let Some(old) = self.holders.remove(&id) {
+            self.movable_holders.remove(&id);
+            if let VisPlace::Turf(x, y, z) = old.place {
+                let chunk = (x / VIS_CHUNK, y / VIS_CHUNK, z);
+                if let Some(ids) = self.turfs_by_chunk.get_mut(&chunk) {
+                    ids.retain(|&member| member != id);
+                    if ids.is_empty() {
+                        self.turfs_by_chunk.remove(&chunk);
+                    }
+                }
+            }
             for entry in old.items {
                 if let VisEntry::Movable(item) = entry
                     && let Some(list) = self.by_item.get_mut(&item)
@@ -1896,6 +2054,11 @@ impl VisState {
             }
         }
         if let Some(holder) = holder {
+            if let VisPlace::Turf(x, y, z) = holder.place {
+                self.turfs_by_chunk.entry((x / VIS_CHUNK, y / VIS_CHUNK, z)).or_default().push(id);
+            } else if matches!(holder.place, VisPlace::Movable(_)) {
+                self.movable_holders.insert(id);
+            }
             for entry in &holder.items {
                 if let VisEntry::Movable(item) = *entry {
                     let list = self.by_item.entry(item).or_default();
@@ -1906,7 +2069,7 @@ impl VisState {
             }
             self.holders.insert(id, holder);
         }
-        self.changed.push(id);
+        self.changed.insert(id);
     }
 }
 
@@ -2606,7 +2769,12 @@ impl Server {
         let mut changed = vm.take_vis_dirty();
         if !self.vis_scanned {
             self.vis_scanned = true;
+            // A resized stride can change flat turf references in any holder,
+            // even when the DM vis_contents list itself has not changed.
+            changed.extend(self.vis.holders.keys().copied());
             changed.extend(vm.vis_holders());
+            changed.sort_unstable();
+            changed.dedup();
         }
         self.vis.changed.clear();
         for holder in changed {
@@ -2733,6 +2901,8 @@ impl Server {
             client.identity_mob = None;
             client.identity_appid = None;
             client.identity_body = None;
+            client.hud_fingerprint = None;
+            client.hud_member_digests.clear();
         }
         self.world = Some(world);
     }
@@ -3189,7 +3359,7 @@ impl Server {
         // Rebuilding walks every screen atom and its overlays; skip it while
         // nothing the snapshot is built from changed.
         let timing = crate::net::trace("hud").then(Instant::now);
-        let fingerprint = super::wire::hud_fingerprint(vm, client_id);
+        let fingerprint = super::wire::hud_fingerprint(vm, client_id, &mut self.clients[idx].hud_digest_scratch);
         let fingerprinted = timing.map(|t| t.elapsed());
         if self.clients[idx].hud.is_some() && fingerprint.is_some()
             && self.clients[idx].hud_fingerprint == fingerprint
@@ -3200,24 +3370,33 @@ impl Server {
             return true;
         }
         let previous = self.clients[idx].hud.as_ref();
+        let unchanged: HashSet<_> = self.clients[idx].hud_digest_scratch.iter()
+            .filter(|(object, digest)| self.clients[idx].hud_member_digests.get(object) == Some(digest))
+            .map(|&(object, _)| object).collect();
         let missed = vm.icon_store.missed_ordinals();
         let built = Instant::now();
-        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous);
+        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous, &unchanged);
         self.clients[idx].vis_full = true;
         if let Some(spent) = fingerprinted {
             hud_timing(spent, Some(built.elapsed()));
         }
         hud_detail_trace(vm, connection, client_id, &hud);
-        self.clients[idx].hud_fingerprint = fingerprint
-            .filter(|_| vm.icon_store.missed_ordinals() == missed);
         for id in recycled {
             self.invalidate_appid(id);
         }
-        if self.clients[idx].hud.is_none() {
+        let updated = if self.clients[idx].hud.is_none() {
             self.set_client_hud(connection, hud)
         } else {
             self.update_client_hud(connection, hud)
+        };
+        let client = &mut self.clients[idx];
+        client.sync_screen_pixels(vm, &unchanged);
+        client.hud_fingerprint = fingerprint.filter(|_| updated && vm.icon_store.missed_ordinals() == missed);
+        client.hud_member_digests.clear();
+        if client.hud_fingerprint.is_some() {
+            client.hud_member_digests.extend(client.hud_digest_scratch.iter().copied());
         }
+        updated
     }
 
     /// Replay the VM's `client.images` changes since the last call as
@@ -3637,6 +3816,8 @@ impl Server {
             return false;
         };
         client.anim_pending.extend(hud.placements.iter().map(|p| p.object_id));
+        client.hud_fingerprint = None;
+        client.hud_member_digests.clear();
         client.hud = Some(hud);
         client.vis_full = true;
         true
@@ -3680,6 +3861,8 @@ impl Server {
         let Some(idx) = self.connection_slot(connection) else {
             return false;
         };
+        self.clients[idx].hud_fingerprint = None;
+        self.clients[idx].hud_member_digests.clear();
         self.reserve_hud_appids(&hud);
         // The first batch belongs in the world burst, which sends it as op 2
         // exactly once. A tick refresh can regenerate the HUD before that
@@ -3816,10 +3999,19 @@ impl Server {
         self.bind_self_mob(idx, target.mob);
         self.clients[idx].note_self_change(target.mob, target.eye, target.mob_mapped);
         // An eye in nullspace keeps the last view; there is no turf to centre on.
-        let Some((x, y, z)) = target.pos else { return false };
+        let Some((x, y, z)) = target.pos else {
+            self.clients[idx].resize_grid_from = None;
+            return false;
+        };
         let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
         let Some(world) = self.world.as_ref() else { return false };
         let c = &mut self.clients[idx];
+        let resize = c.resize_grid_from.take().filter(|pending| {
+            let sent = &pending.view;
+            (sent.x, sent.y, sent.z) == (x, y, z)
+                && sent.mob == target.mob && sent.eye == target.eye
+                && sent.viewport() == viewport
+        });
         let dir = target.dir;
         let prev_position = (c.player_x, c.player_y);
         c.player_x = x;
@@ -3840,11 +4032,19 @@ impl Server {
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
         view.dir = dir;
         view.set_viewport(viewport);
-        // World dimensions are announced independently by apply_world_resize.
-        let bounds_changed = c.bounds_sent != Some(WireWorld::bounds_view_words(true, viewport));
+        let bounds_changed = c.bounds_sent != Some(WireWorld::bounds_bytes((world.width, world.height), true, viewport));
         if !c.sent_refresh {
             return true;
         }
+        if let Some(resize) = &resize
+            && resize.growth && resize.view == *view && !bounds_changed
+        {
+            let sent = view.clone();
+            c.sync_grown_cache(world, resize, viewport);
+            c.view_sent = Some(sent);
+            return true;
+        }
+        let resize_in_place = resize.is_some_and(|pending| !pending.growth);
         // A turn in place is not a viewport change. Matching DD, the new
         // facing goes out as a small `0x0007` self record; the map cache and
         // grids a real recentre needs would only add a visible refresh pause.
@@ -3921,14 +4121,19 @@ impl Server {
         if bounds_changed {
             c.send(0x003e, &world.bounds_body_with(true, viewport));
         }
-        c.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, viewport));
+        let grid = if resize_in_place { S2C_MAPGRID_RESIZE } else { S2C_MAPGRID };
+        c.send(grid, &world.map_grid_body_with(x, y, z, viewport));
         let mut bound = std::mem::take(&mut c.areas_bound);
         c.send(S2C_TURFGRID, &world.turf_grid_body_bound(x, y, z, viewport, &mut bound));
         c.areas_bound = bound;
         let (ox, oy, w, h) = world.cache_rect(x, y, viewport);
         c.cache = Some((ox, oy, z, w, h));
         c.cache_centre = Some((x, y, z));
+        let before_objects = c.out.len();
         c.sync_objects(world, None);
+        if resize_in_place && before_objects == c.out.len() {
+            c.send(S2C_INVIEW, &EMPTY_TABLE_BODY);
+        }
         c.send_view_origin(world, x, y, viewport);
         let delta = c.take_vision(&eye, Some(prev_position));
         let self_appid = c.self_appearance_appid(self.world.as_ref(), target.mob, dir);
@@ -4209,11 +4414,40 @@ impl Server {
         }
     }
 
+    pub(crate) fn announce_client_bounds(&mut self, target: u32, view: (u16, u16), dimensions: (u16, u16)) {
+        let Some(world) = self.world.as_ref() else { return };
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(target) && c.sent_refresh) else { return };
+        let viewport = if view.0 > 0 && view.1 > 0 {
+            Viewport::from_view(view.0, view.1)
+        } else {
+            c.viewport_in(world)
+        };
+        if let Some(view) = &mut c.view {
+            view.set_viewport(viewport);
+        }
+        c.view_sent = None;
+        c.resize_grid_from = None;
+        c.send(0x003e, &WireWorld::bounds_bytes(dimensions, true, viewport));
+    }
+
+    pub(crate) fn announce_world_bounds(&mut self, dimensions: (u16, u16)) {
+        let Some(world) = self.world.as_ref() else { return };
+        for c in &mut self.clients {
+            if c.sent_refresh {
+                let viewport = c.viewport_in(world);
+                c.send(0x003e, &WireWorld::bounds_bytes(dimensions, true, viewport));
+            }
+        }
+    }
+
     fn apply_world_resize(&mut self, vm: &Vm<'_>) {
         let Some(world) = self.world.as_mut() else { return };
+        let previous = (world.width, world.height, world.depth);
         if !world.resize_from_vm(vm) {
             return;
         }
+        let growth = world.width >= previous.0 && world.height >= previous.1 && world.depth >= previous.2;
+        self.vis_scanned = false;
         for client in &mut self.clients {
             if !client.sent_refresh {
                 continue;
@@ -4221,10 +4455,16 @@ impl Server {
             // Keep the runtime-negotiated viewport: a full snapshot resize must
             // not put the DMB's compile-time view dimensions back on the wire.
             let viewport = client.viewport_in(world);
-            client.send(0x003e, &world.bounds_body_with(true, viewport));
+            let bounds = WireWorld::bounds_bytes((world.width, world.height), true, viewport);
+            if client.bounds_sent != Some(bounds) {
+                client.send(0x003e, &bounds);
+            }
             // The map cache origin depends on world dimensions, so an already
             // connected client cannot reuse its last viewport refresh.
-            client.view_sent = None;
+            client.resize_grid_from = client.view_sent.take().zip(client.cache).map(|(view, old_cache)| {
+                ResizeView { view, old_xy: (previous.0, previous.1), old_cache, growth }
+            });
+            client.vis_full = true;
         }
         if crate::net::trace("map") {
             eprintln!("[map] world resized");
@@ -6063,7 +6303,7 @@ impl Server {
         // their sentinel-position inview records share the first 0x0008 frame.
         let hud_objects: Vec<WireObject> = c.hud.as_ref()
             .map(|hud| hud.placements.iter().map(|p| WireObject {
-                pixel: [0; 4],
+                pixel: c.hud_pixels.get(&p.object_id).copied().unwrap_or([0; 4]),
                 object_id: p.object_id,
                 reference: p.ref_id,
                 key: p.key,
@@ -7864,6 +8104,39 @@ mod tests {
         state.set(51, None);
         let (out, _) = c.vis_records(&state, &appid);
         assert_eq!(out, vec![VisRecord::Turf { x: 8, y: 8, z: 0, appid: 0xffff, items: Vec::new() }]);
+    }
+
+    #[test]
+    fn visibility_work_is_scoped_to_each_client_footprint() {
+        let mut state = VisState::default();
+        let child = 50_000;
+        for z in 0..8 {
+            for x in 0..128 {
+                for y in 0..16 {
+                    let id = u32::from(z) * 2048 + u32::from(x) * 16 + u32::from(y);
+                    state.set(id, Some(VisHolder {
+                        place: VisPlace::Turf(x, y, z),
+                        items: vec![VisEntry::Movable(child)],
+                    }));
+                }
+            }
+        }
+        state.set(child, Some(vis_movable_holder(child, &[child + 1])));
+        let (mut client, _peer) = loopback_client();
+        client.hold(Table::Obj, &vis_obj(child, 2, 1));
+        client.hold(Table::Obj, &vis_obj(child + 1, 3, 1));
+        let world = crate::net::wire::capture_world_for_tests();
+        let mut checked = 0;
+        for view in 0..60 {
+            client.cache = Some(((view % 8) * 16, 0, view / 8, 8, 8));
+            client.for_each_candidate_vis_holder(&state, |_| checked += 1);
+            assert_eq!(client.reachable_vis(&world, &state), HashSet::from([child, child + 1]));
+            let (records, _) = client.vis_records(&state, &|_, _, _| 7);
+            let turfs = records.iter().filter(|record| matches!(record, super::super::vis::VisRecord::Turf { .. }));
+            assert_eq!(turfs.count(), 64);
+        }
+        assert_eq!(checked, 60 * (16 * 16 + 1));
+        assert_eq!(state.holders.len(), 16_385);
     }
 
     #[test]

@@ -63,15 +63,31 @@ def hud_operations(body):
         if op == 1:
             position, count = struct.unpack_from("<IH", body, at)
             at += 6
-            yield ("remove", position, count)
+            yield ("remove", position, count, None)
         elif op in (2, 3):
-            kind, _, _, look = struct.unpack_from("<BIHI", body, at)
+            kind, reference, key, look = struct.unpack_from("<BIHI", body, at)
             at += 11
-            yield ("add" if op == 2 else "change", kind, look)
+            yield ("add" if op == 2 else "change", kind, look, (reference, key))
         else:
             raise ValueError(f"unknown HUD op {op}")
         if end != at:
             raise ValueError(f"HUD op {op} ends at {end}, decoded through {at}")
+
+
+def inview_pixels(body):
+    reader = Reader(body)
+    flags = reader.num("B")
+    for mask in (2, 4):
+        if flags & mask:
+            reader.num("H")
+    # new, position, bind, direction and appearance. Every record has
+    # a four-byte reference and two-byte incarnation key.
+    for size in (6, 12, 10, 7, 10):
+        count = reader.num("B")
+        reader.at += count * size
+    for _ in range(reader.num("B")):
+        identity = reader.num("I"), reader.num("H")
+        yield identity, tuple(reader.num("h") for _ in range(4))
 
 
 def phases(capture):
@@ -80,6 +96,8 @@ def phases(capture):
     looks = {}
     manifest = []
     wire_counts = Counter()
+    hud_slots = []
+    hud_pixels = {}
     for kind, body in live.s2c_frames(capture, strict=True):
         wire_counts[f"{kind:04x}"] += 1
         if kind == 0x26:
@@ -104,10 +122,28 @@ def phases(capture):
             if end != len(body):
                 raise ValueError("partial map grid")
             events.append((f"grid-{kind:04x}", struct.unpack_from("<3H", body), cells))
+        elif active.startswith("grow_") and kind == 0xF1:
+            count, = struct.unpack_from("<H", body)
+            cells = struct.unpack_from(f"<{count}I", body, 2)
+            events.append(("growth-00f1", tuple(sorted(cells))))
+        elif active.startswith("grow_") and kind == 0xCD:
+            events.append(("growth-00cd",))
         elif kind == 0x76:
-            for op, first, second in hud_operations(body):
+            for op, first, second, identity in hud_operations(body):
                 events.append(("hud", op, first,
                                second if op == "remove" else picture(second, looks)))
+                if op == "remove":
+                    for removed, _ in hud_slots[first:first + second]:
+                        hud_pixels.pop(removed, None)
+                    del hud_slots[first:first + second]
+                elif first == 2 and op == "add":
+                    hud_slots.append((identity, looks[second][0]))
+        elif kind == 0x08 and hud_slots:
+            for identity, pixel in inview_pixels(body):
+                position = next((name for ref, name in hud_slots if ref == identity), None)
+                if position is not None and pixel != hud_pixels.get(identity, (0,) * 4):
+                    events.append(("hud-pixel", position, pixel))
+                    hud_pixels[identity] = pixel
         elif kind in (0x33, 0x35):
             _, look, loc_kind = struct.unpack_from("<IIB", body)
             events.append(("image", kind, loc_kind, picture(look, looks)))

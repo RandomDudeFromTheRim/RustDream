@@ -745,6 +745,20 @@ impl<'a> Vm<'a> {
         std::mem::take(&mut *self.outbound.borrow_mut())
     }
 
+    /// Bounds changes and earlier output precede the map pass they trigger.
+    pub(crate) fn take_outbound_through_bounds(&self) -> Vec<Outbound> {
+        let mut outbound = self.outbound.borrow_mut();
+        let Some(last) = outbound.iter().rposition(|message| matches!(
+            message, Outbound::ClientBounds { .. } | Outbound::WorldBounds { .. }
+        )) else {
+            return Vec::new();
+        };
+        let messages: Vec<_> = outbound.drain(..=last).collect();
+        let prompts = messages.iter().filter(|message| matches!(message, Outbound::InputPrompt { .. })).count();
+        self.world.outbound_input_prompts.set(self.world.outbound_input_prompts.get() - prompts);
+        messages
+    }
+
     /// Queue an appearance refresh after a DM `verbs` list mutation.
     pub(crate) fn mark_verbs_dirty(&self, object: u32) {
         let mut updates = self.verb_updates.borrow_mut();
