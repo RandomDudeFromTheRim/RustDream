@@ -19,10 +19,12 @@ from check_view_bounds import capture_session
 
 
 def read_looks(capture):
-    manifest, looks = [], {}
+    manifest, looks, paths = [], {}, None
     for kind, body in live.s2c_frames(capture, strict=True):
         if kind == 0x0E:
             manifest.extend(struct.iter_unpack("<IB", body))
+        if kind == 0x27 and body.startswith(b"FILE ICON paths: "):
+            paths = body.removeprefix(b"FILE ICON paths: ").rstrip(b"\0\n").decode("utf-8").split("|")
         if kind != 0x26:
             continue
         r = Reader(body)
@@ -36,7 +38,7 @@ def read_looks(capture):
         looks[name.removeprefix("file icon ")] = (
             state, manifest[ordinal] if ordinal < len(manifest) else None,
         )
-    return looks
+    return looks, paths
 
 
 def main():
@@ -54,12 +56,13 @@ def main():
         live.winproc.run([str(byond / "dm.exe"), str(work / "file_icon.dme")],
                          capture_output=True, check=True)
         # Keep this asset out of the DMB/RSC; only the loose-file path can find it.
-        shutil.copyfile(here.parent / "probes_diff/iconproc/dirs.dmi", work / "loose.dmi")
+        (work / "icons").mkdir()
+        shutil.copyfile(here.parent / "probes_diff/iconproc/dirs.dmi", work / "icons/loose.dmi")
         results = []
         for engine in ("dd", "ours"):
             capture = capture_session(engine, work / "file_icon.dmb", work, args.build,
                                       finished="FILE ICON: finished")
-            looks = read_looks(capture)
+            looks, paths = read_looks(capture)
             expected_states = {"control": "right_leg", "preloader": "right_leg",
                                "loose direct": "d", "loose preloader": "e"}
             assert {name: state for name, (state, _) in looks.items()} == expected_states, looks
@@ -67,8 +70,10 @@ def main():
             assert looks["control"] == looks["preloader"], looks
             assert looks["loose direct"][1] == looks["loose preloader"][1], looks
             assert looks["loose direct"][1] != looks["control"][1], looks
-            print(f"{engine}: {looks}", flush=True)
-            results.append(looks)
+            print(f"{engine}: {looks}, paths={paths}", flush=True)
+            loose = str(work / "icons/loose.dmi")
+            assert paths == ["compiled.dmi", loose, loose], paths
+            results.append((looks, paths))
         assert results[0] == results[1], results
     print("PASS: file-backed icons reused the compiled resource or declared the loose DMI")
 
