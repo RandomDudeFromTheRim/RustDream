@@ -4,6 +4,9 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(windows)]
+mod windows;
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -14,12 +17,18 @@ thread_local! {
 pub(crate) fn install() {
     let Some(path) = std::env::var_os("RUSTYOND_CRASH_LOG") else { return };
     let file = match OpenOptions::new().append(true).create(true).open(&path) {
-        Ok(file) => Mutex::new(file),
+        Ok(file) => file,
         Err(error) => {
             eprintln!("[crash] cannot open {path:?}: {error}");
             return;
         }
     };
+    #[cfg(windows)]
+    match file.try_clone() {
+        Ok(handle) => windows::install(handle),
+        Err(error) => eprintln!("[crash] cannot duplicate log handle for native exceptions: {error}"),
+    }
+    let file = Mutex::new(file);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let current = std::thread::current();

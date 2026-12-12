@@ -88,7 +88,7 @@ Set to any value to enable unless noted.
 
 | Variable | Effect |
 |---|---|
-| `RUSTYOND_CRASH_LOG` | Path to a local Rust panic log. Records PID, thread, simulation tick, active DM procedure index when available, and panic details. Its parent directory must exist. Standard panic output still goes to stderr. Native library faults require an OS crash report or debugger. |
+| `RUSTYOND_CRASH_LOG` | Path to a local fault log. Rust panics include details, PID, thread, simulation tick and active DM procedure index when available. Windows also records unhandled native exceptions with their code, fault address, module and relative offset when available. The file's parent directory must exist. Standard panic output and OS exception handling are preserved. |
 | `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`), self (`[proself]`) and root-action (`[proaction]`) time, plus per-opcode time (`[profop]`, `[proftarget]`), with totals and percentages. Printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, and at the end of a headless run even when MC initialization times out. Roughly doubles run time. |
 | `RUSTYOND_PROFILE_PROCS` | Like `RUSTYOND_PROFILE` but skips the per-opcode timer: proc/action timing only, lower overhead. |
 | `RUSTYOND_PROFILE_OPS` | Adds the per-opcode timer when `RUSTYOND_PROFILE_PROCS` is set. |
