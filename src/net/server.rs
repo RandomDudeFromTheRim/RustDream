@@ -1757,6 +1757,7 @@ pub struct Server {
     config: Arc<ServerConfig>,
     admission: super::limits::Admission,
     clients: Vec<Client>,
+    connection_slots: HashMap<u64, usize>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
     world: Option<WireWorld>,
@@ -2510,7 +2511,7 @@ impl Server {
         Ok(Self {
             admission,
             resource_ordinals,
-            listener, config: Arc::new(config), clients: Vec::new(), world: None,
+            listener, config: Arc::new(config), clients: Vec::new(), connection_slots: HashMap::new(), world: None,
             verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
             moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
@@ -2532,6 +2533,21 @@ impl Server {
             animations: Default::default(),
             pending_latency: HashMap::new(),
         })
+    }
+
+    fn push_client(&mut self, client: Client) {
+        self.connection_slots.insert(client.conn_id, self.clients.len());
+        self.clients.push(client);
+    }
+
+    fn reindex_connections(&mut self) {
+        self.connection_slots.clear();
+        self.connection_slots.extend(self.clients.iter().enumerate().map(|(slot, c)| (c.conn_id, slot)));
+    }
+
+    fn connection_slot(&self, connection: u64) -> Option<usize> {
+        self.connection_slots.get(&connection).copied()
+            .filter(|&slot| self.clients.get(slot).is_some_and(|c| c.conn_id == connection))
     }
 
     pub(crate) fn notify_reboot(&mut self) {
@@ -2568,6 +2584,7 @@ impl Server {
 
     pub(crate) fn restore_recycled(&mut self, links: RecycledLinks) {
         self.clients = links.clients;
+        self.reindex_connections();
         for client in &mut self.clients {
             client.max_out_bytes = self.config.limits.max_out_bytes;
             client.output_room(0);
@@ -3012,7 +3029,7 @@ impl Server {
         appid: u32,
         body: &[u8],
     ) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.connection_slot(connection) else {
             return false;
         };
         self.bind_self_mob(idx, mob);
@@ -3095,7 +3112,7 @@ impl Server {
         mob: u32,
         body: Vec<u8>,
     ) -> Option<u32> {
-        let idx = self.clients.iter().position(|c| c.conn_id == connection)?;
+        let idx = self.connection_slot(connection)?;
         let (appid, body) = self.intern_identity_body(idx, body)?;
         self.set_player_identity(connection, mob, appid, &body);
         Some(appid)
@@ -3160,7 +3177,7 @@ impl Server {
         connection: u64,
         client_id: u32,
     ) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.connection_slot(connection) else {
             return false;
         };
         let Some(world) = self.world.as_mut() else { return false };
@@ -3427,7 +3444,7 @@ impl Server {
     fn send_image_frame(&mut self, pending: PendingImageFrame) {
         use super::images::{delete_body, Out, S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY};
         let Some(world) = self.world.as_ref() else { return };
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == pending.conn) else { return };
+        let Some(idx) = self.connection_slot(pending.conn) else { return };
         let client = &mut self.clients[idx];
         match pending.frame {
             Out::Create { image, flush } => {
@@ -3564,7 +3581,7 @@ impl Server {
     /// exactly as DD's end-of-tick map pass follows its immediate animate send.
     fn send_map_table_refresh(&mut self, conns: HashSet<u64>) {
         for conn in conns {
-            let Some(idx) = self.clients.iter().position(|c| c.conn_id == conn) else { continue };
+            let Some(idx) = self.connection_slot(conn) else { continue };
             let client = &mut self.clients[idx];
             if client.phase != Phase::Active || !client.sent_refresh {
                 continue;
@@ -3655,7 +3672,7 @@ impl Server {
     /// Send only what changed between the stored and new `client.screen`
     /// snapshot: updated appearances, then `0x0076` removals and adds.
     pub fn update_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.connection_slot(connection) else {
             return false;
         };
         self.reserve_hud_appids(&hud);
@@ -3787,7 +3804,7 @@ impl Server {
     /// updates the view, so this only sends a refresh when the mob, position,
     /// z or `client.view` changed underneath the client.
     pub fn resync_view(&mut self, vm: &Vm<'_>, connection: u64, target: ViewTarget) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.connection_slot(connection) else {
             return false;
         };
         self.sync_perspective(idx, target.eye_perspective);
@@ -3954,7 +3971,7 @@ impl Server {
 
     /// `bind_vm_mob` with the eye/vision values already read from the VM.
     fn bind_target(&mut self, connection: u64, target: ViewTarget, eye: Option<EyeState>) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.connection_slot(connection) else {
             return false;
         };
         self.sync_perspective(idx, target.eye_perspective);
@@ -4054,6 +4071,7 @@ impl Server {
         // client sees EOF, no message. (s2c 0x001e is the world-reboot frame,
         // which makes DreamSeeker reconnect.)
         let mut client = self.clients.remove(i);
+        self.reindex_connections();
         // A live identity owns one user count on its interned appid. Mirror the
         // socket-disconnect path so a DM kick does not pin the body forever.
         if let Some(world) = self.world.as_mut() {
@@ -5329,7 +5347,7 @@ impl Server {
                     let mut c = Client::new(s, addr, conn_id);
                     c.max_out_bytes = self.config.limits.max_out_bytes;
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
-                    self.clients.push(c);
+                    self.push_client(c);
                     self.note_connect(conn_id);
                     had_work = true;
                 }
@@ -5584,6 +5602,7 @@ impl Server {
             }
         }
 
+        let changed = !closed.is_empty();
         for i in removal_order(closed) {
             let c = self.clients.remove(i);
             if let Some(world) = self.world.as_mut() {
@@ -5603,6 +5622,9 @@ impl Server {
             self.pending_latency.remove(&c.conn_id);
             self.fail_world_import(c.conn_id);
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
+        }
+        if changed {
+            self.reindex_connections();
         }
 
         self.complete_pending_latency();
@@ -5952,7 +5974,7 @@ impl Server {
     /// sleeping TG `/client/New` overtake it, which left the client applying a
     /// 10 ms repaint interval before it knew the world's 50 ms tick.
     pub fn send_initial_timing(&mut self, connection: u64) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.connection_slot(connection) else {
             return false;
         };
         if self.clients[idx].timing_sent {
@@ -6245,7 +6267,7 @@ impl Server {
         mob: u32,
         dir: u8,
     ) {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.connection_slot(connection) else {
             return;
         };
         let client_id = self.clients[idx].vm_client;
@@ -6307,7 +6329,7 @@ impl Server {
 
     /// As `apply_moved_mob`, with wire coordinates already resolved.
     pub fn apply_moved_to(&mut self, connection: u64, mob: u32, (x, y, z): (u16, u16, u16), dir: u8) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.connection_slot(connection) else {
             return false;
         };
         // A move must not silently turn an eye on another atom back into the mob.
@@ -7389,7 +7411,7 @@ mod tests {
             ..ServerConfig::default()
         }).unwrap();
         let (client, _peer) = loopback_client();
-        server.clients.push(client);
+        server.push_client(client);
         let body = account_credential(b"ClaimedAccount", &[]);
         let frame = Frame::new(C2S_LOGIN, Vec::new());
         server.on_login(0, 7, frame, &body).unwrap();
@@ -7515,7 +7537,7 @@ mod tests {
         client.stream.set_nonblocking(true).unwrap();
         client.phase = Phase::Active;
         client.key = Some(123);
-        server.clients.push(client);
+        server.push_client(client);
         let mut file = ResourceFile::new("tone.wav", vec![1, 2, 3]);
         file.kind = 2;
         let ordinal = server.add_dynamic_resource(&file);
@@ -7923,6 +7945,27 @@ mod tests {
     }
 
     #[test]
+    fn connection_lookup_tracks_slot_changes_on_kick_and_reboot() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config.clone()).unwrap();
+        let (mut first, _first_peer) = loopback_client();
+        let (mut second, _second_peer) = loopback_client();
+        first.conn_id = 1;
+        first.vm_client = Some(42);
+        second.conn_id = 2;
+        server.push_client(first);
+        server.push_client(second);
+        assert_eq!(server.connection_slot(2), Some(1));
+        assert!(server.disconnect_vm_client(42));
+        assert_eq!(server.connection_slot(1), None);
+        assert_eq!(server.connection_slot(2), Some(0));
+        let links = server.into_recycled();
+        let mut replacement = Server::bind(config).unwrap();
+        replacement.restore_recycled(links);
+        assert_eq!(replacement.connection_slot(2), Some(0));
+    }
+
+    #[test]
     fn input_refs_resolve_only_what_the_client_holds() {
         let (mut c, _peer) = loopback_client();
         c.self_mob = Some(900);
@@ -7954,7 +7997,7 @@ mod tests {
         let (reference, _) = world.refs.ensure(Table::Obj, 903);
         server.set_world(world);
         let (c, _peer) = loopback_client();
-        server.clients.push(c);
+        server.push_client(c);
 
         // The client does not hold a map record for 903, but an atom-table poll
         // re-bound its ref. A verb that names it still needs the VM object.
@@ -7969,7 +8012,7 @@ mod tests {
         let mut server = Server::bind(config).unwrap();
         let (c, _peer) = loopback_client();
         let connection = c.conn_id;
-        server.clients.push(c);
+        server.push_client(c);
         server.clients[0].self_mob = Some(900);
         server.clients[0].self_rec = SelfRec { reference: 4, key: 7 };
 
@@ -8062,7 +8105,7 @@ mod tests {
             client.reader.feed(&packet[..split]);
             assert!(client.reader.next().unwrap().is_some());
             assert_eq!(client.reader.inner.buffered(), split);
-            server.clients.push(client);
+            server.push_client(client);
             server.notify_reboot();
             let links = server.into_recycled();
             let mut server = Server::with_listener(config, listener).unwrap();
@@ -9524,7 +9567,7 @@ mod tests {
         client.phase = Phase::Active;
         client.key = Some(123);
         client.max_out_bytes = 256;
-        server.clients.push(client);
+        server.push_client(client);
 
         server.send_file(&[], 0x4242, 0, "huge.bin", "", vec![0x77; 512]);
         assert!(server.clients[0].output_overflow);
@@ -9600,7 +9643,7 @@ mod tests {
         let conn_id = client.conn_id;
         client.out = vec![1; 100];
         client.out_written = 50;
-        server.clients.push(client);
+        server.push_client(client);
 
         server.note_command_dispatched(conn_id, Instant::now(), "move", None);
         server.anchor_pending_latency();
