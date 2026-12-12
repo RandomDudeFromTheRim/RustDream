@@ -607,3 +607,17 @@
     for(var/i in 1 to 100000)
         matches += I.appearance == reference
     return matches == 100000 ? 100 : 0
+/proc/t69()
+	var/icon/resource = icon('probe.dmi', "nothing")
+	var/image/decoded = image(resource)
+	var/image/file = image('probe.dmi')
+	var/mutable_appearance/copied = new(resource)
+	var/mutable_appearance/empty = new
+	var/obj/o = new
+	o.overlays += list(decoded, file, copied, empty)
+	var/list/out = list()
+	for(var/entry in list(decoded, file, copied, empty))
+		out += "[entry:mouse_drop_pointer]/[entry:appearance:mouse_drop_pointer]"
+	for(var/entry in o.overlays)
+		out += "[entry:mouse_drop_pointer]"
+	return jointext(out, "|")

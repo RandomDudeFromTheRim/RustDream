@@ -1,5 +1,15 @@
 # Runtime status (START HERE)
 
+## Nested appearance snapshots, 2026-12-12
+
+Reading a mutable appearance now replaces its overlay and underlay lists with
+copies of the compiled children. Previously fetched lists retain their original
+entries. A plane update can therefore remove the old snapshot before inserting
+its replacement. The `nestedappearance` fixture checks six consecutive changes,
+each retaining one child and one grandchild, plus aliasing, cycles, membership
+and snapshot isolation. `overlays` T69 distinguishes decoded icons from files
+when comparing image defaults. These are DM value checks, not a visual test.
+
 ## Incremental heap-summary preparation, 2026-12-11
 
 The opt-in value scanner now prepares exact object/list/association summaries in

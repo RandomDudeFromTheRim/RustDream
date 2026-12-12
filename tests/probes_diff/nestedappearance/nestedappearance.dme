@@ -1,0 +1,3 @@
+#define PROBE "nestedappearance"
+#include "nestedappearance.dm"
+#include "../_shared/oracle.dm"

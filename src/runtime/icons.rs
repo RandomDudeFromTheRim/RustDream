@@ -1195,7 +1195,7 @@ impl Vm<'_> {
         argv: &[Val],
         arglist: Val,
         extra_named: &[(String, Val)],
-    ) -> Result<[Option<Val>; 7], String> {
+    ) -> Result<([Option<Val>; 7], bool), String> {
         const NAMES: [&str; 7] = IMAGE_ARGS;
         // An arglist's keyed items are named arguments; the rest are positional.
         let list_store = f.lists();
@@ -1228,14 +1228,16 @@ impl Vm<'_> {
                 .ok_or_else(|| format!("bad arg name '{name}'"))?;
             values[slot] = Some(value);
         }
+        // Resource conversion erases the distinction between /icon and file arguments.
+        let decoded = values[0].is_some_and(|v| v.tag == PIXELS || (v.tag == 0x29 && self.is_icon(v)));
         values[0] = values[0].map(|icon| self.appearance_icon(icon));
-        Ok(values)
+        Ok((values, decoded))
     }
 
     /// `image(source, ...)` with an atom, image, mutable appearance or appearance as
     /// the source: the image takes its whole appearance, then the explicit
     /// icon_state, layer, dir and pixel arguments (dd.exe, the DM reference).
-    fn image_take_source(&self, f: &Frame, image: u32, values: &[Option<Val>; 7]) {
+    fn image_take_source(&self, f: &Frame, image: u32, values: &[Option<Val>; 7], decoded: bool) {
         if let Some(source) = values[0] {
             let is_source = source.tag == super::appearance::APPEARANCE
                 || (source.tag == 0x29 && self.has_appearance_var(f, source));
@@ -1248,6 +1250,13 @@ impl Vm<'_> {
                     for (id, value) in explicit {
                         slot.fields.insert(id, value);
                     }
+                }
+            } else if decoded {
+                // A decoded icon supplies its own appearance, including a null
+                // drop pointer. A file argument keeps the image class default.
+                let pointer = self.alloc_name("mouse_drop_pointer");
+                if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
+                    slot.fields.insert(pointer, Val::null());
                 }
             }
         }
@@ -1280,7 +1289,7 @@ impl Vm<'_> {
         if argv.is_empty() && named.is_empty() {
             return Ok(());
         }
-        let values = self.image_args(f, argv, Val::null(), named)?;
+        let (values, decoded) = self.image_args(f, argv, Val::null(), named)?;
         let supplied: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate()
             .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
             .collect();
@@ -1289,13 +1298,13 @@ impl Vm<'_> {
                 slot.fields.insert(id, value);
             }
         }
-        self.image_take_source(f, image, &values);
+        self.image_take_source(f, image, &values, decoded);
         Ok(())
     }
 
     pub(crate) fn new_image(&self, f: &Frame, argv: &[Val], arglist: Val) -> Result<Val, String> {
         const NAMES: [&str; 7] = IMAGE_ARGS;
-        let values = self.image_args(f, argv, arglist, &[])?;
+        let (values, decoded) = self.image_args(f, argv, arglist, &[])?;
         let class_id = self
             .class_paths
             .iter()
@@ -1350,7 +1359,7 @@ impl Vm<'_> {
         let id = f.objects.borrow_mut().push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
         super::refcount::candidate(Val::object(id));
         f.world.dir_set.init_image_family(id, class_id);
-        self.image_take_source(f, id, &values);
+        self.image_take_source(f, id, &values, decoded);
         Ok(Val::object(id))
     }
 
