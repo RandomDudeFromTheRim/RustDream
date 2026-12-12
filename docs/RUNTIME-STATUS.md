@@ -1,5 +1,23 @@
 # Runtime status (START HERE)
 
+## Remote visual contents and connected timing, 2026-12-13
+
+The hidden stock client receives a remote turf, its current appearance, and
+the movables located there. The live wire fixture matched two DreamDaemon
+captures in all six phases, including appearance changes while projected,
+unlinking, and links from turf and mapped object holders. The file-backed
+icon fixture on the base branch matched both engines for direct assignment
+and map preload, using compiled and loose files.
+
+The two-minute connected release fixture recorded 1,208 active ticks and 76
+command responses. Active tick p95/p99 were 2.065/2.148 ms. The map stage was
+the largest timed stage at 1.269/1.314 ms. Command intake to flush was
+0.185/0.215 ms, and the localhost relay measured 102.99/105.96 ms from the
+command frame to the matching output frame. The fixture runs at 10 fps.
+Server private memory started at 25.66 MiB, peaked at 29.67 MiB and ended at
+24.13 MiB. This reproduces a single client's scripted workload. Rendering
+latency and memory over a full game round remain unmeasured.
+
 ## Generic compatibility and performance ports, 2026-12-12
 
 The hidden-client wire comparison runs a fixture twice on DreamDaemon and
