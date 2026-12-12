@@ -19,6 +19,10 @@ release runs, same 12,000-key workload). Compiled icon ordinals and targeted
 connection lookups also have indexes. The mixed-list benchmark does not
 measure their effect on a connected round.
 
+The guarded headless station boot reached Master initialization at tick 1616
+in 173.7 seconds. Its single logged runtime was a game startup shell call
+rejected by the headless runtime's existing shell policy.
+
 ## Nested appearance snapshots, 2026-12-12
 
 Reading a mutable appearance now replaces its overlay and underlay lists with
