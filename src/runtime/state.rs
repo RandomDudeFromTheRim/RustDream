@@ -778,6 +778,8 @@ pub(crate) fn decode_var(words: &[u32], i: &mut usize) -> Var {
 pub(crate) fn field_target(f: &Frame) -> Option<usize> {
     if f.cache.get().tag == 0x29 {
         Some(f.cache.get().data as usize)
+    } else if f.cache.get().tag == super::appearance::APPEARANCE {
+        None
     } else if f.src.tag == 0x29 {
         Some(f.src.data as usize)
     } else {

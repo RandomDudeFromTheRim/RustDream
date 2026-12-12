@@ -4161,6 +4161,13 @@ impl<'a> Vm<'a> {
                             let needle = stack.pop().unwrap_or(Val::null());
                             let cont = stack.pop().unwrap_or(Val::null());
                             if cont.tag == 0x28 {
+                                // Only membership in live overlay views compiles the needle.
+                                // Find() and ordinary list copies compare the original value.
+                                let needle = if needle.tag == 0x29 && self.overlay_list_owner(cont.data).is_some()
+                                    && self.is_mutable_appearance(f, needle)
+                                {
+                                    self.read_appearance(f, needle)
+                                } else { needle };
                                 let items = f.list_items(cont.data);
                                 if self.debug.isin {
                                     eprintln!(
@@ -4917,7 +4924,8 @@ impl<'a> Vm<'a> {
                             _ => Val::num(super::pure::bit_op(">>", x, y, true)),
                         }
                     };
-                    if !(a.tag == 0x28 && matches!(op, 0x45 | 0x46) && r == a) {
+                    let snapshot_list = receiver.tag == super::appearance::APPEARANCE && matches!(var, Var::Field(_));
+                    if !(a.tag == 0x28 && (matches!(op, 0x45 | 0x46) || snapshot_list) && r == a) {
                         self.assign_scratch(f, scratch, var, r, depth)?;
                     }
                 }
@@ -7524,7 +7532,7 @@ impl<'a> Vm<'a> {
                     && object.fields.get(&id).is_none()
                     && !vars_known(f, object.class_id as usize, id)
                     && !(self.is_image_family(object.class_id)
-                        && self.is_image_visual_var(id))
+                        && (self.is_image_visual_var(id) || self.is_image_appearance_var(id)))
                 {
                     let path = self.class_paths.get(object.class_id as usize).map_or("", String::as_str);
                     return Err(format!("undefined variable {path}/var/{}", self.string_of(id)));
