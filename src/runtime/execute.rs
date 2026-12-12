@@ -418,6 +418,7 @@ impl<'a> Vm<'a> {
         });
         let self_total: f64 = self_rows.iter().map(|row| row.2).sum();
         self_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        super::jit::profile_interpreter(self, &self_rows);
         let mut op_rows: Vec<(u32, u64, f64)> = OPCODE_PROFILE.with(|profile| {
             profile.borrow_mut().drain()
                 .map(|(op, (calls, us))| (op, calls, us))
@@ -801,6 +802,24 @@ impl<'a> Vm<'a> {
         set.is_none_or(|v| self.truthy(&v))
     }
 
+    #[inline]
+    pub(super) fn sync_frame_deletions(&self, f: &mut Frame, stack: &mut [Val], observed: &mut u64) -> bool {
+        let epoch = self.world.deletion_epoch.get();
+        if *observed == epoch {
+            return false;
+        }
+        let delta = epoch - *observed;
+        let events = self.world.deletion_events.borrow();
+        let ids: Vec<_> = if delta <= events.len() as u64 && (!f.iters.is_empty() || !f.saved_iters.is_empty()) {
+            events.iter().rev().take(delta as usize).copied().collect()
+        } else { Vec::new() };
+        let targets = (delta <= events.len() as u64).then_some(ids.as_slice());
+        self.erase_frame_references(f, stack, targets);
+        *observed = epoch;
+        // The frame retains src's identity so an erased receiver ends this activation.
+        f.src.tag == 0x29 && f.objects.borrow().is_deleted(f.src.data)
+    }
+
     fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, capture: bool, scratch: &ScratchValues) -> Result<Outcome, String> {
         let mut budget: u64 = 0;
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
@@ -817,17 +836,43 @@ impl<'a> Vm<'a> {
         let predecoded = fast.then(|| self.predecode.instructions(self, cur_proc, words)).flatten();
         let field_sites = fast.then(|| self.field_sites.get(self, cur_proc, words)).flatten();
         let mut deletion_epoch = 0;
+        let chaplain = self.chaplain.enabled_for(words) && fast && !self.debug.scratch
+            && self.boot_progress.is_none() && !f.loop_slice.background;
+        let mut native_call = None;
+        let mut loop_samples = None;
+        if chaplain && pc == 0 {
+            let mode = super::jit::EntryMode::Initial(&mut loop_samples);
+            if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, mode, &mut deletion_epoch)
+                && let Some(outcome) = result.apply(&mut pc, &mut native_call)
+            {
+                return Ok(outcome);
+            }
+        } else if chaplain {
+            loop_samples = self.chaplain.sample_loops(self, words);
+        }
+        macro_rules! resume_native_call {
+            () => {
+                if let Some(mut continuation) = native_call.take() {
+                    if continuation.after == pc
+                        && continuation.resume != pc
+                        && stack.last().is_some_and(|value| matches!(value.tag, 0x28 | 0x29))
+                    {
+                        native_call = Some(continuation);
+                    } else if continuation.after == pc || continuation.resume == pc {
+                        continuation.resume = pc;
+                        let mode = super::jit::EntryMode::AfterCall(continuation);
+                        if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, mode, &mut deletion_epoch)
+                            && let Some(outcome) = result.apply(&mut pc, &mut native_call)
+                        {
+                            return Ok(outcome);
+                        }
+                    }
+                }
+            };
+        }
         while pc < words.len() {
-            if deletion_epoch != self.world.deletion_epoch.get() {
-                let epoch = self.world.deletion_epoch.get();
-                let delta = epoch - deletion_epoch;
-                let events = self.world.deletion_events.borrow();
-                let ids: Vec<_> = if delta <= events.len() as u64 && (!f.iters.is_empty() || !f.saved_iters.is_empty()) {
-                    events.iter().rev().take(delta as usize).copied().collect()
-                } else { Vec::new() };
-                let targets = (delta <= events.len() as u64).then_some(ids.as_slice());
-                self.erase_frame_references(f, stack, targets);
-                deletion_epoch = epoch;
+            if self.sync_frame_deletions(f, stack, &mut deletion_epoch) {
+                return Ok(Outcome::Done(f.dot));
             }
             budget += 1;
             if capture && budget % 128 == 0 {
@@ -1266,6 +1311,7 @@ impl<'a> Vm<'a> {
                 }
                 0x0f8 => {
                     pc = *words.get(pc).unwrap_or(&0) as usize;
+                    if let Some(samples) = &mut loop_samples { samples.jump(here, pc); }
                     if self.loop_back_jump(words, f, stack, pc) {
                         return Ok(Outcome::Yielded);
                     }
@@ -1276,6 +1322,7 @@ impl<'a> Vm<'a> {
                     if f.flag {
                         pc = l;
                     }
+                    if let Some(samples) = &mut loop_samples { samples.jump(here, pc); }
                     if self.loop_back_jump(words, f, stack, pc) {
                         return Ok(Outcome::Yielded);
                     }
@@ -1286,6 +1333,7 @@ impl<'a> Vm<'a> {
                     if !f.flag {
                         pc = l;
                     }
+                    if let Some(samples) = &mut loop_samples { samples.jump(here, pc); }
                     if self.loop_back_jump(words, f, stack, pc) {
                         return Ok(Outcome::Yielded);
                     }
@@ -1375,8 +1423,11 @@ impl<'a> Vm<'a> {
                     let dest = *words.get(pc).ok_or("missing try jump label")? as usize;
                     self.leave_tries(f, dest);
                     pc = dest;
-                    if op == 0x12f && self.loop_back_jump(words, f, stack, pc) {
-                        return Ok(Outcome::Yielded);
+                    if op == 0x12f {
+                        if let Some(samples) = &mut loop_samples { samples.jump(here, pc); }
+                        if self.loop_back_jump(words, f, stack, pc) {
+                            return Ok(Outcome::Yielded);
+                        }
                     }
                 }
                 0x130 | 0x131 | 0x151 | 0x152 => {
@@ -1809,6 +1860,7 @@ impl<'a> Vm<'a> {
                     // so dropping the value here unbalances loops (observed: Master.
                     // Initialize's ForRange underflowed in tgstation.dmb).
                     stack.push(r);
+                    resume_native_call!();
                 }
                 0x2b => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
@@ -1932,6 +1984,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                     stack.push(out);
+                    resume_native_call!();
                 }
                 0x30 => {
                     let (argc, pid) = if let Some(code) = predecoded
@@ -1967,6 +2020,7 @@ impl<'a> Vm<'a> {
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
+                    resume_native_call!();
                 }
                 0x33 => {
                     if let Some(sites) = field_sites
@@ -2948,6 +3002,7 @@ impl<'a> Vm<'a> {
                 }
                 0x51 => {
                     if let Some(value) = stack.pop() { self.discard_value(f, stack, value); }
+                    resume_native_call!();
                 }
                 0x52 => {
                     let kind = *words.get(pc).unwrap_or(&5);
@@ -3493,13 +3548,8 @@ impl<'a> Vm<'a> {
                             if !is_direct && !is_area {
                                 let lists = f.lists();
                                 let out = if idx.tag == 0x2a && !lists.is_alist(lst.data) {
-                                    let i = idx.as_f32();
-                                    let items_ref = f.dmlists.borrow();
-                                    let slice = items_ref.get(lst.data as usize).map_or(&[][..], Vec::as_slice);
-                                    if !(i >= 1.0) || i as usize > slice.len() {
-                                        return Err("list index out of bounds".into());
-                                    }
-                                    slice[i as usize - 1]
+                                    positional_list_item(f, lst.data, idx.as_f32())
+                                        .ok_or("list index out of bounds")?
                                 } else {
                                     lists.get(lst.data, idx).unwrap_or_else(Val::null)
                                 };
@@ -3985,8 +4035,7 @@ impl<'a> Vm<'a> {
                 }
                 0x9e => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let deleted = v.tag == 0x29 && f.objects.borrow().is_deleted(v.data);
-                    stack.push(Val::num(f32::from(v.tag == 0 || deleted)));
+                    stack.push(Val::num(f32::from(is_null_value(f, v))));
                 }
                 0x9f => {
                     let v = stack.pop().unwrap_or(Val::null());
@@ -7638,6 +7687,19 @@ impl<'a> Vm<'a> {
         Val { tag: *f.class_tags.get(cid).unwrap_or(&0x20), data: cid as u32 }
     }
 
+}
+
+#[inline]
+pub(super) fn is_null_value(f: &Frame, value: Val) -> bool {
+    value.tag == 0 || (value.tag == 0x29 && f.objects.borrow().is_deleted(value.data))
+}
+
+#[inline]
+pub(super) fn positional_list_item(f: &Frame, list: u32, index: f32) -> Option<Val> {
+    if !(index >= 1.0) {
+        return None;
+    }
+    f.dmlists.borrow().get(list as usize)?.get(index as usize - 1).copied()
 }
 
 /// Bounds check for `L[i]` with a numeric `i` on an ordinary list: 1 <= i <= len(L),

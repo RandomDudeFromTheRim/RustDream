@@ -2442,8 +2442,13 @@ fn run_world(host: &mut ReloadHost) {
         args.get(i + 1).and_then(|n| n.parse::<u64>().ok())
             .expect("--round-sim requires a tick count")
     });
+    let round_debug_field = args.iter().position(|a| a == "--round-debug-field").map(|i| {
+        args.get(i + 1).map(String::as_str).filter(|name| !name.starts_with('-') && !name.is_empty())
+            .expect("--round-debug-field requires a GLOB field name")
+    });
     assert!(headless_round.is_none() || mc_deadline.is_some(), "--headless-round requires --until-mc");
     assert!(round_sim.is_none() || headless_round.is_some(), "--round-sim requires --headless-round");
+    assert!(round_debug_field.is_none() || headless_round.is_some(), "--round-debug-field requires --headless-round");
     let lenient = args.iter().any(|a| a == "--lenient");
     let disasm_idx: Vec<usize> = args
         .iter()
@@ -4140,6 +4145,7 @@ fn run_world(host: &mut ReloadHost) {
             class_var_order: class_var_order.clone(),
             plain_class_fields: std::cell::OnceCell::new(),
             predecode: Default::default(),
+            chaplain: Default::default(),
             field_sites: Default::default(),
             frame_env: std::cell::OnceCell::new(),
             frame_vecs: RefCell::new(Vec::new()),
@@ -4796,6 +4802,10 @@ fn run_world(host: &mut ReloadHost) {
                     }
                 }
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
+                    if serve_ticks > 0 {
+                        vm.chaplain.report_checkpoint("boot");
+                    }
+                    let headless_started = (serve_ticks > 0).then(std::time::Instant::now);
                     for _ in 0..serve_ticks {
                         let mut timing = TickTiming::start(slow_tick_threshold);
                         let measured_tick = timing.as_ref().map(|_| vm.now.get());
@@ -4815,12 +4825,18 @@ fn run_world(host: &mut ReloadHost) {
                             timing.finish("headless", tick);
                         }
                     }
+                    if let Some(started) = headless_started {
+                        println!(
+                            "HEADLESS completed_ticks={serve_ticks} active_seconds={:.6}",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
                 }
                 let round_result = headless_round.map(|timeout| {
                     if vm.master_completed.get().is_none() {
                         return Err(String::from("Master did not complete"));
                     }
-                    vm.headless_round(timeout, round_sim.unwrap_or(0))
+                    vm.headless_round(timeout, round_sim.unwrap_or(0), round_debug_field.unwrap_or("Debug2"))
                 });
                 vm.print_error_sites();
                 vm.dump_proc_profile();
@@ -4905,6 +4921,7 @@ fn run_world(host: &mut ReloadHost) {
                 }
                 Err(e) => println!("EXEC error: {e}"),
             }
+            vm.dump_proc_profile();
         }
         vm.drain();
         vm.log_memory("exec-return");
@@ -4952,6 +4969,7 @@ fn run_world(host: &mut ReloadHost) {
             class_var_order: class_var_order.clone(),
             plain_class_fields: std::cell::OnceCell::new(),
             predecode: Default::default(),
+            chaplain: Default::default(),
             field_sites: Default::default(),
             frame_env: std::cell::OnceCell::new(),
             frame_vecs: RefCell::new(Vec::new()),

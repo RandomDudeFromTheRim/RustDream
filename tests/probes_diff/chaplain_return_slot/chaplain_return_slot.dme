@@ -1,0 +1,3 @@
+#define PROBE "chaplain_return_slot"
+#include "chaplain_return_slot.dm"
+#include "../_shared/oracle.dm"

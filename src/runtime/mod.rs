@@ -29,6 +29,7 @@ mod execute;
 mod field_sites;
 mod filters;
 mod predecode;
+mod jit;
 mod generator;
 mod world_export;
 mod icons;

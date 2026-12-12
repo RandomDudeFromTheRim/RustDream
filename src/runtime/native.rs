@@ -181,6 +181,20 @@ pub(crate) fn resolve(base_dir: &str, library: &str, function: &str) -> Result<*
     })
 }
 
+/// A host-configured extension path, independent of DM library search and cwd handling.
+pub(super) fn load_exact_symbols<const N: usize>(path: &Path, names: [&CStr; N]) -> Result<[*mut c_void; N], String> {
+    let path = path.canonicalize().map_err(|error| error.to_string())?;
+    let handle = sys::open(&path)?;
+    let mut pointers = [std::ptr::null_mut(); N];
+    for (pointer, name) in pointers.iter_mut().zip(names) {
+        *pointer = sys::symbol(handle, name);
+        if pointer.is_null() {
+            return Err(format!("{} does not export {name:?}", path.display()));
+        }
+    }
+    Ok(pointers)
+}
+
 /// Call `function` in `library` with already-rendered text arguments.
 pub(crate) fn call(base_dir: &str, library: &str, function: &str, args: &[String]) -> Result<String, NativeError> {
     let function = function.strip_prefix('@').unwrap_or(function);

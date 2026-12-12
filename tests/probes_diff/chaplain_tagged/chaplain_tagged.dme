@@ -1,0 +1,3 @@
+#define PROBE "chaplain_tagged"
+#include "chaplain_tagged.dm"
+#include "../_shared/oracle.dm"

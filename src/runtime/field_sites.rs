@@ -74,6 +74,37 @@ enum Access {
     Generic,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum NumericFieldExit {
+    MissingSite,
+    Invalidated,
+    ReceiverMode,
+    NullReceiver,
+    ReceiverTag,
+    DeadReceiver,
+    SpecialReceiver,
+    SpecialField,
+    CoordinateField,
+    ContentsField,
+    LocationField,
+    TypeField,
+    BorrowConflict,
+    NullValue,
+    NonnumericValue,
+    NonfiniteValue,
+    Panic,
+}
+
+impl NumericFieldExit {
+    pub(super) const ALL: [Self; 17] = [
+        Self::MissingSite, Self::Invalidated, Self::ReceiverMode, Self::NullReceiver,
+        Self::ReceiverTag, Self::DeadReceiver, Self::SpecialReceiver, Self::SpecialField,
+        Self::CoordinateField, Self::ContentsField, Self::LocationField, Self::TypeField,
+        Self::BorrowConflict, Self::NullValue, Self::NonnumericValue, Self::NonfiniteValue,
+        Self::Panic,
+    ];
+}
+
 impl Procedures {
     pub(super) fn get(&self, vm: &Vm<'_>, index: usize, words: &[u32]) -> Option<&FieldSites> {
         if !self.enabled {
@@ -285,7 +316,7 @@ impl FieldSite {
                 let access = self.class_access(vm, receiver, slot.class_id)?;
                 let value = match access {
                     Access::Ordinary { default, .. } => {
-                        Some(slot.fields.get_hint(self.field, &self.position).or(default).unwrap_or_else(Val::null))
+                        Some(self.ordinary_value(&slot.fields, default))
                     }
                     Access::Coordinate { axis, tag: 0x0A } => {
                         let (x, y, z) = f.world.grid.borrow().positions.get(&receiver.data).copied().unwrap_or_default();
@@ -339,6 +370,52 @@ impl FieldSite {
             vm.scratch_replace(f, stack, scratch, 0, out);
         }
         Ok(out)
+    }
+
+    fn ordinary_value(&self, fields: &super::state::Fields, default: Option<Val>) -> Val {
+        fields.get_hint(self.field, &self.position).or(default).unwrap_or_else(Val::null)
+    }
+
+    pub(super) fn numeric_read(&self, vm: &Vm<'_>, f: &Frame, cache: Val) -> Result<(f32, Val), NumericFieldExit> {
+        use NumericFieldExit::*;
+        // A transition from an owned cache value can synchronously release it.
+        // Only a null cache or the already-rooted src can be changed by this helper.
+        let receiver = match self.receiver {
+            Receiver::Implicit => cache,
+            Receiver::Slot(Slot::Src) if cache == Val::null() || cache == f.src => f.src,
+            _ => return Err(ReceiverMode),
+        };
+        if receiver == Val::null() {
+            return Err(NullReceiver);
+        }
+        if receiver.tag != 0x29 {
+            return Err(ReceiverTag);
+        }
+        let objects = f.objects.try_borrow().map_err(|_| BorrowConflict)?;
+        let slot = objects.get(receiver.data as usize).ok_or(DeadReceiver)?;
+        if slot.class_id == DELETED_CLASS {
+            return Err(DeadReceiver);
+        }
+        let default = match self.class_access(vm, receiver, slot.class_id).ok_or(SpecialReceiver)? {
+            Access::Ordinary { default, .. } => default,
+            Access::Coordinate { .. } => return Err(CoordinateField),
+            Access::Contents(_) => return Err(ContentsField),
+            Access::Location(_) => return Err(LocationField),
+            Access::Type => return Err(TypeField),
+            Access::Generic => return Err(SpecialField),
+        };
+        let value = self.ordinary_value(&slot.fields, default);
+        if value == Val::null() {
+            return Err(NullValue);
+        }
+        if value.tag != 0x2a {
+            return Err(NonnumericValue);
+        }
+        let number = value.as_f32();
+        if !number.is_finite() {
+            return Err(NonfiniteValue);
+        }
+        Ok((number, receiver))
     }
 
     pub(super) fn write(
