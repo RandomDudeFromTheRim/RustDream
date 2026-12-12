@@ -15,6 +15,44 @@ import tempfile
 import check_vision as live
 from check_animation_sequences import appearance_info, sequences
 from check_view_bounds import capture_session, grid_end
+from appearance_summary import Reader
+
+
+def appearance_head(body):
+    reader = Reader(body)
+    appid, name = reader.num("I"), reader.text()
+    reader.text()
+    reader.num("I")
+    state = reader.text()
+    reader.text()
+    reader.text()
+    reader.at += 13  # maptext rectangle, direction and appearance word
+    pointers = []
+    for _ in range(3):
+        kind = reader.num("B")
+        pointers.append(("look", reader.num("I")) if kind == 2 else kind)
+    reader.at += 4  # icon reference
+    verbs = reader.num("H")
+    reader.at += 2 * verbs
+    over = tuple(reader.num("I") for _ in range(reader.num("H")))
+    under = tuple(reader.num("I") for _ in range(reader.num("H")))
+    return appid, (name.decode("utf-8", "backslashreplace"),
+                   state.decode("utf-8", "backslashreplace"), appearance_info(body),
+                   pointers, over, under)
+
+
+def picture(appid, looks, visited=()):
+    if appid in visited:
+        return "<appearance cycle>"
+    if appid not in looks:
+        return "<missing appearance>"
+    name, state, info, pointers, over, under = looks[appid]
+    visited = (*visited, appid)
+    return (name, state, info, tuple(
+        picture(pointer[1], looks, visited) if isinstance(pointer, tuple) else pointer
+        for pointer in pointers
+    ), tuple(picture(child, looks, visited) for child in over),
+        tuple(picture(child, looks, visited) for child in under))
 
 
 def hud_operations(body):
@@ -45,10 +83,8 @@ def phases(capture):
     for kind, body in live.s2c_frames(capture, strict=True):
         wire_counts[f"{kind:04x}"] += 1
         if kind == 0x26:
-            appid, = struct.unpack_from("<I", body)
-            name_end = body.index(0, 4)
-            looks[appid] = (body[4:name_end].decode("utf-8", "backslashreplace"),
-                            appearance_info(body))
+            appid, record = appearance_head(body)
+            looks[appid] = record
         elif kind == 0x0e:
             manifest.extend(struct.iter_unpack("<IB", body))
         elif kind == 0x27 and body.startswith(b"WIRE: "):
@@ -71,12 +107,12 @@ def phases(capture):
         elif kind == 0x76:
             for op, first, second in hud_operations(body):
                 events.append(("hud", op, first,
-                               second if op == "remove" else looks.get(second, "<missing appearance>")))
+                               second if op == "remove" else picture(second, looks)))
         elif kind in (0x33, 0x35):
             _, look, loc_kind = struct.unpack_from("<IIB", body)
-            events.append(("image", kind, loc_kind, looks.get(look, "<missing appearance>")))
+            events.append(("image", kind, loc_kind, picture(look, looks)))
         elif kind == 0xf0:
-            events.append(("animate", tuple((duration, flags, looks.get(start), looks.get(end))
+            events.append(("animate", tuple((duration, flags, picture(start, looks), picture(end, looks))
                                             for duration, flags, _, start, end in sequences(body))))
         elif kind == 0xfe:
             at = 0
@@ -86,7 +122,7 @@ def phases(capture):
                 resource = manifest[ordinal] if ordinal < len(manifest) else "<undeclared>"
                 events.append(("browse-rsc", body[at + 4:end].decode("utf-8", "backslashreplace"), resource))
                 at = end + 1
-    if list(phases) != ["begin", "resize", "end"]:
+    if list(phases)[0:1] != ["begin"] or list(phases)[-1:] != ["end"]:
         raise ValueError(f"missing phase markers in {capture.name}: {list(phases)}")
     return {"phases": phases, "frames": wire_counts}
 
@@ -94,7 +130,10 @@ def phases(capture):
 def compare(first, repeat, ours):
     stable_differences = []
     oracle_variation = []
-    for phase in first["phases"]:
+    for phase in dict.fromkeys((*first["phases"], *repeat["phases"], *ours["phases"])):
+        if any(phase not in run["phases"] for run in (first, repeat, ours)):
+            stable_differences.append(phase)
+            continue
         a = first["phases"][phase]["events"]
         b = repeat["phases"][phase]["events"]
         c = ours["phases"][phase]["events"]
@@ -110,16 +149,17 @@ def main():
     parser.add_argument("--captures", nargs=3, type=Path, metavar=("DD1", "DD2", "OURS"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--build", default="release")
+    parser.add_argument("--fixture", choices=("wire_session", "image_composition"), default="wire_session")
     args = parser.parse_args()
     if args.captures:
         runs = [phases(file) for file in args.captures]
     else:
-        live.TITLE = "Wire Session"
+        live.TITLE = "Image Composition" if args.fixture == "image_composition" else "Wire Session"
         live.DESKTOP = "rustdream-wire-session"
         byond = Path(os.environ.get("BYOND_BIN", "C:/Program Files (x86)/BYOND/bin"))
         with tempfile.TemporaryDirectory(prefix="rustdream-wire-") as directory:
             work = Path(directory)
-            dme = work / "wire_session.dme"
+            dme = work / (args.fixture + ".dme")
             dme.write_bytes(Path(__file__).with_name(dme.name).read_bytes())
             live.winproc.run([str(byond / "dm.exe"), str(dme)], capture_output=True, check=True)
             runs = []
@@ -129,6 +169,11 @@ def main():
                                           label=label, finished="WIRE: finished")
                 runs.append(phases(capture))
     differences, variation = compare(*runs)
+    if not args.captures:
+        expected = "image" if args.fixture == "image_composition" else "hud"
+        for stock in runs[:2]:
+            if not any(event[0] == expected for phase in stock["phases"].values() for event in phase["events"]):
+                raise ValueError(f"{args.fixture} emitted no {expected} event on DreamDaemon")
     report = {"different_phases": differences, "stock_variation": variation,
               "dd1": runs[0], "dd2": runs[1], "ours": runs[2]}
     args.out.parent.mkdir(parents=True, exist_ok=True)

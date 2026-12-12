@@ -42,7 +42,7 @@ use std::rc::Rc;
 use super::bytes::Writer;
 use super::ids::Table;
 use super::server::ResourceFile;
-use super::wire::{image_appearance_body, WireWorld};
+use super::wire::{image_appearance_body, LiveOverlays, OverlaySink, WireWorld};
 use crate::runtime::{Fields, Val, Vm};
 
 pub const S2C_IMAGE_CREATE: u16 = 0x0033;
@@ -271,9 +271,10 @@ impl ImageCache {
         resources: &[ResourceFile],
         object: u32,
         fields: &Rc<Fields>,
+        sink: &mut dyn OverlaySink,
     ) -> Option<Vec<u8>> {
         let saved = vm.objects.borrow_mut().swap_temp_fields(object, (**fields).clone())?;
-        let body = image_appearance_body(vm, resources, object, 0);
+        let body = image_appearance_body(vm, resources, object, 0, sink);
         vm.objects.borrow_mut().restore_temp_fields(object, saved);
         body
     }
@@ -337,7 +338,10 @@ impl ImageCache {
         if !vm.is_image_object(object) {
             return None;
         }
-        let probe = Self::snapshot_appearance_body(vm, resources, object, fields)?;
+        let mut sink = LiveOverlays::new(world);
+        let probe = Self::snapshot_appearance_body(vm, resources, object, fields, &mut sink);
+        recycled.append(&mut sink.recycled);
+        let probe = probe?;
         let key = AppearanceKey::Snapshot {
             object,
             snapshot: Rc::as_ptr(fields) as usize,

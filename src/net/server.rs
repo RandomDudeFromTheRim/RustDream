@@ -2393,9 +2393,14 @@ fn animation_body_snapshot(
 fn image_animation_body_snapshot(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
+    world: &mut WireWorld,
     object: u32,
+    recycled: &mut Vec<u32>,
 ) -> Option<Vec<u8>> {
-    image_appearance_body(vm, resources, object, 0)
+    let mut sink = LiveOverlays::new(world);
+    let body = image_appearance_body(vm, resources, object, 0, &mut sink);
+    recycled.append(&mut sink.recycled);
+    body
 }
 
 /// A screen atom's `0x0026` (id 0), with its overlay members interned into
@@ -4722,7 +4727,7 @@ impl Server {
                 let body = if on_hud {
                     screen_body(vm, &config.resources, world, object, &mut fresh)
                 } else if image {
-                    image_animation_body_snapshot(vm, &config.resources, object)
+                    image_animation_body_snapshot(vm, &config.resources, world, object, &mut fresh)
                 } else {
                     animation_body_snapshot(vm, &config.resources, world, object, &mut fresh)
                 };

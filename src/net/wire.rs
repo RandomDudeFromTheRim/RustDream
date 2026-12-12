@@ -2857,6 +2857,8 @@ fn appearance_value_body(
     record.layer = num("layer").unwrap_or(-1.0);
     let flags = num("appearance_flags").map_or(0, |v| v as u32);
     record.word = appearance_word(flags, vm.appearance_bits(value));
+    record.pointers = ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"]
+        .map(|name| Pointer::Number(num(name).unwrap_or(0.0).clamp(0.0, 255.0) as u8));
     let v = &mut record.vars;
     v.invisibility = num("invisibility").map_or(0, |n| clamp_i8(n) as u8);
     v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"].map(|n| num(n).map_or(0, clamp_i16));
@@ -2914,6 +2916,7 @@ pub fn image_appearance_body(
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
     record.id = appid;
@@ -2926,7 +2929,12 @@ pub fn image_appearance_body(
     record.text = String::new();
     let overrides = field_any(vm, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
+    record.pointers = ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"]
+        .map(|name| Pointer::Number(number_any(vm, object_id, name).unwrap_or(0.0).clamp(0.0, 255.0) as u8));
     fill_live_record(vm, resources, object_id, &mut record);
+    let layered = layered_ids(vm, resources, Val::object(object_id), sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
 }
 
