@@ -7,7 +7,16 @@ the movables located there. The live wire fixture matched two DreamDaemon
 captures in all six phases, including appearance changes while projected,
 unlinking, and links from turf and mapped object holders. The file-backed
 icon fixture on the base branch matched both engines for direct assignment
-and map preload, using compiled and loose files.
+and map preload. Compiled file handles render their resource name. Loose
+DMI handles render the full resolved path, so metadata readers can reopen
+an icon after it has been assigned to an atom.
+
+The release icon, preloader and overlay probes passed 99 checks. The full
+release differential suite passed 2,745 checks with 63 N/A and zero failures.
+The release unit suite for remote visibility and timing passed 464 tests
+with four ignored. The station boot with the resolved-path fix reached
+Master at tick 1618 in 161.4 seconds. It reported one runtime, the rejected
+startup shell call. The earlier DMI metadata error was absent.
 
 The two-minute connected release fixture recorded 1,208 active ticks and 76
 command responses. Active tick p95/p99 were 2.065/2.148 ms. The map stage was
