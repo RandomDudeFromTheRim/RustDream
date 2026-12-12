@@ -190,24 +190,25 @@ def verify_tagged(runtime, dmb, baseline, enabled):
 def verify_methods(runtime, dmb, baseline, enabled):
     command = [runtime, dmb, "--auto"]
     proc_list = run(command, baseline).stdout
-    names = r"t[12345]|yield_begin|yield_status"
+    names = r"t[123456]|yield_begin|yield_discard_begin|yield_status"
     procedures = {name: index for index, name in re.findall(rf"^proc\[(\d+)\] path=/proc/({names})\b", proc_list, re.MULTILINE)}
-    for name in ("t1", "t2", "t3", "t4", "t5"):
+    for name in ("t1", "t2", "t3", "t4", "t5", "t6"):
         stats = compare(command, [procedures[name]], baseline, enabled)
         if (stats["method_handoffs"], stats["call_resumes"], stats["call_guards"]) != (
-            1, int(name in ("t1", "t2", "t3")), int(name == "t5")
+            1, int(name in ("t1", "t2", "t3", "t6")), int(name == "t5")
         ):
             raise SystemExit(f"The method fixture missed native dispatch or resumption for {name}: {stats}")
-    follow = [procedures["yield_begin"], procedures["yield_status"]]
-    command += ["--quiet", "--exec-seq", ",".join(follow), "--exec-seq-until", "done:"]
-    expected = f"SEQ proc[{procedures['yield_status']}] -> done:3:12:1 (tag 0x06)"
-    for env in (baseline, enabled):
-        result = run(command, env)
-        if expected not in result.stdout.splitlines():
-            raise SystemExit("The suspended method did not return after applying its effect once")
-    stats = execution_stats(result)
-    if (stats["method_handoffs"], stats["call_resumes"], stats["call_guards"]) != (1, 0, 0):
-        raise SystemExit(f"The method fixture missed the interpreter sleep path: {stats}")
+    for begin, output in (("yield_begin", "3:12:1"), ("yield_discard_begin", "3:1")):
+        follow = [procedures[begin], procedures["yield_status"]]
+        yielding = [*command, "--quiet", "--exec-seq", ",".join(follow), "--exec-seq-until", "done:"]
+        expected = f"SEQ proc[{procedures['yield_status']}] -> done:{output} (tag 0x06)"
+        for env in (baseline, enabled):
+            result = run(yielding, env)
+            if expected not in result.stdout.splitlines():
+                raise SystemExit("The suspended method did not return after applying its effect once")
+        suspended = execution_stats(result)
+        if (suspended["method_handoffs"], suspended["call_resumes"], suspended["call_guards"]) != (1, 0, 0):
+            raise SystemExit(f"The method fixture missed the interpreter sleep path: {suspended}")
     return stats
 
 

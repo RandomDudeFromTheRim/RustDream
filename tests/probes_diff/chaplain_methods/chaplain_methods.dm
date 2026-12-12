@@ -24,8 +24,18 @@ var/global/method_yield = ""
 		method_hits++
 		return 10
 
+	proc/note_list(delay)
+		method_hits++
+		if(delay)
+			sleep(1)
+		return list(method_hits)
+
 /proc/as_statement(datum/chaplain_method/receiver, amount)
 	receiver.note()
+	return amount + 1
+
+/proc/as_list_statement(datum/chaplain_method/receiver, amount, delay)
+	receiver.note_list(delay)
 	return amount + 1
 
 /proc/warm_method(datum/chaplain_method/receiver, list/values)
@@ -73,6 +83,14 @@ var/global/method_yield = ""
 	var/result = receiver.forwards(values, 2, 4)
 	return "[result]:[values[1]]:[method_hits]"
 
+/proc/t6()
+	var/datum/chaplain_method/receiver = new
+	for(var/i = 1, i < 32, i++)
+		as_list_statement(receiver, 0, 0)
+	method_hits = 0
+	var/result = as_list_statement(receiver, 2, 0)
+	return "[result]:[method_hits]"
+
 /proc/yield_begin()
 	var/datum/chaplain_method/receiver = new
 	var/list/values = list(0)
@@ -83,3 +101,20 @@ var/global/method_yield = ""
 
 /proc/yield_status()
 	return method_yield
+
+/proc/yield_discard_begin()
+	var/datum/chaplain_method/receiver = new
+	for(var/i = 1, i < 32, i++)
+		as_list_statement(receiver, 0, 0)
+	method_hits = 0
+	method_yield = "waiting"
+	var/result = as_list_statement(receiver, 2, 1)
+	method_yield = "done:[result]:[method_hits]"
+
+/proc/bench_discarded_calls()
+	var/datum/chaplain_method/receiver = new
+	var/total = 0
+	method_hits = 0
+	for(var/i in 1 to 6000)
+		total += as_list_statement(receiver, 2, 0)
+	return "[total]:[method_hits]"

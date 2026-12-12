@@ -852,12 +852,20 @@ impl<'a> Vm<'a> {
         }
         macro_rules! resume_native_call {
             () => {
-                if let Some(continuation) = native_call.take().filter(|call| call.after == pc) {
-                    let mode = super::jit::EntryMode::AfterCall(continuation);
-                    if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, mode, &mut deletion_epoch)
-                        && let Some(outcome) = result.apply(&mut pc, &mut native_call)
+                if let Some(mut continuation) = native_call.take() {
+                    if continuation.after == pc
+                        && continuation.resume != pc
+                        && stack.last().is_some_and(|value| matches!(value.tag, 0x28 | 0x29))
                     {
-                        return Ok(outcome);
+                        native_call = Some(continuation);
+                    } else if continuation.after == pc || continuation.resume == pc {
+                        continuation.resume = pc;
+                        let mode = super::jit::EntryMode::AfterCall(continuation);
+                        if let Some(result) = self.chaplain.run(self, words, f, stack, field_sites, mode, &mut deletion_epoch)
+                            && let Some(outcome) = result.apply(&mut pc, &mut native_call)
+                        {
+                            return Ok(outcome);
+                        }
                     }
                 }
             };
@@ -2994,6 +3002,7 @@ impl<'a> Vm<'a> {
                 }
                 0x51 => {
                     if let Some(value) = stack.pop() { self.discard_value(f, stack, value); }
+                    resume_native_call!();
                 }
                 0x52 => {
                     let kind = *words.get(pc).unwrap_or(&5);

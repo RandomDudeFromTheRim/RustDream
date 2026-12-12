@@ -731,6 +731,7 @@ pub(super) enum NativeResult {
 
 pub(super) struct CallContinuation {
     pub(super) after: usize,
+    pub(super) resume: usize,
     fuel: u32,
 }
 
@@ -894,7 +895,7 @@ impl Chaplain {
         }
         let (entry, fuel, samples) = match mode {
             EntryMode::AfterCall(continuation) if continuation.fuel != 0 => {
-                (continuation.after, continuation.fuel, None)
+                (continuation.resume, continuation.fuel, None)
             }
             EntryMode::Initial(samples) if stack.is_empty() => (0, MAX_JUMPS, Some(samples)),
             _ => return None,
@@ -1161,6 +1162,7 @@ impl Chaplain {
                         at,
                         continuation: CallContinuation {
                             after: call.after,
+                            resume: call.resume,
                             fuel: control[FUEL],
                         },
                     })
@@ -1669,6 +1671,7 @@ struct ScalarInputs {
 struct CallSite {
     at: usize,
     after: usize,
+    resume: usize,
     kind: CallKind,
 }
 
@@ -1831,12 +1834,24 @@ impl Program {
         let mut calls = Vec::new();
         for (at, (op, fact)) in decoded.iter().zip(&facts).enumerate() {
             if let (Some((Op::Call { kind, .. }, after)), Some(_)) = (op, fact) {
+                // Leave the actual discard to the VM because it may release a reference.
+                let resume = if words.get(*after) == Some(&0x51)
+                    && matches!(decoded[*after], Some((Op::Drop(1), _)))
+                {
+                    *after + 1
+                } else {
+                    *after
+                };
                 calls.push(CallSite {
                     at,
                     after: *after,
+                    resume,
                     kind: *kind,
                 });
                 let _ = writeln!(source, "  if (c[{ENTRY_PC}] == {after}) goto L{after};");
+                if resume != *after {
+                    let _ = writeln!(source, "  if (c[{ENTRY_PC}] == {resume}) goto L{resume};");
+                }
             }
         }
         for (pc, (decoded, fact)) in decoded.into_iter().zip(&facts).enumerate() {
@@ -2444,6 +2459,35 @@ mod tests {
         };
         assert_eq!(status, RETURN_VALUE);
         assert_eq!(values[RESULT].to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    #[ignore = "requires RUSTYOND_CHAPLAIN pointing to a built compiler library"]
+    fn generated_code_resumes_after_the_vm_discards_a_call_result() {
+        let _active = COMPILER_TEST_LOCK.lock().unwrap();
+        let path = std::env::var_os("RUSTYOND_CHAPLAIN").expect("path to the Stage 0 library");
+        let backend = Backend::open(Path::new(&path)).unwrap();
+        let words = [0x30, 0, 7, 0x51, 0x50, 9, 0x50, 3, 0x3e, 0x12];
+        let compiled = backend.compile(Program::lower(&words, DEFAULT_WORD_LIMIT).unwrap()).unwrap();
+        assert_eq!(compiled.program.calls[0].after, 3);
+        assert_eq!(compiled.program.calls[0].resume, 4);
+        let mut values = [0.0; VALUE_COUNT];
+        let mut control = [0; CONTROL_COUNT];
+        values[LIMIT] = f32::MAX;
+        control[FUEL] = 1;
+        control[ENTRY_PC] = 4;
+        // SAFETY: the validated post-discard entry expects an empty operand stack.
+        let status = unsafe {
+            (compiled.entry)(
+                values.as_mut_ptr(),
+                control.as_mut_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                compiled.program.constants.as_ptr(),
+            )
+        };
+        assert_eq!(status, RETURN_VALUE);
+        assert_eq!(values[RESULT], 12.0);
     }
 
     #[test]
