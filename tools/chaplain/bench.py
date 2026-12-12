@@ -1,6 +1,7 @@
 """Compare interpreter and Chaplain on isolated DMB boots and post-boot ticks."""
 
 import argparse
+from collections import Counter
 import json
 import os
 import re
@@ -38,6 +39,51 @@ def counter_delta(after, before):
     return {name: after[name] - initial for name, initial in before.items()}
 
 
+def error_audit(output, first, final, run_directory):
+    header = re.search(r"^AUDIT total=(\d+) distinct=(\d+) chain_rows=(\d+)$", output, re.MULTILINE)
+    if header is None:
+        raise SystemExit("VM did not publish its error audit")
+    total, distinct, chain_rows = map(int, header.groups())
+    fingerprints = [
+        {key: row[key] for key in ("proc", "message", "callers", "count", "first_tick")}
+        for row in map(json.loads, re.findall(r"^AUDIT-ERROR (\{.*\})$", output, re.MULTILINE))
+    ]
+    if len(fingerprints) != chain_rows or sum(row["count"] for row in fingerprints) != total:
+        raise SystemExit("Error fingerprints do not reconcile with the VM audit")
+    round_errors = list(map(json.loads, re.findall(r"^AUDIT-ROUND-ERROR (\{.*\})$", output, re.MULTILINE)))
+    setup = sum(row["count"] for row in round_errors if row["tick"] <= first)
+    playing = sum(row["count"] for row in round_errors if first < row["tick"] <= final)
+    if setup + playing > total or any(row["tick"] > final for row in round_errors):
+        raise SystemExit("Round error counts do not reconcile with the benchmark window")
+    return {
+        "distinct_proc_errors": distinct,
+        "chain_rows": chain_rows,
+        "boot_errors": total - setup - playing,
+        "round_setup_errors": setup,
+        "playing_errors": playing,
+        "run_directory": run_directory,
+        "fingerprints": fingerprints,
+    }
+
+
+def compare_audits(interpreter, chaplain):
+    def counts(audit, use_chain):
+        fingerprints = Counter()
+        for row in audit["fingerprints"]:
+            message = row["message"].replace(audit["run_directory"], "<run-dir>")
+            chain = tuple(row["callers"]) if use_chain else ()
+            fingerprints[row["proc"], message, chain] += row["count"]
+        return fingerprints
+
+    def delta(use_chain):
+        baseline = counts(interpreter, use_chain)
+        native = counts(chaplain, use_chain)
+        return {"interpreter": sum((baseline - native).values()),
+                "chaplain": sum((native - baseline).values())}
+
+    return {"by_proc_and_message": delta(False), "including_call_chain": delta(True)}
+
+
 def run_boot(options, enabled):
     if psutil.virtual_memory().available < (options.memory_mib + 768) * MIB:
         raise SystemExit("Insufficient available memory for another isolated boot")
@@ -67,6 +113,13 @@ def run_boot(options, enabled):
             command.extend(["--round-debug-field", options.round_debug_field])
     with tempfile.TemporaryDirectory(prefix="chaplain-boot-") as directory:
         work = Path(directory)
+        for relative, source in options.assets:
+            target = work / relative
+            if source.is_dir():
+                shutil.copytree(source, target, dirs_exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
         shutil.copytree(options.seed, work, dirs_exist_ok=True)
         peak = 0
         deadline = time.monotonic() + options.timeout
@@ -172,6 +225,8 @@ def run_boot(options, enabled):
             )
             if audit_errors:
                 result["runtime_errors"] = int(audit_errors[1])
+            if options.audit_errors:
+                result["error_audit"] = error_audit(output, first, final, work.name)
         checkpoint_stats = json_rows(output, f"chaplain-{checkpoint}")
         if enabled and not options.timing_only:
             if not checkpoint_stats:
@@ -203,6 +258,9 @@ def main():
     parser.add_argument("--library", type=Path)
     parser.add_argument("--seed", required=True, type=Path,
                         help="read-only input folder with DMB, RSC and offline config")
+    parser.add_argument("--asset-root", type=Path, help="directory containing selected runtime assets")
+    parser.add_argument("--asset", action="append", type=Path, default=[],
+                        help="copy this relative asset path into each disposable run")
     parser.add_argument("--world", default="tgstation.dmb", help="DMB filename under the seed folder")
     parser.add_argument("--pairs", type=int, default=3)
     mode = parser.add_mutually_exclusive_group()
@@ -221,6 +279,8 @@ def main():
     tick_window.add_argument("--round-ticks", type=int, default=0,
                         help="run this many ticks in playing state using the headless round driver")
     parser.add_argument("--round-debug-field", help="GLOB field used by the headless round driver")
+    parser.add_argument("--audit-errors", action="store_true",
+                        help="report error fingerprints and call chains from the headless round audit")
     parser.add_argument("--max-words", type=int, help="override Chaplain's procedure word limit")
     parser.add_argument("--compile-budget-ms", type=int, help="override Chaplain's cumulative compile budget")
     parser.add_argument("--phase-timing", action="store_true",
@@ -232,6 +292,18 @@ def main():
             parser.error("--library is required for paired boots")
         options.library = options.library.resolve(strict=True)
     options.seed = options.seed.resolve(strict=True)
+    if bool(options.asset_root) != bool(options.asset):
+        parser.error("--asset-root and at least one --asset must be supplied together")
+    options.assets = []
+    if options.asset_root:
+        asset_root = options.asset_root.resolve(strict=True)
+        for relative in options.asset:
+            if relative == Path(".") or relative.is_absolute() or relative.anchor or ".." in relative.parts:
+                parser.error("--asset needs a relative file or directory under --asset-root")
+            source = (asset_root / relative).resolve(strict=True)
+            if not source.is_relative_to(asset_root):
+                parser.error("--asset must resolve inside --asset-root")
+            options.assets.append((relative, source))
     if Path(options.world).name != options.world or not (options.seed / options.world).is_file():
         parser.error("--world must identify a DMB filename directly under --seed")
     if min(options.pairs, options.timeout, options.tick_limit, options.memory_mib) <= 0:
@@ -240,6 +312,8 @@ def main():
         parser.error("tick counts cannot be negative")
     if options.round_debug_field and not options.round_ticks:
         parser.error("--round-debug-field requires --round-ticks")
+    if options.audit_errors and (not options.round_ticks or options.profile_only):
+        parser.error("--audit-errors requires a headless round with benchmark reporting")
     if options.max_words is not None and not 1 <= options.max_words <= 1024:
         parser.error("--max-words needs a value from 1 through 1024")
     if options.compile_budget_ms is not None and not 1 <= options.compile_budget_ms <= 500:
@@ -260,6 +334,11 @@ def main():
         if options.steady_ticks or options.round_ticks:
             summary[f"median_{name}_steady_s"] = statistics.median(
                 run["steady"]["active_s"] for run in runs[enabled])
+    if options.audit_errors:
+        summary["unmatched_audit_events"] = [
+            compare_audits(baseline["error_audit"], native["error_audit"])
+            for baseline, native in zip(runs[False], runs[True], strict=True)
+        ]
     print(json.dumps(summary))
 
 
