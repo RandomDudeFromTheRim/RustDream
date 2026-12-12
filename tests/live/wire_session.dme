@@ -1,0 +1,30 @@
+/world
+	name = "Wire Session"
+	maxx = 30
+	maxy = 30
+	maxz = 1
+	view = "9x9"
+	sleep_offline = FALSE
+
+/obj/wire_screen
+	name = "wire screen"
+	screen_loc = "2,2"
+
+/client/New()
+	..()
+	spawn(10)
+		src << "WIRE: begin"
+		sleep(3)
+		var/obj/wire_screen/panel = new
+		screen += panel
+		sleep(3)
+		panel.pixel_x = 7
+		sleep(3)
+		src << "WIRE: resize"
+		view = "11x9"
+		world.maxx = 24
+		sleep(3)
+		screen -= panel
+		sleep(3)
+		src << "WIRE: end"
+		world.log << "WIRE: finished"
