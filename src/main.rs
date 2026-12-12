@@ -4190,6 +4190,7 @@ fn run_world(host: &mut ReloadHost) {
             pending: RefCell::new(runtime::TaskQueue::default()),
             world_exports: RefCell::new(Default::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
+            wire_resource_ordinals: None,
             outbound: RefCell::new(Vec::new()),
             stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
@@ -4401,8 +4402,9 @@ fn run_world(host: &mut ReloadHost) {
                         });
                     vm.icon_store.set_client_ordinal(id, ordinal as u32);
                 }
-                let wire_resources = config.resources.clone();
-                let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
+                let wire_resources: std::sync::Arc<[_]> = config.resources.clone().into();
+                vm.wire_resource_ordinals = Some(net::wire::StaticResourceOrdinals::new(wire_resources.clone()));
+                let snapshot = net::wire::from_vm(&vm, &wire_resources, preview_mob);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
                     snapshot.width, snapshot.height, snapshot.depth,
@@ -5002,6 +5004,7 @@ fn run_world(host: &mut ReloadHost) {
             pending: RefCell::new(runtime::TaskQueue::default()),
             world_exports: RefCell::new(Default::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
+            wire_resource_ordinals: None,
             outbound: RefCell::new(Vec::new()),
             stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),

@@ -406,7 +406,7 @@ pub(crate) struct Lists<'a> {
     pub(crate) class_tags: &'a [u8],
 }
 
-fn equality_key(v: Val) -> Option<(u8, u32)> {
+pub(super) fn equality_key(v: Val) -> Option<(u8, u32)> {
     match v.tag {
         0 => Some((0, 0)),
         0x2A if v.as_f32().is_nan() => None,
@@ -620,14 +620,9 @@ impl Lists<'_> {
         if !is_alist && !assoc_has_key {
             let pure = self.assoc_only.borrow().contains(id);
             let mut lists = self.items.borrow_mut();
-            if let Some(items) = lists.get_mut_counted(id as usize) {
-                if pure && items.len() + 1 == new_assoc_len {
-                    items.push(key);
-                    super::refcount::track_list_add(id, key);
-                } else if !items.iter().any(|item| val_eq(item, &key)) {
-                    items.push(key);
-                    super::refcount::track_list_add(id, key);
-                }
+            let absent = pure && lists.get(id as usize).is_some_and(|items| items.len() + 1 == new_assoc_len);
+            if lists.append_assoc_key(id as usize, key, absent) {
+                super::refcount::track_list_add(id, key);
             }
         }
         if !assoc_has_key && is_alist {
@@ -779,24 +774,14 @@ impl Lists<'_> {
     pub(crate) fn cut(&self, id: u32, range: std::ops::Range<usize>) {
         self.dirty(id);
         if self.assoc.borrow().get(id as usize).is_none_or(Assoc::is_empty) {
-            if let Some(items) = self.items.borrow_mut().get_mut_counted(id as usize) {
-                let range = range.start.min(items.len())..range.end.min(items.len());
-                for &item in &items[range.clone()] {
-                    super::refcount::track_remove(item);
-                }
-                items.drain(range);
-            }
+            self.items.borrow_mut().cut_counted(id as usize, range, super::refcount::track_remove);
             return;
         }
-        let removed: Vec<Val> = {
-            let mut lists = self.items.borrow_mut();
-            let Some(items) = lists.get_mut_counted(id as usize) else { return };
-            let range = range.start.min(items.len())..range.end.min(items.len());
-            for &item in &items[range.clone()] {
-                super::refcount::track_remove(item);
-            }
-            items.drain(range).collect()
-        };
+        let mut removed = Vec::new();
+        self.items.borrow_mut().cut_counted(id as usize, range, |value| {
+            super::refcount::track_remove(value);
+            removed.push(value);
+        });
         self.forget(id, &removed);
     }
 
