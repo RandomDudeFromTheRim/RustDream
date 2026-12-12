@@ -1721,8 +1721,10 @@ fn static_ordinals_preserve_first_match_in_active_manifest() {
 }
 
 fn icon_ordinal(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
-    let Some(value) = value.map(|value| vm.appearance_icon(value)) else { return 0xffff };
-    if !matches!(value.tag, 0x0c | 0x27) {
+    // Unsupported or missing disk files remain file handles. Do not treat
+    // their string IDs as disk cache indices, or try reading them every tick.
+    let Some(value) = value.filter(|value| value.tag != 0x27).map(|value| vm.appearance_icon(value)) else { return 0xffff };
+    if value.tag != 0x0c {
         return 0xffff;
     }
     if value.data & 0x8000_0000 != 0 {

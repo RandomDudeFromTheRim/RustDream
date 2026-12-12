@@ -3709,7 +3709,7 @@ impl<'a> Vm<'a> {
                                 // as `A.icon = I` does.
                                 let value = match proxy {
                                     VarProxy::Obj(owner) if idx.data == self.icon_field
-                                        && matches!(value.tag, PIXELS | 0x29 | 0x0c)
+                                        && matches!(value.tag, PIXELS | 0x29 | 0x0c | 0x27)
                                         && self.has_appearance_var(f, Val::object(owner)) =>
                                         self.appearance_icon(value),
                                     _ => value,
@@ -7139,7 +7139,7 @@ impl<'a> Vm<'a> {
         };
         // `A.icon = I` keeps a cache file of I as it is now (iconproc T36,
         // iconblend T15).
-        let value = if matches!(value.tag, PIXELS | 0x29 | 0x0c)
+        let value = if matches!(value.tag, PIXELS | 0x29 | 0x0c | 0x27)
             && matches!(var, Var::Field(id) if id == self.icon_field)
             && let Some(owner) = field_target(f)
             && self.has_appearance_var(f, Val::object(owner as u32))
