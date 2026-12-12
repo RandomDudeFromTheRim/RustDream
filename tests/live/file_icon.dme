@@ -27,11 +27,12 @@
             preloaded.vars[attribute] = attributes[attribute]
         var/obj/file_icon_probe/direct = new(locate(1, 2, 1))
         direct.name = "file icon loose direct"
-        direct.icon = file("loose.dmi")
+        direct.icon = file("icons/loose.dmi")
         direct.icon_state = "d"
         var/obj/file_icon_probe/repeated = new(locate(1, 3, 1))
         repeated.name = "file icon loose preloader"
-        repeated.vars["icon"] = file("loose.dmi")
+        repeated.vars["icon"] = file("icons/loose.dmi")
         repeated.icon_state = "e"
+        src << "FILE ICON paths: [preloaded.icon]|[direct.icon]|[repeated.icon]"
         sleep(5)
         world.log << "FILE ICON: finished"

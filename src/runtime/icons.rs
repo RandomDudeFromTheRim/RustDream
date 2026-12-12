@@ -2021,15 +2021,16 @@ impl Vm<'_> {
             // Their string IDs are not DMB resource ordinals. Snapshot the DMI
             // once on assignment, preserving the original states and directions.
             let path = self.resolve_path(&self.string_of(value.data));
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return value };
-            if crate::net::messages::file_name_type(name) != 3 {
+            let Ok(path) = std::path::absolute(path) else { return value };
+            let name = path.to_string_lossy();
+            if crate::net::messages::file_name_type(&name) != 3 {
                 return value;
             }
             let Ok(bytes) = std::fs::read(&path) else { return value };
             if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return value;
             }
-            self.icon_store.cache_file_resource(name.to_owned(), bytes)
+            self.icon_store.cache_file_resource(name.into_owned(), bytes)
         } else if value.tag == PIXELS || (value.tag == 0x29 && self.is_icon(value)) {
             match (self.icon_file_bytes(value), self.icon_ref_bytes(value)) {
                 (Some(bytes), Some(reference)) => self.icon_store.appearance_resource(bytes, reference),
