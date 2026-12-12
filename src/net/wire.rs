@@ -1680,6 +1680,46 @@ fn template(kind: u8, dir: u8) -> &'static [u8] {
 /// (`Server::declare_vm_resources`); before that it is queued for the next
 /// declaration, counted as missed (`IconStore::missed_ordinals`) and sent as
 /// 0xffff. A compiled resource is found by its cache key in the static list.
+pub(crate) struct StaticResourceOrdinals {
+    files: std::sync::Arc<[ResourceFile]>,
+    first: HashMap<u32, u32>,
+}
+
+impl StaticResourceOrdinals {
+    pub(crate) fn new(files: std::sync::Arc<[ResourceFile]>) -> Self {
+        let mut first = HashMap::with_capacity(files.len());
+        for (index, file) in files.iter().enumerate() {
+            first.entry(file.id).or_insert(index as u32);
+        }
+        Self { files, first }
+    }
+}
+
+fn static_resource_ordinal(
+    index: Option<&StaticResourceOrdinals>,
+    files: &[ResourceFile],
+    id: u32,
+) -> Option<u32> {
+    if let Some(index) = index
+        && std::ptr::eq(index.files.as_ref(), files)
+    {
+        return index.first.get(&id).copied();
+    }
+    files.iter().position(|file| file.id == id).map(|i| i as u32)
+}
+
+#[test]
+fn static_ordinals_preserve_first_match_in_active_manifest() {
+    let a = ResourceFile::new("a", vec![1]);
+    let b = ResourceFile::new("b", vec![2]);
+    let files = std::sync::Arc::from(vec![a.clone(), b.clone(), a.clone()]);
+    let index = StaticResourceOrdinals::new(files);
+    assert_eq!(static_resource_ordinal(Some(&index), &index.files, a.id), Some(0));
+    assert_eq!(static_resource_ordinal(Some(&index), &index.files, b.id), Some(1));
+    assert_eq!(static_resource_ordinal(Some(&index), &index.files[1..], a.id), Some(1));
+    assert_eq!(static_resource_ordinal(Some(&index), &[], b.id), None);
+}
+
 fn icon_ordinal(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> u32 {
     let Some(value) = value.map(|value| vm.appearance_icon(value)) else { return 0xffff };
     if !matches!(value.tag, 0x0c | 0x27) {
@@ -1691,7 +1731,7 @@ fn icon_ordinal(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> 
     let Some((crc, _)) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
         return 0xffff;
     };
-    resources.iter().position(|r| r.id == crc).map_or(0xffff, |i| i as u32)
+    static_resource_ordinal(vm.wire_resource_ordinals.as_ref(), resources, crc).unwrap_or(0xffff)
 }
 
 impl<'a, 'b> Builder<'a, 'b> {
@@ -2540,6 +2580,8 @@ pub enum AtomRole {
     AnimationStep,
     /// A `client.screen` entry (map_view objects in secondary map controls too).
     Screen,
+    /// An animation endpoint for a screen entry contains its effective pixel offsets.
+    ScreenAnimation,
     /// The client's own mob, facing `dir`. `moved` marks the appearance
     /// `Atom_SetDir` creates on a changed nonzero step: raw `dir` plus the
     /// `0x200` movement flag. An unchanged step keeps the earlier appearance.
@@ -2643,7 +2685,7 @@ pub fn atom_record_body(
         AtomRole::Map | AtomRole::AnimationStep => {
             (template(kind, dir), name_initial(&name), class_flags)
         }
-        AtomRole::Screen => {
+        AtomRole::Screen | AtomRole::ScreenAnimation => {
             // HUD appearances use the first character of the object name, not
             // the icon state; the controlled screen probe pins this down.
             let short = name_initial(&name);
@@ -2688,7 +2730,7 @@ pub fn atom_record_body(
             record.pointers[index] = Pointer::Number(pointer.clamp(0.0, 255.0) as u8);
         }
     }
-    if role == AtomRole::Screen {
+    if matches!(role, AtomRole::Screen | AtomRole::ScreenAnimation) {
         // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
         record.screen_loc = text_any_live(vm, object_id, "screen_loc");
     }
@@ -2698,7 +2740,7 @@ pub fn atom_record_body(
     // HUD var reads zero. An animation step's zero is a real endpoint value: DD
     // derives it from the fields written by animate(), so read those fields
     // directly and keep an explicit zero in the body.
-    if role == AtomRole::AnimationStep {
+    if matches!(role, AtomRole::AnimationStep | AtomRole::ScreenAnimation) {
         record.vars.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
             .map(|name| number_any(vm, object_id, name).map_or(0, clamp_i16));
     }
@@ -2707,7 +2749,7 @@ pub fn atom_record_body(
     // mob map appearances with the offsets zeroed, or the client would add both.
     // Animation steps use `AnimationStep` instead and keep them in the body;
     // turfs and areas keep them in every appearance.
-    if role == AtomRole::Map && matches!(kind, 0x08 | 0x09) {
+    if matches!(role, AtomRole::Map | AtomRole::Screen) && matches!(kind, 0x08 | 0x09) {
         record.vars.pixel = [0; 4];
     }
     let layered = layered_ids(vm, resources, Val::object(object_id), sink);
@@ -2817,6 +2859,8 @@ fn appearance_value_body(
     record.layer = num("layer").unwrap_or(-1.0);
     let flags = num("appearance_flags").map_or(0, |v| v as u32);
     record.word = appearance_word(flags, vm.appearance_bits(value));
+    record.pointers = ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"]
+        .map(|name| Pointer::Number(num(name).unwrap_or(0.0).clamp(0.0, 255.0) as u8));
     let v = &mut record.vars;
     v.invisibility = num("invisibility").map_or(0, |n| clamp_i8(n) as u8);
     v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"].map(|n| num(n).map_or(0, clamp_i16));
@@ -2874,6 +2918,7 @@ pub fn image_appearance_body(
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
     record.id = appid;
@@ -2886,7 +2931,12 @@ pub fn image_appearance_body(
     record.text = String::new();
     let overrides = field_any(vm, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
+    record.pointers = ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"]
+        .map(|name| Pointer::Number(number_any(vm, object_id, name).unwrap_or(0.0).clamp(0.0, 255.0) as u8));
     fill_live_record(vm, resources, object_id, &mut record);
+    let layered = layered_ids(vm, resources, Val::object(object_id), sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
 }
 
@@ -2899,7 +2949,7 @@ pub fn screen_appearance_body(
     object_id: u32,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
-    atom_record_body(vm, resources, object_id, 0, AtomRole::Screen, sink)
+    atom_record_body(vm, resources, object_id, 0, AtomRole::ScreenAnimation, sink)
 }
 
 /// Read one client's live `screen` list into generated HUD frames.
@@ -2913,6 +2963,7 @@ pub fn hud_from_vm_with(
     resources: &[ResourceFile],
     client_id: u32,
     previous: Option<&WireHud>,
+    cached: &HashMap<u32, WireHudPlacement>,
     appid_base: u32,
     alloc_ref: &mut dyn FnMut(u32, u8) -> (u32, u16),
     sink: &mut dyn OverlaySink,
@@ -2957,7 +3008,9 @@ pub fn hud_from_vm_with(
     };
     let mut placements = Vec::with_capacity(objects.len());
     for object_id in objects {
-        if let Some((appid, kind, icon)) = builder.register_hud(object_id, sink) {
+        let appearance = cached.get(&object_id).map(|p| (p.appid, p.kind, p.icon))
+            .or_else(|| builder.register_hud(object_id, sink));
+        if let Some((appid, kind, icon)) = appearance {
             let (ref_id, key) = alloc_ref(object_id, kind);
             // Stock's `0x0076` version is the same generation key published in
             // boot `0x0008` for that inview record.
@@ -2983,7 +3036,8 @@ fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
 /// and matrices. Equal digests mean `hud_from_vm` would build the same
 /// snapshot. Everything is read in place with an Fx-style mix, so an
 /// unchanged HUD costs a walk over its fields.
-pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
+pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32, members: &mut Vec<(u32, u64)>) -> Option<u64> {
+    members.clear();
     let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
     let ids = vm.appearance_var_ids();
     let digest = Digest { objects: &vm.objects.borrow(), lists: &vm.lists(), transform: ids.transform, filters: ids.lists[3] };
@@ -2991,8 +3045,10 @@ pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
     let mut h = 0u64;
     for item in items.get(screen.data as usize).map(Vec::as_slice).unwrap_or_default() {
         if item.tag == 0x29 {
+            let member = digest.object(item.data, 2, true);
+            members.push((item.data, member));
             h = mix(h, u64::from(item.data));
-            h = mix(h, digest.object(item.data, 2, true));
+            h = mix(h, member);
         }
     }
     Some(h)
@@ -3155,10 +3211,15 @@ impl WireWorld {
     }
 
     pub fn bounds_body_with(&self, second: bool, view: Viewport) -> Vec<u8> {
-        let mut w = Writer::with_capacity(24);
-        w.u16le(self.width).u16le(self.height)
-            .raw(&Self::bounds_view_words(second, view));
-        w.into_vec()
+        Self::bounds_bytes((self.width, self.height), second, view).to_vec()
+    }
+
+    pub(super) fn bounds_bytes((width, height): (u16, u16), second: bool, view: Viewport) -> [u8; 24] {
+        let mut body = [0; 24];
+        body[..2].copy_from_slice(&width.to_le_bytes());
+        body[2..4].copy_from_slice(&height.to_le_bytes());
+        body[4..].copy_from_slice(&Self::bounds_view_words(second, view));
+        body
     }
 
     /// Side of the square map cache Stock DD sends in `0x0061`/`0x0020`.
@@ -3810,18 +3871,24 @@ impl WireWorld {
         resources: &[ResourceFile],
         client_id: u32,
         previous: Option<&WireHud>,
+        unchanged: &HashSet<u32>,
     ) -> (WireHud, Vec<u32>) {
+        let cached: HashMap<_, _> = previous.into_iter().flat_map(|hud| &hud.placements)
+            .filter(|p| unchanged.contains(&p.object_id))
+            .map(|&p| (p.object_id, p)).collect();
         // Overlay and underlay members first: they draw dynamic ids, which must
         // not land in the run the screen atoms take next.
         let mut live = LiveOverlays::new(self);
         for object in screen_objects(vm, client_id).unwrap_or_default() {
-            layered_ids(vm, resources, Val::object(object), &mut live);
+            if !cached.contains_key(&object) {
+                layered_ids(vm, resources, Val::object(object), &mut live);
+            }
         }
         let LiveOverlays { recycled, passing, .. } = live;
         let appid_base = self.next_appid();
         let refs = &mut self.refs;
         let mut sink = InternedOverlays(&self.layered_appids, &passing);
-        let hud = hud_from_vm_with(vm, resources, client_id, previous, appid_base, &mut |object, kind| {
+        let hud = hud_from_vm_with(vm, resources, client_id, previous, &cached, appid_base, &mut |object, kind| {
             refs.ensure(Table::for_wire_kind(kind), object)
         }, &mut sink);
         (hud, recycled)
@@ -4316,6 +4383,28 @@ impl WireWorld {
         out
     }
 
+    /// Direct movable pixel writes belong to the sixth object-table array.
+    /// The screen placement and its base appearance do not change.
+    pub(super) fn screen_pixel_frames(items: &[(Table, u32, u16, [i16; 4])]) -> Vec<(u16, Vec<u8>)> {
+        let mut frames = Vec::new();
+        for table in [Table::Obj, Table::Mob] {
+            let send: Vec<_> = items.iter().filter(|(kind, ..)| *kind == table).collect();
+            for chunk in send.chunks(MAX_RECORDS) {
+                let mut body = Writer::with_capacity(12 + chunk.len() * 14);
+                body.u8(1).raw(&[0; 5]).u8(chunk.len() as u8);
+                for &&(_, reference, key, pixel) in chunk {
+                    body.u32le(reference).u16le(key);
+                    for offset in pixel {
+                        body.u16le(offset as u16);
+                    }
+                }
+                body.raw(&[0; 5]);
+                frames.push(table_frame(table, body.into_vec()));
+            }
+        }
+        frames
+    }
+
     /// Boot-only variant of `0x0008` for an explicit item list. Stock DD's first
     /// inview frame declares the eye's two camera arrays before the ordinary
     /// movable records; later movement frames use the shorter form. An empty
@@ -4487,6 +4576,38 @@ pub(crate) fn capture_world_for_tests() -> WireWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_member_reuse_preserves_dirty_rebuild_and_screen_order() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = capture_world();
+            let frame = vm.standalone_frame(crate::runtime::Val::null(), 0);
+            let make = |class_id, fields| vm.objects.borrow_mut().push(
+                crate::runtime::ObjSlot { class_id, fields, created: 0 }
+            );
+            let left = make(1, Default::default());
+            let right = make(1, Default::default());
+            let screen = frame.push_list(vec![Val::object(left), Val::object(right)]);
+            let mut fields = crate::runtime::Fields::default();
+            fields.insert(vm.alloc_name("screen"), Val { tag: 0x28, data: screen });
+            let client = make(0, fields);
+            let (before, _) = world.hud_from_vm(vm, &[], client, None, &HashSet::new());
+            assert_eq!(before.placements.len(), 2);
+            world.reserve_appids(before.placements.iter().map(|p| p.appid));
+
+            vm.objects.borrow_mut().get_mut(right as usize).unwrap().fields
+                .insert(vm.alloc_name("name"), Val { tag: 0x06, data: vm.alloc_name("changed") });
+            vm.dmlists.borrow_mut().get_mut(screen as usize).unwrap().reverse();
+            let mut rebuilt_world = world.clone();
+            let (rebuilt, _) = rebuilt_world.hud_from_vm(vm, &[], client, Some(&before), &HashSet::new());
+            let (reused, _) = world.hud_from_vm(vm, &[], client, Some(&before), &HashSet::from([left]));
+            assert_eq!(reused, rebuilt);
+            assert_eq!(reused.placements[0].object_id, right);
+            assert_ne!(reused.placements[0].appid, before.placements[1].appid);
+            assert_eq!(reused.placements[1], before.placements[0]);
+            assert_eq!(reused.appearances.len(), 1);
+        });
+    }
 
     /// A movement from one tile west, for the test-only builders that do not
     /// track `position_sent` themselves.

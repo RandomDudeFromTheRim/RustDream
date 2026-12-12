@@ -1,0 +1,3 @@
+#define PROBE "regexnext"
+#include "regexnext.dm"
+#include "../_shared/oracle.dm"

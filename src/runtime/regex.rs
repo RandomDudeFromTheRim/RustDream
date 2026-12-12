@@ -23,7 +23,15 @@ pub(crate) struct RegexStore {
 struct RegexState {
     engine: Regex,
     global: bool,
-    cursor: Option<(Val, usize)>,
+    cursor: Option<RegexCursor>,
+}
+
+#[derive(Clone, Copy)]
+struct RegexCursor {
+    text: Val,
+    next: Val,
+    byte: usize,
+    chars: bool,
 }
 
 impl RegexStore {
@@ -62,9 +70,9 @@ impl RegexStore {
     pub(crate) fn remove(&self, id: u32) {
         self.active_cursors.borrow_mut().remove(&id);
         if let Some(state) = self.states.borrow_mut().remove(&id)
-            && let Some((value, _)) = state.cursor
+            && let Some(cursor) = state.cursor
         {
-            crate::runtime::refcount::candidate(value);
+            crate::runtime::refcount::candidate(cursor.text);
         }
     }
 
@@ -186,10 +194,23 @@ impl Vm<'_> {
         let state = states.get_mut(&subject.data).ok_or("invalid regex")?;
         let (mut start_byte, end_byte) = bounds(text, start, end, chars);
         if state.global
-            && let Some((last, next)) = state.cursor
-            && (last == hay || (last.tag == 0x06 && self.string_rc(last.data).as_str() == text))
+            && let Some(cursor) = state.cursor
+            && (cursor.text == hay || (cursor.text.tag == 0x06 && self.string_rc(cursor.text.data).as_str() == text))
         {
-            start_byte = start_byte.max(next);
+            let next = self.regex_store.fields[NEXT]
+                .and_then(|id| {
+                    let objects = f.objects.borrow();
+                    object_field(f, objects.get(subject.data as usize)?, id)
+                })
+                .unwrap_or_else(Val::null);
+            if next.tag == 0x2a {
+                let byte = if next == cursor.next && chars == cursor.chars {
+                    cursor.byte
+                } else {
+                    bounds(text, next, Val::null(), chars).0
+                };
+                start_byte = start_byte.max(byte);
+            }
         }
         let captures = if start_byte <= end_byte {
             state
@@ -200,9 +221,9 @@ impl Vm<'_> {
             None
         };
         let Some(captures) = captures else {
-            if let Some((value, _)) = state.cursor.take() {
+            if let Some(cursor) = state.cursor.take() {
                 self.regex_store.active_cursors.borrow_mut().remove(&subject.data);
-                crate::runtime::refcount::candidate(value);
+                crate::runtime::refcount::candidate(cursor.text);
             }
             self.regex_store.set(f, subject, NEXT, Val::null());
             return Ok(Val::num(0.0));
@@ -255,14 +276,15 @@ impl Vm<'_> {
         } else {
             Val::null()
         };
-        let cursor = state.global.then_some((hay, next));
-        if let Some((v, _)) = cursor {
-            self.regex_store.active_cursors.borrow_mut().insert(subject.data, v);
+        let next_position = if state.global { Val::num((offset(next) + 1) as f32) } else { Val::null() };
+        let cursor = state.global.then_some(RegexCursor { text: hay, next: next_position, byte: next, chars });
+        if let Some(cursor) = cursor {
+            self.regex_store.active_cursors.borrow_mut().insert(subject.data, cursor.text);
         } else {
             self.regex_store.active_cursors.borrow_mut().remove(&subject.data);
         }
-        if let Some((old, _)) = std::mem::replace(&mut state.cursor, cursor) {
-            crate::runtime::refcount::candidate(old);
+        if let Some(old) = std::mem::replace(&mut state.cursor, cursor) {
+            crate::runtime::refcount::candidate(old.text);
         }
         // A global Find keeps the text it searched in `text`.
         if state.global {
@@ -273,16 +295,7 @@ impl Vm<'_> {
             .set(f, subject, 1, self.regex_text(matched.as_str()));
         self.regex_store.set(f, subject, 2, group);
         self.regex_store.set(f, subject, 3, index);
-        self.regex_store.set(
-            f,
-            subject,
-            4,
-            if state.global {
-                Val::num((offset(next) + 1) as f32)
-            } else {
-                Val::null()
-            },
-        );
+        self.regex_store.set(f, subject, NEXT, next_position);
         Ok(index)
     }
 

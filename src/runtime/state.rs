@@ -2894,6 +2894,10 @@ pub(crate) struct TaskState {
 /// (a `world` target).
 #[derive(Clone, Debug)]
 pub(crate) enum Outbound {
+    /// Bounds announcements are ordered with DM output. The map grid is sent
+    /// later, once the VM finishes the slice.
+    ClientBounds { client: u32, view: (u16, u16), world: (u16, u16) },
+    WorldBounds { width: u16, height: u16 },
     /// `target << text` (0x03/0x04) aimed at a client.
     Output { clients: Vec<u32>, text: String, control: Option<String> },
     /// `target << output(text, control)` (WinOutput, 0x10b).
@@ -3023,6 +3027,7 @@ pub(crate) struct Vm<'a> {
     /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
     /// every screen atom, so rescanning the table per read dominates refreshes.
     pub(crate) wire_field_ids: RefCell<HashMap<String, Vec<u32>>>,
+    pub(crate) wire_resource_ordinals: Option<crate::net::wire::StaticResourceOrdinals>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
     /// Per-client legacy stat panels (`stat()`/`statpanel()`, `client/Stat`).
@@ -3711,6 +3716,7 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         pending: RefCell::new(super::task_queue::TaskQueue::default()),
         world_exports: RefCell::new(Default::default()),
         wire_field_ids: RefCell::new(HashMap::new()),
+        wire_resource_ordinals: None,
         outbound: RefCell::new(Vec::new()), stat: Default::default(),
         verb_updates: RefCell::new(Vec::new()), verb_list_owners: RefCell::new(HashMap::new()),
         client_images: RefCell::new(Default::default()), winget_next: Cell::new(0),

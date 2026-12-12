@@ -372,6 +372,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn advance_tick(&self) {
         self.now.set(self.now.get() + 1);
+        crate::crash_record::tick(self.now.get());
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
         self.world.animation_clock_gap.set(0.0);
         let started = std::time::Instant::now();
@@ -442,6 +443,10 @@ impl<'a> Vm<'a> {
             // (DM reference, sleep; dd.exe, tests/probes_diff/lifecycle2 T2).
             let src = frames[k].f.src;
             if src.tag == 0x29 && self.objects.borrow().is_deleted(src.data) {
+                if let Some(discarded) = value.take() {
+                    super::refcount::candidate(discarded);
+                }
+                super::refcount::release_cont_roots(&frames[k]);
                 value = Some(Val::null());
                 k += 1;
                 continue;
@@ -454,12 +459,16 @@ impl<'a> Vm<'a> {
                         c.f.flag = self.truthy(&v);
                         c.stack.push(v);
                     }
-                    ResumeAction::PushConst(kv) => c.stack.push(kv),
-                    ResumeAction::None | ResumeAction::Discard => {}
+                    ResumeAction::PushConst(kv) => {
+                        super::refcount::candidate(v);
+                        c.stack.push(kv);
+                    }
+                    ResumeAction::None | ResumeAction::Discard => super::refcount::candidate(v),
                 }
             }
             let prev_proc = self.cur_proc.get();
             self.cur_proc.set(c.proc);
+            let _crash_proc = crate::crash_record::ProcScope::enter(c.proc);
             self.call_stack.borrow_mut().push(c.proc);
             let saved_dbg = self.push_trace_frame(c.proc, &c.f);
             self.suspended.set(false);
@@ -471,6 +480,7 @@ impl<'a> Vm<'a> {
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
             let saved_tries = self.open_tries.replace(outer_tries);
             let parents = crate::profiler::resume_parents(frames[k + 1..].iter().rev().map(|frame| frame.proc));
+            let _current_frame = super::refcount::CurrentFrame::enter(&c.f);
             let out = {
                 // Suspended callers leave `pending` while the chain resumes.
                 // Root them only for this slice: the running frame is visible
@@ -520,11 +530,30 @@ impl<'a> Vm<'a> {
                         self.audit_initializer_outcome(c.proc, "returned");
                         self.record_completion(c.proc);
                     }
+                    super::refcount::release_cont_roots(&c);
+                    let extra_return = super::byondapi::take_extra_return();
+                    let deliver = !extra_return && frames.get(k + 1)
+                        .map_or(hook.is_some(), |caller| matches!(caller.action, ResumeAction::Push | ResumeAction::PushSetFlag));
+                    if !deliver {
+                        super::refcount::candidate(v);
+                    }
+                    let returned = if deliver { v } else { Val::null() };
+                    // The callers' frame and operand roots must remain visible while
+                    // settling the frame that completed this slice.
+                    let _outer_frames: Vec<_> = frames[k + 1..].iter().rev()
+                        .map(|outer| super::refcount::ActiveFrame::enter(&outer.f)).collect();
+                    let _outer_values = self.world.native_root_scopes.hold(
+                        &self.world.ref_counts,
+                        frames[k + 1..].iter().flat_map(|outer| outer.stack.iter().copied().chain(
+                            match outer.action { ResumeAction::PushConst(value) => Some(value), _ => None }
+                        )).collect(),
+                    );
+                    self.settle_zero_queue_on_exit(&c.f, returned);
                     value = Some(v);
                     k += 1;
                     // The first return after a Byondapi await also ends the caller,
                     // which hands on its own `.` (runtime/byondapi.rs).
-                    if super::byondapi::take_extra_return() {
+                    if extra_return {
                         if k < frames.len() {
                             value = Some(frames[k].f.dot);
                             k += 1;
@@ -714,6 +743,20 @@ impl<'a> Vm<'a> {
     pub(crate) fn take_outbound(&self) -> Vec<Outbound> {
         self.world.outbound_input_prompts.set(0);
         std::mem::take(&mut *self.outbound.borrow_mut())
+    }
+
+    /// Bounds changes and earlier output precede the map pass they trigger.
+    pub(crate) fn take_outbound_through_bounds(&self) -> Vec<Outbound> {
+        let mut outbound = self.outbound.borrow_mut();
+        let Some(last) = outbound.iter().rposition(|message| matches!(
+            message, Outbound::ClientBounds { .. } | Outbound::WorldBounds { .. }
+        )) else {
+            return Vec::new();
+        };
+        let messages: Vec<_> = outbound.drain(..=last).collect();
+        let prompts = messages.iter().filter(|message| matches!(message, Outbound::InputPrompt { .. })).count();
+        self.world.outbound_input_prompts.set(self.world.outbound_input_prompts.get() - prompts);
+        messages
     }
 
     /// Queue an appearance refresh after a DM `verbs` list mutation.

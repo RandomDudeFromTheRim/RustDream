@@ -1405,9 +1405,12 @@ pub(crate) fn release_frame_roots(f: &Frame) {
     for_each_released_frame_native_value(f, candidate);
 }
 
-/// A suspended continuation also owns the value its call site will deliver.
+/// A suspended continuation owns operands as well as the value its call site will deliver.
 pub(crate) fn release_cont_roots(cont: &Cont) {
     release_frame_roots(&cont.f);
+    for &value in &cont.stack {
+        candidate(value);
+    }
     if let ResumeAction::PushConst(value) = cont.action {
         candidate(value);
     }
@@ -2615,6 +2618,9 @@ impl<'a> Vm<'a> {
                             || active_slice_holds_exact(&active, frame_ptr, val)
                     };
                     if held {
+                        if tag == 0x28 && frame_roots && stack.contains(&val) {
+                            counts.deferred.push((tag, id, frame_addr));
+                        }
                         if stats {
                             SETTLE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -2790,6 +2796,9 @@ impl<'a> Vm<'a> {
                 // here would rescan every root-held value on each query.
                 if stats {
                     SETTLE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if tag == 0x28 && frame_roots && stack.contains(&target) {
+                    self.world.ref_counts.borrow_mut().deferred.push((tag, id, frame_addr));
                 }
                 if let Some(min_q) = defer_sample_min_query() && query >= min_q {
                     let n = DEFER_SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3075,6 +3084,13 @@ impl<'a> Vm<'a> {
         let objects = self.objects.borrow();
         ACTIVE.with(|active_cell| {
             let active = active_cell.borrow();
+            if ret_owner.tag == 0x28 && !counts.is_held_or_pinned(ret_owner)
+                && let Some(&caller) = active.iter().rev().find(|&&ptr| ptr != frame_ptr)
+            {
+                // A returned temporary may be consumed straight from the operand stack.
+                // Its caller can release it even when no local ever stored it.
+                counts.deferred.push((ret_owner.tag, ret_owner.data, caller as usize));
+            }
             let mut visit = |value: Val| {
                 if !matches!(value.tag, 0x28 | 0x29) {
                     return;
@@ -3484,9 +3500,14 @@ mod tests {
         let assoc_only = RefCell::new(super::super::IdBits::for_heap());
         let lent_ids = super::super::textref::LentIds::default();
         let objects = RefCell::new(super::super::ObjectArena::default());
+        let grid = RefCell::new(MapGrid {
+            dimensions: (0, 0, 0),
+            turfs: Vec::new(),
+            positions: Default::default(),
+        });
         let lists = super::super::lists::Lists {
             items: &items, assoc: &assoc, alists: &alists, dead: &dead,
-            assoc_only: &assoc_only, lent_ids: &lent_ids, objects: &objects, class_tags: &[],
+            assoc_only: &assoc_only, lent_ids: &lent_ids, objects: &objects, grid: &grid, class_tags: &[],
         };
         let survivor = lists.create_pinned(vec![Val::num(42.0)], false);
         for batch in 0..3 {

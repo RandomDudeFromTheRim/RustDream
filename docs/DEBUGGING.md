@@ -22,6 +22,8 @@ in [NETWORK-LIMITS.md](NETWORK-LIMITS.md).
 | `tests/tools/check_reboot.py` | Native reboot/Del ordering and override checks; `--repeat`, `--no-parent`, `--long-del`, `--long-shutdown`. |
 | `tests/tools/check_walking.py` | Fresh DD-vs-release comparison of directional and target-following walk timing, callback context/refcounts, replacement, cancellation, blocking, deletion, yielding/error containment and mover/target lifetime/slot order; enables the independent refcount audit. `--towards-only` limits the matrix, `--engine dd` prints only native observations. |
 | `tests/live/check_reboot.py` | Hidden DreamSeeker reboot over one TCP socket; `--certify` also requires DD-certified account identity before and after reload. |
+| `tests/live/wire_diff.py --out logs/wire/session.json` | Captures a scripted hidden-client session twice on DreamDaemon and once on RustDream. Reports frame counts and compares decoded HUD, map, image, animation and resource events between script markers. Use `--fixture image_composition` for nested images and `--captures DD1 DD2 OURS` to recheck saved captures. |
+| `tools/scripts/bench_mixedlist.py OLD.exe NEW.exe` | Pairs release timings for 12,000 keyed inserts into a mixed list. Both binaries must produce the expected result. The timed interval excludes DMB loading. |
 | `tests/live/check_walk_cancel.py` | Fresh DD-vs-release cancellation checks for default and overridden client movement and Center's usr-specific cancellation/null result, including a direction key on the hidden desktop; leaves the user's input untouched and closes its clients/servers. Run under `machine_slot.py live`. |
 | `tests/tools/check_byond_export.py` | Four-way DD/RustDream Topic, attachment and savefile interoperability checks. |
 | `tests/tools/check_walk_selection.py` | Exact seeded DD-vs-release tile away/random selection. Builds a test-only CRT seed DLL for i686/x64; the runtime has no fixture hooks. `--case random:plain:5:42` isolates one case; `--small-world` and `--view 1`/`--view 19x3` check default-distance boundaries. Failure JSON stays under ignored `logs/walk-selection/`. |
@@ -86,6 +88,7 @@ Set to any value to enable unless noted.
 
 | Variable | Effect |
 |---|---|
+| `RUSTYOND_CRASH_LOG` | Path to a local fault log. Rust panics include details, PID, thread, simulation tick and active DM procedure index when available. Windows also records unhandled native exceptions with their code, fault address, module and relative offset when available. The file's parent directory must exist. Standard panic output and OS exception handling are preserved. |
 | `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`), self (`[proself]`) and root-action (`[proaction]`) time, plus per-opcode time (`[profop]`, `[proftarget]`), with totals and percentages. Printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, and at the end of a headless run even when MC initialization times out. Roughly doubles run time. |
 | `RUSTYOND_PROFILE_PROCS` | Like `RUSTYOND_PROFILE` but skips the per-opcode timer: proc/action timing only, lower overhead. |
 | `RUSTYOND_PROFILE_OPS` | Adds the per-opcode timer when `RUSTYOND_PROFILE_PROCS` is set. |

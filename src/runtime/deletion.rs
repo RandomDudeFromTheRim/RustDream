@@ -22,6 +22,15 @@ fn erase_iterator(iter: &mut IterState, targets: Option<&[u32]>, deleted: impl F
 impl Vm<'_> {
     /// Called only after actual deallocation, never merely after a Del override.
     pub(crate) fn erase_deleted_object(&self, dead: Val) {
+        self.erase_deallocated_value(dead, false);
+    }
+
+    /// Map resize rewrites removed turf keys in alists, retaining the nodes.
+    pub(super) fn erase_resized_turf(&self, dead: Val) {
+        self.erase_deallocated_value(dead, true);
+    }
+
+    fn erase_deallocated_value(&self, dead: Val, resized_turf: bool) {
         let mut timer = super::deletion_stats::Timer::new(0);
         self.world.deletion_epoch.set(
             self.world
@@ -100,7 +109,7 @@ impl Vm<'_> {
             lists.dedup();
             for id in lists {
                 if !self.contents.borrow().vis.is_locs_view(id as u32) {
-                    self.lists().erase_object_reference(id as u32, dead);
+                    self.lists().erase_object_reference(id as u32, dead, resized_turf);
                 }
             }
         }

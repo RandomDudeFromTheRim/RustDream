@@ -5293,7 +5293,7 @@ impl<'a> Vm<'a> {
                         // `del world` is ShutdownWorld: deferred, the proc carries on.
                         self.request_shutdown();
                     } else if v.tag == 0x28 && v.data != u32::MAX {
-                        if self.world.ref_counts.borrow().owner_value(v) != v {
+                        if self.lists().is_alist(v.data) || self.world.ref_counts.borrow().owner_value(v) != v {
                             return Err("bad del".into());
                         }
                         // A killed list drops its item/assoc buffers immediately.

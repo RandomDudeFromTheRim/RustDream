@@ -28,7 +28,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "movement_mode" | "tick_usage" | "map_cpu" | "type" | "verbs" | "address" | "gender"
             | "vars" | "script" | "inactivity" | "authenticate" | "parent_type" | "virtual_eye"
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
-            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag"
+            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "view"
     )
 }
 
@@ -185,6 +185,15 @@ impl Vm<'_> {
             if !unchanged {
                 return Err(error);
             }
+        }
+        if is_client && name == "view" && f.world.journal_enabled.get() {
+            let (width, height, _) = f.world.grid.borrow().dimensions;
+            self.outbound.borrow_mut().push(Outbound::ClientBounds {
+                client: owner.data,
+                view: self.view_diameter(value),
+                world: (width.clamp(0, i32::from(u16::MAX)) as u16,
+                        height.clamp(0, i32::from(u16::MAX)) as u16),
+            });
         }
         if is_client && matches!(name, "fps" | "tick_lag") {
             // `Client_WriteVar` (10174a70) stores `fps` as 1000/fps and
