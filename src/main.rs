@@ -2421,11 +2421,14 @@ fn run_world(host: &mut ReloadHost) {
     // A wire server must boot the DMB: desktop frames come from the VM, never
     // from captured fixtures.
     let boot = args.iter().any(|a| a == "--boot") || listen.is_some();
+    let paced = args.iter().any(|a| a == "--paced");
     let serve_ticks: usize = args
         .iter()
         .position(|a| a == "--serve")
         .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
         .unwrap_or(0);
+    assert!(!paced || (boot && !server_mode && serve_ticks > 0),
+        "--paced requires headless --boot --serve N");
     let mc_deadline = args.iter().position(|a| a == "--until-mc").map(|i| {
         args.get(i + 1).and_then(|n| n.parse::<u64>().ok()).filter(|&n| n > 0)
             .expect("--until-mc requires a positive tick limit")
@@ -4810,6 +4813,7 @@ fn run_world(host: &mut ReloadHost) {
                 }
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
+                        let start = paced.then(std::time::Instant::now);
                         let mut timing = TickTiming::start(slow_tick_threshold);
                         let measured_tick = timing.as_ref().map(|_| vm.now.get());
                         vm.drain();
@@ -4821,6 +4825,17 @@ fn run_world(host: &mut ReloadHost) {
                             host.reboot = true;
                             vm.database_store.close_all();
                             return;
+                        }
+                        if let Some(start) = start {
+                            let period = std::time::Duration::from_secs_f64(
+                                (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001));
+                            if let Some(wait) = period.checked_sub(start.elapsed()) {
+                                let before = std::time::Instant::now();
+                                std::thread::sleep(wait);
+                                if let Some(timer) = &mut timing {
+                                    timer.exclude_wait(before.elapsed());
+                                }
+                            }
                         }
                         vm.advance_tick();
                         TickTiming::mark(&mut timing, TickStage::Advance);

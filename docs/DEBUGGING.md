@@ -143,3 +143,10 @@ cargo build --release --locked
 # Optional: rustup target add i686-pc-windows-msvc
 ./tests/probes_diff/run_ci.ps1 -Suite full
 ```
+
+### Wall-clock headless tests
+
+Use `--auto --boot --serve N --paced` when a test sleeps in world ticks but
+checks deadlines against `world.timeofday`. Each served tick waits out the
+unused part of its current tick period. Startup and `--until-mc` still run
+at full speed. Omit `--paced` for accelerated simulation.
