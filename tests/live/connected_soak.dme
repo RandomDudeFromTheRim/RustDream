@@ -1,0 +1,40 @@
+/world
+	name = "Connected Release Soak"
+	mob = /mob/soak_player
+	maxx = 96
+	maxy = 96
+	maxz = 2
+	view = 7
+	fps = 10
+	sleep_offline = FALSE
+
+/mob/soak_player/Login()
+	loc = locate(48, 48, 1)
+	..()
+	world.log << "SOAK: connected"
+
+/mob/soak_player/verb/Pulse()
+	src << "pulse"
+
+/world/New()
+	..()
+	var/list/visible = list()
+	for(var/x = 4, x <= 92, x += 4)
+		for(var/y = 4, y <= 92, y += 4)
+			new /obj(locate(x, y, 2))
+	for(var/x in 42 to 49)
+		for(var/y in 42 to 49)
+			visible += new /obj(locate(x, y, 1))
+	var/turf/holder = locate(48, 48, 1)
+	holder.vis_contents += locate(48, 48, 2)
+	spawn(0)
+		var/frame = 0
+		while(TRUE)
+			frame++
+			for(var/obj/item in visible)
+				item.pixel_x = frame % 8
+				var/list/scratch = list("iteration [frame]", item, frame)
+				item.dir = (scratch[3] % 2) ? NORTH : SOUTH
+			var/obj/temporary = new(locate(50, 50, 1))
+			del(temporary)
+			sleep(1)

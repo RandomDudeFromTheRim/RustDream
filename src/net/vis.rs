@@ -37,7 +37,7 @@ pub enum VisRecord {
     Atom { kind: u8, reference: u32, items: Vec<VisItem> },
 }
 
-fn put_items(w: &mut Writer, items: &[VisItem]) {
+pub(super) fn put_items(w: &mut Writer, items: &[VisItem]) {
     w.u16le(items.len().min(usize::from(u16::MAX)) as u16);
     for item in items.iter().take(usize::from(u16::MAX)) {
         w.u8(item.kind).u32le(item.value);

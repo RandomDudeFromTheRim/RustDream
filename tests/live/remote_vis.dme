@@ -1,0 +1,48 @@
+/world
+	name = "Remote Visibility"
+	maxx = 24
+	maxy = 24
+	maxz = 2
+	view = 3
+	sleep_offline = FALSE
+
+/mob/Login()
+	loc = locate(12, 12, 2)
+	..()
+
+/obj/projected_child
+	name = "projected child"
+
+/obj/projector
+	name = "projector"
+
+/client/New()
+	..()
+	spawn(10)
+		var/turf/holder = locate(12, 12, 2)
+		var/turf/remote = locate(13, 12, 1)
+		new /obj/projected_child(remote)
+		var/obj/projector/projector = new(holder)
+		remote.name = "projected turf"
+		src << "WIRE: begin"
+		sleep(3)
+		holder.vis_contents += remote
+		sleep(6)
+		src << "WIRE: edit"
+		sleep(3)
+		remote.name = "projected turf changed"
+		sleep(6)
+		src << "WIRE: unlink"
+		sleep(3)
+		holder.vis_contents -= remote
+		sleep(6)
+		src << "WIRE: movable"
+		sleep(3)
+		projector.vis_contents += remote
+		sleep(6)
+		src << "WIRE: movable unlink"
+		sleep(3)
+		projector.vis_contents -= remote
+		sleep(6)
+		src << "WIRE: end"
+		world.log << "WIRE: finished"

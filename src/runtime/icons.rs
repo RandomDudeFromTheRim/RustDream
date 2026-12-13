@@ -1234,12 +1234,12 @@ impl Vm<'_> {
         Ok((values, decoded))
     }
 
-    /// `image(source, ...)` with an atom, image, mutable appearance or appearance as
+    /// `image(source, ...)` with an atom, prototype, image or appearance as
     /// the source: the image takes its whole appearance, then the explicit
     /// icon_state, layer, dir and pixel arguments (dd.exe, the DM reference).
     fn image_take_source(&self, f: &Frame, image: u32, values: &[Option<Val>; 7], decoded: bool) {
         if let Some(source) = values[0] {
-            let is_source = source.tag == super::appearance::APPEARANCE
+            let is_source = matches!(source.tag, super::appearance::APPEARANCE | 0x08..=0x0b)
                 || (source.tag == 0x29 && self.has_appearance_var(f, source));
             if is_source {
                 self.image_from_appearance(f, image, source);

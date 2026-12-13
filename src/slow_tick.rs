@@ -25,6 +25,9 @@ pub(crate) fn threshold() -> Option<Duration> {
 }
 
 fn parse_threshold(raw: &str) -> Option<Duration> {
+    if raw == "all" {
+        return Some(Duration::ZERO);
+    }
     raw.parse::<u64>().ok().filter(|&ms| ms > 0).map(Duration::from_millis)
 }
 
@@ -85,6 +88,7 @@ mod tests {
             assert_eq!(parse_threshold(input), None);
         }
         assert_eq!(parse_threshold("25"), Some(Duration::from_millis(25)));
+        assert_eq!(parse_threshold("all"), Some(Duration::ZERO));
     }
 
     #[test]

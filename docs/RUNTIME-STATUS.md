@@ -1,5 +1,32 @@
 # Runtime status (START HERE)
 
+## Remote visual contents and connected timing, 2026-12-13
+
+The hidden stock client receives a remote turf, its current appearance, and
+the movables located there. The live wire fixture matched two DreamDaemon
+captures in all six phases, including appearance changes while projected,
+unlinking, and links from turf and mapped object holders. The file-backed
+icon fixture on the base branch matched both engines for direct assignment
+and map preload. Compiled file handles render their resource name. Loose
+DMI handles render the full resolved path, so metadata readers can reopen
+an icon after it has been assigned to an atom.
+
+The release icon, preloader and overlay probes passed 99 checks. The full
+release differential suite passed 2,745 checks with 63 N/A and zero failures.
+The release unit suite for remote visibility and timing passed 464 tests
+with four ignored. The station boot with the resolved-path fix reached
+Master at tick 1618 in 161.4 seconds. It reported one runtime, the rejected
+startup shell call. The earlier DMI metadata error was absent.
+
+The two-minute connected release fixture recorded 1,208 active ticks and 76
+command responses. Active tick p95/p99 were 2.065/2.148 ms. The map stage was
+the largest timed stage at 1.269/1.314 ms. Command intake to flush was
+0.185/0.215 ms, and the localhost relay measured 102.99/105.96 ms from the
+command frame to the matching output frame. The fixture runs at 10 fps.
+Server private memory started at 25.66 MiB, peaked at 29.67 MiB and ended at
+24.13 MiB. This reproduces a single client's scripted workload. Rendering
+latency and memory over a full game round remain unmeasured.
+
 ## Generic compatibility and performance ports, 2026-12-12
 
 The hidden-client wire comparison runs a fixture twice on DreamDaemon and
@@ -1395,12 +1422,10 @@ Network (details and priorities in `docs/NETWORK-TODO.md`):
   luminosity, glide_size, filters or icon_w/icon_z (`wire.rs` `appearance_value_body`
   has its own filler). Overlay ids are never recycled (appearance values are never
   freed).
-- vis_contents reaches clients for entries the client already holds a record for
-  (map objs and mobs in its view) and turfs inside its map cache, and for the movable
-  children named by a `client.images` image's `vis_contents` (published after the
-  `0x0033`/`0x0035` frame, as dd.exe does, so blank radial holders draw and click).
-  Nullspace or off-view atoms outside an image holder, remote turfs and image entries
-  in ordinary atom `vis_contents` are not sent yet (`docs/NETWORK-TODO.md`).
+- Client visual contents include reachable movables and remote map cells. Movable
+  children of `client.images` holders are published after the image frame so their
+  visuals and pointer targets resolve. See [NETWORK-TODO.md](NETWORK-TODO.md) for
+  remaining publication gaps.
 - Without a DD verifier, claimed account names remain unverified Guest identities.
   The optional private verifier requires a live hub challenge and post-rekey proof
   on the same public socket before VM admission. Signed-in desktop reconnect and

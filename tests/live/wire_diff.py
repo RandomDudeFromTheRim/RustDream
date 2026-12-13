@@ -90,7 +90,60 @@ def inview_pixels(body):
         yield identity, tuple(reader.num("h") for _ in range(4))
 
 
-def phases(capture):
+def vis_records(body):
+    reader = Reader(body)
+    for _ in range(reader.num("H")):
+        kind = reader.num("B")
+        if kind == 1:
+            target = tuple(reader.num("H") for _ in range(3))
+            look = reader.num("I")
+        elif kind in (2, 3):
+            target = reader.num("I")
+            look = None
+        else:
+            raise ValueError(f"unknown vis holder kind {kind}")
+        items = tuple((reader.num("B"), reader.num("I")) for _ in range(reader.num("H")))
+        yield kind, target, look, items
+    if reader.at != len(body):
+        raise ValueError("trailing bytes in vis records")
+
+
+def inview_objects(body):
+    reader = Reader(body)
+    flags = reader.num("B")
+    for mask in (2, 4):
+        if flags & mask:
+            reader.num("H")
+
+    def identity():
+        return reader.num("I"), reader.num("H")
+
+    retired = [identity() for _ in range(reader.num("B"))]
+    positions = {}
+    for _ in range(reader.num("B")):
+        ref = identity()
+        positions[ref] = tuple(reader.num("H") for _ in range(3))
+    for width in (10, 7):
+        count = reader.num("B")
+        reader.at += count * width
+    names = {}
+    for _ in range(reader.num("B")):
+        ref = identity()
+        names[ref] = reader.num("I")
+    for width in (14, 14, 14):
+        if reader.at == len(body):
+            break
+        count = reader.num("B")
+        reader.at += count * width
+    vis = {}
+    if reader.at < len(body):
+        for _ in range(reader.num("B")):
+            ref = identity()
+            vis[ref] = tuple((reader.num("B"), reader.num("I")) for _ in range(reader.num("H")))
+    return retired, positions, names, vis
+
+
+def phases(capture, include_vis=False):
     active = None
     phases = {}
     looks = {}
@@ -98,6 +151,7 @@ def phases(capture):
     wire_counts = Counter()
     hud_slots = []
     hud_pixels = {}
+    object_names = {}
     for kind, body in live.s2c_frames(capture, strict=True):
         wire_counts[f"{kind:04x}"] += 1
         if kind == 0x26:
@@ -105,6 +159,20 @@ def phases(capture):
             looks[appid] = record
         elif kind == 0x0e:
             manifest.extend(struct.iter_unpack("<IB", body))
+        elif include_vis and kind == 0x08:
+            retired, positions, appearances, vis = inview_objects(body)
+            for identity, appid in appearances.items():
+                object_names[identity] = looks.get(appid, ("", ""))[0]
+            if active is not None:
+                for identity, position in positions.items():
+                    if object_names.get(identity) == "projected child":
+                        phases[active]["events"].append(("vis-object", position))
+                for identity in retired:
+                    if object_names.get(identity) == "projected child":
+                        phases[active]["events"].append(("vis-object-retired",))
+                for identity, items in vis.items():
+                    if object_names.get(identity) == "projector":
+                        phases[active]["events"].append(("vis-projector", items))
         elif kind == 0x27 and body.startswith(b"WIRE: "):
             active = body[6:].rstrip(b"\0\n").decode("ascii")
             if active in phases:
@@ -128,6 +196,18 @@ def phases(capture):
             events.append(("growth-00f1", tuple(sorted(cells))))
         elif active.startswith("grow_") and kind == 0xCD:
             events.append(("growth-00cd",))
+        elif include_vis and kind == 0xf1:
+            count, = struct.unpack_from("<H", body)
+            cells = struct.unpack_from(f"<{count}I", body, 2)
+            events.append(("vis-cells", cells))
+        elif include_vis and kind == 0xd8:
+            for record_kind, target, appid, items in vis_records(body):
+                if record_kind == 1:
+                    look = "<clear>" if appid == 0xffff else looks.get(appid, ("", "<missing>"))[0]
+                    events.append(("vis-turf", target, look, items))
+                elif record_kind == 2 and any(ref == target and name == "projector"
+                                               for (ref, _), name in object_names.items()):
+                    events.append(("vis-projector", items))
         elif kind == 0x76:
             for op, first, second, identity in hud_operations(body):
                 events.append(("hud", op, first,
@@ -185,12 +265,14 @@ def main():
     parser.add_argument("--captures", nargs=3, type=Path, metavar=("DD1", "DD2", "OURS"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--build", default="release")
-    parser.add_argument("--fixture", choices=("wire_session", "image_composition"), default="wire_session")
+    parser.add_argument("--fixture", choices=("wire_session", "image_composition", "remote_vis"), default="wire_session")
     args = parser.parse_args()
+    include_vis = args.fixture == "remote_vis"
     if args.captures:
-        runs = [phases(file) for file in args.captures]
+        runs = [phases(file, include_vis) for file in args.captures]
     else:
-        live.TITLE = "Image Composition" if args.fixture == "image_composition" else "Wire Session"
+        live.TITLE = {"wire_session": "Wire Session", "image_composition": "Image Composition",
+                      "remote_vis": "Remote Visibility"}[args.fixture]
         live.DESKTOP = "rustdream-wire-session"
         byond = Path(os.environ.get("BYOND_BIN", "C:/Program Files (x86)/BYOND/bin"))
         with tempfile.TemporaryDirectory(prefix="rustdream-wire-") as directory:
@@ -203,10 +285,10 @@ def main():
                 print(f"Capturing {label}", flush=True)
                 capture = capture_session(engine, dme.with_suffix(".dmb"), work, args.build,
                                           label=label, finished="WIRE: finished")
-                runs.append(phases(capture))
+                runs.append(phases(capture, include_vis))
     differences, variation = compare(*runs)
     if not args.captures:
-        expected = "image" if args.fixture == "image_composition" else "hud"
+        expected = {"wire_session": "hud", "image_composition": "image", "remote_vis": "vis-turf"}[args.fixture]
         for stock in runs[:2]:
             if not any(event[0] == expected for phase in stock["phases"].values() for event in phase["events"]):
                 raise ValueError(f"{args.fixture} emitted no {expected} event on DreamDaemon")
