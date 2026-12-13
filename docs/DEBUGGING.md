@@ -117,3 +117,28 @@ Set to any value to enable unless noted.
 When a question needs new tracing, add it behind one of these (or a new `DM_DEBUG_*`
 in `DebugFlags`, listed here) rather than as temporary `eprintln!` lines that get
 deleted afterwards.
+
+## Stock BYOND parity CI
+
+The **Stock BYOND parity** workflow downloads the portable Windows release of
+BYOND 516.1667 from BYOND, builds RustDream, and generates fresh DreamDaemon
+oracles for a small, fixture-only suite on pull requests. No game checkout,
+credentials, or pre-existing oracle outputs are needed. Its selected probes
+and minimum comparable check counts live in `tests/probes_diff/run_ci.ps1`.
+Missing, skipped, or mismatching cases fail the smoke check; new cases in each
+selected probe are automatically included.
+
+Use **Run workflow → full** for the complete differential inventory, including
+the x86/x64 native-call fixtures. This is diagnostic, not part of the PR gate:
+known differences can fail it, and cases that both engines reject or the
+driver cannot compare are reported separately. It does not boot real games or
+run the GUI/wire tests.
+
+From PowerShell 7 with BYOND 516.1667 installed:
+
+```powershell
+cargo build --release --locked
+./tests/probes_diff/run_ci.ps1
+# Optional: rustup target add i686-pc-windows-msvc
+./tests/probes_diff/run_ci.ps1 -Suite full
+```

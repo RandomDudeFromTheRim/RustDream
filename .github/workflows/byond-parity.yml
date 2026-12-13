@@ -1,0 +1,53 @@
+name: Stock BYOND parity
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Probe suite
+        type: choice
+        options: [smoke, full]
+        default: smoke
+permissions:
+  contents: read
+concurrency:
+  group: byond-parity-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  dreamdaemon:
+    name: DreamDaemon 516.1667
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Download stock BYOND
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP '516.1667_byond.zip'
+          $install = Join-Path $env:RUNNER_TEMP 'byond-516.1667'
+          curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 --retry 2 --retry-max-time 180 --output $zip https://www.byond.com/download/build/516/516.1667_byond.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download BYOND 516.1667' }
+          Get-FileHash -LiteralPath $zip -Algorithm SHA256 | Format-List
+          Expand-Archive -LiteralPath $zip -DestinationPath $install
+          $compilers = @(Get-ChildItem -LiteralPath $install -Filter dm.exe -File -Recurse)
+          if ($compilers.Count -ne 1) { throw 'Expected one compiler in the portable BYOND archive' }
+          $bin = $compilers[0].DirectoryName
+          if (-not (Test-Path -LiteralPath (Join-Path $bin 'dd.exe') -PathType Leaf)) { throw 'DreamDaemon is missing' }
+          "BYOND_BIN=$bin" >> $env:GITHUB_ENV
+      - name: Select stable Rust
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+      - name: Install x86 Rust target for native-call probes
+        if: inputs.suite == 'full'
+        run: rustup target add i686-pc-windows-msvc
+      - name: Build native release
+        run: cargo build --release --locked
+      - name: Compare stock BYOND and RustDream
+        shell: pwsh
+        env:
+          PARITY_SUITE: ${{ inputs.suite || 'smoke' }}
+        run: ./tests/probes_diff/run_ci.ps1 -Suite $env:PARITY_SUITE
