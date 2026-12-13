@@ -137,3 +137,29 @@
 	var/before = "[I.opacity]"
 	I.opacity = 1
 	return "[before]|[I.opacity]"
+
+/obj/image_prototype
+	icon = 'grid.png'
+	icon_state = "prototype"
+	layer = 6
+	dir = WEST
+	pixel_x = 3
+	alpha = 128
+
+/mob/image_prototype
+	icon = 'grid.png'
+	icon_state = "mob"
+	dir = EAST
+
+/proc/t20()
+	var/image/I = image(/obj/image_prototype)
+	return "[shape(I, null)]|[I.alpha]"
+
+/proc/t21()
+	var/obj/holder/H = new
+	var/image/custom/I = new(/obj/image_prototype, H, icon_state = "override", dir = NORTH)
+	return "[shape(I, H)]|[I.alpha]"
+
+/proc/t22()
+	var/image/I = image(/mob/image_prototype)
+	return "[I.icon == 'grid.png']|[I.icon_state]|[I.dir]"

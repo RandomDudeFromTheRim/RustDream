@@ -529,10 +529,14 @@ impl<'a> Vm<'a> {
     }
 
     /// `image(source)` / `new /image(source)`: image `image` takes the whole
-    /// appearance of `source` (an atom, image, mutable appearance or appearance),
+    /// appearance of `source` (an atom, atom prototype, image or appearance),
     /// vars it leaves unset at their defaults, the "dir set" bit included.
     pub(crate) fn image_from_appearance(&self, f: &Frame, image: u32, source: Val) {
-        let app = if source.tag == APPEARANCE { source } else { self.read_appearance(f, source) };
+        let app = match source.tag {
+            APPEARANCE => source,
+            0x08..=0x0b => self.prototype_appearance(f, source.data),
+            _ => self.read_appearance(f, source),
+        };
         let ids = self.appearance_var_ids();
         let mut owned: Vec<(u32, Val)> = Vec::new();
         for &id in ids.base.iter().chain(&ids.extra) {
