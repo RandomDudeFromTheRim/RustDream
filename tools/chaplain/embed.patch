@@ -1,0 +1,282 @@
+diff --git a/src/aarch64.c b/src/aarch64.c
+--- a/src/aarch64.c
++++ b/src/aarch64.c
+@@ -23 +22,0 @@
+-#include <dlfcn.h>
+@@ -3489 +3488 @@
+-        vecPush(v, aoStrDupRaw((char *)src[i], strlen(src[i])));
++        vecPush(v, aoStrDupRawPermanent(src[i], strlen(src[i])));
+@@ -3630,5 +3629,5 @@
+-    pool.int_return_reg   = aoStrDupRaw((char *)"x0", 2);
+-    pool.float_return_reg = aoStrDupRaw((char *)"d0", 2);
+-    pool.int_result_reg   = aoStrDupRaw((char *)"x11", 3);
+-    pool.float_result_reg = aoStrDupRaw((char *)"d20", 3);
+-    pool.sret_reg         = aoStrDupRaw((char *)"x8", 2);
++    pool.int_return_reg   = aoStrDupRawPermanent("x0", 2);
++    pool.float_return_reg = aoStrDupRawPermanent("d0", 2);
++    pool.int_result_reg   = aoStrDupRawPermanent("x11", 3);
++    pool.float_result_reg = aoStrDupRawPermanent("d20", 3);
++    pool.sret_reg         = aoStrDupRawPermanent("x8", 2);
+diff --git a/src/aostr.c b/src/aostr.c
+--- a/src/aostr.c
++++ b/src/aostr.c
+@@ -248,0 +249,11 @@
++}
++
++/* The static register pools outlive compilation arenas. */
++AoStr *aoStrDupRawPermanent(const char *s, u64 len) {
++    AoStr *str = malloc(sizeof(*str) + len + 1);
++    str->data = (char *)(str + 1);
++    memcpy(str->data, s, len);
++    str->data[len] = '\0';
++    str->len = len;
++    str->capacity = 0;
++    return str;
+@@ -770 +781 @@
+-/* Murmur hash function modified to return a `unsigned long` */
++/* Murmur hash function modified to return a u64 */
+@@ -809,7 +820,7 @@
+-    case 7: k1 ^= ((unsigned long)tail[6]) << 48; /* FALLTHROUGH */
+-    case 6: k1 ^= ((unsigned long)tail[5]) << 40; /* FALLTHROUGH */
+-    case 5: k1 ^= ((unsigned long)tail[4]) << 32; /* FALLTHROUGH */
+-    case 4: k1 ^= ((unsigned long)tail[3]) << 24; /* FALLTHROUGH */
+-    case 3: k1 ^= ((unsigned long)tail[2]) << 16; /* FALLTHROUGH */
+-    case 2: k1 ^= ((unsigned long)tail[1]) << 8; /* FALLTHROUGH */
+-    case 1: k1 ^= ((unsigned long)tail[0]); /* FALLTHROUGH */
++    case 7: k1 ^= ((u64)tail[6]) << 48; /* FALLTHROUGH */
++    case 6: k1 ^= ((u64)tail[5]) << 40; /* FALLTHROUGH */
++    case 5: k1 ^= ((u64)tail[4]) << 32; /* FALLTHROUGH */
++    case 4: k1 ^= ((u64)tail[3]) << 24; /* FALLTHROUGH */
++    case 3: k1 ^= ((u64)tail[2]) << 16; /* FALLTHROUGH */
++    case 2: k1 ^= ((u64)tail[1]) << 8; /* FALLTHROUGH */
++    case 1: k1 ^= ((u64)tail[0]); /* FALLTHROUGH */
+diff --git a/src/ast.c b/src/ast.c
+--- a/src/ast.c
++++ b/src/ast.c
+@@ -1828,7 +1828,7 @@
+-                buf[1] = ((unsigned long)ch) >> 8  & 0xFF;
+-                buf[2] = ((unsigned long)ch) >> 16 & 0xFF;
+-                buf[3] = ((unsigned long)ch) >> 24 & 0xFF;
+-                buf[4] = ((unsigned long)ch) >> 32 & 0xFF;
+-                buf[5] = ((unsigned long)ch) >> 40 & 0xFF;
+-                buf[6] = ((unsigned long)ch) >> 48 & 0xFF;
+-                buf[7] = ((unsigned long)ch) >> 56 & 0xFF;
++                buf[1] = ch >> 8  & 0xFF;
++                buf[2] = ch >> 16 & 0xFF;
++                buf[3] = ch >> 24 & 0xFF;
++                buf[4] = ch >> 32 & 0xFF;
++                buf[5] = ch >> 40 & 0xFF;
++                buf[6] = ch >> 48 & 0xFF;
++                buf[7] = ch >> 56 & 0xFF;
+diff --git a/src/cli.c b/src/cli.c
+--- a/src/cli.c
++++ b/src/cli.c
+@@ -567 +567 @@
+-#elif IS_X86_64 && IS_LINUX
++#elif IS_X86_64 && (IS_LINUX || defined(_WIN32))
+diff --git a/src/containers.c b/src/containers.c
+--- a/src/containers.c
++++ b/src/containers.c
+@@ -12 +12 @@
+-    s64 value = (long)ptr;
++    s64 value = (intptr_t)ptr;
+@@ -17 +17 @@
+-    return (long)v1 == (long)v2;
++    return (intptr_t)v1 == (intptr_t)v2;
+@@ -33 +33 @@
+-    u64 value = (unsigned long)ptr;
++    u64 value = (uintptr_t)ptr;
+@@ -38 +38 @@
+-    return (unsigned long)v1 == (unsigned long)v2;
++    return (uintptr_t)v1 == (uintptr_t)v2;
+@@ -566 +566 @@
+-    s64 idx = (long)vecGetAt(set->indexes, index);
++    s64 idx = (intptr_t)vecGetAt(set->indexes, index);
+@@ -606 +606 @@
+-        s64 idx = (long)vecGetAt(it->set->indexes, it->vecidx);
++        s64 idx = (intptr_t)vecGetAt(it->set->indexes, it->vecidx);
+@@ -620 +620 @@
+-        s64 idx = (long)vecGetAt(it->set->indexes, it->vecidx);
++        s64 idx = (intptr_t)vecGetAt(it->set->indexes, it->vecidx);
+@@ -998 +998 @@
+-        u64 idx = (unsigned long)vecGetAt(old_index_entries, i);
++        u64 idx = (uintptr_t)vecGetAt(old_index_entries, i);
+@@ -1196 +1196 @@
+-        s64 vec_idx = (long)map->indexes->entries[i];
++        s64 vec_idx = (intptr_t)map->indexes->entries[i];
+@@ -1303 +1303 @@
+-        u64 idx = (unsigned long)vecGetAt(it->map->indexes, it->vecidx);
++        u64 idx = (uintptr_t)vecGetAt(it->map->indexes, it->vecidx);
+@@ -1406 +1406 @@
+-    return (long)a == (long)b;
++    return (intptr_t)a == (intptr_t)b;
+@@ -1430 +1430 @@
+-    return intHashFn((unsigned long)(long)key);
++    return intHashFn((uintptr_t)key);
+@@ -1434 +1434 @@
+-    return aoStrPrintf("%ld", (long)key);
++    return aoStrPrintf("%lld", (long long)(intptr_t)key);
+diff --git a/src/ir-debug.c b/src/ir-debug.c
+--- a/src/ir-debug.c
++++ b/src/ir-debug.c
+@@ -9,5 +9,5 @@
+-AoStr *debugColourInt(long value) {
+-    if (is_terminal) {
+-        return aoStrPrintf(ESC_YELLOW"%ld"ESC_RESET, value);
+-    } else {
+-        return aoStrPrintf("%ld", value);
++AoStr *debugColourInt(s64 value) {
++    if (is_terminal) {
++        return aoStrPrintf(ESC_YELLOW"%lld"ESC_RESET, (long long)value);
++    } else {
++        return aoStrPrintf("%lld", (long long)value);
+@@ -18 +18 @@
+-    return debugColourInt((long)value);
++    return debugColourInt((intptr_t)value);
+diff --git a/src/jit-common.c b/src/jit-common.c
+--- a/src/jit-common.c
++++ b/src/jit-common.c
+@@ -3,0 +4 @@
++#ifndef CHAPLAIN_EMBED
+@@ -4,0 +6 @@
++#endif
+@@ -475,0 +478,3 @@
++#ifdef CHAPLAIN_EMBED
++    if (sz > (1u << 20) - 64) return -1;
++#endif
+@@ -671,0 +677 @@
++#ifndef CHAPLAIN_EMBED
+@@ -812,0 +819,2 @@
++
++#endif
+@@ -861,0 +870 @@
++#ifndef CHAPLAIN_EMBED
+@@ -865,0 +875,3 @@
++#else
++    (void)load_host_libs;
++#endif
+@@ -886,0 +899 @@
++#ifndef CHAPLAIN_EMBED
+@@ -887,0 +901 @@
++#endif
+@@ -1111,0 +1126 @@
++#ifndef CHAPLAIN_EMBED
+@@ -1113,0 +1129 @@
++#endif
+diff --git a/src/lexer.c b/src/lexer.c
+--- a/src/lexer.c
++++ b/src/lexer.c
+@@ -5 +4,0 @@
+-#include <pwd.h>
+@@ -327,0 +327 @@
++#ifndef CHAPLAIN_EMBED
+@@ -330,0 +331 @@
++#endif
+@@ -346,0 +348 @@
++    listRelease(l->files, NULL);
+@@ -766,0 +769 @@
++    listAppend(l->all_source, f);
+@@ -2019,0 +2023 @@
++#ifndef CHAPLAIN_EMBED
+@@ -2020,0 +2025 @@
++#endif
+diff --git a/src/machine/asm_jit.c b/src/machine/asm_jit.c
+--- a/src/machine/asm_jit.c
++++ b/src/machine/asm_jit.c
+@@ -0,0 +1 @@
++#ifndef CHAPLAIN_EMBED
+@@ -1,0 +3 @@
++#endif
+@@ -377,0 +380,7 @@
++#ifdef CHAPLAIN_EMBED
++    const size_t max_mapping_bytes = 1u << 20;
++    if (enc->len > max_mapping_bytes || veneer_area > max_mapping_bytes - enc->len) {
++        asm_err_at(enc, NULL, asm_tmp_printf("JIT: code exceeds the embedder mapping limit"));
++        return -1;
++    }
++#endif
+@@ -594,0 +604 @@
++#ifndef CHAPLAIN_EMBED
+@@ -618,0 +629 @@
++#endif
+@@ -623,0 +635,5 @@
++#ifdef CHAPLAIN_EMBED
++    /* The embedding shim resolves only explicitly registered host symbols. */
++    (void)sym;
++    return NULL;
++#else
+@@ -658 +674,2 @@
+-}
++#endif
++}
+diff --git a/src/parser.c b/src/parser.c
+--- a/src/parser.c
++++ b/src/parser.c
+@@ -220 +220 @@
+-                u64 cls_field_idx = (unsigned long)cls_fields->indexes->entries[i];
++                u64 cls_field_idx = (uintptr_t)cls_fields->indexes->entries[i];
+diff --git a/src/prsutil.c b/src/prsutil.c
+--- a/src/prsutil.c
++++ b/src/prsutil.c
+@@ -51,2 +51,2 @@
+-        loggerPanic("line %ld: Expected float type got %s\n",
+-                lineno,astTypeToString(ast->type));
++        loggerPanic("line %lld: Expected float type got %s\n",
++                (long long)lineno,astTypeToString(ast->type));
+@@ -58,2 +58,2 @@
+-        loggerPanic("line %ld: Expected int type got %s\n",
+-                lineno, astTypeToString(ast->type));
++        loggerPanic("line %lld: Expected int type got %s\n",
++                (long long)lineno, astTypeToString(ast->type));
+@@ -65,2 +65,2 @@
+-        loggerPanic("line %ld: Expected float got %s\n",
+-                lineno, astTypeToString(ast->type));
++        loggerPanic("line %lld: Expected float got %s\n",
++                (long long)lineno, astTypeToString(ast->type));
+@@ -72,2 +72,2 @@
+-        loggerPanic("line %ld: Expected float got %s\n",
+-                lineno,astTypeToString(ast->type));
++        loggerPanic("line %lld: Expected float got %s\n",
++                (long long)lineno,astTypeToString(ast->type));
+diff --git a/src/x86_64.c b/src/x86_64.c
+--- a/src/x86_64.c
++++ b/src/x86_64.c
+@@ -22 +21,0 @@
+-#include <dlfcn.h>
+@@ -2388 +2387 @@
+-        vecPush(v, aoStrDupRaw((char *)src[i], strlen(src[i])));
++        vecPush(v, aoStrDupRawPermanent(src[i], strlen(src[i])));
+@@ -2467 +2466 @@
+-    pool.int_return_reg   = aoStrDupRaw((char *)"rax", 3);
++    pool.int_return_reg   = aoStrDupRawPermanent("rax", 3);
+@@ -2469 +2468 @@
+-    pool.float_return_reg = aoStrDupRaw((char *)"xmm0", 4);
++    pool.float_return_reg = aoStrDupRawPermanent("xmm0", 4);
+diff --git a/src/aostr.h b/src/aostr.h
+--- a/src/aostr.h
++++ b/src/aostr.h
+@@ -36,0 +37 @@
++AoStr *aoStrDupRawPermanent(const char *s, u64 len);
+diff --git a/src/config.h b/src/config.h
+--- a/src/config.h
++++ b/src/config.h
+@@ -14,0 +15,4 @@
++#define IS_BSD 0
++#elif defined(_WIN32)
++#define OS_STR "Windows"
++#define IS_LINUX 0
+diff --git a/src/ir-debug.h b/src/ir-debug.h
+--- a/src/ir-debug.h
++++ b/src/ir-debug.h
+@@ -6 +6 @@
+-AoStr *debugColourInt(long value);
++AoStr *debugColourInt(s64 value);
+diff --git a/src/types.h b/src/types.h
+--- a/src/types.h
++++ b/src/types.h
+@@ -37 +37 @@
+-typedef long s64;
++typedef int64_t s64;
+@@ -39 +39 @@
+-typedef unsigned long  u64;
++typedef uint64_t u64;

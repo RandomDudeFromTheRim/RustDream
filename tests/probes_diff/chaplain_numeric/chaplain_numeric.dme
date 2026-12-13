@@ -1,0 +1,3 @@
+#define PROBE "chaplain_numeric"
+#include "chaplain_numeric.dm"
+#include "../_shared/oracle.dm"
