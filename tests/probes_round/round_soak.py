@@ -111,7 +111,7 @@ def run(args):
         # Exclude mutable runtime state and repository metadata. The prepared
         # fixture itself must not contain credentials or point at production.
         shutil.copytree(fixture, game, ignore=shutil.ignore_patterns(
-            ".git", "data", "*.dyn.rsc", "*.dyn.rsc.lk"))
+            ".git", "data", "node_modules", "*.dyn.rsc", "*.dyn.rsc.lk"))
         (game / "data").mkdir(exist_ok=True)
         command = [str(runtime), args.world, "--auto", "--quiet", "--boot",
                    "--until-mc", "30000", "--serve", "4", "--headless-round", "30000",
