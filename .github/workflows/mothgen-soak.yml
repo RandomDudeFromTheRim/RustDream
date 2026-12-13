@@ -38,7 +38,7 @@ jobs:
           sudo apt-get -qq install --no-install-recommends libc6:i386 libstdc++6:i386 zlib1g:i386
           zip="$RUNNER_TEMP/byond-516.1659.zip"
           curl -fLsS --retry 2 --max-time 120 -o "$zip" https://byond-builds.dm-lang.org/516/516.1659_byond_linux.zip
-          sha256sum "$zip"
+          echo "8e65eb7063a0fdf0091f60599d0020f0c3a936e93b17441869c897d85ec6a1cd  $zip" | sha256sum -c
           unzip -q "$zip" -d "$RUNNER_TEMP/byond-516.1659"
           bin="$RUNNER_TEMP/byond-516.1659/byond/bin"
           test -x "$bin/DreamMaker"

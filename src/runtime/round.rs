@@ -1,6 +1,21 @@
 use super::state::*;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+fn private_resident_bytes() -> Option<u64> {
+    let report = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    let kib = |key| report.lines().find_map(|line| {
+        line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok()
+    });
+    let total = kib("Private_Clean:")? + kib("Private_Dirty:")? + kib("Private_Hugetlb:").unwrap_or(0);
+    Some(total * 1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn private_resident_bytes() -> Option<u64> {
+    None
+}
+
 fn soak_sample(vm: &Vm<'_>, start: Instant, samples: &mut Vec<u64>, overruns: u64) {
     samples.sort_unstable();
     let percentile = |q: usize| {
@@ -12,6 +27,7 @@ fn soak_sample(vm: &Vm<'_>, start: Instant, samples: &mut Vec<u64>, overruns: u6
         "wall_ms": start.elapsed().as_millis() as u64,
         "tick": vm.now.get(), "world_ds": vm.world.time.get(),
         "rss_bytes": rss, "private_bytes": private,
+        "private_resident_bytes": private_resident_bytes(),
         "runtime_errors_capped": vm.err_log.borrow().len(),
         "ticks_in_window": samples.len(), "p95_tick_us": percentile(95), "p99_tick_us": percentile(99),
         "overruns_in_window": overruns,

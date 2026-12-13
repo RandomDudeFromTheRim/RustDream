@@ -43,8 +43,8 @@ def validate(samples, completions, seconds):
     if any(x["rss_bytes"] is None for x in samples):
         raise ValueError("RSS telemetry unavailable")
     memory = {}
-    for key in ("rss_bytes", "private_bytes"):
-        if all(x[key] is not None for x in samples):
+    for key in ("rss_bytes", "private_bytes", "private_resident_bytes"):
+        if all(x.get(key) is not None for x in samples):
             values = [x[key] for x in samples]
             warm = next((x[key] for x in samples if x["wall_ms"] >= 600_000), None)
             memory[key] = {"start": values[0], "end": values[-1], "peak": max(values),
@@ -52,7 +52,11 @@ def validate(samples, completions, seconds):
                            "growth_after_10m": None if warm is None else values[-1] - warm}
     return {"memory": memory, "worst_window_p99_tick_us": max(x["p99_tick_us"] for x in ticks_per_window),
             "tick_overruns": sum(x["overruns_in_window"] for x in samples),
-            "runtime_errors_capped": end["runtime_errors_capped"], **receipt}
+            "runtime_errors_at_start_capped": start["runtime_errors_capped"],
+            "runtime_errors_at_end_capped": end["runtime_errors_capped"],
+            "runtime_errors_during_soak_at_least": (
+                end["runtime_errors_capped"] - start["runtime_errors_capped"]
+            ), **receipt}
 
 
 def run_child(command, game, log, seconds, setup_allowance):
