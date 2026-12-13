@@ -1,6 +1,7 @@
 """Assert stock DreamSeeker relogs over the same TCP socket after world.Reboot."""
 
 import argparse
+import json
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -181,6 +182,19 @@ def run_world(engine, executable, directory, source, verifier):
                 process.kill()
             process.wait(timeout=5)
     lines = (directory / "reboot.txt").read_text(encoding="utf-8-sig").splitlines()
+    for generation in (1, 2):
+        raw = (directory / f"maps{generation}.json").read_text(encoding="utf-8-sig")
+        rows = json.loads(raw)
+        active = {r["name"]: r["calls"] for r in rows if r["calls"] > 0 and r.get("unit") == "s"}
+        if "SendMaps: Per client" in active:
+            raise RuntimeError(f"{engine} unexpectedly counted the worker aggregate")
+        if active.get("SendMaps: Per client: Map data") != active.get("SendMaps: Per client: Map data: Check eye position"):
+            raise RuntimeError(f"{engine} inconsistent eye checks: {active}")
+        required = {"SendMaps", "SendMaps: Per client: Map data",
+                    "SendMaps: Per client: Map data: Check eye position"}
+        if missing := required - active.keys():
+            raise RuntimeError(f"{engine} generation {generation} missing {missing}, got {active}")
+        print(f"{engine} generation {generation} active SendMaps rows: {len(active)}", flush=True)
     if "2:client-New identity=1 mob=1" not in lines:
         raise RuntimeError(f"{engine} lost the client across reboot: {lines}")
     if verifier and ("1:account=1" not in lines or "2:account=1" not in lines):

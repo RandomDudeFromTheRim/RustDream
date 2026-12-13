@@ -3520,6 +3520,7 @@ impl Server {
             }
             return true;
         }
+        let hud_start = vm.world.dm_profile.map_timer();
         let previous = self.clients[idx].hud.as_ref();
         let unchanged: HashSet<_> = self.clients[idx].hud_digest_scratch.iter()
             .filter(|(object, digest)| self.clients[idx].hud_member_digests.get(object) == Some(digest))
@@ -3546,6 +3547,9 @@ impl Server {
         client.hud_member_digests.clear();
         if client.hud_fingerprint.is_some() {
             client.hud_member_digests.extend(client.hud_digest_scratch.iter().copied());
+        }
+        if let Some(start) = hud_start {
+            vm.world.dm_profile.record_hud(start.elapsed());
         }
         updated
     }
@@ -8513,6 +8517,26 @@ mod tests {
             self.stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             quiet
         }
+    }
+
+    #[test]
+    fn reboot_releases_active_and_queued_resource_payloads() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let listener = WorldListener::bind(config.listen).unwrap();
+        let mut server = Server::with_listener(config, listener).unwrap();
+        let (mut client, _peer) = loopback_client();
+        let bytes: Arc<[u8]> = vec![42; 256].into();
+        let file = || Transfer::new_file(256, bytes.clone(), Instant::now());
+        client.insert_transfer(1, file());
+        client.waiting_offers.push_back((2, vec![], file()));
+        assert_eq!(Arc::strong_count(&bytes), 3);
+        server.push_client(client);
+        server.notify_reboot();
+        assert_eq!(Arc::strong_count(&bytes), 1);
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 0);
+        let links = server.into_recycled();
+        assert!(links.clients[0].transfers.is_empty());
+        assert!(links.clients[0].waiting_offers.is_empty());
     }
 
     #[test]

@@ -65,6 +65,9 @@ impl Vm<'_> {
         let (owner, id) = match *var {
             Var::Field(id) => {
                 let cache = f.cache.get();
+                if cache.tag == PIXLOC_TAG {
+                    return self.write_pixloc(cache, id, value).map(|()| true);
+                }
                 let owner = if cache == WORLD || matches!(cache.tag, 0x29 | 0x28 | VEC_TAG | APPEARANCE) {
                     cache
                 } else if let Some(object) = field_target(f) {

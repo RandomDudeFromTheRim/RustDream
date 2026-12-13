@@ -53,6 +53,11 @@ impl Tick {
         }
     }
 
+    pub(crate) fn exclude_wait(&mut self, wait: Duration) {
+        self.start += wait;
+        self.last += wait;
+    }
+
     fn mark_at(&mut self, stage: Stage, now: Instant) {
         self.spans[stage as usize] += now.saturating_duration_since(self.last);
         self.last = now;

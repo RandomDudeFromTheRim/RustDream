@@ -3,6 +3,25 @@
 use super::state::*;
 use std::collections::HashMap;
 
+#[cfg(test)]
+#[test]
+fn backlog_leaves_unvisited_walkers_due() {
+    with_test_vm(|vm| {
+        // Missing movers cancel on first attempt and must still count.
+        for id in 100..201 {
+            vm.world.walkers.borrow_mut().set(Val::object(id), WalkMode::Direction(1), Val::null(), 1, 0.0, 0);
+        }
+        vm.now.set(1);
+        vm.world.set_tick_deadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        vm.advance_automatic_walks();
+        assert_eq!(vm.world.walkers.borrow().by_mover.len(), 1);
+        assert_eq!(vm.world.walkers.borrow().slots[100].unwrap().due, 1);
+        vm.now.set(2);
+        vm.advance_automatic_walks();
+        assert!(vm.world.walkers.borrow().by_mover.is_empty());
+    });
+}
+
 #[derive(Clone, Copy)]
 enum WalkMode {
     Direction(i32),
@@ -188,7 +207,14 @@ impl<'a> Vm<'a> {
             self.world.path_budget.borrow_mut().advance();
         }
         let mut slot = 0;
+        let mut attempted = 0;
         loop {
+            // Count due attempts, including failed moves. Leave unvisited
+            // deadlines unchanged so the next scan can pick them up.
+            if attempted == 100 {
+                if self.world.backlogged() { break; }
+                attempted = 0;
+            }
             let next = {
                 let mut walkers = self.world.walkers.borrow_mut();
                 if slot >= walkers.slots.len() { break; }
@@ -200,6 +226,7 @@ impl<'a> Vm<'a> {
                 })
             };
             let Some(walker) = next else { continue };
+            attempted += 1;
             // Move may replace/cancel a walk, delete its mover, or sleep. Never
             // keep the pool borrowed across DM, and protect the invocation's
             // actor even if its walker is removed by a callback.

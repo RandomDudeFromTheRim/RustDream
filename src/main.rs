@@ -818,8 +818,15 @@ fn sync_client_views(
     let _stage = profiler::stage("client views");
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
-        if let Some(target) = client_view_target(vm, client_id) {
+        let profile = &vm.world.dm_profile;
+        let started = profile.map_timer();
+        let target = client_view_target(vm, client_id);
+        let eye = started.map(|s| s.elapsed());
+        if let Some(target) = target {
             server.resync_view(vm, connection, target);
+            if let (Some(start), Some(eye)) = (started, eye) {
+                profile.record_view(start.elapsed(), eye);
+            }
         }
     }
 }
@@ -1994,8 +2001,12 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             server.send_flick(&clients, object, kind, &state);
         }
         Outbound::StatPanel { client, frame } => {
+            let started = vm.world.dm_profile.map_timer();
             if !server.send_stat_frame(client, &frame) {
                 vm.stat_frame_undelivered(client);
+            }
+            if let Some(start) = started {
+                vm.world.dm_profile.record_stat(start.elapsed());
             }
         }
     }
@@ -2421,11 +2432,14 @@ fn run_world(host: &mut ReloadHost) {
     // A wire server must boot the DMB: desktop frames come from the VM, never
     // from captured fixtures.
     let boot = args.iter().any(|a| a == "--boot") || listen.is_some();
+    let paced = args.iter().any(|a| a == "--paced");
     let serve_ticks: usize = args
         .iter()
         .position(|a| a == "--serve")
         .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
         .unwrap_or(0);
+    assert!(!paced || (boot && !server_mode && serve_ticks > 0),
+        "--paced requires headless --boot --serve N");
     let mc_deadline = args.iter().position(|a| a == "--until-mc").map(|i| {
         args.get(i + 1).and_then(|n| n.parse::<u64>().ok()).filter(|&n| n > 0)
             .expect("--until-mc requires a positive tick limit")
@@ -3973,6 +3987,10 @@ fn run_world(host: &mut ReloadHost) {
         (id_of("timezone"), Val::num(local_utc_offset_hours() as f32)),
     ]);
     world_fields.remove(&0xFFFF);
+    if let Some(hub) = layout.as_ref().map(|l| l.world_hub)
+        .filter(|&id| id != 0xffff && (id as usize) < strings.len()) {
+        world_fields.insert(id_of("hub"), Val { tag: 0x06, data: hub });
+    }
     if let Some(v) = world_view {
         world_fields.insert(view_id, v);
     }
@@ -4145,6 +4163,7 @@ fn run_world(host: &mut ReloadHost) {
             z_id,
             size_id,
             vectors: vectors.clone(),
+            pixlocs: RefCell::default(),
             genesis_seen: Cell::new(false),
             loc_id_spatial,
             vars_id,
@@ -4810,6 +4829,7 @@ fn run_world(host: &mut ReloadHost) {
                 }
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
+                        let start = paced.then(std::time::Instant::now);
                         let mut timing = TickTiming::start(slow_tick_threshold);
                         let measured_tick = timing.as_ref().map(|_| vm.now.get());
                         vm.drain();
@@ -4821,6 +4841,17 @@ fn run_world(host: &mut ReloadHost) {
                             host.reboot = true;
                             vm.database_store.close_all();
                             return;
+                        }
+                        if let Some(start) = start {
+                            let period = std::time::Duration::from_secs_f64(
+                                (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001));
+                            if let Some(wait) = period.checked_sub(start.elapsed()) {
+                                let before = std::time::Instant::now();
+                                std::thread::sleep(wait);
+                                if let Some(timer) = &mut timing {
+                                    timer.exclude_wait(before.elapsed());
+                                }
+                            }
                         }
                         vm.advance_tick();
                         TickTiming::mark(&mut timing, TickStage::Advance);
@@ -4959,6 +4990,7 @@ fn run_world(host: &mut ReloadHost) {
             z_id,
             size_id,
             vectors: vectors.clone(),
+            pixlocs: RefCell::default(),
             genesis_seen: Cell::new(false),
             loc_id_spatial,
             vars_id,

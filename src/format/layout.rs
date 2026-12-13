@@ -18,6 +18,7 @@ pub(crate) struct WorldSettings {
     pub(crate) global_initializer: u32,
     /// String id of `world.domain`, which DD uses as the second login-key cipher.
     pub(crate) domain: u32,
+    pub(crate) hub: u32,
     pub(crate) name: u32,
     pub(crate) tick_millis: u32,
     /// String id of the compiled `/client/script`, if any.
@@ -91,14 +92,17 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
             (i32::from(raw >> 8), i32::from(raw & 0xFF))
         };
     }
+    let mut hub = 0xffff;
     if large {
         for _ in 0..4 {
             r.u32();
         }
         r.u16();
-        for _ in 0..5 {
-            r.u32();
-        }
+        r.u32(); // command text
+        r.u32(); // command prompt
+        hub = r.u32();
+        r.u32(); // channel
+        r.u32();
     } else {
         if (0xEB..0x170).contains(&ver) {
             r.u16();
@@ -120,7 +124,7 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
             r.u16();
         }
         if ver > 0x113 {
-            r.u16();
+            hub = r.u16() as u32;
         }
         if ver >= 0x131 {
             r.u16();
@@ -144,6 +148,7 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
         area,
         global_initializer,
         domain,
+        hub,
         name,
         tick_millis,
         client_script,
@@ -360,6 +365,7 @@ pub(crate) struct Layout {
     pub(crate) world_name: u32,
     /// String id of `world.domain`, used to decode member login records.
     pub(crate) world_domain: u32,
+    pub(crate) world_hub: u32,
     pub(crate) world_turf: u32,
     pub(crate) world_area: u32,
     pub(crate) global_initializer: u32,
@@ -623,6 +629,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         view_size: world.view_size,
         world_name: world.name,
         world_domain: world.domain,
+        world_hub: world.hub,
         world_turf: world.turf,
         world_area: world.area,
         global_initializer: world.global_initializer,
@@ -794,6 +801,7 @@ pub(crate) fn compute_layout_from_offsets(
         view_size: world.view_size,
         world_name: world.name,
         world_domain: world.domain,
+        world_hub: world.hub,
         world_turf: world.turf,
         world_area: world.area,
         global_initializer: world.global_initializer,
@@ -1010,6 +1018,7 @@ mod tests {
         );
         assert_eq!(w.tick_millis, 50);
         assert_eq!(w.client_script, Some(87808));
+        assert_eq!(w.hub, 706);
         assert_eq!(w.view_size, (15, 15));
         assert_eq!((w.tile_w, w.tile_h, w.map_format), (32, 32, 2));
         assert_eq!(w.end, end);

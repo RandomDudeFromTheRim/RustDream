@@ -549,6 +549,8 @@ impl<'a> Vm<'a> {
             // /vector and /alist share the tag; the class says which.
             if self.class_paths.get(ty.data as usize).is_some_and(|p| p == "/alist") {
                 v.tag == 0x28 && f.lists().is_alist(v.data)
+            } else if self.class_paths.get(ty.data as usize).is_some_and(|p| p == "/pixloc") {
+                v.tag == PIXLOC_TAG
             } else {
                 v.tag == VEC_TAG
             }
@@ -1876,6 +1878,7 @@ impl<'a> Vm<'a> {
                     } else {
                         // No DM parent: `..()` runs BYOND's built-in proc of the same name.
                         let argv = match arglist {
+                            Some(list) if name == "Profile" && f.src == WORLD => self.bind_profile_args(list, f)?,
                             Some(list) => f.dmlists.borrow().get(list.data as usize)
                                 .filter(|_| list.tag == 0x28).cloned().unwrap_or_default(),
                             None => argv,
@@ -3338,7 +3341,10 @@ impl<'a> Vm<'a> {
                         0x06 => self
                             .string_raw
                             .get(v.data as usize)
-                            .map_or_else(|| self.string_of(v.data).len(), Vec::len),
+                            .map_or_else(|| {
+                                let text = self.string_of(v.data);
+                                if text.contains('\u{fffd}') { text_macro_bytes(&text).len() } else { text.len() }
+                            }, Vec::len),
                         0x0c | 0x27 => self.file_bytes(v).map_or(0, |bytes| {
                             if v.tag == 0x0c {
                                 self.icon_store.resource_len(v.data).unwrap_or(bytes.len())
@@ -3835,13 +3841,26 @@ impl<'a> Vm<'a> {
                             code = chars.get(at).map_or(0, |&c| c as u32);
                         }
                     } else if value.tag == 0x06 {
-                        let offset = if index < 0 { text.len() as i64 + index }
+                        let restored;
+                        let bytes = if let Some(raw) = self.string_raw.get(value.data as usize) {
+                            raw.as_slice()
+                        } else if text.contains('\u{fffd}') {
+                            restored = text_macro_bytes(&text);
+                            &restored
+                        } else {
+                            text.as_bytes()
+                        };
+                        let offset = if index < 0 { bytes.len() as i64 + index }
                             else { index.saturating_sub(1).max(0) };
                         if let Ok(offset) = usize::try_from(offset)
-                            && offset < text.len()
+                            && let Some(&first) = bytes.get(offset)
                         {
-                            code = text.get(offset..).and_then(|tail| tail.chars().next())
-                                .unwrap_or(char::REPLACEMENT_CHARACTER) as u32;
+                            // Decode just the requested scalar. A later macro marker
+                            // can make the rest of the slice invalid UTF-8.
+                            let width = match first { 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => 1 };
+                            code = bytes.get(offset..offset + width)
+                                .and_then(|s| std::str::from_utf8(s).ok())
+                                .and_then(|s| s.chars().next()).unwrap_or(char::REPLACEMENT_CHARACTER) as u32;
                         }
                     }
                     stack.push(Val::num(code as f32));
@@ -5413,6 +5432,19 @@ impl<'a> Vm<'a> {
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
+                0x17f => {
+                    let count = *words.get(pc).ok_or("missing NewPixloc arg count")? as usize;
+                    pc += 1;
+                    let base = stack.len().checked_sub(count).ok_or("missing pixloc arguments")?;
+                    let result = self.new_pixloc(f, &stack[base..])?;
+                    stack.truncate(base);
+                    stack.push(result);
+                }
+                0x181 => {
+                    let dir = stack.pop().ok_or("missing bound_pixloc direction")?;
+                    let atom = stack.pop().ok_or("missing bound_pixloc receiver")?;
+                    stack.push(self.bound_pixloc(f, atom, dir.as_f32() as u8));
+                }
                 0x180 => {
                     let count = *words.get(pc).ok_or("missing NewVector arg count")? as usize;
                     pc += 1;
@@ -6134,6 +6166,9 @@ impl<'a> Vm<'a> {
     /// values match in order; items compare as `==`, so nested lists compare by
     /// reference (dd.exe, probe `worldfix`; OpenDream `Operators/equivalence.dm`).
     fn equivalent(&self, f: &Frame, a: Val, b: Val) -> bool {
+        if a.tag == PIXLOC_TAG && b.tag == PIXLOC_TAG {
+            return self.pixel_location(a) == self.pixel_location(b);
+        }
         if val_eq(&a, &b) {
             return true;
         }
@@ -6708,6 +6743,32 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn bind_arglist(&self, pid: usize, lst: Val, f: &Frame) -> Result<Vec<Val>, String> {
+        let params = self.procs.get(pid).and_then(|proc| self.lists.get(proc.args));
+        self.bind_slots(lst, f, |name| {
+            let Some(params) = params else { return Ok(None); };
+            params.chunks_exact(4).position(|arg| {
+                self.var_names.get(arg[2] as usize)
+                    .and_then(|&id| self.strings.get(id as usize))
+                    .is_some_and(|param| param == name)
+            }).map(Some).ok_or_else(|| format!("bad arg name '{name}'"))
+        })
+    }
+
+    pub(super) fn bind_profile_args(&self, lst: Val, f: &Frame) -> Result<Vec<Val>, String> {
+        let mut named_type = false;
+        let mut args = self.bind_slots(lst, f, |name| {
+            named_type |= name == "type";
+            ["command", "type", "format"].iter().position(|&n| n == name)
+                .map(Some).ok_or_else(|| format!("bad arg name '{name}'"))
+        })?;
+        // Named type occupies slot 2 even when format is omitted. Only
+        // positional two-argument calls use the (command, format) overload.
+        if named_type && args.len() == 2 { args.push(Val::null()); }
+        Ok(args)
+    }
+
+    fn bind_slots(&self, lst: Val, f: &Frame,
+        mut slot_for: impl FnMut(&str) -> Result<Option<usize>, String>) -> Result<Vec<Val>, String> {
         let mut argv: Vec<Val> = Vec::new();
         if lst.tag == 0x28 {
             // Items that are text or number keys (have a value) are named arguments;
@@ -6721,25 +6782,10 @@ impl<'a> Vm<'a> {
             if lists.is_alist(lst.data) {
                 argv.clear();
             }
-            // Argument descriptors store four words per parameter.
-            // The third word indexes the variable table.
-            let params = self.procs.get(pid)
-                .and_then(|proc| self.lists.get(proc.args));
             for (key, v) in assoc_items {
                 let (tag, data) = (key.tag, key.data);
                 let slot = match tag {
-                    0x06 => {
-                        let name = self.string_of(data);
-                        let slot = params.and_then(|p| p.chunks_exact(4).position(|arg| {
-                            self.var_names.get(arg[2] as usize)
-                                .and_then(|&id| self.strings.get(id as usize))
-                                .is_some_and(|param| param == &name)
-                        }));
-                        if slot.is_none() && params.is_some() {
-                            return Err(format!("bad arg name '{name}'"));
-                        }
-                        slot
-                    }
+                    0x06 => slot_for(&self.string_of(data))?,
                     0x2A => {
                         let index = Val { tag, data }.as_f32();
                         if index >= 1.0 && index.fract() == 0.0 {
@@ -7305,6 +7351,16 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if let Var::Field(id) = *var {
+            let receiver = f.cache.get();
+            if receiver.tag == PIXLOC_TAG {
+                return self.pixloc_field(receiver, id);
+            }
+            if receiver.tag == 0x29 && id == f.world.pixel_fields.pixloc
+                && matches!(object_tag(f, receiver.data), 0x08..=0x0b) {
+                return self.new_pixloc(f, &[receiver]);
+            }
+        }
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
         {

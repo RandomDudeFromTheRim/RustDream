@@ -152,6 +152,7 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 /// `u32::MAX` means the DMB's string table never mentions that var.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PixelFieldIds {
+    pub(crate) pixloc: u32,
     pub(crate) step_x: u32,
     pub(crate) step_y: u32,
     pub(crate) step_size: u32,
@@ -166,6 +167,7 @@ impl Default for PixelFieldIds {
     fn default() -> Self {
         Self {
             step_x: u32::MAX,
+            pixloc: u32::MAX,
             step_y: u32::MAX,
             step_size: u32::MAX,
             bound_x: u32::MAX,
@@ -193,6 +195,7 @@ impl PixelFieldIds {
         let find = |name: &str| strings.iter().position(|s| s == name).map_or(u32::MAX, |i| i as u32);
         Self {
             step_x: find("step_x"),
+            pixloc: find("pixloc"),
             step_y: find("step_y"),
             step_size: find("step_size"),
             bound_x: find("bound_x"),
@@ -603,6 +606,7 @@ pub(crate) enum VarProxy {
 }
 
 pub(crate) const VEC_TAG: u8 = 0x2b;
+pub(crate) const PIXLOC_TAG: u8 = 0x56;
 /// A compiled prototype reference, distinct from the VM's live object handles.
 pub(crate) const PROTOTYPE_TAG: u8 = 0x73;
 /// The typepath values dm.exe pushes for `/list`, `/alist` and `/vector`.
@@ -3153,6 +3157,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) size_id: u32,
     pub(crate) vectors: Rc<RefCell<Vec<Vector>>>,
     pub(crate) genesis_seen: Cell<bool>,
+    pub(crate) pixlocs: RefCell<Vec<super::pixloc::PixelLocation>>,
     pub(crate) loc_id_spatial: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Rc<Vec<Vec<u32>>>,
@@ -3751,6 +3756,7 @@ pub(crate) fn with_test_vm(run: impl FnOnce(&Vm<'_>)) {
         class_flags_rc: Rc::new(vec![0; 3]), class_tags_rc: Rc::new(vec![0x20, 0x09, 0x0A]),
         parent_type_id: u32::MAX, contents_id: u32::MAX, x_id: u32::MAX, y_id: u32::MAX,
         z_id: u32::MAX, size_id: u32::MAX, vectors: Rc::new(RefCell::new(Vec::new())),
+        pixlocs: RefCell::default(),
         genesis_seen: Cell::new(false), loc_id_spatial: 5, vars_id: u32::MAX,
         class_var_order: Rc::new(vec![Vec::new(); 3]),
         plain_class_fields: std::cell::OnceCell::new(),

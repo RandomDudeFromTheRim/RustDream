@@ -143,6 +143,8 @@ impl<'a> Vm<'a> {
                 .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
             0x28 => "/list".to_string(),
+            PIXLOC_TAG => self.pixloc_text(*v),
+            0x59 if self.class_paths.get(v.data as usize).is_some_and(|s| s == "/pixloc") => "/pixloc".into(),
             super::generator::BINOBJ => self.generator_text(*v).unwrap_or_default(),
             0x3b if v.data == 0 => "/client".to_string(),
             0x24 if builtin_type_path(v.data).is_some() => builtin_type_path(v.data).unwrap_or_default().to_string(),
@@ -1002,6 +1004,12 @@ impl<'a> Vm<'a> {
         // with `SetConfig(set, name, null)`. Nothing persists between runs.
         if matches!(cname, "GetConfig" | "SetConfig") {
             let set = argv.first().map(|v| self.render_val(v)).unwrap_or_default();
+            let set = match set.as_str() {
+                "APP/ban" | "APP/keyban" | "APP/ipban" if cname == "GetConfig" =>
+                    return Some(Err("bad config set".into())),
+                "APP/ban" | "APP/keyban" | "APP/ipban" | "keyban" | "ipban" => "ban".to_owned(),
+                _ => set,
+            };
             // The "env" set is the process environment: GetConfig reads it (null when
             // unset, and null with no name), SetConfig with text sets a variable and
             // any other value clears it (dd.exe, probe `worldfix`). Changes made this
@@ -1064,6 +1072,12 @@ impl<'a> Vm<'a> {
                 }
                 _ => {
                     let name = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
+                    if set == "ban" {
+                        if name.is_empty() || !self.has_ban_hub() {
+                            return Some(Ok(Val::null()));
+                        }
+                        self.mark_bans_dirty();
+                    }
                     let value = argv.get(2).copied().unwrap_or_else(Val::null);
                     let mut sets = self.config_sets.borrow_mut();
                     let entries = sets.entry(set).or_default();

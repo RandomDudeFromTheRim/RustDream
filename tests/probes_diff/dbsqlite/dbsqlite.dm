@@ -674,12 +674,12 @@ var/list/keep_open = list()
 	return blob_texts(list("ff41", "c3a9ff41", "80", "c3a980", "9f", "e282", "c0af", "ff2f", "ff2e", "ff30", "ff7f", "ff80", "41ff41", "e0a080", "e080", "f0908080", "f8", "c2", "c280", "dfbf", "e08080", "f0808080", "c1bf", "81", "8d", "90", "410042"), TRUE)
 
 // Text-macro markers (0xFF and a code byte from 0x01 to 0x2D) in text from SQLite stay
-// raw. Only the round trip is compared: rustyond holds the marker byte as U+FFFD, so
-// length() and text2ascii() of such text differ (a text built-in gap). Raw bytes rustyond
+// raw. Check byte offsets and decoded scalars alongside the SQLite round trip.
+// Raw bytes rustyond
 // cannot hold at all (a lone 0xFF, 0xFF 0xFF, UTF-8 surrogates, code points past
 // U+10FFFF) are left out; rustyond reports those with a diagnostic.
 /proc/t35()
-	return blob_texts(list("ff01", "ff0f", "ff10", "ff16", "ff1f", "ff20", "ff2d", "ff16c3a9", "ff16ff41", "c3a9ff16ff41", "ff41ff16c3a9", "ff2041ff41", "80ff1641", "c3a9ff2041"), FALSE)
+	return blob_texts(list("ff01", "ff0f", "ff10", "ff16", "ff1f", "ff20", "ff2d", "ff16c3a9", "ff16ff41", "c3a9ff16ff41", "ff41ff16c3a9", "ff2041ff41", "80ff1641", "c3a9ff2041"), TRUE)
 
 /proc/blob_texts(list/blobs, chars)
 	var/database/db = fresh("tmp/p34.db")

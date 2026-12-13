@@ -584,6 +584,9 @@ impl<'a> Vm<'a> {
                     });
                 }
                 if found.is_none() {
+                    if target == WORLD && cname == "Profile" && let Some(list) = arglist {
+                        return Ok(self.world_profile(f, &self.bind_profile_args(list, f)?));
+                    }
                     if let Some(res) = self.atom_builtin(&cname_path, target, &argv, f, depth) {
                         return res;
                     }

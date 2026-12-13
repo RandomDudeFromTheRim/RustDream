@@ -3,14 +3,25 @@ use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const MAP_NAMES: [&str; 8] = [
+    "SendMaps",
+    "SendMaps: Initial housekeeping",
+    "SendMaps: Client loop",
+    "SendMaps: Cleanup",
+    "SendMaps: Per client: HUD update",
+    "SendMaps: Per client: Statpanel update",
+    "SendMaps: Per client: Map data",
+    "SendMaps: Per client: Map data: Check eye position",
+];
 
 #[derive(Default)]
 pub(crate) struct WorldProfile {
     running: Cell<bool>,
     maps_running: Cell<bool>,
-    maps: Cell<[(u64, f64); 4]>,
+    maps: Cell<[(u64, f64); MAP_NAMES.len()]>,
     rows: RefCell<BTreeMap<usize, Counts>>,
     active: RefCell<Vec<Timer>>,
 }
@@ -53,6 +64,30 @@ impl WorldProfile {
             }
             self.maps.set(rows);
         }
+    }
+
+    pub(crate) fn map_timer(&self) -> Option<Instant> {
+        self.maps_running.get().then(Instant::now)
+    }
+
+    fn client_part(&self, row: usize, elapsed: Duration) {
+        let mut rows = self.maps.get();
+        rows[row].0 += 1;
+        rows[row].1 += elapsed.as_secs_f64();
+        self.maps.set(rows);
+    }
+
+    pub(crate) fn record_hud(&self, elapsed: Duration) {
+        self.client_part(4, elapsed);
+    }
+
+    pub(crate) fn record_stat(&self, elapsed: Duration) {
+        self.client_part(5, elapsed);
+    }
+
+    pub(crate) fn record_view(&self, elapsed: Duration, eye: Duration) {
+        self.client_part(6, elapsed);
+        self.client_part(7, eye);
     }
 
     fn own(&self, timer: &Timer, cpu: f64, overdue: bool) {
@@ -174,7 +209,7 @@ impl Vm<'_> {
         if maps {
             profile.maps_running.set(flags & 1 == 0);
             if flags & 2 != 0 {
-                profile.maps.set([(0, 0.0); 4]);
+                profile.maps.set([(0, 0.0); MAP_NAMES.len()]);
             }
         } else {
             profile.control(flags);
@@ -189,12 +224,7 @@ impl Vm<'_> {
         };
         let mut rows = Vec::new();
         if maps {
-            for (name, (calls, elapsed)) in [
-                "SendMaps",
-                "SendMaps: Initial housekeeping",
-                "SendMaps: Client loop",
-                "SendMaps: Cleanup",
-            ]
+            for (name, (calls, elapsed)) in MAP_NAMES
             .into_iter()
             .zip(profile.maps.get())
             {

@@ -42,13 +42,17 @@ reused so a proc may enable profiling inside an existing call chain.
 Proc profiling and map profiling have independent controls. Four map-pass counters
 are currently instrumented: `SendMaps`, `SendMaps: Initial housekeeping`,
 `SendMaps: Client loop`, and `SendMaps: Cleanup`. Their report labels, units and
-clear-list behavior match a live zero-client DD run.
+clear-list behavior match a live zero-client DD run. With a connected client,
+RustDream also records HUD update, stat panel update, map data, and eye-position
+checks. The live reboot fixture verifies that map data and eye-position counts
+agree before and after reload; it observed seven active rows in RustDream and
+nineteen in DD.
 
 These are measurements of RustDream's own publication pipeline: early HUD
 reconciliation, map mutation/view publication, and the final outbound/image/animation
-drain. Existing `world.map_cpu` accounting is unchanged. Detailed native per-client
-subphases, the movable-examination counter, native worker-copy merge behavior and
-connected-client phase/call-count parity remain unimplemented/unverified. A report
+drain. Existing `world.map_cpu` accounting is unchanged. The remaining native
+per-client subphases, the movable-examination counter, native worker-copy merge
+behavior, and full connected-client phase/call-count parity are still open. A report
 must not be treated as a complete native renderer profile or a timing comparison
 between engines.
 
