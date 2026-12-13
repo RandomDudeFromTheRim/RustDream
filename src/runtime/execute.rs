@@ -3340,7 +3340,10 @@ impl<'a> Vm<'a> {
                         0x06 => self
                             .string_raw
                             .get(v.data as usize)
-                            .map_or_else(|| self.string_of(v.data).len(), Vec::len),
+                            .map_or_else(|| {
+                                let text = self.string_of(v.data);
+                                if text.contains('\u{fffd}') { text_macro_bytes(&text).len() } else { text.len() }
+                            }, Vec::len),
                         0x0c | 0x27 => self.file_bytes(v).map_or(0, |bytes| {
                             if v.tag == 0x0c {
                                 self.icon_store.resource_len(v.data).unwrap_or(bytes.len())
@@ -3837,13 +3840,26 @@ impl<'a> Vm<'a> {
                             code = chars.get(at).map_or(0, |&c| c as u32);
                         }
                     } else if value.tag == 0x06 {
-                        let offset = if index < 0 { text.len() as i64 + index }
+                        let restored;
+                        let bytes = if let Some(raw) = self.string_raw.get(value.data as usize) {
+                            raw.as_slice()
+                        } else if text.contains('\u{fffd}') {
+                            restored = text_macro_bytes(&text);
+                            &restored
+                        } else {
+                            text.as_bytes()
+                        };
+                        let offset = if index < 0 { bytes.len() as i64 + index }
                             else { index.saturating_sub(1).max(0) };
                         if let Ok(offset) = usize::try_from(offset)
-                            && offset < text.len()
+                            && let Some(&first) = bytes.get(offset)
                         {
-                            code = text.get(offset..).and_then(|tail| tail.chars().next())
-                                .unwrap_or(char::REPLACEMENT_CHARACTER) as u32;
+                            // Decode just the requested scalar. A later macro marker
+                            // can make the rest of the slice invalid UTF-8.
+                            let width = match first { 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => 1 };
+                            code = bytes.get(offset..offset + width)
+                                .and_then(|s| std::str::from_utf8(s).ok())
+                                .and_then(|s| s.chars().next()).unwrap_or(char::REPLACEMENT_CHARACTER) as u32;
                         }
                     }
                     stack.push(Val::num(code as f32));
