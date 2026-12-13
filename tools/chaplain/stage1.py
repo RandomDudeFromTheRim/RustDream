@@ -444,6 +444,7 @@ def main():
     parser.add_argument("--arguments-dmb", type=Path, help="optional compiled chaplain_arguments probe")
     parser.add_argument("--return-slot-dmb", type=Path, help="optional compiled chaplain_return_slot probe")
     parser.add_argument("--tagged-dmb", type=Path, help="optional compiled chaplain_tagged probe")
+    parser.add_argument("--types-dmb", type=Path, help="optional compiled chaplain_types probe")
     parser.add_argument("--methods-dmb", type=Path, help="optional compiled chaplain_methods probe")
     parser.add_argument("--src-dmb", type=Path, help="optional compiled chaplain_src probe")
     parser.add_argument("--dm-compiler", type=Path, help="path to dm.exe for the admission budget fixture")
@@ -510,6 +511,16 @@ def main():
     if args.return_slot_dmb:
         stats = verify_return_slot(command[0], args.return_slot_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Numeric procedure return-slot loads and stores", stats))
+    if args.types_dmb:
+        types = [command[0], args.types_dmb.resolve(strict=True), "--auto"]
+        listing = run(types, baseline).stdout
+        index = re.search(r"^proc\[(\d+)\] path=/proc/t1\b", listing, re.MULTILINE)
+        if not index:
+            raise SystemExit("Missing typepath probe t1")
+        stats = compare(types, [index.group(1)], baseline, enabled)
+        if stats["entered"] != 3 or stats["guards"] or stats["exits"]:
+            raise SystemExit(f"Typepath returns must run natively: {stats}")
+        checks.append(("World-relative typepath constants", stats))
     if args.tagged_dmb:
         stats = verify_tagged(command[0], args.tagged_dmb.resolve(strict=True), baseline, enabled)
         checks.append(("Tagged values, ownership boundaries and suspension", stats))

@@ -84,6 +84,12 @@ Linux x64 and Linux AArch64 CI also execute the runtime's generated function fro
 
 ### Tagged operands
 
+The compiler resolves mob constants through the current world's mob table
+and classifies generic typepaths from the class path before emitting code.
+Invalid indices keep the procedure in the interpreter. Run Stage 1 with
+`--types-dmb tests/probes_diff/chaplain_types/chaplain_types.dmb` to check
+three native returns with a mob table ordered differently from the classes.
+
 A procedure that contains a supported null, text or typepath constant can use a separate 64-bit operand lane. Zero selects the existing `F32` lane, and other words preserve the BYOND tag and 32-bit payload. Pure scalar procedures keep the original numeric guards and do not initialize the tagged lane. Arithmetic and scalar writes guard before reading a tagged operand. The runtime uses its existing truth, null and equality rules for tagged operands and restores each live operand at a call, return or interpreter exit.
 
 Native object and list operands borrow from the frame's `src` or its argument vector. Those owners remain visible to reclamation. Native writes cannot replace `src` or an argument slot holding a reference. The native helpers read VM state and the interpreter restores normal ownership before it mutates a list or dispatches a call. Operations that would place a reference in interpreter scratch, reference-valued call results that remain on the operand stack, and arguments accessed through a materialized argument list use the interpreter. The `chaplain_tagged` fixture checks exact native execution, identity, a list mutation during a delegated call, a division error with a live borrowed operand, and sleep.

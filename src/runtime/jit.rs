@@ -921,7 +921,7 @@ impl Chaplain {
                         (0..vm.procs.len()).map(|_| Cell::default()).collect()
                     })[proc]
                 });
-                if let Some(index) = self.promote(backend, heat, proc, words) {
+                if let Some(index) = self.promote(vm, backend, heat, proc, words) {
                     (index, heat)
                 } else {
                     if let Some(samples) = samples {
@@ -1186,6 +1186,7 @@ impl Chaplain {
 
     fn promote(
         &self,
+        vm: &Vm<'_>,
         backend: &Backend,
         slot: &Cell<Heat>,
         proc: usize,
@@ -1210,7 +1211,7 @@ impl Chaplain {
         promotions.set(promotions.get() + 1);
 
         let start = self.log.then(Instant::now);
-        let program = Program::lower(words, self.word_limit);
+        let program = Program::lower_world(words, self.word_limit, vm.mob_classes, vm.class_paths);
         let lower_ns = record_elapsed(start, &self.stats.lower_ns);
         let program = match program {
             Ok(program) => program,
@@ -1320,7 +1321,7 @@ pub(super) fn profile_interpreter(vm: &Vm<'_>, rows: &[(usize, u64, f64)]) {
         else {
             continue;
         };
-        let reason = match Program::lower(words, vm.chaplain.word_limit) {
+        let reason = match Program::lower_world(words, vm.chaplain.word_limit, vm.mob_classes, vm.class_paths) {
             Ok(_) => "Eligible".to_owned(),
             Err(reason) => reason.label(),
         };
@@ -1584,7 +1585,7 @@ impl Op {
                         return Err(Rejection::NonfiniteConstant);
                     }
                     Self::Constant(value.as_f32())
-                } else if static_tag(value) {
+                } else if static_tag(value) || value.tag == 0x3e {
                     Self::TaggedConstant(value)
                 } else {
                     return Err(Rejection::ConstantTag(value.tag));
@@ -1691,7 +1692,12 @@ struct Program {
 }
 
 impl Program {
+    #[cfg(test)]
     fn lower(words: &[u32], word_limit: usize) -> Result<Self, Rejection> {
+        Self::lower_world(words, word_limit, &[], &[])
+    }
+
+    fn lower_world(words: &[u32], word_limit: usize, mobs: &[u32], paths: &[String]) -> Result<Self, Rejection> {
         if words.is_empty() || words.len() > word_limit.min(MAX_WORDS) {
             return Err(Rejection::Size);
         }
@@ -1702,6 +1708,20 @@ impl Program {
         while pc < words.len() {
             let start = pc;
             let mut op = Op::decode(words, &mut pc)?;
+            // PushVal encodes mobs through a separate table. A generic
+            // typepath already indexes the class table and only needs its tag.
+            if let Op::TaggedConstant(ref mut value) = op {
+                match value.tag {
+                    0x08 => value.data = *mobs.get(value.data as usize)
+                        .ok_or(Rejection::ConstantTag(0x08))?,
+                    0x3e => {
+                        let path = paths.get(value.data as usize)
+                            .ok_or(Rejection::ConstantTag(0x3e))?;
+                        value.tag = super::state::class_type_tag(path);
+                    }
+                    _ => {}
+                }
+            }
             let mut end = pc;
             if let Op::Argument(argument) = op {
                 if words.get(pc) == Some(&0x9e) {
