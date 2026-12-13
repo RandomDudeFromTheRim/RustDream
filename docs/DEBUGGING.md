@@ -121,7 +121,8 @@ deleted afterwards.
 ## Stock BYOND parity CI
 
 The **Stock BYOND parity** workflow downloads the portable Windows release of
-BYOND 516.1667 from BYOND, builds RustDream, and generates fresh DreamDaemon
+BYOND 516.1667 from the SS13 community mirror, verifies the binaries against
+the stock installation, builds RustDream, and generates fresh DreamDaemon
 oracles for a small, fixture-only suite on pull requests. No game checkout,
 credentials, or pre-existing oracle outputs are needed. Its selected probes
 and minimum comparable check counts live in `tests/probes_diff/run_ci.ps1`.
