@@ -448,6 +448,10 @@ fn translate_pattern(pattern: &str) -> String {
             match next {
                 Some('l') => out.push_str("[A-Za-z]"),
                 Some('L') => out.push_str("[^A-Za-z]"),
+                // BYOND escapes these as literal punctuation. fancy-regex
+                // instead parses the backslashed forms as word boundaries.
+                Some('<') if !in_class => out.push_str(r"\x3c"),
+                Some('>') if !in_class => out.push_str(r"\x3e"),
                 Some(e) => escape(&mut out, e),
                 None => out.push('\\'),
             }
