@@ -549,6 +549,8 @@ impl<'a> Vm<'a> {
             // /vector and /alist share the tag; the class says which.
             if self.class_paths.get(ty.data as usize).is_some_and(|p| p == "/alist") {
                 v.tag == 0x28 && f.lists().is_alist(v.data)
+            } else if self.class_paths.get(ty.data as usize).is_some_and(|p| p == "/pixloc") {
+                v.tag == PIXLOC_TAG
             } else {
                 v.tag == VEC_TAG
             }
@@ -5413,6 +5415,19 @@ impl<'a> Vm<'a> {
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
+                0x17f => {
+                    let count = *words.get(pc).ok_or("missing NewPixloc arg count")? as usize;
+                    pc += 1;
+                    let base = stack.len().checked_sub(count).ok_or("missing pixloc arguments")?;
+                    let result = self.new_pixloc(f, &stack[base..])?;
+                    stack.truncate(base);
+                    stack.push(result);
+                }
+                0x181 => {
+                    let dir = stack.pop().ok_or("missing bound_pixloc direction")?;
+                    let atom = stack.pop().ok_or("missing bound_pixloc receiver")?;
+                    stack.push(self.bound_pixloc(f, atom, dir.as_f32() as u8));
+                }
                 0x180 => {
                     let count = *words.get(pc).ok_or("missing NewVector arg count")? as usize;
                     pc += 1;
@@ -6134,6 +6149,9 @@ impl<'a> Vm<'a> {
     /// values match in order; items compare as `==`, so nested lists compare by
     /// reference (dd.exe, probe `worldfix`; OpenDream `Operators/equivalence.dm`).
     fn equivalent(&self, f: &Frame, a: Val, b: Val) -> bool {
+        if a.tag == PIXLOC_TAG && b.tag == PIXLOC_TAG {
+            return self.pixel_location(a) == self.pixel_location(b);
+        }
         if val_eq(&a, &b) {
             return true;
         }
@@ -7305,6 +7323,16 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if let Var::Field(id) = *var {
+            let receiver = f.cache.get();
+            if receiver.tag == PIXLOC_TAG {
+                return self.pixloc_field(receiver, id);
+            }
+            if receiver.tag == 0x29 && id == f.world.pixel_fields.pixloc
+                && matches!(object_tag(f, receiver.data), 0x08..=0x0b) {
+                return self.new_pixloc(f, &[receiver]);
+            }
+        }
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
         {

@@ -143,6 +143,8 @@ impl<'a> Vm<'a> {
                 .unwrap_or_else(|| format!("<invalid resource {}>", v.data)),
             0x26 => self.proc_paths.get(v.data as usize).cloned().unwrap_or_default(),
             0x28 => "/list".to_string(),
+            PIXLOC_TAG => self.pixloc_text(*v),
+            0x59 if self.class_paths.get(v.data as usize).is_some_and(|s| s == "/pixloc") => "/pixloc".into(),
             super::generator::BINOBJ => self.generator_text(*v).unwrap_or_default(),
             0x3b if v.data == 0 => "/client".to_string(),
             0x24 if builtin_type_path(v.data).is_some() => builtin_type_path(v.data).unwrap_or_default().to_string(),

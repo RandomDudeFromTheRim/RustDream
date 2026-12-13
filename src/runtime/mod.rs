@@ -3,6 +3,7 @@
 mod alist_tree;
 pub(crate) mod animate;
 mod auto_walk;
+mod pixloc;
 mod walk_selection;
 mod path_search;
 mod appearance;
