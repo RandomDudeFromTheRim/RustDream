@@ -1,0 +1,32 @@
+/world
+	name = "Image Composition"
+	maxx = 10
+	maxy = 10
+	maxz = 1
+	view = 3
+	sleep_offline = FALSE
+
+/mob/Login()
+	loc = locate(5, 5, 1)
+	..()
+
+/client/New()
+	..()
+	spawn(10)
+		src << "WIRE: begin"
+		sleep(3)
+		var/image/parent = image(loc = locate(5, 5, 1), icon_state = "parent")
+		var/mutable_appearance/over = new
+		var/mutable_appearance/leaf = new
+		var/mutable_appearance/under = new
+		over.icon_state = "over"
+		leaf.icon_state = "leaf"
+		under.icon_state = "under"
+		over.overlays += leaf
+		parent.overlays += over
+		parent.underlays += under
+		parent.mouse_over_pointer = 3
+		images += parent
+		sleep(8)
+		src << "WIRE: end"
+		world.log << "WIRE: finished"

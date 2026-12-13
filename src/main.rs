@@ -4,6 +4,7 @@ mod binary;
 mod launch;
 mod bytecode;
 mod commands;
+mod crash_record;
 mod latency;
 mod input_trace;
 mod profiler;
@@ -782,23 +783,7 @@ fn outermost_turf(vm: &Vm<'_>, atom: u32) -> Option<(u16, u16, u16)> {
 /// `client.view` as a diameter. TG changes it at runtime (square/widescreen,
 /// zoom); `(0, 0)` keeps the DMB default.
 fn client_view_diameter(vm: &Vm<'_>, client: Val) -> (u16, u16) {
-    let Some(value) = vm.field_by_name(client, "view") else { return (0, 0) };
-    let clamp = |n: f32| -> u16 {
-        if !n.is_finite() || n < 1.0 { 0 } else { (n as u64).min(0x7fff) as u16 }
-    };
-    match value.tag {
-        0x06 | 0x0d => {
-            let text = vm.string_of(value.data).to_ascii_lowercase();
-            let (w, h) = text.split_once('x').unwrap_or((&text, &text));
-            (clamp(w.trim().parse::<f32>().unwrap_or(0.0)), clamp(h.trim().parse::<f32>().unwrap_or(0.0)))
-        }
-        // A numeric view is a radius: 5 means 11x11 (DM reference, client.view).
-        0x2a if value.as_f32() >= 0.0 => {
-            let n = clamp(value.as_f32().trunc() * 2.0 + 1.0);
-            (n, n)
-        }
-        _ => (0, 0),
-    }
+    vm.field_by_name(client, "view").map_or((0, 0), |value| vm.view_diameter(value))
 }
 
 /// Where a client's view should be: its own mob, the eye atom (`client.eye`,
@@ -1762,6 +1747,13 @@ fn flush_map_mutations(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("map mutations");
+    let bounds_prefix = vm.take_outbound_through_bounds();
+    if !bounds_prefix.is_empty() {
+        server.declare_vm_resources(vm);
+        for action in bounds_prefix {
+            deliver_outbound(server, vm, action);
+        }
+    }
     for _ in 0..2 {
         server.declare_vm_resources(vm);
         let mutations = vm.take_map_mutations();
@@ -1807,6 +1799,12 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 t.replace('\n', "\\n")
             };
             match &action {
+                Outbound::ClientBounds { client, view, world } => {
+                    eprintln!("[out] bounds target={client} view={view:?} world={world:?}");
+                }
+                Outbound::WorldBounds { width, height } => {
+                    eprintln!("[out] world bounds {width}x{height}");
+                }
                 Outbound::Output { clients, text, control } => {
                     eprintln!("[out] output ctl={control:?} targets={:?} text={}", clients, preview(text));
                 }
@@ -1916,6 +1914,8 @@ fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
 /// can reuse the same path without duplicating the resource bookkeeping.
 fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbound) {
     match action {
+        Outbound::ClientBounds { client, view, world } => server.announce_client_bounds(client, view, world),
+        Outbound::WorldBounds { width, height } => server.announce_world_bounds((width, height)),
         Outbound::Output { clients, text, control } => {
             if let Some(control) = control {
                 let body = net::messages::output(&text, &control);
@@ -2327,6 +2327,7 @@ mod client_category_tests {
 }
 
 fn main() {
+    crash_record::install();
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
     // of moving it we run the entire program body on a large-stack worker.
@@ -2361,6 +2362,7 @@ fn run() {
 }
 
 fn run_world(host: &mut ReloadHost) {
+    crash_record::tick(0);
     let started = std::time::Instant::now();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -4190,6 +4192,7 @@ fn run_world(host: &mut ReloadHost) {
             pending: RefCell::new(runtime::TaskQueue::default()),
             world_exports: RefCell::new(Default::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
+            wire_resource_ordinals: None,
             outbound: RefCell::new(Vec::new()),
             stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),
@@ -4401,8 +4404,9 @@ fn run_world(host: &mut ReloadHost) {
                         });
                     vm.icon_store.set_client_ordinal(id, ordinal as u32);
                 }
-                let wire_resources = config.resources.clone();
-                let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
+                let wire_resources: std::sync::Arc<[_]> = config.resources.clone().into();
+                vm.wire_resource_ordinals = Some(net::wire::StaticResourceOrdinals::new(wire_resources.clone()));
+                let snapshot = net::wire::from_vm(&vm, &wire_resources, preview_mob);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
                     snapshot.width, snapshot.height, snapshot.depth,
@@ -5002,6 +5006,7 @@ fn run_world(host: &mut ReloadHost) {
             pending: RefCell::new(runtime::TaskQueue::default()),
             world_exports: RefCell::new(Default::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
+            wire_resource_ordinals: None,
             outbound: RefCell::new(Vec::new()),
             stat: Default::default(),
             verb_updates: RefCell::new(Vec::new()),

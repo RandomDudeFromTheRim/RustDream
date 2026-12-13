@@ -116,7 +116,7 @@ def run_engine(engine, dmb, build, out_dir):
             winproc.run([sys.executable, "-I", str(SERVE), "stop", "--port", str(port)])
 
 
-def s2c_frames(cap):
+def s2c_frames(cap, *, strict=False):
     base = key = None
     with open(cap, encoding="utf-8") as fh:
         for line in fh:
@@ -135,6 +135,8 @@ def s2c_frames(cap):
                 body = decrypt_body(payload, key)
                 if body is not None:
                     yield typ, body
+                elif strict:
+                    raise ValueError(f"{cap.name}: invalid checksum for 0x{typ:04x}")
 
 
 def vision_fields(body):

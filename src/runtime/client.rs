@@ -25,6 +25,27 @@ fn wire_log() -> bool {
 }
 
 impl<'a> Vm<'a> {
+    /// Decode a client.view write. Zero leaves the current runtime viewport
+    /// available as a fallback for an unspecified diameter.
+    pub(crate) fn view_diameter(&self, value: Val) -> (u16, u16) {
+        let axis = |n: f32| {
+            if !n.is_finite() || n < 1.0 { 0 } else { (n as u64).min(0x7fff) as u16 }
+        };
+        match value.tag {
+            0x06 | 0x0d => {
+                let text = self.string_of(value.data).to_ascii_lowercase();
+                let (w, h) = text.split_once('x').unwrap_or((&text, &text));
+                (axis(w.trim().parse::<f32>().unwrap_or(0.0)),
+                 axis(h.trim().parse::<f32>().unwrap_or(0.0)))
+            }
+            0x2a if value.as_f32() >= 0.0 => {
+                let diameter = axis(value.as_f32().trunc() * 2.0 + 1.0);
+                (diameter, diameter)
+            }
+            _ => (0, 0),
+        }
+    }
+
     /// Read a field by its DM name, including DMBs that intern the same name more
     /// than once. Returns the first populated binding.
     pub(crate) fn field_by_name(&self, object: Val, name: &str) -> Option<Val> {

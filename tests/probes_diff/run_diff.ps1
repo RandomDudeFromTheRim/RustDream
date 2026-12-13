@@ -84,6 +84,11 @@ $driverLimited = @{
     'controlflow' = @('tr1', 'tr3')
 }
 $seqSpecs = @{
+    'refcount_ret' = @{
+        't3' = @('rr_t3_start', 'rr_tick', 'rr_tick', 'rr_t3_read')
+        't4' = @('rr_t4_start', 'rr_tick', 'rr_tick', 'rr_t4_read')
+        't8' = @('rr_t8_start', 'rr_tick', 'rr_tick', 'rr_tick', 'rr_t8_read')
+    }
     'deleteholders' = @{
         't9' = @('dh_start', 'dh_tick', 'dh_tick', 'dh_tick', 'dh_tick', 't9')
     }

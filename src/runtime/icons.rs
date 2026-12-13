@@ -2016,7 +2016,22 @@ impl Vm<'_> {
     /// reference, atom icon var; byondcore IconMath::AddToCache). Every dynamic
     /// cache file used this way is queued for the clients.
     pub(crate) fn appearance_icon(&self, value: Val) -> Val {
-        let value = if value.tag == PIXELS || (value.tag == 0x29 && self.is_icon(value)) {
+        let value = if value.tag == 0x27 {
+            // Map preloaders assign file() handles through atom.vars["icon"].
+            // Their string IDs are not DMB resource ordinals. Snapshot the DMI
+            // once on assignment, preserving the original states and directions.
+            let path = self.resolve_path(&self.string_of(value.data));
+            let Ok(path) = std::path::absolute(path) else { return value };
+            let name = path.to_string_lossy();
+            if crate::net::messages::file_name_type(&name) != 3 {
+                return value;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { return value };
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return value;
+            }
+            self.icon_store.cache_file_resource(name.into_owned(), bytes)
+        } else if value.tag == PIXELS || (value.tag == 0x29 && self.is_icon(value)) {
             match (self.icon_file_bytes(value), self.icon_ref_bytes(value)) {
                 (Some(bytes), Some(reference)) => self.icon_store.appearance_resource(bytes, reference),
                 _ => return value,

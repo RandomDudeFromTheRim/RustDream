@@ -1,0 +1,3 @@
+#define PROBE "mixedlist"
+#include "mixedlist.dm"
+#include "../_shared/oracle.dm"

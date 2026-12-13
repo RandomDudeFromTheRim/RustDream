@@ -70,12 +70,23 @@ impl AssocRows {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_value(&mut self, id: usize, key: AKey, value: Val) -> Option<Val> {
         let row = self.row(id)?;
         self.value_pages.get_mut().touch(id);
         let old = self.rows[row].1.replace_value(key, value)?;
         super::refcount::remember_list_value(id as u32, value);
         Some(old)
+    }
+
+    pub(crate) fn erase_reference(&mut self, id: usize, dead: Val, ordered: bool, rewrite_key: bool) {
+        let Some(row) = self.row(id) else { return };
+        self.value_pages.get_mut().touch(id);
+        let tree = &mut self.rows[row].1;
+        tree.erase_reference(dead, ordered, rewrite_key);
+        if tree.is_empty() {
+            self.remove_row(id, row);
+        }
     }
 
     pub(crate) fn insert_absent(&mut self, id: usize, tree: Assoc) {

@@ -1,0 +1,38 @@
+/world
+    name = "File Icon Regression"
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    view = 3
+    sleep_offline = FALSE
+
+/obj/file_icon_control
+    name = "file icon control"
+    icon = 'compiled.dmi'
+    icon_state = "right_leg"
+    dir = NORTH
+
+/obj/file_icon_probe
+    dir = NORTH
+
+/client/New()
+    ..()
+    mob.loc = locate(2, 2, 1)
+    spawn(10)
+        new /obj/file_icon_control(locate(2, 3, 1))
+        var/obj/file_icon_probe/preloaded = new(locate(3, 2, 1))
+        preloaded.name = "file icon preloader"
+        var/list/attributes = list("icon" = file("compiled.dmi"), "icon_state" = "right_leg")
+        for(var/attribute in attributes)
+            preloaded.vars[attribute] = attributes[attribute]
+        var/obj/file_icon_probe/direct = new(locate(1, 2, 1))
+        direct.name = "file icon loose direct"
+        direct.icon = file("icons/loose.dmi")
+        direct.icon_state = "d"
+        var/obj/file_icon_probe/repeated = new(locate(1, 3, 1))
+        repeated.name = "file icon loose preloader"
+        repeated.vars["icon"] = file("icons/loose.dmi")
+        repeated.icon_state = "e"
+        src << "FILE ICON paths: [preloaded.icon]|[direct.icon]|[repeated.icon]"
+        sleep(5)
+        world.log << "FILE ICON: finished"

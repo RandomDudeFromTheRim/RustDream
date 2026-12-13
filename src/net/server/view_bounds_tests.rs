@@ -36,7 +36,7 @@ fn connected() -> (Server, TcpStream) {
     client.send(0x003e, &server.world.as_ref().unwrap()
         .bounds_body_with(true, Viewport::from_view(OLD.0, OLD.1)));
     client.out.clear();
-    server.clients.push(client);
+    server.push_client(client);
     (server, peer)
 }
 

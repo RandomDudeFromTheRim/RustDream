@@ -1,0 +1,3 @@
+#define PROBE "alistdelete"
+#include "alistdelete.dm"
+#include "../_shared/oracle.dm"

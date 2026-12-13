@@ -2,12 +2,25 @@
 //! Empty or cleared lists allocate no physical row; live items above the boot prefix
 //! live in packed blocks indexed by a paged sparse directory.
 
-use super::{id_pages::Pages, state::Val};
+use super::{
+    id_pages::Pages,
+    lists::{FastHashMap, equality_key},
+    state::{Val, val_eq},
+};
+use std::collections::VecDeque;
 
 const DIRECT_LIMIT: usize = 131_072;
 const PAGE: usize = 128;
 const ROWS_PER_BLOCK: usize = 1024;
 const EMPTY: u32 = u32::MAX;
+const MIN_MEMBERSHIP_LEN: usize = 64;
+const MAX_MEMBERSHIP_LEN: usize = 131_072;
+const MEMBERSHIP_ROWS: usize = 4;
+
+struct Membership {
+    owner: usize,
+    counts: FastHashMap<(u8, u32), usize>,
+}
 
 struct DensePage {
     rows: [u32; PAGE],
@@ -99,6 +112,7 @@ pub(crate) struct ListRows {
     blocks: Vec<Block>,
     row_count: usize,
     empty: Vec<Val>,
+    membership: VecDeque<Membership>,
 }
 
 impl ListRows {
@@ -201,6 +215,86 @@ impl ListRows {
     }
 
     pub(crate) fn get_mut_counted(&mut self, id: usize) -> Option<&mut Vec<Val>> {
+        self.invalidate_membership(id);
+        self.write_row(id)
+    }
+
+    fn invalidate_membership(&mut self, id: usize) {
+        self.membership.retain(|entry| entry.owner != id);
+    }
+
+    /// An associative insert joins the vector only when the key is absent.
+    /// Arbitrary writes invalidate the index. Appending and cutting update it
+    /// in place so repeated mixed-map edits do not rebuild it on every insert.
+    pub(crate) fn append_assoc_key(&mut self, id: usize, key: Val, known_absent: bool) -> bool {
+        let Some(items) = self.get(id) else { return false };
+        let len = items.len();
+        let normalized = equality_key(key);
+        let index = if (MIN_MEMBERSHIP_LEN..MAX_MEMBERSHIP_LEN).contains(&len)
+            && normalized.is_some()
+            && !known_absent
+        {
+            if let Some(index) = self.membership.iter().position(|entry| entry.owner == id) {
+                Some(index)
+            } else {
+                let mut counts = FastHashMap::with_capacity_and_hasher(len, Default::default());
+                for item in items.iter().copied().filter_map(equality_key) {
+                    *counts.entry(item).or_default() += 1;
+                }
+                if self.membership.len() == MEMBERSHIP_ROWS {
+                    self.membership.pop_front();
+                }
+                self.membership.push_back(Membership { owner: id, counts });
+                Some(self.membership.len() - 1)
+            }
+        } else {
+            None
+        };
+        let present = if known_absent {
+            false
+        } else if let Some(index) = index {
+            self.membership[index].counts.contains_key(&normalized.unwrap())
+        } else {
+            self.get(id).unwrap().iter().any(|item| val_eq(item, &key))
+        };
+        if present {
+            return false;
+        }
+        self.write_row(id).unwrap().push(key);
+        if len + 1 >= MAX_MEMBERSHIP_LEN {
+            self.invalidate_membership(id);
+        } else if let Some(normalized) = normalized
+            && let Some(entry) = self.membership.iter_mut().find(|entry| entry.owner == id)
+        {
+            *entry.counts.entry(normalized).or_default() += 1;
+        }
+        true
+    }
+
+    pub(crate) fn cut_counted(&mut self, id: usize, range: std::ops::Range<usize>, mut remove: impl FnMut(Val)) {
+        let mut cached = self.membership.iter().position(|entry| entry.owner == id)
+            .and_then(|index| self.membership.remove(index));
+        if let Some(items) = self.write_row(id) {
+            let range = range.start.min(items.len())..range.end.min(items.len());
+            for value in items.drain(range) {
+                if let Some(key) = equality_key(value)
+                    && let Some(entry) = &mut cached
+                    && let std::collections::hash_map::Entry::Occupied(mut count) = entry.counts.entry(key)
+                {
+                    *count.get_mut() -= 1;
+                    if *count.get() == 0 { count.remove(); }
+                }
+                remove(value);
+            }
+            if items.len() >= MIN_MEMBERSHIP_LEN
+                && let Some(entry) = cached
+            {
+                self.membership.push_back(entry);
+            }
+        }
+    }
+
+    fn write_row(&mut self, id: usize) -> Option<&mut Vec<Val>> {
         if id < self.len { self.value_pages.get_mut().touch(id); }
         if id >= self.len {
             return None;
@@ -232,6 +326,7 @@ impl ListRows {
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<Vec<Val>> {
+        self.invalidate_membership(id);
         if id < self.len { self.value_pages.get_mut().touch(id); }
         self.unindexed.remove(&id);
         if id >= self.len {
@@ -311,6 +406,9 @@ impl ListRows {
 
     pub(crate) fn storage_bytes(&self) -> usize {
         self.header_bytes()
+            + self.membership.iter().map(|entry| {
+                entry.counts.capacity() * (size_of::<((u8, u32), usize)>() + 1)
+            }).sum::<usize>()
             + self
                 .iter_allocated()
                 .map(|v| v.capacity() * size_of::<Val>())
@@ -322,6 +420,23 @@ impl ListRows {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn membership_survives_cut_and_rebuilds_after_untracked_write() {
+        let mut rows = ListRows::default();
+        let mut items = vec![Val::num(0.0), Val::num(-0.0)];
+        items.extend((0..MIN_MEMBERSHIP_LEN).map(|i| Val::num(i as f32 + 1.0)));
+        let id = rows.push_counted(items);
+        assert!(!rows.append_assoc_key(id, Val::num(-0.0), false));
+        rows.cut_counted(id, 0..1, |_| {});
+        assert!(!rows.append_assoc_key(id, Val::num(0.0), false));
+        rows.cut_counted(id, 0..1, |_| {});
+        assert!(rows.append_assoc_key(id, Val::num(0.0), false));
+        rows.get_mut(id).unwrap().pop();
+        assert!(rows.append_assoc_key(id, Val::num(-0.0), false));
+        rows.take(id).unwrap();
+        assert!(rows.membership.is_empty());
+    }
 
     #[test]
     fn direct_and_sparse_operations_match_dense_model() {

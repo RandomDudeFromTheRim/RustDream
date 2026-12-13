@@ -63,9 +63,9 @@ def audit(capture):
     return announcements[changed:], grids
 
 
-def run(engine, dmb, work, build):
+def capture_session(engine, dmb, work, build, *, label=None, finished="BOUNDS: finished"):
     port, relay_port = (26351, 26361) if engine == "dd" else (26352, 26362)
-    capture = work / f"{engine}.capture.txt"
+    capture = work / f"{label or engine}.capture.txt"
     def close_client():
         try:
             live.seeker("close")
@@ -89,7 +89,12 @@ def run(engine, dmb, work, build):
         cleanup.callback(close_relay, relay)
         cleanup.callback(close_client)
         live.seeker("start", "-Port", str(relay_port), "-WaitSec", "25")
-        live.wait_log(port, "BOUNDS: finished", timeout=35)
+        live.wait_log(port, finished, timeout=35)
+    return capture
+
+
+def run(engine, dmb, work, build):
+    capture = capture_session(engine, dmb, work, build)
     result = audit(capture)
     print(f"{engine}: PASS, {result[1]} correctly framed grids; view changes "
           f"{[words[4:6] for words in result[0]]}", flush=True)
