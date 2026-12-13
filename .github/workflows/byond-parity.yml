@@ -55,3 +55,19 @@ jobs:
         env:
           PARITY_SUITE: ${{ inputs.suite || 'smoke' }}
         run: ./tests/probes_diff/run_ci.ps1 -Suite $env:PARITY_SUITE
+      - name: Smoke-test the paced round soak
+        if: inputs.suite != 'full'
+        shell: pwsh
+        run: |
+          python -B tests/probes_round/test_round_soak.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fixture = Join-Path $env:RUNNER_TEMP 'round-soak-fixture'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          Copy-Item tests/probes_round/driver.dme $fixture
+          New-Item -ItemType File -Path (Join-Path $fixture '.rustdream-soak-fixture') | Out-Null
+          Push-Location $fixture
+          try {
+            & (Join-Path $env:BYOND_BIN 'dm.exe') driver.dme
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          python -B tests/probes_round/round_soak.py --runtime target/release/byond-dmb.exe --fixture $fixture --world driver.dmb --out (Join-Path $env:RUNNER_TEMP 'round-soak-metrics') --seconds 3 --setup-allowance 20

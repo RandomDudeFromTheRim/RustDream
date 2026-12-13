@@ -33,3 +33,38 @@ from this directory. It launches the real game, checks the exit status and
 requires a complete 12,000-tick round, more than 100,000 fire entries, a
 final-tick ignite dispatch and zero reagent or duplicate sign errors. Supplying
 only LOG verifies an existing capture.
+
+## Paced nightly round soak
+
+`round_soak.py` starts the existing headless lobby-to-playing transition, then
+runs a **single** process for six wall-clock hours at normal tick cadence
+with no connected players. It disables the retained per-tick audit in the
+accelerated `--round-sim` harness, which would otherwise contribute its
+own growth. It records process RSS/private bytes and p95/p99 tick work
+per 30-second window, not client/network latency. It fails on premature
+exit, reboot, a stopped round, stalled telemetry, or a missing completion
+receipt; runtime-error counts are reported (and capped), not used as a
+new zero-error gate. Establish a baseline before choosing growth budgets.
+
+Use a staged, dedicated fixture directory containing the desired pinned
+Mothgen DMB/RSC, assets, local-only test config and matching native libraries
+for the host. Create an empty `.rustdream-soak-fixture` file in that
+directory. Do not point it at a live server or copy saves, service
+credentials or production endpoints. It runs from a scratch copy without
+the source fixture's data directory and keeps only numeric receipts in the
+output directory. Start with a short Mothgen pilot on the chosen runner.
+
+```powershell
+python -B tests/probes_round/round_soak.py --runtime target/release/byond-dmb.exe --fixture $env:RUSTDREAM_MOTHGEN_FIXTURE --out soak-pilot --seconds 60
+```
+
+GitHub-hosted jobs are capped at six hours including setup and artifact
+upload. To run the full six hours, copy
+`tools/ci/nightly-round-soak.yml` to `.github/workflows/` in an
+**access-controlled private CI repository** using a dedicated Windows runner
+labeled `mothgen-soak`. Install Rust and Python and set
+`RUSTDREAM_MOTHGEN_FIXTURE` on that runner. Do not register the runner with
+the public RustDream repository or enable PR jobs on it. The template runs
+at 22:17 UTC, or manually on that repository's `main`; it checks out and
+records the current RustDream main revision and publishes only the numeric
+receipts. Merely merging this template into RustDream does not schedule it.

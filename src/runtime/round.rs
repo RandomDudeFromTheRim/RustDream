@@ -1,8 +1,28 @@
 use super::state::*;
+use std::time::{Duration, Instant};
+
+fn soak_sample(vm: &Vm<'_>, start: Instant, samples: &mut Vec<u64>, overruns: u64) {
+    samples.sort_unstable();
+    let percentile = |q: usize| {
+        let rank = (samples.len() * q).div_ceil(100);
+        rank.checked_sub(1).map(|i| samples[i])
+    };
+    let (rss, private, _) = super::progress::process_memory();
+    println!("ROUND soak_sample {}", serde_json::json!({
+        "wall_ms": start.elapsed().as_millis() as u64,
+        "tick": vm.now.get(), "world_ds": vm.world.time.get(),
+        "rss_bytes": rss, "private_bytes": private,
+        "runtime_errors_capped": vm.err_log.borrow().len(),
+        "ticks_in_window": samples.len(), "p95_tick_us": percentile(95), "p99_tick_us": percentile(99),
+        "overruns_in_window": overruns,
+    }));
+    samples.clear();
+}
+
 
 impl Vm<'_> {
     /// Exercise the game's own lobby-to-playing transition without a client.
-    pub(crate) fn headless_round(&self, timeout: u64, simulate: u64) -> Result<(), String> {
+    pub(crate) fn headless_round(&self, timeout: u64, simulate: u64, soak: Option<Duration>) -> Result<(), String> {
         let global = |name: &str| {
             let values = self.globals.borrow();
             self.var_names
@@ -68,6 +88,46 @@ impl Vm<'_> {
                     self.now.get(),
                     self.now.get() - start
                 );
+                if let Some(duration) = soak {
+                    let start = Instant::now();
+                    let deadline = start + duration;
+                    let first_tick = self.now.get();
+                    let mut sample_at = start + Duration::from_secs(30);
+                    let mut samples = Vec::new();
+                    let mut overruns = 0;
+                    soak_sample(self, start, &mut samples, overruns);
+                    while Instant::now() < deadline {
+                        let tick_start = Instant::now();
+                        let period = Duration::from_secs_f64(
+                            (f64::from(self.world.tick_lag.get()) / 10.0).max(0.001),
+                        );
+                        self.advance_tick();
+                        self.drain();
+                        self.world_tick();
+                        if read_state() != (3.0, true) || self.reboot_pending() {
+                            return Err(format!("round ended or restarted at tick {}", self.now.get()));
+                        }
+                        let active = tick_start.elapsed();
+                        samples.push(active.as_micros() as u64);
+                        overruns += u64::from(active > period);
+                        let now = Instant::now();
+                        if now >= sample_at && deadline.saturating_duration_since(now) >= Duration::from_secs(1) {
+                            soak_sample(self, start, &mut samples, overruns);
+                            sample_at = now + Duration::from_secs(30);
+                            overruns = 0;
+                        }
+                        let next_tick = (tick_start + period).min(deadline);
+                        if let Some(wait) = next_tick.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                    soak_sample(self, start, &mut samples, overruns);
+                    println!("ROUND soak_complete {}", serde_json::json!({
+                        "elapsed_ms": start.elapsed().as_millis() as u64,
+                        "first_tick": first_tick, "final_tick": self.now.get(),
+                    }));
+                    return Ok(());
+                }
                 for _ in 0..simulate {
                     self.advance_tick();
                     self.drain();
