@@ -2444,6 +2444,15 @@ fn run_world(host: &mut ReloadHost) {
         args.get(i + 1).and_then(|n| n.parse::<u64>().ok())
             .expect("--round-sim requires a tick count")
     });
+    let round_soak = args.iter().position(|a| a == "--round-soak-seconds").map(|i| {
+        let seconds = args.get(i + 1).and_then(|n| n.parse::<u64>().ok())
+            .filter(|&n| (1..=86400).contains(&n))
+            .expect("--round-soak-seconds requires 1..=86400 seconds");
+        std::time::Duration::from_secs(seconds)
+    });
+    assert!(round_soak.is_none() || (headless_round.is_some() && !server_mode
+        && round_sim.is_none() && queue_trace.is_empty() && !args.iter().any(|a| a == "--boot-audit")),
+        "--round-soak-seconds needs a headless round without simulation or retained per-tick audit");
     assert!(headless_round.is_none() || mc_deadline.is_some(), "--headless-round requires --until-mc");
     assert!(round_sim.is_none() || headless_round.is_some(), "--round-sim requires --headless-round");
     let lenient = args.iter().any(|a| a == "--lenient");
@@ -4112,7 +4121,7 @@ fn run_world(host: &mut ReloadHost) {
             type_descendants: Default::default(),
             name_id,
             boot_progress: progress.as_ref(),
-            boot_audit: (headless_round.is_some() || !queue_trace.is_empty() || args.iter().any(|a| a == "--boot-audit")).then(Default::default),
+            boot_audit: ((headless_round.is_some() && round_soak.is_none()) || !queue_trace.is_empty() || args.iter().any(|a| a == "--boot-audit")).then(Default::default),
             var_names: &var_names,
             world: world.clone(),
             world_listener: world_listener.clone(),
@@ -4824,7 +4833,7 @@ fn run_world(host: &mut ReloadHost) {
                     if vm.master_completed.get().is_none() {
                         return Err(String::from("Master did not complete"));
                     }
-                    vm.headless_round(timeout, round_sim.unwrap_or(0))
+                    vm.headless_round(timeout, round_sim.unwrap_or(0), round_soak)
                 });
                 vm.print_error_sites();
                 vm.dump_proc_profile();

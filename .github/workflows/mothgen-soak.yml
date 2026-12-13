@@ -1,0 +1,78 @@
+name: Nightly Mothgen soak
+on:
+  schedule:
+    - cron: '17 22 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/mothgen-soak.yml'
+      - 'tests/probes_round/round_soak.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mothgen-soak-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: Mothgen idle round
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: RandomDudeFromTheRim/Voidcrew-mothgen
+          ref: f21c57ec921bc1f2afe5259462121c2a0b482220
+          path: mothgen
+          persist-credentials: false
+      - name: Install pinned BYOND compiler
+        shell: bash
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends libc6:i386 libstdc++6:i386 zlib1g:i386
+          zip="$RUNNER_TEMP/byond-516.1659.zip"
+          curl -fLsS --retry 2 --max-time 120 -o "$zip" https://byond-builds.dm-lang.org/516/516.1659_byond_linux.zip
+          echo "8e65eb7063a0fdf0091f60599d0020f0c3a936e93b17441869c897d85ec6a1cd  $zip" | sha256sum -c
+          unzip -q "$zip" -d "$RUNNER_TEMP/byond-516.1659"
+          bin="$RUNNER_TEMP/byond-516.1659/byond/bin"
+          test -x "$bin/DreamMaker"
+          echo "DM_EXE=$bin/DreamMaker" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$bin" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Compile the pinned Mothgen fixture
+        working-directory: mothgen
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          tools/build/build.sh --ci dm -DDISABLE_DREAMLUAU
+          test -s tgstation.dmb && test -s tgstation.rsc
+          # Each job provisions its own offline fixture from checked-in defaults.
+          sed -i -E '/^[[:space:]]*(HUB|MAPROTATION)([[:space:]]|$)/d' config/config.txt
+          curl -fLsS --retry 2 --max-time 180 -o librust_g.so https://github.com/tgstation/rust-g/releases/download/4.0.0/librust_g64.so
+          echo 'ddf576474cea46fc814a25fabb9eea7d76c81f20f7e15c948ea9bc8d38384f60  librust_g.so' | sha256sum -c
+          ldd librust_g.so
+          touch .rustdream-soak-fixture
+      - name: Build RustDream
+        run: cargo build --release --locked
+      - name: Measure the playing round
+        env:
+          SOAK_SECONDS: ${{ github.event_name == 'pull_request' && '60' || '5400' }}
+        run: |
+          python -B tests/probes_round/round_soak.py --runtime target/release/byond-dmb --fixture mothgen --out "$RUNNER_TEMP/mothgen-soak" --seconds "$SOAK_SECONDS"
+          echo '### Mothgen soak receipt' >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~json' >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/mothgen-soak/summary.json" >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mothgen-soak-metrics
+          path: ${{ runner.temp }}/mothgen-soak/*.json
+          if-no-files-found: warn
+          retention-days: 14
