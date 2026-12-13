@@ -85,3 +85,24 @@
 /proc/t8()
 	var/regex/R = regex("(a)(x)?")
 	return R.Replace(id("bab"), /proc/count_args)
+
+// Escaped angle brackets are literals in DM's regex dialect, not word edges.
+/proc/t9()
+	var/regex/R = regex(@"(\<\/?mark\>)", "g")
+	return R.Replace(id("mark <mark>hello</mark> mark"), "")
+
+// The same escapes are literal inside lookarounds and character classes.
+/proc/t10()
+	var/regex/R = regex(@"(?<=\<mark\>).*?(?=\<\/mark\>)", "g")
+	var/regex/C = regex(@"[\<\>]", "g")
+	var/a = R.Replace(id("<mark>hello</mark>"), /proc/upper_match)
+	var/b = C.Replace(id("<>x<>"), "-")
+	return "[a]|[b]"
+
+// Escaping '<' must not create lookbehind syntax where there was none.
+/proc/t11()
+	try
+		var/regex/R = regex(@"(?\<=x)y")
+		return 0
+	catch(var/exception/E)
+		return 1
