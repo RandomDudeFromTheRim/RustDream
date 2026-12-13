@@ -16,6 +16,10 @@ var/global/reboot_generation = 0
 	fdel("generation.txt")
 	text2file("[reboot_generation]", "generation.txt")
 	reboot_mark("world-New")
+	world.Profile(PROFILE_RESTART, type="sendmaps")
+
+/proc/report_maps()
+	text2file(world.Profile(PROFILE_STOP, type="sendmaps", format="json"), "maps[reboot_generation].json")
 
 /world/Del()
 	reboot_mark("world-Del-start")
@@ -32,11 +36,13 @@ var/global/reboot_generation = 0
 		text2file(ckey, "identity.txt")
 		reboot_mark("client-New")
 		spawn(10)
+			report_maps()
 			world.Reboot()
 	else
 		var/previous_key = replacetext(file2text("identity.txt"), "\n", "")
 		reboot_mark("client-New identity=[ckey == previous_key] mob=[!isnull(mob)]")
 		spawn(10)
+			report_maps()
 			del(world)
 
 /client/Del()

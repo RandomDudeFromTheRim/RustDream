@@ -1878,6 +1878,7 @@ impl<'a> Vm<'a> {
                     } else {
                         // No DM parent: `..()` runs BYOND's built-in proc of the same name.
                         let argv = match arglist {
+                            Some(list) if name == "Profile" && f.src == WORLD => self.bind_profile_args(list, f)?,
                             Some(list) => f.dmlists.borrow().get(list.data as usize)
                                 .filter(|_| list.tag == 0x28).cloned().unwrap_or_default(),
                             None => argv,
@@ -6742,6 +6743,32 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn bind_arglist(&self, pid: usize, lst: Val, f: &Frame) -> Result<Vec<Val>, String> {
+        let params = self.procs.get(pid).and_then(|proc| self.lists.get(proc.args));
+        self.bind_slots(lst, f, |name| {
+            let Some(params) = params else { return Ok(None); };
+            params.chunks_exact(4).position(|arg| {
+                self.var_names.get(arg[2] as usize)
+                    .and_then(|&id| self.strings.get(id as usize))
+                    .is_some_and(|param| param == name)
+            }).map(Some).ok_or_else(|| format!("bad arg name '{name}'"))
+        })
+    }
+
+    pub(super) fn bind_profile_args(&self, lst: Val, f: &Frame) -> Result<Vec<Val>, String> {
+        let mut named_type = false;
+        let mut args = self.bind_slots(lst, f, |name| {
+            named_type |= name == "type";
+            ["command", "type", "format"].iter().position(|&n| n == name)
+                .map(Some).ok_or_else(|| format!("bad arg name '{name}'"))
+        })?;
+        // Named type occupies slot 2 even when format is omitted. Only
+        // positional two-argument calls use the (command, format) overload.
+        if named_type && args.len() == 2 { args.push(Val::null()); }
+        Ok(args)
+    }
+
+    fn bind_slots(&self, lst: Val, f: &Frame,
+        mut slot_for: impl FnMut(&str) -> Result<Option<usize>, String>) -> Result<Vec<Val>, String> {
         let mut argv: Vec<Val> = Vec::new();
         if lst.tag == 0x28 {
             // Items that are text or number keys (have a value) are named arguments;
@@ -6755,25 +6782,10 @@ impl<'a> Vm<'a> {
             if lists.is_alist(lst.data) {
                 argv.clear();
             }
-            // Argument descriptors store four words per parameter.
-            // The third word indexes the variable table.
-            let params = self.procs.get(pid)
-                .and_then(|proc| self.lists.get(proc.args));
             for (key, v) in assoc_items {
                 let (tag, data) = (key.tag, key.data);
                 let slot = match tag {
-                    0x06 => {
-                        let name = self.string_of(data);
-                        let slot = params.and_then(|p| p.chunks_exact(4).position(|arg| {
-                            self.var_names.get(arg[2] as usize)
-                                .and_then(|&id| self.strings.get(id as usize))
-                                .is_some_and(|param| param == &name)
-                        }));
-                        if slot.is_none() && params.is_some() {
-                            return Err(format!("bad arg name '{name}'"));
-                        }
-                        slot
-                    }
+                    0x06 => slot_for(&self.string_of(data))?,
                     0x2A => {
                         let index = Val { tag, data }.as_f32();
                         if index >= 1.0 && index.fract() == 0.0 {

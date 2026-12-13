@@ -818,8 +818,15 @@ fn sync_client_views(
     let _stage = profiler::stage("client views");
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
-        if let Some(target) = client_view_target(vm, client_id) {
+        let profile = &vm.world.dm_profile;
+        let started = profile.map_timer();
+        let target = client_view_target(vm, client_id);
+        let eye = started.map(|s| s.elapsed());
+        if let Some(target) = target {
             server.resync_view(vm, connection, target);
+            if let (Some(start), Some(eye)) = (started, eye) {
+                profile.record_view(start.elapsed(), eye);
+            }
         }
     }
 }
@@ -1994,8 +2001,12 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             server.send_flick(&clients, object, kind, &state);
         }
         Outbound::StatPanel { client, frame } => {
+            let started = vm.world.dm_profile.map_timer();
             if !server.send_stat_frame(client, &frame) {
                 vm.stat_frame_undelivered(client);
+            }
+            if let Some(start) = started {
+                vm.world.dm_profile.record_stat(start.elapsed());
             }
         }
     }

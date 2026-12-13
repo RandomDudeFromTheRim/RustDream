@@ -1,0 +1,9 @@
+/proc/t1()
+	var/list/l = world.Profile(PROFILE_RESTART, type="sendmaps")
+	return "[jointext(l,"|",1,4)]|[world.Profile(PROFILE_STOP, type="sendmaps", format="json")]"
+
+/proc/t2()
+	return "[world.Profile(format="json",type="sendmaps",command=PROFILE_STOP)]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]", "oracle_profiledirect.txt")
