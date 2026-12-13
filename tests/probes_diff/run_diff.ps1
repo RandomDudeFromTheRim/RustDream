@@ -84,6 +84,11 @@ $driverLimited = @{
     'controlflow' = @('tr1', 'tr3')
 }
 $seqSpecs = @{
+    'isbanned' = @{
+        't3' = @('configure_probe_bans', 't3')
+        't4' = @('configure_probe_bans', 't4')
+        't5' = @('configure_probe_bans', 't3', 't5')
+    }
     'refcount_ret' = @{
         't3' = @('rr_t3_start', 'rr_tick', 'rr_tick', 'rr_t3_read')
         't4' = @('rr_t4_start', 'rr_tick', 'rr_tick', 'rr_t4_read')

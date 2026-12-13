@@ -3976,6 +3976,10 @@ fn run_world(host: &mut ReloadHost) {
         (id_of("timezone"), Val::num(local_utc_offset_hours() as f32)),
     ]);
     world_fields.remove(&0xFFFF);
+    if let Some(hub) = layout.as_ref().map(|l| l.world_hub)
+        .filter(|&id| id != 0xffff && (id as usize) < strings.len()) {
+        world_fields.insert(id_of("hub"), Val { tag: 0x06, data: hub });
+    }
     if let Some(v) = world_view {
         world_fields.insert(view_id, v);
     }

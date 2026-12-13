@@ -371,6 +371,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn advance_tick(&self) {
+        self.refresh_bans();
         self.now.set(self.now.get() + 1);
         crate::crash_record::tick(self.now.get());
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));

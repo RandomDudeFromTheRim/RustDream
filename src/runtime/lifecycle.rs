@@ -30,6 +30,8 @@ fn port_number(text: &str) -> u32 {
 
 #[derive(Default)]
 pub(crate) struct WorldLifecycle {
+    ban_keys: RefCell<Vec<String>>,
+    bans_dirty: Cell<bool>,
     shutdown: Cell<bool>,
     reboot: Cell<bool>,
     del_complete: Cell<bool>,
@@ -102,6 +104,49 @@ pub(crate) fn decide_ban(truthy: bool, entry: Option<&dyn Fn(&str) -> BanEntry>)
 }
 
 impl Vm<'_> {
+    pub(super) fn has_ban_hub(&self) -> bool {
+        self.static_string_id("hub").is_some_and(|id| {
+            let hub = self.world.get(id);
+            hub.tag == 6 && self.string_of(hub.data).bytes().any(|b| b.is_ascii_alphanumeric())
+        })
+    }
+
+    pub(super) fn mark_bans_dirty(&self) {
+        self.lifecycle.bans_dirty.set(true);
+    }
+
+    // SetConfig changes the text immediately. HostBansUpdated refreshes
+    // the lookup index on the next timer pass, including after removal.
+    pub(super) fn refresh_bans(&self) {
+        if self.lifecycle.bans_dirty.replace(false) {
+            let mut keys = self.lifecycle.ban_keys.borrow_mut();
+            keys.clear();
+            if let Some(entries) = self.config_sets.borrow().get("ban") {
+                keys.extend(entries.keys().cloned());
+                keys.sort_unstable();
+            }
+        }
+    }
+
+    pub(crate) fn configured_ban(&self, key: &str, address: &str, computer: &str) -> Val {
+        let keys = self.lifecycle.ban_keys.borrow();
+        if keys.is_empty() || !self.has_ban_hub() {
+            return Val::null();
+        }
+        let canonical = super::text::ckey(key);
+        let exact = |s: &str| keys.iter().find(|k| !s.is_empty() && k.eq_ignore_ascii_case(s));
+        let matched = exact(&canonical).or_else(|| exact(address))
+            .or_else(|| exact(computer))
+            .or_else(|| {
+                let ip = address.parse::<std::net::Ipv4Addr>().ok()?;
+                keys.iter().find(|k| matches_ban_mask(k, ip.octets()))
+            });
+        let Some(name) = matched else { return Val::null(); };
+        let value = self.config_sets.borrow().get("ban").and_then(|set| set.get(name)).copied();
+        let text = value.map(|v| self.render_val(&v)).unwrap_or_default();
+        self.params2list(&text)
+    }
+
     pub(crate) fn topic_file_scope(&self, file: Option<TopicFile>) -> TopicFileScope<'_> {
         let context = &self.lifecycle.topic_file;
         TopicFileScope { context, previous: context.replace(file) }
@@ -290,18 +335,9 @@ impl Vm<'_> {
                 self.request_reboot();
                 Some(Ok(Val::null()))
             }
-            // Default action: look the key up in the host's "ban" config set and
-            // return its parameters as a list, else null (DM reference). With no
-            // ban entries (a fresh host, and every rustyond run that has not
-            // called SetConfig("ban", ...)) the answer is null, as on dd.exe.
             "IsBanned" => {
-                if self.config_sets.borrow().get("ban").is_some_and(|set| !set.is_empty()) {
-                    self.diagnose(
-                        f,
-                        "world/IsBanned's default does not evaluate \"ban\" config entries; it returns null".to_owned(),
-                    );
-                }
-                Some(Ok(Val::null()))
+                let arg = |i: usize| argv.get(i).map(|v| self.render_val(v)).unwrap_or_default();
+                Some(Ok(self.configured_ban(&arg(0), &arg(1), &arg(2))))
             }
             _ => None,
         }
@@ -320,6 +356,23 @@ impl Vm<'_> {
         let list = (result.tag == 0x28).then_some(&entry as &dyn Fn(&str) -> BanEntry);
         decide_ban(self.truthy(&result), list)
     }
+}
+
+fn matches_ban_mask(pattern: &str, ip: [u8; 4]) -> bool {
+    if !pattern.contains('.') { return false; }
+    let mut parts = pattern.split('.').peekable();
+    for octet in ip {
+        let Some(part) = parts.next() else { return false; };
+        if parts.peek().is_none() {
+            if part == "*" { return true; }
+            if let Some((a, b)) = part.split_once('-') {
+                let (Ok(a), Ok(b)) = (a.parse::<u8>(), b.parse::<u8>()) else { return false; };
+                return (octet ^ a) & !(a ^ b) == 0;
+            }
+        }
+        if part.parse::<u8>() != Ok(octet) { return false; }
+    }
+    parts.next().is_none()
 }
 
 #[cfg(test)]
