@@ -796,7 +796,9 @@ if ($failRows.Count -gt 0) {
 
 $tsvPath = Join-Path $probeBase 'results.tsv'
 $tsv = @("Probe`tCheck`tStatus`tOracle`tOurs`tNote") + ($table | ForEach-Object {
-        "{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $_.Probe, $_.Check, $_.Status, ($_.Oracle -replace "`r?`n", ' '), ($_.Ours -replace "`r?`n", ' '), ($_.Note -replace "`r?`n", ' ')
+        # Keep one physical TSV row per case, including Win32 errors with bare CRs.
+        $values = @($_.Oracle, $_.Ours, $_.Note) | ForEach-Object { [string]$_ -replace '[\r\n\t]+', ' ' }
+        (@($_.Probe, $_.Check, $_.Status) + $values) -join "`t"
     })
 Set-Content -LiteralPath $tsvPath -Value $tsv -Encoding utf8
 Write-Host ""

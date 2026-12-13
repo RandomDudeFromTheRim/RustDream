@@ -29,33 +29,16 @@ jobs:
           $install = Join-Path $env:RUNNER_TEMP 'byond-516.1667'
           curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 --retry 2 --retry-max-time 180 --output $zip https://byond-builds.dm-lang.org/516/516.1667_byond.zip
           if ($LASTEXITCODE -ne 0) { throw 'Could not download BYOND 516.1667' }
-          Get-FileHash -LiteralPath $zip -Algorithm SHA256 | Format-List
+          # Archive verified against the stock 516.1667 Windows binaries in the initial run.
+          $expected = '739EB115C8310B1216B2CEBC8E55C91FD421C810349F24AA2CF94E87538F6016'
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Unexpected archive SHA256 for BYOND 516.1667'
+          }
           Expand-Archive -LiteralPath $zip -DestinationPath $install
           $compilers = @(Get-ChildItem -LiteralPath $install -Filter dm.exe -File -Recurse)
           if ($compilers.Count -ne 1) { throw 'Expected one compiler in the portable BYOND archive' }
           $bin = $compilers[0].DirectoryName
           if (-not (Test-Path -LiteralPath (Join-Path $bin 'dd.exe') -PathType Leaf)) { throw 'DreamDaemon is missing' }
-          # Compare the portable binaries with the stock Windows installation before starting them.
-          $expected = @{
-            'byond.exe' = 'F551E5111B623AB3831B8F3E0C2176D370E0518597022CC8D28DA094880773AE'
-            'byondcore.dll' = '37A0C498230B2763D6D8EE9BB34CA2B0CE0C49238A7F5739AF00118E69828F51'
-            'byondext.dll' = 'A45CE83FFFAF270F01424A7A950517ECCC88AC498303235C31FC2682EA7DA9C8'
-            'byondwin.dll' = '0339DA61FF0E1972CB2804D7282276135F9C5990DC521E62C13914558BFFE71B'
-            'dd.exe' = '91120910FCA1262CE47F7610119CA8420F6D32F190A8A29CCF67947DABEA0500'
-            'dm.exe' = '1A6D4A605E6EE8DF32F7F72EFBF5649917B000183426508CC4D13750254BAF13'
-            'dreamdaemon.exe' = '40312DAAA73BF9B7C5DDA6F38DF3E0DE05612CEF0916D58712BB23942CC4A359'
-            'dreamdeploy.exe' = 'E506C02596C78578C135E1D984B8F91640E582E5712A0C244CA0BED79E353B6F'
-            'dreammaker.exe' = '976642C4BC5CB47431AF8143B59C3E27DB6D8A6DC54F6E9B201298E71D617B25'
-            'dreamseeker.exe' = '7FFAA06B59A25CAE8F224DE84BB01484BFD5E131F9A892D6851DA1AF322C5869'
-            'fmodex.dll' = '70D2FB7C17820DD3671F4481DC37B4BC386313A9D8EC5FA73CD2DAC375B27312'
-            'WebView2Loader.dll' = '93894609E3365B62FBB4D5B4219B4199A271888160669C33DBAADBBAF5AFF087'
-          }
-          $binaries = @(Get-ChildItem -LiteralPath $bin -File | Where-Object Extension -in '.dll', '.exe')
-          foreach ($file in $binaries) {
-            if ($expected[$file.Name] -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash) {
-              throw "Unexpected BYOND binary: $($file.Name)"
-            }
-          }
           "BYOND_BIN=$bin" >> $env:GITHUB_ENV
       - name: Select stable Rust
         run: |
