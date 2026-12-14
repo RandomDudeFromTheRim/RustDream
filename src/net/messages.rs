@@ -991,19 +991,18 @@ pub fn parse_res_declare_bounded(body: &[u8], max_entries: usize) -> Vec<u32> {
     body.chunks_exact(4).take(max_entries).filter_map(le32).collect()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourcePull {
     pub rid: u32,
+    pub op: u8,
     pub next_pkt: u32,
 }
 
-/// c2s 0x009f pull. Two forms occur in stock captures:
+/// c2s 0x009f control/pull frame (`ClientSocket::SendNextPacket`).
 ///
-/// * `load_rsc` bundles: `[rid u32][ffffffff u32][00 u8][next_pkt u32]`
-/// * single-file pushes: `[rid u32][ffffffff u32][next_pkt u8]`
-///
-/// Accept both; the offer's `##action=load_rsc` params decide which one the
-/// desktop client sends, but the parser should not have to guess.
+/// * `op == 0`: `[rid u32][ffffffff u32][00 u8][next_pkt u32]` (request/ack)
+/// * `op == 1`: `[rid u32][ffffffff u32][01 u8]` (cancel)
+/// * `op == 2`: `[rid u32][ffffffff u32][02 u8]` (remove/already-have)
 pub fn parse_resource_pull(body: &[u8]) -> Option<ResourcePull> {
     if body.len() < 9 {
         return None;
@@ -1013,12 +1012,17 @@ pub fn parse_resource_pull(body: &[u8]) -> Option<ResourcePull> {
     if r.u32le()? != 0xffff_ffff {
         return None;
     }
-    if body.len() >= 13 && body[8] == 0 {
-        let _marker = r.u8()?;
-        let next_pkt = r.u32le()?;
-        Some(ResourcePull { rid, next_pkt })
-    } else {
-        Some(ResourcePull { rid, next_pkt: r.u8()? as u32 })
+    let op = r.u8()?;
+    match op {
+        0 => {
+            if body.len() < 13 {
+                return None;
+            }
+            let next_pkt = r.u32le()?;
+            Some(ResourcePull { rid, op, next_pkt })
+        }
+        1 | 2 => Some(ResourcePull { rid, op, next_pkt: 0 }),
+        _ => None,
     }
 }
 
@@ -1686,8 +1690,25 @@ mod tests {
     fn resource_pull_parse() {
         let b = super::super::resource::make_pull(0x11223344, 3);
         let p = parse_resource_pull(&b).unwrap();
-        assert_eq!(p.rid, 0x11223344);
-        assert_eq!(p.next_pkt, 3);
+        assert_eq!(p, ResourcePull { rid: 0x11223344, op: 0, next_pkt: 3 });
+
+        let cancel = [0x44, 0x33, 0x22, 0x11, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(
+            parse_resource_pull(&cancel),
+            Some(ResourcePull { rid: 0x11223344, op: 1, next_pkt: 0 })
+        );
+
+        let remove = [0x44, 0x33, 0x22, 0x11, 0xff, 0xff, 0xff, 0xff, 0x02];
+        assert_eq!(
+            parse_resource_pull(&remove),
+            Some(ResourcePull { rid: 0x11223344, op: 2, next_pkt: 0 })
+        );
+
+        let truncated_pull = [0x44, 0x33, 0x22, 0x11, 0xff, 0xff, 0xff, 0xff, 0x00, 0x01];
+        assert_eq!(parse_resource_pull(&truncated_pull), None);
+
+        let unknown_op = [0x44, 0x33, 0x22, 0x11, 0xff, 0xff, 0xff, 0xff, 0x03];
+        assert_eq!(parse_resource_pull(&unknown_op), None);
     }
 
     #[test]

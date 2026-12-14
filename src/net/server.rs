@@ -595,9 +595,8 @@ struct Transfer {
     write_end: u64,
     /// Payload size of the most recently queued data packet (0 for unpulled offers).
     last_packet_len: usize,
-    /// Bit `(pkt - 1)` is set once data packet `pkt` (`1..total`) has been dispatched.
-    sent_packets: Vec<u64>,
-    sent_count: u32,
+    /// Next sequential data packet index (`1..total`, matching DD's `FileSender::packet_index`).
+    next_pkt: u32,
     last_activity: Instant,
 }
 
@@ -609,8 +608,6 @@ impl Transfer {
         held_file_bytes: usize,
         now: Instant,
     ) -> Self {
-        let data_packets = total.saturating_sub(1) as usize;
-        let words = data_packets.div_ceil(64);
         Self {
             total,
             payload,
@@ -618,8 +615,7 @@ impl Transfer {
             held_file_bytes,
             write_end: 0,
             last_packet_len: 0,
-            sent_packets: vec![0u64; words],
-            sent_count: 0,
+            next_pkt: 1,
             last_activity: now,
         }
     }
@@ -631,19 +627,6 @@ impl Transfer {
     fn new_file(total: u32, data: Arc<[u8]>, now: Instant) -> Self {
         let held = data.len();
         Self::new(total, TransferPayload::Owned(data), FILE_PACKET, held, now)
-    }
-
-    fn mark_packet_sent(&mut self, pkt: u32) -> bool {
-        let Some(idx) = pkt.checked_sub(1) else { return false };
-        let idx = idx as usize;
-        let Some(slot) = self.sent_packets.get_mut(idx / 64) else { return false };
-        let bit = 1u64 << (idx % 64);
-        if (*slot & bit) != 0 {
-            return false;
-        }
-        *slot |= bit;
-        self.sent_count = self.sent_count.saturating_add(1);
-        true
     }
 }
 
@@ -678,6 +661,9 @@ struct Client {
     /// this connection as incremental `0x000e` frames.
     res_listed: bool,
     transfers: HashMap<u32, Transfer>,
+    /// Active multi-packet transfers promoted by a client pull (`+0x540` in DD)
+    /// to stream remaining packets automatically as socket buffer drains.
+    stream_queue: VecDeque<u32>,
     /// File push offers waiting for an active transfer slot: `(res_id, offer, transfer)`.
     waiting_offers: VecDeque<(u32, Vec<u8>, Transfer)>,
     pushed_transfer_bytes: usize,
@@ -874,6 +860,7 @@ impl Client {
             res_sent: 0,
             res_listed: false,
             transfers: HashMap::new(),
+            stream_queue: VecDeque::new(),
             waiting_offers: VecDeque::new(),
             pushed_transfer_bytes: 0,
             sent_refresh: false,
@@ -1949,6 +1936,9 @@ impl Client {
         if freed > 0 {
             self.release_transfer_bytes(freed);
         }
+        if expired > 0 {
+            self.stream_queue.retain(|rid| self.transfers.contains_key(rid));
+        }
         expired
     }
 
@@ -1957,6 +1947,125 @@ impl Client {
         self.out.extend_from_slice(bytes);
         true
     }
+
+    fn finish_transfer(&mut self, rid: u32, max_active: usize) {
+        if let Some(removed) = self.transfers.remove(&rid) {
+            self.release_transfer_bytes(removed.held_file_bytes);
+        }
+        self.stream_queue.retain(|&id| id != rid);
+        self.resume_offers(max_active);
+    }
+
+    fn dispatch_next_packet(
+        &mut self,
+        rid: u32,
+        max_active: usize,
+        enforce_backpressure: bool,
+    ) -> bool {
+        let step = {
+            let Some(t) = self.transfers.get_mut(&rid) else {
+                self.stream_queue.retain(|&id| id != rid);
+                return false;
+            };
+            let pkt = t.next_pkt.max(1);
+            let total = t.total;
+            let payload_len = t.payload.len();
+            let off = (pkt.saturating_sub(1) as usize).saturating_mul(t.chunk);
+            if pkt >= total || off >= payload_len {
+                None
+            } else {
+                let end = (off + t.chunk).min(payload_len);
+                let chunk_len = end - off;
+                let release_held = chunk_len.min(t.held_file_bytes);
+                if enforce_backpressure {
+                    let body_len = 20 + chunk_len;
+                    let enc_len = body_len.saturating_add(1);
+                    let framed_len = enc_len.saturating_add(if enc_len > 65535 { 10 } else { 4 });
+                    let projected = self
+                        .out
+                        .len()
+                        .saturating_add(self.pending_ui_bytes)
+                        .saturating_add(self.pushed_transfer_bytes.saturating_sub(release_held))
+                        .saturating_add(framed_len);
+                    if projected > self.max_out_bytes {
+                        return false;
+                    }
+                }
+                let chunk = t.payload.slice(off, end);
+                t.next_pkt = pkt.saturating_add(1);
+                t.held_file_bytes -= release_held;
+                t.last_packet_len = chunk.len();
+                t.last_activity = Instant::now();
+                Some((pkt, total, off, chunk, release_held))
+            }
+        };
+        let Some((pkt, total, off, chunk, release_held)) = step else {
+            self.finish_transfer(rid, max_active);
+            return false;
+        };
+        // Release the pulled slice from the pinned-file charge before queueing
+        // `body` so moving bytes into `out` never double-counts against `max_out_bytes`.
+        self.release_transfer_bytes(release_held);
+        let body = make_data(rid, pkt, total, off as u32, &chunk);
+        self.send(S2C_RESOURCE, &body);
+        let write_end = self.out_queued_end();
+        let done = if let Some(t) = self.transfers.get_mut(&rid) {
+            t.write_end = write_end;
+            t.next_pkt >= total
+        } else {
+            true
+        };
+        if done {
+            self.finish_transfer(rid, max_active);
+        } else if !self.stream_queue.contains(&rid) {
+            self.stream_queue.push_back(rid);
+        }
+        true
+    }
+
+    fn pump_one_stream_packet(&mut self, max_active: usize) -> bool {
+        if self.output_overflow {
+            return false;
+        }
+        let stream_high_water = (self.max_out_bytes / 4).max(1);
+        if self.out.len() >= stream_high_water {
+            return false;
+        }
+        while let Some(&rid) = self.stream_queue.front() {
+            if self.dispatch_next_packet(rid, max_active, true) {
+                return true;
+            }
+            if self.stream_queue.front() == Some(&rid) {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn flush_and_pump_transfers(&mut self, max_active: usize, had_work: &mut bool) -> io::Result<()> {
+        const MAX_STREAM_PACKETS_PER_POLL: usize = 8;
+        let before = self.out_written;
+        self.flush()?;
+        if self.out_written > before {
+            *had_work = true;
+        }
+        if self.stream_queue.is_empty() || self.output_overflow {
+            return Ok(());
+        }
+        for _ in 0..MAX_STREAM_PACKETS_PER_POLL {
+            if !self.pump_one_stream_packet(max_active) {
+                break;
+            }
+            *had_work = true;
+            let before_pkt = self.out_written;
+            self.flush()?;
+            if self.out_written == before_pkt && !self.out.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
         if self.output_overflow {
@@ -2832,6 +2941,7 @@ impl Server {
         for client in &mut self.clients {
             client.send(0x001e, &[]);
             client.transfers.clear();
+            client.stream_queue.clear();
             client.waiting_offers.clear();
             client.pushed_transfer_bytes = 0;
         }
@@ -5994,7 +6104,7 @@ impl Server {
                     client.send(S2C_WORLDSTATE, &[0u8; 12]);
                 }
             }
-            if let Err(e) = client.flush() {
+            if let Err(e) = client.flush_and_pump_transfers(max_active_transfers, &mut had_work) {
                 client.log(format!("!! write error: {e}"));
                 if !closed.contains(&i) {
                     closed.push(i);
@@ -7335,44 +7445,22 @@ impl Server {
     fn answer_pull(&mut self, idx: usize, pull: &ResourcePull) {
         let max_active = self.config.limits.max_active_transfers;
         let c = &mut self.clients[idx];
-        let pkt = pull.next_pkt;
-        let (total, off, payload_chunk, release_held) = {
-            let Some(t) = c.transfers.get_mut(&pull.rid) else { return };
-            let total = t.total;
-            let payload_len = t.payload.len();
-            if pkt == 0 || pkt >= total {
-                return;
-            }
-            let off = ((pkt - 1) as usize) * t.chunk;
-            let end = (off + t.chunk).min(payload_len);
-            if off >= payload_len || !t.mark_packet_sent(pkt) {
-                return;
-            }
-            let chunk = t.payload.slice(off, end);
-            let release = chunk.len().min(t.held_file_bytes);
-            t.held_file_bytes -= release;
-            t.last_packet_len = chunk.len();
-            t.last_activity = Instant::now();
-            (total, off, chunk, release)
-        };
-        // Release the pulled slice from the pinned-file charge before queueing
-        // `body` so moving bytes into `out` never double-counts against `max_out_bytes`.
-        c.release_transfer_bytes(release_held);
-        let body = make_data(pull.rid, pkt, total, off as u32, &payload_chunk);
-        c.send(S2C_RESOURCE, &body);
-        let write_end = c.out_queued_end();
-        let done = if let Some(t) = c.transfers.get_mut(&pull.rid) {
-            t.write_end = write_end;
-            t.sent_count >= total.saturating_sub(1)
-        } else {
-            false
-        };
-        if done {
-            if let Some(removed) = c.transfers.remove(&pull.rid) {
-                c.release_transfer_bytes(removed.held_file_bytes);
-            }
-            c.resume_offers(max_active);
+        if pull.op == 1 || pull.op == 2 {
+            c.finish_transfer(pull.rid, max_active);
+            return;
         }
+        if pull.next_pkt == 0 {
+            return;
+        }
+        let Some(t) = c.transfers.get(&pull.rid) else { return };
+        // Match DreamDaemon (`ClientSocket::SendNextPacket`): `next_pkt` is an
+        // ack/promotion watermark, not a random-seek index. Ignoring pulls below
+        // `t.next_pkt` drops duplicates while sending sequentially from `t.next_pkt`
+        // prevents skipping intermediate packets on out-of-order requests.
+        if t.next_pkt > pull.next_pkt {
+            return;
+        }
+        c.dispatch_next_packet(pull.rid, max_active, false);
     }
 
     // ---- broadcast helpers -------------------------------------------------
@@ -9931,17 +10019,12 @@ mod tests {
         assert_eq!(server.clients[0].transfers.len(), 1);
         assert!(client.nothing_pending());
 
-        // Pull packet 1 of A, then repeat it: duplicate pull must not send again.
+        // Pull packet 1 of A: DD-parity streaming sends pkt1 + pkt2, completes A,
+        // and promotes waiting offer B immediately.
         client.send(&mut server, C2S_RESOURCE, &make_pull(rid_a, 1));
         let pkt1 = recv_frame(&mut client.stream, &mut client.reader);
         let body1 = decrypt_body(&pkt1.payload, client.key).unwrap();
         assert_eq!(&body1[20..], &data_a[..FILE_PACKET]);
-        assert_eq!(server.clients[0].pushed_transfer_bytes, 64 + data_b.len() + offer_b_len);
-        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_a, 1));
-        assert!(client.nothing_pending());
-
-        // Completing A promotes waiting offer B.
-        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_a, 2));
         let pkt2 = recv_frame(&mut client.stream, &mut client.reader);
         let body2 = decrypt_body(&pkt2.payload, client.key).unwrap();
         assert_eq!(&body2[20..], &data_a[FILE_PACKET..]);
@@ -9951,10 +10034,348 @@ mod tests {
         assert!(server.clients[0].waiting_offers.is_empty());
         assert_eq!(server.clients[0].pushed_transfer_bytes, data_b.len());
 
+        // Duplicate pull for A is ignored cleanly.
+        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_a, 1));
+        assert!(client.nothing_pending());
+
         client.send(&mut server, C2S_RESOURCE, &make_pull(rid_b, 1));
         let pkt_b = recv_frame(&mut client.stream, &mut client.reader);
         assert_eq!(&decrypt_body(&pkt_b.payload, client.key).unwrap()[20..], &data_b[..]);
         assert!(server.clients[0].transfers.is_empty());
+        assert!(server.clients[0].stream_queue.is_empty());
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 0);
+    }
+
+    #[test]
+    fn multi_packet_bundle_streams_after_single_pull_with_backpressure() {
+        // Incompressible pseudo-random payload so gzip bundle spans >= 4 RES_CHUNK packets.
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let data: Vec<u8> = (0..(RES_CHUNK * 3 + 1234))
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let res = ResourceFile::with_id_kind(0x5566_7788, 3, "big_bundle.dmi", data.clone());
+        let mut limits = crate::net::limits::NetLimits::default();
+        limits.max_out_bytes = RES_CHUNK * 2;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits,
+            resources: vec![res.clone()],
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        client.read_until(S2C_CLIENT_READY);
+
+        client.send(&mut server, C2S_RESDECLARE, &0u32.to_le_bytes());
+        let offer = recv_frame(&mut client.stream, &mut client.reader);
+        assert_eq!(offer.typ, S2C_RESOURCE);
+        let offer_body = decrypt_body(&offer.payload, client.key).unwrap();
+        let rid = le32(&offer_body[..4]).unwrap();
+        let total = le32(&offer_body[12..16]).unwrap();
+        assert!(total >= 4, "expected >= 4 packets, got {total}");
+
+        // Send ONLY ONE pull (like Fugue) and drain until all packets arrive.
+        client.send(&mut server, C2S_RESOURCE, &make_pull(rid, 1));
+        let mut reassembled = Vec::new();
+        let mut got_pkts = Vec::new();
+        client.stream.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got_pkts.len() < (total - 1) as usize {
+            assert!(Instant::now() < deadline, "timed out waiting for streamed packets: got {got_pkts:?} of {total}");
+            if let Some(frame) = client.reader.next().unwrap() {
+                assert_eq!(frame.typ, S2C_RESOURCE);
+                let body = decrypt_body(&frame.payload, client.key).unwrap();
+                let pkt = le32(&body[8..12]).unwrap();
+                got_pkts.push(pkt);
+                reassembled.extend_from_slice(&body[20..]);
+                continue;
+            }
+            let mut buf = [0u8; 65536];
+            match client.stream.read(&mut buf) {
+                Ok(0) => panic!("server closed connection during streamed transfer"),
+                Ok(n) => {
+                    client.reader.feed(&buf[..n]);
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => panic!("read failed: {e}"),
+            }
+            server.poll(Duration::from_millis(1)).unwrap();
+        }
+        client.stream.set_nonblocking(false).unwrap();
+        assert_eq!(got_pkts, (1..total).collect::<Vec<_>>());
+        assert_eq!(
+            reassembled,
+            build_bundle(&[BundleFile {
+                id: res.id,
+                kind: res.kind,
+                name: res.name,
+                data,
+            }])
+        );
+        assert!(server.clients[0].transfers.is_empty());
+        assert!(server.clients[0].stream_queue.is_empty());
+    }
+
+    #[test]
+    fn cancel_resource_transfer_releases_bytes_and_promotes_waiting_offer() {
+        let mut limits = crate::net::limits::NetLimits::default();
+        limits.max_active_transfers = 1;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        client.read_until(S2C_STAT_PANEL);
+
+        let rid_a = 0x1111_0001u32;
+        let rid_b = 0x2222_0002u32;
+        let rid_c = 0x3333_0003u32;
+        server.send_file(&[], rid_a, 0, "a.bin", "", vec![0x11u8; FILE_PACKET + 32]);
+        server.send_file(&[], rid_b, 0, "b.bin", "", vec![0x22u8; FILE_PACKET + 32]);
+        server.send_file(&[], rid_c, 0, "c.bin", "", vec![0x33u8; 64]);
+        server.poll(Duration::ZERO).unwrap();
+
+        let offer_a = recv_frame(&mut client.stream, &mut client.reader);
+        assert_eq!(le32(&decrypt_body(&offer_a.payload, client.key).unwrap()[..4]), Some(rid_a));
+
+        // 9-byte cancel (op = 1) frees A and promotes B.
+        let mut cancel = Vec::new();
+        cancel.extend_from_slice(&rid_a.to_le_bytes());
+        cancel.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        cancel.push(1);
+        client.send(&mut server, C2S_RESOURCE, &cancel);
+        let offer_b = recv_frame(&mut client.stream, &mut client.reader);
+        assert_eq!(le32(&decrypt_body(&offer_b.payload, client.key).unwrap()[..4]), Some(rid_b));
+        assert!(!server.clients[0].transfers.contains_key(&rid_a));
+        assert!(server.clients[0].transfers.contains_key(&rid_b));
+
+        // 9-byte remove/already-have (op = 2) frees B and promotes C.
+        let mut remove = Vec::new();
+        remove.extend_from_slice(&rid_b.to_le_bytes());
+        remove.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        remove.push(2);
+        client.send(&mut server, C2S_RESOURCE, &remove);
+        let offer_c = recv_frame(&mut client.stream, &mut client.reader);
+        assert_eq!(le32(&decrypt_body(&offer_c.payload, client.key).unwrap()[..4]), Some(rid_c));
+        assert!(server.clients[0].transfers.contains_key(&rid_c));
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 64);
+    }
+
+    fn incompressible_test_bytes(len: usize) -> Vec<u8> {
+        let mut x = 0x1234_5678_9abc_def0u64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn make_res_control(rid: u32, op: u8) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(9);
+        msg.extend_from_slice(&rid.to_le_bytes());
+        msg.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        msg.push(op);
+        msg
+    }
+
+    fn next_frame_nonblocking(
+        server: &mut Server,
+        client: &mut MockClient,
+        deadline: Instant,
+    ) -> Frame {
+        client.stream.set_nonblocking(true).unwrap();
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for server frame");
+            if let Some(frame) = client.reader.next().unwrap() {
+                client.stream.set_nonblocking(false).unwrap();
+                return frame;
+            }
+            let mut buf = [0u8; 65536];
+            match client.stream.read(&mut buf) {
+                Ok(0) => panic!("server closed connection while draining frames"),
+                Ok(n) => {
+                    client.reader.feed(&buf[..n]);
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => panic!("read failed: {e}"),
+            }
+            server.poll(Duration::from_millis(1)).unwrap();
+        }
+    }
+
+    fn drain_resource_packets(
+        server: &mut Server,
+        client: &mut MockClient,
+        expected_packets: usize,
+    ) -> (Vec<u32>, Vec<u8>) {
+        let mut got_pkts = Vec::with_capacity(expected_packets);
+        let mut reassembled = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got_pkts.len() < expected_packets {
+            let frame = next_frame_nonblocking(server, client, deadline);
+            assert_eq!(frame.typ, S2C_RESOURCE);
+            let body = decrypt_body(&frame.payload, client.key).unwrap();
+            got_pkts.push(le32(&body[8..12]).unwrap());
+            reassembled.extend_from_slice(&body[20..]);
+        }
+        (got_pkts, reassembled)
+    }
+
+    #[test]
+    fn out_of_order_pull_streams_every_packet_in_order_like_dd() {
+        let data = incompressible_test_bytes(RES_CHUNK * 3 + 2048);
+        let res = ResourceFile::with_id_kind(0x6677_8899, 3, "ooo_bundle.dmi", data.clone());
+        let expected = build_bundle(&[BundleFile {
+            id: res.id,
+            kind: res.kind,
+            name: res.name.clone(),
+            data,
+        }]);
+
+        // Case A: client sends out-of-order pull(rid, 3) immediately after offer.
+        // Matches DD: server sends 1..total-1 in sequential order, skipping nothing.
+        {
+            let config = ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                resources: vec![res.clone()],
+                ..ServerConfig::default()
+            };
+            let mut server = Server::bind(config).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut client = MockClient::login(&mut server, addr);
+            client.read_until(S2C_CLIENT_READY);
+
+            client.send(&mut server, C2S_RESDECLARE, &0u32.to_le_bytes());
+            let offer = recv_frame(&mut client.stream, &mut client.reader);
+            let offer_body = decrypt_body(&offer.payload, client.key).unwrap();
+            let rid = le32(&offer_body[..4]).unwrap();
+            let total = le32(&offer_body[12..16]).unwrap();
+            assert!(total >= 5, "expected >= 5 packets, got {total}");
+
+            client.send(&mut server, C2S_RESOURCE, &make_pull(rid, 3));
+            let (got_pkts, reassembled) =
+                drain_resource_packets(&mut server, &mut client, (total - 1) as usize);
+            assert_eq!(got_pkts, (1..total).collect::<Vec<_>>());
+            assert_eq!(reassembled, expected);
+            assert!(server.clients[0].transfers.is_empty());
+        }
+
+        // Case B: pull(rid, 1), then while active under backpressure send pull(rid, 3).
+        // Packet 2 must still be delivered and nothing dropped before transfer finishes.
+        {
+            let mut limits = crate::net::limits::NetLimits::default();
+            limits.max_out_bytes = RES_CHUNK * 2;
+            let config = ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                limits,
+                resources: vec![res.clone()],
+                ..ServerConfig::default()
+            };
+            let mut server = Server::bind(config).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut client = MockClient::login(&mut server, addr);
+            client.read_until(S2C_CLIENT_READY);
+
+            client.send(&mut server, C2S_RESDECLARE, &0u32.to_le_bytes());
+            let offer = recv_frame(&mut client.stream, &mut client.reader);
+            let offer_body = decrypt_body(&offer.payload, client.key).unwrap();
+            let rid = le32(&offer_body[..4]).unwrap();
+            let total = le32(&offer_body[12..16]).unwrap();
+
+            client.send(&mut server, C2S_RESOURCE, &make_pull(rid, 1));
+            client.send(&mut server, C2S_RESOURCE, &make_pull(rid, 3));
+            let (got_pkts, reassembled) =
+                drain_resource_packets(&mut server, &mut client, (total - 1) as usize);
+            assert_eq!(got_pkts, (1..total).collect::<Vec<_>>());
+            assert_eq!(reassembled, expected);
+            assert!(server.clients[0].transfers.is_empty());
+        }
+    }
+
+    #[test]
+    fn cancel_during_active_streaming_stops_transfer_and_promotes_waiting_offer() {
+        let data_a = incompressible_test_bytes(RES_CHUNK * 10 + 123);
+        let res_a = ResourceFile::with_id_kind(0x7777_0001, 3, "stream_cancel.dmi", data_a);
+        let mut limits = crate::net::limits::NetLimits::default();
+        limits.max_active_transfers = 1;
+        limits.max_out_bytes = RES_CHUNK * 12;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits,
+            resources: vec![res_a],
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        client.read_until(S2C_CLIENT_READY);
+
+        client.send(&mut server, C2S_RESDECLARE, &0u32.to_le_bytes());
+        let offer_a = recv_frame(&mut client.stream, &mut client.reader);
+        let offer_a_body = decrypt_body(&offer_a.payload, client.key).unwrap();
+        let rid_a = le32(&offer_a_body[..4]).unwrap();
+        let total_a = le32(&offer_a_body[12..16]).unwrap();
+        assert!(total_a >= 11, "expected > MAX_STREAM_PACKETS_PER_POLL, got {total_a}");
+
+        // Queue file B behind A while A owns the single active slot.
+        let rid_b = 0x8888_0002u32;
+        let data_b = vec![0x42u8; 96];
+        server.send_file(&[], rid_b, 0, "after_cancel.bin", "", data_b.clone());
+        assert_eq!(server.clients[0].waiting_offers.len(), 1);
+
+        // Start active streaming on A (single poll stops mid-stream below total_a).
+        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_a, 1));
+        assert!(server.clients[0].transfers.contains_key(&rid_a));
+        assert!(server.clients[0].stream_queue.contains(&rid_a));
+        let next_mid = server.clients[0].transfers[&rid_a].next_pkt;
+        assert!(next_mid > 1 && next_mid < total_a, "expected mid-stream cursor, got {next_mid}/{total_a}");
+
+        // Cancel A while it is actively in `stream_queue`.
+        client.send(&mut server, C2S_RESOURCE, &make_res_control(rid_a, 1));
+        assert!(!server.clients[0].transfers.contains_key(&rid_a));
+        assert!(!server.clients[0].stream_queue.contains(&rid_a));
+        assert!(server.clients[0].waiting_offers.is_empty());
+        assert!(server.clients[0].transfers.contains_key(&rid_b));
+        assert_eq!(server.clients[0].pushed_transfer_bytes, data_b.len());
+
+        // Drain queued data packets for A (must stop strictly before final packet) and receive offer B.
+        let mut saw_pkts_a = Vec::new();
+        let mut saw_offer_b = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !saw_offer_b {
+            let f = next_frame_nonblocking(&mut server, &mut client, deadline);
+            assert_eq!(f.typ, S2C_RESOURCE);
+            let body = decrypt_body(&f.payload, client.key).unwrap();
+            let rid = le32(&body[..4]).unwrap();
+            let pkt = le32(&body[8..12]).unwrap();
+            if rid == rid_a {
+                saw_pkts_a.push(pkt);
+            } else {
+                assert_eq!((rid, pkt), (rid_b, 0));
+                saw_offer_b = true;
+            }
+        }
+        assert!(saw_pkts_a.len() < (total_a - 1) as usize);
+
+        client.send(&mut server, C2S_RESOURCE, &make_pull(rid_b, 1));
+        let pkt_b = next_frame_nonblocking(&mut server, &mut client, deadline);
+        assert_eq!(&decrypt_body(&pkt_b.payload, client.key).unwrap()[20..], &data_b[..]);
+        assert!(server.clients[0].transfers.is_empty());
+        assert!(server.clients[0].stream_queue.is_empty());
         assert_eq!(server.clients[0].pushed_transfer_bytes, 0);
     }
 
